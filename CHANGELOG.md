@@ -81,6 +81,61 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - The text of the client's connect timeout now says that the server did not
   answer.
 
+### A failed write no longer costs the row's committed value
+- Fixed: when a single write, a batched write or a delete failed inside the
+  storage log, the background cleanup of old versions took the failed
+  version as the newest and destroyed the row's last committed value, in
+  memory and after a restart. The cleanup now never removes the newest
+  version the log actually holds for the row.
+
+### Long reads keep the rows updated under them
+- Fixed: a read outside a transaction that ran longer than about half a minute
+  could silently leave out rows updated after it began: missing from the answer,
+  and from counts and sums. The same held for a read as of a version, and a row
+  rewritten twice during a short read could be left out too. Old versions now
+  stay while a read that needs them is running.
+- Fixed: the memory held by commit records of serializable transactions grew
+  until a restart.
+- Fixed: `shamir_gc_runs_total` and `shamir_gc_entries_deleted_total` stayed at
+  zero.
+
+### Search indexes rebuilt at open see the rows
+- Fixed: a vector index without a usable snapshot (never written yet, damaged,
+  or of an older format) came back empty after a restart, or with only the
+  latest changes. Queries answered without an error.
+- Fixed: ranked full-text search gave other scores, and could give another
+  order, after a restart.
+- Fixed: after a crash, a row recovered from the journal could be missing from
+  vector search and from the ranked statistics.
+- Fixed: the same for a regular or unique index that the open builds itself,
+  after an interrupted rename or a format upgrade. An interrupted rename could
+  also leave the index built over the wrong fields.
+- A unique index that this repair finds holding duplicate values no longer
+  keeps the repository from opening: writes of its fields are refused and the
+  log names it. Remove the duplicates, drop the index and create it again.
+- A restart after a clean stop repeats none of this repair; after a crash it
+  runs once for the writes not yet covered.
+- Nothing to do for search indexes: they are rebuilt correctly at the next
+  open. A regular or unique index already damaged this way has to be created
+  again.
+
+### Indexes forget a write lost in a power cut
+- Fixed: after a power loss, two rows could share a unique value. With the
+  default `buffered` durability the index could keep the changes of a delete or
+  update that did not survive: the old row was back, but not in the index.
+- Fixed in the same way: the unique value of a lost insert was refused as taken,
+  and a vector search could miss a row or rank a lost one.
+- Fixed: the change journal could serve an event of a lost write, and after a
+  second power loss the repository could refuse to open.
+- Creating, renaming, dropping or repairing an index, and renaming a table, now
+  wait for the write-ahead log to reach the disk first. A table rename could
+  store a write the log had not, and leave its unique value taken.
+- Repositories written by an earlier version open as before; damage already in
+  them is not repaired (create the index again).
+- Unsupported: opening a repository with a build from before this change after
+  this one has written to it, and then with this one again. As before,
+  pre-release versions have no in-place upgrade or downgrade.
+
 ### Writes not yet moved into the table store
 - Fixed: an online export failed with an I/O error, and a replica seed or the
   catalogue check could fail, when several rows were committed just before it.
@@ -88,6 +143,14 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   or dropped and a new table took its name, a late write of the old table could
   appear in the new one.
 - A table rename copies rows only after the write-ahead log is on disk.
+- Fixed: a read of the state at a point in time, made right after a
+  transaction, could return the state before it, or fail with "no committed
+  version" on a new table.
+- Fixed: after a restart, transactions still in the write-ahead log were given
+  the time of the restart, so a read of the state at an earlier time missed
+  them, and history kept by age was kept too long.
+- Fixed, for programs that embed the engine and call its history collection: a
+  repeated read could return the value before the last commit.
 
 ### A new directory survives a power loss
 - On Linux a folder that had just been created (the data directory, a database
@@ -155,6 +218,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and verifies what survives. Until now the crash tests only killed the process,
   which cannot show a missing fsync. What it does not cover is listed in
   `docs/guide-docs/KNOWN_LIMITATIONS.md`.
+
+### Idle write threads
+- Changed: each store that had written kept its own write thread until it was
+  closed, about two per table, so a database with 1000 tables held about 2000
+  threads, almost all asleep. A write thread now ends after 10 s without a write
+  and the next write starts a new one. A store that could not start its thread
+  refused writes until it was reopened; the next write now tries again.
 
 ### Stop during the start
 - Fixed: a stop (`docker stop`, SIGTERM) that came while the server was starting

@@ -27,6 +27,8 @@ mod admitted_ops;
 pub(crate) mod backfill_record_scan;
 #[path = "table_manager/admission/domain/barrier/identity_migration.rs"]
 mod identity_migration;
+#[path = "table_manager/admission/domain/index_admission/open_time_rebuild.rs"]
+mod open_time_rebuild;
 #[path = "table_manager/admission/views/read_only_views.rs"]
 mod read_only_views;
 #[path = "table_manager/admission/domain/barrier/write_domain_barrier.rs"]
@@ -503,6 +505,10 @@ pub struct TableManager {
     /// postings written by a crashed OLD binary are not silently missing
     /// from the v2 index.
     pub(crate) identity_migrated_this_open: Arc<std::sync::atomic::AtomicBool>,
+    /// Index2 ids backfilled by the open itself; set once, by the open.
+    pub(crate) index2_built_this_open: Arc<std::sync::OnceLock<Vec<u32>>>,
+    /// An open built regular or unique indexes from the rows.
+    pub(crate) base_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Bundle wiring the non-tx write path to the SSI commit-write log.
@@ -613,6 +619,8 @@ impl Clone for TableManager {
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::clone(&self.verify_call_count),
             identity_migrated_this_open: Arc::clone(&self.identity_migrated_this_open),
+            index2_built_this_open: Arc::clone(&self.index2_built_this_open),
+            base_needs_refresh: Arc::clone(&self.base_needs_refresh),
         }
     }
 }
@@ -788,6 +796,8 @@ impl TableManager {
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            index2_built_this_open: Arc::default(),
+            base_needs_refresh: Arc::default(),
         }
     }
 }

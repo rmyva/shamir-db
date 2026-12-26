@@ -4,6 +4,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwapOption;
 use scc::TreeIndex;
 use shamir_collections::THasher;
+use shamir_storage::types::Store;
 use shamir_wal::WalEntryV2;
 use tokio::sync::{Mutex, Notify};
 
@@ -143,6 +144,14 @@ pub struct Drainer {
     /// must still replay. Retained only above the contiguous durable watermark.
     posting_applied: scc::HashMap<(u64, bytes::Bytes), u64, THasher>,
     counter_applied: scc::HashMap<(u64, u64), (), THasher>,
+    /// `(commit_version, table_token)` of the index undo records written and
+    /// not yet dropped, with the store each one is in.
+    index_undo: TreeIndex<(u64, u64), Arc<dyn Store>>,
+    /// Table tokens this process already named as holding undo records.
+    index_undo_tables: scc::HashMap<u64, (), THasher>,
+    /// `(commit_version, table_token)` of published commits whose own index
+    /// write failed. Their replay takes the table's write barrier.
+    index_unwritten: scc::HashMap<(u64, u64), (), THasher>,
     // Sanctioned async mutex: bounded contention between the background pass
     // and explicit drains; the guard must span awaited replay/history I/O.
     // Lock order: replay -> per-table drain/marker locks. No callee re-enters
@@ -196,6 +205,9 @@ impl Drainer {
             pending_unsafe: TreeIndex::new(),
             index_applied: scc::HashMap::with_hasher(THasher::default()),
             posting_applied: scc::HashMap::with_hasher(THasher::default()),
+            index_undo: TreeIndex::new(),
+            index_undo_tables: scc::HashMap::with_hasher(THasher::default()),
+            index_unwritten: scc::HashMap::with_hasher(THasher::default()),
             counter_applied: scc::HashMap::with_hasher(THasher::default()),
             replaying: Arc::clone(&replaying_cell),
             pause: DrainPauseState::new(Arc::clone(&replaying_cell)),

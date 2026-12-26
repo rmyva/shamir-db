@@ -5,7 +5,8 @@
 
 use super::worker::{join_off_the_runtime, submit, WriteJob};
 use crate::error::DbResult;
-use tokio::sync::oneshot;
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot};
 
 fn tjob(reply: oneshot::Sender<DbResult<()>>) -> WriteJob {
     WriteJob::Transact {
@@ -15,19 +16,19 @@ fn tjob(reply: oneshot::Sender<DbResult<()>>) -> WriteJob {
 }
 
 pub async fn submit_closed() -> DbResult<()> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::channel(1);
     drop(rx);
-    submit(&tx, tjob).await
+    submit(&tx, || {}, tjob).await
 }
 
 pub async fn submit_dropped_reply() -> DbResult<()> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let (tx, mut rx) = mpsc::channel(1);
     let worker = std::thread::spawn(move || {
-        if let Ok(WriteJob::Transact { reply, .. }) = rx.recv() {
+        if let Some(WriteJob::Transact { reply, .. }) = rx.blocking_recv() {
             drop(reply);
         }
     });
-    let result = submit(&tx, tjob).await;
+    let result = submit(&tx, || {}, tjob).await;
     drop(tx);
     let _ = worker.join();
     result
@@ -60,22 +61,62 @@ pub(crate) fn notify_submit_full_for_tests() {
 pub async fn submit_full_queue_pends_until_released(
     release_rx: oneshot::Receiver<()>,
 ) -> DbResult<()> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob>(1);
-    tx.send(tjob(oneshot::channel().0)).ok();
+    let (tx, mut rx) = mpsc::channel::<WriteJob>(1);
+    tx.try_send(tjob(oneshot::channel().0)).ok();
     let worker = std::thread::spawn(move || {
         if release_rx.blocking_recv().is_err() {
             return;
         }
-        while let Ok(job) = rx.recv() {
+        while let Some(job) = rx.blocking_recv() {
             if let WriteJob::Transact { reply, .. } = job {
                 let _ = reply.send(Ok(()));
             }
         }
     });
-    let result = submit(&tx, tjob).await;
+    let result = submit(&tx, || {}, tjob).await;
     drop(tx);
     let _ = worker.join();
     result
+}
+
+/// Queue of one slot, three submitters polled in the order a, b, c, where c
+/// arrives after a slot has just been freed: the order the jobs reach the
+/// consumer in.
+pub async fn admission_order_of_a_full_queue() -> Vec<usize> {
+    let (tx, mut rx) = mpsc::channel::<WriteJob>(1);
+    tx.try_send(tjob(oneshot::channel().0)).ok();
+    let tagged = |tag: usize| {
+        move |reply| WriteJob::Insert {
+            value: Bytes::from(vec![tag as u8]),
+            reply,
+        }
+    };
+    let mut a = Box::pin(submit::<crate::types::RecordKey>(&tx, || {}, tagged(1)));
+    let mut b = Box::pin(submit::<crate::types::RecordKey>(&tx, || {}, tagged(2)));
+    let mut c = Box::pin(submit::<crate::types::RecordKey>(&tx, || {}, tagged(3)));
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    // Frees the only slot; `c` must not take it ahead of `a` and `b`.
+    assert!(rx.recv().await.is_some());
+    assert!(futures::poll!(&mut c).is_pending());
+
+    let mut order = Vec::new();
+    // Kept alive: a dropped reply would finish a submitter we still poll.
+    let mut replies = Vec::new();
+    for _ in 0..3 {
+        // Newest first, so only the queue order decides.
+        let _ = futures::poll!(&mut c);
+        let _ = futures::poll!(&mut b);
+        let _ = futures::poll!(&mut a);
+        match rx.try_recv() {
+            Ok(WriteJob::Insert { value, reply, .. }) => {
+                order.push(usize::from(value[0]));
+                replies.push(reply);
+            }
+            _ => break,
+        }
+    }
+    order
 }
 
 /// Joining a busy worker thread on the only runtime worker: the joined thread

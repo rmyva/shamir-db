@@ -21,6 +21,9 @@ const ALL: &[MetaKey] = &[
     MetaKey::RepoIdentity,
     MetaKey::ReplicationSources,
     MetaKey::ReplicationTrust,
+    MetaKey::IndexUndoFloor,
+    MetaKey::IndexRepairedThrough,
+    MetaKey::IndexNeedsRefresh,
 ];
 
 #[test]

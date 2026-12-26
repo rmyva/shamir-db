@@ -26,6 +26,9 @@ fjall  = ["dep:fjall"]
 test-util = []
 
 [dependencies]
+# Start and end of the write thread (worker.rs).
+parking_lot = "0.13"
+
 # Foundation
 shamir-types       = { path = "../../foundation/shamir-types" }
 shamir-collections = { path = "../../foundation/shamir-collections" }

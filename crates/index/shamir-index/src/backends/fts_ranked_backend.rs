@@ -543,6 +543,8 @@ impl IndexBackend for FtsRankedBackend {
     }
 
     async fn rebuild(&self, source: Arc<dyn Store>) -> Result<(), IndexError> {
+        // A rebuild replaces the statistics, it does not add to them.
+        self.stats.reset();
         let batch_size = 1000usize;
         let mut stream = source.iter_stream(batch_size);
         while let Some(batch_res) = stream.next().await {

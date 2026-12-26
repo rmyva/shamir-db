@@ -12,6 +12,7 @@ use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::pipeline::admission::lease::CommitAdmissionLease;
 use crate::tx::commit_phases::{
     apply_data_phase, apply_vector_delta_phase, materialize_async_tail, promote_vectors,
+    record_index_undo_ahead,
 };
 use crate::tx::finalize::finalize_sync_post_publish;
 use crate::tx::materialize::materialize;
@@ -98,7 +99,6 @@ pub(super) async fn commit_tx_inner_legacy_async(
     // `tx.async_prefix_failed` → the ack-path reports `Deferred` (NOT a
     // silent `Complete`) so the client can detect the missing durable echo.
     apply_vector_delta_phase(&mut tx, repo, commit_version).await;
-    let delta_deferred = tx.async_prefix_failed;
 
     // Crash seam (test-only): fires BEFORE publish, mirroring the sync
     // path's `phase5d_delta` seam in `materialize.rs` — the durable delta
@@ -108,6 +108,9 @@ pub(super) async fn commit_tx_inner_legacy_async(
     // the pre-publish delta-append and publish still leaves the chunk
     // durable for `restore_on_open::replay_delta` to pick up.
     maybe_crash("phase5d_delta_async", repo).await;
+
+    record_index_undo_ahead(&mut tx, repo, commit_version).await;
+    let delta_deferred = tx.async_prefix_failed;
 
     // The SSI footprint was recorded immediately after WAL acceptance,
     // before any cancellable materialization. Both normal publish and orphan

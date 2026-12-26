@@ -112,7 +112,18 @@ async fn run() -> Result<(), String> {
     let mut first_absent = None;
     let (mut survived, mut lost) = (Vec::new(), Vec::new());
     for (&id, &buffered) in &ledger.ops {
-        known.insert(Plan::new(seed, id).key);
+        let plan = Plan::new(seed, id);
+        known.insert(plan.key.clone());
+        if ledger.reused.contains(&id) {
+            let row = tables[TABLES[0]].get(&plan.key);
+            if !row.is_some_and(|r| r.tag == plan.tag && r.pad == plan.pad) {
+                return Err(format!("key {} written again is lost: {row:?}", plan.key));
+            }
+            if tables[TABLES[1]].contains_key(&plan.key) {
+                return Err(format!("operation {id} came back after it was lost"));
+            }
+            continue;
+        }
         let present = presence(seed, id, &tables)?;
         if ledger.acked.contains(&id) {
             if !present {
@@ -150,6 +161,25 @@ async fn run() -> Result<(), String> {
         if store.write(MAIN_REPO, &duplicate, false).await.is_ok() {
             return Err(format!("orders_key accepts {} twice", duplicate.key));
         }
+    }
+
+    // The unique key of a lost write is free.
+    let again = lost
+        .iter()
+        .chain(&ledger.lost)
+        .filter(|id| !ledger.reused.contains(*id))
+        .map(|&id| (id, Plan::new(seed, id)))
+        .find(|(_, plan)| plan.tables.contains(&TABLES[0]));
+    if let Some((id, plan)) = again {
+        let plan = Plan {
+            tables: &TABLES[..1],
+            ..plan
+        };
+        store
+            .write(MAIN_REPO, &plan, true)
+            .await
+            .map_err(|e| format!("lost key {} is still taken: {e}", plan.key))?;
+        LedgerWriter::open(&ledger_path)?.line(&format!("reused {id}"))?;
     }
 
     // New writes, synced: they also make what recovery restored durable.

@@ -12,7 +12,7 @@ use crate::mvcc_store::tests::gc::helpers::{make_gate, make_mvcc};
 use crate::mvcc_store::tests::gc::test_stores::make_failing_history_mvcc;
 use crate::mvcc_store::MvccStore;
 use crate::repo_tx_gate::RepoTxGate;
-use shamir_storage::types::RecordKey;
+use shamir_storage::types::{KvOp, RecordKey};
 
 /// Basic: write N versions with distinct timestamps, query returns correct max version.
 #[tokio::test]
@@ -301,4 +301,68 @@ async fn ts_index_concurrent_safe() {
     // The max version returned should be that total (monotonic allocation).
     let total = (num_writers * writes_per_writer) as u64;
     assert_eq!(result, Some(total));
+}
+
+/// A commit counts at its commit time before the drain has moved it into the
+/// history, and at the same time after.
+#[tokio::test]
+async fn a_commit_not_yet_drained_is_found_by_its_time() {
+    let gate = make_gate();
+    let mvcc = MvccStore::new(Arc::new(InMemoryStore::new()), gate.clone());
+    let commit = |now: u64| {
+        mvcc.set_test_now(now);
+        let version = gate.assign_next_version();
+        let ops = vec![KvOp::Set(
+            Bytes::from_static(b"k").into(),
+            Bytes::from(now.to_string()),
+        )];
+        mvcc.apply_committed_visible(&ops, version);
+        gate.publish_committed_max(version);
+        (version, ops)
+    };
+    let (first, first_ops) = commit(1000);
+    let (second, second_ops) = commit(2000);
+    mvcc.set_test_now(9000);
+
+    for (version, ops) in [(first, first_ops), (second, second_ops)] {
+        for (ts, expected) in [(999, None), (1999, Some(first)), (2000, Some(second))] {
+            assert_eq!(mvcc.version_at_or_before_ts(ts).await.unwrap(), expected);
+        }
+        mvcc.write_committed_to_history(&ops, version)
+            .await
+            .unwrap();
+        mvcc.gc_overlay_to(version);
+    }
+    assert_eq!(
+        mvcc.version_at_or_before_ts(2000).await.unwrap(),
+        Some(second)
+    );
+}
+
+/// The entry in the WAL carries a slightly earlier time than the one stored.
+#[tokio::test]
+async fn a_replay_keeps_the_stored_time_and_uses_its_own_without_one() {
+    let mvcc = make_mvcc();
+    let ops = vec![KvOp::Set(
+        Bytes::from_static(b"k").into(),
+        Bytes::from_static(b"v"),
+    )];
+    mvcc.set_test_now(2000);
+    mvcc.write_committed_to_history(&ops, 1).await.unwrap();
+    mvcc.set_test_now(9000);
+    for (version, header) in [(1, 1990), (2, 3000)] {
+        mvcc.write_replayed_to_history(&ops, version, Some(header))
+            .await
+            .unwrap();
+    }
+
+    for (ts, expected) in [
+        (1999, None),
+        (2000, Some(1)),
+        (2999, Some(1)),
+        (3000, Some(2)),
+    ] {
+        assert_eq!(mvcc.version_at_or_before_ts_scan(ts).await, expected);
+    }
+    assert_eq!(mvcc.pending_ts_len(), 0);
 }

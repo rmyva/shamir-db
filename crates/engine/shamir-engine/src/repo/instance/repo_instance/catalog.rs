@@ -7,6 +7,7 @@ use super::RepoInstance;
 use crate::meta::repo_identity::RepoIdentity;
 use crate::repo::changelog_store::write_domain::RepoWritePermit;
 use crate::table::{TableConfig, TableManager, TableRegistration};
+use shamir_engine_repo::index_undo::settle_index_undo;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::Repo;
 use shamir_types::types::record_id::RecordId;
@@ -699,6 +700,12 @@ impl RepoInstance {
         //    by the background drainer) would be missed by the store copy.
         //    Idempotent: if the overlay is already drained (all entries are
         //    in history), this is a no-op.
+        // The WAL goes to disk first: the copy must not hold durably a row or an
+        // index entry whose frame a power cut can still take. With every
+        // commit durable the source's undo records are spent, and the copy
+        // must carry none: an open would not look for them under the new name.
+        self.core.sync_wal().await?;
+        settle_index_undo(freeze.source().info_store(), &|_| false).await?;
         // Clone the Arc out: `get_sync`'s entry guard holds the bucket lock,
         // and the drainer's `iter_sync` over this map parks its thread on it,
         // so holding it across the awaits below wedges a current-thread

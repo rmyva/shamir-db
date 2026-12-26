@@ -9,7 +9,7 @@ use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-use shamir_wal::{WalDurability, WalEntryV2, WalOpV2};
+use shamir_wal::{WalDurability, WalEntryV2, WalEventHeader, WalOpV2};
 use tokio::sync::Notify;
 
 use crate::db_instance::db_instance::DbInstance;
@@ -137,6 +137,31 @@ async fn recovery_skips_a_replaced_tables_ops_and_keeps_untagged_entries() {
         new.get(untagged).await.unwrap(),
         InnerValue::Str("name only".into())
     );
+}
+
+/// A read as of a time after a restart depends on it.
+#[tokio::test]
+async fn a_replayed_commit_keeps_its_commit_time() {
+    let repo = repo_with_table();
+    let table = repo.get_table("t").await.unwrap();
+    let incarnation = repo.table_config("t").unwrap().store_id;
+    let entry = put_entry(&repo, 1, RecordId([4; 16]), "row", incarnation).with_event_header(
+        WalEventHeader {
+            repo: "test".into(),
+            actor: Default::default(),
+            tx_id: 1,
+            timestamp_ns: 5_000_000_000,
+            table_names: Vec::new(),
+            extra_changes: Vec::new(),
+        },
+    );
+    crate::tx::replay_v2_entry(&entry, &repo.core)
+        .await
+        .unwrap();
+
+    let mvcc = table.mvcc_store().unwrap();
+    assert_eq!(mvcc.version_at_or_before_ts(4_999).await.unwrap(), None);
+    assert_eq!(mvcc.version_at_or_before_ts(5_000).await.unwrap(), Some(1));
 }
 
 #[tokio::test]

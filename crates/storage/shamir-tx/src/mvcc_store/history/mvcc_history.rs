@@ -16,6 +16,7 @@ use super::super::{ts_key, MvccStore, RecordCell};
 use super::mvcc_gc::{commit_time_value, decode_commit_time};
 use super::version_entry::{StreamingGroupByState, VersionEntry};
 use crate::version_codec::{decode_version_key, encode_version_key};
+use crate::SnapshotGuard;
 
 /// Entries asked per trip when looking for the newest version of a key.
 const NEWEST_SEEK_BATCH: usize = 4;
@@ -87,13 +88,23 @@ impl MvccStore {
     /// rebuild. The first lookup scans history once; each rebuild and lookup
     /// costs O(N) and O(log N + K), respectively. Rebuild failures are returned.
     ///
+    /// A version not yet in `history` counts by its pending commit time.
+    ///
     /// Read-only; no cell mutation. A version without a recorded timestamp is
     /// invisible, consistent with `vacuum_key` treating unknown-age versions conservatively.
     pub async fn version_at_or_before_ts(&self, ts_millis: u64) -> DbResult<Option<u64>> {
+        // Before the index: a stamp is dropped only once the index has it.
+        let mut pending: Option<u64> = None;
+        self.pending_ts.iter_sync(|&version, &ts| {
+            if ts <= ts_millis {
+                pending = pending.max(Some(version));
+            }
+            true
+        });
         if !self.ts_index_ready.load(Ordering::Acquire) {
             self.ts_index_rebuild().await?;
         }
-        Ok(self.ts_index_query(ts_millis))
+        Ok(self.ts_index_query(ts_millis).max(pending))
     }
     /// Legacy O(total) scan fallback — kept for reference and as a test oracle.
     /// Not used on the production hot path (replaced by ts_index_query).
@@ -426,6 +437,31 @@ impl MvccStore {
         Ok(())
     }
 
+    /// [`write_committed_to_history`](Self::write_committed_to_history) for a
+    /// commit taken from the WAL, which knows when it was made. A time already
+    /// stored stays: the entry carries a slightly earlier one.
+    pub async fn write_replayed_to_history(
+        &self,
+        ops: &[KvOp],
+        commit_version: u64,
+        committed_at_ms: Option<u64>,
+    ) -> DbResult<()> {
+        let stored = match self.history.get(ts_key(commit_version).into()).await {
+            Ok(value) => decode_commit_time(&value),
+            Err(DbError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        // A stamp of this process, if there is one, stays.
+        let stamped = stored
+            .or(committed_at_ms)
+            .is_some_and(|ts| self.pending_ts.insert_sync(commit_version, ts).is_ok());
+        let written = self.write_committed_to_history(ops, commit_version).await;
+        if stamped {
+            self.pending_ts.remove_sync(&commit_version);
+        }
+        written
+    }
+
     /// cancel-safe: NO — applies a batch of `KvOp` via multi-step sequences
     /// (history transact, version_cache updates). One durable write (history
     /// transact). Cancellation mid-batch leaves some phases applied, others
@@ -628,21 +664,21 @@ impl MvccStore {
     /// round 4 as part of the layout budget alongside the publication-bounded
     /// `seek_latest_published` scan.)
     ///
-    /// `at_version` is the explicit version floor (usually `gate.last_committed()` for
-    /// the current-stream variants).
+    /// `pin` holds the version floor of the scan (`gate.last_committed()` for
+    /// the current-stream variants); it lives as long as the stream, so GC
+    /// keeps every version visible at the floor.
     /// `include_tombstones` selects which of the two semantics
     /// `StreamingGroupByState`'s flush points apply — see
     /// `version_entry.rs`'s `flush_group`/`drain_overlay`.
     pub(crate) fn snapshot_stream_impl(
         &self,
         batch: usize,
-        at_version: u64,
+        pin: SnapshotGuard,
         include_tombstones: bool,
         bounds: crate::mvcc_store::history::version_entry::ChunkBounds,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
         let history = Arc::clone(&self.history);
-        // R3: capture committed floor at stream-open time (explicit parameter).
-        let floor = at_version;
+        let floor = pin.version();
         // P1b: materialise the overlay's per-key winner ≤ floor at open. The
         // overlay is the SMALL side of the merge (bounded window), so loading
         // it into a map and merging during the history group-by is cheap.
@@ -715,6 +751,8 @@ impl MvccStore {
                 bounds,
             },
             move |state| {
+                // The closure owns the pin: it goes with the stream.
+                let _pinned = &pin;
                 // FnMut: clone per call, then move the clone into the future.
                 let history_start = history_start.clone();
                 let history_end = history_end.clone();

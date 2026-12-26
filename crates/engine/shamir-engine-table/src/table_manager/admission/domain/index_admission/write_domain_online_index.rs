@@ -56,6 +56,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
 
         // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
         // holding `ddl_admission` (via the barrier above) — see
@@ -302,6 +303,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
 
         // P-1060: test seam - pause after barrier acquisition, before final residual drain.
         // At this point: Building is STILL on disk (the flip is the last step),
@@ -369,6 +371,7 @@ impl TableManager {
         let at_pin = mvcc.get_at_many(&keys, pin).await?;
         let at_now = self.get_many(ids).await?; // TableManager::get_many, already
                                                 // decodes to InnerValue (table_manager_crud.rs:607)
+        self.write_domain.sync_wal().await?;
 
         let mut deltas = Vec::with_capacity(ids.len());
         for i in 0..ids.len() {

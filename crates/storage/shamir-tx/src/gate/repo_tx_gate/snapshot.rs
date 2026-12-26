@@ -125,6 +125,25 @@ impl<'a> Drop for OpeningBarrier<'a> {
     }
 }
 
+/// Insert or bump the refcount of `version`; the bucket lock is held across the
+/// tree update (see `bump_refcount`).
+fn register(
+    snapshots: &scc::HashMap<u64, u64, THasher>,
+    versions: &scc::TreeIndex<u64, ()>,
+    version: u64,
+) {
+    match snapshots.entry_sync(version) {
+        scc::hash_map::Entry::Occupied(mut e) => {
+            *e.get_mut() = e.get().saturating_add(1);
+        }
+        scc::hash_map::Entry::Vacant(e) => {
+            let occ = e.insert_entry(1u64);
+            let _ = versions.insert_sync(version, ());
+            drop(occ);
+        }
+    }
+}
+
 /// Result of waiting for the contiguous visibility prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisibleOutcome {
@@ -193,6 +212,36 @@ impl RepoTxGate {
             drop_hook: None,
             serializable_count: None,
         }
+    }
+
+    /// Pin the floor of a scan for as long as the returned guard lives.
+    /// `floor` is evaluated under the opening barrier, so no version visible
+    /// at it can be reclaimed between its read and the registration.
+    pub(crate) fn pin_scan(&self, floor: impl FnOnce() -> u64) -> SnapshotGuard {
+        let _barrier = OpeningBarrier::new(&self.scan_floors_opening);
+        let floor = floor();
+        register(&self.scan_floors, &self.scan_floor_versions, floor);
+        SnapshotGuard {
+            registered: vec![floor],
+            snapshots: Arc::clone(&self.scan_floors),
+            versions: Arc::clone(&self.scan_floor_versions),
+            #[cfg(test)]
+            drop_hook: None,
+            serializable_count: None,
+        }
+    }
+
+    /// The oldest floor of a running scan: `u64::MAX` without one, `0` while
+    /// one is being opened.
+    pub(crate) fn scan_floor(&self) -> u64 {
+        if self.scan_floors_opening.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let guard = scc::Guard::new();
+        self.scan_floor_versions
+            .range(0u64.., &guard)
+            .next()
+            .map_or(u64::MAX, |(v, _)| *v)
     }
 
     /// Like [`open_snapshot`](Self::open_snapshot) but also increments
@@ -308,21 +357,7 @@ impl RepoTxGate {
     /// map+tree mutations atomic per version and closes the drop/open
     /// handoff race.
     async fn bump_refcount(&self, version: u64) {
-        match self.active_snapshots.entry_sync(version) {
-            scc::hash_map::Entry::Occupied(mut e) => {
-                *e.get_mut() = e.get().saturating_add(1);
-            }
-            scc::hash_map::Entry::Vacant(e) => {
-                // LOCK ORDER: hold the newly-inserted entry's bucket lock
-                // (via `occ`) across the tree-index insert for the same
-                // version; the tree is NEVER touched for a version whose
-                // map entry is not currently locked — map+tree mutations
-                // are atomic per version, closing the drop/open handoff race.
-                let occ = e.insert_entry(1u64);
-                let _ = self.snapshot_versions.insert_sync(version, ());
-                drop(occ);
-            }
-        }
+        register(&self.active_snapshots, &self.snapshot_versions, version);
     }
 
     /// Test-only: install a callback at the actual last-ref drop interlock.
@@ -340,7 +375,7 @@ impl RepoTxGate {
         self.snapshot_versions.contains(&v)
     }
 
-    /// Minimum GC floor: `min(active snapshots U {completion watermark})`.
+    /// Minimum GC floor: `min(active snapshots U scan floors U {watermark})`.
     /// The contiguous completion watermark W is an always-live snapshot, even
     /// when no snapshots are registered or all explicit pins are above W.
     /// `last_committed` is eager and non-contiguous: pruning to it could lose
@@ -362,19 +397,23 @@ impl RepoTxGate {
     /// appears in `active_snapshots` and `min_alive()` returns the true
     /// minimum — GC resumes normally.
     pub fn min_alive(&self) -> u64 {
-        // Fast path: no in-flight openers. This is the overwhelmingly common
-        // case, so we check it FIRST to avoid the active_snapshots scan when
-        // there is no contention.
-        if self.active_snapshots_opening.load(Ordering::Acquire) > 0 {
+        // The watermark is read BEFORE the barriers: an opener not seen below
+        // reads its floor later, so that floor is not below this one.
+        let mut min = self.completion().watermark();
+        if self.active_snapshots_opening.load(Ordering::Acquire) > 0
+            || self.scan_floors_opening.load(Ordering::Acquire) > 0
+        {
             return 0;
         }
-        let mut min = self.completion().watermark();
         // Bounded lookup: first key of the ordered distinct-version index is
         // the minimum pinned snapshot — no full-map iteration.
         let guard = scc::Guard::new();
         if let Some((k, _)) = self.snapshot_versions.range(0u64.., &guard).next() {
             #[cfg(test)]
             MIN_ALIVE_PROBE.with(|probe| probe.set(probe.get() + 1));
+            min = min.min(*k);
+        }
+        if let Some((k, _)) = self.scan_floor_versions.range(0u64.., &guard).next() {
             min = min.min(*k);
         }
         min

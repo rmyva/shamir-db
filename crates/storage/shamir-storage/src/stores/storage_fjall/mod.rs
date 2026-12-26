@@ -16,8 +16,12 @@ use repo::exec_atomic_commit;
 mod owner_decision_tests;
 
 #[cfg(test)]
-#[path = "../../tests/stores/storage_fjall_tests/write_worker_seam.rs"]
+#[path = "../../tests/stores/storage_fjall_tests/write_thread/write_worker_seam.rs"]
 pub(crate) mod write_worker_test_seam;
 
 #[cfg(test)]
 pub(crate) mod atomic_batch_test_seam;
+
+#[cfg(test)]
+#[path = "../../tests/stores/storage_fjall_tests/write_thread/idle_tests.rs"]
+mod idle_tests;

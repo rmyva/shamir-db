@@ -202,6 +202,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
         // holding `ddl_admission` (via the barrier above) — see
         // `TableManager::any_index_exists`'s doc and `create_index_v2`'s
@@ -459,6 +460,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         self.sorted_indexes
             .drop_index(
                 name_interned.id(),

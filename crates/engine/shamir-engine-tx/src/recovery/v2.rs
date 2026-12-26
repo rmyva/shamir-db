@@ -431,6 +431,14 @@ async fn replay_v2_op_admitted_inner(
 ///    the inflight pre-scan in step 1 would find nothing, so the durable
 ///    marker must now carry the recovered max or the floor would rewind.
 pub async fn recover_inflight_v2(repo: &RepoCore, permit: &RepoWritePermit) -> DbResult<usize> {
+    Ok(recover_inflight_v2_entries(repo, permit).await?.len())
+}
+
+/// [`recover_inflight_v2`], handing the replayed entries to the open.
+pub async fn recover_inflight_v2_entries(
+    repo: &RepoCore,
+    permit: &RepoWritePermit,
+) -> DbResult<Vec<WalEntryV2>> {
     repo.write_domain().debug_check_permit(permit);
     // Step 1: build the gate before replay so its version floor is seeded
     // from the inflight commit_versions while the markers still exist.
@@ -444,7 +452,9 @@ pub async fn recover_inflight_v2(repo: &RepoCore, permit: &RepoWritePermit) -> D
     if !entries.is_empty() {
         repo.sync_wal().await?;
     }
-    let count = Box::pin(recover_entries(
+    // Index changes of commits with no frame go first; replay comes on top.
+    let vectors = Box::pin(repo.undo_unlogged_index_writes(&entries)).await?;
+    Box::pin(recover_entries(
         repo,
         permit,
         &entries,
@@ -453,6 +463,7 @@ pub async fn recover_inflight_v2(repo: &RepoCore, permit: &RepoWritePermit) -> D
         None,
     ))
     .await?;
+    Box::pin(repo.repair_lost_vectors(permit, vectors)).await?;
 
     // PR8 completed_reseed chunk 2: cold-start history-epoch bump. An Armed
     // lifecycle record with no later Clean certificate means the previous
@@ -461,7 +472,7 @@ pub async fn recover_inflight_v2(repo: &RepoCore, permit: &RepoWritePermit) -> D
     // obligation survives a config change to `durable`). A failed
     // bump/flush propagates and blocks admission.
     Box::pin(repo.note_unclean_open_bump(permit)).await?;
-    Ok(count)
+    Ok(entries)
 }
 
 /// Replay the facade's validated entries on an exclusively opened offline copy.
@@ -481,6 +492,7 @@ pub async fn recover_inflight_v2_strict(
     })?;
     check_gate_version(gate, v_star)?;
     entries.sort_by_key(|entry| entry.commit_version);
+    let vectors = Box::pin(repo.undo_lost_index_writes(&|version| version > v_star)).await?;
     let count = Box::pin(recover_entries(
         repo,
         permit,
@@ -490,6 +502,8 @@ pub async fn recover_inflight_v2_strict(
         Some(v_star),
     ))
     .await?;
+    Box::pin(repo.repair_lost_vectors(permit, vectors)).await?;
+    Box::pin(repo.repair_replayed_index_state(permit, &entries)).await?;
     check_gate_version(gate, v_star)?;
     Ok(count)
 }
@@ -945,7 +959,8 @@ async fn seed_version_cache_for_entry(
                     entry.txn_id
                 )))
             } else {
-                mvcc.write_committed_to_history(&ops, v).await
+                mvcc.write_replayed_to_history(&ops, v, entry.committed_at_ms())
+                    .await
             };
 
             if let Err(e) = write_result {

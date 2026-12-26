@@ -1,6 +1,6 @@
 //! `FjallStore` — one keyspace behind the `Store` trait.
 use super::persist::persist_sync_all;
-use super::worker::{submit, WriteJob, WriteWorker};
+use super::worker::{submit, WorkerSettings, WriteJob, WriteWorker};
 use crate::error::{DbError, DbResult};
 use crate::types::{KvOp, RecordKey, Store};
 use async_stream::stream;
@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use fjall::{Database, Keyspace};
 use futures::stream::Stream;
-use std::io;
 use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,48 +20,16 @@ pub struct FjallStore {
     /// to a per-database WAL, not per-keyspace, so durability is
     /// the database's concern.
     pub(super) db: Arc<Database>,
-    /// Dedicated write thread (task #536), spawned LAZILY on first
-    /// `insert`/`transact` submission — not eagerly in `store_get`. Point-
-    /// writes with NO embedded read — `insert`, `transact` — are submitted
-    /// here and executed one at a time in channel admission order. Concurrent
-    /// invocation order and ordering across handles or routes are not guaranteed.
-    /// Await preceding operations when ordering matters. `set`/`remove`
-    /// stay on `spawn_blocking` (their embedded `contains_key` read measured
-    /// a net regression when routed through the worker); reads stay on
-    /// `spawn_blocking` too. See the worker's module comment for the
-    /// measured reasoning behind the split.
+    /// Write queue (task #536), created on first `insert`/`transact`. Those
+    /// two have NO embedded read and run on the queue's thread one at a time
+    /// in channel admission order. Concurrent invocation order and ordering
+    /// across handles or routes are not guaranteed. `set`/`remove` and reads
+    /// stay on `spawn_blocking`: see the worker's module comment.
     ///
-    /// Lazy spawn matters: `store_get` is called per-store, including for
-    /// stores that never issue `insert`/`transact` (e.g. the engine's
-    /// `__tx__` marker store, fetched fresh on every transaction commit via
-    /// `RepoInstance::tx_info_store` — only `set`/`get`/`flush` traffic).
-    /// Eagerly spawning a worker thread in `store_get` would spin up and
-    /// then immediately tear down an OS thread on every commit for zero
-    /// work — a real regression on the commit hot path an `@fl` review
-    /// caught (the bench couldn't see it: it constructs each store once).
-    /// `OnceLock` makes the spawn a one-time cost per store instance, paid
-    /// only by callers that actually submit a job.
-    pub(super) worker: std::sync::OnceLock<Result<WriteWorker, Arc<io::Error>>>,
-    #[cfg(test)]
-    pub(super) spawn_worker: Option<Box<WorkerSpawn>>,
-}
-
-#[cfg(test)]
-type WorkerSpawn = dyn Fn(Keyspace, Arc<Database>) -> io::Result<WriteWorker> + Send + Sync;
-
-#[derive(Debug)]
-struct WorkerStartError(Arc<io::Error>);
-
-impl std::fmt::Display for WorkerStartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for WorkerStartError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.0.as_ref())
-    }
+    /// The thread starts with a job and ends when idle, so a store that no
+    /// longer writes holds none.
+    pub(super) worker: std::sync::OnceLock<WriteWorker>,
+    pub(super) worker_settings: WorkerSettings,
 }
 
 impl FjallStore {
@@ -79,22 +46,13 @@ impl FjallStore {
             .expect("memtable rotation + flush must succeed");
     }
 
-    /// Lazily spawn (on first call) or return the already-spawned write
-    /// worker for this store. See the `worker` field's doc comment for why
-    /// this must be lazy rather than eager.
-    pub(super) fn worker(&self) -> DbResult<&WriteWorker> {
-        let result = self.worker.get_or_init(|| {
-            #[cfg(test)]
-            if let Some(spawn) = &self.spawn_worker {
-                return spawn(self.keyspace.clone(), self.db.clone()).map_err(Arc::new);
-            }
-            WriteWorker::spawn(self.keyspace.clone(), self.db.clone()).map_err(Arc::new)
-        });
-        result.as_ref().map_err(|error| {
-            DbError::Io(io::Error::new(
-                error.kind(),
-                WorkerStartError(Arc::clone(error)),
-            ))
+    pub(super) fn worker(&self) -> &WriteWorker {
+        self.worker.get_or_init(|| {
+            WriteWorker::new(
+                self.keyspace.clone(),
+                self.db.clone(),
+                self.worker_settings.clone(),
+            )
         })
     }
 }
@@ -104,10 +62,12 @@ impl Store for FjallStore {
     async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
         // No collision probe is made; see exec_insert for the probabilistic
         // uniqueness and overwrite contract.
-        submit(self.worker()?.sender(), |reply| WriteJob::Insert {
-            value,
-            reply,
-        })
+        let worker = self.worker();
+        submit(
+            worker.sender(),
+            || worker.ensure_thread(),
+            |reply| WriteJob::Insert { value, reply },
+        )
         .await
     }
 
@@ -348,10 +308,12 @@ impl Store for FjallStore {
         }
         // This worker orders jobs by channel admission, not against writes
         // through other routes or handles.
-        submit(self.worker()?.sender(), |reply| WriteJob::Transact {
-            ops,
-            reply,
-        })
+        let worker = self.worker();
+        submit(
+            worker.sender(),
+            || worker.ensure_thread(),
+            |reply| WriteJob::Transact { ops, reply },
+        )
         .await
     }
 

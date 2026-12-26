@@ -44,4 +44,29 @@ async fn versions_left_by_transactions_are_removed() {
     HistorySweep::default().run_slice(&repo.core).await;
     assert_eq!(versions.history_of(id.as_bytes()).await.unwrap().len(), 1);
     assert_eq!(table.get(id).await.unwrap(), InnerValue::Int(5));
+    let metrics = repo.core.tx_metrics().snapshot();
+    assert!(metrics.gc_runs >= 1, "{metrics:?}");
+    assert!(metrics.gc_entries_deleted >= 5, "{metrics:?}");
+}
+
+#[tokio::test]
+async fn the_commit_log_does_not_grow_with_the_commits() {
+    let repo = RepoInstance::new(
+        "sweep_log".into(),
+        BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
+        Vec::new(),
+    );
+    repo.add_table_for_test(TableConfig::new("t"));
+    let table = repo.get_table("t").await.unwrap();
+    for value in 0..20 {
+        let (mut tx, _snapshot) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+        table
+            .insert_tx(&InnerValue::Int(value), Some(&mut tx))
+            .await
+            .unwrap();
+        repo.commit_tx(tx).await.unwrap();
+    }
+
+    HistorySweep::default().run_slice(&repo.core).await;
+    assert_eq!(repo.tx_gate().await.unwrap().commit_log_len(), 0);
 }

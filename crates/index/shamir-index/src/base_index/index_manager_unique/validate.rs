@@ -3,6 +3,7 @@ use crate::base_index::index_keys::build_index_key_from_record;
 use crate::base_index::index_manager::IndexManager;
 use crate::model::identity::identity_bytes::{encode_unique_posting_value, INLINE_MAX};
 use crate::write_ops::IndexWriteOp;
+use crate::IndexState;
 use bytes::Bytes;
 use shamir_storage::error::DbResult;
 use shamir_storage::types::KvOp;
@@ -89,6 +90,19 @@ pub(super) async fn fire_post_flag_set_pre_gen_bump_test_hook() {
     }
 }
 
+/// A unique index whose postings cannot be trusted accepts nothing it would
+/// have to check.
+fn refuse_unusable(def: &IndexDefinition) -> DbResult<()> {
+    if def.state == IndexState::Failed {
+        return Err(shamir_storage::error::DbError::Validation(format!(
+            "unique index '{}' is unusable after duplicate values were found: remove the \
+             duplicates, drop the index and create it again",
+            def.name_interned
+        )));
+    }
+    Ok(())
+}
+
 impl IndexManager {
     // ============================================================================
     // UNIQUE INDEXES - Validation (BEFORE write)
@@ -133,6 +147,7 @@ impl IndexManager {
             if let Some((irk, canonical)) =
                 build_index_key_from_record(true, def.name_interned, value, &def.paths)
             {
+                refuse_unusable(def)?;
                 let index_key = irk.to_bytes();
                 if let Some(existing_id) = self
                     .check_unique_key(&index_key, unique_probe(&canonical))
@@ -197,6 +212,7 @@ impl IndexManager {
             if let Some((irk, canonical)) =
                 build_index_key_from_record(true, def.name_interned, value, &def.paths)
             {
+                refuse_unusable(def)?;
                 let index_key = irk.to_bytes();
                 if let Some(existing_id) = self
                     .check_unique_key(&index_key, unique_probe(&canonical))
@@ -259,6 +275,7 @@ impl IndexManager {
 
             // Check the new key (if present).
             if let Some((nk, nc)) = &new_key {
+                refuse_unusable(def)?;
                 let index_key = nk.to_bytes();
                 if let Some(existing_id) =
                     self.check_unique_key(&index_key, unique_probe(nc)).await?
@@ -327,6 +344,7 @@ impl IndexManager {
 
             // Check the new key (if present).
             if let Some((nk, nc)) = &new_key {
+                refuse_unusable(def)?;
                 let index_key = nk.to_bytes();
                 if let Some(existing_id) =
                     self.check_unique_key(&index_key, unique_probe(nc)).await?

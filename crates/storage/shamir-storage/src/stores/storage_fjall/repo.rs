@@ -3,6 +3,7 @@
 use super::atomic_batch_test_seam;
 use super::persist::persist_sync_all;
 use super::store::FjallStore;
+use super::worker::WorkerSettings;
 use crate::commit_window_park_seam;
 use crate::durable_dir::{open_dir_synced, sync_dir};
 use crate::error::{DbError, DbResult};
@@ -17,8 +18,9 @@ use std::sync::Arc;
 use tokio::task;
 
 pub struct FjallRepo {
-    db: Arc<Database>,
+    pub(super) db: Arc<Database>,
     folders: Arc<KeyspaceFolders>,
+    pub(super) worker_settings: WorkerSettings,
 }
 
 /// `<db>/keyspaces` and the keyspaces whose folder entry in it is synced.
@@ -166,6 +168,7 @@ impl FjallRepo {
         Ok(Self {
             db: Arc::new(db),
             folders: Arc::new(folders),
+            worker_settings: WorkerSettings::default(),
         })
     }
 
@@ -197,7 +200,7 @@ impl FjallRepo {
             keyspace,
             db,
             worker: std::sync::OnceLock::new(),
-            spawn_worker: None,
+            worker_settings: self.worker_settings.clone(),
         };
         task::spawn_blocking(move || store_handle.persist_memtables_for_test())
             .await
@@ -223,8 +226,7 @@ impl Repo for FjallRepo {
             keyspace,
             db: self.db.clone(),
             worker: std::sync::OnceLock::new(),
-            #[cfg(test)]
-            spawn_worker: None,
+            worker_settings: self.worker_settings.clone(),
         }))
     }
 
@@ -252,8 +254,7 @@ impl Repo for FjallRepo {
                 keyspace,
                 db: self.db.clone(),
                 worker: std::sync::OnceLock::new(),
-                #[cfg(test)]
-                spawn_worker: None,
+                worker_settings: self.worker_settings.clone(),
             }) as Arc<dyn Store>
         }))
     }

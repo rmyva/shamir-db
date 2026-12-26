@@ -62,6 +62,7 @@ impl TableManager {
                 permit,
             )
             .await;
+        self.write_domain.sync_wal().await?;
         // base_index regular indexes.
         let regular_ids: Vec<u64> = self
             .index_manager_ref()

@@ -957,23 +957,6 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   invisible), torn or reordered sectors, a drive that ignores flushes, the
   network server, `backup`, `restore` and replication, and Windows and macOS.
 
-- **A lost `buffered` commit can leave index changes behind.** Rows reach the
-  table store only after the write-ahead log is on disk, but index entries,
-  vector index changes and the change journal are written at commit, without
-  waiting for it. After a power loss they can describe a write that did not
-  survive:
-  - a lost insert: a query does not return the row, but its unique value can be
-    refused as already taken, and a vector search can still rank its vector;
-  - a lost delete or update: the old row is still there, but an index or vector
-    search by its old value can miss it, and another row can take its unique
-    value;
-  - the change journal can serve an event of the lost write until a later commit
-    with the same version replaces it. A second power loss before that can make
-    the repository refuse to open.
-
-  Creating the affected index again repairs the index, not the journal. Use
-  `synced` where this matters.
-
 ## 10. Repo engines
 
 - **`hybrid` repo engine.** `CREATE REPO

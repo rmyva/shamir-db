@@ -121,3 +121,24 @@ async fn background_drain_waits_for_the_wal_fsync() {
     assert_eq!(drainer.drain_passive_for_test(&repo.core).await.unwrap(), 1);
     assert_eq!(gate.durable_watermark(), gate.last_committed());
 }
+
+#[tokio::test]
+#[serial]
+async fn a_rename_waits_for_the_wal_fsync() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, group) = repo_with_stuck_wal(&dir.path().join("cut")).await;
+    let rid = commit_one(&repo, "b").await;
+    WalSink::wait_file_sync_paused().await;
+    {
+        let rename = repo.rename_table_stores("t", "u");
+        tokio::pin!(rename);
+        tokio::select! {
+            done = &mut rename => panic!("the rename stored rows ahead of the WAL: {done:?}"),
+            _ = group.wait_sync_waiters(2) => {}
+        }
+        WalSink::resume_file_sync();
+        assert!(rename.await.unwrap());
+    }
+    let renamed = repo.get_table("u").await.unwrap();
+    assert!(renamed.get(rid).await.is_ok());
+}

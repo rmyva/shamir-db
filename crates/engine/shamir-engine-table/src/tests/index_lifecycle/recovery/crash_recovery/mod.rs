@@ -1,3 +1,4 @@
+pub(crate) mod open_rebuild_source_tests;
 pub(crate) mod p1060_online_index_crash_recovery_tests;
 pub(crate) mod p1067_ddl_op_id_recovery_tests;
 pub(crate) mod p206_ngram_budget_recovery_tests;

@@ -16,6 +16,18 @@ use crate::base_index::index_record_key::IndexRecordKey;
 use crate::IndexState;
 
 impl IndexManager {
+    /// Keep the definition but trust none of its postings: reads skip it and
+    /// writes of its fields are refused.
+    pub async fn set_unique_index_failed(&self, name_interned: u64) -> DbResult<()> {
+        let Some(mut def) = self.indexes_unique.get_index(name_interned) else {
+            return Ok(());
+        };
+        def.state = IndexState::Failed;
+        self.indexes_unique.add_index(def);
+        self.bump_generation();
+        self.save_index_info_unique().await
+    }
+
     /// Rewrite the postings from `records`, then remove those no record owns.
     ///
     /// The definition is never removed and every owner keeps its posting all

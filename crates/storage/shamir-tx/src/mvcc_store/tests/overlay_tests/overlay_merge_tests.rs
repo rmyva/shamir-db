@@ -428,3 +428,25 @@ async fn snapshot_stream_keeps_the_batch_size_with_rows_in_the_overlay() {
         assert_eq!(keys, ["a", "b", "c", "d", "e", "f"]);
     }
 }
+
+/// The first read of a key without a cell must not make the next one miss the
+/// newer value in the overlay.
+#[tokio::test]
+async fn a_repeated_cold_read_keeps_the_overlay_value() {
+    let gate = make_gate();
+    let mvcc = make_mvcc_with_gate(gate.clone());
+    put_history(&mvcc, b"k", 1, Bytes::from_static(b"old")).await;
+    mvcc.overlay().insert(
+        RecordKey::from(Bytes::from_static(b"k")),
+        5,
+        Bytes::from_static(b"new"),
+    );
+    gate.publish_committed_max(10);
+
+    for _ in 0..2 {
+        assert_eq!(
+            mvcc.get_current_bytes(b"k").await.unwrap(),
+            Some(Bytes::from_static(b"new"))
+        );
+    }
+}

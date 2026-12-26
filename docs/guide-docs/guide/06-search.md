@@ -140,7 +140,8 @@ The FTS index uses the **Okapi BM25** algorithm for ranking:
 * **Doc length normalisation**: shorter documents get a bonus.
 
 The statistics (`doc_count`, `sum_doc_len`) are updated atomically on every
-write. The results are sorted by descending score.
+write. They are counted again from the rows each time the table is opened, so a
+restart does not change the scores. The results are sorted by descending score.
 
 ## 4. Vector index: creation
 
@@ -499,7 +500,9 @@ path:
   in O(dump-size). The data rows are NOT scanned.
   (n=100K, dim=128: load ~3.4 s vs full rebuild ~16.4 s, **4.8× faster**.)
 * **The snapshot is missing or damaged** → `rebuild`: a full O(rows × dim) scan
-  of the data store + re-insert of every vector into a fresh graph.
+  of the last committed version of the table's rows + re-insert of every vector
+  into a fresh graph. Rows that reach the table only while the journal is
+  replayed after a crash are added right after the replay.
 
 Crash safety (V2.4): any damage of the snapshot (truncated chunk → crc mismatch,
 garbage manifest, `hnsw_rs` version mismatch) is routed to warn+rebuild without

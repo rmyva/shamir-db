@@ -47,6 +47,8 @@ pub struct Ledger {
     pub acked: BTreeSet<u64>,
     /// Found absent after a cut; must stay absent.
     pub lost: BTreeSet<u64>,
+    /// Lost operations whose unique key was written again.
+    pub reused: BTreeSet<u64>,
     /// Repositories asked for, and those whose row was acknowledged.
     pub repos: BTreeSet<String>,
     pub repos_acked: BTreeSet<String>,
@@ -78,6 +80,9 @@ impl Ledger {
                 }
                 "lost" => {
                     ledger.lost.insert(id()?);
+                }
+                "reused" => {
+                    ledger.reused.insert(id()?);
                 }
                 "repo" => {
                     ledger.repos.insert(arg.to_string());

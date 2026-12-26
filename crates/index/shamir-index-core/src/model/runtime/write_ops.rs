@@ -127,13 +127,25 @@ pub async fn apply_index_ops_at_commit(
     info_store: &Arc<dyn Store>,
     backends: &[Arc<dyn IndexBackend>],
 ) -> Result<(), IndexError> {
+    apply_index_ops_at_commit_with(ops, info_store, backends, None).await
+}
+
+/// [`apply_index_ops_at_commit`] with one more entry in the same batch: the
+/// commit path's undo record of these postings.
+pub async fn apply_index_ops_at_commit_with(
+    ops: &[IndexWriteOp],
+    info_store: &Arc<dyn Store>,
+    backends: &[Arc<dyn IndexBackend>],
+    record: Option<KvOp>,
+) -> Result<(), IndexError> {
     // Collapse all SetPosting / RemovePosting ops into one ordered
     // `Store::transact` batch. On transactional backends (sled, redb,
     // fjall, persy, nebari, canopy) the batch is one fsync instead of N
     // — exactly mirroring the V2 WAL recovery path's effect when it
     // batch-replays IndexPut/IndexDel. Last-write-wins semantics are
     // preserved by feeding ops in their original order.
-    let mut kv_ops: Vec<KvOp> = Vec::with_capacity(ops.len());
+    let mut kv_ops: Vec<KvOp> = Vec::with_capacity(ops.len() + 1);
+    kv_ops.extend(record);
     let mut in_memory_ops: Vec<IndexWriteOp> = Vec::new();
 
     for op in ops {

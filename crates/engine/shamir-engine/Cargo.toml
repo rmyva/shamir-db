@@ -346,6 +346,12 @@ harness = false
 required-features = ["test-util"]
 
 [[bench]]
+name = "index_write_cost"
+path = "benches/query_writes/constraints/index_write_cost.rs"
+harness = false
+required-features = ["fjall"]
+
+[[bench]]
 name = "p1108_released_unique_growth"
 path = "benches/query_writes/constraints/p1108_released_unique_growth.rs"
 harness = false

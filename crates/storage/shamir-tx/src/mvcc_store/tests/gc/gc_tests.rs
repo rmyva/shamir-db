@@ -5,7 +5,10 @@ use super::helpers::{count_history_entries, make_gate, make_mvcc, make_mvcc_with
 use crate::completion_tracker::State;
 use crate::mvcc_store::{MvccStore, Retention};
 use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
+use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn gc_below_removes_old_versions_keeps_anchor() {
@@ -525,4 +528,145 @@ async fn a_table_that_keeps_its_history_is_not_swept() {
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
     assert_eq!(count_history_entries(&mvcc).await, 3);
+}
+
+/// The drain writes the older version first; without a cell it would name it
+/// the current one.
+#[tokio::test]
+async fn a_cell_stays_until_its_version_is_in_history() {
+    let mvcc = make_mvcc();
+    let mut ops = Vec::new();
+    for (key, value) in [("k", "old"), ("k", "new"), ("other", "x")] {
+        let guard = mvcc.gate.assign_next_version_guarded();
+        let version = guard.version();
+        let op = vec![KvOp::Set(Bytes::from(key).into(), Bytes::from(value))];
+        mvcc.apply_committed_visible(&op, version);
+        guard.commit();
+        ops.push((version, op));
+    }
+    mvcc.gc().await.unwrap();
+
+    mvcc.write_committed_to_history(&ops[0].1, ops[0].0)
+        .await
+        .unwrap();
+    assert_eq!(
+        mvcc.get_current_bytes(b"k").await.unwrap(),
+        Some(Bytes::from("new"))
+    );
+}
+
+// ================================================================
+// A running scan outside a transaction holds its floor.
+// ================================================================
+
+/// Six rows `a`..`f` in one durable commit.
+async fn six_rows(mvcc: &MvccStore) {
+    let rows = [
+        ("a", Some("a1")),
+        ("b", Some("b1")),
+        ("c", Some("c1")),
+        ("d", Some("d1")),
+        ("e", Some("e1")),
+        ("f", Some("f1")),
+    ];
+    let version = commit_rows(mvcc, &rows).await;
+    mvcc.gate.mark_durable(version);
+}
+
+async fn read_to_end(
+    stream: &mut (impl Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Unpin),
+) -> Vec<(Bytes, Bytes)> {
+    let mut rows = Vec::new();
+    while let Some(batch) = stream.next().await {
+        rows.extend(batch.unwrap());
+    }
+    rows
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_what_a_running_scan_reads() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    six_rows(&mvcc).await;
+    let mut scan = mvcc.current_stream(2);
+    assert_eq!(scan.next().await.unwrap().unwrap().len(), 2);
+
+    let update = commit_rows(&mvcc, &[("f", Some("f2"))]).await;
+    mvcc.gate.mark_durable(update);
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+
+    let rest = read_to_end(&mut scan).await;
+    assert_eq!(rest.len(), 4, "{rest:?}");
+    assert_eq!(rest[3], (Bytes::from("f"), Bytes::from("f1")));
+
+    drop(scan);
+    mvcc.set_test_now(80_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 6, "`f1` goes after it");
+}
+
+#[tokio::test]
+async fn a_sweep_keeps_what_a_scan_as_of_an_older_version_reads() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    six_rows(&mvcc).await;
+    let first = mvcc.gate.last_committed();
+    let mut scan = mvcc.snapshot_stream(2, first);
+    assert_eq!(scan.next().await.unwrap().unwrap().len(), 2);
+
+    let update = commit_rows(&mvcc, &[("f", Some("f2"))]).await;
+    mvcc.gate.mark_durable(update);
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+
+    let rest = read_to_end(&mut scan).await;
+    assert_eq!(rest.last(), Some(&(Bytes::from("f"), Bytes::from("f1"))));
+}
+
+#[tokio::test]
+async fn a_scan_dropped_half_way_releases_its_floor() {
+    let mvcc = make_mvcc();
+    mvcc.set_test_now(1);
+    six_rows(&mvcc).await;
+    let mut scan = mvcc.current_stream(2);
+    scan.next().await.unwrap().unwrap();
+    let floor = mvcc.gate.last_committed();
+    let update = commit_rows(&mvcc, &[("f", Some("f2"))]).await;
+    mvcc.gate.mark_durable(update);
+    assert_eq!(mvcc.gate.min_alive(), floor);
+    assert!(mvcc.gate.active_snapshots_empty(), "not a transaction");
+
+    drop(scan);
+    assert_eq!(mvcc.gate.min_alive(), update);
+    mvcc.set_test_now(40_000);
+    sweep(&mvcc).await;
+    assert_eq!(count_history_entries(&mvcc).await, 6);
+}
+
+/// One write outside a transaction, published.
+async fn set(mvcc: &MvccStore, key: &'static str, value: &'static str) {
+    let version = mvcc
+        .set_versioned(RecordKey::from(Bytes::from(key)), Bytes::from(value))
+        .await
+        .unwrap();
+    mvcc.gate.publish_committed_max(version);
+}
+
+#[tokio::test]
+async fn writes_during_a_scan_keep_what_it_reads_and_stay_targeted() {
+    let mvcc = make_mvcc();
+    for k in ["a", "b", "c", "d", "e", "f"] {
+        set(&mvcc, k, "old").await;
+    }
+    let mut scan = mvcc.current_stream(2);
+    scan.next().await.unwrap().unwrap();
+
+    // The second write is the one that drops the version before the first.
+    set(&mvcc, "f", "new1").await;
+    set(&mvcc, "f", "new2").await;
+
+    let rest = read_to_end(&mut scan).await;
+    assert_eq!(rest.last(), Some(&(Bytes::from("f"), Bytes::from("old"))));
+    assert!(!mvcc.vacuum_needs_scan.load(Ordering::Acquire));
 }

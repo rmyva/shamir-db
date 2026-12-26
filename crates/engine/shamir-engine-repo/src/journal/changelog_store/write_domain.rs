@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use crate::meta::repo_identity::RepoIdentity;
 use rand::TryRngCore;
 use shamir_storage::error::{DbError, DbResult};
+use shamir_wal::WalGroupCommit;
 
 #[cfg(any(test, feature = "test-util"))]
 use tokio::sync::Notify;
@@ -64,6 +65,9 @@ pub struct RepoWriteDomain {
     /// Stamp a stored table count must carry to be trusted. Unset: a domain
     /// outside a repository open, which trusts whatever is stored.
     count_epoch: OnceLock<[u8; 16]>,
+    /// The repository's WAL, for table work that writes index postings from
+    /// rows outside a commit.
+    wal: OnceLock<Arc<WalGroupCommit>>,
     /// Set once recovery replayed everything: an empty table may then be
     /// taken to count zero.
     count_probe: AtomicBool,
@@ -173,6 +177,7 @@ impl RepoWriteDomain {
             replaced: tokio::sync::watch::Sender::new(false),
             tables_removed: tokio::sync::watch::Sender::new(()),
             count_epoch: OnceLock::new(),
+            wal: OnceLock::new(),
             count_probe: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             contended_admission: arc_swap::ArcSwapOption::empty(),
@@ -253,6 +258,23 @@ impl RepoWriteDomain {
 
     pub fn count_epoch(&self) -> Option<[u8; 16]> {
         self.count_epoch.get().copied()
+    }
+
+    /// Set the WAL; the first one stays.
+    pub fn set_wal(&self, wal: &Arc<WalGroupCommit>) {
+        self.wal.get_or_init(|| Arc::clone(wal));
+    }
+
+    /// Make every commit visible by now survive a power cut. Postings built
+    /// from rows, and the removal of an index, must not be stored before.
+    pub async fn sync_wal(&self) -> DbResult<()> {
+        let Some(wal) = self.wal.get() else {
+            return Ok(());
+        };
+        if !wal.is_durable(wal.durability_mark()) {
+            wal.sync_now().await?;
+        }
+        Ok(())
     }
 
     pub fn allow_count_probe(&self) {

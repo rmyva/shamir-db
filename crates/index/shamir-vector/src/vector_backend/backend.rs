@@ -908,6 +908,9 @@ impl IndexBackend for VectorBackend {
     /// is written at the monotonic `next_delta_idx` (one `Store::set`); the
     /// HWM is bumped AFTER the write lands so a crash leaves a duplicate-index
     /// chunk on the next attempt (`Store::set` overwrites — last-writer-wins).
+    fn vector_of(&self, row: &(dyn RecordRef + Sync)) -> Option<Vec<f32>> {
+        self.extract_vec(row)
+    }
     async fn append_vector_delta(
         &self,
         info_store: &Arc<dyn Store>,

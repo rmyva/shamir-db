@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use shamir_collections::TFxMap;
 use shamir_storage::error::DbResult;
+use shamir_storage::types::Store;
 use shamir_wal::{WalEntryV2, WalOpV2};
 
 use super::Drainer;
@@ -63,6 +64,8 @@ impl Drainer {
             .retain_sync(|(version, _), _| *version > durable);
         self.posting_applied
             .retain_sync(|_, highest| *highest > durable);
+        self.index_unwritten
+            .retain_sync(|(version, _), _| *version > durable);
     }
 
     pub(super) fn clear_index_applied(&self, entry: &WalEntryV2) {
@@ -105,6 +108,41 @@ impl Drainer {
                 .index_applied
                 .insert_sync((entry.commit_version, table), (false, keys));
         }
+    }
+
+    /// Must be called while the commit still holds its locks.
+    pub(crate) fn mark_index_unwritten(&self, version: u64, table: u64) {
+        let _ = self.index_unwritten.insert_sync((version, table), ());
+    }
+
+    pub(super) fn index_unwritten(&self, version: u64, table: u64) -> bool {
+        self.index_unwritten.contains_sync(&(version, table))
+    }
+
+    pub(crate) fn index_undo_table_named(&self, table: u64) -> bool {
+        self.index_undo_tables.contains_sync(&table)
+    }
+
+    pub(crate) fn mark_index_undo_table_named(&self, table: u64) {
+        let _ = self.index_undo_tables.insert_sync(table, ());
+    }
+
+    /// True when no undo record is waiting; then no table is named any more.
+    /// Only with commits stopped.
+    pub(crate) fn forget_index_undo_tables(&self) -> bool {
+        let none_waiting = self.index_undo.is_empty();
+        if none_waiting {
+            self.index_undo_tables.retain_sync(|_, _| false);
+        }
+        none_waiting
+    }
+
+    /// Remember an index undo record, to drop it once `version` is drained.
+    /// Must be called before the version is published.
+    pub(crate) fn remember_index_undo(&self, version: u64, table: u64, store: &Arc<dyn Store>) {
+        let _ = self
+            .index_undo
+            .insert_sync((version, table), Arc::clone(store));
     }
 
     pub(crate) fn mark_counter_applied(&self, version: u64, table: u64) {

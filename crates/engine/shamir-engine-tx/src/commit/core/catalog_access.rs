@@ -448,6 +448,7 @@ impl RepoCore {
             )));
         }
 
+        let repo_interner = self.repo_interner().await?;
         let tbl = TableManager::open_with_domain_admitted(
             table_name.to_string(),
             data_store,
@@ -455,9 +456,9 @@ impl RepoCore {
             Arc::clone(&self.durability_handle.write_domain),
             permit,
             Some(Arc::clone(&mvcc)),
+            Some(repo_interner.clone()),
         )
         .await?;
-        let repo_interner = self.repo_interner().await?;
         let probe = tbl.clone().with_mvcc_store(Arc::clone(&mvcc));
         Box::pin(probe.settle_count_at_open()).await;
         // Before the MVCC attach, so a failed or dropped `prepare` leaves no

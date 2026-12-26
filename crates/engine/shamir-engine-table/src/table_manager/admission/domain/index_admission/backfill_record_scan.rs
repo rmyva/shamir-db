@@ -187,6 +187,12 @@ impl TableManager {
             };
             futures::pin_mut!(source);
             while let Some(batch) = source.next().await {
+                // A row may be only in the page cache yet: its WAL frame goes
+                // to disk before postings are made of it.
+                if let Err(e) = self.write_domain.sync_wal().await {
+                    yield Err(e);
+                    return;
+                }
                 yield batch;
             }
         })
