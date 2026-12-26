@@ -432,6 +432,38 @@ test('pushes are named and say how many a slow reader lost', async () => {
   assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
 });
 
+// Old SDK router: a released subscription left no mark, so the 256 late pushes
+// of each of four subs filled the aggregate early budget; the first event of a
+// new subscription then never reached its handler.
+test('late pushes of released subscriptions never starve a new one', async () => {
+  const client = await connected();
+  const router = client.subscriptions;
+  const drained = async (id, closes) => {
+    for (let i = 0; i < 1000; i += 1) {
+      if (subscriptionCalls.filter(([op, j]) => op === 'close' && j === id).length >= closes) {
+        return;
+      }
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail(`pump of ${id} never drained`);
+  };
+  for (let sub = 1; sub <= 4; sub += 1) {
+    pushes = Array.from({ length: 256 }, (_, seq) => ({ kind: 'event', seq: BigInt(seq) }));
+    router.register(sub, () => {});
+    router.unregister(sub);
+    await drained(BigInt(sub), 2);
+  }
+  assert.equal(router.earlyDropped, 0, 'late pushes consumed the early budget');
+  const received = [];
+  router.route({ push: 'event', sub: 50n, seq: 7n });
+  router.register(50, ev => received.push(ev));
+  assert.deepEqual(received.map(ev => Number(ev.seq)), [7]);
+  assert.deepEqual(
+    subscriptionCalls.filter(([op]) => op === 'open').map(([, id]) => Number(id)),
+    [1, 2, 3, 4, 50],
+  );
+});
+
 test('a commit with no reply is an unknown outcome, never retryable', async () => {
   const client = start(new Error('request_timeout:unknown:request timed out after 1s'));
   await assert.rejects(() => client.txCommit('shop', 5), error =>

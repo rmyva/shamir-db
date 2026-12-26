@@ -668,8 +668,10 @@ async fn an_envelope_code_is_cut_and_cleaned() {
     writer.shutdown().await.expect("shutdown");
     task.await.expect("reader_task panicked");
     match rx.await.unwrap().unwrap_err() {
-        ClientError::Server { code, .. } => {
+        ClientError::Server { code, outcome } => {
             assert_eq!(code, format!("bad??2J?{}", "x".repeat(56)));
+            // An unknown envelope code must never read as "nothing applied".
+            assert_eq!(outcome, LostOutcome::Unknown);
         }
         other => panic!("unexpected error: {other:?}"),
     }

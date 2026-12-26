@@ -30,6 +30,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   letters, digits, `_`, `-` and `.`.
 - A TCP frame arriving in very small pieces no longer costs the TypeScript
   client time quadratic in their number.
+- The TypeScript client preserves a service reply's `__proto__` field as an
+  own property instead of changing that reply's prototype.
+- A synchronous exception from `onUnroutedFrame` no longer stops the
+  TypeScript client from reading subsequent replies.
 
 ### TypeScript client: certificate check and WebSocket limits
 - Breaking (Node): on the default transport `ws-browser`,

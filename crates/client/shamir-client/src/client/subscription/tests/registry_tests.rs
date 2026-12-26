@@ -1,8 +1,14 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_collections::TFxSet;
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use tokio::sync::{mpsc, oneshot};
+use tracing::subscriber::Subscriber;
+use tracing::{
+    span::{Attributes, Record},
+    Event, Id, Level, Metadata,
+};
 
 use crate::client::subscription::{
     logs_drop, SubscriptionHandle, CLOSED_MARKS_CAP, EARLY_BUFFER_BYTES_CAP, EARLY_BUFFER_CAP,
@@ -385,4 +391,46 @@ async fn the_early_budget_counts_bytes() {
 fn dropped_pushes_are_logged_ever_more_rarely() {
     let logged: Vec<usize> = (1..=20).filter(|n| logs_drop(*n)).collect();
     assert_eq!(logged, [1, 2, 4, 8, 16]);
+}
+
+/// #2589 report point 5: old code wrote a `warn!` line for EVERY push a slow
+/// reader lost; now the 1st, 2nd, 4th, 8th, 16th dropped push is logged and
+/// the rest are silent.
+#[test]
+fn a_full_channel_is_logged_ever_more_rarely() {
+    struct CountWarn(Arc<AtomicUsize>);
+    impl Subscriber for CountWarn {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            meta.level() <= &Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if event.metadata().level() == &Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let state = Lifecycle::new();
+    // Capacity 1, prefilled: every `try_send` of the live route is a lost push.
+    let (sender, _rx) = mpsc::channel(1);
+    sender.try_send(envelope(1, 999)).expect("prefill");
+    let (term_tx, _term_rx) = oneshot::channel();
+    state
+        .subs
+        .register(1, sender, term_tx)
+        .expect("open registration");
+    let warns = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::with_default(CountWarn(Arc::clone(&warns)), || {
+        for seq in 0..20u64 {
+            state.subs.route(envelope(1, seq));
+        }
+    });
+    assert_eq!(warns.load(Ordering::SeqCst), 5);
 }

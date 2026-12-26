@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { DictionaryCache } from '../dictionary-cache.js';
 import { deinternRecords } from '../dictionary-records.js';
+import { ReplyNamer } from '../numeric/name-reply.js';
 
 import type { BatchResponse } from '../../../types/write/batch.js';
 
@@ -51,5 +52,24 @@ describe('id-keyed record de-interning (FK1-D §4)', () => {
     expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
     expect(Object.keys(row)).toEqual(['__proto__']);
     expect(row['role']).toBeUndefined();
+  });
+
+  // The service/admin reply namer re-copies decoded records whose keys the
+  // server chose: a plain assignment of `__proto__` replaced the prototype
+  // of the copy (or silently dropped the key).
+  it('keeps a __proto__ member of a typed reply out of the copy\'s prototype', async () => {
+    const body: Record<string, unknown> = { role: 'admin' };
+    Object.defineProperty(body, '__proto__', {
+      value: { injected: true }, writable: true, enumerable: true, configurable: true,
+    });
+    const namer = new ReplyNamer('app', new DictionaryCache(), async () => undefined);
+    const out = await namer.record(
+      { repo: 'main' } as Parameters<ReplyNamer['record']>[0],
+      { typedReply: 11, ...body },
+    );
+    const rec = out as Record<string, unknown>;
+    expect(Object.getPrototypeOf(rec)).toBe(Object.prototype);
+    expect(Object.keys(rec)).toEqual(['role', '__proto__']);
+    expect(rec['__proto__']).toEqual({ injected: true });
   });
 });

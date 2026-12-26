@@ -795,3 +795,7 @@ pub(super) async fn accept_loop_ws_browser(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/quic_failure_tests.rs"]
+mod quic_failure_tests;

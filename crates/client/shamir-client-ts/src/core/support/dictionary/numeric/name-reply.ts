@@ -141,7 +141,11 @@ export class ReplyNamer {
     }
     if (!isRec(raw)) return raw;
     const out: Rec = {};
-    for (const [key, item] of Object.entries(raw)) out[key] = await this.service(repo, item, key);
+    for (const [key, item] of Object.entries(raw)) {
+      // A member the server names: a plain assignment of `__proto__` would
+      // replace the prototype of `out` (or silently drop the key).
+      setNamed(out, key, await this.service(repo, item, key));
+    }
     return out;
   }
 
@@ -151,14 +155,15 @@ export class ReplyNamer {
     const out: Rec = {};
     for (const [key, item] of Object.entries(raw)) {
       if (item === null || item === false && (key === 'keyset_safe' || key.startsWith('auto_now'))) continue;
-      if (key === 'path') out[key] = await this.path(repo, item);
-      else if (key === 'compare' && isRec(item)) out[key] = { ...item, other: await this.path(repo, item['other']) };
+      // Same `__proto__` rule as `service`: the keys arrive from the server.
+      if (key === 'path') setNamed(out, key, await this.path(repo, item));
+      else if (key === 'compare' && isRec(item)) setNamed(out, key, { ...item, other: await this.path(repo, item['other']) });
       else if (key === 'foreign_key' && isRec(item)) {
         const field = await this.path(repo, item['ref_field']);
-        out[key] = { ...item, ref_field: Array.isArray(field) && field.length === 1 ? field[0] : field };
-      } else if ((key === 'min' || key === 'max') && isRec(item)) out[key] = await this.service(repo, item['0']);
-      else if (key === 'default' && isRec(item) && 'value' in item) out[key] = item['value'];
-      else out[key] = await this.service(repo, item);
+        setNamed(out, key, { ...item, ref_field: Array.isArray(field) && field.length === 1 ? field[0] : field });
+      } else if ((key === 'min' || key === 'max') && isRec(item)) setNamed(out, key, await this.service(repo, item['0']));
+      else if (key === 'default' && isRec(item) && 'value' in item) setNamed(out, key, item['value']);
+      else setNamed(out, key, await this.service(repo, item));
     }
     return out;
   }
