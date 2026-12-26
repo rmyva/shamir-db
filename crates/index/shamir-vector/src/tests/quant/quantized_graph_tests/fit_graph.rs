@@ -781,3 +781,141 @@ async fn search_transition_exact_route_on_both_scales_body() {
         );
     }
 }
+
+// =========================================================================
+// Regression: a `search` request that committed to the SMALL f32
+// brute-force branch on a stale `quantized_active() == false` must RE-CHECK
+// the flag after its `vectors` scan. A concurrent fit can publish
+// `is_fitted` (Release) and DRAIN the f32 `vectors` map between the
+// dispatch check and the scan; pre-fix the resumed request scanned the
+// drained map and silently returned only the staged rows. The recheck
+// routes through `search_quantized_routed` (a VALUE, so the staged merge
+// still runs). Fixture: the shared fit hook parks the fitter at snapshot,
+// the instance gate parks the search before the scan; resuming the fitter
+// forces a REAL publish + drain while the search waits.
+// =========================================================================
+#[test]
+fn small_scan_fit_transition_recheck_routes_quantized() {
+    run_graph_test(
+        "small_scan_fit_transition_recheck_routes_quantized",
+        small_scan_fit_transition_recheck_routes_quantized_body(),
+    );
+}
+
+async fn small_scan_fit_transition_recheck_routes_quantized_body() {
+    let dim = 16u32;
+    let adapter = Arc::new(HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    ));
+
+    // Park the fitter at its snapshot pass BEFORE inserting the 256-row
+    // batch, so the batch's threshold-crossing fit cannot publish or drain
+    // until we release it.
+    let hook = crate::hnsw_adapter::install_fit_test_hook(&adapter);
+    let data = clustered(256, dim as usize, 12, 0.2, 0x5EA1_0001);
+    for (i, v) in data.iter().enumerate() {
+        adapter.upsert(rid(i as u64), v).await.expect("populate");
+    }
+    assert_eq!(adapter.len(), 256, "exactly BRUTE_FORCE_MAX live rows");
+    tokio::time::timeout(std::time::Duration::from_secs(5), hook.entered.notified())
+        .await
+        .expect("fitter never reached the snapshot pause");
+    assert!(!adapter.is_quantized(), "fitter parked pre-flip");
+
+    // BEFORE control: the un-raced small brute-force branch returns all
+    // 256 committed rows (f32-exact scoring).
+    let before = adapter
+        .search(&data[0], 257, SearchOpts::default(), None)
+        .await
+        .expect("pre-fit search");
+    assert_eq!(
+        before.len(),
+        256,
+        "pre-fit small branch must return all committed rows"
+    );
+
+    // Park a staged request between the dispatch check and the `vectors`
+    // scan (still pre-flip: the fitter holds at the snapshot pause).
+    let gate = adapter.install_small_scan_gate();
+    let staged = vec![(rid(9999), data[0].clone())];
+    let adapter_search = Arc::clone(&adapter);
+    let query = data[0].clone();
+    let search_handle = tokio::spawn(async move {
+        adapter_search
+            .search(&query, 257, SearchOpts::default(), Some(&staged))
+            .await
+    });
+    let reached = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !gate.arrived.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        reached.is_ok(),
+        "search never reached the small-branch seam"
+    );
+
+    // Resume the fitter: REAL publication + catch-up drain of `vectors`
+    // while the search sits parked past its dispatch check.
+    hook.release.notify_one();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+    crate::hnsw_adapter::clear_fit_test_hook(&adapter);
+    assert!(
+        adapter.is_quantized(),
+        "test setup: adapter should have fitted"
+    );
+    assert!(
+        !adapter.f32_graph_present(),
+        "test setup: f32 graph should be dropped post-fit"
+    );
+    // Drain observed: the f32 buffer must be empty after the fit settles.
+    let mut f32_left = 0usize;
+    adapter.for_each_vector(|_, _| f32_left += 1);
+    assert_eq!(f32_left, 0, "fit must drain the f32 vectors buffer");
+
+    gate.notify.notify_one();
+    let results = tokio::time::timeout(std::time::Duration::from_secs(10), search_handle)
+        .await
+        .expect("search task hung past 10s after seam release")
+        .expect("search task panicked")
+        .expect("search returned an error");
+
+    // The staged row merges with exact f32 distance 0.0.
+    assert!(
+        results.contains(&(rid(9999), 0.0)),
+        "staged row must merge on the rechecked route; got {results:?}"
+    );
+    // Quantized code distances are NOT assumed zero: compare the committed
+    // output (staged row stripped) against the settled post-fit baseline
+    // (same query, same k), both in the route's stable output order.
+    let settled = adapter
+        .search(&data[0], 257, SearchOpts::default(), None)
+        .await
+        .expect("settled post-fit search");
+    let committed: Vec<_> = results
+        .iter()
+        .filter(|(r, _)| *r != rid(9999))
+        .copied()
+        .collect();
+    assert_eq!(
+        committed, settled,
+        "drained-scan recheck must return the SAME committed rows as the \
+         settled post-fit route (pre-fix it returned only staged rows)"
+    );
+    assert_eq!(committed.len(), 256, "all committed rows must return");
+    assert!(
+        !settled.iter().any(|(r, _)| *r == rid(9999)),
+        "staged rid must not leak into the staged-less baseline"
+    );
+    adapter.clear_small_scan_gate();
+}

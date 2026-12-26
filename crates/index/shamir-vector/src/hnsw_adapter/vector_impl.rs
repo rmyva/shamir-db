@@ -562,6 +562,16 @@ impl VectorAdapter for HnswAdapter {
             let dist = ShamirDist {
                 metric: self.metric,
             };
+            // Test hook: park a request HERE (past the
+            // `quantized_active() == false` dispatch, before the `vectors`
+            // scan) so a deterministic test can run a REAL fit — whose
+            // catch-up drain empties `vectors` — while it waits. Instance
+            // gate; compiles away in release builds.
+            #[cfg(test)]
+            if let Some(gate) = self.state.small_scan_gate.load_full() {
+                gate.arrived.store(true, Ordering::SeqCst);
+                gate.notify.notified().await;
+            }
             // Score while borrowing each vector; release the vectors map guard
             // before consulting deleted or rid_map to avoid nested map locks.
             let mut scores: Vec<(usize, f32)> = Vec::with_capacity(128);
@@ -586,7 +596,19 @@ impl VectorAdapter for HnswAdapter {
                     out.push((rid, score));
                 }
             }
-            out
+            // Fit-transition recheck: this request committed to the small
+            // f32 branch on a stale `quantized_active() == false`; a
+            // concurrent fit may have published AND drained `vectors`
+            // before the scan ran, silently under-returning. Route the
+            // drained scan through the SAME routed decision as the main
+            // dispatch and yield a VALUE (no early return) so the staged
+            // merge below still runs.
+            // Memory order: fitted publication (Release) precedes the drain, and synchronized map reads observing the drain's removals happen-before this trailing Acquire.
+            if self.quantized_active() {
+                self.search_quantized_routed(query, k, ef).await?
+            } else {
+                out
+            }
         } else {
             // Search committed f32 graph (approximate). Reached ONLY when
             // `!quantized_active()` AND `len() > BRUTE_FORCE_MAX` — in that

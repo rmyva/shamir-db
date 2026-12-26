@@ -331,43 +331,91 @@ impl HnswAdapter {
                 || self.state.hnsw.load_full().is_some())
     }
 
+    /// Shared blocking executor for BOTH SQ8 fit-transition exact routes.
+    /// `allow` selects the scored rows: `None` = every live row (the
+    /// ordinary post-filter `search` route), `Some(set)` = the co-filter
+    /// allow-set, moved in as a cheap `Arc` refcount (no large clone).
+    /// Candidate collection and exact scoring are CPU-bound O(rows × dim);
+    /// they run on the blocking pool (`spawn_blocking`), NOT inline on an
+    /// async worker — inline execution stalls the polled task and, on a
+    /// current_thread runtime, the whole runtime (the progress regression
+    /// below pins this deterministically).
+    async fn search_transition_exact_impl(
+        &self,
+        query: &[f32],
+        k: u32,
+        allow: Option<Arc<shamir_collections::TFxSet<usize>>>,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        let adapter = self.clone_for_fit();
+        let query_owned = query.to_vec();
+        let scored = tokio::task::spawn_blocking(move || {
+            // Test hook: rendezvous the START of the blocking closure so a
+            // current_thread test can prove the scorer left the async
+            // worker; the test releases via a std sync channel (bounded
+            // `recv_timeout`, so a lost release fails instead of hanging).
+            #[cfg(test)]
+            let gate = {
+                let mut guard = adapter
+                    .state
+                    .transition_gate
+                    .lock()
+                    .expect("transition gate lock");
+                guard.take()
+            };
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                let _ = gate.started.send(());
+                gate.release
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("transition scorer release");
+            }
+            let candidates: Vec<RecordId> = match &allow {
+                Some(set) => set
+                    .iter()
+                    .filter_map(|id| adapter.state.rid_map.read_sync(id, |_, rid| *rid))
+                    .collect(),
+                None => VectorAdapter::live_ids(&adapter).unwrap_or_default(),
+            };
+            adapter.search_prefilter_impl(&query_owned, k, &candidates, |_| {})
+        })
+        .await
+        .map_err(|e| VectorError::Internal(e.to_string()))?;
+        scored
+    }
+
     /// #2637 — exact scoring for the ORDINARY
     /// post-filter `search` route during the SQ8 fit-transition window.
     /// The engine post-filter path has no candidate allow-set, so the live
-    /// RIDs are enumerated once via [`VectorAdapter::live_ids`] and handed
-    /// to the same exact pre-filter scorer the co-filter transition path
-    /// uses ([`Self::search_prefilter`]): a missing u8 code is caught by
-    /// the scorer's f32 fallback, and a code resident without a graph node
-    /// is scored without consulting the graph at all.
+    /// RIDs are enumerated once (on the blocking pool) and handed to the
+    /// same exact pre-filter scorer the co-filter transition path uses: a
+    /// missing u8 code is caught by the scorer's f32 fallback, and a code
+    /// resident without a graph node is scored without consulting the
+    /// graph at all.
     pub(super) async fn search_transition_prefilter(
         &self,
         query: &[f32],
         k: u32,
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
-        let live = VectorAdapter::live_ids(self).unwrap_or_default();
-        self.search_prefilter(query, k, &live).await
+        self.search_transition_exact_impl(query, k, None).await
     }
 
     /// #2637 — exact co-filter during the SQ8 fit-transition window: score
-    /// the allowed rows directly via [`Self::search_prefilter`]. The rows
-    /// are enumerated from the allow-set itself (internals mapped back to
-    /// rids through `rid_map`) — no second set is allocated from the
-    /// candidate list, and the set's internal dedup carries over: each
-    /// allowed row is scored exactly once. Exactness covers both hole
-    /// classes: a missing u8 code (the f32 fallback inside
-    /// `search_prefilter`) and a code resident without a graph node yet
+    /// the allowed rows directly via the shared transition scorer. The
+    /// rows are enumerated from the allow-set itself (internals mapped back
+    /// to rids through `rid_map`, on the blocking pool) — no second set is
+    /// allocated from the candidate list, and the set's internal dedup
+    /// carries over: each allowed row is scored exactly once. Exactness
+    /// covers both hole classes: a missing u8 code (the f32 fallback
+    /// inside the scorer) and a code resident without a graph node yet
     /// (scoring never consults the graph).
     async fn search_cofilter_exact_transition(
         &self,
         query: &[f32],
         k: u32,
-        allow_set: &shamir_collections::TFxSet<usize>,
+        allow_set: &Arc<shamir_collections::TFxSet<usize>>,
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
-        let distinct: Vec<RecordId> = allow_set
-            .iter()
-            .filter_map(|id| self.state.rid_map.read_sync(id, |_, rid| *rid))
-            .collect();
-        self.search_prefilter(query, k, &distinct).await
+        self.search_transition_exact_impl(query, k, Some(Arc::clone(allow_set)))
+            .await
     }
 
     /// **Co-filter path** (V3.2): HNSW `search_filter` with an allow-set of

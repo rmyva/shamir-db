@@ -16,6 +16,23 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Vector search during a quantization transition no longer stalls the runtime
+- Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered
+  vector searches scored the candidate rows inline on an async worker. On
+  runtimes with a single worker thread this stalled every other task until
+  the scan finished. The exact transition scoring now runs on the blocking
+  pool like the graph paths, with the same results.
+
+### Vector search after a quantization flip on small indexes
+- Fixed: a vector search on a small index (at most 256 live rows) could
+  return almost no committed rows if an SQ8 quantization fit completed
+  while the search was reading the pre-quantization buffer — the fit
+  drains that buffer after publication, so the search scored an emptied
+  set and only the transaction's own staged rows came back. The search now
+  re-checks the quantization flag after its scan and, when the flip has
+  happened, scores the live rows through the quantized route; staged rows
+  still merge on every route.
+
 ### Vector index: replacements survive a restart
 - Fixed: when one transaction replaced a vector (deleted and re-added the
   same row id), the durable delta log recorded the upsert before the
