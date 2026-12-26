@@ -280,3 +280,22 @@ async fn real_range_failure_is_error_but_legacy_read_still_returns_gap() {
     assert_eq!(corrupt.read.gap_at, Some(1));
     feed.shutdown();
 }
+
+// Red before: the replication page turned a failed store read into `gap_at`,
+// which a follower takes as lost history.
+#[tokio::test]
+async fn failed_read_of_a_replication_page_is_an_error_then_serves() {
+    let (repo, store, feed) = fixture().await;
+    seed(&repo, &feed, 1).await;
+    store.fail_read.store(true, Ordering::Release);
+    assert!(matches!(
+        repo.read_changelog_for_replication(1, 10).await,
+        Err(DbError::Storage(_))
+    ));
+    store.fail_read.store(false, Ordering::Release);
+    let (_, gap_at) = repo.read_changelog_for_replication(1, 10).await.unwrap();
+    assert_eq!(gap_at, None);
+    let page = repo.read_changelog_bounded(1, 10).await.unwrap();
+    assert_eq!(page.read.events.len(), 1);
+    feed.shutdown();
+}

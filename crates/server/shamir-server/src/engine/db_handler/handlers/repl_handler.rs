@@ -50,7 +50,6 @@ use shamir_connect::server::session::Session;
 use shamir_db::access::{Action, ResourcePath};
 use shamir_db::engine::repo::{RepoInstance, SeedFollower};
 use shamir_query_types::admin::CreatePublicationOp;
-use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::{
     follower_of, seed_hold_of, ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER,
     REPL_CAP_IDENTITY_FENCE,
@@ -66,7 +65,10 @@ use shamir_sync::replication::{LeaderStreamMetrics, ReplError};
 use crate::replication::in_process::{
     MAX_PULL_EVENTS, PULL_FALLBACK_STEP, PULL_LAG_BURST, PULL_MIN_PARK_DWELL,
 };
-use crate::replication::source::{advertised_tables, authorized_publications, live_schema};
+use crate::replication::source::{
+    advertised_tables, authorized_publications, encode_pull_page, live_schema, pull_gap_range,
+    pull_read_fault, PULL_EVENTS_BYTES,
+};
 
 use crate::db_handler::handler::{session_actor, ShamirDbHandler};
 
@@ -387,11 +389,7 @@ impl ShamirDbHandler {
             Err(error) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    fault_code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
-                        WireFaultCode::Validation
-                    } else {
-                        WireFaultCode::Internal
-                    },
+                    fault_code: pull_read_fault(&error),
                 };
             }
         };
@@ -466,14 +464,7 @@ impl ShamirDbHandler {
                             Err(error) => {
                                 return ReplResponse::Error {
                                     leader_epoch: self.leader_epoch,
-                                    fault_code: if matches!(
-                                        error,
-                                        shamir_db::DbError::ResyncRequired { .. }
-                                    ) {
-                                        WireFaultCode::Validation
-                                    } else {
-                                        WireFaultCode::Internal
-                                    },
+                                    fault_code: pull_read_fault(&error),
                                 };
                             }
                         }
@@ -528,8 +519,14 @@ impl ShamirDbHandler {
                     dictionary: Some(dictionary),
                 })
                 .collect();
-        let events_bytes = match wire_encode(&wire_events) {
-            Ok(bytes) => bytes,
+        let events_bytes = match encode_pull_page(&wire_events, PULL_EVENTS_BYTES) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return ReplResponse::Error {
+                    leader_epoch: self.leader_epoch,
+                    fault_code: WireFaultCode::ResultTooLarge,
+                };
+            }
             Err(_) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
@@ -551,7 +548,9 @@ impl ShamirDbHandler {
             let current_version = instance.current_commit_version().await;
             let current_version = current_version?;
             let identity = instance.repo_identity().await?;
-            let gap = instance.certified_gap_interval().await?;
+            let certified = instance.certified_gap_interval().await?;
+            let cut = instance.journal_cut_horizon().await?;
+            let gap = pull_gap_range(certified, jr.1, cut, from_version);
             Ok::<_, shamir_db::DbError>((current_version, identity, gap))
         }
         .await;
@@ -590,8 +589,8 @@ impl ShamirDbHandler {
             events: events_bytes,
             repo_lineage_id: Some(identity.lineage_id),
             history_epoch: Some(identity.history_epoch),
-            gap_first: gap.map(|(first, _)| first),
-            gap_through: gap.map(|(_, through)| through),
+            gap_first: gap.0,
+            gap_through: gap.1,
             gap_at: jr.1,
             current_version,
         }

@@ -277,13 +277,13 @@ impl ShamirAdminExecutor {
             super::visibility_sample::changes_since_visible_through(repo.as_ref());
         let jr = match self
             .shamir
-            .read_changelog_from_journal(&self.db_name, &op.repo, from_version, limit)
+            .read_changelog_bounded(&self.db_name, &op.repo, from_version, limit)
             .await
         {
-            // S5c-X PR8b: `read_changelog_from_journal` refuses a quarantined
+            // S5c-X PR8b: `read_changelog_bounded` refuses a quarantined
             // destination with `DbError::ResyncRequired`; surfaced as a batch
             // error (admin op, not a replication serve path).
-            Ok(Some(jr)) => jr,
+            Ok(Some(page)) => page.read,
             Ok(None) => {
                 return Err(err(format!(
                     "Repository '{}.{}' not found",

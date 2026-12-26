@@ -18,7 +18,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use shamir_db::engine::repo::SeedFollower;
 use shamir_db::ShamirDb;
-use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::{ReplRepoInfo, ReplResponse};
 use shamir_query_types::wire::replicated::{
     ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
@@ -54,7 +53,9 @@ async fn pause_before_retry_page() {
     }
 }
 
-use super::source::{PullClaim, ReplSource};
+use super::source::{
+    encode_pull_page, pull_gap_range, pull_read_fault, PullClaim, ReplSource, PULL_EVENTS_BYTES,
+};
 use crate::replication::{error::ReplError, LeaderStreamMetrics};
 pub const MAX_PULL_EVENTS: u32 = 1024;
 pub const PULL_MIN_PARK_DWELL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -257,11 +258,7 @@ impl ReplSource for InProcessReplSource {
             Err(error) => {
                 return Ok(ReplResponse::Error {
                     leader_epoch: self.epoch(),
-                    fault_code: if matches!(error, shamir_db::DbError::ResyncRequired { .. }) {
-                        WireFaultCode::Validation
-                    } else {
-                        WireFaultCode::Internal
-                    },
+                    fault_code: pull_read_fault(&error),
                 });
             }
         };
@@ -332,14 +329,7 @@ impl ReplSource for InProcessReplSource {
                             Err(error) => {
                                 return Ok(ReplResponse::Error {
                                     leader_epoch: self.epoch(),
-                                    fault_code: if matches!(
-                                        error,
-                                        shamir_db::DbError::ResyncRequired { .. }
-                                    ) {
-                                        WireFaultCode::Validation
-                                    } else {
-                                        WireFaultCode::Internal
-                                    },
+                                    fault_code: pull_read_fault(&error),
                                 })
                             }
                         }
@@ -397,8 +387,14 @@ impl ReplSource for InProcessReplSource {
                     dictionary,
                 })
                 .collect();
-        let events_bytes = wire_encode(&wire_events)
-            .map_err(|error| ReplError::Transport(format!("encode events: {error}")))?;
+        let Some(events_bytes) = encode_pull_page(&wire_events, PULL_EVENTS_BYTES)
+            .map_err(|error| ReplError::Transport(format!("encode events: {error}")))?
+        else {
+            return Ok(ReplResponse::Error {
+                leader_epoch: self.epoch(),
+                fault_code: WireFaultCode::ResultTooLarge,
+            });
+        };
 
         let metadata = async {
             #[cfg(test)]
@@ -413,7 +409,9 @@ impl ReplSource for InProcessReplSource {
             let current_version = instance.current_commit_version().await;
             let current_version = current_version?;
             let identity = instance.repo_identity().await?;
-            let gap = instance.certified_gap_interval().await?;
+            let certified = instance.certified_gap_interval().await?;
+            let cut = instance.journal_cut_horizon().await?;
+            let gap = pull_gap_range(certified, jr.1, cut, from_version);
             Ok::<_, shamir_db::DbError>((current_version, identity, gap))
         }
         .await;
@@ -444,8 +442,8 @@ impl ReplSource for InProcessReplSource {
             events: events_bytes,
             repo_lineage_id: Some(identity.lineage_id),
             history_epoch: Some(identity.history_epoch),
-            gap_first: gap.map(|(first, _)| first),
-            gap_through: gap.map(|(_, through)| through),
+            gap_first: gap.0,
+            gap_through: gap.1,
             gap_at: jr.1,
             current_version,
         })

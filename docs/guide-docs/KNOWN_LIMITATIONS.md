@@ -476,6 +476,14 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   single-leader replication is intended for read replicas, not clustering/HA.
   **`ReplMode::ReadOnly` is not enforced:** a follower accepts local writes.
   See [`guide/08-interconnect.md`](guide/08-interconnect.md).
+- **One transaction's journal event must fit one reply.** The leader accepts
+  transactions of up to 64 MiB, but a Pull reply is at most 16 MiB. A follower
+  cannot pass an event larger than that (a mass `UPDATE`/`DELETE`, or many large
+  rows in one transaction): the leader answers `ResultTooLarge`, the follower
+  keeps its data and its `active` state, retries, and after repeated failures
+  says so in `status_message`. There is no chunked transfer and no limit at
+  commit yet, so on a replicated repository split large writes into smaller
+  transactions; a follower already stopped there needs a new seed.
 - **Replicated map field ids are translated, not shared between interners.**
   Pull envelopes carry per-event id-to-name bindings; apply preflights referenced
   ids, persists follower-local bindings, and rewrites Put payloads before apply.
@@ -638,7 +646,8 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   starts with its first write after a server start: until then nothing is
   removed.
 - **Detected gaps stop replication, but `Resume` does not repair data.**
-  When the leader reports a `gap_at` at or after the requested `from_version`,
+  When the leader reports a `gap_at` at or after the requested `from_version`
+  and confirms it (`gap_first`/`gap_through` or the journal floor),
   the loop stops before applying the response's events with
   `ReplError::JournalGap`; the supervisor marks the subscription
   `resync_required`, visible via `ReplicationStatus`/`ListSubscriptions`.

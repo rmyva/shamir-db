@@ -9,11 +9,13 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::repl::ReplResponse;
+use shamir_query_types::wire::replicated::ReplicatedEvent as WireEvent;
 
 use crate::replication::follower_loop::test_support::{field_scope, pull_body_events};
 use crate::replication::in_process::{InProcessReplSource, MAX_PULL_EVENTS};
-use crate::replication::source::ReplSource;
+use crate::replication::source::{encode_pull_page, ReplSource};
 
 const BYTE_BUDGET: usize = 16 * 1024 * 1024;
 const READINESS_ATTEMPTS: usize = 10_000;
@@ -241,4 +243,28 @@ async fn byte_budget_returns_nonempty_prefix_and_resumes() {
         &committed[first.len()..],
         "resume without loss or duplication",
     );
+}
+
+// A page is cut to what fits as sent; a first event that does not fit is none.
+#[tokio::test]
+async fn a_page_is_cut_to_its_encoded_size() {
+    let (db, _) = committed_fixture(3, 1024).await;
+    let reply = InProcessReplSource::new(db)
+        .pull("app", "main", 0, 10, None)
+        .await
+        .expect("pull");
+    let ReplResponse::Pull { events, .. } = reply else {
+        panic!("expected Pull, got {reply:?}");
+    };
+    let events: Vec<WireEvent> = wire_decode(&events).expect("decode");
+    assert_eq!(events.len(), 3);
+    let two = wire_encode(&events[..2]).expect("encode").len();
+    let page = encode_pull_page(&events, two + 5)
+        .expect("encode")
+        .expect("two events fit");
+    assert_eq!(
+        wire_decode::<Vec<WireEvent>>(&page).expect("decode"),
+        events[..2]
+    );
+    assert_eq!(encode_pull_page(&events, 100).expect("encode"), None);
 }

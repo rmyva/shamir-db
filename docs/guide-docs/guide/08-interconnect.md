@@ -401,6 +401,11 @@ VR-style epoch fencing protects against events from a stale leader, but
   subscription and install a new replica from a seed
   ([guide 09](./09-seed-recovery.md)). Details and remaining limits:
   [Known Limitations §5](../KNOWN_LIMITATIONS.md#5-replication).
+* **A failed read is not a gap.** When the leader cannot read its journal it
+  answers with an error and the follower asks again. The follower also asks
+  again about a `gap_at` that neither `gap_first`/`gap_through` nor the journal
+  floor of the Hello confirms. A transaction whose event does not fit one reply
+  is such an error too; see Known Limitations §5.
 * **Two subscriptions for the same `(db, repo)` start two loops**, and
   bookmark advancement is not atomic. Bookmarks live in `__tx__` without
   flush ordering against follower data; after a crash a bookmark may be

@@ -18,9 +18,14 @@
 //! `pull` (fetch a batch of events).
 
 use async_trait::async_trait;
+use shamir_db::DbError;
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::{
     ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER, REPL_CAP_IDENTITY_FENCE,
 };
+use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
+use shamir_query_types::wire::WireFaultCode;
+use shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT;
 
 #[path = "seed/mod.rs"]
 pub(crate) mod seed;
@@ -118,5 +123,84 @@ pub(crate) fn hello_request(node_id: &str) -> ReplRequest {
         // advertises the capability: a `completed_reseed` leader will serve
         // it; a legacy follower (no capability) is refused fail-closed.
         capabilities: Some(vec![REPL_CAP_IDENTITY_FENCE.to_string()]),
+    }
+}
+
+/// Longest `events` payload of one Pull reply: a frame less room for the envelope.
+pub const PULL_EVENTS_BYTES: usize = MAX_FRAME_SIZE_DEFAULT - 64 * 1024;
+
+/// Encodes the longest prefix of `events` that fits `budget` as sent;
+/// `Ok(None)` when not even the first one does.
+pub fn encode_pull_page(
+    events: &[WireReplicatedEvent],
+    budget: usize,
+) -> Result<Option<Vec<u8>>, rmp_serde::encode::Error> {
+    let all = wire_encode(events)?;
+    if all.len() <= budget {
+        return Ok(Some(all));
+    }
+    // Longest msgpack array header.
+    let mut used = 5;
+    let mut fit = 0;
+    for event in events {
+        used += wire_encode(event)?.len();
+        if used > budget {
+            break;
+        }
+        fit += 1;
+    }
+    if fit == 0 {
+        return Ok(None);
+    }
+    wire_encode(&events[..fit]).map(Some)
+}
+
+/// Fault a leader answers when the journal read of a Pull fails. None of them
+/// is a journal gap: the follower asks again.
+pub fn pull_read_fault(error: &DbError) -> WireFaultCode {
+    match error {
+        DbError::ResyncRequired { .. } => WireFaultCode::Validation,
+        // The next event alone exceeds the journal page.
+        DbError::Validation(_) => WireFaultCode::ResultTooLarge,
+        _ => WireFaultCode::Internal,
+    }
+}
+
+/// The `(gap_first, gap_through)` of a Pull reply: the certified marker, or
+/// the retention cut when the reported gap comes from it.
+pub fn pull_gap_range(
+    certified: Option<(u64, u64)>,
+    gap_at: Option<u64>,
+    cut: u64,
+    from_version: u64,
+) -> (Option<u64>, Option<u64>) {
+    let range = match gap_at {
+        Some(_) if cut > 0 && from_version <= cut => Some((from_version.max(1), cut)),
+        _ => certified,
+    };
+    (range.map(|(first, _)| first), range.map(|(_, last)| last))
+}
+
+/// Whether a reported gap is backed by a certified range or by the journal
+/// floor of the last Hello. Without either it may be a failed read.
+pub(crate) fn gap_confirmed(
+    gap_at: u64,
+    from_version: u64,
+    range: (Option<u64>, Option<u64>),
+    journal_floor: u64,
+) -> bool {
+    journal_floor > from_version
+        || matches!(range, (Some(first), Some(last)) if first <= gap_at && gap_at <= last)
+}
+
+/// What the status says about a leader fault on a Pull.
+pub(crate) fn pull_fault_note(code: WireFaultCode, from_version: u64) -> String {
+    match code {
+        WireFaultCode::ResultTooLarge => format!(
+            "the leader's journal event at or after version {from_version} is too large to \
+             send in one reply; the data here is intact, but this repository cannot follow \
+             past it (see KNOWN_LIMITATIONS)"
+        ),
+        _ => format!("leader fault code {code:?}"),
     }
 }
