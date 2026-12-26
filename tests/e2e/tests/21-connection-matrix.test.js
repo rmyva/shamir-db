@@ -14,7 +14,7 @@ const dgram = require('dgram');
 const process = require('process');
 const { Query, filter, write } = require('@shamir/client');
 const shamirClient = require('shamir-client');
-const { ShamirClient, ConnectTimeoutError } = shamirClient;
+const { ShamirClient, ConnectTimeoutError, ServerIdentityChangedError } = shamirClient;
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assert, assertEq, assertThrows, fixtures }) {
@@ -227,6 +227,33 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     } finally {
       await closeQuietly(c);
     }
+  });
+
+  test('connectQuic: trustedPin refuses a wrong pin and accepts the right one', async () => {
+    const m = await matrix();
+    const user = await ordinaryUser(await sharedAdmin(m));
+    const pin = Buffer.from((await sharedAdmin(m)).serverPubKeyPin());
+    const wrong = Buffer.from(pin);
+    wrong[0] ^= 1;
+    const opts = { ...quicSessionOpts(m, user), acceptNewHost: false };
+    await assertThrows(
+      () => ShamirClient.connectQuic({ ...opts, trustedPin: wrong }),
+      (e) => e instanceof ServerIdentityChangedError && e.presentedPin.equals(pin),
+      'a wrong trustedPin must be refused with the presented pin reported'
+    );
+    let c;
+    try {
+      c = await ShamirClient.connectQuic({ ...opts, trustedPin: pin });
+      await c.ping();
+    } finally {
+      if (c !== undefined) await c.close();
+    }
+    await assertThrows(
+      () =>
+        c.reconnectQuic({ host: m.host, port: m.ports.quic, serverName: 'localhost', ...SESSION_TIMEOUTS }),
+      (e) => /client closed/.test(e.message),
+      'a closed client has no QUIC session to continue'
+    );
   });
 
   test('connectQuic: a silent UDP port ends in a connect timeout', async () => {

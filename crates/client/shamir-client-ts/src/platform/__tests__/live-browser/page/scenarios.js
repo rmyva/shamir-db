@@ -44,6 +44,25 @@ const steps = {
     return { before, after: client.generation() };
   },
 
+  async staleResumeWebTransport({ port, certificateHash }) {
+    let stale;
+    try {
+      stale = await reconnect({
+        host: location.hostname,
+        port,
+        ...state,
+        ...overWebTransport(certificateHash),
+      });
+    } catch (error) {
+      if (error.name === 'ReconnectRequiredError') {
+        return { refused: error.name, requiresPrimaryLogin: error.requiresPrimaryLogin === true };
+      }
+      throw error;
+    }
+    await stale.close();
+    throw new Error('a stale handle must not open a session');
+  },
+
   async signIn({ port, username, password, pin }) {
     client = await app.signIn({ port, username, password, trustedPin: Uint8Array.from(pin) });
     return { origin: location.origin, sessionIdLength: client.sessionId().length, pin: client.trustedPin() };

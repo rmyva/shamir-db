@@ -76,6 +76,20 @@ describe('WebTransportSocket reading', () => {
     expect(session.closeCalls).toBe(1);
   });
 
+  it('takes a record of exactly the frame limit', async () => {
+    const LIMIT = 16 * 1024 * 1024;
+    const { session, frames, ended } = await open();
+    const wire = new Uint8Array(LIMIT + 4);
+    new DataView(wire.buffer).setUint32(0, LIMIT);
+    wire[wire.length - 1] = 0xab;
+    session.serverSend(wire);
+    session.serverFin();
+    expect(await ended).toBeUndefined();
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.length).toBe(LIMIT + 4);
+    expect(frames[0]![LIMIT + 3]).toBe(0xab);
+  });
+
   it('takes a zero length as the close marker', async () => {
     const clean = await open();
     clean.session.serverSend(concat(FIRST, record()));

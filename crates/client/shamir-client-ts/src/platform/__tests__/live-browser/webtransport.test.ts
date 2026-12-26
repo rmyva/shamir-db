@@ -105,6 +105,21 @@ describe.skipIf(!SERVER_AVAILABLE || BROWSER === undefined)('browser client over
       expect(signedIn).toEqual({ origin: `https://${pages!.authority(ALLOWED)}`, sessionIdLength: 32, pin });
     }));
 
+  it('refuses a server that is not the pinned one', () =>
+    diagnosed('wrong pin', async () => {
+      const other = await open(ALLOWED);
+      const wrong = pin.map((byte, i) => (i === 0 ? byte ^ 1 : byte));
+      try {
+        const outcome = await other.step('signInWebTransport', { ...login(), pin: wrong });
+        expect(outcome).toMatchObject({
+          ok: false,
+          error: { name: 'ServerIdentityChangedError', reason: 'pin_mismatch' },
+        });
+      } finally {
+        await other.close();
+      }
+    }));
+
   it('writes and reads a reply of many packets', () =>
     diagnosed('query', async () => {
       const rows = Array.from({ length: 200 }, (_, i) => ({
@@ -123,6 +138,11 @@ describe.skipIf(!SERVER_AVAILABLE || BROWSER === undefined)('browser client over
         certificateHash,
       });
       expect(BigInt(after)).toBe(BigInt(before) + 1n);
+      const stale = await page!.run<{ refused: string; requiresPrimaryLogin: boolean }>(
+        'staleResumeWebTransport',
+        { port: server!.webTransportPort!, certificateHash },
+      );
+      expect(stale).toEqual({ refused: 'ReconnectRequiredError', requiresPrimaryLogin: true });
       expect(await page!.run('logout')).toBe(1);
     }));
 
