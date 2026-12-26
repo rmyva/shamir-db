@@ -11,7 +11,7 @@ use shamir_query_types::wire::replicated::{
 use crate::replication::error::ReplError;
 
 /// Decode exactly one numeric Pull event payload and preserve loop refusal.
-pub(in crate::replication::follower_loop) fn decode_events_strict(
+pub(in crate::sync::replication::follower_loop) fn decode_events_strict(
     bytes: &[u8],
 ) -> Result<Vec<ReplicatedEvent>, ReplError> {
     if msgpack_extent::depth_exceeds(bytes, msgpack_extent::DEFAULT_MAX_INPUT, MAX_RAW_WIRE_DEPTH) {

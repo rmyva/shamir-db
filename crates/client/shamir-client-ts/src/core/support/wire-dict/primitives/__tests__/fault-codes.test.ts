@@ -27,7 +27,7 @@ describe('shared WireFaultCode label table', () => {
       rustSource.matchAll(/Self::\w+\s*=>\s*\{?\s*"([a-z0-9_]+)"/g),
       (match) => match[1]!,
     );
-    expect(rustLabels).toHaveLength(112);
+    expect(rustLabels).toHaveLength(113);
     expect(rustLabels).toEqual(WIRE_FAULT_CODE_LABELS);
     expect(WIRE_FAULT_CODE_LABELS.slice(34)).toEqual([
       'cursor_expired',
@@ -180,12 +180,12 @@ describe('shared WireFaultCode label table', () => {
     expect(wireFaultLabel({ code: 59 })).toBe('result_too_large');
     expect(wireFaultLabel({ code: 60 })).toBe('schema_migration_in_progress');
     expect(wireFaultLabel({ code: 70 })).toBe('server_busy');
-    expect(wireFaultLabel({ code: 112 })).toBeUndefined();
+    expect(wireFaultLabel({ code: 113 })).toBeUndefined();
     expect(wireFaultLabel('cursor_expired')).toBeUndefined();
     expect(wireFaultLabel(null)).toBeUndefined();
     expect(wireFaultLabel({ code: 1.5 })).toBeUndefined();
     expect(wireFaultLabelFromCode(59)).toBe('result_too_large');
-    expect(wireFaultLabelFromCode(112)).toBeUndefined();
+    expect(wireFaultLabelFromCode(113)).toBeUndefined();
   });
 
   it.each([

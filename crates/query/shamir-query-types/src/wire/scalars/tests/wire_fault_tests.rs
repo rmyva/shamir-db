@@ -51,7 +51,7 @@ fn member_ten_and_fault_maps_refuse_invalid_forms() {
         &[0x82, 0x00, 0x0a, 0x00, 0x00, 0x06][..],
         &[0x81, 0x00, 0x0a, 0x00][..],
         // first unassigned fault code (FK1 §15 pins the closed namespace)
-        &[0x81, 0x00, 112][..],
+        &[0x81, 0x00, 113][..],
         &[0x82, 0x00, 0x0a, 0x0a, 0x90][..],
     ] {
         assert!(wire_decode::<WireFault>(bytes).is_err(), "{bytes:02x?}");
@@ -396,8 +396,8 @@ fn every_code_round_trips_number_label_and_serde() {
         assert_eq!(bytes, expected, "encoding {label}");
         assert_eq!(wire_decode::<WireFault>(&bytes).unwrap(), fault);
     }
-    assert_eq!(WireFaultCode::from_number(112), None);
-    assert!(wire_decode::<WireFault>(&[0x81, 0x00, 112]).is_err());
+    assert_eq!(WireFaultCode::from_number(113), None);
+    assert!(wire_decode::<WireFault>(&[0x81, 0x00, 113]).is_err());
     assert_eq!(WireFaultCode::all().count(), TABLE.len());
 }
 

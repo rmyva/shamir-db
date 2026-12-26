@@ -5,6 +5,7 @@ use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
 
 use crate::engine::repo::{BoxRepoFactory, RepoConfig};
 use crate::engine::table::TableConfig;
+use crate::shamir_db::dict_scope::field_scope;
 use crate::shamir_db::ShamirDb;
 
 const DB: &str = "testdb";
@@ -58,14 +59,19 @@ async fn wait(shamir: &ShamirDb, user: u64, version: u64) -> Result<VisibilitySt
 #[tokio::test]
 async fn a_user_of_one_table_waits_for_the_own_write() {
     let shamir = minimal_rights().await;
+    let scope = field_scope(&shamir, DB, REPO, &["id"]).await;
     let mut batch = Batch::new();
     batch.transactional();
-    batch.insert(
-        "w",
-        insert("mine").row(doc().set("id", "own").expect("field")),
-    );
+    batch.scopes([scope.scope.clone()]);
+    batch
+        .try_insert(
+            "w",
+            insert("mine").row(doc().set("id", "own").expect("field")),
+            scope.resolver.as_ref(),
+        )
+        .expect("insert");
     let response = shamir
-        .execute_as(Actor::User(USER), DB, &batch.build())
+        .execute_as(Actor::User(USER), DB, &batch.try_build().expect("batch"))
         .await
         .unwrap();
     let version = response

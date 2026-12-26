@@ -16,6 +16,7 @@ use shamir_query_types::filter::MAX_FILTER_DEPTH;
 use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::codec::wire_encode;
 
+use crate::row_util::ScopeFieldIds;
 use crate::scope_util::field_scope;
 
 /// Frames of the guest's own recursion, within its 512 KiB of stack.
@@ -110,9 +111,16 @@ async fn deepest_db_execute_fits_the_call_stack() {
     run(&shamir, &batch).await;
 
     for (table, row) in [
-        ("parents", doc().set("pid", 1)),
-        ("parents", doc().set("pid", 2)),
-        ("children", doc().set("pid", 1).set("n", 1)),
+        ("parents", doc().set("pid", 1).expect("field")),
+        ("parents", doc().set("pid", 2).expect("field")),
+        (
+            "children",
+            doc()
+                .set("pid", 1)
+                .expect("field")
+                .set("n", 1)
+                .expect("field"),
+        ),
     ] {
         let mut batch = Batch::new();
         batch.id(4);
@@ -154,7 +162,13 @@ async fn deepest_db_execute_fits_the_call_stack() {
             update("children")
                 .scoped(resolver.clone())
                 .where_(filter)
-                .set(doc().set("pid", 2).set("n", 2)),
+                .set(
+                    doc()
+                        .set("pid", 2)
+                        .expect("field")
+                        .set("n", 2)
+                        .expect("field"),
+                ),
         )
         .expect("update");
     let request = wire_encode(&batch.try_build().expect("update request")).expect("encode");

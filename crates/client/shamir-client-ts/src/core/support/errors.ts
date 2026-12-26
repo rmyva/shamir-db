@@ -252,6 +252,7 @@ export const FAULT_CODE_CLIENT_ACTION: Readonly<Record<string, FaultClientAction
   unsupported_query_version: 'check_availability',
   transaction_aborted: 'refresh_state',
   tx_rollback_only: 'rollback_and_restart',
+  as_of_below_history_floor: 'correct_or_refresh_selection',
 });
 
 /** Required client recovery action for a fault label; undefined for codes 0..=37 and unknown labels. */

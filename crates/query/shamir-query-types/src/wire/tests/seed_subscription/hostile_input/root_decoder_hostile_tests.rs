@@ -146,6 +146,7 @@ fn request_error_kind(error: &RequestDecodeError) -> &'static str {
         }
         RequestDecodeError::NumericCaps(_) => "numeric_caps",
         RequestDecodeError::NumericDecode(_) => "numeric_decode",
+        RequestDecodeError::TooManyValues => "too_many_values",
     }
 }
 
