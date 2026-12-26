@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use shamir_collections::THasher;
+use shamir_connect::server::lockout::host_of;
 use tokio::sync::Notify;
 
 /// Cap-tracker. Cheaply cloneable — wraps an `Arc<AtomicUsize>` and a
@@ -223,7 +224,8 @@ impl PerIpLimiter {
         }
     }
 
-    /// Try to reserve a per-IP slot for one new connection from `ip`.
+    /// Try to reserve a per-IP slot for one new connection from `ip`, counted
+    /// per host ([`host_of`]).
     /// Returns `Some(guard)` on success — drop the guard to release the
     /// slot. Returns `None` when this IP is already at its cap.
     ///
@@ -246,6 +248,7 @@ impl PerIpLimiter {
                 ip: None,
             });
         }
+        let ip = host_of(ip);
 
         // Materialise the per-IP atomic if this is the first connection
         // from `ip`. `entry()` always takes the shard's WRITE lock (it must
@@ -296,7 +299,7 @@ impl PerIpLimiter {
             return 0;
         }
         self.counts
-            .get(&ip)
+            .get(&host_of(ip))
             .map(|e| e.value().load(Ordering::Relaxed))
             .unwrap_or(0)
     }

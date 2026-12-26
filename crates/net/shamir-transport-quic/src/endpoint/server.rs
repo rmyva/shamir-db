@@ -1,17 +1,21 @@
 //! [`QuicListener`]: the server side.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::Endpoint;
+use quinn::{Endpoint, EndpointConfig, TokioRuntime};
 
 use super::tls::{server_config, webtransport_server_config};
 use crate::channel::QuicConnection;
 use crate::error::QuicError;
+use crate::limits;
 
 /// A bound UDP socket accepting QUIC connections.
 pub struct QuicListener {
     endpoint: Endpoint,
+    config: quinn::ServerConfig,
+    addr: SocketAddr,
 }
 
 impl QuicListener {
@@ -30,8 +34,45 @@ impl QuicListener {
     }
 
     fn with_config(addr: SocketAddr, config: quinn::ServerConfig) -> Result<Self, QuicError> {
-        let endpoint = Endpoint::server(config, addr)?;
-        Ok(Self { endpoint })
+        let mut endpoint_config = EndpointConfig::default();
+        endpoint_config.supported_versions(vec![limits::QUIC_V1]);
+        let endpoint = Endpoint::new(
+            endpoint_config,
+            Some(config.clone()),
+            UdpSocket::bind(addr)?,
+            Arc::new(TokioRuntime),
+        )?;
+        let addr = endpoint.local_addr()?;
+        Ok(Self {
+            endpoint,
+            config,
+            addr,
+        })
+    }
+
+    /// Replace an endpoint that stopped: give up its socket and bind the same
+    /// address again, every `pause`, until it succeeds. `failed` sees each
+    /// attempt that did not.
+    pub async fn rebind(self, pause: Duration, mut failed: impl FnMut(&QuicError)) -> Self {
+        let Self {
+            endpoint,
+            config,
+            addr,
+        } = self;
+        drop(endpoint);
+        loop {
+            tokio::time::sleep(pause).await;
+            match Self::with_config(addr, config.clone()) {
+                Ok(listener) => return listener,
+                Err(error) => failed(&error),
+            }
+        }
+    }
+
+    /// Stops the endpoint under its owner, as a dead socket would.
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
+        self.endpoint.close(0u32.into(), b"");
     }
 
     /// The bound address.
@@ -39,9 +80,10 @@ impl QuicListener {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// The next connection attempt; `None` once the endpoint is closed. Only an
-    /// attempt whose address is validated is returned: every other is answered
-    /// with a Retry, so a spoofed source address costs the caller nothing.
+    /// The next connection attempt; `None` once the endpoint is closed or
+    /// stopped ([`Self::rebind`]).
+    /// Only an attempt whose address is validated is returned: every other is
+    /// answered with a Retry, so a spoofed source address costs the caller nothing.
     pub async fn accept(&self) -> Option<QuicIncoming> {
         loop {
             let incoming = self.endpoint.accept().await?;

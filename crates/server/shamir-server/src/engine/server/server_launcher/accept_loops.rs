@@ -4,9 +4,11 @@
 //! every connection task under `run_until_cancelled`.
 
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use shamir_transport_ipc::IpcListener;
 use shamir_transport_quic::{
     Delivery, QuicConnection, QuicError, QuicIncoming, QuicListener, QuicStream, Refusal,
@@ -20,11 +22,13 @@ use shamir_transport_ws::tls_exporter::BROWSER_CHANNEL_BINDING;
 use shamir_transport_ws::{PreAuthLimited, MAX_PRE_AUTH_BYTES};
 
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 
 use crate::conn_limiter::{ConnLimiter, PerIpLimiter};
 use crate::connection::{handle_connection, ConnectionContext};
 use crate::framer::{TcpFramer, WsFramer};
+use crate::observability::ListenerHealth;
 
 use super::helpers::{run_until_cancelled, IPC_PEER_ADDR};
 
@@ -281,18 +285,55 @@ const QUIC_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// within the shutdown's connection drain budget.
 const QUIC_STOP_WAIT: Duration = Duration::from_secs(6);
 
+/// The pause before a stopped QUIC endpoint is bound again.
+const QUIC_REBIND_PAUSE: Duration = Duration::from_secs(1);
+
+/// Failures with no connection taken in between after which the server is not
+/// ready.
+const QUIC_FAILURES_UNTIL_NOT_READY: u32 = 3;
+
+/// What one QUIC listener has told [`ListenerHealth`].
+struct QuicFailures {
+    health: Arc<ListenerHealth>,
+    count: u32,
+    down: bool,
+}
+
+impl QuicFailures {
+    fn failed(&mut self) {
+        metrics::counter!("shamir_listener_failures_total", "transport" => "quic").increment(1);
+        self.count = self.count.saturating_add(1);
+        if self.count >= QUIC_FAILURES_UNTIL_NOT_READY && !self.down {
+            self.down = true;
+            self.health.lost();
+        }
+    }
+
+    fn restored(&mut self) {
+        if std::mem::take(&mut self.down) {
+            self.health.restored();
+        }
+    }
+}
+
 /// QUIC accept loop — `binding_mode = TlsExporter`, or with `origins` the
 /// browser profile over WebTransport (`TlsNoExport`). Slots are reserved before
 /// the handshake, as on TCP, for validated addresses only (the listener answers
 /// every other with a Retry).
 pub(super) async fn accept_loop_quic(
-    listener: QuicListener,
+    mut listener: QuicListener,
     ctx: Arc<ConnectionContext>,
     shutdown: tokio_util::sync::CancellationToken,
     limiter: ConnLimiter,
     per_ip: PerIpLimiter,
     origins: Option<Arc<BrowserOriginPolicy>>,
+    health: Arc<ListenerHealth>,
 ) {
+    let mut failures = QuicFailures {
+        health,
+        count: 0,
+        down: false,
+    };
     loop {
         tokio::select! {
             biased;
@@ -300,11 +341,24 @@ pub(super) async fn accept_loop_quic(
                 tracing::debug!("accept_loop_quic: shutdown cancelled, exiting");
                 break;
             }
-            incoming = listener.accept() => {
-                let Some(incoming) = incoming else {
-                    tracing::warn!("quic endpoint closed, accept loop exits");
-                    break;
+            // A panic of the library ends the endpoint the same way.
+            accepted = AssertUnwindSafe(listener.accept()).catch_unwind() => {
+                let Ok(Some(incoming)) = accepted else {
+                    tracing::error!("quic endpoint stopped, binding it again");
+                    failures.failed();
+                    let rebound = listener.rebind(QUIC_REBIND_PAUSE, |error| {
+                        tracing::error!(%error, "quic endpoint could not be bound");
+                        failures.failed();
+                    });
+                    listener = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return,
+                        rebound = rebound => rebound,
+                    };
+                    failures.restored();
+                    continue;
                 };
+                failures.count = 0;
                 let peer_addr = incoming.remote_address();
                 let guard = match limiter.try_acquire() {
                     Some(g) => g,
@@ -358,7 +412,9 @@ async fn serve_quic(
     origins: Option<Arc<BrowserOriginPolicy>>,
 ) {
     let peer_addr = incoming.remote_address();
-    let handshake = tokio::time::timeout(ctx.auth_init_timeout, incoming.handshake());
+    // One bound for everything up to the first frame.
+    let deadline = Instant::now() + ctx.auth_init_timeout;
+    let handshake = tokio::time::timeout_at(deadline, incoming.handshake());
     let connection = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return,
@@ -382,9 +438,19 @@ async fn serve_quic(
     {
         let served = async {
             match &origins {
-                None => serve_quic_stream(ctx, peer_addr, &connection, &mut delivery).await,
+                None => {
+                    serve_quic_stream(ctx, peer_addr, &connection, deadline, &mut delivery).await
+                }
                 Some(origins) => {
-                    serve_webtransport(ctx, peer_addr, &connection, origins, &mut delivery).await
+                    serve_webtransport(
+                        ctx,
+                        peer_addr,
+                        &connection,
+                        deadline,
+                        origins,
+                        &mut delivery,
+                    )
+                    .await
                 }
             }
         };
@@ -412,6 +478,7 @@ async fn serve_quic_stream(
     ctx: Arc<ConnectionContext>,
     peer_addr: SocketAddr,
     connection: &QuicConnection,
+    deadline: Instant,
     delivery: &mut Option<Delivery>,
 ) {
     let exporter = match connection.exporter() {
@@ -422,14 +489,28 @@ async fn serve_quic_stream(
         }
     };
     // The stream appears with the client's first bytes.
-    match tokio::time::timeout(ctx.auth_init_timeout, connection.accept_stream()).await {
+    match tokio::time::timeout_at(deadline, connection.accept_stream()).await {
         Ok(Ok(mut stream)) => {
             *delivery = Some(stream.delivery());
-            handle_connection(ctx, peer_addr, TcpFramer::new(stream), exporter).await;
+            let framer = quic_framer(stream, connection, deadline);
+            handle_connection(ctx, peer_addr, framer, exporter).await;
         }
         Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "quic stream not opened"),
         Err(_) => tracing::debug!(?peer_addr, "quic stream not opened in time"),
     }
+}
+
+/// The framing of TCP over the connection's stream: the first frame is due by
+/// `deadline`, and the login widens what the peer may send unread.
+fn quic_framer(
+    stream: QuicStream,
+    connection: &QuicConnection,
+    deadline: Instant,
+) -> TcpFramer<QuicStream> {
+    let connection = connection.clone();
+    TcpFramer::new(stream)
+        .with_first_frame_deadline(deadline)
+        .with_on_login(move || connection.lift_receive_window())
 }
 
 /// The browser profile: the CONNECT request (path, `Origin`), then the
@@ -439,15 +520,16 @@ async fn serve_webtransport(
     ctx: Arc<ConnectionContext>,
     peer_addr: SocketAddr,
     connection: &QuicConnection,
+    deadline: Instant,
     origins: &BrowserOriginPolicy,
     delivery: &mut Option<Delivery>,
 ) {
     let session = open_webtransport(peer_addr, connection, origins);
-    match tokio::time::timeout(ctx.auth_init_timeout, session).await {
+    match tokio::time::timeout_at(deadline, session).await {
         Ok(Ok(Some((mut stream, origin)))) => {
             *delivery = Some(stream.delivery());
             let ctx = Arc::new(ctx.with_origin(origin));
-            let framer = TcpFramer::new(stream);
+            let framer = quic_framer(stream, connection, deadline);
             handle_connection(ctx, peer_addr, framer, BROWSER_CHANNEL_BINDING).await;
         }
         Ok(Ok(None)) => {}
