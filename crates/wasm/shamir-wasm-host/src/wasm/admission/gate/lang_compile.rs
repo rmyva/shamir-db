@@ -13,16 +13,20 @@
 //!
 //! Both factories derive the admission policy from the engine (never the
 //! caller's `options.admission`), run `WasmEngine::validate_limits` first
-//! (mirroring `from_binary_admitted_blocking`), and wrap the entire
-//! compile+admit+build body in `run_gated_compile` — the same single-permit
-//! discipline as `check_module` and `WasmFunction::from_binary_admitted_blocking`,
-//! which are NEVER nested here (each owns its own gate). The gate's 10-second
-//! async timeout starts AFTER the permit is granted; it cannot cancel the
-//! worker and no output is persisted on expiry.
+//! (mirroring `from_binary_admitted_blocking`), acquire one gate permit via
+//! `WasmEngine::acquire_compile_permit` and wrap the entire
+//! compile+admit+build body in `CompileGatePermit::run` — the same
+//! single-permit discipline as `check_module` and
+//! `WasmFunction::from_binary_admitted_blocking`, which are NEVER nested
+//! here (each owns its own gate). The permit wait and the join are capped
+//! by independent `max_compile_time` budgets; the wait expires BEFORE the
+//! permit is granted; a join timeout cannot cancel the worker and no output
+//! is persisted on expiry.
 //!
 //! # Permit acquire/hold/drop points
 //!
-//! * ACQUIRE: inside `run_gated_compile`, before the blocking job starts.
+//! * ACQUIRE: in `acquire_compile_permit` (directly, or inside
+//!   `run_gated_compile`), before the blocking job starts.
 //! * HOLD: the gate passes the owned permit into the job closure, which
 //!   moves it onward into the fixed-stack worker thread's closure.
 //! * DROP: the END OF THE WORKER THREAD's closure — the design rule
@@ -35,7 +39,7 @@
 
 use crate::runtime::error::{FnResult, FunctionError};
 use crate::wasm::admission::gate::check::check_module_ungated;
-use crate::wasm::admission::gate::compile_gate::run_gated_compile;
+use crate::wasm::admission::gate::compile_gate::{acquire_compile_permit, CompileGatePermit};
 use crate::wasm::admission::{admit_module, AdmissionPolicy, ModuleReport};
 use crate::wasm::engine::{TierMode, WasmEngine, WasmLimits};
 use crate::wasm::wasm_function::WasmFunction;
@@ -58,7 +62,83 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 /// to leave room for the `" [truncated]"` marker.
 const RENDERED_ERROR_MAX_BYTES: usize = 8 * 1024;
 
+impl WasmEngine {
+    /// Acquires one compile-gate permit under the engine's own admission
+    /// policy (the same policy the source-service factories derive — the
+    /// caller's options are never trusted).
+    ///
+    /// Under the engine's `AdmissionLimits` the wait is capped by
+    /// `max_compile_time`; on expiry the call errors and no permit was
+    /// granted. The caller must pass the returned permit to
+    /// [`CompileGatePermit::create_shamir_source`] or
+    /// [`CompileGatePermit::check_shamir_source`] (which consume it), or drop
+    /// it to release the permit. This lets a caller run its own preparation
+    /// (e.g. the catalogue snapshot) before the gate is held, or hold the
+    /// gate across that preparation when the snapshot must be taken under
+    /// the permit.
+    pub async fn acquire_compile_permit(self: Arc<Self>) -> FnResult<CompileGatePermit> {
+        let policy = AdmissionPolicy::Admission(*self.admission_limits());
+        acquire_compile_permit(&self, &policy).await
+    }
+}
+
+impl CompileGatePermit {
+    /// Compiles `source` while holding this permit and assembles a hosted
+    /// [`WasmFunction`]; consumes the permit. One gate permit covers compile
+    /// + admission + build; the permit drops with the fixed-stack worker's
+    /// real exit. The caller's `options.admission` is never trusted: it is
+    /// replaced by the engine's limits.
+    pub async fn create_shamir_source(
+        self,
+        source: String,
+        mut options: CompileOptions,
+        limits: WasmLimits,
+        mode: TierMode,
+    ) -> FnResult<(WasmFunction, Vec<u8>, ModuleReport, Option<Vec<u8>>)> {
+        self.engine().validate_limits(&limits)?;
+        options.admission = *self.engine().admission_limits();
+        let policy = AdmissionPolicy::Admission(*self.engine().admission_limits());
+        let engine = Arc::clone(self.engine());
+        self.run(&policy, move |permit| {
+            let (wasm, signature) = compile_in_worker(permit, &policy, source, options)?;
+            // Host-side second admission (the compiler already self-admitted
+            // under the same limits).
+            let report = admit_module(&wasm, &policy)?;
+            let function =
+                WasmFunction::from_sanitized_ungated(engine, wasm.clone().into(), limits, mode)?;
+            Ok((function, wasm, report, signature))
+        })
+        .await
+    }
+
+    /// Compiles `source` while holding this permit and runs the full check
+    /// pipeline (admission plus uncached tier-specific compilation),
+    /// persisting nothing; consumes the permit.
+    pub async fn check_shamir_source(
+        self,
+        source: String,
+        mut options: CompileOptions,
+        limits: WasmLimits,
+        mode: TierMode,
+    ) -> FnResult<ModuleReport> {
+        self.engine().validate_limits(&limits)?;
+        options.admission = *self.engine().admission_limits();
+        let policy = AdmissionPolicy::Admission(*self.engine().admission_limits());
+        let engine = Arc::clone(self.engine());
+        self.run(&policy, move |permit| {
+            let (wasm, _) = compile_in_worker(permit, &policy, source, options)?;
+            check_module_ungated(&engine, &wasm, &policy, mode)
+        })
+        .await
+    }
+}
+
 /// Compiles `source` and assembles a hosted [`WasmFunction`].
+///
+/// Convenience wrapper: acquires one gate permit under the engine's policy
+/// (see [`WasmEngine::acquire_compile_permit`]) and passes it to
+/// [`CompileGatePermit::create_shamir_source`]. Callers that must prepare
+/// under the gate (or before it) use the split form instead.
 ///
 /// One gate permit covers compile + admission + build. The returned
 /// [`ModuleReport`] is the host-side second scan; it equals the compiler's
@@ -73,26 +153,19 @@ pub async fn create_shamir_source(
     mode: TierMode,
 ) -> FnResult<(WasmFunction, Vec<u8>, ModuleReport, Option<Vec<u8>>)> {
     engine.validate_limits(&limits)?;
-    // The caller's options.admission is never trusted: derive both the
-    // compiler's self-admission limits and the gate policy from the engine.
-    let mut options = options;
-    options.admission = *engine.admission_limits();
-    let policy = AdmissionPolicy::Admission(*engine.admission_limits());
-    let gate = Arc::clone(&engine);
-    run_gated_compile(&gate, &policy, move |permit| {
-        let (wasm, signature) = compile_in_worker(permit, &policy, source, options)?;
-        // Host-side second admission (the compiler already self-admitted
-        // under the same limits).
-        let report = admit_module(&wasm, &policy)?;
-        let function =
-            WasmFunction::from_sanitized_ungated(engine, wasm.clone().into(), limits, mode)?;
-        Ok((function, wasm, report, signature))
-    })
-    .await
+    engine
+        .acquire_compile_permit()
+        .await?
+        .create_shamir_source(source, options, limits, mode)
+        .await
 }
 
 /// Compiles `source` and runs the full check pipeline (admission plus
 /// uncached tier-specific compilation), persisting nothing.
+///
+/// Convenience wrapper: acquires one gate permit under the engine's policy
+/// (see [`WasmEngine::acquire_compile_permit`]) and passes it to
+/// [`CompileGatePermit::check_shamir_source`].
 pub async fn check_shamir_source(
     engine: Arc<WasmEngine>,
     source: String,
@@ -101,15 +174,11 @@ pub async fn check_shamir_source(
     mode: TierMode,
 ) -> FnResult<ModuleReport> {
     engine.validate_limits(&limits)?;
-    let mut options = options;
-    options.admission = *engine.admission_limits();
-    let policy = AdmissionPolicy::Admission(*engine.admission_limits());
-    let gate = Arc::clone(&engine);
-    run_gated_compile(&gate, &policy, move |permit| {
-        let (wasm, _) = compile_in_worker(permit, &policy, source, options)?;
-        check_module_ungated(&engine, &wasm, &policy, mode)
-    })
-    .await
+    engine
+        .acquire_compile_permit()
+        .await?
+        .check_shamir_source(source, options, limits, mode)
+        .await
 }
 
 /// Runs `shamir_lang::compile` on the fixed-stack worker while holding the

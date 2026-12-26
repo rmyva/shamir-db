@@ -1,13 +1,18 @@
 //! Unix domain socket implementation of [`crate::IpcListener`] / [`crate::IpcStream`].
 //!
-//! Socket parents are checked for effective-UID ownership and absence of
-//! group/world write bits before bind. This pathname check does not prevent
-//! same-UID races or replacement of an ancestor directory; identity-guarded
-//! cleanup protects against a replaced final socket entry, not those races.
+//! The socket is bound inside a mode-`0700` staging directory next to the
+//! requested path, restricted to `0600` there, and only then hard-linked to
+//! the public path — so the public entry never exists with wider rights than
+//! `0600`, regardless of the process umask. The link is no-clobber
+//! (`hard_link` fails on an existing path); a stale occupant is reclaimed
+//! first, a live one refuses the bind. Socket parents are checked for
+//! effective-UID ownership and absence of group/world write bits before
+//! bind; same-UID races and ancestor-directory replacement remain out of
+//! scope (identity-guarded cleanup protects the final socket entry only).
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use tokio::net::{UnixListener as TokioUnixListener, UnixStream};
 
@@ -44,6 +49,10 @@ impl IpcListener {
     /// (owner read/write only) — this IS the authorization boundary for
     /// the `binding_mode = 0x00` plain-transport handshake that follows
     /// (spec TRANSPORT_UNIX.md).
+    ///
+    /// The listener is created inside a private (`0700`) staging directory,
+    /// restricted to `0600` while still private, and then hard-linked to
+    /// `path`: the public entry is never observable with wider rights.
     pub async fn bind(path: &str) -> io::Result<Self> {
         crate::validate_endpoint(path)?;
         Self::bind_with(Path::new(path), |p| {
@@ -54,7 +63,8 @@ impl IpcListener {
 
     /// Testable core of [`IpcListener::bind`]: `set_perms` is the hook that
     /// restricts the socket file (the real one applies `0600`); tests inject
-    /// failures here.
+    /// failures here. The hook runs on the staging socket, before it is
+    /// linked to the public path.
     pub(crate) async fn bind_with(
         path: &Path,
         set_perms: impl Fn(&Path) -> io::Result<()>,
@@ -72,27 +82,53 @@ impl IpcListener {
                 "Unix IPC socket parent must be owned by the effective user and not group/world writable",
             ));
         }
-        let inner = match TokioUnixListener::bind(path) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-                reclaim_stale_socket(path).await?;
-                TokioUnixListener::bind(path)?
-            }
-            Err(error) => return Err(error),
-        };
-        let metadata = std::fs::symlink_metadata(path)?;
+        // Private staging: the guard removes the staged socket and the
+        // staging directory on every exit path, success included (the
+        // staged name is one hard link; the published link keeps the
+        // socket alive).
+        let staging = StagingDir::create(parent, effective_uid)?;
+        let inner = TokioUnixListener::bind(&staging.socket_path)?;
+        let metadata = std::fs::symlink_metadata(&staging.socket_path)?;
         if !metadata.file_type().is_socket() {
-            drop(inner);
+            return Err(io::Error::other(
+                "staged IPC endpoint was replaced before permissions were applied",
+            ));
+        }
+        let identity = (metadata.dev(), metadata.ino());
+        set_perms(&staging.socket_path)?;
+        let staged = std::fs::symlink_metadata(&staging.socket_path)?;
+        if !staged.file_type().is_socket() || (staged.dev(), staged.ino()) != identity {
+            return Err(io::Error::other(
+                "staged IPC endpoint changed before publication",
+            ));
+        }
+        if staged.mode() & 0o777 != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "staged IPC socket is not exactly owner-only 0600",
+            ));
+        }
+        // Publish: no-clobber link of the already-private socket. A stale
+        // occupant of the public path is reclaimed first; a live one
+        // refuses the bind and leaves the original untouched.
+        if let Err(error) = std::fs::hard_link(&staging.socket_path, path) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            reclaim_stale_socket(path).await?;
+            std::fs::hard_link(&staging.socket_path, path)?;
+        }
+        let published = std::fs::symlink_metadata(path)?;
+        if !published.file_type().is_socket() || (published.dev(), published.ino()) != identity {
+            remove_if_identity(path, identity);
             return Err(io::Error::other(
                 "bound IPC endpoint was replaced before ownership was recorded",
             ));
         }
-        let identity = (metadata.dev(), metadata.ino());
         let parent_after = match std::fs::metadata(parent) {
             Ok(metadata) => metadata,
             Err(e) => {
                 remove_if_identity(path, identity);
-                drop(inner);
                 return Err(e);
             }
         };
@@ -102,17 +138,10 @@ impl IpcListener {
             || parent_after.mode() & 0o022 != 0
         {
             remove_if_identity(path, identity);
-            drop(inner);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Unix IPC socket parent changed or is no longer trusted",
             ));
-        }
-        if let Err(e) = set_perms(path) {
-            // Cleanup only the socket created by this bind; never unlink a replacement.
-            remove_if_identity(path, identity);
-            drop(inner);
-            return Err(e);
         }
         Ok(Self {
             inner,
@@ -130,6 +159,63 @@ impl IpcListener {
     /// The filesystem path this listener is bound to.
     pub fn path(&self) -> &str {
         &self.path
+    }
+}
+
+/// Private `0700` staging directory holding the socket until it is
+/// restricted to exactly `0600` and hard-linked to the public path. `Drop`
+/// always removes the staged socket name and the directory: on failure it
+/// cleans the residue, on success it drops only the redundant staged hard
+/// link (the published link keeps the socket alive). A replacement of the
+/// public path is never touched from here.
+struct StagingDir {
+    dir: PathBuf,
+    socket_path: PathBuf,
+}
+
+impl StagingDir {
+    /// Creates `.<pid-hex>_<suffix-hex>` under `parent` with `DirBuilder`
+    /// mode `0700` (no global umask mutation; the umask can only narrow the
+    /// mode, and the post-create check rejects a directory that lost owner
+    /// bits or gained group/other bits). A pre-existing entry is never
+    /// adopted: each occupied suffix is skipped. The compact name and the
+    /// single-character socket name keep the extra directory's cost to the
+    /// `sockaddr_un` path length minimal (macOS allows 104 bytes).
+    fn create(parent: &Path, effective_uid: u32) -> io::Result<Self> {
+        let pid = std::process::id();
+        for suffix in 0..256u32 {
+            let dir = parent.join(format!(".{pid:x}_{suffix:x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let metadata = std::fs::symlink_metadata(&dir)?;
+                    if metadata.is_dir()
+                        && !metadata.file_type().is_symlink()
+                        && metadata.uid() == effective_uid
+                        && metadata.mode() & 0o077 == 0
+                        && metadata.mode() & 0o700 == 0o700
+                    {
+                        return Ok(Self {
+                            socket_path: dir.join("s"),
+                            dir,
+                        });
+                    }
+                    let _ = std::fs::remove_dir(&dir);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no free private staging directory for the IPC socket",
+        ))
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 

@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use shamir_collections::TFxMap;
 use shamir_types::access::{Actor, ResourceMeta};
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
@@ -9,7 +12,128 @@ use super::store::{
 };
 use super::SystemStore;
 
+type FunctionMetadata = TFxMap<String, QueryValue>;
+
+fn function_service(record: &QueryValue) -> QueryValue {
+    let mut service = new_map();
+    if let QueryValue::Map(fields) = record {
+        for (key, value) in fields.iter() {
+            if !matches!(key.as_str(), "wasm_b64" | "source") {
+                service.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    QueryValue::Map(service)
+}
+
 impl SystemStore {
+    /// Called at open or with the rebuild mutex held after invalidation.
+    pub(super) async fn rebuild_function_metadata(&self) -> DbResult<Arc<FunctionMetadata>> {
+        let mut metadata = FunctionMetadata::default();
+        for record in self.load_functions().await? {
+            let Some(name) = record.get("name").and_then(QueryValue::as_str) else {
+                continue;
+            };
+            // Match load_function's first row for duplicate names.
+            metadata
+                .entry(name.to_owned())
+                .or_insert_with(|| function_service(&record));
+        }
+        let snapshot = Arc::new(metadata);
+        self.function_metadata.store(Some(Arc::clone(&snapshot)));
+        Ok(snapshot)
+    }
+
+    async fn function_snapshot(&self) -> DbResult<Arc<FunctionMetadata>> {
+        if let Some(snapshot) = self.function_metadata.load_full() {
+            return Ok(snapshot);
+        }
+        let _guard = self.function_metadata_rebuild.lock().await;
+        match self.function_metadata.load_full() {
+            Some(snapshot) => Ok(snapshot),
+            None => self.rebuild_function_metadata().await,
+        }
+    }
+
+    async fn publish_function_change(
+        &self,
+        previous: Option<Arc<FunctionMetadata>>,
+        name: &str,
+        record: Option<&QueryValue>,
+    ) -> DbResult<()> {
+        let name_mismatch =
+            record.is_some_and(|row| row.get("name").and_then(QueryValue::as_str) != Some(name));
+        let Some(mut snapshot) = previous.filter(|_| !name_mismatch) else {
+            self.rebuild_function_metadata().await?;
+            return Ok(());
+        };
+        let metadata = Arc::make_mut(&mut snapshot);
+        if let Some(record) = record {
+            metadata.insert(name.to_owned(), function_service(record));
+        } else {
+            metadata.remove(name);
+        }
+        self.function_metadata.store(Some(snapshot));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_function_catalogue_reads(&self) {
+        self.function_catalogue_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn function_catalogue_read_count(&self) -> usize {
+        self.function_catalogue_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_function_catalogue_read(&self) {
+        self.function_catalogue_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_function_catalogue_bytes(&self, bytes: usize) {
+        self.function_catalogue_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn function_catalogue_byte_count(&self) -> usize {
+        self.function_catalogue_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn count_function_row(&self, value: &QueryValue) {
+        self.count_function_catalogue_bytes(rmp_serde::to_vec(value).expect("encode row").len());
+    }
+
+    pub(crate) async fn load_function_service(&self, name: &str) -> DbResult<Option<QueryValue>> {
+        #[cfg(test)]
+        self.count_function_catalogue_read();
+        let snapshot = self.function_snapshot().await?;
+        let row = snapshot.get(name);
+        #[cfg(test)]
+        if let Some(value) = row {
+            self.count_function_row(value);
+        }
+        Ok(row.cloned())
+    }
+
+    pub(crate) async fn load_function_services(&self) -> DbResult<Vec<QueryValue>> {
+        #[cfg(test)]
+        self.count_function_catalogue_read();
+        let snapshot = self.function_snapshot().await?;
+        let rows = snapshot.values();
+        #[cfg(test)]
+        let rows = rows.inspect(|value| self.count_function_row(value));
+        Ok(rows.cloned().collect())
+    }
+
     /// Persist a complete function catalogue entry. Replaces any existing
     /// record keyed by `name`, dropping fields omitted from `record`.
     /// Injects `owner`/`group`/`mode` from `meta` into the record.
@@ -29,7 +153,9 @@ impl SystemStore {
         name: &str,
         record: &QueryValue,
     ) -> DbResult<()> {
+        let _guard = self.function_metadata_rebuild.lock().await;
         self.catalogue_write_fault_gate()?;
+        let previous = self.function_metadata.swap(None);
         let table = self.table(TABLE_FUNCTIONS).await?;
         // First-ever save: no prior row exists (and `name` is un-interned),
         // so the replace's DELETE half is skipped entirely.
@@ -80,12 +206,15 @@ impl SystemStore {
         .map_err(|e| DbError::Internal(e.to_string()))?;
         self.persist_table_interner(&table, None).await?;
         self.flush_system_repo_durable(&table).await?;
-        Ok(())
+        self.publish_function_change(previous, name, Some(record))
+            .await
     }
 
     /// Remove a function catalogue entry by name.
     pub async fn remove_function(&self, name: &str) -> DbResult<()> {
+        let _guard = self.function_metadata_rebuild.lock().await;
         self.catalogue_write_fault_gate()?;
+        let previous = self.function_metadata.swap(None);
         let table = self.table(TABLE_FUNCTIONS).await?;
         // Never-written catalogue: nothing matches — absent, not an error.
         if table
@@ -94,7 +223,7 @@ impl SystemStore {
             .await?
             .is_none()
         {
-            return Ok(());
+            return self.publish_function_change(previous, name, None).await;
         }
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_FUNCTIONS),
@@ -108,7 +237,7 @@ impl SystemStore {
         self.delete_via_implicit_tx(&table, &op).await?;
         // Durable DDL — sync_wal + flush via shared helper.
         self.flush_system_repo_durable(&table).await?;
-        Ok(())
+        self.publish_function_change(previous, name, None).await
     }
 
     /// Load every persisted user record (including `password_hash` —
@@ -141,11 +270,13 @@ impl SystemStore {
                 result.corrupt_records.len()
             )));
         }
-        Ok(result
+        let rows = result
             .records
             .into_iter()
-            .map(|r| r.as_value().into_owned())
-            .collect())
+            .map(|r| r.as_value().into_owned());
+        #[cfg(test)]
+        let rows = rows.inspect(|value| self.count_function_row(value));
+        Ok(rows.collect())
     }
 
     /// Load a single function catalogue record by name.
@@ -177,11 +308,16 @@ impl SystemStore {
                 result.corrupt_records.len()
             )));
         }
-        Ok(result
+        let row = result
             .records
             .into_iter()
             .next()
-            .map(|r| r.as_value().into_owned()))
+            .map(|r| r.as_value().into_owned());
+        #[cfg(test)]
+        if let Some(value) = &row {
+            self.count_function_row(value);
+        }
+        Ok(row)
     }
 
     // Groups store (P3 metadata plates)

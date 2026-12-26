@@ -16,6 +16,20 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Unix IPC socket permissions
+- Fixed: a newly bound Unix IPC socket could be visible at its public path
+  before its permissions were restricted. It is now created in a private
+  staging directory and published only after being restricted to owner-only.
+
+### Function catalogue reads and compile deadlines
+- Fixed: calling stored functions and resolving checked nested calls now read
+  service metadata without loading the potentially large module/source fields.
+  Shamir create/check captures callable signatures under one compile permit.
+- Fixed: compile-permit waits now have their own admission compile-time cap,
+  rather than waiting indefinitely behind a busy gate. The permit wait and the
+  compile join are each capped by `max_compile_time` independently, not by one
+  shared deadline.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

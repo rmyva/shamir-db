@@ -10,6 +10,9 @@
 //! * [`create_shamir_source`] / [`check_shamir_source`] — the shamir source
 //!   service: compile `shamir-lang` source under one gate permit
 //!   (`admission::gate::lang_compile`).
+//! * [`CompileGatePermit`] / [`WasmEngine::acquire_compile_permit`] — the
+//!   split form of the same discipline: acquire the gate permit first, run
+//!   the source job later (e.g. with a catalogue snapshot taken under it).
 //! * [`verify_wasm_module`] / [`SANCTIONED_HOST_IMPORTS`] — import allowlist verification.
 
 mod admission;
@@ -22,7 +25,7 @@ mod wasm_function;
 pub use admission::metrics::{admission_rejection_totals, ADMISSION_REJECTION_REASONS};
 pub use admission::{
     admit_module, check_module, check_shamir_source, create_shamir_source, verify_wasm_module,
-    AdmissionError, AdmissionLimits, AdmissionPolicy, ModuleHash, ModuleReport,
+    AdmissionError, AdmissionLimits, AdmissionPolicy, CompileGatePermit, ModuleHash, ModuleReport,
     SANCTIONED_HOST_IMPORTS,
 };
 pub use compile_cache::metrics::{compile_cache_metrics, CompileCacheMetrics};

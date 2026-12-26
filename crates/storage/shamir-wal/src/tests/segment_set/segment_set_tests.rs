@@ -399,6 +399,17 @@ fn active_seg_path(dir: &std::path::Path) -> std::path::PathBuf {
 /// prefix.
 #[tokio::test]
 async fn torn_tail_only_on_active_sealed_intact() {
+    torn_tail_only_on_active_sealed_intact_with_tail(&[0xE7, 0x03, 0, 0, b'x', b'x']).await;
+}
+
+#[tokio::test]
+async fn zero_tail_only_on_active_sealed_intact() {
+    for tail_len in [0, 8, 4101] {
+        torn_tail_only_on_active_sealed_intact_with_tail(&vec![0; tail_len]).await;
+    }
+}
+
+async fn torn_tail_only_on_active_sealed_intact_with_tail(tail: &[u8]) {
     let dir = TempDir::new().unwrap();
     // The cap must straddle a single frame (one record does NOT cross it, two
     // do), so records seal in pairs and the LAST record stays in a non-empty
@@ -450,18 +461,16 @@ async fn torn_tail_only_on_active_sealed_intact() {
          torn frame coexists with a real record, not an empty file"
     );
 
-    // Hand-append a TORN frame to the ACTIVE segment: a len header claiming 999
-    // bytes follow but only 2 bytes written — exactly the crash-tail shape. The
-    // sealed segments are left untouched (fully written + fsync'd at seal, I4).
+    // Hand-append the requested crash tail to the ACTIVE segment. The sealed
+    // segments are left untouched (fully written + fsync'd at seal, I4).
     {
         let mut f = OpenOptions::new().append(true).open(&active).unwrap();
-        f.write_all(&999u32.to_le_bytes()).unwrap();
-        f.write_all(b"xx").unwrap();
+        f.write_all(tail).unwrap();
         f.flush().unwrap();
     }
 
-    // Reopen and replay: the torn tail in active is discarded, but EVERY sealed
-    // record AND the valid active record (v=70) survive. Zero errors.
+    // Reopen and replay: the crash tail in active is discarded, but EVERY sealed
+    // record AND the valid active record survive. Zero errors.
     let reopened = SegmentSet::open(dir.path().to_path_buf(), max_bytes)
         .await
         .unwrap();

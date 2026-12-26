@@ -2,12 +2,14 @@
 
 use crate::tests::wasm::admission::support::{limits_with, module};
 use crate::{
-    AdmissionLimits, AdmissionPolicy, FnResult, FunctionError, ModuleReport, TierMode, WasmEngine,
-    WasmEngineOptions, WasmFunction, WasmLimits,
+    check_module, AdmissionLimits, AdmissionPolicy, CompileOptions, FnResult, ModuleReport,
+    TierMode, WasmEngine, WasmEngineOptions, WasmFunction, WasmLimits,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const SCALAR: &str = "@entry scalar double(x: i64) -> i64 { return x + x; }\n";
 
 fn engine_with_gate(max_concurrent: usize) -> Arc<WasmEngine> {
     Arc::new(
@@ -128,4 +130,70 @@ async fn load_policy_ignores_the_time_cap() {
     assert!(admitted_compile(&engine, AdmissionPolicy::Load)
         .await
         .is_ok());
+}
+
+// #2622: the wait for a compile permit gets its own `max_compile_time`
+// deadline (independent of the join cap). While the permit is held, an
+// `Admission`-policy gated compile must be rejected by that deadline instead
+// of waiting forever, and the gate must work again once it is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permit_wait_deadline_rejects_while_the_gate_is_held() {
+    let engine = engine_with_gate(1);
+    let held = Arc::clone(&engine)
+        .acquire_compile_permit()
+        .await
+        .expect("the first permit must be granted on an empty gate");
+    let policy = AdmissionPolicy::Admission(limits_with(|l| {
+        l.max_compile_time = Duration::from_millis(150);
+    }));
+    // The outer watchdog bounds the whole wait: on the old code this test
+    // never finished because the permit wait had no deadline at all.
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        check_module(Arc::clone(&engine), &module(""), policy, TierMode::Auto),
+    )
+    .await
+    .expect("the permit wait must be bounded, not hang");
+    assert!(
+        outcome.is_err(),
+        "a gated compile behind a held permit must be rejected by the wait deadline"
+    );
+    drop(held);
+    assert!(check_module(
+        Arc::clone(&engine),
+        &module(""),
+        AdmissionPolicy::Load,
+        TierMode::Auto
+    )
+    .await
+    .is_ok());
+}
+
+// The split form: a pre-acquired permit runs the shamir source job through
+// `CompileGatePermit::check_shamir_source`, which consumes it; afterwards the
+// gate is fully available again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_permit_runs_the_source_check_and_is_released() {
+    let engine = engine_with_gate(1);
+    let held = Arc::clone(&engine)
+        .acquire_compile_permit()
+        .await
+        .expect("the permit must be granted on an empty gate");
+    let checked = tokio::time::timeout(
+        Duration::from_secs(30),
+        held.check_shamir_source(
+            SCALAR.to_string(),
+            CompileOptions::default(),
+            WasmLimits::default(),
+            TierMode::Auto,
+        ),
+    )
+    .await
+    .expect("the held job must not be capped by a wait deadline");
+    assert!(checked.is_ok(), "the source check must succeed");
+    assert_eq!(
+        engine.compile_permits().available_permits(),
+        1,
+        "the permit must be released after the job"
+    );
 }

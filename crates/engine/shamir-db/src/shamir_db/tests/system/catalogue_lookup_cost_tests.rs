@@ -15,6 +15,111 @@ use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
 #[tokio::test]
+async fn function_invocation_reads_metadata_not_large_wasm_payload() {
+    let db = ShamirDb::init_memory().await.expect("db");
+    let store = db.system_store();
+    let name = "large_wasm";
+    let base = wat::parse_str(
+        r#"(module
+            (memory (export "memory") 2)
+            (func (export "shamir_alloc") (param i32) (result i32) i32.const 1024)
+            (data (i32.const 0) "\07")
+            (func (export "shamir_call") (param i32 i32) (result i64) i64.const 1)
+        )"#,
+    )
+    .expect("valid module");
+    let target = 1024 * 1024;
+    let payload_len = target - base.len() - 4;
+    let mut wasm = base;
+    wasm.push(0);
+    encode_uleb(payload_len, &mut wasm);
+    wasm.resize(target, 0);
+    assert_eq!(wasm.len(), target);
+
+    db.create_function_with_opts_as(
+        name,
+        FunctionSource::Wasm(&wasm),
+        CreateFunctionOptions::default(),
+        Actor::System,
+    )
+    .await
+    .expect("create function");
+
+    let before_call = store.function_catalogue_byte_count();
+    db.invoke_function_as(name, Params::new(), Actor::System)
+        .await
+        .expect("invoke function");
+    let call_bytes = store.function_catalogue_byte_count() - before_call;
+    assert!(call_bytes > 0, "metadata read should be counted");
+    assert!(
+        call_bytes < target / 10,
+        "invocation read {call_bytes} bytes"
+    );
+
+    // `caller` triggers the conservative `call` scan without invoking the module.
+    let before_snapshot = store.function_catalogue_byte_count();
+    db.check_function_as(
+        Actor::System,
+        FunctionSource::Shamir("@entry scalar caller() -> i64 { return 1; }"),
+        TierMode::Auto,
+    )
+    .await
+    .expect("check source with a callable catalogue snapshot");
+    let snapshot_bytes = store.function_catalogue_byte_count() - before_snapshot;
+    assert!(snapshot_bytes > 0, "snapshot read should be counted");
+    assert!(
+        snapshot_bytes < target / 10,
+        "snapshot read {snapshot_bytes} bytes"
+    );
+
+    let before_full = store.function_catalogue_byte_count();
+    let before_row = store
+        .load_function(name)
+        .await
+        .expect("positive-control full read")
+        .expect("row");
+    let full_bytes = store.function_catalogue_byte_count() - before_full;
+    assert!(
+        full_bytes > target,
+        "full read counted only {full_bytes} bytes"
+    );
+    let payload_before = before_row
+        .get("wasm_b64")
+        .and_then(QueryValue::as_str)
+        .expect("stored wasm payload");
+
+    let mut meta = ResourceMeta::open();
+    meta.mode = 0o700;
+    db.set_resource_meta(&ResourcePath::function(name), &meta)
+        .await
+        .expect("metadata-only update");
+    let after_row = store
+        .load_function(name)
+        .await
+        .expect("read updated row")
+        .expect("row");
+    let payload_after = after_row
+        .get("wasm_b64")
+        .and_then(QueryValue::as_str)
+        .expect("stored wasm payload");
+    assert_eq!(payload_after, payload_before);
+}
+
+fn encode_uleb(mut value: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
 async fn callable_catalog_no_call_source_skips_catalogue_and_settings_reads() {
     let db = ShamirDb::init_memory().await.expect("db");
     let store = db.system_store();

@@ -251,7 +251,7 @@ impl ShamirDb {
         };
         let record = self
             .system_store
-            .load_function(name)
+            .load_function_service(name)
             .await
             .map_err(|error| {
                 log::warn!(
@@ -423,7 +423,7 @@ impl ShamirDb {
         // Load the raw function record directly so we can distinguish
         // "record found" from "error / not present" (the latter must not
         // escalate the caller to the open()-default owner of System).
-        let Ok(Some(rec)) = self.system_store.load_function(fn_name).await else {
+        let Ok(Some(rec)) = self.system_store.load_function_service(fn_name).await else {
             return caller.clone();
         };
         Self::effective_fn_actor_from_record(&rec, caller)

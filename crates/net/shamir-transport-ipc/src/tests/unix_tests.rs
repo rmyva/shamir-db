@@ -196,7 +196,18 @@ async fn rv_transport_ipc_3c21f8fa_failed_chmod_removes_socket_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("shamir-test.sock");
 
-    let result = crate::unix::IpcListener::bind_with(&path, |_| {
+    let result = crate::unix::IpcListener::bind_with(&path, |staged_path| {
+        let staging_parent = staged_path.parent().expect("staging parent");
+        assert_eq!(
+            std::fs::metadata(staging_parent)
+                .expect("staging parent metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "staging parent must be private before chmod"
+        );
+        assert!(!path.exists(), "public path must not exist before chmod");
         Err(io::Error::other("injected chmod failure"))
     })
     .await;
@@ -205,6 +216,13 @@ async fn rv_transport_ipc_3c21f8fa_failed_chmod_removes_socket_file() {
     assert!(
         !path.exists(),
         "socket file must be removed on set_permissions failure"
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .expect("read temp directory")
+            .count(),
+        0,
+        "failed bind must clean up the private staging directory"
     );
 
     // Verify safe rebinding after cleanup: the real `bind` (real chmod)
