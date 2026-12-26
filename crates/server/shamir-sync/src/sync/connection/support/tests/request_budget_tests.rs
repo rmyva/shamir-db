@@ -70,3 +70,70 @@ async fn a_charged_body_is_held_until_dropped_and_must_arrive_in_time() {
     assert!(matches!(stalled, Err(FramerError::Io(_))));
     assert_eq!(bytes.used(), 0);
 }
+
+/// CR #2597 — one account can never hold more than `cap / 16` charged
+/// bytes, while other accounts still get theirs from the same cap.
+#[tokio::test(start_paused = true)]
+async fn one_account_share_is_capped_and_others_are_unaffected() {
+    // share = cap / SHARE_HOLDERS_PER_BUDGET = BIG exactly.
+    let (bytes, request) = budget(16 * BIG, Duration::from_secs(1));
+    let alice = [0xAA_u8; 16];
+    let bob = [0xBB_u8; 16];
+
+    let first = request.admit_for(alice, BIG).await.unwrap().unwrap();
+    assert_eq!(bytes.used(), BIG);
+    // Alice's share is spent: refused WITHOUT waiting on the global gate.
+    assert!(matches!(
+        request.admit_for(alice, BIG).await,
+        Err(FramerError::Busy)
+    ));
+    // Bob still gets his share of the same cap.
+    let second = request.admit_for(bob, BIG).await.unwrap().unwrap();
+    assert_eq!(bytes.used(), 2 * BIG);
+    assert!(matches!(
+        request.admit_for(bob, BIG).await,
+        Err(FramerError::Busy)
+    ));
+
+    // Release restores the share for the SAME account.
+    drop(first);
+    let again = request.admit_for(alice, BIG).await.unwrap().unwrap();
+    drop(second);
+    drop(again);
+    assert_eq!(bytes.used(), 0);
+}
+
+/// CR #2597 — a bound connection charges its stamped account; before the
+/// stamp (and for an unbounded budget) the charge is global only.
+#[tokio::test(start_paused = true)]
+async fn a_bound_connection_charges_its_stamped_account() {
+    let (bytes, mut request) = budget(16 * BIG, Duration::from_secs(1));
+    let carol = [0xCC_u8; 16];
+    request.set_holder(&carol);
+    let held = request.admit(BIG).await.unwrap().unwrap();
+    assert_eq!(bytes.used(), BIG);
+    assert!(matches!(request.admit(BIG).await, Err(FramerError::Busy)));
+    drop(held);
+    assert!(request.admit(BIG).await.unwrap().is_some());
+
+    // An unbounded budget never refuses, share or not.
+    let mut free = RequestBudget::new(ByteBudget::unbounded(), Duration::from_secs(1));
+    free.set_holder(&carol);
+    assert!(free.admit(BIG).await.unwrap().is_some());
+    assert!(free.admit(BIG).await.unwrap().is_some());
+}
+
+/// CR #2597 — the REST-side non-blocking charge: room admits, a spent share
+/// refuses immediately.
+#[test]
+fn try_admit_charges_without_waiting() {
+    let request = RequestBudget::new(ByteBudget::new(Some(16 * BIG)), Duration::from_secs(30));
+    let dave = [0xDD_u8; 16];
+    let first = request.try_admit_for(dave, BIG).unwrap().unwrap();
+    assert!(matches!(
+        request.try_admit_for(dave, BIG),
+        Err(FramerError::Busy)
+    ));
+    drop(first);
+    assert!(request.try_admit_for(dave, BIG).unwrap().is_some());
+}

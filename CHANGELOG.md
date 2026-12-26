@@ -16,6 +16,25 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Memory budgets are shared, not first-come
+- Fixed: one account with 16 signed-in connections could hold the whole
+  256 MiB request-body budget, so large requests of other accounts were
+  refused. Charged request bodies now also count against the account's share
+  of the budget (1/16 of the cap): one account can no longer take the whole
+  ingress budget, and HTTPS REST requests are charged before their body is
+  read, the same as the stream transports.
+- Fixed: one session that stopped reading its replies could hold the whole
+  reply byte budget, so other sessions waited behind it. A session now gets a
+  bounded share of the reply budget and a second session still gets its reply
+  in time. This is a per-session share, not a per-user quota: one account
+  spread over many sessions still holds a proportional part of the budget.
+- Fixed: a parked point read (`GetRecord`) and a cursor page fetch waited
+  without a deadline, so a stuck reader could hold them indefinitely. Both now
+  give up after a bounded wait instead of blocking the connection.
+- Fixed: a `$cond` condition in an aggregate input — in particular under a
+  transaction-local interner overlay — was recompiled for every row of the
+  query. It is compiled once per query, however many rows arrive.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.
@@ -413,7 +432,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   repository before it answered. They are now stored once per background pass.
 - Fixed: a batch reserved its whole `max_result_size` out of the shared byte
   budget before it ran, so a few dozen batches shut out all others. A batch that
-  only reads, or only writes, now starts small and grows with its result. A read
+  only reads now starts small and grows with its result; a batch with any write
+  — including one nested in `for_each` — keeps its full reservation from the
+  start, so a committed write is never failed for the budget. A read
   whose result does not fit in the budget is answered `server_busy` at once.
 - Fixed: every idle repository woke 20 times a second; it now backs off to once
   in 10 seconds.

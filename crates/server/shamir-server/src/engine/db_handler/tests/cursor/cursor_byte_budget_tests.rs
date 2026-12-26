@@ -29,7 +29,9 @@ use shamir_query_types::read::{OrderBy, ReadQuery};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 
-use crate::byte_budget::{run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard};
+use crate::byte_budget::{
+    run_with_guard_slot, take_stashed_guard, ByteBudget, ByteBudgetGuard, RESPONSE_BUDGET_WAIT,
+};
 use crate::db_handler::config::{CursorLimitsCap, QueryLimitsCap};
 use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::ShamirDbHandler;
@@ -550,6 +552,38 @@ async fn fetch_next_on_a_full_budget_is_refused_and_the_cursor_stays() {
     assert!(has_more, "the fifth row is still to come");
     drop(guard);
     assert_eq!(budget.used(), 0);
+}
+
+/// CR #2617: no size cap → no upfront reservation, so the fallback
+/// `acquire` runs; a full budget must refuse after `RESPONSE_BUDGET_WAIT`.
+#[tokio::test]
+async fn fetch_next_fallback_acquire_without_size_cap_times_out_on_full_budget() {
+    const CAP: usize = 1024 * 1024;
+    let budget = ByteBudget::new(Some(CAP));
+    let handler = build_handler(5, budget.clone(), QueryLimitsCap::UNLIMITED).await;
+    let session = alice_session();
+    let (first, guard) =
+        send_with_guard(&handler, &session, create_cursor_req(&handler, 2).await).await;
+    let DbResponse::CursorPage { cursor_id, .. } = first else {
+        panic!("expected CursorPage, got {first:?}");
+    };
+    drop(guard);
+    let held = budget.acquire(CAP).await;
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let (refused, guard) = send_with_guard(&handler, &session, fetch_next_req(cursor_id, 2)).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+
+    let DbResponse::Error { fault } = refused else {
+        panic!("a full budget must refuse, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(guard.is_none(), "a refused page holds nothing");
+    assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
+    assert_eq!(budget.used(), CAP, "only the holder is charged");
+    drop(held);
 }
 
 /// After a `FetchNext` completes, `budget.used()` reflects the ACTUAL page

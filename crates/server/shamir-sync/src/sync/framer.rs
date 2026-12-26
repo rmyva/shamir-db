@@ -38,8 +38,7 @@
 //! `spawn_blocking`; SCRAM proof verification uses no Argon2), so
 //! framing stays cheap and keeps the runtime responsive.
 
-use crate::byte_budget::ByteBudgetGuard;
-use crate::connection::RequestBudget;
+use crate::connection::{AdmittedRequest, RequestBudget};
 use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
@@ -158,15 +157,16 @@ pub trait FrameReader: Send {
     ) -> impl Future<Output = Result<(), FramerError>> + Send + 'a;
     /// Record whether the reader is parked and not polling the socket.
     fn set_reader_parked(&mut self, _parked: bool) {}
-    /// [`Self::read_frame_into`] under `budget`. The returned guard holds the
-    /// body's bytes. This default charges once the transport has the whole
-    /// message; a transport that sees the length first charges before reading.
+    /// [`Self::read_frame_into`] under `budget`. The returned reservation
+    /// holds the body's bytes (and its account share). This default charges
+    /// once the transport has the whole message; a transport that sees the
+    /// length first charges before reading.
     fn read_frame_admitted<'a>(
         &'a mut self,
         max: usize,
         buf: &'a mut Vec<u8>,
         budget: &'a RequestBudget,
-    ) -> impl Future<Output = Result<Option<ByteBudgetGuard>, FramerError>> + Send + 'a {
+    ) -> impl Future<Output = Result<Option<AdmittedRequest>, FramerError>> + Send + 'a {
         async move {
             self.read_frame_into(max, buf).await?;
             self.set_reader_parked(true);
@@ -363,7 +363,7 @@ where
         max: usize,
         buf: &mut Vec<u8>,
         budget: &RequestBudget,
-    ) -> Result<Option<ByteBudgetGuard>, FramerError> {
+    ) -> Result<Option<AdmittedRequest>, FramerError> {
         let len = read_frame_len(&mut self.0, max)
             .await
             .map_err(map_tcp_err)?;

@@ -659,6 +659,89 @@ async fn upfront_reserve_blocks_second_execution_before_it_completes_alt_size() 
     assert_eq!(budget.used(), 0);
 }
 
+/// Run one SELECT-all batch for `session` through the real `execute`, with
+/// `run_with_guard_slot`/`take_stashed_guard` scoped exactly like a real
+/// dispatch task.
+async fn execute_select_as(
+    handler: &ShamirDbHandler,
+    session: &Session,
+) -> (DbResponse, Option<ByteBudgetGuard>) {
+    let conn = ConnectionServices::without_push(0);
+    run_with_guard_slot(async {
+        let response = handler
+            .execute_with_rid(
+                &ExecuteCtx::new(session, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                select_all_batch(handler).await,
+            )
+            .await;
+        (response, take_stashed_guard())
+    })
+    .await
+}
+
+/// #2617 — while one session of an account holds its (shrunk) reply
+/// reservation, ANOTHER session of the same account still gets its actual
+/// reply, and the first session's next request is refused at its full share
+/// (`server_busy`) even though the cap itself still has room.
+#[tokio::test]
+async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
+    // The cap splits into two 64 KiB shares; a read starts at exactly the
+    // `RESULT_BUDGET_FLOOR` reservation, so the first session fills its
+    // whole share with one request.
+    const CAP: usize = 128 * 1024;
+    const FLOOR: usize = 64 * 1024;
+    let budget = ByteBudget::new(Some(CAP));
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: CAP,
+        enforce_result_size: true,
+        ..QueryLimitsCap::UNLIMITED
+    };
+    let handler = build_handler(3, budget.clone(), query_limits).await;
+
+    let mut alice = alice_session();
+    alice.session_id = [0xAB; 32];
+    let mut bob = alice_session();
+    bob.session_id = [0xCD; 32];
+
+    let (first, guard1) = execute_select_as(&handler, &alice).await;
+    assert!(matches!(first, DbResponse::Batch { .. }));
+    let held1 = guard1.expect("bounded budget must stash a guard");
+    assert!(
+        held1.bytes_reserved() <= FLOOR,
+        "a read starts at the floor reservation, got {}",
+        held1.bytes_reserved()
+    );
+
+    // The other session of the SAME account still gets its actual reply.
+    let (reply, guard2) = execute_select_as(&handler, &bob).await;
+    assert!(matches!(reply, DbResponse::Batch { .. }), "got {reply:?}");
+    assert!(guard2.is_some());
+    drop(guard2);
+
+    // The first session's share is spent: its next request is refused
+    // after the bounded wait, although the cap itself still has room.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let (refused, none) = execute_select_as(&handler, &alice).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    let DbResponse::Error { fault } = refused else {
+        panic!("a share-spent session must be refused, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(none.is_none(), "a refused request holds nothing");
+    assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
+    assert!(
+        budget.used() < CAP,
+        "the cap itself still had room: {} of {CAP}",
+        budget.used()
+    );
+    drop(held1);
+    assert_eq!(budget.used(), 0);
+}
+
 /// Touch the fixture fields in the live repo interner (public fixture path,
 /// mirrors `shamir-db/tests/rename_repo_e2e/scope_util.rs`) and mint the
 /// write-admission scope fence. The returned dictionary carries the LIVE

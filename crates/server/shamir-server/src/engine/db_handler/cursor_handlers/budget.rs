@@ -1,5 +1,6 @@
 //! Byte-budget + error-shaping helpers for the cursor wire handlers.
 
+use shamir_connect::server::session::Session;
 use shamir_db::query::batch::BatchError;
 use shamir_query_types::wire::{WireFault, WireFaultCode};
 
@@ -99,6 +100,7 @@ pub(in crate::engine::db_handler) fn error_response(e: &BatchError) -> DbRespons
 /// case.
 pub(super) async fn reserve_page_budget_upfront(
     handler: &ShamirDbHandler,
+    session: &Session,
 ) -> Result<Option<ByteBudgetGuard>, ()> {
     let budget_active = handler.byte_budget.cap().is_some();
     let cap_active = handler.query_limits.max_result_size_bytes < usize::MAX;
@@ -107,7 +109,8 @@ pub(super) async fn reserve_page_budget_upfront(
     }
     handler
         .byte_budget
-        .acquire_within(
+        .acquire_for_session_within(
+            session.session_id,
             handler.query_limits.max_result_size_bytes,
             RESPONSE_BUDGET_WAIT,
         )
@@ -159,6 +162,7 @@ pub(super) async fn reserve_page_budget_upfront(
 /// BYTES have deliberately not been stashed (see above).
 pub(super) async fn enforce_page_budget(
     handler: &ShamirDbHandler,
+    session: &Session,
     response: &DbResponse,
     upfront_guard: Option<ByteBudgetGuard>,
 ) -> Result<Option<Vec<u8>>, BatchError> {
@@ -200,13 +204,25 @@ pub(super) async fn enforce_page_budget(
                     // No unchecked growth: release the old reservation before
                     // acquiring the actual size, avoiding self-deadlock.
                     drop(guard);
-                    handler.byte_budget.acquire(bytes.len()).await
+                    None
                 } else {
                     guard.shrink_to(bytes.len());
-                    guard
+                    Some(guard)
                 }
             }
-            None => handler.byte_budget.acquire(bytes.len()).await,
+            None => None,
+        };
+        let guard = match guard {
+            Some(guard) => guard,
+            None => handler
+                .byte_budget
+                .acquire_for_session_within(session.session_id, bytes.len(), RESPONSE_BUDGET_WAIT)
+                .await
+                .ok_or_else(|| BatchError::QueryError {
+                    alias: String::new(),
+                    message: "reply byte budget is saturated; retry later".to_string(),
+                    code: Some("server_busy".to_string()),
+                })?,
         };
         stash_guard(guard);
     }

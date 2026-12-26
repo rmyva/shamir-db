@@ -498,3 +498,38 @@ fn a_user_missing_from_the_directory_is_rejected() {
         Some(RestVerifyError::Unauthorized)
     );
 }
+
+/// CR #2597 — HTTP charges the request body's bytes against the account's
+/// share BEFORE the body is read: the first charge is admitted, a charge
+/// beyond the share is refused without reading, and release restores it.
+#[test]
+fn admit_body_charges_the_account_share_before_the_body() {
+    // Share = cap / 16 = 16 MiB. Two 10 MiB bodies exceed it together.
+    const BIG_BODY: usize = 10 * 1024 * 1024;
+    let fixture = build();
+    let handle = fixture.grant.handle;
+
+    let first = fixture
+        .verifier
+        .admit_body(&handle, BIG_BODY)
+        .expect("the first body fits the account's share");
+    // The account's share is spent: refused without reading the body.
+    assert!(
+        fixture.verifier.admit_body(&handle, BIG_BODY).is_none(),
+        "a share-spent account must be refused"
+    );
+    // Another account's body is unaffected (no holder to resolve here — a
+    // distinct store would resolve its own user id, so only the refusal of
+    // the SAME account is asserted).
+    drop(first);
+    fixture
+        .verifier
+        .admit_body(&handle, BIG_BODY)
+        .expect("release restores the share");
+
+    // A small body is uncharged: accepted without a reservation.
+    assert!(fixture.verifier.admit_body(&handle, 128).is_some());
+    // An unknown handle has no account to charge: refused.
+    let stranger = SessionHandle::from_bytes([0x07_u8; 32]);
+    assert!(fixture.verifier.admit_body(&stranger, BIG_BODY).is_none());
+}

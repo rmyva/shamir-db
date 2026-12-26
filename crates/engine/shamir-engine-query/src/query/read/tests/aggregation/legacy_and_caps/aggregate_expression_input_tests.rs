@@ -538,3 +538,40 @@ fn group_by_wrapper_returns_aggregate_error() {
     .unwrap_err();
     assert!(matches!(error, DbError::Validation(_)));
 }
+
+/// #2599: with a transaction-local interner overlay the `$cond` condition
+/// of an aggregate input was recompiled on EVERY row (overlay mode
+/// bypassed every `$cond` cache). Compilation is ID-native, so the
+/// prepared plan-local cache serves overlay mode too: one query over any
+/// number of rows compiles the condition exactly once.
+#[test]
+fn overlay_cond_input_compiles_once_per_query() {
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let overlay = scc::HashMap::with_hasher(shamir_collections::THasher::default());
+    overlay
+        .insert_sync("v".to_string(), fid(&interner, "v"))
+        .unwrap();
+    let ctx = FilterContext::new(&interner, &refs).with_read_overlay(&overlay);
+    let select = selection([agg_over(
+        AggFunc::Sum,
+        cond(eq_v(&interner, 2), lit_int(10), lit_int(100)),
+        &interner,
+        None,
+        0,
+    )]);
+    let mut values = Vec::new();
+    for index in 0..100 {
+        values.push(QueryValue::Int(if index % 2 == 0 { 2 } else { 1 }));
+    }
+    let records = rows(&interner, &values);
+    let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
+    // 50 rows take the `then` branch (10), 50 the `or_else` branch (100).
+    assert_eq!(result[0].get("sum"), Some(&QueryValue::Int(5500)));
+    assert_eq!(
+        crate::query::filter::compile::test_cond_compiles(),
+        1,
+        "overlay $cond must compile once per query, not once per row",
+    );
+}

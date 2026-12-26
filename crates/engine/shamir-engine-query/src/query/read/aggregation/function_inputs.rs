@@ -4,10 +4,8 @@
 //! Split out of the former `read/aggregate.rs` (bodies unchanged).
 
 use crate::function::builtin_aggs;
-use crate::query::filter::{
-    compile_filter, compile_filter_with_context, resolve_filter_query, FilterContext, FilterExprOp,
-    FilterValue,
-};
+use crate::query::filter::cond_cache::compile_cond_cached;
+use crate::query::filter::{resolve_filter_query, FilterContext, FilterExprOp, FilterValue};
 use shamir_funclib::agg::Aggregator;
 use shamir_funclib::registry::ScalarError;
 use shamir_query_types::read::BindingSlot;
@@ -215,16 +213,18 @@ pub(super) fn resolve_aggregate_input(
                 .map_err(|error| DbError::Function(error.to_string()))
         }
         FilterValue::Cond { cond } => {
-            let matched = if ctx.interner_overlay_ids.is_some() {
-                compile_filter_with_context(&cond.condition, ctx).matches(record, ctx)
-            } else {
-                ctx.cond_cache
-                    .and_then(|cache| crate::query::filter::cond_cache_get(cache, &cond.condition))
-                    .map_or_else(
-                        || compile_filter(&cond.condition, ctx.interner).matches(record, ctx),
-                        |node| node.matches(record, ctx),
-                    )
-            };
+            // One compilation per query in every mode, overlay included
+            // (#2599); compile failure folds to "no match".
+            let matched = ctx
+                .cond_cache
+                .and_then(|cache| crate::query::filter::cond_cache_get(cache, &cond.condition))
+                .map_or_else(
+                    || {
+                        compile_cond_cached(&ctx.local_cond_cache, &cond.condition, ctx.interner)
+                            .is_some_and(|node| node.matches(record, ctx))
+                    },
+                    |node| node.matches(record, ctx),
+                );
             resolve_aggregate_input(
                 if matched { &cond.then } else { &cond.or_else },
                 record,

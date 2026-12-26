@@ -68,10 +68,32 @@ pub fn try_compile_filter(filter: &Filter, _interner: &Interner) -> Result<Filte
 /// Programs built so far for one filter: equal patterns share one.
 type Programs<'a> = TMap<(u8, &'a str), Regex>;
 
+// Test oracle for the compile-once-per-query guarantee (#2599): counts
+// every actual `try_compile_filter_inner` call on this thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_COND_COMPILES: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// Zero the compile oracle (call at the start of a regression test).
+#[cfg(test)]
+pub(crate) fn reset_test_cond_compiles() {
+    TEST_COND_COMPILES.with(|count| count.store(0, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Compilations since the last reset (test oracle only).
+#[cfg(test)]
+pub(crate) fn test_cond_compiles() -> usize {
+    TEST_COND_COMPILES.with(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 fn try_compile_filter_inner<'a>(
     filter: &'a Filter,
     programs: &mut Programs<'a>,
 ) -> Result<FilterNode, String> {
+    #[cfg(test)]
+    TEST_COND_COMPILES.with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     match filter {
         Filter::And { filters } => Ok(FilterNode::And(
             filters
