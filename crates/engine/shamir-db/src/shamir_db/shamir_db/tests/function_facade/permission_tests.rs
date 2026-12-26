@@ -1,7 +1,9 @@
-use super::support::{echo_variant_wasm, echo_wasm, tamper_row};
-use crate::access::{Actor, ResourceMeta, ResourcePath};
+use super::support::{echo_variant_wasm, echo_wasm, stored_row, tamper_row};
+use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
+use crate::shamir_db::shamir_db::{ArtifactKind, KIND_FIELD};
 use crate::shamir_db::{FunctionState, ShamirDb};
 use crate::DbError;
+use shamir_types::types::value::QueryValue;
 
 const OWNER: Actor = Actor::User(1);
 const OTHER: Actor = Actor::User(2);
@@ -139,4 +141,106 @@ async fn replacing_a_corrupt_function_needs_write() {
         db.describe_function("f").await.expect("describe").state,
         FunctionState::Loaded
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn private_creation_rechecks_export_and_describe_after_the_writer() {
+    let db = db_with_private_function().await;
+    let store = db.system_store();
+    let row = stored_row(&db, "f").await;
+    store
+        .remove_function("f")
+        .await
+        .expect("leave registry entry live");
+    let private = ResourceMeta::owned_enforced(OWNER);
+    let mut create = Box::pin(store.save_function("f", &row, &private));
+    let mut export = Box::pin(db.export_function_as("f", OTHER));
+    let mut describe = Box::pin(db.describe_function_as("f", OTHER));
+
+    tokio::task::yield_now().await;
+    // The writer owns the mutex, but its spawned task cannot invalidate the
+    // absent snapshot until we yield. Both full reads queue behind it.
+    assert!(futures::poll!(&mut create).is_pending());
+    store.reset_function_catalogue_reads();
+    assert!(futures::poll!(&mut export).is_pending());
+    assert!(futures::poll!(&mut describe).is_pending());
+    // Only service reads count before the writer releases the lock.
+    assert_eq!(store.function_catalogue_read_count(), 2);
+    create.await.expect("publish private row");
+    let (export, describe) = tokio::join!(export, describe);
+    assert!(matches!(export, Err(DbError::Function(_))));
+    assert!(matches!(describe, Err(DbError::Function(_))));
+    assert_eq!(
+        db.export_function_as("f", OWNER)
+            .await
+            .expect("owner")
+            .bytes,
+        echo_wasm()
+    );
+    assert_eq!(
+        db.describe_function_as("f", OWNER)
+            .await
+            .expect("owner")
+            .byte_size,
+        Some(echo_wasm().len())
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_description_checks_new_row_but_allows_registry_only_functions() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    db.register_fn("local", false, |_, _, _| async { Ok(QueryValue::Null) })
+        .expect("register");
+    assert_eq!(
+        db.describe_function_as("local", OTHER)
+            .await
+            .expect("no row")
+            .lang,
+        "native"
+    );
+    assert!(matches!(
+        db.export_function_as("local", OTHER).await,
+        Err(DbError::NotFound(_))
+    ));
+
+    let private = ResourceMeta::owned_enforced(OWNER);
+    let mut row = private.to_query_value();
+    if let QueryValue::Map(fields) = &mut row {
+        fields.insert("name".into(), QueryValue::Str("local".into()));
+        fields.insert(KIND_FIELD.into(), ArtifactKind::Native.as_query_value());
+    }
+    let store = db.system_store();
+    let mut create = Box::pin(store.save_function("local", &row, &private));
+    let mut describe = Box::pin(db.describe_function_as("local", OTHER));
+    tokio::task::yield_now().await;
+    assert!(futures::poll!(&mut create).is_pending());
+    store.reset_function_catalogue_reads();
+    assert!(futures::poll!(&mut describe).is_pending());
+    assert_eq!(store.function_catalogue_read_count(), 1);
+    create.await.expect("publish native row");
+    assert!(matches!(describe.await, Err(DbError::Function(_))));
+    assert_eq!(
+        db.describe_function_as("local", OWNER)
+            .await
+            .expect("owner")
+            .lang,
+        "native"
+    );
+}
+
+#[tokio::test]
+async fn full_row_gate_rejects_non_maps_and_malformed_modes() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    let mut malformed = ResourceMeta::open().to_query_value();
+    if let QueryValue::Map(fields) = &mut malformed {
+        fields.insert("mode".into(), QueryValue::Null);
+    }
+    for action in [Action::Read, Action::Write] {
+        for row in [&QueryValue::Null, &malformed] {
+            assert!(db
+                .authorize_function_row(&OTHER, &path_of("f"), action, row)
+                .await
+                .is_err());
+        }
+    }
 }

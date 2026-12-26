@@ -17,12 +17,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Unix IPC socket permissions
+- Fixed: some valid Unix socket names could fail to bind. The staging
+  directory now skips the requested endpoint.
 - Fixed: a newly bound Unix IPC socket could be visible at its public path
   before its permissions were restricted. The socket now starts owner-only
   in a private directory and is published only after verifying mode 0600
   and starting to listen. Staging no longer shortens the supported path.
 
 ### Function catalogue reads and compile deadlines
+- Fixed: concurrent catalogue changes could expose private function details
+  or exports. Describe and export now check read and write permissions,
+  respectively, on the exact record returned by the catalogue.
 - Fixed: stored function calls and checked nested calls now use service
   metadata only. Even after a failed or cancelled catalogue write, service
   lookups never reload modules or source code. If metadata is unavailable,

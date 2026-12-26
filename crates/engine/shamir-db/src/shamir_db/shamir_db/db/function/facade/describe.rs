@@ -18,20 +18,21 @@ impl ShamirDb {
         name: &str,
         actor: Actor,
     ) -> DbResult<FunctionDescription> {
-        self.authorize_access(
-            &actor,
-            &ResourcePath::Function {
-                name: name.to_string(),
-            },
-            Action::Read,
-        )
-        .await
-        .map_err(|e| DbError::Function(e.to_string()))?;
+        let path = ResourcePath::Function {
+            name: name.to_string(),
+        };
+        self.authorize_access(&actor, &path, Action::Read)
+            .await
+            .map_err(|e| DbError::Function(e.to_string()))?;
         let function = self
             .functions
             .get(name)
             .ok_or_else(|| DbError::NotFound(format!("function '{name}' not found")))?;
         let row = self.system_store.load_function(name).await?;
+        if let Some(record) = &row {
+            self.authorize_function_row(&actor, &path, Action::Read, record)
+                .await?;
+        }
         let state = self
             .function_state
             .get(name)

@@ -162,6 +162,36 @@ impl ShamirDb {
                 });
             }
         };
+        self.authorize_leaf(actor, user_id, path, action, meta, memo)
+            .await
+    }
+
+    // A full read can wait behind a writer after the service snapshot passed.
+    pub(in crate::shamir_db::shamir_db) async fn authorize_function_row(
+        &self,
+        actor: &Actor,
+        path: &ResourcePath,
+        action: Action,
+        row: &QueryValue,
+    ) -> DbResult<()> {
+        let meta = super::meta::checked_meta(row, "function")?;
+        let Actor::User(user_id) = actor else {
+            return Ok(());
+        };
+        self.authorize_leaf(actor, *user_id, path, action, meta, None)
+            .await
+            .map_err(|e| crate::DbError::Function(e.to_string()))
+    }
+
+    async fn authorize_leaf(
+        &self,
+        actor: &Actor,
+        user_id: u64,
+        path: &ResourcePath,
+        action: Action,
+        meta: ResourceMeta,
+        memo: Option<&super::batch_gate::AclMemo>,
+    ) -> Result<(), AccessError> {
         let in_group = self
             .resolve_in_group(user_id, &meta, memo)
             .await

@@ -189,6 +189,23 @@ async fn drop_removes_the_socket_file() {
 }
 
 #[tokio::test]
+async fn first_staging_name_is_a_valid_endpoint() {
+    let dir = tempfile::tempdir_in("/tmp").expect("short temp root");
+    let endpoint = dir.path().join(format!(".{:x}_0", std::process::id()));
+    let path = endpoint.to_str().expect("utf8 path");
+    let mut listener = IpcListener::bind(path).await.expect("bind staging name");
+    let mut client = crate::connect(path).await.expect("connect");
+    let mut server = listener.accept().await.expect("accept");
+    client.write_u8(42).await.expect("write");
+    assert_eq!(server.read_u8().await.expect("read"), 42);
+    drop(listener);
+    assert_eq!(
+        std::fs::read_dir(dir.path()).expect("read parent").count(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn longest_endpoint_with_one_byte_leaf_accepts_connections() {
     let root = tempfile::tempdir_in("/tmp").expect("short temp root");
     let limit = std::mem::size_of::<libc::sockaddr_un>()

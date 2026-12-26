@@ -82,7 +82,7 @@ impl IpcListener {
         // staging directory on every exit path, success included (the
         // staged name is one hard link; the published link keeps the
         // socket alive).
-        let staging = StagingDir::create(parent, effective_uid)?;
+        let staging = StagingDir::create(parent, path, effective_uid)?;
         let socket = UnixSocket::new_stream()?;
         // A cancelled await leaves cleanup with the blocking job. It never
         // publishes the socket, even if it has already started the helper.
@@ -264,10 +264,18 @@ impl StagingDir {
     /// mode `0700` (no global umask mutation; the umask can only narrow the
     /// mode, and the post-create check rejects a directory that lost owner
     /// bits or gained group/other bits). Occupied names are skipped.
-    fn create(parent: &Path, effective_uid: u32) -> io::Result<Self> {
+    fn create(parent: &Path, endpoint: &Path, effective_uid: u32) -> io::Result<Self> {
         let pid = std::process::id();
         for suffix in 0..256u32 {
-            let dir = parent.join(format!(".{pid:x}_{suffix:x}"));
+            let name = format!(".{pid:x}_{suffix:x}");
+            // Reserve the public leaf even on case-insensitive filesystems.
+            if endpoint.file_name().is_some_and(|leaf| {
+                leaf.as_encoded_bytes()
+                    .eq_ignore_ascii_case(name.as_bytes())
+            }) {
+                continue;
+            }
+            let dir = parent.join(name);
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {
                     let metadata = std::fs::symlink_metadata(&dir)?;
