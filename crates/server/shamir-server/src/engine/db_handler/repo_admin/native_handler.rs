@@ -1,5 +1,7 @@
 use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
-use shamir_query_types::wire::preflight::{decode_db_request, peek_query_version};
+use shamir_query_types::wire::preflight::{
+    decode_db_request, peek_query_version, RequestDecodeError,
+};
 use shamir_query_types::wire::{DbRequest, NESTING_LIMIT_MARKER};
 
 /// Why a request body was refused before dispatch: the refusal label and a
@@ -33,6 +35,12 @@ pub(in crate::engine::db_handler) fn decode_request_gated(
     decode_db_request(req).map_err(|e| {
         if let Some(limit) = e.nesting_limit() {
             return RefusedBody::too_deep(limit);
+        }
+        if matches!(e, RequestDecodeError::TooManyValues) {
+            return RefusedBody {
+                label: "limits",
+                message: e.to_string(),
+            };
         }
         // A newer language may have a shape this build cannot decode: the
         // version is what to name then.

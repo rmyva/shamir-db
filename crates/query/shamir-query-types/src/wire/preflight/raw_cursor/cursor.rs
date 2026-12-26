@@ -13,6 +13,12 @@ use std::error::Error;
 /// logical [`crate::read::filter::MAX_FILTER_DEPTH`] = 64, which bounds filter-tree nesting.
 pub const MAX_RAW_WIRE_DEPTH: usize = 256;
 
+/// Most values (scalars, keys and containers) one request body may hold. A
+/// one-byte value costs dozens of bytes once decoded, so the frame size alone
+/// does not bound memory. A full 16 MiB frame of embeddings holds under 2
+/// million floats, so honest bulk inserts stay below this.
+pub const MAX_REQUEST_VALUES: usize = 1 << 21;
+
 /// Why a raw MessagePack body could not be structurally walked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawCursorError {
@@ -252,18 +258,37 @@ pub(in crate::wire::preflight) fn skip_value_at_depth(
     cursor: &mut RawCursor<'_>,
     parent_depth: usize,
 ) -> Result<(), RawCursorError> {
+    let mut unlimited = usize::MAX;
+    skip_value_counted(cursor, parent_depth, &mut unlimited).map(|_| ())
+}
+
+/// [`skip_value_at_depth`] that reads at most `remaining` values; `false`
+/// when the value holds more.
+fn skip_value_counted(
+    cursor: &mut RawCursor<'_>,
+    parent_depth: usize,
+    remaining: &mut usize,
+) -> Result<bool, RawCursorError> {
+    if *remaining == 0 {
+        return Ok(false);
+    }
+    *remaining -= 1;
     let frame = read_frame(cursor)?;
     let mut stack: Vec<(bool, usize)> = Vec::new();
     push_frame(&mut stack, frame, parent_depth)?;
     loop {
         let next = match stack.last_mut() {
             // Everything under the root value has been visited.
-            None => return Ok(()),
+            None => return Ok(true),
             Some(top) if top.1 == 0 => {
                 stack.pop();
                 continue;
             }
             Some(top) => {
+                if *remaining == 0 {
+                    return Ok(false);
+                }
+                *remaining -= 1;
                 top.1 -= 1;
                 read_frame(cursor)?
             }
@@ -352,4 +377,18 @@ pub fn walk_raw_body(body: &[u8]) -> Result<(), RawCursorError> {
         return Err(RawCursorError::Malformed);
     }
     Ok(())
+}
+
+/// [`walk_raw_body`] for a request: `Ok(false)` when the body holds more than
+/// [`MAX_REQUEST_VALUES`] values (the walk stops there).
+pub fn walk_raw_request_body(body: &[u8]) -> Result<bool, RawCursorError> {
+    let mut cursor = RawCursor::new(body);
+    let mut remaining = MAX_REQUEST_VALUES;
+    if !skip_value_counted(&mut cursor, 0, &mut remaining)? {
+        return Ok(false);
+    }
+    if cursor.pos != body.len() {
+        return Err(RawCursorError::Malformed);
+    }
+    Ok(true)
 }

@@ -137,6 +137,16 @@ pub async fn read_frame_into<R: AsyncRead + Unpin>(
     max_frame_size: usize,
     buf: &mut Vec<u8>,
 ) -> Result<(), FrameError> {
+    let len = read_frame_len(reader, max_frame_size).await?;
+    read_frame_body(reader, len, buf).await
+}
+
+/// The first half of [`read_frame_into`]: the checked body length, with the
+/// body still unread. Follow it with [`read_frame_body`].
+pub async fn read_frame_len<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_size: usize,
+) -> Result<usize, FrameError> {
     let len = read_len_header(reader).await?;
 
     if len == 0 {
@@ -148,7 +158,15 @@ pub async fn read_frame_into<R: AsyncRead + Unpin>(
             max: max_frame_size,
         });
     }
+    Ok(len)
+}
 
+/// The second half of [`read_frame_into`]: `len` body bytes into `buf`.
+pub async fn read_frame_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: usize,
+    buf: &mut Vec<u8>,
+) -> Result<(), FrameError> {
     // Keep only received bytes live; declared length never sets buffer length.
     buf.clear();
     let mut chunk = [0u8; 4096];

@@ -107,6 +107,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: the scan of such a statement now stops at the execution deadline and
   on cancellation.
 
+### Memory of requests is bounded
+- Breaking: a request holding more than 2,097,152 values (every number, string,
+  key, list and map counts as one) is refused with a validation error before it
+  is decoded. Split a larger bulk insert into several requests.
+- Fixed: the memory of request bodies had no server-wide bound. Bodies above
+  64 KiB now share 256 MiB; a request that gets no room within 30 s, or whose
+  body does not arrive within 30 s after it got room, loses its connection.
+  Over WebSocket the message is received before it is counted.
+- Bodies above 1 MiB are decoded without holding up other work of the same
+  runtime thread.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

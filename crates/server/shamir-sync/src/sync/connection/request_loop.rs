@@ -343,10 +343,11 @@ async fn run_request_loop<R, W>(
         // Cancel-safety of the read branch is not required — when the writer
         // branch fires we discard the partial read and tear down immediately.
         let mut frame_buf = Vec::new();
+        let body_bytes;
         tokio::select! {
-            read_res = reader.read_frame_into(MAX_FRAME_SIZE_DEFAULT, &mut frame_buf) => {
+            read_res = reader.read_frame_admitted(MAX_FRAME_SIZE_DEFAULT, &mut frame_buf, &ctx.request_budget) => {
                 match read_res {
-                    Ok(()) => {}
+                    Ok(guard) => body_bytes = guard,
                     Err(e) => {
                         close_intent.set(&e);
                         drop(permit);
@@ -551,6 +552,9 @@ async fn run_request_loop<R, W>(
                 ))
                 .await;
             drop(admission);
+            // The body is freed, and its bytes returned, before the reply send.
+            drop(view);
+            drop(body_bytes);
 
             let msg = match dispatch_result {
                 Ok(DispatchOutcome::Response(resp)) => {
