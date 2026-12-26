@@ -145,7 +145,7 @@ async fn a_covering_read_after_a_reopen_compares_the_row_with_the_condition() {
         .await
         .unwrap();
     let interner = fx.table.interner().get().await.unwrap();
-    assert_eq!(read(&fx.table, &covering(&interner)).await.records.len(), 2);
+    assert_eq!(read(&fx.table, &covering(interner)).await.records.len(), 2);
     // The entry still names the row by 30; the row says 90.
     overwrite(&fx, stale, 90, "b", "b").await;
     // The same stores again, a fresh engine: as after a restart.
@@ -158,7 +158,7 @@ async fn a_covering_read_after_a_reopen_compares_the_row_with_the_condition() {
         .unwrap()
         .with_mvcc_store(mvcc);
     let interner = reopened.interner().get().await.unwrap();
-    let result = read(&reopened, &covering(&interner)).await;
+    let result = read(&reopened, &covering(interner)).await;
     assert_eq!(result.records.len(), 1, "{:?}", result.records);
     assert!(
         label(&result).contains("covering"),
