@@ -6,6 +6,9 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
+    /// Fires before the Prepared batch is staged: the chunk guards are still
+    /// UNARMED, so an injected failure settles them as unwritten.
+    BeforePrepared,
     Prepared,
     Materialized,
     Checkpointed,

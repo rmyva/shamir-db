@@ -824,7 +824,11 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   another subscription still owns them (and since PR8b ordinary reads
   and local
   changefeed pulls of the destination fail with `resync_required` while it
-  lasts); legacy peers omitting lineage/epoch
+  lasts); ordinary writes of a shared destination stay blocked only while an
+  unresolved reservation from an interrupted apply exists — the LAST
+  confirmed drop finishes the outstanding receipt first (applied versions
+  and a verified journal suffix survive; allocations proven never written
+  settle as aborted) and then retires the seed provenance; legacy peers omitting lineage/epoch
   identity are refused (`MissingIdentity`) and never adopted. Sources:
   `crates/server/shamir-sync/src/sync/replication/identity_fence`,
   `crates/engine/shamir-engine-repo/src/meta/repo_identity.rs`,

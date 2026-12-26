@@ -147,7 +147,10 @@ impl ReceiptLease {
 
     /// Commit parked obligations only after both visibility and durability
     /// floors cover them; retain any version not yet safely published.
-    pub(crate) fn retire_parked(&self) {
+    /// Returns the count of UNRESOLVED parked guards left behind (versions
+    /// not covered by both floors) — callers that are about to retire
+    /// durable follower provenance must refuse on a nonzero count.
+    pub(crate) fn retire_parked(&self) -> usize {
         let visible = self.inner.gate.last_committed();
         let durable = self.inner.gate.durable_watermark();
         let mut parked = self
@@ -163,7 +166,9 @@ impl ReceiptLease {
                 pending.push(guard);
             }
         }
+        let remaining = pending.len();
         *parked = pending;
+        remaining
     }
 
     /// Idle count of parked guards, for tests and diagnostics.

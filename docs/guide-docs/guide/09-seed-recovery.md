@@ -37,16 +37,21 @@ REFUSED with the same typed `resync_required` error, as is a plain
    with `replication_destination_quarantined`; passing the confirmation
    (wire field `confirm_quarantine`, `false` unless set — Rust builder
    `.confirm_quarantine()`, TypeScript/Node `{ confirmQuarantine: true }`,
-   shell `--confirm-quarantine`) allows the drop. Afterwards the repository
-   is an ORDINARY one: its data stays on disk and is readable as ordinary
-   data, but nothing proves it current — do not promote it without
-   verifying against the source. The drop detaches the follower's seed
-   provenance (receipt, baseline, bookmark are not preserved), so the
-   repository cannot Resume again; the drop
-   releases every destination this subscription
-   covered, unless a destination is independently quarantined by another
-   subscription. Dropping is not a repair: it finishes the outstanding
-   receipt and retires the row.
+   shell `--confirm-quarantine`) allows the drop. The confirmed drop removes
+   only THIS subscription's binding:
+   * If another subscription still binds the repository, nothing is detached
+     and no receipt is released — the remaining binding keeps ownership, and
+     ordinary writes of the repository stay blocked while an unresolved
+     reservation from an interrupted apply exists.
+   * If no other binding remains, the confirmed drop finishes the
+     outstanding receipt FIRST (so every applied version and a verified
+     journal suffix survive; allocations proven never written are settled as
+     aborted), then retires the seed provenance: the repository becomes an
+     ordinary one. Its data stays on disk and reads as ordinary data, but
+     nothing proves it current — dropping is not a repair; verify against
+     the source.
+   A failed drop retains the row and the quarantine; retry the confirmed
+   drop.
 3. Install the replacement seed with the real installer
    (`replication-seed-export` / `-install`; the export refuses a repository
    without a single committed write) — the NEW SEED TARGET is still a NEW

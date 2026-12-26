@@ -79,9 +79,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: a confirmed DROP finishes outstanding apply before detaching.
   Unconfirmed DROP refuses even when only a pending quarantine claim
   survives a lost catalogue row.
+- Fixed: when SEVERAL subscriptions bind the same repository, dropping one
+  of them removes only its own binding: no detach, no receipt release. While
+  a remaining binding's interrupted apply leaves an unresolved reservation,
+  ordinary writes of the repository stay blocked and its unconfirmed DROP is
+  refused. The LAST confirmed DROP finishes the interrupted receipt first —
+  applied versions and a verified journal suffix survive, allocations proven
+  never written settle as aborted — then retires the repository's seed
+  provenance, and ordinary writes work again.
 - Changed: a leader now distinguishes missing identity-fence support
   (`unsupported_operation`) from a quarantined source (`resync_required`
   or, at the final Pull check, `replication_destination_quarantined`).
+  Diagnostics can tell the three refusals apart.
 
 ### Replication: a schema mismatch on a follower no longer quarantines it
 - Fixed: a change for a table that the follower lacks, has indexed or keeps no

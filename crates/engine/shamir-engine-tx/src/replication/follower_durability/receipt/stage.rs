@@ -443,12 +443,25 @@ pub(crate) async fn commit_prepared(
     info: &Arc<dyn Store>,
     plan: &BatchPlan,
     old: &BookmarkV3,
+    // Finding (pre-Prepared guard hang): run AFTER the batch staged, BEFORE
+    // its submission — the caller arms the chunk's version guards there, so
+    // a staging failure drops UNARMED guards (both trackers abort) while a
+    // submission failure parks the armed ones.
+    on_staged: impl FnOnce() + Send,
 ) -> DbResult<()> {
+    // Seam fires BEFORE staging: the chunk guards are still UNARMED, so the
+    // injected failure settles them as unwritten (both trackers abort).
+    #[cfg(any(test, feature = "test-util"))]
+    if super::super::test_seam::take_fail_after(
+        repo.name(),
+        super::super::test_seam::Phase::BeforePrepared,
+    ) {
+        return Err(DbError::Storage("injected".into()));
+    }
     let id = receipt_id(&plan.receipt);
-    let outcome = stage_prepared_batch(repo, permit, plan, old)
-        .await?
-        .commit()
-        .await?;
+    let batch = stage_prepared_batch(repo, permit, plan, old).await?;
+    on_staged();
+    let outcome = batch.commit().await?;
     if let AtomicCommitOutcome::Uncertain { detail } = outcome {
         // Reconcile by reading back — never blindly re-apply.
         let bookmark = load_bookmark_v3(info).await?;
