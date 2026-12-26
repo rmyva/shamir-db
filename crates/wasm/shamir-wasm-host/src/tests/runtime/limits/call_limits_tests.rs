@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_types::types::value::QueryValue;
+use wasmtime::{ResourceLimiter, StoreLimits};
 
 use crate::runtime::context::{
-    check_guest_payload, CallClass, MAX_GUEST_ELEMENTS, MAX_GUEST_NESTING,
+    check_guest_payload, CallClass, CallGate, InstanceLimits, MAX_GUEST_ELEMENTS, MAX_GUEST_NESTING,
 };
 use crate::{
     BatchContext, CallLimits, FnBatch, FnCtx, FunctionError, GlobalsQuota, GlobalsQuotaError,
@@ -99,6 +100,38 @@ async fn memory_of_all_instances_is_bounded_and_returned() {
 }
 
 #[test]
+fn charges_of_live_instances_add_up_and_drop_recovers_the_budget() {
+    const PAGE: usize = 64 * 1024;
+
+    let gate = Arc::new(CallGate::new(limits(4, 3 * PAGE)));
+    let grow = |bytes: usize| {
+        let mut limiter = InstanceLimits::new(StoreLimits::default(), Some(Arc::clone(&gate)));
+        assert!(limiter.memory_growing(0, bytes, None).unwrap());
+        limiter
+    };
+
+    let a = grow(PAGE);
+    let b = grow(PAGE);
+    let c = grow(PAGE);
+    assert_eq!(gate.memory_used(), 3 * PAGE, "charges add up");
+
+    let mut over = InstanceLimits::new(StoreLimits::default(), Some(Arc::clone(&gate)));
+    assert!(!over.memory_growing(0, 1, None).unwrap());
+    assert!(over.budget_refused);
+    assert_eq!(gate.memory_used(), 3 * PAGE, "a refusal charges nothing");
+
+    drop(a);
+    assert_eq!(gate.memory_used(), 2 * PAGE);
+    let d = grow(PAGE);
+    assert_eq!(gate.memory_used(), 3 * PAGE);
+
+    drop(b);
+    drop(c);
+    drop(d);
+    assert_eq!(gate.memory_used(), 0);
+}
+
+#[test]
 fn batch_put_quota_bounds_entries_bytes_and_one_value() {
     let batch = BatchContext::with_quota(GlobalsQuota {
         max_entries: 2,
@@ -176,4 +209,46 @@ async fn guest_batch_put_over_the_quota_is_refused() {
     assert!(error.to_string().contains("quota"), "got {error}");
     assert!(context.get("a").is_some());
     assert!(context.get("b").is_none());
+}
+
+#[tokio::test]
+async fn guest_answer_over_the_element_limit_is_refused_before_decoding() {
+    const OVER_WAT: &str = r#"
+(module
+  (memory (export "memory") 16)
+  (data (i32.const 1024) "\dd\00\0f\42\40")
+  (func (export "shamir_alloc") (param i32) (result i32) (i32.const 2048))
+  (func (export "shamir_call") (param i32 i32) (result i64)
+    (memory.fill (i32.const 1029) (i32.const 192) (i32.const 1000000))
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 1000005)))
+)
+"#;
+    let exact_wat = OVER_WAT
+        .replace(r"\42\40", r"\42\3f")
+        .replace("1000000", "999999")
+        .replace("1000005", "1000004");
+    let exact = WasmFunction::from_wat(
+        Arc::new(WasmEngine::new().unwrap()),
+        &exact_wat,
+        WasmLimits::default(),
+    )
+    .unwrap();
+    let value = call(&exact, &FnCtx::new()).await.unwrap();
+    let QueryValue::List(items) = value else {
+        panic!("expected the decoded array, got {value:?}");
+    };
+    assert_eq!(items.len(), 999_999);
+
+    let function = WasmFunction::from_wat(
+        Arc::new(WasmEngine::new().unwrap()),
+        OVER_WAT,
+        WasmLimits::default(),
+    )
+    .unwrap();
+
+    let error = call(&function, &FnCtx::new()).await.unwrap_err();
+    assert!(
+        matches!(&error, FunctionError::Compute(msg) if msg.starts_with("result decode error:") && msg.contains("elements")),
+        "a decode refusal, not a trap or busy: {error}"
+    );
 }
