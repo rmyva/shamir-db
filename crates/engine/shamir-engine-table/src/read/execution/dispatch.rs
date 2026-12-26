@@ -5,8 +5,9 @@
 
 use std::time::Instant;
 
-use crate::read::dispatch::explain::contains_vector_similarity;
+use crate::read::dispatch::explain::{contains_vector_similarity, needs_search_index};
 use crate::read::dispatch::scan::KeysetSource;
+use crate::read::planning::read_index_scan::row_passes;
 use crate::read::planning::read_shape::check_read_shape;
 use crate::read::vector::filtered_vector::{
     no_vector_index, snapshot_vector_query, try_extract_filtered_vector_query,
@@ -25,7 +26,7 @@ use shamir_storage::error::{DbError, DbResult};
 use shamir_types::record_view::RecordView;
 use shamir_types::types::common::new_set;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::QueryValue;
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 use crate::read::execution::eq_index::EqIndexKind;
 use crate::read::execution::page_bound::page_bound;
@@ -350,12 +351,12 @@ impl TableManager {
 
         // Latest-state counters/indexes cannot answer a snapshot + staged overlay.
         // Snapshot/Serializable reads pay O(N) scans (and sorting when needed);
-        // Pessimistic and non-tx reads retain the latest-committed shortcuts.
+        // Vector, text and functional search of a Pessimistic tx go the same
+        // way: index2 knows nothing of its writes. Its other reads, and reads
+        // outside a tx, keep the latest-committed shortcuts.
         if tx.is_some_and(|t| {
-            matches!(
-                t.isolation,
-                shamir_tx::IsolationLevel::Snapshot | shamir_tx::IsolationLevel::Serializable
-            )
+            t.isolation != shamir_tx::IsolationLevel::Pessimistic
+                || query.r#where.as_ref().is_some_and(needs_search_index)
         }) {
             if let Some(fvq) = query.r#where.as_ref().and_then(snapshot_vector_query) {
                 // The live ANN graph cannot be certified complete at a snapshot (graph
@@ -434,14 +435,15 @@ impl TableManager {
                 // P0-3a (#1037): IndexDrainInProgress also falls through.
                 if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
                     let planned = def.planned();
-                    match self.sorted_extreme(def.name_interned, true).await {
+                    match self
+                        .sorted_extreme(def.name_interned, &field_path, true)
+                        .await
+                    {
                         Err(DbError::IndexDrainInProgress(_)) => {
                             // Index is in drain window — fall through to full scan.
                         }
                         Err(e) => return Err(e),
-                        Ok(Some(id)) if self.sorted_indexes().is_current(planned) => {
-                            // Load the record and extract the field value.
-                            let record = self.get(id).await?;
+                        Ok(Some((id, record))) if self.sorted_indexes().is_current(planned) => {
                             let val = shamir_engine_query::query::filter::eval::resolve_field(
                                 &record,
                                 &field_path,
@@ -544,11 +546,16 @@ impl TableManager {
                     "index2"
                 };
                 // Bare index2 planning is committed-only; keep materialisation
-                // committed-only too. Tx-aware candidate planning is out of scope.
+                // committed-only too. The row read may have changed since the
+                // lookup, so the condition is checked on it.
+                let check = self.compile_row_filter_opt(query.r#where.as_ref()).await?;
                 let enough = page_bound(query);
                 let mut rows = Vec::new();
                 let mut valid = 0;
                 self.visit_rows(&candidates.rids, enough, |id, bytes| {
+                    if !row_passes(check.as_ref(), &bytes, ctx) {
+                        return valid;
+                    }
                     // A corrupt row takes no place on the page.
                     valid += usize::from(enough.is_some() && RecordView::new(&bytes).is_ok());
                     rows.push((id, bytes));
@@ -691,13 +698,15 @@ impl TableManager {
                 // P0-3a (#1037): IndexDrainInProgress also falls through.
                 if let Some(def) = self.sorted_indexes().find_by_field_ready(&field_path) {
                     let planned = def.planned();
-                    match self.sorted_extreme(def.name_interned, false).await {
+                    match self
+                        .sorted_extreme(def.name_interned, &field_path, false)
+                        .await
+                    {
                         Err(DbError::IndexDrainInProgress(_)) => {
                             // Index is in drain window — fall through to full scan.
                         }
                         Err(e) => return Err(e),
-                        Ok(Some(id)) if self.sorted_indexes().is_current(planned) => {
-                            let record = self.get(id).await?;
+                        Ok(Some((id, record))) if self.sorted_indexes().is_current(planned) => {
                             let val = shamir_engine_query::query::filter::eval::resolve_field(
                                 &record,
                                 &field_path,
@@ -935,15 +944,28 @@ impl TableManager {
 impl TableManager {
     /// The row a scan's `min` (`forward`) or `max` picks, when the index can
     /// tell: its non-null values are of one family, so no other family can
-    /// have been met first by a scan.
-    async fn sorted_extreme(&self, index_name: u64, forward: bool) -> DbResult<Option<RecordId>> {
-        let [_, boolean, number, text, bytes] = self.sorted_indexes().families(index_name).await?;
+    /// have been met first by a scan. `None` too when the row is gone or no
+    /// longer holds the value of its entry.
+    async fn sorted_extreme(
+        &self,
+        index_name: u64,
+        field_path: &[u64],
+        forward: bool,
+    ) -> DbResult<Option<(RecordId, InnerValue)>> {
+        let indexes = self.sorted_indexes();
+        let [_, boolean, number, text, bytes] = indexes.families(index_name).await?;
         let comparable = [boolean, number, text];
         if bytes || comparable.iter().filter(|held| **held).count() != 1 {
             return Ok(None);
         }
-        self.sorted_indexes()
-            .lookup_extreme(index_name, forward)
-            .await
+        let Some((id, value)) = indexes.lookup_extreme(index_name, forward).await? else {
+            return Ok(None);
+        };
+        let Some(record) = self.get_many(&[id]).await?.pop().flatten() else {
+            return Ok(None);
+        };
+        Ok(indexes
+            .holds_value(&record, field_path, &value)?
+            .then_some((id, record)))
     }
 }

@@ -14,9 +14,12 @@ use shamir_types::core::sort_codec::{
     compare_keys, comparison_ranges, family_segments, is_null, is_number, is_number_tag,
     ordered_segments,
 };
+use shamir_types::record_view::RecordRef;
 use shamir_types::types::record_id::RecordId;
 
-use super::super::covering::{decode_record_id_suffix, key_value_slice, skip_boundary_row};
+use super::super::covering::{
+    decode_record_id_suffix, extract_and_encode, key_value_slice, skip_boundary_row,
+};
 use super::super::inner::SortedIndexManager;
 
 /// Where a walk starts and which entries it has already answered.
@@ -344,7 +347,7 @@ impl SortedIndexManager {
         &self,
         name_interned: u64,
         forward: bool,
-    ) -> DbResult<Option<RecordId>> {
+    ) -> DbResult<Option<(RecordId, Vec<u8>)>> {
         // P0-3a (#1037): acquire the reader-drain guard as the FIRST statement.
         let Some(_guard) = self.enter_read(name_interned) else {
             return Err(drain_error(name_interned));
@@ -359,9 +362,13 @@ impl SortedIndexManager {
             skip_null: true,
         };
         let (ids, last_key) = self.walk(name_interned, 1, from_end).await?;
-        let Some(key) = last_key.filter(|_| !forward) else {
-            return Ok(ids.first().copied());
+        let Some(key) = last_key else {
+            return Ok(None);
         };
+        let value = key_value_slice(key.as_ref(), value_start).to_vec();
+        if forward {
+            return Ok(ids.first().map(|id| (*id, value)));
+        }
         // Back to the first record of the greatest value; no id is all zeros.
         let from_value = Position {
             value_start,
@@ -372,7 +379,17 @@ impl SortedIndexManager {
             skip_null: true,
         };
         let (first, _) = self.walk(name_interned, 1, from_value).await?;
-        Ok(first.first().or(ids.first()).copied())
+        Ok(first.first().or(ids.first()).map(|id| (*id, value)))
+    }
+
+    /// Whether `record` holds the indexed `value` at `field_path`.
+    pub fn holds_value(
+        &self,
+        record: &(impl RecordRef + ?Sized),
+        field_path: &[u64],
+        value: &[u8],
+    ) -> DbResult<bool> {
+        Ok(extract_and_encode(record, field_path)?.as_deref() == Some(value))
     }
 
     /// Which families the index holds: null, boolean, number, text, bytes.

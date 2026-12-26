@@ -64,6 +64,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   still cannot be replicated; the subscription says so in its status
   (`KNOWN_LIMITATIONS.md`, section 5).
 
+### Reads through indexes check the row
+- Fixed: `min` and `max` over a sorted index could fail with "not found" or
+  answer the new value of a row changed at that moment.
+- Fixed: a functional or full-text search without other conditions could return
+  a row that no longer matched it.
+- Fixed: a covering index could return outdated or deleted rows, above all after
+  a restart. Such reads now fetch the row when its version is not known.
+- Fixed: in a `pessimistic` transaction, vector, full-text and functional search
+  did not see the transaction's own inserts, changes and deletions. It now
+  answers as in a `snapshot` transaction, by scanning the table.
+- Documented: `count(*)` answered by an index counts its entries.
+
 ### Multi-line text in `like`, and waiting for one's own write
 - Fixed: `%` and `_` of `like` and `ilike` did not match a line break, so rows
   with multi-line text were silently missing from reads and left out of updates
