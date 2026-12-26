@@ -55,7 +55,7 @@ impl ShamirDbCallResolver {
         let record = self
             .shamir
             .system_store()
-            .load_function(name)
+            .load_function_service(name)
             .await
             .map_err(|error| {
                 FunctionError::Compute(format!("function catalogue lookup failed: {error}"))
@@ -216,7 +216,7 @@ impl ShamirDb {
         if let Some(hook) = self.function_resolution_hook.get() {
             hook(self.clone(), name.to_string(), false).await;
         }
-        let record = self.system_store().load_function(name).await?;
+        let record = self.system_store().load_function_service(name).await?;
         let current_binding = self
             .functions()
             .capture(name)

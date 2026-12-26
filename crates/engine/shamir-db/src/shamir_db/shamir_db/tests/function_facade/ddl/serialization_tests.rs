@@ -1,12 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use shamir_types::types::value::QueryValue;
 use tokio::sync::{mpsc, Notify};
 
 use super::super::support::{create_echo, echo_variant_wasm, echo_wasm, stored_row, tamper_row};
 use crate::access::{Actor, ResourceMeta, ResourcePath};
 use crate::shamir_db::shamir_db::core::FunctionDdlHookPoint;
-use crate::shamir_db::shamir_db::ShamirDb;
+use crate::shamir_db::shamir_db::{ArtifactKind, ShamirDb, KIND_FIELD};
 use crate::shamir_db::FunctionState;
 use crate::DbError;
 
@@ -165,6 +166,57 @@ async fn alter_serializes_against_owner_replace_without_rolling_back_artifact() 
         db.function_ddl_locks.is_empty(),
         "alter and replace release their lock leases"
     );
+}
+
+#[tokio::test]
+async fn describe_hides_private_source_between_catalogue_and_registry_rename() {
+    const OWNER: Actor = Actor::User(1);
+    const OTHER: Actor = Actor::User(2);
+    for native in [false, true] {
+        let db = ShamirDb::init_memory().await.expect("init");
+        if native {
+            db.register_fn("source", false, |_, _, _| async { Ok(QueryValue::Null) })
+                .expect("register native");
+            let private = ResourceMeta::owned_enforced(OWNER);
+            let mut row = private.to_query_value();
+            if let QueryValue::Map(fields) = &mut row {
+                fields.insert("name".into(), QueryValue::Str("source".into()));
+                fields.insert(KIND_FIELD.into(), ArtifactKind::Native.as_query_value());
+            }
+            db.system_store()
+                .save_function("source", &row, &private)
+                .await
+                .expect("persist native");
+        } else {
+            db.create_function_from_wasm_as("source", &echo_wasm(), false, OWNER)
+                .await
+                .expect("private wasm");
+        }
+        let (entered, release) = install_pause(
+            &db,
+            FunctionDdlHookPoint::RenameAfterCatalogueWritesBeforeRegistryRename,
+        );
+        let writer = db.clone();
+        let rename = tokio::spawn(async move { writer.rename_function("source", "target").await });
+        wait_for_pause(&entered).await;
+        assert!(db.functions().contains("source"));
+        assert!(db
+            .system_store()
+            .load_function("source")
+            .await
+            .expect("load source")
+            .is_none());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            db.describe_function_as("source", OTHER),
+        )
+        .await;
+        finish_pause(&release).await;
+        rename.await.expect("join").expect("rename");
+        assert!(matches!(result, Ok(Err(DbError::NotFound(_)))));
+        assert!(db.describe_function_as("target", OWNER).await.is_ok());
+        assert!(db.describe_function_as("target", OTHER).await.is_err());
+    }
 }
 
 #[tokio::test]

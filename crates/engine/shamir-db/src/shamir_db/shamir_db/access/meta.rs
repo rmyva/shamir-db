@@ -168,19 +168,20 @@ impl ShamirDb {
                     }
                 }
             }
-            ResourcePathRef::Function { name } => match self.system_store.load_function(name).await
-            {
-                Ok(Some(r)) => checked_meta(&r, "function"),
-                Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
-                Err(e) => {
-                    log::warn!(
-                        "resource_meta: failed to load function '{}' meta: {}",
-                        escape_resource_diagnostic(name),
-                        escape_resource_diagnostic(&e.to_string())
-                    );
-                    Err(e)
+            ResourcePathRef::Function { name } => {
+                match self.system_store.load_function_service(name).await {
+                    Ok(Some(r)) => checked_meta(&r, "function"),
+                    Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
+                    Err(e) => {
+                        log::warn!(
+                            "resource_meta: failed to load function '{}' meta: {}",
+                            escape_resource_diagnostic(name),
+                            escape_resource_diagnostic(&e.to_string())
+                        );
+                        Err(e)
+                    }
                 }
-            },
+            }
             ResourcePathRef::FunctionFolder { .. }
             | ResourcePathRef::FunctionFolderPrefix { .. } => {
                 let result = match table_path {
