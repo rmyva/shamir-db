@@ -933,12 +933,12 @@ async fn replacement_rid_delta_chunk_replays_delete_then_upsert() {
     // The engine's commit sequence (durability_access.rs): reserve chunk,
     // wait turn, promote, mark applied, release turn.
     let chunk = backend
-        .append_vector_delta(&info_store, &vecs, &deleted)
+        .append_vector_delta(&info_store, vecs, deleted)
         .await
         .unwrap()
         .expect("a replacement commit must reserve a delta chunk");
     backend.wait_promote_turn(chunk).await;
-    backend.promote_graph_batch(&vecs, &deleted).await.unwrap();
+    backend.promote_graph_batch(vecs, deleted).await.unwrap();
     backend.mark_delta_applied(chunk);
     backend.release_promote_turn(chunk);
 

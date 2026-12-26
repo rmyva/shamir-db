@@ -759,8 +759,8 @@ impl HnswAdapter {
         Ok(out)
     }
 
-    /// Post-fit quantized search on a LARGE index (u8 HNSW graph traversal
-    /// + exact f32 rescore). The large route of the shared decision point
+    /// Post-fit quantized search on a LARGE index: u8 HNSW graph traversal and
+    /// exact f32 rescore. The large route of the shared decision point
     /// `search_quantized_routed` (#2637).
     ///
     /// `ef` is the (already clamped) ef_search floor; the actual graph
