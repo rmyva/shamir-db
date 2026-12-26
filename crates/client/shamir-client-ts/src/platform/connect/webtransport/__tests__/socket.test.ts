@@ -117,7 +117,9 @@ describe('WebTransportSocket ends', () => {
 });
 
 describe('WebTransportSocket writing', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it('hands the stream one write at a time while it is not taken', async () => {
     const { session, socket } = await open();
