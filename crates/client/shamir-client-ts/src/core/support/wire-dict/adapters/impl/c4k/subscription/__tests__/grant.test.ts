@@ -146,7 +146,7 @@ describe('subscription grant union (tags 9/10)', () => {
     expect(encodeGrant(value)).toEqual(hex(GRANT_ACTIVE_HEX));
   });
 
-  it('accepts fault codes 34..=111 in a grant refusal and refuses 112', () => {
+  it('accepts fault codes 34..=112 in a grant refusal and refuses 113', () => {
     const cases: readonly (readonly [number, string])[] = [
       [34, '22'], [35, '23'], [36, '24'], [37, '25'], [38, '26'], [39, '27'],
       [40, '28'], [41, '29'], [42, '2a'], [43, '2b'], [44, '2c'], [45, '2d'],
@@ -170,17 +170,17 @@ describe('subscription grant union (tags 9/10)', () => {
       expect(value.grant.error).toEqual({ code });
       expect(encodeGrant(value)).toEqual(frame);
     }
-    expect(() => decodeGrant(hex('81098300c3010103810070'))).toThrow(); // code 112 out of range
+    expect(() => decodeGrant(hex('81098300c3010103810071'))).toThrow(); // code 113 out of range
   });
 
-  it('writeWireFault/readWireFault cover fault code 111 and refuse 112', () => {
+  it('writeWireFault/readWireFault cover fault code 112 and refuse 113', () => {
     const writer = new WireWriter();
-    writeWireFault(writer, { code: 111 }, 0);
+    writeWireFault(writer, { code: 112 }, 0);
     const bytes = writer.finish();
-    expect(Array.from(bytes).map((byte) => byte.toString(16).padStart(2, '0')).join('')).toBe('81006f');
-    expect(() => writeWireFault(new WireWriter(), { code: 112 }, 0)).toThrow(TypeError);
+    expect(Array.from(bytes).map((byte) => byte.toString(16).padStart(2, '0')).join('')).toBe('810070');
+    expect(() => writeWireFault(new WireWriter(), { code: 113 }, 0)).toThrow(TypeError);
     const reader = new StrictReader(bytes);
-    expect(readWireFault(reader, 0)).toEqual({ code: 111 });
+    expect(readWireFault(reader, 0)).toEqual({ code: 112 });
     reader.finish();
   });
 });

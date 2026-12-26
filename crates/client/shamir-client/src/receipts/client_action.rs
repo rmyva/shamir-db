@@ -346,7 +346,6 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
         | WireFaultCode::TxExpired
         | WireFaultCode::SkipAborted
         | WireFaultCode::AsOfFutureVersion
-        | WireFaultCode::AsOfBelowHistoryFloor
         | WireFaultCode::AsOfReopenRequired
         | WireFaultCode::VisibilityFutureVersion
         | WireFaultCode::VisibilityWaitInvalid
@@ -446,7 +445,8 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
         | WireFaultCode::InvalidUsername
         | WireFaultCode::TxWrongDb
         | WireFaultCode::UnknownRepoScope
-        | WireFaultCode::BufferConfigNoEffect => {
+        | WireFaultCode::BufferConfigNoEffect
+        | WireFaultCode::AsOfBelowHistoryFloor => {
             (false, Some(ClientAction::CorrectOrRefreshSelection))
         }
         WireFaultCode::GatewayOpDisallowed => (false, Some(ClientAction::SimplifyRequest)),
@@ -523,6 +523,7 @@ impl ClientError {
     pub fn client_action(&self) -> Option<ClientAction> {
         let code = match self {
             Self::Db { code, .. } | Self::Server { code, .. } => WireFaultCode::from_label(code),
+            Self::AsOfBelowHistoryFloor { .. } => Some(WireFaultCode::AsOfBelowHistoryFloor),
             _ => self.abort_reason_code(),
         };
         let action = code.and_then(|code| fault_policy(code).1);

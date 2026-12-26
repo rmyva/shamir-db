@@ -86,7 +86,7 @@ pub async fn run_follower_loop(
     .await
 }
 
-pub(in crate::replication::follower_loop) async fn run_follower_loop_internal(
+pub(in crate::sync::replication::follower_loop) async fn run_follower_loop_internal(
     db: Arc<ShamirDb>,
     source: Arc<dyn ReplSource>,
     cfg: FollowerLoopConfig,

@@ -425,7 +425,16 @@ async fn temporal_lifecycle_e2e() {
     // A point whose versions are gone is refused, not answered without the row.
     let mut below = Batch::new();
     below.id(7);
-    below.query("q", Query::from("users").as_of_version(v1));
+    let scope = users_scope(&shamir).await;
+    below.scopes([scope.scope.clone()]);
+    below
+        .try_query(
+            "q",
+            Query::from("users")
+                .with_scope(scope.resolver.clone())
+                .as_of_version(v1),
+        )
+        .expect("read below the floor");
     let refused = shamir
         .execute(
             "testdb",

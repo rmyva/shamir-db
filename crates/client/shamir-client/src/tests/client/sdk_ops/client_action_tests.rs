@@ -120,6 +120,7 @@ const ACTIONS: [(&str, &str); 74] = [
     ("unsupported_query_version", "check_availability"),
     ("transaction_aborted", "refresh_state"),
     ("tx_rollback_only", "rollback_and_restart"),
+    ("as_of_below_history_floor", "correct_or_refresh_selection"),
 ];
 
 fn db(code: &str) -> ClientError {
@@ -147,6 +148,18 @@ fn every_wire_code_follows_the_typescript_tables() {
     for label in RETRYABLE {
         assert!(db(label).is_retryable(), "{label}");
     }
+}
+
+// Red before: the typed refusal named no action.
+#[test]
+fn the_typed_history_floor_names_the_same_action_as_the_wire_code() {
+    let typed = ClientError::AsOfBelowHistoryFloor {
+        message: String::new(),
+    };
+    assert_eq!(
+        typed.client_action().map(|a| a.as_str()),
+        Some("correct_or_refresh_selection")
+    );
 }
 
 #[test]
