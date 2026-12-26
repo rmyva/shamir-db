@@ -875,3 +875,92 @@ async fn an_in_memory_repository_is_not_counted_as_created_during_a_backup() {
     assert_eq!(status.repos_in_snapshot, 1);
     assert_eq!(status.repos_created_during, 0);
 }
+
+// ===========================================================================
+// Configured-root allowlist (#2630): a manual `start` honours
+// `with_allowed_roots` before any filesystem write; the unset (`None`)
+// default keeps the historical behaviour.
+// ===========================================================================
+
+/// A not-yet-created child of a configured root is admitted (a real run
+/// starts), while a similar-prefix sibling of the root is refused
+/// synchronously with `InvalidDestination` and nothing is written. Both
+/// destinations live under ONE owned tempdir parent, so cleanup removes
+/// only what this test owns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_roots_admit_root_child_and_refuse_similar_prefix_sibling() {
+    let root = tempfile::tempdir().expect("tempdir").keep();
+    let parent = tempfile::tempdir().expect("tempdir").keep();
+    let allowed_root = parent.join("allowed");
+    std::fs::create_dir(&allowed_root).expect("create the configured root");
+    let deadline = Instant::now() + OVERALL;
+    let (_db, registry) = tokio::time::timeout(remaining(deadline), fixture(&root))
+        .await
+        .expect("fixture within the bound");
+    let registry = registry.with_allowed_roots(vec![allowed_root.clone()]);
+
+    // Denial FIRST: a similar-prefix SIBLING of the root (not inside it) is
+    // refused before any filesystem work, and nothing is created.
+    let sibling = parent.join("allowed-sibling").join("child");
+    match registry.start(sibling.clone()) {
+        Err(StartBackupError::InvalidDestination(_)) => {}
+        other => panic!("sibling-prefix destination must be refused: {other:?}"),
+    }
+    assert!(!registry.status().running, "no run may be registered");
+    assert!(!sibling.exists(), "a refused start must not write");
+
+    // Then the positive case: not yet created, the nearest existing
+    // ancestor of the destination is the configured root itself.
+    let to = allowed_root.join("child-not-yet-created");
+    registry
+        .start(to.clone())
+        .expect("child of a configured root must be admitted");
+    if registry.status().running {
+        cancel_and_wait(&registry, deadline);
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+/// An explicit EMPTY allowlist denies every manual destination — even one
+/// that would pass the historical data-dir checks — and no run is ever
+/// registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_allowed_roots_deny_every_manual_destination() {
+    let root = tempfile::tempdir().expect("tempdir").keep();
+    let deadline = Instant::now() + OVERALL;
+    let (_db, registry) = tokio::time::timeout(remaining(deadline), fixture(&root))
+        .await
+        .expect("fixture within the bound");
+    let registry = registry.with_allowed_roots(Vec::new());
+
+    let to = dest_root();
+    match registry.start(to) {
+        Err(StartBackupError::InvalidDestination(_)) => {}
+        other => panic!("empty allowlist must deny every destination: {other:?}"),
+    }
+    assert!(!registry.status().running, "no run may be registered");
+    assert_eq!(registry.status().backup_id, "", "no backup id assigned");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Without `with_allowed_roots` the historical behaviour holds: a manual
+/// destination outside the source data dir is still admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unset_allowed_roots_keep_manual_destinations_outside_source_allowed() {
+    let root = tempfile::tempdir().expect("tempdir").keep();
+    let deadline = Instant::now() + OVERALL;
+    let (_db, registry) = tokio::time::timeout(remaining(deadline), fixture(&root))
+        .await
+        .expect("fixture within the bound");
+
+    let to = dest_root();
+    registry
+        .start(to.clone())
+        .expect("None must keep the historical manual behaviour");
+    assert!(registry.status().running);
+    cancel_and_wait(&registry, deadline);
+    let _ = std::fs::remove_dir_all(&to);
+    let _ = std::fs::remove_dir_all(&root);
+}

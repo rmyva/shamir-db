@@ -166,6 +166,16 @@ pub struct Config {
     #[serde(default)]
     #[serde(deserialize_with = "sections::backup")]
     pub backup: Option<BackupScheduleConfig>,
+    /// Optional allowlist of absolute root directories an operator-started
+    /// online backup destination must live under. Absent/`None` keeps the
+    /// historical behaviour: the destination is validated only against the
+    /// source data dir. When set, EVERY configured root must already exist
+    /// as an absolute directory and the destination must resolve inside one
+    /// of them (see the backup_online `validate_allowed_destination`
+    /// helper); a configuration with no valid root denies every manual
+    /// backup. Scheduled runs are unaffected.
+    #[serde(default)]
+    pub backup_allowed_roots: Option<Vec<PathBuf>>,
 }
 
 pub use crate::replication::{ReplicationConfig, UpstreamPins};

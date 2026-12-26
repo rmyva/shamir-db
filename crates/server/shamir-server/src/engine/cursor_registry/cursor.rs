@@ -538,6 +538,15 @@ impl Cursor {
         self
     }
 
+    /// Test-only clock seam: shift the construction baseline so positive
+    /// lifetime/idle edges are deterministic. The production clock
+    /// (`Instant::now()` at construction) is unchanged.
+    #[cfg(test)]
+    pub(crate) fn with_created_at_for_test(mut self, created_at: Instant) -> Self {
+        self.created_at = created_at;
+        self
+    }
+
     /// Whether the total lifetime is over as of `now`.
     pub(crate) fn is_past_lifetime(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.created_at) >= self.max_lifetime

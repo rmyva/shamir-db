@@ -4,3 +4,4 @@ pub mod identity_read_tests;
 pub mod pull_bounds_tests;
 pub mod pull_cap_tests;
 pub mod pull_failure_tests;
+pub mod pull_page_header_tests;

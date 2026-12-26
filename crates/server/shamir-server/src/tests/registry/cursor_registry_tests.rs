@@ -548,16 +548,39 @@ async fn reaper_task_reaps_idle_cursor() {
     let _ = reaper.handle.await;
 }
 
-/// A fetch renews the idle timer but not the total lifetime.
+/// A fetch renews the idle timer but not the total lifetime. ONE cursor is
+/// looked up BEFORE and AT its lifetime deadline through the explicit-now
+/// fetch seam (no real-time dependence): the pre-deadline lookup is
+/// admitted even right after an activity bump; at the deadline the SAME
+/// still-being-fetched cursor is refused; and the sweep at that explicit
+/// deadline reaps exactly it (1) even with a huge idle TTL.
 #[tokio::test]
 async fn total_lifetime_ends_a_cursor_that_is_still_fetched() {
     let reg = CursorRegistry::new();
-    let cursor = make_cursor(1).await.with_max_lifetime(Duration::ZERO);
-    reg.register(1, SID_A, cursor, 16).unwrap();
-    reg.get_owned(1, &SID_A).unwrap().bump_activity();
+    let lifetime = Duration::from_secs(60);
+    let registered_at = Instant::now();
+    let deadline = registered_at + lifetime;
 
-    assert!(reg.get_owned_for_fetch(1, &SID_A).is_err());
+    let cursor = make_cursor(1)
+        .await
+        .with_max_lifetime(lifetime)
+        .with_created_at_for_test(registered_at);
+    reg.register(1, SID_A, cursor, 16).unwrap();
+
+    // Strictly before the deadline: admitted, even with a fresh activity
+    // bump (the bump renews idle, never lifetime).
+    reg.get_owned(1, &SID_A).unwrap().bump_activity();
+    assert!(reg.get_owned_for_fetch_at(1, &SID_A, registered_at).is_ok());
+
+    // Bump again, then look up AT the deadline: refused.
+    reg.get_owned(1, &SID_A).unwrap().bump_activity();
+    assert!(matches!(
+        reg.get_owned_for_fetch_at(1, &SID_A, deadline),
+        Err(CursorRegistryError::CursorExpired)
+    ));
+
+    // The sweep at the same explicit deadline reaps exactly the one cursor.
     let idle_ttl = Duration::from_secs(3600);
-    assert_eq!(reg.sweep_and_reap(Instant::now(), idle_ttl), 1);
+    assert_eq!(reg.sweep_and_reap(deadline, idle_ttl), 1);
     assert!(reg.is_empty());
 }

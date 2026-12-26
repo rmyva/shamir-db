@@ -103,6 +103,7 @@ fn backup_config(data_dir: &Path) -> Config {
             allow_public_metrics: false,
         },
         replication: None,
+        backup_allowed_roots: None,
         backup: None,
     }
 }

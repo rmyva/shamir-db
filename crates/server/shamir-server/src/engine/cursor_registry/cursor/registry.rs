@@ -278,6 +278,18 @@ impl CursorRegistry {
         cursor_id: u64,
         sid: &[u8; 32],
     ) -> Result<(Arc<Cursor>, FetchLease), CursorRegistryError> {
+        self.get_owned_for_fetch_at(cursor_id, sid, Instant::now())
+    }
+
+    /// Explicit-clock twin of [`Self::get_owned_for_fetch`] (test seam): the
+    /// production wrapper passes `Instant::now()`; tests pass a chosen
+    /// instant so lifetime edges are deterministic without real-time waits.
+    pub(crate) fn get_owned_for_fetch_at(
+        &self,
+        cursor_id: u64,
+        sid: &[u8; 32],
+        now: Instant,
+    ) -> Result<(Arc<Cursor>, FetchLease), CursorRegistryError> {
         let arc = match self.open.get(&cursor_id) {
             Some(r) => {
                 // Increment WHILE the shard read-guard `r` is still alive —
@@ -301,7 +313,7 @@ impl CursorRegistry {
         }
         let lease = FetchLease(Arc::clone(&arc));
         // Refused here; the reaper frees it (the lease is dropped on return).
-        if arc.is_past_lifetime(Instant::now()) {
+        if arc.is_past_lifetime(now) {
             return Err(CursorRegistryError::CursorExpired);
         }
         Ok((arc, lease))

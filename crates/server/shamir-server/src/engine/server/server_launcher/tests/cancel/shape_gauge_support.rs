@@ -103,6 +103,7 @@ pub(super) fn boot_config(data_dir: std::path::PathBuf) -> Config {
             allow_public_metrics: false,
         },
         replication: None,
+        backup_allowed_roots: None,
         backup: None,
     }
 }

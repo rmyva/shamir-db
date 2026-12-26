@@ -129,8 +129,27 @@ pub(crate) fn hello_request(node_id: &str) -> ReplRequest {
 /// Longest `events` payload of one Pull reply: a frame less room for the envelope.
 pub const PULL_EVENTS_BYTES: usize = MAX_FRAME_SIZE_DEFAULT - 64 * 1024;
 
+/// Length of the MessagePack array header rmp writes for `count` elements:
+/// fixarray (1 byte) up to 15, array 16 (3 bytes) up to 65535, array 32
+/// (5 bytes) beyond.
+fn array_header_len(count: usize) -> usize {
+    if count < 16 {
+        1
+    } else if count < 65536 {
+        3
+    } else {
+        5
+    }
+}
+
 /// Encodes the longest prefix of `events` that fits `budget` as sent;
 /// `Ok(None)` when not even the first one does.
+///
+/// The truncation estimate uses the exact array header the codec will write
+/// for the candidate prefix length (1/3/5 bytes) on top of the accumulated
+/// encoded event bytes, so the budget accounting is exact — a single event
+/// that fits under a fixarray header is not refused for the cost of an
+/// array 32 header.
 pub fn encode_pull_page(
     events: &[WireReplicatedEvent],
     budget: usize,
@@ -139,14 +158,14 @@ pub fn encode_pull_page(
     if all.len() <= budget {
         return Ok(Some(all));
     }
-    // Longest msgpack array header.
-    let mut used = 5;
+    let mut encoded_bytes = 0usize;
     let mut fit = 0;
     for event in events {
-        used += wire_encode(event)?.len();
-        if used > budget {
+        let encoded_len = wire_encode(event)?.len();
+        if array_header_len(fit + 1) + encoded_bytes + encoded_len > budget {
             break;
         }
+        encoded_bytes += encoded_len;
         fit += 1;
     }
     if fit == 0 {

@@ -375,3 +375,29 @@ fn refuses_link_roots_and_canonical_overlap_via_alias() {
         );
     }
 }
+
+/// The top-level `backup_allowed_roots` key is optional: absent stays
+/// `None`, and a ktav list of absolute roots parses into `Some`.
+#[test]
+fn backup_allowed_roots_is_optional_and_parses_absolute_roots() {
+    let original: Config = ktav::from_str(EXAMPLE).unwrap();
+    assert!(
+        original.backup_allowed_roots.is_none(),
+        "absent key must deserialize to None"
+    );
+
+    let text = insert_value(
+        EXAMPLE,
+        "backup_allowed_roots",
+        &ktav::parse("[/srv/backups, /mnt/backup2]")
+            .unwrap_or_else(|error| panic!("failed to build the roots list: {error:?}")),
+    );
+    let cfg: Config = ktav::from_str(&text).expect("config with roots must parse");
+    assert_eq!(
+        cfg.backup_allowed_roots,
+        Some(vec![
+            PathBuf::from("/srv/backups"),
+            PathBuf::from("/mnt/backup2"),
+        ]),
+    );
+}

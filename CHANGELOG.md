@@ -16,7 +16,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Added
+- Optional top-level server-config key `backup_allowed_roots`: an allowlist
+  of existing absolute root directories that operator-started online backup
+  destinations must resolve under (fail closed: an empty list denies every
+  manual backup, a destination outside every root is refused before any
+  write). Nothing changes without the key — absent `backup_allowed_roots`
+  keeps the previous manual-destination behaviour exactly; scheduled runs
+  from the `backup` block are unaffected (#2630).
+
 ### Fixed
+- Pull replication page encoding now reserves the exact MessagePack array
+  header for the truncated prefix length (1/3/5 bytes instead of a fixed
+  5-byte worst case) (#2625), so a single journal event that fits its real
+  header is no longer refused as an empty page, and a full page that fits
+  the budget is still returned as one whole encoding.
 - `SELECT count(*) WHERE indexed_field = value` no longer counts postings
   whose row was deleted or whose stored bytes no longer decode between the
   index lookup and the count's row read (#2616): every candidate row is read,
