@@ -36,7 +36,7 @@ fn name_fault(interner: &Interner) -> ValidationError {
     })
 }
 use shamir_wasm_host::{
-    AdmissionPolicy, ShamirFunction, TierMode, WasmEngine, WasmFunction, WasmLimits,
+    AdmissionPolicy, CallLimits, ShamirFunction, TierMode, WasmEngine, WasmFunction, WasmLimits,
 };
 
 /// The design's worked example: null record → record-level error, empty
@@ -71,8 +71,12 @@ const STOPPER: &str = r#"@entry validator stopper(
 /// `crates/wasm/shamir-wasm-host/src/tests/runtime/lang/scalar_tests.rs`
 /// (`compile()` already self-admits, so the load policy is `Load`).
 async fn compiled_validator(source: &str) -> Arc<dyn ShamirFunction> {
+    validator_on(WasmEngine::new().expect("engine constructed"), source).await
+}
+
+async fn validator_on(engine: WasmEngine, source: &str) -> Arc<dyn ShamirFunction> {
     let module = compile(source, &CompileOptions::default()).expect("validator source compiles");
-    let engine = Arc::new(WasmEngine::new().expect("engine constructed"));
+    let engine = Arc::new(engine);
     let (function, _report) = WasmFunction::from_binary_admitted_blocking(
         engine,
         &module.wasm,
@@ -117,6 +121,34 @@ async fn adapter_insert_accepts_a_named_record() {
     // Derivation: INSERT has old_record absent → adapter passes
     // `QueryValue::Null` for `old_record` → `accept()` → empty errors,
     // stop=false (`Validation` derives PartialEq, codecs/encode.rs:22).
+    let got = validator.validate(Some(&fields), None, &ctx).await;
+    assert_eq!(got, Validation::default());
+}
+
+/// #2619 — validators have places of their own: with none for ordinary or nested
+/// calls, the validator of a write still runs. Unmarked, the call would wait for
+/// an ordinary place and answer `server_busy`.
+#[tokio::test]
+async fn adapter_runs_when_no_ordinary_place_is_free() {
+    let engine = WasmEngine::new()
+        .expect("engine constructed")
+        .with_call_limits(CallLimits {
+            root: 0,
+            nested: 0,
+            validators: 1,
+            memory_bytes: usize::MAX,
+        });
+    let validator = WasmRecordValidator::new(validator_on(engine, REQUIRE_NAME).await);
+    let interner = Interner::new();
+    let _ = interner
+        .touch_ind_unmetered("name")
+        .expect("fixture name interns");
+    let actor = Actor::System;
+    let ctx = ValidatorCtx::new(&actor, REPO, &interner);
+
+    let qv = record_map(&[("name", QueryValue::Str("ada".to_string()))]);
+    let fields = OwnedFields::new(&qv, &interner);
+
     let got = validator.validate(Some(&fields), None, &ctx).await;
     assert_eq!(got, Validation::default());
 }

@@ -99,6 +99,28 @@ async fn memory_of_all_instances_is_bounded_and_returned() {
     assert_eq!(exact.call_gate().memory_used(), 0);
 }
 
+#[tokio::test]
+async fn a_guest_draws_on_the_budget_that_other_instances_hold() {
+    const TWO_PAGES: usize = 2 * 64 * 1024;
+
+    let engine = engine(limits(4, 2 * TWO_PAGES - 1));
+    let function = nil_function(&engine, Duration::from_secs(5));
+    call(&function, &FnCtx::new())
+        .await
+        .expect("alone, the guest fits");
+
+    // Another live instance of the same engine holds two pages.
+    let gate = Arc::clone(engine.call_gate());
+    let mut other = InstanceLimits::new(StoreLimits::default(), Some(gate));
+    assert!(other.memory_growing(0, TWO_PAGES, None).unwrap());
+    let error = call(&function, &FnCtx::new()).await.unwrap_err();
+    assert_eq!(error.code(), Some("server_busy"), "got {error}");
+
+    drop(other);
+    call(&function, &FnCtx::new()).await.unwrap();
+    assert_eq!(engine.call_gate().memory_used(), 0);
+}
+
 #[test]
 fn charges_of_live_instances_add_up_and_drop_recovers_the_budget() {
     const PAGE: usize = 64 * 1024;
