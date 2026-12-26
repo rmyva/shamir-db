@@ -13,6 +13,7 @@ use crate::repl_binding::pending::PENDING_STATE;
 use crate::types::value::QueryValue;
 use crate::{DbError, DbResult, ShamirDb};
 use serde::de::DeserializeOwned;
+use shamir_collections::TSet;
 use shamir_query_types::admin::ReplScope;
 use shamir_types::codecs::basic::from_query_value;
 
@@ -381,17 +382,42 @@ impl ShamirDb {
     /// [`DbError::ReplicationDestinationQuarantined`] carries the truthful
     /// remedy: re-send the drop with `confirm_quarantine`.
     ///
-    /// `confirm_quarantine` skips the refusal loop; claim retirement for the
-    /// confirmed drop is resolved by the caller from the quarantine cache
-    /// (`pending_keys_for_subscription`), which also covers a row lost to a
-    /// previous failed flush.
+    /// An absent row is NOT blindly idempotent: a previous failed flush may
+    /// have deleted the row while its quarantine claims survive in the cache
+    /// — an UNCONFIRMED retry of that state is refused exactly like the
+    /// row-present form (fail closed). A genuinely unknown name (no row AND
+    /// no pending claim) stays idempotent.
+    ///
+    /// With `confirm_quarantine` the refusal loop is skipped and the release
+    /// pair is returned:
+    /// - `.0` claim keys — EVERY pending key of this subscription, shared
+    ///   ones included, for the per-claim rollback;
+    /// - `.1` detach targets — the engine-side repo-detach set: the row's
+    ///   exact bound destinations (only when the row is quarantined or
+    ///   pending; a HEALTHY confirmed drop never detaches a live binding)
+    ///   unioned with the own pending keys, minus every destination still
+    ///   bound by ANOTHER subscription's durable row (no stealing), even on
+    ///   the absent-row retry.
+    /// The caller abandons `.1` repos after quiescence, before the catalogue
+    /// delete.
     pub(crate) async fn ensure_drop_allowed(
         &self,
         name: &str,
         confirm_quarantine: bool,
-    ) -> DbResult<()> {
+    ) -> DbResult<(Vec<(String, String)>, Vec<(String, String)>)> {
+        // All OWN pending claim keys, shared keys included — rollback scope.
+        let pending = self.resync_quarantine.pending_keys_for_subscription(name);
         let Some(row) = self.read_subscription_row(name).await? else {
-            return Ok(());
+            if confirm_quarantine {
+                // Confirmed retry over a row lost to a failed flush: detach
+                // only the pending keys no other subscription still binds.
+                let detach = self.exclude_other_bindings(name, pending.clone()).await?;
+                return Ok((pending, detach));
+            }
+            if let Some((db, repo)) = pending.first() {
+                return Err(quarantined_error(name, db, repo));
+            }
+            return Ok((Vec::new(), Vec::new()));
         };
         // Round 6 item 8: consult EVERY bound destination, not only the
         // first — a quarantined/pending SECOND destination must refuse the
@@ -403,8 +429,25 @@ impl ShamirDb {
         } else {
             destinations
         };
+        let quarantined = row_is_quarantined(&row)
+            || checked
+                .iter()
+                .any(|(db, repo)| self.destination_is_pending_quarantined(db, Some(repo.as_str())));
         if confirm_quarantine {
-            return Ok(());
+            if !quarantined {
+                // A confirmed drop of a HEALTHY subscription is a plain
+                // drop: nothing to release, no repo to detach. Its own
+                // pending keys (if any) still roll back.
+                return Ok((pending, Vec::new()));
+            }
+            // Dedup bound + pending via TSet (no O(n²) scan).
+            let mut bound: TSet<(String, String)> = TSet::default();
+            for key in checked.iter().chain(pending.iter()) {
+                bound.insert(key.clone());
+            }
+            let bound: Vec<(String, String)> = bound.into_iter().collect();
+            let detach = self.exclude_other_bindings(name, bound).await?;
+            return Ok((pending, detach));
         }
         for (db, repo) in &checked {
             if row_is_quarantined(&row)
@@ -413,7 +456,31 @@ impl ShamirDb {
                 return Err(quarantined_error(name, db, repo));
             }
         }
-        Ok(())
+        Ok((Vec::new(), Vec::new()))
+    }
+
+    /// Remove from `keys` every destination still bound by ANOTHER
+    /// subscription's durable row. Binding-parse failures are PROPAGATED
+    /// (fail closed), never silently skipped. TSet keeps the membership
+    /// check O(1): no O(n²) scan.
+    async fn exclude_other_bindings(
+        &self,
+        name: &str,
+        keys: Vec<(String, String)>,
+    ) -> DbResult<Vec<(String, String)>> {
+        let mut other_bound: TSet<(String, String)> = TSet::default();
+        for row in read_subscription_rows(self).await? {
+            if row.get("name").and_then(|v| v.as_str()) == Some(name) {
+                continue;
+            }
+            for dest in SubscriptionBinding::from_row(&row)?.destinations() {
+                other_bound.insert(dest.clone());
+            }
+        }
+        Ok(keys
+            .into_iter()
+            .filter(|key| !other_bound.contains(key))
+            .collect())
     }
 
     /// Profile-upsert guard: when `profile` already exists and is referenced

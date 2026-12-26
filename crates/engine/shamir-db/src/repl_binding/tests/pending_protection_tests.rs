@@ -351,3 +351,85 @@ async fn confirmed_drop_retires_pending_only_claims_of_absent_row() {
         .await
         .expect("a confirmed drop of the last owner must release the pending-only key");
 }
+
+/// An UNCONFIRMED drop is refused whenever a pending claim exists — in BOTH
+/// forms: with a durable quarantined row, and with the row ALREADY gone
+/// (failed flush) while only the cache claim survives. A genuinely unknown
+/// name (no row, no pending claim) stays idempotent. Red on the old code:
+/// the absent-row branch of `ensure_drop_allowed` returned `Ok(())`
+/// unconditionally, so an unconfirmed retry slipped past the surviving
+/// claim.
+#[tokio::test]
+async fn unconfirmed_drop_refuses_pending_claims_with_and_without_row() {
+    let shamir = setup().await;
+
+    // Form 1: durable row + pending claim over its destination.
+    create_subscription(&shamir, "sub_row", "prof_row", "main").await;
+    shamir.resync_quarantine.publish(
+        [(
+            ("testdb".to_string(), "main".to_string()),
+            "journal gap".to_string(),
+        )],
+        "sub_row:1",
+    );
+    let mut b = Batch::new();
+    b.id(3);
+    b.op(
+        "drop",
+        drop_subscription("sub_row")
+            .hmac("test")
+            .build()
+            .expect("build op"),
+    );
+    let err = shamir
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .expect_err("unconfirmed drop with a pending claim must be refused");
+    assert_eq!(
+        err.code(),
+        Some("replication_destination_quarantined"),
+        "{err}"
+    );
+
+    // Form 2: NO durable row, pending claim only (failed-flush leftover).
+    shamir.resync_quarantine.publish(
+        [(
+            ("testdb".to_string(), "side".to_string()),
+            "journal gap".to_string(),
+        )],
+        "sub_gone:1",
+    );
+    let mut b = Batch::new();
+    b.id(4);
+    b.op(
+        "drop",
+        drop_subscription("sub_gone")
+            .hmac("test")
+            .build()
+            .expect("build op"),
+    );
+    let err = shamir
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .expect_err("unconfirmed drop over a rowless pending claim must be refused");
+    assert_eq!(
+        err.code(),
+        Some("replication_destination_quarantined"),
+        "{err}"
+    );
+
+    // Genuinely unknown name: idempotent success, no claim, no row.
+    let mut b = Batch::new();
+    b.id(5);
+    b.op(
+        "drop",
+        drop_subscription("never_existed")
+            .hmac("test")
+            .build()
+            .expect("build op"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().expect("batch request encoding"))
+        .await
+        .expect("an unknown subscription drop stays idempotent");
+}

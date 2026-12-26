@@ -3,7 +3,7 @@ use crate::repo::journal::backend::durability_handle::ChangefeedHandle;
 #[cfg(any(test, feature = "test-util"))]
 use crate::tx::clean_horizon::checkpoint::test_seam;
 use crate::tx::cold_reconcile::lifecycle::{InstallError, JobSubmitError};
-use crate::tx::follower_durability::receipt::resume::worker::receipt_handler;
+use crate::tx::follower_durability::receipt::resume::worker::{receipt_handler, ReceiptJobKind};
 use crate::tx::follower_durability::receipt::{ReceiptApplyJob, ReceiptLease};
 use crate::tx::{ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 use shamir_storage::error::{DbError, DbResult};
@@ -259,8 +259,7 @@ impl RepoCore {
             repo: self.clone(),
             info,
             events,
-            bookmark,
-            policy,
+            kind: ReceiptJobKind::Apply { bookmark, policy },
         };
         let reply = lifecycle
             .lifecycle()
@@ -280,6 +279,42 @@ impl RepoCore {
         reply
             .await
             .map_err(|_| DbError::Internal("receipt worker dropped the reply".into()))?
+    }
+
+    /// Engine-side abandonment entry (#2626): submit an `Abandon` job to the
+    /// SAME serialized receipt worker and await the oneshot reply. Cancelling
+    /// the caller drops only the receiver — the worker keeps running the
+    /// abandonment to its next durable pause point, and a retry is idempotent
+    /// (the durable metadata is the progress authority).
+    pub async fn submit_abandon_receipt(&self, info: Arc<dyn Store>) -> DbResult<()> {
+        self.receipt_worker_installed().await?;
+        let lifecycle = self.worker_lifecycle.as_ref().ok_or_else(|| {
+            DbError::Internal(format!("receipt worker for repo {} shut down", self.name()))
+        })?;
+        let payload = ReceiptApplyJob {
+            repo: self.clone(),
+            info,
+            events: Vec::new(),
+            kind: ReceiptJobKind::Abandon,
+        };
+        let reply = lifecycle
+            .lifecycle()
+            .submit(payload)
+            .map_err(|error| match error {
+                JobSubmitError::Closing => {
+                    DbError::Internal(format!("receipt worker for repo {} shut down", self.name()))
+                }
+                JobSubmitError::NotInitialized => {
+                    DbError::Internal("receipt worker shut down".into())
+                }
+                JobSubmitError::Full => DbError::Internal(
+                    "receipt worker queue full (capacity 4); retry the abandonment".into(),
+                ),
+            })?;
+        reply
+            .await
+            .map_err(|_| DbError::Internal("receipt worker dropped the reply".into()))??;
+        Ok(())
     }
 
     /// Reconcile the persistent journal from surviving WAL entries before service.

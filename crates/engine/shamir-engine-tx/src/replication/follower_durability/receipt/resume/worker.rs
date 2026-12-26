@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::apply::run_receipt_pipeline;
+use super::abandon::run_abandon_receipt;
 use crate::repo::changelog_store::write_domain::RepoWriteReservation;
 use crate::tx::cold_reconcile::lifecycle::{WorkerExecutionState, WorkerLease};
 use crate::tx::commit::core::RepoCore;
@@ -51,8 +52,23 @@ pub struct ReceiptApplyJob {
     pub(crate) repo: RepoCore,
     pub(crate) info: Arc<dyn Store>,
     pub(crate) events: Vec<ReplicatedEvent>,
-    pub(crate) bookmark: u64,
-    pub(crate) policy: ApplyPolicy,
+    pub(crate) kind: ReceiptJobKind,
+}
+
+/// What the worker should do with one job. The reply type stays
+/// `DbResult<ApplyOutcome>` for both kinds: an `Abandon` job replies
+/// `Ok(ApplyOutcome::Skipped)` on success — the durable outcome is read
+/// back from the repository's metadata, not carried in the reply.
+#[derive(Debug)]
+pub(crate) enum ReceiptJobKind {
+    /// Apply the offered pull batch (normal follower path).
+    Apply { bookmark: u64, policy: ApplyPolicy },
+    /// Engine-side safe detachment (#2626): finish any outstanding
+    /// Prepared/Materialized receipt from the LOCAL durable receipt only
+    /// (no upstream events, no offered-identity check), then durably
+    /// retire the follower v3 provenance. Serialized with applies through
+    /// this worker and the repository write domain.
+    Abandon,
 }
 
 /// The worker's lease: parked guards, the paused reservation, and the idle
@@ -334,17 +350,28 @@ pub(crate) async fn receipt_handler(mut state: ReceiptJobState) {
     while let Some(mut job) = state.next_job().await {
         state.lease().enter_job();
         let _tail = job.payload.repo.commit_tail().enter();
-        // Take/clone payload fields so `job` stays whole for `reply`.
-        let events = std::mem::take(&mut job.payload.events);
-        let result = run_receipt_pipeline(
-            &job.payload.repo,
-            Arc::clone(&job.payload.info),
-            events,
-            job.payload.bookmark,
-            job.payload.policy,
-            state.lease(),
-        )
-        .await;
+        let result = match job.payload.kind {
+            ReceiptJobKind::Apply { bookmark, policy } => {
+                // Take/clone payload fields so `job` stays whole for `reply`.
+                let events = std::mem::take(&mut job.payload.events);
+                run_receipt_pipeline(
+                    &job.payload.repo,
+                    Arc::clone(&job.payload.info),
+                    events,
+                    bookmark,
+                    policy,
+                    state.lease(),
+                )
+                .await
+            }
+            ReceiptJobKind::Abandon => run_abandon_receipt(
+                &job.payload.repo,
+                Arc::clone(&job.payload.info),
+                state.lease(),
+            )
+            .await
+            .map(|()| ApplyOutcome::Skipped),
+        };
         job.reply(result);
         if state.lease().exit_job() {
             state.lease().inner.idle.notify_waiters();

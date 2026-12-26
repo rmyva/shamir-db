@@ -248,7 +248,7 @@ fn marker_bytes(value: u64) -> DbResult<Bytes> {
     encode_marker(value)
 }
 
-fn marker_key(key: MetaKey) -> RecordKey {
+pub(crate) fn marker_key(key: MetaKey) -> RecordKey {
     RecordKey::from_slice(key.as_record_id().as_bytes())
 }
 
@@ -422,12 +422,12 @@ async fn stage_prepared_batch(
     Ok(batch)
 }
 
-async fn load_last_committed_marker(repo: &RepoCore) -> DbResult<u64> {
+pub(crate) async fn load_last_committed_marker(repo: &RepoCore) -> DbResult<u64> {
     let info = repo.tx_info_store().await?;
     Ok(load_last_committed(&info).await?.unwrap_or(0))
 }
 
-async fn load_next_tx_id_marker(repo: &RepoCore) -> DbResult<u64> {
+pub(crate) async fn load_next_tx_id_marker(repo: &RepoCore) -> DbResult<u64> {
     let info = repo.tx_info_store().await?;
     Ok(load_next_tx_id_snapshot(&info).await?.unwrap_or(1))
 }

@@ -716,10 +716,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   drop succeeds and EVERY destination the subscription covered is released
   (each becomes an ordinary repository, unless independently quarantined by
   another subscription): its data stays on disk and reads as ordinary data,
-  including its seed metadata, but nothing proves it current - do not
-  promote it without verifying against the source. The replacement seed
-  still goes into a NEW follower data directory (the installer refuses an
-  existing ordinary destination repository/database), which creates a FRESH
+  but nothing proves it current - do not promote it without verifying
+  against the source. The detached repository keeps no usable follower
+  seed provenance (the receipt/bookmark are detached at the drop
+  checkpoint), so it cannot Resume again; recovery by replacement seed is
+  independent and still goes into a NEW follower data directory (the
+  installer refuses an existing ordinary destination repository/database),
+  which creates a FRESH
   paused subscription bound to the new `seed_receipt`,
   then `Resume` that fresh row, per the
   runbook.
@@ -768,8 +771,17 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   RAM-only. This stops silent history swaps; it does NOT repair the
   follower's data — recovery stays the operator runbook above, and since
   PR8b ordinary reads and local changefeed pulls of the quarantined
-  destination are refused (`resync_required`) until the operator reseeds
-  via the DROP + install + Resume procedure described above. Pre-PR7
+  destination are refused (`resync_required`) — replacing the follower in
+  a SEPARATE directory does not lift the OLD directory's quarantine: only
+  an explicit `confirm_quarantine` `DROP` releases the old destinations
+  (unless another subscription still owns them). The confirmed drop
+  finishes any outstanding receipt first; part of it may already be
+  persisted, and a receipt that cannot be finished prevents deleting the
+  subscription — remedy the cause and retry. On success the
+  repository becomes an ordinary writable one, with its stale data NOT
+  repaired and the follower's seed provenance (receipt, bookmark) not
+  preserved. Replacement-seed recovery is independent of the drop:
+  install + Resume as described above. Pre-PR7
   subscriptions adopt the first observed identity once (one WARN line).
   Identity lives in the actual advancing bookmark value and is preserved on
   every advance. Missing identity fails closed even on first contact; no
@@ -805,9 +817,11 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   old bookmark and its previously served speculative pages: this mode
   advertises speculative consistency, not linearizability. A refused
   bookmark marks the subscription `resync_required` (counter
-  `shamir_repl_resync_required_total`) and it stays quarantined until a
-  replacement seed is installed or the subscription is dropped with the
-  explicit `confirm_quarantine` confirmation (and since PR8b ordinary reads
+  `shamir_repl_resync_required_total`) and it stays quarantined: replacing
+  the follower in a SEPARATE directory does not lift the OLD directory's
+  quarantine; only dropping the subscription with the explicit
+  `confirm_quarantine` confirmation releases the old destinations, unless
+  another subscription still owns them (and since PR8b ordinary reads
   and local
   changefeed pulls of the destination fail with `resync_required` while it
   lasts); legacy peers omitting lineage/epoch
@@ -823,12 +837,14 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   separate later checkpoint writes bookmark+J and retires the receipt
   (`follower_durability/receipt/`): a crash between the two costs at most
   a re-read of the same batch, never a bookmark ahead of the applied data.
-- **Live-replica tracking is capped, first-come, and per repository.**
-  Positions of pulling replicas are held in memory per repository, at
-  most 1024 entries, each forgotten after 600 s without a pull; a replica
-  past the cap silently holds nothing and the journal's age limit no
+- **Live-replica tracking is nominally capped, first-come, and per
+  repository.** Positions of pulling replicas are held in memory per
+  repository, to a nominal threshold of 1024 entries (the count check and
+  insert are not one step, so concurrent starts can overshoot),
+  each forgotten after 600 s without a pull; a replica past the threshold
+  silently holds nothing and the journal's age limit no
   longer waits for it. The id is taken from the pull request, so one
-  replication account can occupy all 1024 places for 10 minutes; there is
+  replication account can occupy the places for 10 minutes; there is
   no per-account quota (`durability_handle/live_replicas.rs`).
 - **`leader_epoch` is always 1; the lag metric is the last observed
   value.** No production code path raises the epoch (only tests do), so

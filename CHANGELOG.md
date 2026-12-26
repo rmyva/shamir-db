@@ -56,9 +56,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - With the confirmation the drop releases every destination the
   subscription covered (each repository becomes an ordinary one, unless
   independently quarantined by another subscription). Its data stays on
-  disk and reads as ordinary data, including its seed metadata, but nothing
-  proves it current: verify it against the source before promoting it. The
-  replacement seed is still installed into a NEW follower data directory.
+  disk and reads as ordinary data, but nothing proves it current: verify
+  it against the source before promoting it. The follower's seed
+  provenance (receipt, bookmark) is detached, so the repository cannot
+  `Resume` again. The replacement seed is still installed into a NEW
+  follower data directory.
 - Documented: publications do not filter what a leader serves (a pull needs
   only the `replicator` role and read rights on the repository), and
   deleting a publication stops no replica at once.
@@ -71,8 +73,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Documented: a follower without a seed cannot take tables whose `unique`
   or foreign-key rules need an index; the seed export refuses foreign-key
   (and `references`) rules outright and excludes the indexes such rules
-  need; the leader keeps at most 1024 live-replica slots per repository
-  (600 s each) with no per-account quota.
+  need; the leader tracks a nominal 1024 live-replica slots per repository
+  (600 s each, concurrent starts may overshoot)
+  with no per-account quota.
+- Fixed: a confirmed DROP finishes outstanding apply before detaching.
+  Unconfirmed DROP refuses even when only a pending quarantine claim
+  survives a lost catalogue row.
 - Changed: a leader now distinguishes missing identity-fence support
   (`unsupported_operation`) from a quarantined source (`resync_required`
   or, at the final Pull check, `replication_destination_quarantined`).

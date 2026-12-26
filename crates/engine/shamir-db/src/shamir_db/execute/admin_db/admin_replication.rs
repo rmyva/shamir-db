@@ -512,32 +512,43 @@ impl ShamirAdminExecutor {
             .map_err(|e| err(e.to_string()))?;
 
         // Quiesce before ANY mutation; with `confirm_quarantine` the guard
-        // is skipped and the claims below are retired after the delete.
-        self.shamir
+        // returns (claim keys, detach targets) instead of refusing. Claim
+        // keys cover ALL own pending keys (shared included, for the per-claim
+        // rollback); detach targets exclude destinations another subscription
+        // still binds.
+        let (claim_keys, detach_targets) = self
+            .shamir
             .ensure_drop_allowed(&name, op.confirm_quarantine)
             .await
             .map_err(repl_guard_error_to_batch)?;
-        // Pending quarantine claims of this exact subscription name — even
-        // when a previous failed flush left NO durable row — must be retired
-        // by the confirmed drop. Capture them before the quiesce/delete: the
-        // rollback must target the claims present at guard time.
-        let release_keys = if op.confirm_quarantine {
-            self.shamir
-                .resync_quarantine
-                .pending_keys_for_subscription(&name)
-        } else {
-            Vec::new()
-        };
-        let release_claims = if release_keys.is_empty() {
+        let release_claims = if claim_keys.is_empty() {
             Vec::new()
         } else {
             self.shamir
                 .resync_quarantine
-                .owner_claims_for_subscription(&name, &release_keys)
+                .owner_claims_for_subscription(&name, &claim_keys)
         };
         self.shamir
             .quiesce_subscription_lease_locked(&name, &_control)
             .await;
+        if op.confirm_quarantine && !detach_targets.is_empty() {
+            // Confirmed drop of a quarantined/pending subscription: detach
+            // each EXISTING released repo BEFORE the catalogue delete, so a
+            // stale active worker (lease quiesced above) cannot re-adopt a
+            // repo that the catalogue no longer names. Fail closed: an
+            // abandon error aborts here — the durable row and the pending
+            // quarantine claims stay intact, reads stay refused, and the
+            // retry re-runs the whole path.
+            for (db, repo) in &detach_targets {
+                if let Some(database) = self.shamir.get_db(db) {
+                    if let Some(repo) = database.get_repo(repo) {
+                        repo.abandon_replication()
+                            .await
+                            .map_err(|e| err(e.to_string()))?;
+                    }
+                }
+            }
+        }
 
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("subscriptions"),
@@ -568,7 +579,7 @@ impl ShamirAdminExecutor {
         for claim in release_claims {
             self.shamir
                 .resync_quarantine
-                .rollback_pending(&claim, release_keys.clone());
+                .rollback_pending(&claim, claim_keys.clone());
         }
         Ok(admin_result(mpack!({
             "dropped_subscription": @(QueryValue::Str(name)),

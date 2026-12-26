@@ -1,5 +1,6 @@
 #![cfg(all(unix, feature = "fjall"))]
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use shamir_engine::meta::repl::bookmark_v3::load_bookmark_v3;
@@ -9,7 +10,14 @@ use shamir_engine::repo::{
     SeedTable,
 };
 use shamir_engine::table::table_manager::table_token_for;
+use shamir_engine::tx::apply_replicated::follower_durability::test_seam::{self, Phase};
 use shamir_engine::tx::{apply_replicated_batch, ApplyOutcome, ApplyPolicy, ReplicatedEvent};
+use shamir_query_builder::batch::Batch;
+use shamir_query_builder::ddl::{
+    drop_subscription, paused_subscription, repl_scope, replication_profile,
+};
+use shamir_query_builder::doc;
+use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{Repo, Store};
 use shamir_tx::{project_event, IsolationLevel, TxContext, TxId};
@@ -272,4 +280,318 @@ fn seeded_raw_fjall_image_reboots_atomic_batch_capable_and_applies() {
             "bookmark must advance to the batch's upstream end"
         );
     });
+}
+
+/// End-to-end interruption regression (S5c-X): a sticky injected failure at
+/// `Phase::Materialized` parks the apply with a durable outstanding receipt
+/// and a paused write reservation (NO reopen — the bug reproduces only in
+/// the same runtime). The operator runbook on the STILL-OPEN repository:
+/// quarantine mark, ordinary DROP refused, confirmed DROP — whose
+/// `abandon_replication` finishes the parked apply from the LOCAL receipt
+/// (exact data preserved) and retires the v3 provenance (bookmark record
+/// gone, receipt-native visibility off) — stays across a normal reboot.
+#[test]
+fn interrupted_materialized_apply_recovers_then_quarantine_runbook() {
+    let root = tempfile::tempdir().unwrap();
+    let image = root.path().join("image");
+    let catalogue = root.path().join("shamir_db_meta.redb");
+    std::fs::create_dir(&image).unwrap();
+    // Production designation (`install/staging.rs::fresh`): an interrupted
+    // install must never be mistaken for an ordinary repository.
+    std::fs::write(image.join(".seed-install"), b"SEED-3").unwrap();
+
+    // Stage the seed image on RAW Fjall and register it (normal boot path).
+    let rt = runtime();
+    rt.block_on(async {
+        let home = ShamirDb::init(SystemStoreConfig::Fjall(catalogue.clone()))
+            .await
+            .unwrap();
+        let backing = BoxRepoFactory::fjall_raw(&image).create().await.unwrap();
+        let instance = RepoInstance::new("sticky".into(), backing, Vec::new());
+        let writer = SeedImageWriter::begin(
+            instance.clone(),
+            sticky_receipt(),
+            vec![SeedTable {
+                name: "items".into(),
+                live_records: 0,
+            }],
+        )
+        .await
+        .unwrap();
+        let store = home
+            .prepare_seed_schema(
+                &instance,
+                "app",
+                "sticky",
+                &[("items".into(), QueryValue::Null, 0)],
+            )
+            .await
+            .unwrap();
+        writer.finish(std::slice::from_ref(&store)).await.unwrap();
+        home.register_seed_image(&instance, &sticky_receipt(), &image)
+            .await
+            .unwrap();
+        instance.stop_journal_writer_for_test().await.unwrap();
+    });
+    drop(rt);
+
+    // Normal reopen: PAUSED seed subscription bound BEFORE any apply; the
+    // interruption, the quarantine and both DROPs happen in THIS runtime.
+    let rt = runtime();
+    rt.block_on(async {
+        let home = ShamirDb::init(SystemStoreConfig::Fjall(catalogue.clone()))
+            .await
+            .unwrap();
+        let mut b = Batch::new();
+        b.id(1);
+        b.op(
+            "crp",
+            replication_profile("prof_sticky").stream(
+                repl_scope("app").repo("sticky").build(),
+                shamir_query_types::admin::ReplDirection::Pull,
+                shamir_query_types::admin::ReplMode::ReadOnly,
+            ),
+        );
+        b.op(
+            "cs",
+            paused_subscription("sub_sticky", "tcp://leader:9000", "pub", "prof_sticky"),
+        );
+        home.execute("app", &b.try_build().expect("batch encoding"))
+            .await
+            .expect("create profile and paused subscription");
+
+        let repo = home
+            .get_db("app")
+            .and_then(|db| db.get_repo("sticky"))
+            .expect("seeded repo reopens");
+        assert_eq!(repo.replication_bookmark().await.unwrap(), 73);
+        let items = repo.get_table("items").await.unwrap();
+
+        // First batch applies cleanly (v74).
+        let first = ReplicatedEvent {
+            event: put_event("hello", RecordId([2u8; 16]), 74),
+            field_bindings: Vec::new(),
+        };
+        let outcome = apply_replicated_batch(
+            repo.core(),
+            std::slice::from_ref(&first),
+            73,
+            ApplyPolicy::Trusted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ApplyOutcome::Applied { local_version: 2 });
+
+        // STICKY Materialized failure (receipt_apply_tests pattern): the
+        // pipeline retries inline, so a one-shot flag would be consumed; the
+        // sticky flag parks on the 3-strike bound and returns injected
+        // Storage. The receipt stays outstanding, the reservation paused.
+        let hook = Arc::new(test_seam::Hook::default());
+        *hook.fail_after.lock().unwrap() = Some(Phase::Materialized);
+        hook.fail_after_sticky.store(true, Ordering::Release);
+        test_seam::install("sticky", Arc::clone(&hook));
+        let second = ReplicatedEvent {
+            event: put_event("late", RecordId([3u8; 16]), 75),
+            field_bindings: Vec::new(),
+        };
+        let error = apply_replicated_batch(
+            repo.core(),
+            std::slice::from_ref(&second),
+            74,
+            ApplyPolicy::Trusted,
+        )
+        .await
+        .unwrap_err();
+        test_seam::remove("sticky");
+        assert!(
+            matches!(&error, DbError::Storage(message) if message == "injected"),
+            "the injected Storage failure must surface, got {error:?}"
+        );
+        // Parked, NOT checkpointed: bookmark unchanged, v3 receipt
+        // outstanding, the second batch's record not visible.
+        assert_eq!(repo.replication_bookmark().await.unwrap(), 74);
+        let info = repo.tx_info_store().await.unwrap();
+        let baseline = load_bookmark_v3(&info).await.unwrap().expect("v3 record");
+        assert!(
+            baseline.outstanding_receipt.is_some(),
+            "the parked apply must leave an outstanding receipt"
+        );
+        drop(info);
+        assert!(
+            items.get(RecordId([3u8; 16])).await.is_err(),
+            "the parked batch's record must not be visible"
+        );
+        assert!(repo.write_domain().has_outstanding_reservation());
+
+        // Quarantine exactly like the supervisor's terminal arm.
+        home.mark_subscription_resync_required("sub_sticky", 100, 74)
+            .await
+            .unwrap();
+        assert!(
+            home.read_changelog_bounded("app", "sticky", 0, 10)
+                .await
+                .is_err(),
+            "a quarantined destination must refuse journal reads"
+        );
+        let row = home
+            .read_subscription_row("sub_sticky")
+            .await
+            .unwrap()
+            .expect("row present");
+        // Ordinary DROP refused; the row must not change.
+        let mut b = Batch::new();
+        b.id(2);
+        b.op(
+            "drop",
+            drop_subscription("sub_sticky")
+                .hmac("test")
+                .build()
+                .expect("build op"),
+        );
+        let err = home
+            .execute("app", &b.try_build().expect("batch encoding"))
+            .await
+            .expect_err("ordinary DROP of a quarantined subscription is refused");
+        assert_eq!(
+            err.code(),
+            Some("replication_destination_quarantined"),
+            "{err}"
+        );
+        let row_after = home
+            .read_subscription_row("sub_sticky")
+            .await
+            .unwrap()
+            .expect("row still present after the refused DROP");
+        assert_eq!(
+            row.get("state"),
+            row_after.get("state"),
+            "the refusal must not mutate the row state"
+        );
+
+        // Confirmed DROP: abandon_replication finishes the parked apply from
+        // the LOCAL receipt (both exact records land), then retires the v3
+        // provenance in one atomic batch; the row is deleted and the
+        // destination released.
+        let mut b = Batch::new();
+        b.id(3);
+        b.op(
+            "drop",
+            drop_subscription("sub_sticky")
+                .hmac("test")
+                .confirm_quarantine()
+                .build()
+                .expect("build op"),
+        );
+        home.execute("app", &b.try_build().expect("batch encoding"))
+            .await
+            .expect("confirmed DROP");
+        assert!(
+            home.read_subscription_row("sub_sticky")
+                .await
+                .unwrap()
+                .is_none(),
+            "the confirmed DROP must delete the row"
+        );
+        assert_eq!(
+            items.get(RecordId([2u8; 16])).await.unwrap(),
+            InnerValue::Str("hello".into()),
+            "first batch data preserved"
+        );
+        assert_eq!(
+            items.get(RecordId([3u8; 16])).await.unwrap(),
+            InnerValue::Str("late".into()),
+            "the abandoned apply's data must be completed from the receipt"
+        );
+        let info = repo.tx_info_store().await.unwrap();
+        assert!(
+            load_bookmark_v3(&info).await.unwrap().is_none(),
+            "the abandonment must retire the v3 provenance"
+        );
+        drop(info);
+        assert!(
+            !repo
+                .tx_gate()
+                .await
+                .unwrap()
+                .receipt_native_visibility_enabled(),
+            "retired provenance must disable receipt-native visibility"
+        );
+        assert!(
+            home.read_changelog_bounded("app", "sticky", 0, 10)
+                .await
+                .is_ok(),
+            "the confirmed DROP must release the destination"
+        );
+
+        // Ordinary write on the released destination (resync contract
+        // fixture shape).
+        let rs = crate::shamir_db::dict_scope::field_scope(&home, "app", "sticky", &["name"]).await;
+        let mut b = Batch::new();
+        b.id(4);
+        b.scopes([rs.scope.clone()]);
+        b.try_insert(
+            "ins",
+            shamir_query_builder::write::Insert::with_repo("sticky", "items")
+                .row(doc! { "name" => "ordinary" }),
+            &*rs.resolver,
+        )
+        .expect("fixture insert build");
+        home.execute("app", &b.try_build().unwrap())
+            .await
+            .expect("ordinary write after the runbook");
+    });
+    drop(rt);
+
+    // Normal reboot after everything: retired provenance stays retired, the
+    // exact data is intact, ordinary writes still work.
+    let rt = runtime();
+    rt.block_on(async {
+        let home = ShamirDb::init(SystemStoreConfig::Fjall(catalogue))
+            .await
+            .unwrap();
+        let repo = home
+            .get_db("app")
+            .and_then(|db| db.get_repo("sticky"))
+            .expect("repo survives the reboot");
+        let table = repo.get_table("items").await.unwrap();
+        assert_eq!(
+            table.get(RecordId([2u8; 16])).await.unwrap(),
+            InnerValue::Str("hello".into())
+        );
+        assert_eq!(
+            table.get(RecordId([3u8; 16])).await.unwrap(),
+            InnerValue::Str("late".into())
+        );
+        let info = repo.tx_info_store().await.unwrap();
+        assert!(load_bookmark_v3(&info).await.unwrap().is_none());
+        assert!(
+            !repo
+                .tx_gate()
+                .await
+                .unwrap()
+                .receipt_native_visibility_enabled(),
+            "the retirement must hold across the reboot"
+        );
+        let rs = crate::shamir_db::dict_scope::field_scope(&home, "app", "sticky", &["name"]).await;
+        let mut b = Batch::new();
+        b.id(5);
+        b.scopes([rs.scope.clone()]);
+        b.try_insert(
+            "ins",
+            shamir_query_builder::write::Insert::with_repo("sticky", "items")
+                .row(doc! { "name" => "after-reboot" }),
+            &*rs.resolver,
+        )
+        .expect("fixture insert build");
+        home.execute("app", &b.try_build().unwrap())
+            .await
+            .expect("ordinary write after the reboot");
+    });
+}
+
+fn sticky_receipt() -> SeedReceipt {
+    SeedReceipt {
+        source_repo: "sticky".into(),
+        ..receipt()
+    }
 }

@@ -97,13 +97,29 @@ impl ReplSource for PanicTeardownSource {
         if repo == "other" {
             if self.sibling_gap {
                 // The leader's real identity and epoch keep the identity fence
-                // passing, so the loop reaches the gap stop.
+                // passing, so the loop reaches the gap stop. The certified
+                // range MUST cover `gap_at` (`gap_confirmed`): with only
+                // `gap_at` set the loop treats the gap as unconfirmed and
+                // re-asks forever, and the terminal mark never happens.
                 let mut reply = self
                     .inner
                     .pull(db, repo, from_version, limit, Some(0))
                     .await?;
-                if let ReplResponse::Pull { gap_at, .. } = &mut reply {
+                if let ReplResponse::Pull {
+                    gap_at,
+                    gap_first,
+                    gap_through,
+                    ..
+                } = &mut reply
+                {
                     *gap_at = Some(from_version);
+                    *gap_first = Some(from_version);
+                    *gap_through = Some(from_version);
+                } else {
+                    // Fail fast: the sibling leg depends on a Pull reply; a
+                    // non-Pull (or error) must not park the test waiting for
+                    // an event that can no longer happen.
+                    panic!("sibling gap leg expected a Pull reply, got: {reply:?}");
                 }
                 self.gap_served.notify_one();
                 return Ok(reply);

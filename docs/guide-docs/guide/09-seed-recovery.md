@@ -39,11 +39,14 @@ REFUSED with the same typed `resync_required` error, as is a plain
    `.confirm_quarantine()`, TypeScript/Node `{ confirmQuarantine: true }`,
    shell `--confirm-quarantine`) allows the drop. Afterwards the repository
    is an ORDINARY one: its data stays on disk and is readable as ordinary
-   data, including its seed metadata (receipt, baseline, bookmark), but
-   nothing proves it current — do not promote it without verifying against
-   the source. The drop releases every destination this subscription
+   data, but nothing proves it current — do not promote it without
+   verifying against the source. The drop detaches the follower's seed
+   provenance (receipt, baseline, bookmark are not preserved), so the
+   repository cannot Resume again; the drop
+   releases every destination this subscription
    covered, unless a destination is independently quarantined by another
-   subscription. Dropping is not a repair; it only retires the row.
+   subscription. Dropping is not a repair: it finishes the outstanding
+   receipt and retires the row.
 3. Install the replacement seed with the real installer
    (`replication-seed-export` / `-install`; the export refuses a repository
    without a single committed write) — the NEW SEED TARGET is still a NEW

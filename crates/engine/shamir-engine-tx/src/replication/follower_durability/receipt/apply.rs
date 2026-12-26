@@ -70,14 +70,14 @@ pub(crate) async fn apply_batch_receipt(
 /// slot and lets ordinary writes/DDL interleave before the receipt retires.
 /// Restored on every durable-pause exit (Drop); disarmed by `Self::release`
 /// once the receipt has retired and published.
-struct PausedReservation<'a> {
-    lease: &'a ReceiptLease,
-    reservation: Option<RepoWriteReservation>,
+pub(crate) struct PausedReservation<'a> {
+    pub(crate) lease: &'a ReceiptLease,
+    pub(crate) reservation: Option<RepoWriteReservation>,
 }
 
 impl PausedReservation<'_> {
     /// The receipt retired and published: the pause is over — do not restore.
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.reservation = None;
     }
 }
@@ -273,6 +273,99 @@ pub(crate) async fn run_receipt_pipeline(
         repo, &permit, &info, &gate, &events, bookmark, policy, lease,
     )
     .await
+}
+
+/// Engine-side abandonment (#2626): finish an OUTSTANDING durable receipt
+/// from LOCAL state only — no upstream events are offered, so neither
+/// `resume::identity::verify_identity` nor `match_offered` runs (the receipt
+/// is the durable authority for exactly what was staged on THIS repo), no
+/// fresh adoption happens, and no NEW version is allocated: a `Prepared`
+/// receipt re-owns its recorded mapping, a `Materialized` receipt goes
+/// straight to the publication built from the stored receipt. The NORMAL
+/// checkpoint/publish tail runs — journal verify/repair, confirm, counters,
+/// bookmark+J checkpoint, RAM publication, parked-guard retirement and
+/// reservation release — so a failure parks exactly like a failed apply.
+pub(crate) async fn finish_outstanding_local(
+    repo: &RepoCore,
+    permit: &RepoWritePermit,
+    info: &Arc<dyn Store>,
+    gate: &Arc<RepoTxGate>,
+    lease: &ReceiptLease,
+    pause: &mut PausedReservation<'_>,
+) -> DbResult<()> {
+    let Some(outstanding) = resume::lookup(repo, info).await? else {
+        return Ok(());
+    };
+    // Local identity validation (identity.rs check (i), no offered events):
+    // the receipt must belong to the CURRENT local fence lineage/epoch, and
+    // its rollback point must be the durable v3 bookmark. A mismatch means
+    // the receipt describes a different history — refuse, receipt stays.
+    let fence = crate::meta::repl::bookmark::load_fence_record(info).await?;
+    let (lineage_id, upstream_epoch) = fence
+        .map(|fence| (fence.lineage_id, fence.history_epoch))
+        .unwrap_or(([0u8; 16], 0));
+    if lineage_id != outstanding.receipt.lineage_id
+        || upstream_epoch != outstanding.receipt.upstream_epoch
+    {
+        return Err(DbError::Storage(format!(
+            "outstanding receipt identity mismatch: fence changed (receipt \
+             lineage {:?}/epoch {}, current {:?}/{})",
+            outstanding.receipt.lineage_id,
+            outstanding.receipt.upstream_epoch,
+            lineage_id,
+            upstream_epoch
+        )));
+    }
+    let v3 = load_bookmark_v3(info).await?.ok_or_else(|| {
+        DbError::RepoRequiresReopen("replication bookmark vanished during abandonment".into())
+    })?;
+    if v3.bookmark != outstanding.receipt.predecessor_bookmark {
+        return Err(DbError::Storage(format!(
+            "outstanding receipt identity mismatch: predecessor bookmark {} \
+             disagrees with the durable v3 bookmark {}",
+            outstanding.receipt.predecessor_bookmark, v3.bookmark
+        )));
+    }
+    let old = BookmarkV3 {
+        fence: v3.fence,
+        bookmark: outstanding.receipt.predecessor_bookmark,
+        clean_through: v3.clean_through,
+        outstanding_receipt: None,
+    };
+    let (receipt, publication) = match outstanding.receipt.phase {
+        ReceiptPhase::Prepared => {
+            let work = stage::materialize_from_prepared_receipt(repo, permit, &outstanding.receipt)
+                .await?;
+            let (receipt, _counters) =
+                stage::commit_materialized_work(repo, permit, info, &work, &old).await?;
+            let publication = publish::publication_from_receipt(repo, permit, &receipt).await?;
+            (receipt, publication)
+        }
+        ReceiptPhase::Materialized => {
+            let publication =
+                publish::publication_from_receipt(repo, permit, &outstanding.receipt).await?;
+            (outstanding.receipt.clone(), publication)
+        }
+        ReceiptPhase::Checkpointed => {
+            return Err(DbError::RepoRequiresReopen(
+                "bookmark references a Checkpointed receipt".into(),
+            ));
+        }
+    };
+    durable_tail(
+        repo,
+        permit,
+        info,
+        (gate, lease),
+        (&receipt, &old),
+        publication,
+        Some(pause),
+    )
+    .await?;
+    // `durable_tail` disarms the scope guard synchronously at publication;
+    // retire parked prior guards the same way the pipeline does.
+    lease.retire_parked();
+    Ok(())
 }
 
 /// Map a write-domain admission rejection to the repo's `Internal` error

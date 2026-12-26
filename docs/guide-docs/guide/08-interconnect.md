@@ -337,10 +337,11 @@ writes**.
   observed** value: it is recomputed only on a successful pull, so during an
   outage it does not grow; watch the stream state instead (alert
   `ShamirReplicationStreamDown` covers `backing_off`/`stopped`; see
-  [07-operations](./07-operations.md)). The leader tracks at most 1024
-  live replicas per repository (each forgotten after 600 s without a
-  pull), with no per-user quota, so one replication account can hold every
-  slot for those 10 minutes. A rejected event is reported by its
+  [07-operations](./07-operations.md)). The leader tracks a nominal cap of
+  1024 live replicas per repository (each forgotten after 600 s without a
+  pull; concurrent starts can overshoot the number), with no
+  per-user quota, so one replication account can hold the slots for
+  those 10 minutes. A rejected event is reported by its
   own leader version, and the events before it are applied.
 * **Upstream identity pinning.** `[replication].upstream_pins` maps normalized
   upstream addresses (`tcp://`, `tls://` and bare `host:port` share a key) to
