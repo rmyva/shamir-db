@@ -16,6 +16,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Follower receipt: proof-commit failure now fails the repo closed
+- Fixed: when the durable proof that a failed follower batch's allocated
+  versions were never written could itself not be persisted (plain commit
+  failure, or an uncertain commit whose read-back cannot prove the
+  versions), the pipeline previously returned the ambiguous original
+  storage error while keeping the repo writable. It now parks the armed
+  guards, fences the repo's direct MVCC writes, and fails with the typed
+  `RepoRequiresReopen` error naming the repo and the proof failure — no
+  recovery runs against the unproven state; a reopen resumes cleanly.
+
 ### Replication detach (confirmed/unconfirmed drop) durability
 - Fixed: the UNCONFIRMED drop no longer silently skips detachment of a
   destination it is the last owner of: confirmed and unconfirmed drops now

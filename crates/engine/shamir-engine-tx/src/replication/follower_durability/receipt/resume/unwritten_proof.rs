@@ -67,7 +67,28 @@ pub(crate) async fn record_unwritten_proof(
         )?;
         batch.commit().await
     };
-    match commit().await? {
+    // #2626: deterministic fault injection AT the proof commit (per-repo
+    // receipt test seam — no global state, no races). `PlainErr` surfaces a
+    // plain `Err` without committing; `UnresolvedUncertain` skips the
+    // physical commit and hands the existing `Uncertain` read-back an
+    // EMPTY store, so the uncertainty stays unresolved and the proof's own
+    // fail-closed `RepoRequiresReopen` runs — exactly the real semantics.
+    #[cfg(any(test, feature = "test-util"))]
+    let commit_outcome =
+        match super::super::super::test_seam::take_unwritten_proof_fault(repo.name()) {
+            Some(super::super::super::test_seam::UnwrittenProofFault::PlainErr) => {
+                return Err(DbError::Storage("injected".into()));
+            }
+            Some(super::super::super::test_seam::UnwrittenProofFault::UnresolvedUncertain) => {
+                AtomicCommitOutcome::Uncertain {
+                    detail: "injected".into(),
+                }
+            }
+            None => commit().await?,
+        };
+    #[cfg(not(any(test, feature = "test-util")))]
+    let commit_outcome = commit().await?;
+    match commit_outcome {
         AtomicCommitOutcome::Committed => Ok(()),
         AtomicCommitOutcome::Uncertain { .. } => {
             for &version in versions {

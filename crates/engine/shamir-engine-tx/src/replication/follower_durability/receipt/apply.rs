@@ -544,15 +544,38 @@ async fn apply_fresh(
                                     }
                                 }
                                 Err(proof_error) => {
+                                    // #2626: without the durable proof
+                                    // NOTHING evidences these pre-Prepared
+                                    // allocations as unwritten — no WAL
+                                    // entry, no receipt, no reservation —
+                                    // so no running recovery path can ever
+                                    // discharge them. Fail stop: retain the
+                                    // guards ARMED (park), fence the gate
+                                    // (refuses direct MVCC writes AND sets
+                                    // `requires_reopen`), and return the
+                                    // typed reopen error with repo/context.
+                                    // Visibility waiters need no explicit
+                                    // wake: `await_visible` re-checks
+                                    // `requires_reopen()` on every 50 ms
+                                    // park slice and returns
+                                    // `VisibleOutcome::ReopenRequired`.
                                     lease.park(parked);
+                                    gate.fence_writes();
                                     log::error!(
                                         "receipt worker: unwritten-proof \
                                          persistence failed ({proof_error}); \
-                                         parking {} armed guards and failing \
-                                         closed",
-                                        versions.len()
+                                         parking {} armed guards and fencing \
+                                         writes on repo {}",
+                                        versions.len(),
+                                        repo.name()
                                     );
-                                    return Err(error);
+                                    return Err(DbError::RepoRequiresReopen(format!(
+                                        "repo {}: unwritten-proof persistence \
+                                         failed ({proof_error}); {} armed \
+                                         guards parked, writes fenced",
+                                        repo.name(),
+                                        versions.len()
+                                    )));
                                 }
                             }
                         }
