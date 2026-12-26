@@ -279,8 +279,7 @@ impl TableManager {
 
         if let Some(t) = tx.filter(|t| t.isolation == shamir_tx::IsolationLevel::Pessimistic) {
             if let Some(fvq) = query.r#where.as_ref().and_then(snapshot_vector_query) {
-                self.lock_vector_candidates(fvq.residual.as_ref(), ctx, t)
-                    .await?;
+                self.lock_vector_candidates(&fvq, ctx, t).await?;
             }
         }
 

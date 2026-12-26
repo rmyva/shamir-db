@@ -9,7 +9,7 @@ use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::filter::{Filter, FilterNode};
+use shamir_engine_query::query::filter::FilterNode;
 use shamir_engine_query::query::read::{
     exec, CorruptRecordRef, QueryResult, QueryStats, ReadQuery,
 };
@@ -32,18 +32,10 @@ use crate::read::vector::filtered_vector::{
 };
 
 impl TableManager {
-    /// Exact snapshot + overlay ranking when the live graph cannot be trusted.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn read_snapshot_vector(
+    async fn validated_vector_lease(
         &self,
-        query: &ReadQuery,
-        ctx: &FilterContext<'_>,
-        interner: &Interner,
         fvq: &FilteredVectorQuery,
-        tx: Option<&shamir_tx::TxContext>,
-        contract: RowContract,
-        start: Instant,
-    ) -> DbResult<QueryResult> {
+    ) -> DbResult<shamir_index::BackendLease> {
         let path = match &fvq.field {
             shamir_query_types::read::FieldTarget::Source(p) => {
                 Some(p.segments().iter().map(|id| id.get()).collect::<Vec<u64>>())
@@ -66,9 +58,33 @@ impl TableManager {
             .as_any()
             .downcast_ref::<VectorBackend>()
             .ok_or_else(|| DbError::Internal("vector backend type mismatch".into()))?;
+        shamir_index::vector::adapter::VectorError::validate_query(
+            vb.adapter_arc().dim(),
+            &fvq.query,
+        )
+        .map_err(|e| DbError::Validation(e.to_string()))?;
+        Ok(lease)
+    }
+
+    /// Exact snapshot + overlay ranking when the live graph cannot be trusted.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_snapshot_vector(
+        &self,
+        query: &ReadQuery,
+        ctx: &FilterContext<'_>,
+        interner: &Interner,
+        fvq: &FilteredVectorQuery,
+        tx: Option<&shamir_tx::TxContext>,
+        contract: RowContract,
+        start: Instant,
+    ) -> DbResult<QueryResult> {
+        let lease = self.validated_vector_lease(fvq).await?;
+        let vb = lease
+            .backend
+            .as_any()
+            .downcast_ref::<VectorBackend>()
+            .ok_or_else(|| DbError::Internal("vector backend type mismatch".into()))?;
         let adapter = vb.adapter_arc();
-        shamir_index::vector::adapter::VectorError::validate_query(adapter.dim(), &fvq.query)
-            .map_err(|e| DbError::Validation(e.to_string()))?;
         let hnsw = adapter.as_hnsw_adapter().ok_or_else(|| {
             DbError::Internal("snapshot vector scoring requires HNSW adapter".into())
         })?;
@@ -545,11 +561,12 @@ impl TableManager {
     /// may rank. `filter_stream` cannot evaluate the vector conjunct.
     pub(in crate::read) async fn lock_vector_candidates(
         &self,
-        residual: Option<&Filter>,
+        fvq: &FilteredVectorQuery,
         ctx: &FilterContext<'_>,
         tx: &shamir_tx::TxContext,
     ) -> DbResult<()> {
-        let residual = self.compile_row_filter_opt(residual).await?;
+        self.validated_vector_lease(fvq).await?;
+        let residual = self.compile_row_filter_opt(fvq.residual.as_ref()).await?;
         let stream = self.list_stream(shamir_tunables::store_defaults::FULL_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {

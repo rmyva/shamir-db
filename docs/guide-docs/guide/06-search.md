@@ -502,10 +502,16 @@ price is a longer open after a failure (up to 5% of the index is replayed).
 `SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` sets the threshold as is. When the
 delta accumulates, the engine:
 
-1. Dumps a fresh snapshot (gen `N+1`).
-2. Atomically flips the manifest through `flip_generation` (one
-   `Store::transact`) → gen `N+1` becomes live, and the absorbed deltas
-   (index `< new_delta_applied_upto`) are pruned.
+1. Dumps a fresh snapshot (gen `N+1`). The dump itself publishes the manifest
+   and its integrity record with `delta_applied_upto = 0`: gen `N+1` is live
+   from here, and a restart at this point loads it and replays every delta
+   chunk, which is idempotent.
+2. Publishes the real absorption boundary (`new_delta_applied_upto`) through
+   `flip_generation`.
+3. Only then prunes the old generation's chunks and the absorbed delta chunks
+   (index `< new_delta_applied_upto`) in bounded batches. A cleanup failure does
+   not roll back publication. During recovery, when the earlier metadata could
+   not be verified, the boundary is published without pruning.
 
 ### Cold-start behaviour
 
@@ -555,8 +561,11 @@ tombstones grows, which degrades recall and inflates the memory footprint.
 
 ### When it runs
 
-The engine triggers snapshots, not the compaction check. A full rebuild clears
-tombstones; restoring a snapshot or running `repair()` does not guarantee this.
+The engine does **not** invoke the compaction check anywhere: only the snapshot
+path is wired. The description below is the conditional design — the thresholds
+and the procedure apply if compaction is ever enabled, not a behaviour you can
+observe today. A full rebuild clears tombstones; restoring a snapshot or running
+`repair()` does not guarantee this.
 
 A triggered compaction runs after the ack path of a mutation if:
 
@@ -577,7 +586,8 @@ A triggered compaction runs after the ack path of a mutation if:
    live without blocking readers.
 5. A forced snapshot from the new adapter + reset of `delta_count`.
 
-Separate flags guard each task; they do not guarantee mutual exclusion.
+The `compaction_in_flight` / `snapshot_in_flight` flags are independent
+`AtomicBool`s; they do not guarantee mutual exclusion.
 
 ## 12. A full example: FTS + vector together
 

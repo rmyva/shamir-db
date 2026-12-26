@@ -144,6 +144,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: a vector search with a query of the wrong length or containing NaN
   or infinite coordinates now fails with a clear validation error instead of
   returning arbitrary or empty results.
+  Pessimistic reads validate before locking candidate rows.
 - Fixed: vector search results are ordered by a total order over distances,
   so NaN or equal distances can no longer break the ranking.
 

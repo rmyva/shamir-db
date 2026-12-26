@@ -209,7 +209,7 @@ fn approx_dot_close_to_f32_dot() {
             rels.push((approx - truth).abs() / truth.abs());
         }
     }
-    rels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    rels.sort_by(f32::total_cmp);
     let median = rels[rels.len() / 2];
     // SQ8 approx-dot of clustered [-1,1]+noise data: the median relative
     // error stays small. The per-pair MAX can be large when the true dot
@@ -352,7 +352,7 @@ fn recall_topk_within_two_percent_drop() {
                 (i, s)
             })
             .collect();
-        truth_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        truth_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         let truth_ids: Vec<usize> = truth_scores.iter().take(k).map(|(i, _)| *i).collect();
 
         // Approx top-k by approx_dot over the quantized codes.
@@ -360,7 +360,7 @@ fn recall_topk_within_two_percent_drop() {
         let mut approx_scores: Vec<(usize, f32)> = (0..codes.len())
             .map(|i| (i, q.approx_dot(&q_codes, &codes[i])))
             .collect();
-        approx_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        approx_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         let approx_ids: Vec<usize> = approx_scores.iter().take(k).map(|(i, _)| *i).collect();
 
         total_recall += recall_at_k(&truth_ids, &approx_ids);

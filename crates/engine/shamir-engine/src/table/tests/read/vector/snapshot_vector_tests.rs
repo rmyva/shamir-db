@@ -419,6 +419,8 @@ async fn snapshot_vector_empty_residual_still_validates_dimension() {
                 Vec::new(),
                 vec![1.0, 0.0, 1.0],
                 vec![f32::NAN, 0.0],
+                vec![f32::INFINITY, 0.0],
+                vec![f32::NEG_INFINITY, 0.0],
             ] {
                 // Filtered shape with an empty residual.
                 let q = Query::from("t")
@@ -463,6 +465,69 @@ async fn snapshot_vector_empty_residual_still_validates_dimension() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn snapshot_vector_pessimistic_validates_before_locking() {
+    let (repo, table, _) = fixture("cosine").await;
+    let (tx, _guard) = repo.begin_tx(IsolationLevel::Pessimistic).await.unwrap();
+    let interner = table.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    let scope = scope(&table, &["embedding", "keep", "score"]).await;
+    for bad in [
+        Vec::new(),
+        vec![1.0],
+        vec![1.0, 0.0, 1.0],
+        vec![f32::NAN, 0.0],
+        vec![f32::INFINITY, 0.0],
+        vec![f32::NEG_INFINITY, 0.0],
+    ] {
+        // Bare shape: must fail before any pessimistic lock.
+        let q = Query::from("t")
+            .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+            .build()
+            .expect("fixture query lowers through scope")
+            .filter(filter::vector_similarity(&*scope, "embedding", bad.clone(), 2).unwrap());
+        let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+        assert!(
+            matches!(&result, Err(DbError::Validation(_))),
+            "bare invalid pessimistic query must be a validation error: {result:?}",
+        );
+        assert!(
+            tx.locked_keys.is_empty(),
+            "bare invalid query must not lock any row",
+        );
+
+        // Filtered shape matching keep = true: same contract.
+        let q = Query::from("t")
+            .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+            .build()
+            .expect("fixture query lowers through scope")
+            .filter(filter::and([
+                filter::vector_similarity(&*scope, "embedding", bad, 2).unwrap(),
+                filter::eq(&*scope, "keep", true).unwrap(),
+            ]));
+        let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+        assert!(
+            matches!(&result, Err(DbError::Validation(_))),
+            "filtered invalid pessimistic query must be a validation error: {result:?}",
+        );
+        assert!(
+            tx.locked_keys.is_empty(),
+            "filtered invalid query must not lock any row",
+        );
+    }
+
+    // A neighbouring VALID query on the same tx still scans, locks and
+    // succeeds — validation did not poison the transaction.
+    let q = query(&table, true, 2).await;
+    let result = read(&table, &q, Some(&tx)).await;
+    assert_eq!(scores(&result), vec![1, 2]);
+    assert!(
+        !tx.locked_keys.is_empty(),
+        "a valid pessimistic vector read locks its candidate rows",
+    );
 }
 
 #[tokio::test]

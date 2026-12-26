@@ -797,7 +797,7 @@ async fn f3_f7_quantized_bruteforce_exact_scored_output_body() {
             (rid(i), ctx.score(&codes))
         })
         .collect();
-    expected.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    expected.sort_by(|a, b| a.1.total_cmp(&b.1));
     expected.truncate(k as usize);
 
     assert_eq!(
