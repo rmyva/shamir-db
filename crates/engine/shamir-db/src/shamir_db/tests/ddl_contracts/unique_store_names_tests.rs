@@ -211,9 +211,6 @@ fn legacy_catalogue_row_without_store_id_remains_idless() {
         .unwrap();
         let facade_repo = db.get_db("legacy").unwrap().get_repo("main").unwrap();
         let backing = facade_repo.seed_backing_repo();
-        for name in ["__data__old", "__info__old", "__history__old"] {
-            backing.store_get(name).await.unwrap();
-        }
         let permit = facade_repo.write_domain().admit().await.unwrap();
         facade_repo
             .add_table_admitted(TableConfig::new("old"), &permit)
@@ -221,6 +218,10 @@ fn legacy_catalogue_row_without_store_id_remains_idless() {
             .unwrap();
         drop(permit);
         assert_eq!(facade_repo.table_config("old").unwrap().store_id, None);
+        // After the registration: one over history already there gets an id.
+        for name in ["__data__old", "__info__old", "__history__old"] {
+            backing.store_get(name).await.unwrap();
+        }
 
         let table = facade_repo.get_table("old").await.unwrap();
         let ids = table
