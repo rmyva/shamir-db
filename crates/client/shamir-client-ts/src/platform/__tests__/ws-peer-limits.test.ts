@@ -144,11 +144,21 @@ describe('WsFramer limits', () => {
     return { framer, close, frame, raw: (bytes: Uint8Array) => deliver(bytes) };
   }
 
+  it('accepts a frame of exactly 16 MiB to a waiting reader', async () => {
+    const peer = fakePeer();
+    peer.framer.markAuthenticated();
+    const pending = peer.framer.recv();
+    peer.frame(16 * 1024 * 1024);
+    const body = await pending;
+    expect(body.length).toBe(16 * 1024 * 1024);
+    expect(peer.close).not.toHaveBeenCalled();
+  });
+
   it('closes on a frame above 16 MiB, even with a reader waiting', async () => {
     const peer = fakePeer();
     peer.framer.markAuthenticated();
     const pending = peer.framer.recv();
-    peer.frame(17 * 1024 * 1024);
+    peer.frame(16 * 1024 * 1024 + 1);
     await expect(pending).rejects.toThrow(/frame too large/);
     expect(peer.close).toHaveBeenCalled();
   });
@@ -162,9 +172,29 @@ describe('WsFramer limits', () => {
 
   it('counts empty frames against the queue too', async () => {
     const peer = fakePeer();
-    for (let i = 0; i < 2000; i++) peer.frame(0);
+    for (let i = 0; i < 1024; i++) peer.frame(0);
+    expect(peer.close).not.toHaveBeenCalled();
+    peer.frame(0);
     expect(peer.close).toHaveBeenCalledTimes(1);
     await expect(peer.framer.recv()).rejects.toThrow(/too many unread frames/);
+  });
+
+  it('closes only past 64 MiB of unread frames after login', async () => {
+    const big = 16 * 1024 * 1024 - 64; // + 64 per-frame charge fills exactly
+    const peer = fakePeer();
+    peer.framer.markAuthenticated();
+    for (let i = 0; i < 4; i++) peer.frame(big);
+    expect(peer.close).not.toHaveBeenCalled();
+    expect((await peer.framer.recv()).length).toBe(big);
+
+    peer.frame(big);
+    expect(peer.close).not.toHaveBeenCalled();
+    expect((await peer.framer.recv()).length).toBe(big);
+
+    peer.frame(big + 1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+    // The queue is dropped, not handed out.
+    await expect(peer.framer.recv()).rejects.toThrow();
   });
 
   it('keeps the same series after login, and frees the queue as it is read', async () => {

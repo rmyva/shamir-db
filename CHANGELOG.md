@@ -22,7 +22,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   their first events. All clients now discard them. The room for early events
   is also limited to 32 MiB of data, and the TypeScript client no longer
   writes a console line for each dropped event; the Rust and Node clients log
-  a slow consumer's drops ever more rarely.
+  a slow consumer's drops ever more rarely. In the Rust and Node clients, a
+  reused subscription id no longer lets late events consume the early budget
+  on old mark expiry.
 - Breaking: an envelope error with a code the client does not know now leaves a
   write's outcome unknown (it used to mean "not applied"). Only
   `session_expired`, `session_invalidated` and `rate_limited` mean that.

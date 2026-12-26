@@ -14,7 +14,7 @@ const dgram = require('dgram');
 const process = require('process');
 const { Query, filter, write } = require('@shamir/client');
 const shamirClient = require('shamir-client');
-const { ShamirClient, ConnectTimeoutError } = shamirClient;
+const { ShamirClient, ConnectTimeoutError, ServerIdentityChangedError, ConnectionClosedError } = shamirClient;
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assert, assertEq, assertThrows, fixtures }) {
@@ -229,6 +229,33 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     }
   });
 
+  test('connectQuic: trustedPin refuses a wrong pin and accepts the right one', async () => {
+    const m = await matrix();
+    const user = await ordinaryUser(await sharedAdmin(m));
+    const pin = Buffer.from((await sharedAdmin(m)).serverPubKeyPin());
+    const wrong = Buffer.from(pin);
+    wrong[0] ^= 1;
+    const opts = { ...quicSessionOpts(m, user), acceptNewHost: false };
+    await assertThrows(
+      () => ShamirClient.connectQuic({ ...opts, trustedPin: wrong }),
+      (e) => e instanceof ServerIdentityChangedError && e.presentedPin.equals(pin),
+      'a wrong trustedPin must be refused with the presented pin reported'
+    );
+    let c;
+    try {
+      c = await ShamirClient.connectQuic({ ...opts, trustedPin: pin });
+      await c.ping();
+    } finally {
+      if (c !== undefined) await c.close();
+    }
+    await assertThrows(
+      () =>
+        c.reconnectQuic({ host: m.host, port: m.ports.quic, serverName: 'localhost', ...SESSION_TIMEOUTS }),
+      (e) => e instanceof ConnectionClosedError && e.code === 'connection_closed' && e.unknownOutcome === false && e.retryable === false,
+      'a closed client has no QUIC session to continue'
+    );
+  });
+
   test('connectQuic: a silent UDP port ends in a connect timeout', async () => {
     // Takes the datagrams and never answers, as a blocked path does.
     const silent = dgram.createSocket('udp4');
@@ -387,7 +414,7 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     await first.close();
     await assertThrows(
       () => first.reconnect({ host: m.host, port: m.ports.tcp, serverName: 'localhost', ...SESSION_TIMEOUTS }),
-      (e) => /client closed/.test(e.message),
+      (e) => e instanceof ConnectionClosedError && e.code === 'connection_closed' && e.unknownOutcome === false && e.retryable === false,
       'a closed client has no session to continue');
   });
 

@@ -49,7 +49,10 @@ enum RouteState {
         terminal: oneshot::Sender<CloseCause>,
     },
     /// The handle was dropped: late pushes are discarded, outside the budget.
-    Closed,
+    /// The field is the ring slot of the id's mark in `marks`, so a later
+    /// close that displaces a *stale* mark of the same id (the ring wrapped
+    /// past a newer mark) does not evict the entry.
+    Closed(usize),
 }
 
 /// Lock-free subscription registry (RV-CLIENT-B80C0D09): replaces the
@@ -77,7 +80,8 @@ pub(crate) struct SubscriptionRegistry {
     map: scc::HashMap<u64, RouteState, THasher>,
     early_total: AtomicUsize,
     early_bytes: AtomicUsize,
-    /// Ids of the latest marks; the slot being overwritten names the mark to evict.
+    /// Ids of the latest marks; the slot being overwritten names the mark to
+    /// evict.
     marks: Box<[AtomicU64]>,
     mark_cursor: AtomicUsize,
     dropped_full: AtomicUsize,
@@ -138,14 +142,16 @@ impl SubscriptionRegistry {
         );
     }
 
-    /// Record a new mark and drop the one it pushes out of the ring.
-    fn remember_closed(&self, id: u64) {
-        let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
-        let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
-        if evicted != id {
-            self.map
-                .remove_if_sync(&evicted, |state| matches!(state, RouteState::Closed));
-        }
+    /// Drop the entry the just-displaced mark names, but only while the
+    /// displaced id still points at this very slot (`Closed(slot)`) and the
+    /// ring no longer holds its id: a delayed eviction after the slot wrapped
+    /// (the id closed again into another slot, or the mark was already
+    /// displaced again) must not remove a live mark.
+    fn evict_displaced(&self, slot: usize, evicted: u64) {
+        self.map.remove_if_sync(&evicted, |state| {
+            matches!(state, RouteState::Closed(mark_slot) if *mark_slot == slot)
+                && self.marks[slot].load(Ordering::Acquire) != evicted
+        });
     }
 
     fn send(&self, sender: &PushSender, env: PushEnvelope) {
@@ -199,7 +205,7 @@ impl SubscriptionRegistry {
                         );
                     }
                 }
-                RouteState::Closed => {}
+                RouteState::Closed(_) => {}
             },
             scc::hash_map::Entry::Vacant(entry) => {
                 if self.reserve(bytes) {
@@ -312,13 +318,17 @@ impl SubscriptionRegistry {
                 }
             }
             None => {
-                *entry.get_mut() = RouteState::Closed;
+                // Claim the mark slot while the entry guard is still held:
+                // the recorded slot is the identity later evictions check.
+                let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
+                let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
+                *entry.get_mut() = RouteState::Closed(slot);
                 drop(entry);
-                self.remember_closed(id);
+                self.evict_displaced(slot, evicted);
                 // A drain that passed this key before the mark leaves it to us.
                 if self.closed.is_closed() {
                     self.map
-                        .remove_if_sync(&id, |state| matches!(state, RouteState::Closed));
+                        .remove_if_sync(&id, |state| matches!(state, RouteState::Closed(_)));
                 }
             }
         }
@@ -339,7 +349,7 @@ impl SubscriptionRegistry {
                     let _ = std::mem::replace(terminal, dummy).send(cause.clone());
                 }
                 RouteState::Early(items) => self.release(items),
-                RouteState::Closed => {}
+                RouteState::Closed(_) => {}
             }
             false
         });
@@ -413,7 +423,7 @@ impl SubscriptionRegistry {
     pub(crate) fn marks_held(&self) -> usize {
         let mut held = 0;
         self.map.iter_sync(|_, state| {
-            held += usize::from(matches!(state, RouteState::Closed));
+            held += usize::from(matches!(state, RouteState::Closed(_)));
             true
         });
         held
