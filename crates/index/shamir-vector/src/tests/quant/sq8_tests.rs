@@ -590,6 +590,17 @@ fn try_fit_refuses_a_range_that_overflows() {
     assert!(Sq8Quantizer::try_fit(&[vec![0.0, 1.0]], 2).is_some());
 }
 
+#[test]
+fn try_fit_min_sq_adjacent_bits_and_cumulative_overflow() {
+    let two_pow_64 = f32::from_bits(0x5f80_0000);
+    let below = f32::from_bits(0x5f7f_ffff);
+    assert!(Sq8Quantizer::try_fit(&[vec![below]], 1).is_some());
+    assert!(Sq8Quantizer::try_fit(&[vec![two_pow_64]], 1).is_none());
+    let half = f32::from_bits(0x5f35_04f3);
+    assert!(Sq8Quantizer::try_fit(&[vec![half, half]], 2).is_some());
+    assert!(Sq8Quantizer::try_fit(&[vec![below, below]], 2).is_none());
+}
+
 // Old code: the adapter switched to a u8 graph whose distances were all NaN.
 #[tokio::test]
 async fn adapter_with_an_outlier_stays_on_f32() {

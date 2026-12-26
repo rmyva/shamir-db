@@ -1,7 +1,7 @@
 //! One rule for the vector a row may bring: new rows are refused, stored and
 //! journalled ones are left out and the index still opens.
 
-use crate::adapter::VectorAdapter;
+use crate::adapter::{SearchOpts, VectorAdapter};
 use crate::admission::{row_vector, RowVector};
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
 use crate::snapshot::{self, DeltaOp};
@@ -23,6 +23,10 @@ const ID: u32 = 41;
 
 fn list(values: &[f64]) -> InnerValue {
     InnerValue::List(values.iter().map(|v| InnerValue::F64(*v)).collect())
+}
+
+fn int_list(values: &[i64]) -> InnerValue {
+    InnerValue::List(values.iter().map(|v| InnerValue::Int(*v)).collect())
 }
 
 fn row(value: InnerValue) -> InnerValue {
@@ -109,6 +113,16 @@ async fn open_without_snapshot_skips_bad_rows() {
         .unwrap();
     assert_eq!(backend.adapter.load().adapter.len(), 1);
     assert_eq!(backend.skipped_rows(), 3);
+    let hits = backend
+        .adapter
+        .load()
+        .adapter
+        .search(&[1.0, 0.0, 0.0], 3, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, rid(1));
+    assert!(hits[0].1 < 1e-6);
 }
 
 // Old code: replaying the journalled chunk failed the open.
@@ -142,6 +156,41 @@ async fn open_with_snapshot_skips_bad_journalled_vectors() {
         .unwrap();
     assert_eq!(backend.rebuild_count(), 0);
     assert_eq!(backend.adapter.load().adapter.len(), 2);
+    let hits = backend
+        .adapter
+        .load()
+        .adapter
+        .search(&[0.0, 1.0, 0.0], 2, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].0, rid(5));
+    assert!(hits[0].1 < 1e-6);
+    assert_eq!(hits[1].0, rid(1));
+}
+
+#[test]
+fn nested_and_above_dim_are_refused_but_the_dim_boundary_admits() {
+    let nested = InnerValue::List(vec![
+        InnerValue::List(vec![InnerValue::F64(1.0)]),
+        InnerValue::F64(2.0),
+    ]);
+    assert!(matches!(
+        row_vector(&row(nested), &path(), 1),
+        RowVector::Refused(_)
+    ));
+    assert!(matches!(
+        row_vector(&row(list(&[1.0, 0.0, 0.0, 4.0])), &path(), 3),
+        RowVector::Refused(_)
+    ));
+    assert!(matches!(
+        row_vector(&row(list(&[1.0, 0.0])), &path(), 3),
+        RowVector::Refused(_)
+    ));
+    assert_eq!(
+        row_vector(&row(int_list(&[1, 0, 0])), &path(), 3),
+        RowVector::Admitted(vec![1.0, 0.0, 0.0])
+    );
 }
 
 // Old code: the tx planners accepted anything and staging dropped it silently.

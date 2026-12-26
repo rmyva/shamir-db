@@ -374,3 +374,29 @@ fn full_tokenizer_keeps_marks_inside_a_word() {
         assert_eq!(t.tokenize(word), vec![word]);
     }
 }
+
+#[test]
+fn full_tokenizer_empty_and_punctuation_only_yield_nothing() {
+    let t = FullTokenizer::new(StemLanguage::English, true, true);
+    assert!(t.tokenize("").is_empty());
+    assert!(t.tokenize("...").is_empty());
+    assert!(t.tokenize(" , ! ? ; ").is_empty());
+}
+
+#[test]
+fn russian_punctuation_neighbors_stem_like_spaced_words() {
+    let t = FullTokenizer::new(StemLanguage::Russian, false, true);
+    let punct = t.tokenize("кот,кот");
+    let spaced = t.tokenize("кот кот");
+    assert_eq!(punct.len(), 2, "punctuation must split into two words");
+    assert_eq!(punct, spaced);
+    assert!(!punct[0].is_empty());
+    assert!(!punct[1].is_empty());
+}
+
+#[test]
+fn whitespace_tokenizer_keeps_punctuation_attached() {
+    let t = WhitespaceTokenizer;
+    assert_eq!(t.tokenize("cats,"), vec!["cats,"]);
+    assert_eq!(t.tokenize("(cats)"), vec!["(cats)"]);
+}

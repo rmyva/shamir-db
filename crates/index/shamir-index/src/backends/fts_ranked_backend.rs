@@ -125,6 +125,8 @@ pub struct FtsRankedBackend {
     params: Bm25Params,
     #[cfg(test)]
     high_water: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    posting_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FtsRankedBackend {
@@ -142,6 +144,8 @@ impl FtsRankedBackend {
             params: Bm25Params::default(),
             #[cfg(test)]
             high_water: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            posting_scans: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -164,6 +168,12 @@ impl FtsRankedBackend {
     #[cfg(test)]
     pub(crate) fn collector_high_water(&self) -> usize {
         self.high_water.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn posting_scans(&self) -> usize {
+        self.posting_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Resolve `self.field_path` to its interned-key form (see
@@ -226,6 +236,9 @@ impl FtsRankedBackend {
         canonical: &[u8],
     ) -> Result<Vec<(RecordId, FtsPostingValue)>, IndexError> {
         let identity = crate::model::identity::identity_bytes::identity_bytes(canonical);
+        #[cfg(test)]
+        self.posting_scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let prefix = self.prefix_for_token(canonical);
         let mut stream = self.store.scan_prefix_stream(Bytes::from(prefix), 1024);
         let mut results = Vec::with_capacity(16);
