@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use sha2::Digest;
 use shamir_db::{database_name_refusal_rule, DbError, ShamirDb, SystemStoreConfig};
@@ -24,17 +24,11 @@ use super::reader::CancelledRead;
 use super::stage::dir::{prepare_target_name, ImportStage};
 use super::stage::lock::ImportLock;
 use super::stage::receipt::{Receipt, RECEIPT_NAME};
-use crate::engine::server::wait_stores_released;
+use crate::engine::server::wait_offline_stores_released;
 
 /// Attempt-local boundary, re-exported only for deterministic integration tests.
 #[doc(hidden)]
 pub use super::load::record::CommitBoundary;
-
-/// Same bound as the server's shutdown barrier
-/// (`engine::server::server_handle::STORE_RELEASE_TIMEOUT`, private there, so
-/// mirrored here): how long we poll for every fjall store under a directory
-/// to drop its lock before failing closed.
-const STORE_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn reject_reserved_name(name: &str) -> Result<(), LogicalImportError> {
     if let Some(rule) = database_name_refusal_rule(name) {
@@ -183,7 +177,7 @@ async fn import_inner(
             // the stage's fjall locks so the discard's remove cannot hit a
             // locked file on Windows. Fail closed: discard aborted on timeout.
             let close_started = Instant::now();
-            let released = wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
+            let released = wait_offline_stores_released(stage.path())
                 .await
                 .map_err(|locked| {
                     LogicalImportError::Stage(format!(
@@ -261,7 +255,7 @@ async fn import_into_stage(
     // every store is lock-free BEFORE the fresh validation open, so the open
     // can never race a live store. Fail closed on timeout.
     let close_started = Instant::now();
-    let released = wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
+    let released = wait_offline_stores_released(stage.path())
         .await
         .map_err(|locked| {
             LogicalImportError::Stage(format!(
@@ -322,7 +316,7 @@ async fn import_into_stage(
     // every staged store (shamir_db + users) is lock-free BEFORE the stamp,
     // receipt and publish — the rename below can never hit a locked file.
     let close_started = Instant::now();
-    let released = wait_stores_released(stage.path(), STORE_RELEASE_TIMEOUT)
+    let released = wait_offline_stores_released(stage.path())
         .await
         .map_err(|locked| {
             LogicalImportError::Stage(format!(
@@ -510,7 +504,7 @@ async fn retry_existing(
     drop(home);
     // Deterministic close: the published target must be lock-free when this
     // returns — test helpers and later runs re-open it immediately.
-    wait_stores_released(&args.target, STORE_RELEASE_TIMEOUT)
+    wait_offline_stores_released(&args.target)
         .await
         .map_err(|locked| {
             LogicalImportError::Receipt(format!(

@@ -17,6 +17,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Fixed
+- The offline logical import no longer throws away a finished load with
+  `staged stores still locked` when closing its stores takes longer than
+  10 seconds, as it can on a slow or busy disk.
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default

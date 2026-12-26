@@ -34,9 +34,9 @@ pub(crate) use server_launcher::RestControl;
 pub use server_launcher::ServerLauncher;
 #[cfg(all(test, unix))]
 pub(crate) use store_release_barrier::open_lock_is_discovery_gap;
-pub(crate) use store_release_barrier::wait_stores_released;
+pub(crate) use store_release_barrier::wait_offline_stores_released;
 #[cfg(test)]
 pub(crate) use store_release_barrier::{
-    bounded_probe_for_test, install_re_probe_gate, release_stores, ReleaseOutcome,
-    UnverifiedReason, RE_PROBE_SUBMITS,
+    bounded_probe_for_test, install_re_probe_gate, release_stores, wait_stores_released,
+    ReleaseOutcome, UnverifiedReason, RE_PROBE_SUBMITS,
 };

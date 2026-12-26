@@ -40,6 +40,7 @@ use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{
     into_query_value, DumpReader, LogicalValue, PortableItem, RecordItem,
 };
+use shamir_test_diag::FlakeGuard;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_wal::{WalEntryV2, WalEventHeader, WalOpV2};
@@ -284,12 +285,11 @@ fn import_load_commits_in_batches_not_per_record() {
 /// cap (a flush decision fires when staged + body + 16 > 32 MiB with body
 /// ≥ 262144 B ⇒ peak > 32 MiB − 300_000), which is impossible under a
 /// count-only policy at 200 rows.
-///
-/// Catches a batching policy that ignores staged bytes: it would either
-/// blow the 32 MiB / 64 MiB WAL-frame bound (the oversized-frame commit
-/// failure this guards against) or never report a near-cap peak.
+/// Catches a policy ignoring staged bytes: it would blow the 32 MiB / 64 MiB
+/// WAL-frame bound or never report a near-cap peak.
 #[test]
 fn import_load_flushes_on_bytes_not_only_records() {
+    let _guard = FlakeGuard::new("import_load_flushes_on_bytes_not_only_records");
     let rt = runtime();
     let _enter = rt.enter();
     let dir = tempfile::tempdir().unwrap();

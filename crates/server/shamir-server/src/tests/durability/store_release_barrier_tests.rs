@@ -12,8 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use crate::server::open_lock_is_discovery_gap;
 use crate::server::{
-    bounded_probe_for_test, install_re_probe_gate, release_stores, wait_stores_released,
-    ReleaseOutcome, UnverifiedReason, RE_PROBE_SUBMITS,
+    bounded_probe_for_test, install_re_probe_gate, release_stores, wait_offline_stores_released,
+    wait_stores_released, ReleaseOutcome, UnverifiedReason, RE_PROBE_SUBMITS,
 };
 use tokio::time::Instant;
 
@@ -88,6 +88,27 @@ async fn reports_the_stores_still_locked_after_the_timeout() {
     let res = wait_stores_released(temp.path(), Duration::from_millis(100)).await;
 
     assert_eq!(res, Err(vec![store]));
+}
+
+/// #2653 — a close that keeps the runtime thread busy past the server's 10 s
+/// bound must not fail an offline import: the stores are free once it ends.
+/// With that bound the barrier answers from its first observation.
+#[tokio::test]
+async fn an_offline_wait_outlasts_a_close_that_stalls_the_runtime() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = make_store(temp.path(), "held.redb");
+    let holder = hold_lock(&store);
+    // Runs at the barrier's first await: blocks the only runtime thread, then
+    // releases the lock.
+    let closing = tokio::spawn(async move {
+        std::thread::sleep(Duration::from_secs(11));
+        drop(holder);
+    });
+
+    let res = wait_offline_stores_released(temp.path()).await;
+
+    closing.await.expect("closing task");
+    assert_eq!(res, Ok(()));
 }
 
 #[tokio::test]
