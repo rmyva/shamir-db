@@ -39,6 +39,9 @@ pub(super) type FunctionDdlHook = Box<
 pub(super) enum FunctionDdlHookPoint {
     AlterAfterRowReadBeforeWrite,
     RenameAfterRowReadBeforeWrite,
+    /// #2639: fired inside the awaited writer task, after the destination
+    /// row was saved and before the source row is removed.
+    RenameAfterDestinationWriteBeforeSourceRemoval,
     RenameAfterCatalogueWritesBeforeRegistryRename,
     MetaAfterRowReadBeforeWrite,
     MarkCorruptBeforeLock,

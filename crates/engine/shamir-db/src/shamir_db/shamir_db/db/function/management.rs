@@ -205,7 +205,7 @@ impl ShamirDb {
 
         let wasm_b64 = base64::engine::general_purpose::STANDARD.encode(&wasm);
 
-        let _function_ddl_guard = self.function_ddl_locks.lock(name).await;
+        let function_ddl_guard = self.function_ddl_locks.lock(name).await;
         if !opts.replace
             && (self.functions.contains(name)
                 || self.system_store.load_function(name).await?.is_some())
@@ -292,7 +292,10 @@ impl ShamirDb {
         }
         // Namespace Create permits new names only. Replacing an existing
         // persisted function requires Function Write and retains ACL metadata.
-        if opts.replace {
+        // Authorization, the live-only guard and the `home` merge happen here,
+        // before the write task is spawned.
+        meta.inject_into(&mut record);
+        let save_meta = if opts.replace {
             let existing_record = self.system_store.load_function(name).await?;
             if self.functions.contains(name) && existing_record.is_none() {
                 return Err(DbError::Function(format!(
@@ -300,52 +303,64 @@ impl ShamirDb {
                     name
                 )));
             }
-            if let Some(existing) = existing_record {
-                self.authorize_function_replacement(&actor, name, &existing, opts.security)
-                    .await?;
-                if home.is_none() {
-                    if let (QueryValue::Map(fields), Some(kept)) =
-                        (&mut record, existing.get(HOME_DB_FIELD))
-                    {
-                        fields.insert(HOME_DB_FIELD.to_string(), kept.clone());
+            match existing_record {
+                Some(existing) => {
+                    self.authorize_function_replacement(&actor, name, &existing, opts.security)
+                        .await?;
+                    if home.is_none() {
+                        if let (QueryValue::Map(fields), Some(kept)) =
+                            (&mut record, existing.get(HOME_DB_FIELD))
+                        {
+                            fields.insert(HOME_DB_FIELD.to_string(), kept.clone());
+                        }
                     }
+                    ResourceMeta::from_record(&existing)
                 }
-                meta.inject_into(&mut record);
-                self.system_store
-                    .save_function(name, &record, &ResourceMeta::from_record(&existing))
-                    .await?;
-            } else {
-                meta.inject_into(&mut record);
-                self.system_store
-                    .save_function(name, &record, &ResourceMeta::owned_enforced(actor.clone()))
-                    .await?;
+                None => ResourceMeta::owned_enforced(actor.clone()),
             }
         } else {
-            meta.inject_into(&mut record);
-            self.system_store
-                .save_function(name, &record, &ResourceMeta::owned_enforced(actor.clone()))
+            ResourceMeta::owned_enforced(actor.clone())
+        };
+
+        // #2639: the DDL guard must serialise the whole write tail even when
+        // the caller task is cancelled. `mutate_function` spawns an awaited
+        // catalogue writer while the caller still owns the guards; aborting
+        // the caller would drop the guard and let a concurrent DDL op split
+        // the create/replace. The guard therefore moves into an awaited task
+        // owning the single catalogue save through registry and metadata.
+        let db = self.clone();
+        let name = name.to_string();
+        let function_ddl_guard = function_ddl_guard.into_owned();
+        tokio::spawn(async move {
+            let _function_ddl_guard = function_ddl_guard;
+            let db = &db;
+            let name: &str = &name;
+            db.system_store
+                .save_function(name, &record, &save_meta)
                 .await?;
-        }
 
-        #[cfg(test)]
-        self.function_ddl_test_hook(FunctionDdlHookPoint::ReplaceAfterRowSaveBeforeRegistryWrite)
-            .await;
+            #[cfg(test)]
+            db.function_ddl_test_hook(FunctionDdlHookPoint::ReplaceAfterRowSaveBeforeRegistryWrite)
+                .await;
 
-        if opts.replace {
-            self.functions
-                .replace_with_artifact_id(name, Arc::new(wf), Some(artifact_id));
-        } else {
-            self.functions
-                .register_with_artifact_id(name, Arc::new(wf), Some(artifact_id))
-                .map_err(|e| DbError::Function(e.to_string()))?;
-        }
+            if opts.replace {
+                db.functions
+                    .replace_with_artifact_id(name, Arc::new(wf), Some(artifact_id));
+            } else {
+                db.functions
+                    .register_with_artifact_id(name, Arc::new(wf), Some(artifact_id))
+                    .map_err(|e| DbError::Function(e.to_string()))?;
+            }
 
-        // Populate in-memory metadata.
-        let _ = self.function_meta.insert(name.to_string(), meta);
-        let _ = self
-            .function_state
-            .insert(name.to_string(), FunctionState::Loaded);
-
+            // Populate in-memory metadata.
+            let _ = db.function_meta.insert(name.to_string(), meta);
+            let _ = db
+                .function_state
+                .insert(name.to_string(), FunctionState::Loaded);
+            Ok::<(), DbError>(())
+        })
+        .await
+        .map_err(|error| DbError::Internal(format!("function catalogue writer: {error}")))??;
         Ok(())
     }
 
@@ -413,8 +428,19 @@ impl ShamirDb {
             .await
             .map_err(|e| DbError::Function(e.to_string()))?;
         self.authorize_function_folder_create(&actor, to).await?;
-        let (_from_guard, _to_guard) = self.function_ddl_locks.lock_pair(from, to).await;
-        self.rename_function_catalogue_first(from, to, &actor).await
+        let (from_guard, to_guard) = self.function_ddl_locks.lock_pair(from, to).await;
+        // #2639: the guards move owned into the awaited writer task spanning
+        // the catalogue writes, compensation and registry/metadata moves.
+        self.rename_function_catalogue_first(
+            from,
+            to,
+            &actor,
+            (
+                from_guard.into_owned(),
+                to_guard.map(|guard| guard.into_owned()),
+            ),
+        )
+        .await
     }
 
     /// List all registered function names (sorted alphabetically).
