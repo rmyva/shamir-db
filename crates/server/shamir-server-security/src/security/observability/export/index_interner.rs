@@ -42,6 +42,26 @@ pub(crate) fn register_index_interner_metrics() {
         "Field-name interner size (Interner::len())"
     );
     metrics::describe_gauge!(
+        "shamir_interner_repo_names",
+        metrics::Unit::Count,
+        "Distinct field names charged to the repository quota"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_repo_logical_bytes",
+        metrics::Unit::Bytes,
+        "UTF-8 field-name bytes charged to the repository quota"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_repo_max_names",
+        metrics::Unit::Count,
+        "Effective repository limit on admitted field names"
+    );
+    metrics::describe_gauge!(
+        "shamir_interner_repo_max_bytes",
+        metrics::Unit::Bytes,
+        "Effective repository limit on logical field-name bytes"
+    );
+    metrics::describe_gauge!(
         "shamir_interner_high_water",
         metrics::Unit::Count,
         "Persisted interner id high-water mark"
@@ -183,6 +203,26 @@ pub(crate) fn record_index_interner_metrics(db: &str, repo: &str, snapshot: &Ind
 
     metrics::gauge!("shamir_interner_names", "db" => db.to_owned(), "repo" => repo.to_owned())
         .set(snapshot.interner_names as f64);
+    metrics::gauge!("shamir_interner_repo_names", "db" => db.to_owned(), "repo" => repo.to_owned())
+        .set(snapshot.interner_repo_names as f64);
+    metrics::gauge!(
+        "shamir_interner_repo_logical_bytes",
+        "db" => db.to_owned(),
+        "repo" => repo.to_owned(),
+    )
+    .set(snapshot.interner_repo_logical_bytes as f64);
+    metrics::gauge!(
+        "shamir_interner_repo_max_names",
+        "db" => db.to_owned(),
+        "repo" => repo.to_owned(),
+    )
+    .set(snapshot.interner_repo_max_names as f64);
+    metrics::gauge!(
+        "shamir_interner_repo_max_bytes",
+        "db" => db.to_owned(),
+        "repo" => repo.to_owned(),
+    )
+    .set(snapshot.interner_repo_max_bytes as f64);
     metrics::gauge!(
         "shamir_interner_high_water",
         "db" => db.to_owned(),

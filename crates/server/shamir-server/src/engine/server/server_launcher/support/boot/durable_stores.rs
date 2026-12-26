@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 use zeroize::Zeroizing;
@@ -57,6 +57,11 @@ pub(super) async fn open(
     bootstrap: &BootstrapMode,
 ) -> Result<DurableStores, BootError> {
     // 1. Durable stores.
+    let storage_started = Instant::now();
+    tracing::info!(
+        phase = "storage_open",
+        "startup phase 'storage open' started"
+    );
     let root = config.data_dir.clone();
     blocking(move || data_dir::ensure(&root)).await?;
     let backup = resolve_backup(config)?;
@@ -204,6 +209,15 @@ pub(super) async fn open(
     // Every server store is open, and nothing has been acknowledged yet.
     let root = config.data_dir.clone();
     blocking(move || data_dir::sync_stores(&root)).await?;
+    tracing::info!(
+        phase = "storage_open",
+        elapsed = ?storage_started.elapsed(),
+        "startup phase 'storage open' complete"
+    );
+
+    // 2. Bootstrap (idempotent), after the stores are durable.
+    let bootstrap_started = Instant::now();
+    tracing::info!(phase = "bootstrap", "startup phase 'bootstrap' started");
 
     // Hoisted from step 2 below (CR-A6): the TTL sweep now also needs
     // `kdf_for_bootstrap` to rotate an expired-and-unused token's SCRAM
@@ -291,7 +305,7 @@ pub(super) async fn open(
         );
     }
 
-    // 2. Bootstrap (idempotent).
+    // 2b. Bootstrap run itself (the TTL sweep above is part of the phase).
     match bootstrap {
         BootstrapMode::Password { username, password } => {
             let outcome = ensure_superuser(
@@ -336,6 +350,11 @@ pub(super) async fn open(
             tracing::debug!("bootstrap: skipped per BootstrapMode::Skip");
         }
     }
+    tracing::info!(
+        phase = "bootstrap",
+        elapsed = ?bootstrap_started.elapsed(),
+        "startup phase 'bootstrap' complete"
+    );
 
     Ok(DurableStores {
         data_dir_lock,

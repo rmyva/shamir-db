@@ -47,6 +47,21 @@ fn listener_with(kind: &str, extra: &str) -> String {
 }
 
 #[test]
+fn argon2_concurrency_defaults_to_six_and_validates_overrides() {
+    let src = config_with_listeners(&[listener_with("tcp", "")]);
+    let cfg: Config = ktav::from_str(&src).unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.argon2_concurrent_max, 6);
+
+    for value in [1, 12, 1024, 0, 1025] {
+        let input = format!("{src}argon2_concurrent_max: {value}\n");
+        let cfg: Config = ktav::from_str(&input).unwrap();
+        assert_eq!(cfg.argon2_concurrent_max, value);
+        assert_eq!(cfg.validate().is_ok(), (1..=1024).contains(&value));
+    }
+}
+
+#[test]
 fn every_valid_listener_kind_still_parses() {
     let tcp: ListenerConfig = ktav::from_str(&listener_with("tcp", ""))
         .expect("tcp listener with its valid keys must parse");

@@ -275,6 +275,7 @@ async fn an_oversized_subscription_is_refused() {
     for sources in [too_many, too_long] {
         let mut batch = Batch::new();
         batch.subscribe("s", Subscribe::sources(sources).build());
+        batch.scopes([main_scope(handler.db()).await.1]);
         let request = DbRequest::Execute {
             query_version: CURRENT_QUERY_LANG_VERSION,
             db: "app".into(),

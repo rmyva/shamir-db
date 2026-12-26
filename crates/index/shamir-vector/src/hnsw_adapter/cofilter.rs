@@ -51,12 +51,7 @@ impl HnswAdapter {
         k: u32,
         candidates: &[RecordId],
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
-        if query.len() as u32 != self.dim {
-            return Err(VectorError::DimMismatch {
-                expected: self.dim,
-                got: query.len() as u32,
-            });
-        }
+        VectorError::validate_query(self.dim, query)?;
         let k = if k == 0 {
             return Ok(vec![]);
         } else {
@@ -131,7 +126,7 @@ impl HnswAdapter {
             }
         }
 
-        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(k as usize);
         Ok(scored)
     }
@@ -162,17 +157,12 @@ impl HnswAdapter {
         k: u32,
         staged: &[(RecordId, Vec<f32>)],
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        VectorError::validate_query(self.dim, query)?;
         if staged.is_empty() {
             return Ok(vec![]);
         }
         if k == 0 {
             return Ok(vec![]);
-        }
-        if query.len() as u32 != self.dim {
-            return Err(VectorError::DimMismatch {
-                expected: self.dim,
-                got: query.len() as u32,
-            });
         }
         let k = k.min(MAX_TOPK);
         let dist = ShamirDist {
@@ -188,7 +178,7 @@ impl HnswAdapter {
             let d = dist.eval(query, vec);
             scored.push((*rid, d));
         }
-        scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(k as usize);
         Ok(scored)
     }
@@ -206,12 +196,7 @@ impl HnswAdapter {
         ef_search_override: Option<u32>,
         candidates: &[RecordId],
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
-        if query.len() as u32 != self.dim {
-            return Err(VectorError::DimMismatch {
-                expected: self.dim,
-                got: query.len() as u32,
-            });
-        }
+        VectorError::validate_query(self.dim, query)?;
         let k = if k == 0 {
             return Ok(vec![]);
         } else {
@@ -322,7 +307,7 @@ impl HnswAdapter {
                 out.push((rid, n.distance));
             }
         }
-        out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
         out.truncate(k as usize);
         Ok(out)
     }

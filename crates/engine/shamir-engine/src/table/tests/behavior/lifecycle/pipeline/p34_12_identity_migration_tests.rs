@@ -432,6 +432,10 @@ async fn injected_failure_reopen_converges(point: FailurePoint, after_failure: D
         },
         "the reopen must converge to a clean identity-v2 table"
     );
+    assert!(
+        recovered.identity_migrated_this_open(),
+        "the converging reopen ran the real migration"
+    );
     assert!(recovered
         .index_manager_ref()
         .lookup_by_unique_index(ids.unique, &[InnerValue::Int(13), InnerValue::Int(14)])
@@ -498,6 +502,58 @@ async fn p34_12_crash_before_step_3_has_rebuilt_postings_but_no_commit_marker() 
         },
     )
     .await;
+}
+
+/// A fresh data directory must not enter the migration at all.
+#[tokio::test]
+async fn p34_12_fresh_directory_skips_migration_and_stamps_identity_version() {
+    let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let wrapper = Arc::new(InjectedMigrationFailureStore::new(
+        inner,
+        FailurePoint::AfterStep1,
+    ));
+    let info: Arc<dyn Store> = wrapper.clone();
+
+    let table = TableManager::create("t".into(), Arc::clone(&data), Arc::clone(&info))
+        .await
+        .unwrap();
+    assert_eq!(
+        wrapper.fired.load(Ordering::SeqCst),
+        0,
+        "step 1 (marker clear) must never run on a fresh directory"
+    );
+    assert_eq!(
+        load_index_identity_version(&info).await.unwrap(),
+        Some(INDEX_IDENTITY_VERSION),
+        "the fresh open must stamp the identity version commit point"
+    );
+    assert!(
+        !shamir_index::persistence::legacy_index_version_is_present(&info)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !table.identity_migrated_this_open(),
+        "a fresh directory did not migrate anything"
+    );
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("fresh"));
+    assert!(!repo
+        .get_table("fresh")
+        .await
+        .unwrap()
+        .identity_migrated_this_open());
+
+    let reopened = TableManager::create("t".into(), data, Arc::clone(&info))
+        .await
+        .unwrap();
+    assert_eq!(wrapper.fired.load(Ordering::SeqCst), 0);
+    assert!(!reopened.identity_migrated_this_open());
+    assert_eq!(
+        load_index_identity_version(&info).await.unwrap(),
+        Some(INDEX_IDENTITY_VERSION),
+    );
 }
 
 async fn create_with_idv_bytes(bytes: &[u8]) -> (Arc<dyn Store>, Result<TableManager, DbError>) {

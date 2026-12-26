@@ -16,6 +16,59 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Server resource limits
+- Repository and process dictionary alerts now fire on the first evaluation
+  showing at least 80% of either the name or byte quota. New repository gauges
+  expose usage and limits. Rapid growth can exhaust a quota before notification.
+- The pre-auth limiter now tracks at most 8,192 subnets overall and 512 IPv6
+  /64s per /48, both live and on snapshot restore. An IPv4 /16 contains at most
+  256 /24s. New subnets exceeding either limit are rate-limited without evicting
+  active ones.
+- Omitting `argon2_concurrent_max` now allows 6 concurrent user-creation KDFs
+  instead of 64. At 128 MiB each, the old default alone could exceed the
+  shipped service's 4 GiB limit. Explicit settings are unchanged.
+
+### The first start of the server is cheaper on a slow disk
+- Fixed: a first start no longer flushes the freshly created repository identity
+  twice, persists the shared field-name dictionary once instead of per system
+  table, and leaves the roles, replication-profiles and publications catalogues
+  unopened until first access on a fresh directory. Recovery, bumps, retries
+  and the power-loss durability of identity and dictionary writes are
+  unchanged, and interrupted startups re-run the idempotent mint on next boot.
+- Added: startup logs, at info level, the start and elapsed time of each phase
+  (storage open, bootstrap, system tables, migrations and recovery, default
+  database, listeners including observability), so a slow or failed start
+  names where the time went. The lines contain no secrets.
+
+### A fresh data directory does not pay for an index migration it does not need
+- Fixed: first start now initializes the index identity version directly for
+  tables with empty metadata. Previously it entered the blocking migration
+  even when there were no indexes. Existing and interrupted migrations still
+  rebuild on open.
+
+### Unix IPC socket permissions
+- Fixed: some valid Unix socket names could fail to bind. The staging
+  directory now skips the requested endpoint.
+- Fixed: a newly bound Unix IPC socket could be visible at its public path
+  before its permissions were restricted. The socket now starts owner-only
+  in a private directory and is published only after verifying mode 0600
+  and starting to listen. Staging no longer shortens the supported path.
+
+### Function catalogue reads and compile deadlines
+- Fixed: describing a private function during rename or removal could reveal
+  runtime details. Describe now withholds those details while the name is changing.
+- Fixed: concurrent catalogue changes could expose private function details
+  or exports. Describe and export now check read and write permissions,
+  respectively, on the exact record returned by the catalogue.
+- Fixed: stored function calls and checked nested calls now use service
+  metadata only. Even after a failed or cancelled catalogue write, service
+  lookups never reload modules or source code. If metadata is unavailable,
+  calls fail closed rather than relying on stale permissions.
+- Fixed: Shamir create/check now holds one permit from callable signature
+  collection through host-side admission and Wasmtime compilation. A timed-out
+  worker keeps its permit until it exits. Waiting for a permit and waiting for
+  compilation to finish each have an independent `max_compile_time` limit.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.
@@ -136,6 +189,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `validation` error.
 - Fixed: a word repeated in a query was read from the index once per repeat.
   A ranked search now holds one word's entries at a time.
+- Fixed: the BM25 inverse document frequency could go below zero when a stale
+  document counter disagreed with the postings, making a term lower a
+  document's score. It is clamped at zero now.
+- Breaking: The `unicode` tokenizer now retains an attached U+0301 instead of
+  splitting a word there. Drop and recreate affected `unicode` indexes.
+- Fixed: a vector search with a query of the wrong length or containing NaN
+  or infinite coordinates now fails with a clear validation error instead of
+  returning arbitrary or empty results.
+  Pessimistic reads validate before locking candidate rows.
+- Fixed: vector search results are ordered by a total order over distances,
+  so NaN or equal distances can no longer break the ranking.
 
 ### Catalogue and access rules
 - Fixed: a disk repository whose store or journal directory was gone was created

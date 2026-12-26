@@ -141,7 +141,20 @@ The FTS index uses the **Okapi BM25** algorithm for ranking:
 * **TF** (term frequency): how many times the token occurs in the document.
 * **IDF** (inverse document frequency): how rare the token is in the corpus.
 * **Doc length normalisation**: shorter documents get a bonus.
+* **IDF is never below zero.** If a stale document counter disagrees with the
+  postings, a term's inverse document frequency is clamped at zero instead of
+  lowering a document's score.
 
+> **Tokens are compared as written.** There is no Unicode normalisation: the
+> same word in composed ("é") and decomposed ("e" + U+0301) form are different
+> tokens. The `unicode` tokenizer now keeps an attached combining acute accent
+> inside a word instead of splitting the word there; n-gram indexes still split
+> a word at the mark, and the whitespace and `stemmed_*` tokenizers are
+> unchanged. `unicode` indexes created before this behaviour must be dropped
+> and created again — nothing marks an old index as such. The Turkish dotted
+> capital `İ` does not lower-case to what `istanbul`
+> matches, and the Greek final sigma is a different token than the mid-word
+> sigma in n-gram indexes. See `KNOWN_LIMITATIONS.md`, section 3 (Indexes).
 The statistics (`doc_count`, `sum_doc_len`) are updated atomically on every
 write. They are counted again from the rows each time the table is opened, so a
 restart does not change the scores. The results are sorted by descending score.
@@ -489,10 +502,16 @@ price is a longer open after a failure (up to 5% of the index is replayed).
 `SHAMIR_VECTOR_SNAPSHOT_DELTA_THRESHOLD` sets the threshold as is. When the
 delta accumulates, the engine:
 
-1. Dumps a fresh snapshot (gen `N+1`).
-2. Atomically flips the manifest through `flip_generation` (one
-   `Store::transact`) → gen `N+1` becomes live, and the absorbed deltas
-   (index `< new_delta_applied_upto`) are pruned.
+1. Dumps a fresh snapshot (gen `N+1`). The dump itself publishes the manifest
+   and its integrity record with `delta_applied_upto = 0`: gen `N+1` is live
+   from here, and a restart at this point loads it and replays every delta
+   chunk, which is idempotent.
+2. Publishes the real absorption boundary (`new_delta_applied_upto`) through
+   `flip_generation`.
+3. Only then prunes the old generation's chunks and the absorbed delta chunks
+   (index `< new_delta_applied_upto`) in bounded batches. A cleanup failure does
+   not roll back publication. During recovery, when the earlier metadata could
+   not be verified, the boundary is published without pruning.
 
 ### Cold-start behaviour
 
@@ -542,7 +561,13 @@ tombstones grows, which degrades recall and inflates the memory footprint.
 
 ### When it runs
 
-Background compaction is triggered after the ack path of a mutation if:
+The engine does **not** invoke the compaction check anywhere: only the snapshot
+path is wired. The description below is the conditional design — the thresholds
+and the procedure apply if compaction is ever enabled, not a behaviour you can
+observe today. A full rebuild clears tombstones; restoring a snapshot or running
+`repair()` does not guarantee this.
+
+A triggered compaction runs after the ack path of a mutation if:
 
 * `deleted_ratio() >= VECTOR_COMPACTION_RATIO_THRESHOLD` (**0.30**), AND
 * `live_count() >= VECTOR_COMPACTION_MIN_LIVE` (**1000**): tiny indexes are not
@@ -561,9 +586,8 @@ Background compaction is triggered after the ack path of a mutation if:
    live without blocking readers.
 5. A forced snapshot from the new adapter + reset of `delta_count`.
 
-Single-flight: **either** a compaction **or** a background snapshot runs at a
-time (coordinated through the `compaction_in_flight` / `snapshot_in_flight`
-`AtomicBool`).
+The `compaction_in_flight` / `snapshot_in_flight` flags are independent
+`AtomicBool`s; they do not guarantee mutual exclusion.
 
 ## 12. A full example: FTS + vector together
 
@@ -654,12 +678,22 @@ one) and compares the result with `"alice@foo.com"`.
   with a validation error naming the index. Such rows stored by an earlier
   version are left out of the index and counted in the log.
   With `sq8`, data whose value range overflows `f32` arithmetic stays on `f32`.
+  The same check applies on the query side: a query list of another length, or
+  with a NaN or infinity, is refused with a validation error. Distances are
+  ordered by a total order (NaN never breaks the ranking), but equal distances
+  carry no tie promise: the order among equally distant records is not
+  specified.
 * **The vector index** survives a crash through snapshot v3 + delta log +
   rebuild fallback (§9). **A `ranked` FTS index reads all rows on every table
   open** (it counts documents and their lengths; a restart costs
   O(rows × indexes)). A functional index is not rebuilt at open: its records are
-  on disk. Tombstone compaction (§11) prevents recall from degrading because of
-  accumulated deletions.
+  on disk. Background tombstone compaction (§11) is not wired into any
+  production path yet: deletions accumulate until the next restart rebuilds the
+  index, which drops them — and that rebuild is not guaranteed (§11). A
+  non-quantized index stores every vector twice (in the graph and in a map):
+  roughly 8 × `dim` bytes per live vector plus 4 × `dim` bytes per tombstone,
+  excluding graph, map and allocator overhead (`KNOWN_LIMITATIONS.md`,
+  section 3).
 * **The score is not part of the reply.** Only the order is visible: the best
   records come first.
 

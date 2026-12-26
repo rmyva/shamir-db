@@ -3,8 +3,7 @@
 //! Scrape-time composition only: the build/rebuild histograms come from the
 //! per-repo `EngineMetrics` (lock-free), the entry gauges are sampled live
 //! from the existing per-family entry-count APIs, and the interner gauges
-//! read `Interner::len()` + `InternerManager::persisted_high_water()`. No new
-//! engine state is created here.
+//! read the live map, admission counters, limits and persisted high-water mark.
 //!
 //! Cardinality policy (design §4, const — not settings): at most
 //! [`INDEX_TABLES_CAP`] tables and [`INDEX_INDEXES_CAP`] indexes per
@@ -64,6 +63,12 @@ pub struct IndexMetricsSnapshot {
     pub interner_names: u64,
     /// `shamir_interner_high_water` — `InternerManager::persisted_high_water()`.
     pub interner_high_water: u64,
+    /// Repository admission counters, distinct from published map length.
+    pub interner_repo_names: u64,
+    pub interner_repo_logical_bytes: u64,
+    /// Effective repository limits (zero if no quota is installed).
+    pub interner_repo_max_names: u64,
+    pub interner_repo_max_bytes: u64,
     /// `shamir_export_tables_known`.
     pub tables_known: u64,
     /// `shamir_export_tables_truncated` (1/0) — the table cap applied.
@@ -184,10 +189,11 @@ async fn collect_index_interner_snapshot(repo: &RepoInstance) -> DbResult<IndexM
         }
     }
 
-    // Interner gauges: map-length read + the persisted high-water mark; both
-    // scrape-time only.
     let interner_manager = repo.repo_interner().await?;
-    let interner_names = interner_manager.get().await?.len() as u64;
+    let interner = interner_manager.get().await?;
+    let interner_names = interner.len() as u64;
+    let (interner_repo_names, interner_repo_logical_bytes) = interner.quota_usage();
+    let limits = interner.quota_limits();
     let interner_high_water = interner_manager.persisted_high_water() as u64;
 
     Ok(IndexMetricsSnapshot {
@@ -197,6 +203,10 @@ async fn collect_index_interner_snapshot(repo: &RepoInstance) -> DbResult<IndexM
         entries_other,
         interner_names,
         interner_high_water,
+        interner_repo_names,
+        interner_repo_logical_bytes,
+        interner_repo_max_names: limits.map_or(0, |q| q.max_names),
+        interner_repo_max_bytes: limits.map_or(0, |q| q.max_bytes),
         tables_known,
         tables_truncated,
     })

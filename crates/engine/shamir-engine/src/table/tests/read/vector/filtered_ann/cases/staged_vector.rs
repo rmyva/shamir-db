@@ -17,14 +17,13 @@ fn vr5_cofilter_production_thresholds_unchanged() {
     assert_eq!(CO_FILTER_MAX_SELECTIVITY, 0.20);
 }
 
-/// **CO-FILTER path**: lower this manager's planner thresholds, not the
-/// production defaults, so 200 committed rows suffice. Pessimistic isolation
-/// uses the live ANN planner; Snapshot/Serializable bypass it for exact MVCC
-/// ranking. A staged "red" must appear and a staged "blue" must be filtered
-/// out, regardless of approximate recall among tied committed vectors.
+/// A Pessimistic search ranks exactly, as the other isolation levels do: the
+/// live graph knows nothing of the writes of the transaction. A staged "red"
+/// must appear and a staged "blue" must be filtered out, whatever the planner
+/// thresholds say.
 #[tokio::test]
 #[serial_test::serial]
-async fn vr5_cofilter_sees_staged_and_filters_residual() {
+async fn vr5_pessimistic_search_sees_staged_and_filters_residual() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("vecs"));
     let mut tbl = repo.get_table("vecs").await.unwrap();
@@ -88,9 +87,8 @@ async fn vr5_cofilter_sees_staged_and_filters_residual() {
 
     let result = tbl.read_tx(&query, &ctx, Some(&tx)).await.unwrap();
 
-    // This must reach the live co-filter branch, not exact snapshot ranking.
     let label = path_label(&result);
-    assert_eq!(label, "co_filter", "expected co-filter, got {label:?}");
+    assert_eq!(label, "snapshot_vector_exact");
 
     let tags = tags_in_order(&result);
     assert_eq!(tags.len(), result.records.len(), "every result needs a tag");

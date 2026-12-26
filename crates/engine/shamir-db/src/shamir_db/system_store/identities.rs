@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use shamir_collections::TFxMap;
 use shamir_types::access::{Actor, ResourceMeta};
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
@@ -9,7 +12,134 @@ use super::store::{
 };
 use super::SystemStore;
 
+type FunctionMetadata = TFxMap<String, QueryValue>;
+
+fn function_service(record: &QueryValue) -> QueryValue {
+    let mut service = new_map();
+    if let QueryValue::Map(fields) = record {
+        for (key, value) in fields.iter() {
+            if !matches!(key.as_str(), "wasm_b64" | "source") {
+                service.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    QueryValue::Map(service)
+}
+
 impl SystemStore {
+    /// Called at open or with the rebuild mutex held after invalidation.
+    pub(super) async fn rebuild_function_metadata(&self) -> DbResult<Arc<FunctionMetadata>> {
+        let mut metadata = FunctionMetadata::default();
+        for record in self.scan_function_rows().await? {
+            let Some(name) = record.get("name").and_then(QueryValue::as_str) else {
+                continue;
+            };
+            // Match load_function's first row for duplicate names.
+            metadata
+                .entry(name.to_owned())
+                .or_insert_with(|| function_service(&record));
+        }
+        let snapshot = Arc::new(metadata);
+        self.function_metadata.store(Some(Arc::clone(&snapshot)));
+        Ok(snapshot)
+    }
+
+    async fn function_snapshot(&self) -> DbResult<Arc<FunctionMetadata>> {
+        if let Some(snapshot) = self.function_metadata.load_full() {
+            return Ok(snapshot);
+        }
+        let _guard = self.function_metadata_rebuild.lock().await;
+        // Only boot and writers may read payloads. A failed recovery (or a
+        // panicked writer) is not an authoritative empty catalogue.
+        self.function_metadata
+            .load_full()
+            .ok_or_else(|| DbError::Internal("function catalogue metadata unavailable".into()))
+    }
+
+    async fn publish_function_change(
+        &self,
+        previous: Option<Arc<FunctionMetadata>>,
+        name: &str,
+        record: Option<&QueryValue>,
+    ) -> DbResult<()> {
+        let name_mismatch =
+            record.is_some_and(|row| row.get("name").and_then(QueryValue::as_str) != Some(name));
+        let Some(mut snapshot) = previous.filter(|_| !name_mismatch) else {
+            self.rebuild_function_metadata().await?;
+            return Ok(());
+        };
+        let metadata = Arc::make_mut(&mut snapshot);
+        if let Some(record) = record {
+            metadata.insert(name.to_owned(), function_service(record));
+        } else {
+            metadata.remove(name);
+        }
+        self.function_metadata.store(Some(snapshot));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_function_metadata_for_test(&self) {
+        self.function_metadata.store(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_function_catalogue_reads(&self) {
+        self.function_catalogue_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn function_catalogue_read_count(&self) -> usize {
+        self.function_catalogue_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_function_catalogue_read(&self) {
+        self.function_catalogue_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_function_catalogue_bytes(&self, bytes: usize) {
+        self.function_catalogue_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn function_catalogue_byte_count(&self) -> usize {
+        self.function_catalogue_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn count_function_row(&self, value: &QueryValue) {
+        self.count_function_catalogue_bytes(rmp_serde::to_vec(value).expect("encode row").len());
+    }
+
+    pub(crate) async fn load_function_service(&self, name: &str) -> DbResult<Option<QueryValue>> {
+        #[cfg(test)]
+        self.count_function_catalogue_read();
+        let snapshot = self.function_snapshot().await?;
+        let row = snapshot.get(name);
+        #[cfg(test)]
+        if let Some(value) = row {
+            self.count_function_row(value);
+        }
+        Ok(row.cloned())
+    }
+
+    pub(crate) async fn load_function_services(&self) -> DbResult<Vec<QueryValue>> {
+        #[cfg(test)]
+        self.count_function_catalogue_read();
+        let snapshot = self.function_snapshot().await?;
+        let rows = snapshot.values();
+        #[cfg(test)]
+        let rows = rows.inspect(|value| self.count_function_row(value));
+        Ok(rows.cloned().collect())
+    }
+
     /// Persist a complete function catalogue entry. Replaces any existing
     /// record keyed by `name`, dropping fields omitted from `record`.
     /// Injects `owner`/`group`/`mode` from `meta` into the record.
@@ -21,7 +151,7 @@ impl SystemStore {
     ) -> DbResult<()> {
         let mut rec = record.clone();
         meta.inject_into(&mut rec);
-        self.replace_function_record(name, &rec).await
+        self.mutate_function(name, Some(rec)).await
     }
 
     pub(super) async fn replace_function_record(
@@ -29,7 +159,45 @@ impl SystemStore {
         name: &str,
         record: &QueryValue,
     ) -> DbResult<()> {
+        self.mutate_function(name, Some(record.clone())).await
+    }
+
+    /// Remove a function catalogue entry by name.
+    pub async fn remove_function(&self, name: &str) -> DbResult<()> {
+        self.mutate_function(name, None).await
+    }
+
+    async fn mutate_function(&self, name: &str, record: Option<QueryValue>) -> DbResult<()> {
+        // Cancellation while queued writes nothing. Once admitted, the task
+        // owns serialization through commit, durability and publication.
+        let guard = self.function_metadata_rebuild.clone().lock_owned().await;
         self.catalogue_write_fault_gate()?;
+        let store = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let previous = store.function_metadata.swap(None);
+            let result = match &record {
+                Some(row) => store.persist_function_row(&name, row).await,
+                None => store.delete_function_row(&name).await,
+            };
+            if let Err(write_error) = result {
+                // The durability tail can fail after commit. Never restore
+                // old permissions on the assumption that nothing changed.
+                if let Err(recovery_error) = store.rebuild_function_metadata().await {
+                    log::error!("function metadata recovery failed: {recovery_error}");
+                }
+                return Err(write_error);
+            }
+            store
+                .publish_function_change(previous, &name, record.as_ref())
+                .await
+        })
+        .await
+        .map_err(|error| DbError::Internal(format!("function catalogue writer: {error}")))?
+    }
+
+    async fn persist_function_row(&self, name: &str, record: &QueryValue) -> DbResult<()> {
         let table = self.table(TABLE_FUNCTIONS).await?;
         // First-ever save: no prior row exists (and `name` is un-interned),
         // so the replace's DELETE half is skipped entirely.
@@ -79,13 +247,10 @@ impl SystemStore {
         .await
         .map_err(|e| DbError::Internal(e.to_string()))?;
         self.persist_table_interner(&table, None).await?;
-        self.flush_system_repo_durable(&table).await?;
-        Ok(())
+        self.flush_system_repo_durable(&table).await
     }
 
-    /// Remove a function catalogue entry by name.
-    pub async fn remove_function(&self, name: &str) -> DbResult<()> {
-        self.catalogue_write_fault_gate()?;
+    async fn delete_function_row(&self, name: &str) -> DbResult<()> {
         let table = self.table(TABLE_FUNCTIONS).await?;
         // Never-written catalogue: nothing matches — absent, not an error.
         if table
@@ -107,8 +272,7 @@ impl SystemStore {
         };
         self.delete_via_implicit_tx(&table, &op).await?;
         // Durable DDL — sync_wal + flush via shared helper.
-        self.flush_system_repo_durable(&table).await?;
-        Ok(())
+        self.flush_system_repo_durable(&table).await
     }
 
     /// Load every persisted user record (including `password_hash` —
@@ -128,6 +292,11 @@ impl SystemStore {
 
     /// Load every persisted function catalogue record.
     pub async fn load_functions(&self) -> DbResult<Vec<QueryValue>> {
+        let _guard = self.function_metadata_rebuild.lock().await;
+        self.scan_function_rows().await
+    }
+
+    async fn scan_function_rows(&self) -> DbResult<Vec<QueryValue>> {
         #[cfg(test)]
         self.count_function_catalogue_read();
         let table = self.table(TABLE_FUNCTIONS).await?;
@@ -141,15 +310,20 @@ impl SystemStore {
                 result.corrupt_records.len()
             )));
         }
-        Ok(result
+        let rows = result
             .records
             .into_iter()
-            .map(|r| r.as_value().into_owned())
-            .collect())
+            .map(|r| r.as_value().into_owned());
+        #[cfg(test)]
+        let rows = rows.inspect(|value| self.count_function_row(value));
+        Ok(rows.collect())
     }
 
     /// Load a single function catalogue record by name.
     pub async fn load_function(&self, name: &str) -> DbResult<Option<QueryValue>> {
+        // A cancelled DDL caller may have released its per-name lock
+        // while its owned writer is still committing.
+        let _guard = self.function_metadata_rebuild.lock().await;
         #[cfg(test)]
         self.count_function_catalogue_read();
         let table = self.table(TABLE_FUNCTIONS).await?;
@@ -177,11 +351,16 @@ impl SystemStore {
                 result.corrupt_records.len()
             )));
         }
-        Ok(result
+        let row = result
             .records
             .into_iter()
             .next()
-            .map(|r| r.as_value().into_owned()))
+            .map(|r| r.as_value().into_owned());
+        #[cfg(test)]
+        if let Some(value) = &row {
+            self.count_function_row(value);
+        }
+        Ok(row)
     }
 
     // Groups store (P3 metadata plates)

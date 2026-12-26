@@ -70,6 +70,8 @@ pub(crate) struct TierFaults {
     pub(crate) compile_delay_ms: AtomicU64,
     /// Highest number of compile permits held at once (see the type doc).
     pub(crate) compile_max_active: AtomicUsize,
+    /// Available permits at the first optimized host compile (create or check).
+    pub(crate) host_compile_available: OnceLock<usize>,
 }
 
 #[cfg(test)]
@@ -586,6 +588,13 @@ impl WasmEngine {
         &self.faults
     }
 
+    #[cfg(test)]
+    pub(crate) fn observe_host_compile(&self) {
+        self.faults
+            .host_compile_available
+            .get_or_init(|| self.compile_permits.available_permits());
+    }
+
     /// Permit pool bounding concurrent background upgrade compiles.
     pub(crate) fn upgrade_permits(&self) -> &Arc<Semaphore> {
         &self.upgrade_permits
@@ -620,6 +629,8 @@ impl WasmEngine {
         if self.store.as_ref().is_none_or(|store| !store.is_bound()) {
             note_miss();
         }
+        #[cfg(test)]
+        self.observe_host_compile();
         Module::from_binary(&self.optimized, wasm)
     }
 

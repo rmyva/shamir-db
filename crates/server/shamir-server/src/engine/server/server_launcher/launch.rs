@@ -430,6 +430,11 @@ impl ServerLauncher {
         // the system store, so we skip and just use them.
         // Creating `default` over repositories left without it would take
         // them over: they wait for `doctor`, and the server starts without it.
+        let default_db_phase = std::time::Instant::now();
+        tracing::info!(
+            phase = "default database",
+            "startup phase 'default database' started"
+        );
         let default_held = shamir
             .held_out_repositories()
             .await
@@ -483,6 +488,11 @@ impl ServerLauncher {
                 tracing::info!(?path, "created durable default.main repo");
             }
         }
+        tracing::info!(
+            phase = "default database",
+            elapsed = ?default_db_phase.elapsed(),
+            "startup phase 'default database' complete"
+        );
 
         // Replay the wire-tables registry: re-register every table that a
         // wire client created in a previous boot so its data file is
@@ -659,6 +669,11 @@ impl ServerLauncher {
         //       loop. They share the root `shutdown_token` created at the top
         //       of `launch()` — `shutdown()` cancels it once and every accept
         //       loop observes the cancel on its next `select!` poll.
+        let listeners_phase = std::time::Instant::now();
+        tracing::info!(
+            phase = "listeners",
+            "startup phase 'listeners' started (data ports, then observability)"
+        );
         let listener_env = ListenerEnv {
             config: &config,
             identity: &identity,
@@ -869,6 +884,11 @@ impl ServerLauncher {
                 });
             }
         };
+        tracing::info!(
+            phase = "listeners",
+            elapsed = ?listeners_phase.elapsed(),
+            "startup phase 'listeners' complete (data ports and observability bound)"
+        );
         // 10b. Now that every listener is bound, converge the follower loops
         //      to the declarative `system/subscriptions` catalogue and spawn a
         //      periodic reconcile-tick so a subscription added/paused/dropped

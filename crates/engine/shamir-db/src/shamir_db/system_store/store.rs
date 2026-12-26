@@ -109,8 +109,13 @@ pub struct SystemStore {
     pub(super) group_names: Arc<ArcSwapOption<super::group_names::GroupNames>>,
     // DDL-only rebuild lock; group-catalogue writes are rare.
     pub(super) group_names_rebuild: Arc<tokio::sync::Mutex<()>>,
+    pub(super) function_metadata:
+        Arc<ArcSwapOption<shamir_collections::TFxMap<String, QueryValue>>>,
+    pub(super) function_metadata_rebuild: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
-    function_catalogue_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) function_catalogue_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(super) function_catalogue_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Test-only count of settings-catalogue reads.
     #[cfg(test)]
     pub(super) invocation_settings_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -529,8 +534,12 @@ impl SystemStore {
             group_name_cache_lookups: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             function_catalogue_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            function_catalogue_bytes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             group_names: Arc::new(ArcSwapOption::empty()),
             group_names_rebuild: Arc::new(tokio::sync::Mutex::new(())),
+            function_metadata: Arc::new(ArcSwapOption::empty()),
+            function_metadata_rebuild: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             invocation_settings_reads: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -540,6 +549,7 @@ impl SystemStore {
         };
         store.mint_fixed_system_fields().await?;
         store.rebuild_group_names().await;
+        store.rebuild_function_metadata().await?;
         Ok(store)
     }
 
@@ -570,23 +580,6 @@ impl SystemStore {
     #[cfg(test)]
     pub(crate) fn count_validator_catalogue_read(&self) {
         self.validator_catalogue_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-    #[cfg(test)]
-    pub(crate) fn reset_function_catalogue_reads(&self) {
-        self.function_catalogue_reads
-            .store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn function_catalogue_read_count(&self) -> usize {
-        self.function_catalogue_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn count_function_catalogue_read(&self) {
-        self.function_catalogue_reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 

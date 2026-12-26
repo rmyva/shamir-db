@@ -26,6 +26,19 @@ fn idf_common_term() {
 }
 
 #[test]
+fn idf_is_never_negative() {
+    // Stale stats counter: doc_freq larger than the document count. The raw
+    // formula is negative here; the clamp must return exactly zero so a term
+    // can never lower a document's score.
+    assert_eq!(idf(2, 3), 0.0);
+    assert_eq!(idf(0, u64::MAX), 0.0);
+    assert_eq!(idf(0, 1), 0.0);
+    // df == N stays positive: the clamp must not eat real values.
+    assert!(idf(2, 2) > 0.0, "idf(2,2)={}", idf(2, 2));
+    assert!(idf(1000, 10) > 4.0);
+}
+
+#[test]
 fn term_score_basic() {
     let params = Bm25Params::default();
     let idf_val = idf(1000, 10);

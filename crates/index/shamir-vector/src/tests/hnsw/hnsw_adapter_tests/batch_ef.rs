@@ -91,7 +91,7 @@ async fn upsert_batch_inserts_all_and_search_finds_them() {
                 (*r, d)
             })
             .collect();
-        dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        dists.sort_by(|a, b| a.1.total_cmp(&b.1));
         let gt_top10: TFxSet<RecordId> = dists.iter().take(10).map(|(r, _)| *r).collect();
 
         let hnsw_results = adapter
@@ -427,7 +427,7 @@ async fn ef_search_higher_yields_at_least_as_good_recall() {
             (*r, d)
         })
         .collect();
-    dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    dists.sort_by(|a, b| a.1.total_cmp(&b.1));
     let gt: TFxSet<RecordId> = dists.iter().take(10).map(|(r, _)| *r).collect();
 
     // Low ef → lower recall.

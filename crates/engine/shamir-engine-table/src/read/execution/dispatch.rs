@@ -279,8 +279,7 @@ impl TableManager {
 
         if let Some(t) = tx.filter(|t| t.isolation == shamir_tx::IsolationLevel::Pessimistic) {
             if let Some(fvq) = query.r#where.as_ref().and_then(snapshot_vector_query) {
-                self.lock_vector_candidates(fvq.residual.as_ref(), ctx, t)
-                    .await?;
+                self.lock_vector_candidates(&fvq, ctx, t).await?;
             }
         }
 
@@ -548,7 +547,12 @@ impl TableManager {
                 // Bare index2 planning is committed-only; keep materialisation
                 // committed-only too. The row read may have changed since the
                 // lookup, so the condition is checked on it.
-                let check = self.compile_row_filter_opt(query.r#where.as_ref()).await?;
+                // A bare vector predicate has no row form: the index alone answers it.
+                let per_row = query
+                    .r#where
+                    .as_ref()
+                    .filter(|filter| !matches!(filter, Filter::VectorSimilarity { .. }));
+                let check = self.compile_row_filter_opt(per_row).await?;
                 let enough = page_bound(query);
                 let mut rows = Vec::new();
                 let mut valid = 0;

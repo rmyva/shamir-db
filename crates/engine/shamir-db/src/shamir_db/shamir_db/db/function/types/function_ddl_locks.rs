@@ -44,6 +44,10 @@ impl FunctionDdlLocks {
         let _ = self.acquired_hook.set(hook);
     }
 
+    pub(in crate::shamir_db::shamir_db) fn is_active(&self, name: &str) -> bool {
+        self.entries.contains_sync(name)
+    }
+
     #[cfg(test)]
     pub(in crate::shamir_db::shamir_db) fn is_empty(&self) -> bool {
         self.entries.is_empty()

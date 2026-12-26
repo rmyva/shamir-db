@@ -128,6 +128,10 @@ impl Tokenizer for WhitespaceTokenizer {
 }
 
 /// Split on non-alphanumeric boundaries (unicode-aware), lowercase.
+///
+/// A combining acute accent (U+0301, the stress mark written inside a word in
+/// decomposed form, e.g. "é" as "e" + U+0301) is kept inside the word when it
+/// follows a letter; it is still skipped when it has no word to attach to.
 #[derive(Clone)]
 pub struct UnicodeTokenizer;
 
@@ -136,7 +140,7 @@ impl Tokenizer for UnicodeTokenizer {
         let mut tokens = Vec::new();
         let mut start = None;
         for (i, ch) in text.char_indices() {
-            if ch.is_alphanumeric() {
+            if ch.is_alphanumeric() || (ch == '\u{0301}' && start.is_some()) {
                 if start.is_none() {
                     start = Some(i);
                 }

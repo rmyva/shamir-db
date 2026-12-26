@@ -706,7 +706,7 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
         assert_eq!(TransactionAbortReason::from(code), reason);
         assert_eq!(reason.fault(), WireFault::code(code));
     }
-    assert_eq!(TransactionAbortReason::from_number(112), None);
+    assert_eq!(TransactionAbortReason::from_number(113), None);
     assert_eq!(TransactionAbortReason::from_number(u64::MAX), None);
 }
 

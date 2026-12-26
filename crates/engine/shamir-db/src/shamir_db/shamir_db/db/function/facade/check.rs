@@ -2,8 +2,7 @@ use crate::access::{Action, Actor, ResourcePath};
 use crate::shamir_db::shamir_db::{FunctionSource, ShamirDb};
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
-    check_module, check_shamir_source, AdmissionPolicy, CompileOptions, ModuleReport, ShamirStage,
-    TierMode, WasmLimits,
+    check_module, AdmissionPolicy, CompileOptions, ModuleReport, ShamirStage, TierMode, WasmLimits,
 };
 use shamir_types::core::own_frame::on_heap;
 
@@ -39,11 +38,17 @@ impl ShamirDb {
                     stage: ShamirStage::Procedures,
                     ..CompileOptions::default()
                 };
+                // The snapshot is taken under the already-held gate permit,
+                // so the signatures and the compile that uses them share one
+                // permit slot. The gate bounds concurrency; it does not make
+                // the snapshot exclusive over catalogue writes.
+                let permit = on_heap(|| self.wasm_engine.clone().acquire_compile_permit())
+                    .await
+                    .map_err(|e| DbError::Function(e.to_string()))?;
                 options.callable_catalog =
                     on_heap(|| self.callable_catalog_snapshot(&actor, src)).await?;
                 on_heap(|| {
-                    check_shamir_source(
-                        self.wasm_engine.clone(),
+                    permit.check_shamir_source(
                         src.to_string(),
                         options,
                         WasmLimits::default(),

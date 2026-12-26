@@ -29,6 +29,8 @@ host — use it directly or trim it):
 
 Base Argon2 matrix memory estimate before implementation overhead: `argon2_concurrent_max × kdf_defaults.memory_kb` KiB. Reserve additional memory for implementation overhead, other process memory, admitted tasks waiting for permits (including passwords and task state), waiter thread stacks, bootstrap and bootstrap-token rotation, follower outbound SCRAM, and SQL `argon2id`. The estimates vary with configured KDF parameters and are not an exact process-memory ceiling.
 
+If `argon2_concurrent_max` is omitted, the server now uses 6; explicit values are unchanged. At the base profile's `memory_kb: 131072`, six concurrent user-creation KDFs need **6 × 128 MiB = 768 MiB** for their matrices, versus `MemoryMax=4G` in `shamir-db.service`. This does not guarantee that total RSS fits the unit. Size explicit profiles and the service limit together.
+
 ## Quick start (systemd)
 
 ```bash
