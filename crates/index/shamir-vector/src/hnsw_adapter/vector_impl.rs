@@ -9,6 +9,15 @@ use scc::hash_map::Entry::{Occupied, Vacant};
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::Ordering;
 
+/// Quantized brute-force threshold: 2×[`FIT_THRESHOLD`] (512). The u8
+/// graph is built at [`FIT_THRESHOLD`] (256); at that scale hnsw_rs's
+/// nondeterministic layer assignment can produce unreachable nodes.
+/// Brute-force over 512 dim-24 codes is ~100 µs and guarantees 100%
+/// recall. Beyond 512 the graph is large enough for reliable
+/// connectivity. Hoisted to module scope (#2637) so the shared routed
+/// decision below can consult it.
+const QUANT_BRUTE_FORCE_MAX: usize = FIT_THRESHOLD * 2;
+
 #[async_trait]
 impl VectorAdapter for HnswAdapter {
     async fn upsert(&self, rid: RecordId, vec: &[f32]) -> Result<(), VectorError> {
@@ -538,156 +547,138 @@ impl VectorAdapter for HnswAdapter {
         };
 
         // Small index → EXACT brute-force (deterministic, correct); large
-        // index → approximate HNSW graph. See [`BRUTE_FORCE_MAX`].
-        // Quantized brute-force threshold: 2×FIT_THRESHOLD (512). The u8
-        // graph is built at FIT_THRESHOLD (256); at that scale hnsw_rs's
-        // nondeterministic layer assignment can produce unreachable nodes.
-        // Brute-force over 512 dim-24 codes is ~100 µs and guarantees 100%
-        // recall. Beyond 512 the graph is large enough for reliable
-        // connectivity.
-        const QUANT_BRUTE_FORCE_MAX: usize = FIT_THRESHOLD * 2;
-        let mut results: Vec<(RecordId, f32)> =
-            if self.quantized_active() && self.len() <= QUANT_BRUTE_FORCE_MAX {
-                // V5.2 (#411) — small quantized index: exact brute-force scan
-                // over dequantized vectors (same as unquantized brute-force but
-                // reading from vectors_u8 via the quantizer). Guarantees 100%
-                // recall on small indexes where the HNSW graph may have poor
-                // connectivity due to hnsw_rs's nondeterministic layer assignment.
-                //
-                // #424 (Б-4) — body extracted to [`search_quantized_bruteforce`]
-                // so the transient-None retry path in the f32-graph branch below
-                // can re-run the EXACT same logic instead of returning empty.
-                self.search_quantized_bruteforce(query, k).await?
-            } else if self.quantized_active() {
-                // V5.2 (#411) — post-fit quantized search: traversal on the u8
-                // graph (cheap integer distance) with overscan `16k+64`, then
-                // dequant-rescore each candidate with the EXACT f32 distance to
-                // the original (unquantized) query.
-                //
-                // #424 (Б-4) — body extracted to [`search_quantized_graph`] so
-                // the transient-None retry path in the f32-graph branch below
-                // can re-run the EXACT same logic instead of returning empty.
-                self.search_quantized_graph(query, k, ef).await?
-            } else if self.len() <= BRUTE_FORCE_MAX {
-                let dist = ShamirDist {
-                    metric: self.metric,
-                };
-                // Score while borrowing each vector; release the vectors map guard
-                // before consulting deleted or rid_map to avoid nested map locks.
-                let mut scores: Vec<(usize, f32)> = Vec::with_capacity(128);
-                self.state.vectors.iter_sync(|i, v| {
-                    scores.push((*i, dist.eval(query, v)));
-                    true
-                });
-                let mut out: Vec<(RecordId, f32)> = Vec::with_capacity(scores.len());
-                for (internal, score) in scores {
-                    // DEADLOCK FIX (#589 class, commit `7a4abf62`):
-                    // `contains_sync`, NOT `contains_async` — `deleted` is
-                    // mutated via `insert_sync` and scanned via `iter_sync`
-                    // on the SAME worker threads.
-                    if self.state.deleted.contains_sync(&internal) {
-                        continue;
-                    }
-                    // DEADLOCK FIX (same class as #589, commit `7a4abf62`; H3
-                    // commit `dcfaf825`): `read_sync`, NOT `read_async` —
-                    // `rid_map` is scanned via `iter_sync` in `for_each_rid_map`
-                    // (snapshot serialisation) on the SAME worker threads.
-                    if let Some(rid) = self.state.rid_map.read_sync(&internal, |_, r| *r) {
-                        out.push((rid, score));
-                    }
-                }
-                out
-            } else {
-                // Search committed f32 graph (approximate). Reached ONLY when
-                // `!quantized_active()` AND `len() > BRUTE_FORCE_MAX` — in that
-                // state the f32 graph is always present... UNLESS a concurrent
-                // fit transition raced between this function's `quantized_active()`
-                // gate (above) and the `hnsw.load_full()` below.
-                //
-                // #424 (Б-4) — transient-None race window. The sequence:
-                //   1. THIS request read `quantized_active() == false` (pre-flip)
-                //      in the `if/else if` chain above, so it landed here on the
-                //      f32 path.
-                //   2. A concurrent fitter ran `try_fit_and_rebuild`: it set
-                //      `is_fitted = true` (Release) and then `hnsw.store(None)`
-                //      (Release) to drop the f32 graph (#418 memory win).
-                //   3. THIS request's `hnsw.load_full()` now returns `None`.
-                //
-                // The old code called this "invariant violation, unreachable" and
-                // returned `Ok(vec![])` — but the window is REAL (the gate and the
-                // load are two independent atomic reads with no lock between them).
-                // A request that hits it silently got an empty result instead of a
-                // correct answer through the now-live u8 graph.
-                //
-                // Fix: on `None`, RE-CHECK `quantized_active()`. If it is now
-                // `true`, the flip happened in the window — route through the u8
-                // path (same helper the main quantized branch uses). If it is
-                // STILL `false`, the f32 graph is genuinely absent on a
-                // non-quantized adapter — a true invariant violation (unquantized
-                // adapters never drop the f32 graph; quantized adapters only drop
-                // it post-flip, which IS `quantized_active()`) — defensive empty.
-                //
-                // #424 (Б-4) — test hook: pause HERE (after the
-                // `quantized_active() == false` gate, before `load_full()`)
-                // so a deterministic test can trigger a fit transition that
-                // drops the f32 graph while this request is paused. Compiles
-                // away in release builds.
-                #[cfg(test)]
-                if let Some(gate) = TEST_SEARCH_F32_GATE.load_full() {
-                    // Signal the test that this request has reached the
-                    // f32-gate (past the `quantized_active() == false`
-                    // check, now paused before `load_full()`).
-                    gate.arrived
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
-                    // `notified()` is cancellation-safe: if the test has
-                    // already called `notify_one` before we get here, the
-                    // permit is stored and `notified()` resolves immediately.
-                    gate.notify.notified().await;
-                }
-                let hnsw = match self.state.hnsw.load_full() {
-                    Some(h) => h,
-                    None => {
-                        // #424 (Б-4) — transient flip during this request. Re-check
-                        // and route through the now-correct u8 path.
-                        if self.quantized_active() {
-                            if self.len() <= QUANT_BRUTE_FORCE_MAX {
-                                return self.search_quantized_bruteforce(query, k).await;
-                            } else {
-                                return self.search_quantized_graph(query, k, ef).await;
-                            }
-                        }
-                        // Genuinely unreachable: a non-quantized adapter (or a
-                        // pre-flip quantized adapter) has no reason for the f32
-                        // graph to be absent. Defensive empty on a read path —
-                        // never panic.
-                        return Ok(vec![]);
-                    }
-                };
-                let overscan = (k as usize) * 2 + 10;
-                let query_owned = query.to_vec();
-                let neighbors =
-                    tokio::task::spawn_blocking(move || hnsw.search(&query_owned, overscan, ef))
-                        .await
-                        .map_err(|e| VectorError::Internal(e.to_string()))?;
-
-                let mut out: Vec<(RecordId, f32)> = Vec::with_capacity(k as usize + 16);
-                for n in neighbors {
-                    // DEADLOCK FIX (#589 class, commit `7a4abf62`):
-                    // `contains_sync`, NOT `contains_async` — same
-                    // `deleted` map hazard as the bruteforce branch above.
-                    if self.state.deleted.contains_sync(&n.d_id) {
-                        continue;
-                    }
-                    // DEADLOCK FIX (same class as #589, commit `7a4abf62`; H3
-                    // commit `dcfaf825`): `read_sync`, NOT `read_async` —
-                    // `rid_map` is scanned via `iter_sync` in `for_each_rid_map`
-                    // (snapshot serialisation) on the SAME worker threads.
-                    if let Some(rid) = self.state.rid_map.read_sync(&n.d_id, |_, v| *v) {
-                        out.push((rid, n.distance));
-                    }
-                }
-                out
+        // index → approximate HNSW graph. See [`BRUTE_FORCE_MAX`] and
+        // [`QUANT_BRUTE_FORCE_MAX`].
+        let mut results: Vec<(RecordId, f32)> = if self.quantized_active() {
+            // #2637 — one decision point (`search_quantized_routed`) for the
+            // quantized dispatch: during the SQ8 fit-transition window the u8
+            // graph/index is incomplete, so the small (≤ 512) and large (> 512)
+            // paths would silently under-return; the routed helper scores the
+            // live RIDs exactly instead. The transient-None retry below calls
+            // the SAME helper. A VALUE (no early return) keeps the staged
+            // merge below running on every quantized route.
+            self.search_quantized_routed(query, k, ef).await?
+        } else if self.len() <= BRUTE_FORCE_MAX {
+            let dist = ShamirDist {
+                metric: self.metric,
             };
+            // Score while borrowing each vector; release the vectors map guard
+            // before consulting deleted or rid_map to avoid nested map locks.
+            let mut scores: Vec<(usize, f32)> = Vec::with_capacity(128);
+            self.state.vectors.iter_sync(|i, v| {
+                scores.push((*i, dist.eval(query, v)));
+                true
+            });
+            let mut out: Vec<(RecordId, f32)> = Vec::with_capacity(scores.len());
+            for (internal, score) in scores {
+                // DEADLOCK FIX (#589 class, commit `7a4abf62`):
+                // `contains_sync`, NOT `contains_async` — `deleted` is
+                // mutated via `insert_sync` and scanned via `iter_sync`
+                // on the SAME worker threads.
+                if self.state.deleted.contains_sync(&internal) {
+                    continue;
+                }
+                // DEADLOCK FIX (same class as #589, commit `7a4abf62`; H3
+                // commit `dcfaf825`): `read_sync`, NOT `read_async` —
+                // `rid_map` is scanned via `iter_sync` in `for_each_rid_map`
+                // (snapshot serialisation) on the SAME worker threads.
+                if let Some(rid) = self.state.rid_map.read_sync(&internal, |_, r| *r) {
+                    out.push((rid, score));
+                }
+            }
+            out
+        } else {
+            // Search committed f32 graph (approximate). Reached ONLY when
+            // `!quantized_active()` AND `len() > BRUTE_FORCE_MAX` — in that
+            // state the f32 graph is always present... UNLESS a concurrent
+            // fit transition raced between this function's `quantized_active()`
+            // gate (above) and the `hnsw.load_full()` below.
+            //
+            // #424 (Б-4) — transient-None race window. The sequence:
+            //   1. THIS request read `quantized_active() == false` (pre-flip)
+            //      in the `if/else if` chain above, so it landed here on the
+            //      f32 path.
+            //   2. A concurrent fitter ran `try_fit_and_rebuild`: it set
+            //      `is_fitted = true` (Release) and then `hnsw.store(None)`
+            //      (Release) to drop the f32 graph (#418 memory win).
+            //   3. THIS request's `hnsw.load_full()` now returns `None`.
+            //
+            // The old code called this "invariant violation, unreachable" and
+            // returned `Ok(vec![])` — but the window is REAL (the gate and the
+            // load are two independent atomic reads with no lock between them).
+            // A request that hits it silently got an empty result instead of a
+            // correct answer through the now-live u8 graph.
+            //
+            // Fix: on `None`, RE-CHECK `quantized_active()`. If it is now
+            // `true`, the flip happened in the window — route through the u8
+            // path (same helper the main quantized branch uses). If it is
+            // STILL `false`, the f32 graph is genuinely absent on a
+            // non-quantized adapter — a true invariant violation (unquantized
+            // adapters never drop the f32 graph; quantized adapters only drop
+            // it post-flip, which IS `quantized_active()`) — defensive empty.
+            //
+            // #424 (Б-4) — test hook: pause HERE (after the
+            // `quantized_active() == false` gate, before `load_full()`)
+            // so a deterministic test can trigger a fit transition that
+            // drops the f32 graph while this request is paused. Compiles
+            // away in release builds.
+            #[cfg(test)]
+            if let Some(gate) = TEST_SEARCH_F32_GATE.load_full() {
+                // Signal the test that this request has reached the
+                // f32-gate (past the `quantized_active() == false`
+                // check, now paused before `load_full()`).
+                gate.arrived
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                // `notified()` is cancellation-safe: if the test has
+                // already called `notify_one` before we get here, the
+                // permit is stored and `notified()` resolves immediately.
+                gate.notify.notified().await;
+            }
+            match self.state.hnsw.load_full() {
+                Some(hnsw) => {
+                    let overscan = (k as usize) * 2 + 10;
+                    let query_owned = query.to_vec();
+                    let neighbors = tokio::task::spawn_blocking(move || {
+                        hnsw.search(&query_owned, overscan, ef)
+                    })
+                    .await
+                    .map_err(|e| VectorError::Internal(e.to_string()))?;
+
+                    let mut out: Vec<(RecordId, f32)> = Vec::with_capacity(k as usize + 16);
+                    for n in neighbors {
+                        // DEADLOCK FIX (#589 class, commit `7a4abf62`):
+                        // `contains_sync`, NOT `contains_async` — same
+                        // `deleted` map hazard as the bruteforce branch above.
+                        if self.state.deleted.contains_sync(&n.d_id) {
+                            continue;
+                        }
+                        // DEADLOCK FIX (same class as #589, commit `7a4abf62`; H3
+                        // commit `dcfaf825`): `read_sync`, NOT `read_async` —
+                        // `rid_map` is scanned via `iter_sync` in `for_each_rid_map`
+                        // (snapshot serialisation) on the SAME worker threads.
+                        if let Some(rid) = self.state.rid_map.read_sync(&n.d_id, |_, v| *v) {
+                            out.push((rid, n.distance));
+                        }
+                    }
+                    out
+                }
+                None => {
+                    // #424 (Б-4) / #2637 — transient flip: the re-check
+                    // uses the SAME routed decision as the main dispatch
+                    // and yields a VALUE so the staged merge below also
+                    // runs on the retry (it previously returned early).
+                    if self.quantized_active() {
+                        self.search_quantized_routed(query, k, ef).await?
+                    } else {
+                        // Genuinely unreachable: a non-quantized adapter
+                        // (or a pre-flip quantized adapter) has no reason
+                        // for the f32 graph to be absent. Defensive empty
+                        // on a read path — never panic.
+                        Vec::new()
+                    }
+                }
+            }
+        };
 
         // Merge the caller's own un-committed staged vectors (in-tx search)
         // via a brute-force scan — they are not in the committed graph.
@@ -739,5 +730,39 @@ impl VectorAdapter for HnswAdapter {
     /// the concrete type for `dump_snapshot_with_gen`.
     fn as_hnsw_adapter(&self) -> Option<&HnswAdapter> {
         Some(self)
+    }
+}
+
+impl HnswAdapter {
+    /// #2637 — the single decision point for the
+    /// committed quantized portion of [`VectorAdapter::search`] and of its
+    /// transient-None retry:
+    ///
+    /// 1. SQ8 fit-transition window ([`Self::sq8_transition_active`]) →
+    ///    exact pre-filter scoring over the live RIDs
+    ///    ([`Self::search_transition_prefilter`]); the small exact
+    ///    brute-force and the large u8-graph paths both consult an
+    ///    incomplete u8 graph/index there and would silently drop rows.
+    /// 2. Otherwise small (`len <= QUANT_BRUTE_FORCE_MAX`) → exact
+    ///    brute-force over dequantized codes (`search_quantized_bruteforce`).
+    /// 3. Otherwise large → u8-graph traversal + f32 rescore
+    ///    (`search_quantized_graph`).
+    ///
+    /// `k` is already clamped; `ef` is the already-clamped ef floor used
+    /// only by the graph route.
+    pub(super) async fn search_quantized_routed(
+        &self,
+        query: &[f32],
+        k: u32,
+        ef: usize,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        if self.sq8_transition_active() {
+            return self.search_transition_prefilter(query, k).await;
+        }
+        if self.len() <= QUANT_BRUTE_FORCE_MAX {
+            self.search_quantized_bruteforce(query, k).await
+        } else {
+            self.search_quantized_graph(query, k, ef).await
+        }
     }
 }

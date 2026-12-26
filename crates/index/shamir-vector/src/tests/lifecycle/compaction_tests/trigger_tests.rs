@@ -381,6 +381,61 @@ async fn all_deleted_compaction_keeps_manifest_and_replays_deletes() {
     }
 }
 
+/// While the snapshot task owns the reservation, the compaction trigger
+/// fails its CAS and only loses the flag; the retry then compacts.
+#[tokio::test]
+async fn snapshot_first_rejects_compaction_then_retries() {
+    const ID: u32 = CHURN_ID_BASE + 13;
+    let (backend, info) = churn_backend(ID, None);
+    churn(&backend, 12, 9).await;
+    // Compaction vetoed: live 3 < min_live 100. Snapshot threshold 0: fires.
+    backend.set_compaction_thresholds_for_test(0.5, 100);
+    backend.set_snapshot_threshold_for_test(0);
+    backend.trigger_snapshot_check(&info);
+    assert!(
+        backend.snapshot_in_flight_for_test(),
+        "snapshot owns the reservation"
+    );
+    assert!(
+        !backend.compaction_in_flight_for_test(),
+        "compaction vetoed by min_live"
+    );
+    // Compaction eligible again, but the snapshot holds the reservation.
+    backend.set_compaction_thresholds_for_test(0.5, 8);
+    backend.trigger_compaction_check(&info);
+    assert!(
+        backend.snapshot_in_flight_for_test(),
+        "snapshot keeps the reservation"
+    );
+    assert!(
+        !backend.compaction_in_flight_for_test(),
+        "compaction lost the CAS"
+    );
+    let snapshot_done = tokio::time::timeout(COMPACTION_HANG, async {
+        while backend.snapshot_in_flight_for_test() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(snapshot_done.is_ok(), "snapshot task hung");
+    let keyspace = format!("__vec_snap__{ID}");
+    snapshot::read_manifest(&info, &keyspace)
+        .await
+        .expect("snapshot manifest missing after the snapshot task");
+
+    // Retry: direct trigger after the snapshot cleared the flag.
+    backend.trigger_compaction_check(&info);
+    assert!(backend.compaction_in_flight_for_test(), "retry fires");
+    wait_compaction_done(&backend).await;
+    let adapter = backend.adapter_arc();
+    let hnsw = adapter.as_hnsw_adapter().unwrap();
+    assert_eq!(
+        hnsw.hnsw_load().unwrap().get_nb_point(),
+        3,
+        "compacted graph physically holds only the survivors"
+    );
+}
+
 /// Pre-first-poll guard regression: dropping the runtime before the spawned
 /// compaction task is ever polled must still clear both reservation flags —
 /// the guards are built before the spawn, so runtime shutdown runs their

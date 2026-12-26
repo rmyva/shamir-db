@@ -16,6 +16,23 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Vector index: replacements survive a restart
+- Fixed: when one transaction replaced a vector (deleted and re-added the
+  same row id), the durable delta log recorded the upsert before the
+  delete — the opposite of the order the live index applies. After a
+  restart that replayed the log, the row's replacement vector was deleted
+  and the row disappeared from vector search results. The delta log now
+  records explicit deletes first and admitted upserts last, matching the
+  live promotion order; a replay restores the replacement exactly.
+
+### Vector search during the SQ8 quantization transition
+- Fixed: the plain post-filter vector search over a quantized index
+  silently dropped rows with codes not yet transferred while a fit was
+  settling (on small indexes); the graph path additionally dropped rows
+  whose graph node was not built yet, at any `k`, and a mid-request retry
+  lost the transaction's staged vectors. Rows in the transition window are
+  now scored exactly, and staged rows merge on every route.
+
 ### Server resource limits
 - Repository and process dictionary alerts now fire on the first evaluation
   showing at least 80% of either the name or byte quota. New repository gauges

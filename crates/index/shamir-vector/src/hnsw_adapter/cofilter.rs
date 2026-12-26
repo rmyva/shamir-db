@@ -2,7 +2,7 @@ use super::adapter::HnswAdapter;
 use super::config::{ShamirDist, MAX_EF_SEARCH, MAX_TOPK};
 #[cfg(test)]
 use super::search::TEST_SEARCH_F32_GATE;
-use crate::adapter::VectorError;
+use crate::adapter::{VectorAdapter, VectorError};
 use crate::quantized_dist::RescoreCtx;
 use hnsw_rs::anndists::dist::distances::Distance;
 use shamir_types::types::common::THasher;
@@ -317,12 +317,35 @@ impl HnswAdapter {
     /// dropped yet. In this window a pre-flip internal may have NO u8 code
     /// (still unclaimed from `vectors`) and/or NO u8 graph node (code
     /// claimed but its insert still pending in the fitter's batch), so
-    /// graph-based co-filter under-returns. The caller must score the
-    /// candidate RIDs exactly instead.
-    fn sq8_cofilter_transition(&self) -> bool {
+    /// graph-based search under-returns. The caller must score rows
+    /// exactly instead.
+    ///
+    /// #2637: the predicate moved into this
+    /// `pub(super)` helper so the ordinary post-filter `search` route
+    /// (`vector_impl.rs`) shares the SAME decision as the co-filter path;
+    /// the previous private `sq8_cofilter_transition` is gone rather than
+    /// widened.
+    pub(super) fn sq8_transition_active(&self) -> bool {
         self.quantized_active()
             && (self.state.fit_in_flight.load(Ordering::Acquire)
                 || self.state.hnsw.load_full().is_some())
+    }
+
+    /// #2637 — exact scoring for the ORDINARY
+    /// post-filter `search` route during the SQ8 fit-transition window.
+    /// The engine post-filter path has no candidate allow-set, so the live
+    /// RIDs are enumerated once via [`VectorAdapter::live_ids`] and handed
+    /// to the same exact pre-filter scorer the co-filter transition path
+    /// uses ([`Self::search_prefilter`]): a missing u8 code is caught by
+    /// the scorer's f32 fallback, and a code resident without a graph node
+    /// is scored without consulting the graph at all.
+    pub(super) async fn search_transition_prefilter(
+        &self,
+        query: &[f32],
+        k: u32,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        let live = VectorAdapter::live_ids(self).unwrap_or_default();
+        self.search_prefilter(query, k, &live).await
     }
 
     /// #2637 — exact co-filter during the SQ8 fit-transition window: score
@@ -405,7 +428,7 @@ impl HnswAdapter {
             // incomplete (pre-flip internals may lack a code or a graph
             // node); the graph path would silently drop them. Score the
             // distinct candidate RIDs exactly instead.
-            if self.sq8_cofilter_transition() {
+            if self.sq8_transition_active() {
                 return self
                     .search_cofilter_exact_transition(query, k, &allow_set)
                     .await;
@@ -454,7 +477,7 @@ impl HnswAdapter {
                     // #2637 — the flip may still be mid-catch-up (same
                     // transition window as the dispatch above); use the
                     // exact pre-filter there too.
-                    if self.sq8_cofilter_transition() {
+                    if self.sq8_transition_active() {
                         return self
                             .search_cofilter_exact_transition(query, k, &allow_set)
                             .await;

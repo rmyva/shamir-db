@@ -573,3 +573,211 @@ async fn concurrent_upsert_across_fit_no_f32_graph_absent_error_body() {
          guarantee the f32 graph stays until every pre-flip internal has landed."
     );
 }
+
+// =========================================================================
+// #2637 — ordinary post-filter `search` during the SQ8 fit-transition
+// window. The u8 graph/index is incomplete there: a pre-flip internal may
+// have NO u8 code (the f32 row is still resident) and/or NO u8 graph node
+// (code claimed, fitter's batch insert pending). Both the small exact
+// brute-force route (len <= 512, scans ONLY vectors_u8) and the large u8
+// graph route (len > 512) silently drop such rows. The fix routes `search`
+// through one shared decision (`search_quantized_routed`): during the
+// transition it scores every live RID exactly via the pre-filter scorer,
+// on BOTH scales AND on the transient-None retry; staged merging and the
+// sort/truncate tail run unchanged.
+//
+// Deterministic recreation of the window on a FULLY SETTLED adapter:
+// `test_simulate_catchup_window` (code removed + f32 row re-inserted =
+// the missing-code hole) and `test_publish_pending_graph_node` (code
+// resident, graph node absent = the pending-node hole), with the
+// `fit_in_flight` flag raised via the RAII seam. The live count AT SEARCH
+// TIME sits exactly on the boundary: `clustered(n + 1, ...)` real live
+// vectors minus the deletion edge leave `len() == n`, n = 512 (last
+// brute-force row) or 513 (first graph row). The pending row is synthetic
+// and does NOT increment `next_id`. k = 520 covers every live
+// row, so the route must return ALL of them exactly.
+// =========================================================================
+
+#[test]
+fn search_transition_exact_route_on_both_scales() {
+    run_graph_test(
+        "search_transition_exact_route_on_both_scales",
+        search_transition_exact_route_on_both_scales_body(),
+    );
+}
+
+async fn search_transition_exact_route_on_both_scales_body() {
+    let dim = 8u32;
+    // Boundary on the live count AT SEARCH TIME: n + 1 real live vectors,
+    // minus the deleted one → len() == n, n = 512 (small exact route) or
+    // 513 (first u8-graph route). One loop, same contract for both.
+    for &n in &[512usize, 513usize] {
+        let adapter = Arc::new(HnswAdapter::new_with_quantization(
+            dim,
+            VectorMetric::L2,
+            HnswConfig {
+                max_elements: 10_000,
+                m: 16,
+                max_layer: 16,
+                ef_construction: 200,
+                ef_search: 64,
+            },
+            Some(VectorQuantization::Sq8),
+        ));
+
+        let data = clustered(n + 1, dim as usize, 12, 0.2, 0x2637_5EED + n as u64);
+        let items: Vec<(RecordId, Vec<f32>)> = data
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (rid(i as u64), v.clone()))
+            .collect();
+        adapter.upsert_batch(&items).await.unwrap();
+        crate::hnsw_adapter::await_fitted(&adapter).await;
+        assert!(adapter.is_quantized(), "n={n}: adapter did not fit");
+        assert_eq!(
+            adapter.len(),
+            n + 1,
+            "n={n}: test setup requires {} REAL live vectors",
+            n + 1
+        );
+
+        // Deletion edge: a tombstoned rid must never surface, on any route.
+        // The live count lands EXACTLY on the route boundary.
+        adapter.delete(rid(3)).await.unwrap();
+        assert_eq!(adapter.len(), n, "n={n}: deletion must drop live count");
+
+        // Hole class 1 — missing code: rid(7)'s u8 code is gone, its f32
+        // row is resident. Pre-fix: the small route scans only vectors_u8
+        // (row dropped); the large route reaches its graph node but the
+        // rescore finds no code (row dropped).
+        let target_rid = rid(7);
+        let target_internal = {
+            let mut found: Option<usize> = None;
+            adapter.for_each_rid_to_internal(|r, internal| {
+                if r == target_rid {
+                    found = Some(internal);
+                }
+            });
+            found.expect("rid(7) must resolve to an internal id")
+        };
+        adapter.test_simulate_catchup_window(target_internal, data[7].clone());
+        assert!(
+            !adapter.test_vectors_u8_contains(target_internal),
+            "n={n}: test setup: the u8 code must be absent"
+        );
+
+        // Hole class 2 — pending node: an EXTRA internal with a resident
+        // code and rid mapping but NO u8 graph node. Synthetic: `next_id`
+        // is NOT bumped, so `len()` stays n. Pre-fix the large route
+        // drops the row (its node is unreachable); the small route would
+        // return it — exactly the scale asymmetry the shared route
+        // removes.
+        let pending_internal = 10_000usize;
+        let pending_rid = rid(9000);
+        let pending_vec: Vec<f32> = (0..dim).map(|j| 9.0 + j as f32).collect();
+        let codes = adapter
+            .quantizer()
+            .expect("n={n}: quantizer live")
+            .quantize(&pending_vec);
+        adapter.test_publish_pending_graph_node(pending_internal, pending_rid, codes);
+
+        // The transition window: raise the fit flag (RAII clears it).
+        let _fit_flag = adapter.test_force_fit_in_flight();
+
+        // k = 0 edge: empty on every route.
+        let res = adapter
+            .search(&data[7], 0, SearchOpts::default(), None)
+            .await
+            .unwrap();
+        assert!(res.is_empty(), "n={n}: k = 0 must yield an empty result");
+
+        // k = 520 covers every live row: the exact route must return ALL
+        // of them — n real live + 1 pending — with the missing-code row
+        // scored EXACTLY (f32 distance 0.0 to itself) first.
+        let opts = SearchOpts {
+            ef_search: Some(128),
+            oversample: None,
+        };
+        let res = adapter
+            .search(&data[7], 520, opts, None)
+            .await
+            .expect("search in transition");
+        assert_eq!(
+            res.len(),
+            n + 1,
+            "n={n}: exact transition route must return every live row \
+             (missing-code + pending-node holes closed), got {}",
+            res.len()
+        );
+        assert_eq!(
+            res[0],
+            (target_rid, 0.0),
+            "n={n}: the missing-code row must rank first with the true f32 \
+             distance 0.0 (pre-fix the u8-only routes dropped it)"
+        );
+        assert!(
+            res.iter().any(|(r, _)| *r == pending_rid),
+            "n={n}: a code resident without a graph node must be scored"
+        );
+        assert!(
+            !res.iter().any(|(r, _)| *r == rid(3)),
+            "n={n}: tombstoned rid(3) surfaced in transition results"
+        );
+        let mut seen = shamir_collections::TFxSet::<RecordId>::with_hasher(
+            shamir_types::types::common::THasher::default(),
+        );
+        for (r, _) in &res {
+            assert!(seen.insert(*r), "n={n}: duplicate rid {r:?} in results");
+        }
+        for w in res.windows(2) {
+            assert!(w[0].1 <= w[1].1, "n={n}: results must stay sorted");
+        }
+
+        // Staged edge: the caller's un-committed staged vectors merge with
+        // the committed transition results (read-your-own-writes), and the
+        // final sort/truncate keeps the staged self-hit at distance 0.0.
+        let staged = vec![(rid(7777), data[7].clone())];
+        let res2 = adapter
+            .search(&data[7], 520, opts, Some(&staged))
+            .await
+            .expect("staged search in transition");
+        assert_eq!(
+            res2.len(),
+            n + 2,
+            "n={n}: staged rows must join the committed results"
+        );
+        assert!(
+            res2.contains(&(rid(7777), 0.0)),
+            "n={n}: the staged self-hit must be scored exactly"
+        );
+        assert_eq!(res2[0].1, 0.0, "n={n}: a zero-distance row must lead");
+
+        // Settled control: drop the flag — the window closes, the route
+        // boundary decides the scale. k = 520 covers every live row on the
+        // small route (n = 512 ≤ QUANT_BRUTE_FORCE_MAX): the synthetic
+        // pending row's code IS resident in vectors_u8, so it surfaces.
+        // On the graph route (n = 513) its missing node keeps it out. The
+        // missing-code row has NO code on either route, so it never
+        // surfaces once the exact transition route is gone.
+        drop(_fit_flag);
+        let res3 = adapter
+            .search(&data[0], 520, opts, None)
+            .await
+            .expect("settled search");
+        assert_eq!(
+            res3.iter().any(|(r, _)| *r == pending_rid),
+            n == 512,
+            "n={n}: settled route must surface the pending row iff the \
+             small exact route runs (n == 512)"
+        );
+        assert!(
+            !res3.iter().any(|(r, _)| *r == target_rid),
+            "n={n}: settled route must not return a row with no u8 code"
+        );
+        assert!(!res3.is_empty(), "n={n}: settled route returned empty");
+        assert!(
+            !res3.iter().any(|(r, _)| *r == rid(3)),
+            "n={n}: tombstoned rid(3) surfaced in settled results"
+        );
+    }
+}

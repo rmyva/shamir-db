@@ -703,8 +703,8 @@ impl HnswAdapter {
     // ------------------------------------------------------------------
 
     /// Post-fit quantized search on a SMALL index (exact brute-force over
-    /// dequantized u8 codes). Mirrors the `quantized_active() && len <=
-    /// QUANT_BRUTE_FORCE_MAX` branch of [`Self::search`].
+    /// dequantized u8 codes). The small route of the shared decision point
+    /// `search_quantized_routed` (#2637).
     ///
     /// `k` is the (already clamped) top-k; returns at most `k` pairs sorted
     /// ascending by distance. Tombstoned internals are skipped.
@@ -760,8 +760,8 @@ impl HnswAdapter {
     }
 
     /// Post-fit quantized search on a LARGE index (u8 HNSW graph traversal
-    /// + exact f32 rescore). Mirrors the `quantized_active() && len >
-    /// QUANT_BRUTE_FORCE_MAX` branch of [`Self::search`].
+    /// + exact f32 rescore). The large route of the shared decision point
+    /// `search_quantized_routed` (#2637).
     ///
     /// `ef` is the (already clamped) ef_search floor; the actual graph
     /// exploration uses `max(ef, overscan)` where `overscan = 16k+64`.

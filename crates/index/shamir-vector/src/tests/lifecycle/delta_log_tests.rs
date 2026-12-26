@@ -874,3 +874,103 @@ async fn append_vector_delta_with_deleted_slice_persists_and_replays_delete() {
         "rid(2) must survive the delta replay"
     );
 }
+
+// ----------------------------------------------------------------------------
+// 8. replace-in-one-commit: the same RID both deleted and re-added in ONE
+//    commit payload must be written to the delta chunk in the LIVE
+//    promotion order (explicit deletes first, admitted upserts last).
+//
+//    Red on the old order: `append_vector_delta` wrote the upsert BEFORE
+//    the delete while `promote_graph_batch` deletes first — a restart
+//    replayed upsert(new) then delete(rid) and the replacement was lost.
+//    The chunk decode sees Upsert-before-Delete and the restarted
+//    backend's top-1 for the new vector is not the replacement rid.
+// ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn replacement_rid_delta_chunk_replays_delete_then_upsert() {
+    let i = Interner::new();
+    let info_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let data_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+
+    let id: u32 = 70;
+    let keyspace = format!("__vec_snap__{}", id);
+    let backend = make_backend(&i, id, DIM, VectorMetric::L2);
+
+    // Base snapshot with vectors 0..10 (seed = k).
+    let adapter = build_adapter(DIM, VectorMetric::L2);
+    for k in 0..10usize {
+        adapter
+            .upsert(rid(k), &lcg_vec(DIM as usize, k as u64))
+            .await
+            .unwrap();
+    }
+    snapshot::dump_snapshot(&adapter, &info_store, &keyspace)
+        .await
+        .unwrap();
+    backend
+        .restore_on_open(Arc::clone(&info_store), Arc::clone(&data_store))
+        .await
+        .unwrap();
+
+    // One commit replaces rid(7) and delete-only tombstones rid(5); rid(3)
+    // rides along unaffected. Same payload shape as the engine's Phase 5d.
+    let old_vec = lcg_vec(DIM as usize, 7);
+    let new_vec = lcg_vec(DIM as usize, 900);
+    let vecs = vec![
+        (rid(3), lcg_vec(DIM as usize, 3)),
+        (rid(7), new_vec.clone()),
+    ];
+    let deleted = vec![rid(5), rid(7)];
+
+    // The engine's commit sequence (durability_access.rs): reserve chunk,
+    // wait turn, promote, mark applied, release turn.
+    let chunk = backend
+        .append_vector_delta(&info_store, &vecs, &deleted)
+        .await
+        .unwrap()
+        .expect("a replacement commit must reserve a delta chunk");
+    backend.wait_promote_turn(chunk).await;
+    backend.promote_graph_batch(&vecs, &deleted).await.unwrap();
+    backend.mark_delta_applied(chunk);
+    backend.release_promote_turn(chunk);
+
+    // Check exact live vectors, not nearest-neighbour result shape.
+    let adapter = backend.adapter_arc();
+    let live = adapter.as_hnsw_adapter().unwrap().collect_live_vectors();
+    assert!(live.contains(&(rid(7), new_vec.clone())));
+    assert!(!live.contains(&(rid(7), old_vec.clone())));
+    assert!(live.contains(&(rid(3), lcg_vec(DIM as usize, 3))));
+    assert!(!live.iter().any(|(id, _)| *id == rid(5)));
+    let restarted = make_backend(&i, id, DIM, VectorMetric::L2);
+    restarted
+        .restore_on_open(Arc::clone(&info_store), Arc::clone(&data_store))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted.rebuild_count(),
+        0,
+        "restart must replay the delta, not rebuild"
+    );
+    let adapter = restarted.adapter_arc();
+    let live = adapter.as_hnsw_adapter().unwrap().collect_live_vectors();
+    assert!(live.contains(&(rid(7), new_vec.clone())));
+    assert!(!live.contains(&(rid(7), old_vec)));
+    assert!(live.contains(&(rid(3), lcg_vec(DIM as usize, 3))));
+    assert!(!live.iter().any(|(id, _)| *id == rid(5)));
+
+    // Verify exact delta operation order after behavior is established.
+    let chunk_key = format!("{}.delta.{:010}", keyspace, chunk);
+    let chunk_bytes = info_store
+        .get(bytes::Bytes::from(chunk_key).into())
+        .await
+        .unwrap();
+    let ops: Vec<DeltaOp> = snapshot::decode_delta_chunk_for_test(&chunk_bytes).unwrap();
+    assert!(
+        matches!(ops.as_slice(),
+            [DeltaOp::Delete(a), DeltaOp::Delete(b),
+             DeltaOp::Upsert(c, _), DeltaOp::Upsert(d, _)]
+            if *a == rid(5) && *b == rid(7) && *c == rid(3) && *d == rid(7)),
+        "delta must contain the ordered delete/delete/upsert/upsert payload"
+    );
+}
