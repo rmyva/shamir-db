@@ -164,6 +164,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   compaction path exists.
 - Fixed: a filtered vector search over an `sq8` index missed rows whose
   quantized code was missing; such rows now fall back to their `f32` vector.
+- Fixed: while an `sq8` index is still completing its fit (rows are being
+  migrated to quantized codes), a filtered search answered from the
+  partially built quantized graph and could miss rows that had no code or
+  no graph entry yet. During that window co-filter scores the allowed rows
+  directly instead of walking the incomplete graph.
 
 ### `update` and `delete` by condition are bounded
 - Fixed: one `update` or `delete` over a large table loaded every matching row

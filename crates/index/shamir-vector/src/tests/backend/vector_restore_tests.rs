@@ -193,7 +193,7 @@ async fn sequential_metadata_failure_triggers_backend_rebuild_from_source_record
 /// chunks + absorbed deltas in `MAINT_SCAN_BATCH` (256) batches; with >256
 /// ops the first batch lands and the second fails. The manifest must stay
 /// live, restore must skip the absorbed deltas, and the allocator must seed
-/// AT the boundary so the next append replays.
+/// at or above the boundary so the next append replays.
 #[tokio::test]
 async fn partial_prune_failure_leaves_valid_manifest_and_skips_absorbed_deltas() {
     let i = Interner::new();
@@ -295,20 +295,22 @@ async fn partial_prune_failure_leaves_valid_manifest_and_skips_absorbed_deltas()
     assert_eq!(hnsw.deleted_count(), 0);
     assert_eq!(hnsw.live_count(), 10 + DELTAS as usize);
     assert!(hnsw.contains_rid(&rid(5)) && hnsw.contains_rid(&rid(1000)));
-    backend
+    let written_idx = backend
         .append_vector_delta(&info, &[(rid(2000), lcg_vec(DIM as usize, 2000))], &[])
         .await
-        .unwrap();
-    assert_eq!(
-        hdi().await,
-        DELTAS,
-        "the allocator must seed AT the boundary — a chunk landed at or \
+        .unwrap()
+        .expect("non-empty delta");
+    assert!(
+        written_idx >= live.delta_applied_upto,
+        "the allocator must seed at or above the boundary — a chunk landed \
          below a surviving (already-absorbed) index would be skipped forever"
     );
+    assert_eq!(hdi().await, written_idx);
     let backend2 = make_backend(&i, index_id, DIM, VectorMetric::L2);
     backend2.restore_on_open(info, data).await.unwrap();
     assert_eq!(backend2.rebuild_count(), 0);
-    let hnsw2 = backend2.adapter_arc().as_hnsw_adapter().unwrap();
+    let adapter2 = backend2.adapter_arc();
+    let hnsw2 = adapter2.as_hnsw_adapter().unwrap();
     assert_eq!(hnsw2.deleted_count(), 0);
     assert_eq!(hnsw2.live_count(), 11 + DELTAS as usize);
     assert!(

@@ -7,6 +7,7 @@ use crate::quantized_dist::RescoreCtx;
 use hnsw_rs::anndists::dist::distances::Distance;
 use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// Co-filter ef-overscan multiplier. `search_filter` can return < knbn under
@@ -35,6 +36,20 @@ pub const PRE_FILTER_MAX_CANDIDATES: usize = 4096;
 /// anyway, and the ef-overscan cost is wasted.
 pub const CO_FILTER_MAX_SELECTIVITY: f64 = 0.20;
 
+/// #2637 — test-only RAII guard clearing the `fit_in_flight` flag on drop
+/// (mirrors the fitter's own `FitFlightGuard`, scoped to the test seam
+/// [`HnswAdapter::test_force_fit_in_flight`]). Compiles away in release
+/// builds.
+#[cfg(test)]
+pub(crate) struct TestFitInFlightGuard(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(test)]
+impl Drop for TestFitInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl HnswAdapter {
     /// **Pre-filter path** (V3.2): exact SIMD top-k scoring over a small
     /// candidate set of RIDs known to pass the residual predicate.
@@ -50,6 +65,25 @@ impl HnswAdapter {
         query: &[f32],
         k: u32,
         candidates: &[RecordId],
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        // Production passes a no-op hook; the test seam (fit_recall.rs)
+        // passes a stateful closure that mutates adapter state at the race
+        // point to make the two fit-transition retry arms deterministic.
+        self.search_prefilter_impl(query, k, candidates, |_| {})
+    }
+
+    /// Synchronous core of [`Self::search_prefilter`]. `on_typed_miss` is
+    /// invoked ONCE per candidate immediately after the FIRST typed read
+    /// misses — before the f32 fallback on a u8 miss, and before the
+    /// `quantized_active()` re-check on an f32 miss — i.e. exactly at the
+    /// two race points the retry arms below close. The production hook is
+    /// a no-op; a test hook may mutate adapter state inside the window.
+    fn search_prefilter_impl<F: FnMut(usize)>(
+        &self,
+        query: &[f32],
+        k: u32,
+        candidates: &[RecordId],
+        mut on_typed_miss: F,
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
         VectorError::validate_query(self.dim, query)?;
         let k = if k == 0 {
@@ -112,6 +146,7 @@ impl HnswAdapter {
                     .vectors_u8
                     .read_sync(&internal, |_, c| ctx.score(c))
                     .or_else(|| {
+                        on_typed_miss(internal);
                         self.state
                             .vectors
                             .read_sync(&internal, |_, v| dist.eval(query, v))
@@ -130,6 +165,7 @@ impl HnswAdapter {
                     .vectors
                     .read_sync(&internal, |_, v| dist.eval(query, v))
                     .or_else(|| {
+                        on_typed_miss(internal);
                         if !self.quantized_active() {
                             return None;
                         }
@@ -148,6 +184,31 @@ impl HnswAdapter {
         scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(k as usize);
         Ok(scored)
+    }
+
+    /// Test-only: finish a concurrent fit claim for `internal` — publish
+    /// the u8 code into `vectors_u8` and remove the f32 row (exactly what
+    /// a winning `claim_and_publish_u8` + drain does atomically). Used by
+    /// the retry-arm regressions to mutate state inside the scorer's race
+    /// window without touching crate-private maps from the tests module.
+    /// Compiles away in release builds.
+    #[cfg(test)]
+    pub(crate) fn test_finish_claim(&self, internal: usize, codes: Vec<u8>) {
+        let _ = self.state.vectors_u8.insert_sync(internal, codes);
+        let _ = self.state.vectors.remove_sync(&internal);
+    }
+
+    /// Test-only delegate to [`Self::search_prefilter_impl`] with a
+    /// controlled one-shot-per-miss hook. Release builds never see it.
+    #[cfg(test)]
+    pub(crate) fn test_search_prefilter_impl<F: FnMut(usize)>(
+        &self,
+        query: &[f32],
+        k: u32,
+        candidates: &[RecordId],
+        on_typed_miss: F,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        self.search_prefilter_impl(query, k, candidates, on_typed_miss)
     }
 
     /// **Staged-vector scoring** (VR-5 / Б-5): exact brute-force top-k scoring
@@ -213,6 +274,79 @@ impl HnswAdapter {
         let _ = self.state.vectors.insert_sync(internal, vec);
     }
 
+    /// Test-only: raise or clear the `is_fitted` publish flag so a test can
+    /// present a fitted adapter as pre-flip (the snapshot a pre-flip search
+    /// reads) and re-publish it mid-read. Compiles away in release builds.
+    #[cfg(test)]
+    pub(crate) fn test_set_is_fitted(&self, fitted: bool) {
+        self.state.is_fitted.store(fitted, Ordering::Release);
+    }
+
+    /// Test-only: raise the `fit_in_flight` single-flight flag so the
+    /// adapter presents as mid-fit (the SQ8 transition window) without a
+    /// real fitter running. The RAII guard clears the flag on drop.
+    /// Compiles away in release builds.
+    #[cfg(test)]
+    pub(crate) fn test_force_fit_in_flight(&self) -> TestFitInFlightGuard {
+        self.state.fit_in_flight.store(true, Ordering::Release);
+        TestFitInFlightGuard(Arc::clone(&self.state.fit_in_flight))
+    }
+
+    /// Test-only: publish a u8 code for an EXTRA `internal` (with its rid
+    /// mappings) WITHOUT inserting a graph node — the second fit-transition
+    /// hole class, "claimed but the fitter's batch graph insert has not run
+    /// yet". `hnsw_rs` exposes no node removal, so a resident-code-no-node
+    /// state cannot be produced by deletion; an extra internal that never
+    /// entered the graph reproduces it exactly. Compiles away in release
+    /// builds.
+    #[cfg(test)]
+    pub(crate) fn test_publish_pending_graph_node(
+        &self,
+        internal: usize,
+        rid: RecordId,
+        codes: Vec<u8>,
+    ) {
+        let _ = self.state.vectors_u8.insert_sync(internal, codes);
+        let _ = self.state.rid_map.insert_sync(internal, rid);
+        let _ = self.state.rid_to_internal.insert_sync(rid, internal);
+    }
+
+    /// #2637 — SQ8 fit-transition probe: `true` while the adapter is
+    /// quantized AND the u8 graph is still incomplete — a fit is
+    /// mid-catch-up (`fit_in_flight` raised) or the f32 graph has not been
+    /// dropped yet. In this window a pre-flip internal may have NO u8 code
+    /// (still unclaimed from `vectors`) and/or NO u8 graph node (code
+    /// claimed but its insert still pending in the fitter's batch), so
+    /// graph-based co-filter under-returns. The caller must score the
+    /// candidate RIDs exactly instead.
+    fn sq8_cofilter_transition(&self) -> bool {
+        self.quantized_active()
+            && (self.state.fit_in_flight.load(Ordering::Acquire)
+                || self.state.hnsw.load_full().is_some())
+    }
+
+    /// #2637 — exact co-filter during the SQ8 fit-transition window: score
+    /// the allowed rows directly via [`Self::search_prefilter`]. The rows
+    /// are enumerated from the allow-set itself (internals mapped back to
+    /// rids through `rid_map`) — no second set is allocated from the
+    /// candidate list, and the set's internal dedup carries over: each
+    /// allowed row is scored exactly once. Exactness covers both hole
+    /// classes: a missing u8 code (the f32 fallback inside
+    /// `search_prefilter`) and a code resident without a graph node yet
+    /// (scoring never consults the graph).
+    async fn search_cofilter_exact_transition(
+        &self,
+        query: &[f32],
+        k: u32,
+        allow_set: &shamir_collections::TFxSet<usize>,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        let distinct: Vec<RecordId> = allow_set
+            .iter()
+            .filter_map(|id| self.state.rid_map.read_sync(id, |_, rid| *rid))
+            .collect();
+        self.search_prefilter(query, k, &distinct).await
+    }
+
     /// **Co-filter path** (V3.2): HNSW `search_filter` with an allow-set of
     /// internal IDs derived from the candidate RIDs.
     ///
@@ -267,6 +401,15 @@ impl HnswAdapter {
         // V5.2 (#411) — post-fit: co-filter on the u8 graph, then rescore.
         // Pre-fit/unquantized: co-filter on the f32 graph as before.
         if self.quantized_active() {
+            // #2637 — during the SQ8 fit-transition window the u8 graph is
+            // incomplete (pre-flip internals may lack a code or a graph
+            // node); the graph path would silently drop them. Score the
+            // distinct candidate RIDs exactly instead.
+            if self.sq8_cofilter_transition() {
+                return self
+                    .search_cofilter_exact_transition(query, k, &allow_set)
+                    .await;
+            }
             // #424 (Б-4) — body extracted to [`search_cofilter_quantized`]
             // so the transient-None retry path in the f32-graph branch below
             // can re-run the EXACT same logic instead of returning empty.
@@ -308,6 +451,14 @@ impl HnswAdapter {
             None => {
                 // #424 (Б-4) — transient flip during this request.
                 if self.quantized_active() {
+                    // #2637 — the flip may still be mid-catch-up (same
+                    // transition window as the dispatch above); use the
+                    // exact pre-filter there too.
+                    if self.sq8_cofilter_transition() {
+                        return self
+                            .search_cofilter_exact_transition(query, k, &allow_set)
+                            .await;
+                    }
                     return self
                         .search_cofilter_quantized(query, k, ef, allow_set)
                         .await;
