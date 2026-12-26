@@ -40,7 +40,7 @@ impl Drop for FailFlushReset {
     }
 }
 
-fn event(leader_version: u64, id: u8) -> ReplicatedEvent {
+pub(super) fn event(leader_version: u64, id: u8) -> ReplicatedEvent {
     ReplicatedEvent {
         event: ChangelogEvent {
             repo: "leader".into(),
@@ -80,7 +80,7 @@ fn delete_event(leader_version: u64, id: u8) -> ReplicatedEvent {
     }
 }
 
-async fn open(path: &Path, name: &str) -> RepoInstance {
+pub(super) async fn open(path: &Path, name: &str) -> RepoInstance {
     RepoInstance::from_factory(
         name.into(),
         BoxRepoFactory::fjall_raw(path),
@@ -90,14 +90,14 @@ async fn open(path: &Path, name: &str) -> RepoInstance {
     .unwrap()
 }
 
-async fn close(repo: RepoInstance) {
+pub(super) async fn close(repo: RepoInstance) {
     let handle = repo.changefeed().await.unwrap();
     handle.feed.shutdown_and_wait().await.unwrap();
     drop(handle);
     repo.close_for_reopen().await;
 }
 
-fn repo_name(tag: &str, path: &Path) -> String {
+pub(super) fn repo_name(tag: &str, path: &Path) -> String {
     format!("{tag}-{}", path.display().to_string().replace('\\', "_"))
 }
 
@@ -110,7 +110,7 @@ async fn journal(repo: &RepoInstance, version: u64) -> Option<Bytes> {
         .ok()
 }
 
-async fn history_row(repo: &RepoInstance, key: &[u8], version: u64) -> Option<Bytes> {
+pub(super) async fn history_row(repo: &RepoInstance, key: &[u8], version: u64) -> Option<Bytes> {
     let store = repo.raw_store("__history__items").await.unwrap();
     store
         .get(RecordKey::from_slice(&encode_version_key(key, version)))
@@ -193,7 +193,7 @@ fn disarm(hook: &test_seam::Hook) {
     *hook.fail_after.lock().unwrap() = None;
 }
 
-async fn key_bytes(id: u8) -> Vec<u8> {
+pub(super) async fn key_bytes(id: u8) -> Vec<u8> {
     RecordId([id; 16]).to_bytes().to_vec()
 }
 

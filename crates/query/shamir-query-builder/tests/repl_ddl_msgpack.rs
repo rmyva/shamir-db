@@ -26,6 +26,7 @@
 use shamir_query_builder::ddl;
 use shamir_query_builder::ddl::{ReplDirection, ReplMode};
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::hmac::canonical_batch_op;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use std::collections::BTreeMap;
 
@@ -222,5 +223,52 @@ fn read_only_ops_emit_true_discriminator() {
             }
             other => panic!("`{label}` must be a read-only repl op, got {other:?}"),
         }
+    }
+}
+
+// ============================================================================
+// Part D — drop_subscription confirm_quarantine contract.
+// ============================================================================
+
+/// `confirm_quarantine` must change the canonical HMAC bytes (otherwise a tag
+/// computed for a plain drop would verify for the quarantine-confirming form),
+/// and the confirmed op must round-trip the server decode path intact.
+#[test]
+fn drop_subscription_confirm_quarantine_changes_canonical_bytes_and_round_trips() {
+    let plain = ddl::drop_subscription("sub1").hmac("aa").build().unwrap();
+    let confirmed = ddl::drop_subscription("sub1")
+        .hmac("aa")
+        .confirm_quarantine()
+        .build()
+        .unwrap();
+
+    let plain_bytes = canonical_batch_op("app", &plain).expect("canonical plain");
+    let confirmed_bytes = canonical_batch_op("app", &confirmed).expect("canonical confirmed");
+    assert_ne!(
+        plain_bytes, confirmed_bytes,
+        "confirm_quarantine must alter the canonical bytes: the HMAC tag covers it"
+    );
+    // Confirmed is strictly longer: the skipped-by-default bool is appended.
+    assert_eq!(confirmed_bytes.len(), plain_bytes.len() + 1);
+
+    // Wire round-trip preserves the flag.
+    let bytes = wire_encode(&confirmed).expect("serialize confirmed");
+    let decoded: BatchOp = wire_decode(&bytes).expect("decode confirmed");
+    match decoded {
+        BatchOp::DropSubscription(op) => {
+            assert!(op.confirm_quarantine, "confirmed flag must survive decode");
+            assert_eq!(op.drop_subscription, "sub1");
+            assert_eq!(op.hmac.as_deref(), Some("aa"));
+        }
+        other => panic!("expected DropSubscription, got {other:?}"),
+    }
+
+    // The plain form still decodes with the default (false), and its bytes are
+    // unchanged by the new field (skipped when false).
+    let plain_bytes_wire = wire_encode(&plain).expect("serialize plain");
+    let decoded_plain: BatchOp = wire_decode(&plain_bytes_wire).expect("decode plain");
+    match decoded_plain {
+        BatchOp::DropSubscription(op) => assert!(!op.confirm_quarantine),
+        other => panic!("expected DropSubscription, got {other:?}"),
     }
 }

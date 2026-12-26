@@ -6,11 +6,68 @@ use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{RecordKey, Store};
 
 use crate::meta::recovery_marker::{load_last_committed, load_next_tx_id_snapshot};
+use crate::meta::repl::bookmark_v3::load_bookmark_v3;
 use crate::meta::repl_bookmark::load_replication_bookmark;
 use crate::meta::repo_identity::RepoIdentity;
 use crate::record_blob;
 
 const RECEIPT_KEY: &[u8] = b"__meta__/seed_install/receipt";
+const DETACHED_KEY: &[u8] = b"__meta__/seed_install/detached";
+
+/// Record key of the seed-install receipt.
+/// Cross-crate seam: engine-side follower abandonment (#2626) retires the
+/// stale seed provenance atomically with the v3 bookmark record.
+pub fn install_receipt_key() -> RecordKey {
+    RecordKey::from_slice(RECEIPT_KEY)
+}
+
+/// Durable proof that a once-Complete seed image was engine-side detached
+/// (#2626): the seed receipt and the follower v3 bookmark were retired
+/// together in one atomic batch. Written ONLY for a validated `Complete`
+/// state; `Installing` or malformed state refuses the retirement instead.
+/// Private: reach it through [`encode_detached_marker`] / the strict
+/// validation in [`detached_marker_valid`].
+#[derive(Debug, Serialize, Deserialize)]
+struct SeedDetached {
+    tag: u16,
+}
+
+/// Marker format tag; a decodable record with any other tag is a format
+/// corruption refusal, not a pass.
+const SEED_DETACHED_TAG: u16 = 1;
+
+/// Key of the detached-seed marker.
+pub fn detached_marker_key() -> RecordKey {
+    RecordKey::from_slice(DETACHED_KEY)
+}
+
+/// Encoded detached-seed marker for the abandonment batch.
+pub fn encode_detached_marker() -> DbResult<Vec<u8>> {
+    record_blob::encode(&SeedDetached {
+        tag: SEED_DETACHED_TAG,
+    })
+    .map_err(record_error)
+}
+
+/// True when the detached-seed marker decodes strictly with the known tag
+/// AND the floors it certifies are intact (no v3 bookmark, recovery floors
+/// ≥ 1). Anything else is refusal evidence, never a silent pass.
+async fn detached_marker_valid(store: &Arc<dyn Store>) -> DbResult<bool> {
+    let bytes = match store.get(RecordKey::from_slice(DETACHED_KEY)).await {
+        Ok(bytes) => bytes,
+        Err(DbError::NotFound(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let marker: SeedDetached =
+        record_blob::decode(&bytes, MAX_RECEIPT_RECORD_BYTES).map_err(record_error)?;
+    if marker.tag != SEED_DETACHED_TAG {
+        return Err(DbError::Codec("unknown detached-seed marker tag".into()));
+    }
+    Ok(load_last_committed(store).await?.unwrap_or(0) >= 1
+        && load_next_tx_id_snapshot(store).await?.unwrap_or(0) >= 1
+        && load_bookmark_v3(store).await?.is_none())
+}
+
 /// Name every seed-receipt refusal carries.
 const RECEIPT_RECORD: &str = "seed receipt";
 /// Metadata budget of one receipt record, enforced BEFORE any decoding.
@@ -111,9 +168,20 @@ impl SeedInstallState {
             Some(Self::Installing(_)) => {
                 Err(DbError::Storage("seed installation is incomplete".into()))
             }
-            None if install_designated => Err(DbError::Storage(
-                "designated seed image has no Complete receipt".into(),
-            )),
+            None if install_designated => {
+                // A detached seed image (#2626) keeps booting as an ORDINARY
+                // repo: explicit marker, no v3 bookmark, intact floors. A
+                // designated seed without the marker still fails, and no
+                // receipt is ever returned — the installer cannot reuse the
+                // retired seed.
+                if detached_marker_valid(store).await? {
+                    Ok(None)
+                } else {
+                    Err(DbError::Storage(
+                        "designated seed image has no Complete receipt".into(),
+                    ))
+                }
+            }
             None => Ok(None),
         }
     }

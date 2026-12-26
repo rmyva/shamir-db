@@ -123,6 +123,13 @@ pub fn encode_marker(value: u64) -> DbResult<bytes::Bytes> {
         .map_err(marker_error)
 }
 
+/// Finding 3: STRICT decode of one marker record for the per-version
+/// proven-unwritten proof. Fails closed on malformed or oversized bytes —
+/// a decode failure must never be read as proof.
+pub fn decode_marker(bytes: &[u8]) -> DbResult<u64> {
+    record_blob::decode(bytes, MAX_MARKER_RECORD_BYTES).map_err(marker_error)
+}
+
 pub(crate) async fn load_u64(info_store: &Arc<dyn Store>, key: MetaKey) -> DbResult<Option<u64>> {
     match info_store
         .get(RecordKey::from_slice(key.as_record_id().as_bytes()))

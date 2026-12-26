@@ -716,7 +716,11 @@ async fn trusted_default_rejects_malformed_put_without_continuing_batch() {
     assert_eq!(*pulls, vec![1]);
 }
 
-async fn assert_supervisor_rejection_marks_resync(unknown_table: bool) {
+/// Supervisor-level terminal classification: an undecodable payload is
+/// damaged data → `resync_required`; an UNKNOWN TABLE is the follower's
+/// schema at fault → `schema_refused` (no quarantine, Resume after the
+/// repair) — see `ApplyRejectReason::follower_schema_refusal`.
+async fn assert_supervisor_rejection_marks_terminal(unknown_table: bool) {
     let (follower, mut source, _) = malformed_put_fixture().await;
     if unknown_table {
         for event in &mut Arc::get_mut(&mut source).expect("unshared source").events {
@@ -769,9 +773,14 @@ async fn assert_supervisor_rejection_marks_resync(unknown_table: bool) {
     let rows = subscriptions.read(&query, &ctx).await.unwrap();
     assert_eq!(rows.records.len(), 1);
     let row = rows.records[0].as_value();
+    let expected_state = if unknown_table {
+        "schema_refused"
+    } else {
+        "resync_required"
+    };
     assert_eq!(
         row.get("state").and_then(|v| v.as_str()),
-        Some("resync_required")
+        Some(expected_state)
     );
     supervisor.reconcile().await;
     assert!(!supervisor.is_running("payload_validation"));
@@ -836,12 +845,12 @@ async fn unknown_table_rejection_stops_follower_without_bookmark() {
 
 #[tokio::test(start_paused = true)]
 async fn supervisor_forwards_payload_validation_and_marks_terminal_resync() {
-    assert_supervisor_rejection_marks_resync(false).await;
+    assert_supervisor_rejection_marks_terminal(false).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn supervisor_marks_unknown_table_resync_and_does_not_restart() {
-    assert_supervisor_rejection_marks_resync(true).await;
+async fn supervisor_marks_unknown_table_schema_refused_and_does_not_restart() {
+    assert_supervisor_rejection_marks_terminal(true).await;
 }
 
 /// RV-SERVER-D3B174F4 — a leader that answers every pull with an unexpected

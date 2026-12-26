@@ -828,8 +828,12 @@ prefix и собственно скорость apply follower; это разн�
    (fence выполняется на Hello и перед каждым Pull, до любого
    decode/apply). Follower со старым epoch в bookmark получает отказ;
    supervisor помечает подписку `resync_required` (counter
-   `shamir_repl_resync_required_total`) и она остаётся в карантине до
-   установки replacement seed. Legacy peers без lineage/epoch identity
+   `shamir_repl_resync_required_total`) и она остаётся в карантине: установка
+   replacement seed в ОТДЕЛЬНЫЙ каталог старый карантин НЕ снимает — старые
+   назначения освобождает только явный подтверждённый отказ от подписки
+   (`DROP` с `confirm_quarantine`), если их не держит другая подписка.
+   Legacy peers без
+   lineage/epoch identity
    отвергаются (`MissingIdentity`), fail-closed.
 5. Переключение `durable` → `completed_reseed` при существующей записи
    `Armed` безопасно: следующий fast-mode open видит Armed-without-Clean
@@ -850,7 +854,15 @@ prefix и собственно скорость apply follower; это разн�
    снять. Оператор видит причину через `ReplicationStatus`/
    `ListSubscriptions` (state + status_message), DESCRIBE и статус остаются
    читаемыми. Порядок действий оператора: 1) увидеть карантин через
-   status/list; 2) `DROP` карантинной подписки; 3) установить replacement
+   status/list; 2) по желанию — `DROP` карантинной подписки только с явным
+   подтверждением (`confirm_quarantine`; shell `--confirm-quarantine`):
+   ожидающий receipt безопасно завершается (его часть могла уже
+   сохраниться; если завершить не удалось, подписка НЕ удаляется —
+   устраните причину и повторите), затем репозиторий становится обычным и
+   доступным для записи,
+   устаревшие данные НЕ чинятся и provenance сеяного follower'а (receipt,
+   bookmark) не сохраняется; 3) восстановление заменой независимо от
+   этого шага: установить replacement
    seed настоящим установщиком по runbook (`09-seed-recovery.md`) — в НОВЫЙ
    каталог данных follower'а (установщик отклоняет существующую обычную
    репозиторий/БД назначения — `check_seed_target` в `seed/catalogue.rs`) —

@@ -257,6 +257,31 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   grouped results to numeric output slots no longer recompiles projection
   filters.
 
+### Follower receipt: proof-commit failure now fails the repo closed
+- Fixed: when the durable proof that a failed follower batch's allocated
+  versions were never written could itself not be persisted (plain commit
+  failure, or an uncertain commit whose read-back cannot prove the
+  versions), the pipeline previously returned the ambiguous original
+  storage error while keeping the repo writable. It now parks the armed
+  guards, fences the repo's direct MVCC writes, and fails with the typed
+  `RepoRequiresReopen` error naming the repo and the proof failure — no
+  recovery runs against the unproven state; a reopen resumes cleanly.
+
+### Replication detach (confirmed/unconfirmed drop) durability
+- Fixed: the UNCONFIRMED drop no longer silently skips detachment of a
+  destination it is the last owner of: confirmed and unconfirmed drops now
+  route the detachment through the SAME serialized receipt-worker abandon
+  job. The unconfirmed form refuses ambiguous follower state (unresolved
+  parked versions, a write reservation, an outstanding receipt) with the
+  typed `replication_destination_quarantined` error and keeps the binding;
+  a healthy destination keeps its old no-detach behavior.
+- Fixed: allocations proven never written (a follower batch that fails
+  before its Prepared commit) now record durable exact per-version proof
+  (with a non-regressing version floor, so the ids are never reused), and
+  the abandonment certifies such holes only from that proof — an
+  unexplained journal hole fails the drop closed instead of being silently
+  skipped.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.
@@ -279,6 +304,59 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   until a restart.
 - Fixed: `shamir_gc_runs_total` and `shamir_gc_entries_deleted_total` stayed at
   zero.
+
+### A quarantined subscription can be dropped on purpose
+- Fixed: a quarantined (`resync_required`) subscription could never be
+  dropped, so its stale replica data was locked away forever in the old data
+  directory. `DROP SUBSCRIPTION` now accepts an explicit confirmation: the
+  wire field `confirm_quarantine` (default `false`), the Rust builder
+  `.confirm_quarantine()`, `{ confirmQuarantine: true }` in the TypeScript
+  and Node clients, `--confirm-quarantine` in the shell. Without the
+  confirmation the drop stays refused with
+  `replication_destination_quarantined`.
+- Breaking: Rust code that constructs `DropSubscriptionOp` as a struct
+  literal must now name the new `confirm_quarantine: false` field. The wire
+  format is unchanged for existing senders: the field is optional and
+  defaults to `false`, so an unconfirmed drop from an older client is
+  refused as before.
+- With the confirmation the drop releases every destination the
+  subscription covered (each repository becomes an ordinary one, unless
+  independently quarantined by another subscription). Its data stays on
+  disk and reads as ordinary data, but nothing proves it current: verify
+  it against the source before promoting it. The follower's seed
+  provenance (receipt, bookmark) is detached, so the repository cannot
+  `Resume` again. The replacement seed is still installed into a NEW
+  follower data directory.
+- Documented: publications do not filter what a leader serves (a pull needs
+  only the `replicator` role and read rights on the repository), and
+  deleting a publication stops no replica at once.
+- Documented: `leader_epoch` is always `1` from a production leader; the
+  lineage/history-epoch identity fence is what stops a stale source. The
+  replication lag metric is the value observed at the last successful pull
+  and does not grow during an outage; the stream state is covered by the
+  `ShamirReplicationStreamDown` alert and
+  `shamir_replication_lag_versions`.
+- Documented: a follower without a seed cannot take tables whose `unique`
+  or foreign-key rules need an index; the seed export refuses foreign-key
+  (and `references`) rules outright and excludes the indexes such rules
+  need; the leader tracks a nominal 1024 live-replica slots per repository
+  (600 s each, concurrent starts may overshoot)
+  with no per-account quota.
+- Fixed: a confirmed DROP finishes outstanding apply before detaching.
+  Unconfirmed DROP refuses even when only a pending quarantine claim
+  survives a lost catalogue row.
+- Fixed: when SEVERAL subscriptions bind the same repository, dropping one
+  of them removes only its own binding: no detach, no receipt release. While
+  a remaining binding's interrupted apply leaves an unresolved reservation,
+  ordinary writes of the repository stay blocked and its unconfirmed DROP is
+  refused. The LAST confirmed DROP finishes the interrupted receipt first —
+  applied versions and a verified journal suffix survive, allocations proven
+  never written settle as aborted — then retires the repository's seed
+  provenance, and ordinary writes work again.
+- Changed: a leader now distinguishes missing identity-fence support
+  (`unsupported_operation`) from a quarantined source (`resync_required`
+  or, at the final Pull check, `replication_destination_quarantined`).
+  Diagnostics can tell the three refusals apart.
 
 ### Replication: a schema mismatch on a follower no longer quarantines it
 - Fixed: a change for a table that the follower lacks, has indexed or keeps no

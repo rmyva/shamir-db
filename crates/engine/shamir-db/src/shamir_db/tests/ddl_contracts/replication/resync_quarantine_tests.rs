@@ -174,6 +174,120 @@ async fn resync_required_round_trips_through_status_and_list_then_refuses_recove
     );
 }
 
+/// S5c-X round 2: an ordinary drop of a quarantined subscription stays
+/// refused, but `.confirm_quarantine()` releases the quarantine: the durable
+/// drop removes the row and rolls back this subscription's own cache claims,
+/// so ordinary reads of the previously covered destination succeed again.
+/// Red on the old code: the op had no `confirm_quarantine` field and every
+/// drop of a quarantined row was refused unconditionally.
+#[tokio::test]
+async fn confirmed_drop_releases_quarantine_and_restores_ordinary_reads() {
+    let shamir = setup().await;
+
+    // Concrete binding so the drop guard resolves real (db, repo) keys.
+    let instance = shamir.get_db("testdb").unwrap();
+    instance
+        .add_repo(
+            RepoConfig::new("main", BoxRepoFactory::in_memory())
+                .add_table(crate::engine::table::TableConfig::new("users")),
+        )
+        .await
+        .unwrap();
+
+    let mut b = Batch::new();
+    b.id(1);
+    b.op(
+        "crp",
+        replication_profile("profile_a").stream(
+            repl_scope("testdb").repo("main").build(),
+            ReplDirection::Pull,
+            ReplMode::ReadOnly,
+        ),
+    );
+    b.op(
+        "cs",
+        subscription("sub_a", "tcp://leader:9000", "pub_a", "profile_a"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .unwrap();
+
+    shamir
+        .mark_subscription_resync_required("sub_a", 100, 42)
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        Some("resync_required".into())
+    );
+
+    // The DEFAULT (unconfirmed) drop stays refused with the typed code.
+    let mut b = Batch::new();
+    b.id(2);
+    b.op(
+        "drop",
+        drop_subscription("sub_a")
+            .hmac("dummy")
+            .build()
+            .expect("drop subscription builder"),
+    );
+    let error = shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some("replication_destination_quarantined"),
+        "unconfirmed drop must stay refused: {error}"
+    );
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        Some("resync_required".into()),
+        "refused DROP must not mutate the row"
+    );
+
+    // While quarantined, the covered destination refuses ordinary reads.
+    let outcome = shamir.read_changelog_bounded("testdb", "main", 0, 10).await;
+    let refused = match outcome {
+        Err(error) => error,
+        Ok(_) => panic!("quarantined read must be refused before the confirmed drop"),
+    };
+    assert_eq!(refused.code(), Some("resync_required"), "{refused}");
+
+    // The CONFIRMED drop succeeds and releases the quarantine.
+    let mut b = Batch::new();
+    b.id(3);
+    b.op(
+        "drop",
+        drop_subscription("sub_a")
+            .hmac("dummy")
+            .confirm_quarantine()
+            .build()
+            .expect("confirmed drop subscription builder"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .expect("confirmed drop must succeed");
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        None,
+        "the confirmed drop must have deleted the row"
+    );
+
+    // The previously covered destination accepts ordinary reads again: the
+    // changelog is non-empty (Some) and returns no typed quarantine refusal.
+    let log = shamir
+        .read_changelog_bounded("testdb", "main", 0, 10)
+        .await
+        .expect("ordinary read must succeed after the confirmed release");
+    assert!(
+        log.is_some(),
+        "the changelog read must return actual data after release"
+    );
+}
+
 /// `mark_subscription_resync_required` on a subscription name that does not
 /// exist is a no-op (does not error) — the subscription may have been
 /// dropped concurrently by an admin command racing with gap detection.
@@ -376,5 +490,112 @@ async fn resync_marking_keeps_bound_destinations_blocked_without_profile() {
     assert_eq!(
         row.get("state").and_then(|v| v.as_str()),
         Some("resync_required")
+    );
+}
+
+/// No-stealing: sub_a and sub_b share testdb/main, both quarantined
+/// independently. sub_a's confirmed drop deletes only its own row; the
+/// shared destination stays quarantined under sub_b's own claim, and only
+/// sub_b's confirmed drop (last owner) releases it. Red on the old code:
+/// the confirmed path returned the row's destinations unfiltered, so the
+/// shared repo would have been abandoned out from under sub_b.
+#[tokio::test]
+async fn confirmed_drop_does_not_steal_a_destination_still_bound_by_another_subscription() {
+    let shamir = setup().await;
+    let instance = shamir.get_db("testdb").unwrap();
+    instance
+        .add_repo(
+            RepoConfig::new("main", BoxRepoFactory::in_memory())
+                .add_table(crate::engine::table::TableConfig::new("users")),
+        )
+        .await
+        .unwrap();
+
+    // Two subscriptions, SAME destination testdb/main (distinct profiles:
+    // the admission rule requires exactly one stream per profile).
+    for (sub, profile) in [("sub_a", "profile_a"), ("sub_b", "profile_b")] {
+        let mut b = Batch::new();
+        b.id(1);
+        b.op(
+            "crp",
+            replication_profile(profile).stream(
+                repl_scope("testdb").repo("main").build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            ),
+        );
+        b.op("cs", subscription(sub, "tcp://leader:9000", "pub", profile));
+        shamir
+            .execute("testdb", &b.try_build().unwrap())
+            .await
+            .unwrap();
+    }
+
+    shamir
+        .mark_subscription_resync_required("sub_a", 100, 42)
+        .await
+        .unwrap();
+    // sub_b is quarantined SEPARATELY: its own claim must survive sub_a's
+    // confirmed drop untouched.
+    shamir
+        .mark_subscription_resync_required("sub_b", 200, 43)
+        .await
+        .unwrap();
+    let mut b = Batch::new();
+    b.id(2);
+    b.op(
+        "drop",
+        drop_subscription("sub_a")
+            .hmac("dummy")
+            .confirm_quarantine()
+            .build()
+            .expect("confirmed drop subscription builder"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .expect("confirmed drop of sub_a must succeed");
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        None,
+        "sub_a's own row must be deleted"
+    );
+    assert_eq!(
+        sub_field(&shamir, "sub_b", "state").await,
+        Some("resync_required".into()),
+        "sub_b's own quarantine must be untouched"
+    );
+
+    // The shared destination stays quarantined under sub_b's own claim.
+    let shared = shamir.read_changelog_bounded("testdb", "main", 0, 10).await;
+    let refused = match shared {
+        Err(error) => error,
+        Ok(_) => panic!("the shared destination must stay quarantined for sub_b"),
+    };
+    assert_eq!(refused.code(), Some("resync_required"), "{refused}");
+
+    // Last owner drops: sub_b's confirmed drop releases the destination and
+    // ordinary reads succeed again.
+    let mut b = Batch::new();
+    b.id(3);
+    b.op(
+        "drop",
+        drop_subscription("sub_b")
+            .hmac("dummy")
+            .confirm_quarantine()
+            .build()
+            .expect("confirmed drop subscription builder"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .expect("confirmed drop of sub_b must succeed");
+    let released = shamir
+        .read_changelog_bounded("testdb", "main", 0, 10)
+        .await
+        .expect("the destination must serve again after the last owner drops");
+    assert!(
+        released.is_some(),
+        "the changelog read must return data after the last owner drops"
     );
 }

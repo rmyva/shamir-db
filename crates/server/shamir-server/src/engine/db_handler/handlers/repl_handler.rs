@@ -199,7 +199,7 @@ impl ShamirDbHandler {
         {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                fault_code: WireFaultCode::Validation,
+                fault_code: WireFaultCode::UnsupportedOperation,
             };
         }
 
@@ -326,7 +326,7 @@ impl ShamirDbHandler {
             Ok(true) => {
                 return ReplResponse::Error {
                     leader_epoch: self.leader_epoch,
-                    fault_code: WireFaultCode::Validation,
+                    fault_code: WireFaultCode::ResyncRequired,
                 };
             }
             Ok(false) => {}
@@ -346,7 +346,7 @@ impl ShamirDbHandler {
         {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                fault_code: WireFaultCode::Validation,
+                fault_code: WireFaultCode::UnsupportedOperation,
             };
         }
         // A follower's first load keeps the journal it still needs in its own
@@ -576,7 +576,7 @@ impl ShamirDbHandler {
         if self.db.read_quarantine_reason(db, repo).is_some() {
             return ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
-                fault_code: WireFaultCode::Validation,
+                fault_code: WireFaultCode::ReplicationDestinationQuarantined,
             };
         }
         // The reported bookmark is durable progress, not the last event in this

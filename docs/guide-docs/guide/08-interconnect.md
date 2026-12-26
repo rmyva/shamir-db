@@ -72,9 +72,13 @@
 `ReplRequest::Pull` is an implemented wire operation
 (`crates/query/shamir-query-types/src/wire/replicated/repl.rs`). An authorized follower
 requests changelog events for one repo from `from_version`, optionally
-using long-poll (`wait_ms`). `ReplResponse::Pull` carries `leader_epoch`
-(VR-style fencing), msgpack-encoded `events`, optional `gap_at` for a
-reported journal gap, and `current_version` for lag calculation. There is no
+using long-poll (`wait_ms`). `ReplResponse::Pull` carries `leader_epoch`, msgpack-encoded `events`, optional
+`gap_at` for a reported journal gap, and `current_version` for lag calculation.
+`leader_epoch` is a field for future fencing: a production leader always
+answers `1` (only tests set another value), so the stale-leader epoch branch
+is unreachable today. The real protection against a stale or recreated source
+is the lineage/history-epoch identity fence ([guide 09](./09-seed-recovery.md)
+§3.1). There is no
 automatic snapshot/reseed; a follower behind a gap gets a new replica from a
 seed ([guide 09](./09-seed-recovery.md)).
 Dispatcher: `crates/server/shamir-server/src/engine/db_handler/handlers/repl_handler.rs`.
@@ -314,8 +318,11 @@ The intended result is a single-leader async read replica, **not a
 clustering/HA solution and not for production data**. The follower pulls
 and applies changes through
 `crates/server/shamir-sync/src/sync/replication/follower_loop` and `supervisor.rs`.
-VR-style epoch fencing protects against events from a stale leader, but
-**`ReplMode::ReadOnly` is not enforced: followers accept local writes**.
+`leader_epoch` is always `1` from a production leader (the VR-style
+stale-leader check is unreachable); what actually fences a stale or recreated
+source is the lineage/history-epoch identity fence ([guide 09](./09-seed-recovery.md)
+§3.1), and **`ReplMode::ReadOnly` is not enforced: followers accept local
+writes**.
 
 * **Failures and reconnects.** The follower stops only on a proven
   difference (leader lineage or history epoch, seed schema digest, regressed
@@ -326,7 +333,15 @@ VR-style epoch fencing protects against events from a stale leader, but
   target of a subscription ends on an error, `status_message` names it and the
   supervisor starts the subscription again; that target's first successful
   pull clears the note. A pull that finds the follower
-  caught up resets its count of failures. A rejected event is reported by its
+  caught up resets its count of failures. The replication lag is the **last
+  observed** value: it is recomputed only on a successful pull, so during an
+  outage it does not grow; watch the stream state instead (alert
+  `ShamirReplicationStreamDown` covers `backing_off`/`stopped`; see
+  [07-operations](./07-operations.md)). The leader tracks a nominal cap of
+  1024 live replicas per repository (each forgotten after 600 s without a
+  pull; concurrent starts can overshoot the number), with no
+  per-user quota, so one replication account can hold the slots for
+  those 10 minutes. A rejected event is reported by its
   own leader version, and the events before it are applied.
 * **Upstream identity pinning.** `[replication].upstream_pins` maps normalized
   upstream addresses (`tcp://`, `tls://` and bare `host:port` share a key) to
@@ -337,12 +352,21 @@ VR-style epoch fencing protects against events from a stale leader, but
   at `warn` with a ready-to-paste enrollment line, then enforced for the rest
   of that process. Learned pins are not persisted and are re-learned after
   every restart. The leader logs its identity pin at `info` on boot for
-  out-of-band comparison. There is no command that rotates the
-  leader's identity key. A key that does not match never receives
+  out-of-band comparison. A leader's key is replaced only offline, with
+  `replace-server-key` (for a compromised key, without an overlap); there
+  is no online rotation command. A key that does not match never receives
   the password proof and does not end the subscription: it is retried with
   back-off and shown at once in `status_message` (`leader key mismatch: ...`,
   with the presented key). If the leader's key really changed, confirm the new
   one out of band, set it in `upstream_pins` and restart the follower.
+* **Publications do not limit what is served.** A Pull is authorized by the
+  `replicator` role (or superuser) plus `Read` on the repository; the leader
+  does not consult publications when serving. A publication names a scope
+  for seed validation (`Resume` checks the receipt's `(db, repo)` against
+  the advertised publication) and for advertisement. Deleting a publication
+  stops no replica at once: a follower without a seed keeps pulling
+  regardless, and a seeded one notices only when those validation checks
+  next run. Do not treat a publication as an access filter.
 * **Field names travel with the events.** Record values are keyed by the
   leader's interner ids; each event carries the name of every id its records
   use, and the follower rewrites them into its own dictionary. An event that
@@ -350,19 +374,20 @@ VR-style epoch fencing protects against events from a stale leader, but
 * **Follower secondary indexes are unsupported and fail closed.** Events
   touching any indexed table (hash, unique, sorted, FTS, functional or vector)
   are rejected before any data or version is applied, naming the table and
-  index. Full index maintenance is a later project. **`COUNT(*)` is maintained
-  best effort:** per-table current pre-images and the final operation per key
-  determine the delta; successful data apply is followed by counter increment
-  before the next table. Raw replay and retry after an earlier table succeeded
-  do not double-count. Increment failures are logged, not repaired by replay;
-  counter persistence/crash repair and failures after MVCC overlay publication
-  are not atomic with data apply.
+  index. Full index maintenance is a later project. **`COUNT(*)` on a follower:** each table's final operation per key is
+  compared with its current pre-image, and the new count is written in the
+  same atomic batch as the data. After an unclean stop the table is counted
+  once.
 * **DDL, schema and metadata are not replicated**, only transaction data
   writes. Create the same databases, repos and tables on the follower first;
   **do not create secondary indexes there**. A missing repo causes backoff
   (`ReplError::UnknownFollowerRepo`). `CREATE INDEX` on any table of a
   repository that is the destination of a subscription is refused with
-  `replication_destination_bound`.
+  `replication_destination_bound`. Tables with `unique` or foreign-key
+  rules cannot be created on a subscribed follower either — both need an
+  index. A seed export refuses foreign-key (and `references`) rules
+  outright, and it excludes the indexes every rule of this kind needs;
+  replicate such tables only where the rules can be absent.
 * **An event the follower's schema cannot take stops the subscription, without
   quarantine.** A missing table, an index on the table or a table without a
   version store: nothing of the event is applied, reads stay available, the
@@ -401,24 +426,40 @@ VR-style epoch fencing protects against events from a stale leader, but
   the status says it again after a restart, until you re-create the table on the
   follower or seed the replica anew. If the source did re-create one, drop and
   re-create it on the follower and reseed ([guide 09](./09-seed-recovery.md)).
+* **Leader refusal codes a follower can tell apart.** A Pull that misses a
+  required identity-fence check is refused with the `unsupported_operation`
+  wire code and is terminal: a follower that understands the code ends the
+  run with the typed seed refusal and the subscription is marked
+  `resync_required` (a truly old follower keeps retrying while the leader
+  keeps refusing — fail closed at the leader). Refusals of reads of a
+  quarantined destination (`resync_required`, downstream) and the
+  quarantine-cache check immediately before sending a Pull reply
+  (`replication_destination_quarantined`) are retryable. `denied_repo` and
+  `unknown_repo` map to `access_denied`. A Hello that fails or is answered
+  with an error is retried with back-off.
 * **Gaps stop the loop.** A version the journal could not keep (unreadable
   entry, lost tail that cannot be rebuilt from the WAL) is reported as `gap_at`;
   the loop stops with `ReplError::JournalGap` and marks the subscription
   `resync_required` (visible via `ReplicationStatus`/`ListSubscriptions`).
-  `Resume` does not repair data. There is no automatic snapshot/reseed: drop the
-  subscription and install a new replica from a seed
-  ([guide 09](./09-seed-recovery.md)). Details and remaining limits:
+  `Resume` does not repair data. There is no automatic snapshot/reseed:
+  the recovery is a new seed ([guide 09](./09-seed-recovery.md)); dropping
+  the subscription is optional, and a quarantined one drops only with the
+  explicit `confirm_quarantine` confirmation. Details and remaining limits:
   [Known Limitations §5](../KNOWN_LIMITATIONS.md#5-replication).
 * **A failed read is not a gap.** When the leader cannot read its journal it
   answers with an error and the follower asks again. The follower also asks
   again about a `gap_at` that neither `gap_first`/`gap_through` nor the journal
   floor of the Hello confirms. A transaction whose event does not fit one reply
   is such an error too; see Known Limitations §5.
-* **Two subscriptions for the same `(db, repo)` start two loops**, and
-  bookmark advancement is not atomic. Bookmarks live in `__tx__` without
-  flush ordering against follower data; after a crash a bookmark may be
-  ahead of the data. This persistence risk is **not verified on the on-disk
-  engine**.
+* **One loop per repository; bookmarks advance safely.** The supervisor
+  admits only one owner per `(db, repo)`: a second subscription covering
+  the same repository is marked terminal `duplicate_owner` at start. The
+  follower's apply is receipt-protected: data, counters, local journal and
+  the receipt (to `Materialized`) go into ONE atomic batch, and a separate
+  later checkpoint writes the bookmark+J and retires the receipt — a crash
+  between them costs at most a re-read of the same batch, never a bookmark
+  ahead of the data. Details:
+  [Known Limitations §5](../KNOWN_LIMITATIONS.md#5-replication).
 
 Existing operational limits remain: one shared `replicator` account
 (username+password) authenticates all follower subscriptions; there is no
@@ -472,8 +513,10 @@ logic (CRDT, last-write-wins, merge-функции).
 ## Что важно знать уже сейчас (дозированно)
 
 * **Changefeed and network pull are implemented; leader-follower
-  replication remains experimental and not for production data.** Version
-  ids, `from_version`/`wait_ms`, `gap_at` and VR-style epoch fencing exist.
+  replication is experimental and not for production data.** Version
+  ids, `from_version`/`wait_ms` and `gap_at` exist; `leader_epoch` is always
+  `1` today, and the identity fence (lineage/history epoch) is what stops a
+  stale source.
   Reported gaps stop the loop with `resync_required`; there is no automatic
   snapshot/reseed. Follower reads, indexes, counters and bookmarks have
   the limitations listed in Step 3; no election/quorum/failover/multi-primary/

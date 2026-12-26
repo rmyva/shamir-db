@@ -810,6 +810,7 @@ async fn drop_replication_catalogue_ops_hmac_gate_a3d93402() {
             BatchOp::DropSubscription(DropSubscriptionOp {
                 drop_subscription: "absent_subscription".into(),
                 hmac: None,
+                confirm_quarantine: false,
             }),
             2,
         ),

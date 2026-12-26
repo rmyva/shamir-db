@@ -57,7 +57,23 @@ async fn in_process_hello_refuses_quarantined_subscription_before_advertising_re
     flip_quarantine(&db).await;
     assert!(matches!(
         source.hello("follower").await.unwrap(),
-        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Validation
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::ResyncRequired
+    ));
+}
+
+/// Control for the pending long-poll tests above: an IMMEDIATE pull on an
+/// already-quarantined repo is refused by the serve-entry cache check
+/// (`read_quarantine_reason`, before any journal read) with the typed
+/// quarantine code, while the mid-poll flip surfaces through the journal
+/// read gate as the resync code.
+#[tokio::test]
+async fn immediate_in_process_pull_refuses_quarantined_repo_before_reading() {
+    let (db, source) = quarantined_source().await;
+    flip_quarantine(&db).await;
+    assert!(matches!(
+        source.pull("app", "main", 0, 10, None).await.unwrap(),
+        ReplResponse::Error { fault_code, .. }
+            if fault_code == WireFaultCode::ReplicationDestinationQuarantined
     ));
 }
 
@@ -133,6 +149,6 @@ async fn pending_in_process_long_poll_refuses_after_quarantine_flip() {
     hook.release.notify_one();
     assert!(matches!(
         pending.await.unwrap().unwrap(),
-        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::Validation
+        ReplResponse::Error { fault_code, .. } if fault_code == WireFaultCode::ResyncRequired
     ));
 }

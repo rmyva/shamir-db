@@ -692,9 +692,13 @@ pub fn canonical_batch_op(db: &str, op: &BatchOp) -> Result<Vec<u8>, CanonicalOp
             let crate::admin::DropSubscriptionOp {
                 drop_subscription,
                 hmac: _,
+                confirm_quarantine,
             } = x;
             e = Encoder::new(OpTag::DropSubscription);
             e.str(drop_subscription)?;
+            if *confirm_quarantine {
+                e.bool(true);
+            }
         }
         _ => return Err(CanonicalOpError::UnsupportedOperation),
     }

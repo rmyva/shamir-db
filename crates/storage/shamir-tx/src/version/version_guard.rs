@@ -157,6 +157,22 @@ impl VersionGuard {
         let _ = self.active_post_wal.remove_sync(&self.version);
     }
 
+    /// Finding 3: explicit settle for a PROVEN-unwritten allocation whose
+    /// durable per-version proof landed. Identical tracker effect to the
+    /// unarmed abort path (both trackers mark `Aborted`, the watermark
+    /// advances) but DISARMS the reopen-on-drop obligation first — the
+    /// durable proof is the evidence that nothing was written, so a
+    /// reopened gate must not demand reopen. Consumes the guard exactly
+    /// once; never drop an armed reopen-guard without this or `commit`.
+    pub fn settle_proven_unwritten(mut self) {
+        self.reopen_on_drop = false;
+        self.completion.mark(self.version, State::Aborted);
+        self.durable_completion.mark(self.version, State::Aborted);
+        self.advance_last_committed();
+        self.armed = false;
+        let _ = self.active_post_wal.remove_sync(&self.version);
+    }
+
     /// Advance `last_committed_version` to the tracker's current watermark
     /// via a monotonic `fetch_max` — identical to
     /// `RepoTxGate::sync_last_committed_from_watermark`.
