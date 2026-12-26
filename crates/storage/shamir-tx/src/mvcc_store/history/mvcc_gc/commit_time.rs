@@ -7,6 +7,7 @@ use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
 
 use super::super::super::{ts_key, MvccStore};
+use super::history_floor::floor_op;
 use crate::version_codec::decode_version_key;
 
 /// The stored value of a commit time: the millis (u64 LE), followed for a
@@ -56,18 +57,22 @@ impl MvccStore {
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.
     ///
-    /// cancel-safe: yes — every durable step is one atomic `transact`: the
-    /// floor value first (its own), then the removals with the commit
-    /// times. A cancelled call leaves either both steps, only the floor
-    /// (which only ever over-refuses), or neither.
+    /// cancel-safe: yes — the ONE `transact` is the only durable step, and
+    /// it carries the floor value together with the removals it covers.
+    /// A cancelled call leaves the disk exactly as before, or atomically
+    /// with both; the floor metadata lock is held until the `transact`
+    /// settled, so an older floor value can never overwrite a newer one on disk.
     pub(super) async fn remove_versions(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
         if doomed.is_empty() {
             return Ok(0);
         }
-        // Raised — and its value persisted — before the removal is visible.
+        // Raised before the removal is visible; when the disk value does
+        // not yet cover the floor, the metadata lock is HELD and the value
+        // rides in the same `transact` as the removals below.
         let replaced = doomed.iter().map(|d| d.replaced_by).max().unwrap_or(0);
-        self.raise_history_floor(replaced).await?;
-        // A read pinned meanwhile keeps what it needs.
+        let floor = self.raise_history_floor(replaced).await?;
+        // The fence in `raise_history_floor` pairs with `pin_as_of`, so a
+        // read pinned meanwhile keeps what it needs.
         let pinned = self.gate.scan_floor();
         doomed.retain(|d| d.replaced_by <= pinned);
         let mut times: TFxMap<u64, Option<Bytes>> = TFxMap::default();
@@ -147,7 +152,13 @@ impl MvccStore {
                 }
             }
         }
+        if let Some((target, _guard)) = &floor {
+            ops.push(floor_op(*target));
+        }
         self.history.transact(ops).await?;
+        if let Some((target, _)) = floor {
+            self.settle_history_floor(target);
+        }
 
         for (ts, version) in gone_times {
             self.ts_index_remove(ts, version);

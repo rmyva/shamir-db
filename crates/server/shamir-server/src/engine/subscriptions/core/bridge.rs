@@ -533,7 +533,8 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                     None,
                                     Some(gap_at),
                                 ) {
-                                    let _ = push.try_push(frame);
+                                    let _ =
+                                        push_required_gated(gate, push, sub_id, seq, frame).await;
                                 }
                                 return false;
                             }

@@ -376,7 +376,7 @@ as `{push, sub, seq, data?, gap_at?}`.
 | `1` (`sub`) | u64 | yes | Subscription id from the grant. |
 | `2` (`seq`) | u64 | yes | Per-sub monotonic sequence. Advanced only on successful push. |
 | `3` (`data`) | bytes (opaque) | only on `Event` | Payload bytes — encoding depends on `DeliverMode` (§5). |
-| `4` (`gap_at`) | u64 | only on `Gap` | Lower bound of the gap window (see §9, §13). MAY be absent on lag gaps. |
+| `4` (`gap_at`) | u64 | only on `Gap` | Position of the gap; its meaning depends on the cause (§9, §13): the inclusive upper bound of a purged-history gap, the unservable `from_version` after an actual journal gap, or absent on a lag gap. |
 
 `data` is a MessagePack bin and is opaque at this boundary; decoding is per-`DeliverMode`.
 
@@ -392,14 +392,29 @@ as `{push, sub, seq, data?, gap_at?}`.
 | `slow_consumer` | A required Event, Ready, or Gap frame could not be accepted after `SLOW_CONSUMER_THRESHOLD` attempts (default `100`), separated by 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are best-effort. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
 | `closed`        | Terminal. The subscription is gone server-side; no further pushes will arrive. Consumer SHOULD release local state.   |
 
-`gap` is emitted in two situations:
+`gap` is emitted in three situations:
 
-1. **Resume backfill**: the requested `from_version` is older than the journal can
-   serve (older than `JOURNAL_BACKFILL_LIMIT` events back). `gap_at = from_version`.
+1. **Journal gap**: the journal itself reports a gap — versions it cannot
+   account for. `gap_at` is the position the journal supplies for the gap;
+   this is not a page-size limit — the journal serves older versions page
+   by page.
 2. **Live lag**: the changefeed broadcast lagged this consumer. `gap_at` is absent.
+3. **Purged history**: the subscriber lacks the rights to see journal events of
+   versions a `PurgeHistory` has covered on the source table, or the purge marker
+   cannot be read (fail-closed). With a readable marker, `gap_at` is the table's
+   persisted purge-through watermark; it is **inclusive** — the event at
+   `gap_at` itself was purged or is withheld — and the client MUST reconcile
+   the versions at and below `gap_at` out-of-band before resuming from
+   `gap_at + 1`; resuming at `gap_at` or earlier ends the same way. With an unreadable marker, `gap_at` is the **rejected event's own
+   commit version**, not a cutoff: no version bound is known, and the client
+   must reconcile the whole range it subscribed to out-of-band.
 
-`slow_consumer` is followed by a best-effort `closed`. The client MUST treat the
-subscription as dead after either.
+The `gap` frame is required, delivered with the same push retry/backoff
+guarantees as event frames; retry exhaustion ends with `slow_consumer`.
+Both `slow_consumer` and `closed` are best effort. A purged-history `gap`
+that was accepted is followed by `closed` at the next sequence number. A
+closed delivery gate ends the loop at once — the subscription is already
+gone.
 
 ---
 

@@ -586,15 +586,35 @@ impl MvccStore {
     /// Returns the
     /// number of history version entries deleted.
     pub async fn purge_below_ts(&self, cutoff_millis: u64) -> DbResult<usize> {
+        self.purge_below_ts_through(cutoff_millis, u64::MAX).await
+    }
+
+    /// `purge_below_ts` with a version ceiling: nothing above `through` is
+    /// removed, in either scan (the marker version itself stays reclaimable
+    /// by a later uncapped pass). The #2628 caller passes the version it
+    /// recorded as the table's purge-through marker, so the reclamation
+    /// boundary and the marker can never drift apart when a commit lands
+    /// between marker write and removal — the marker always covers at least
+    /// what this purge actually deleted.
+    pub async fn purge_below_ts_through(
+        &self,
+        cutoff_millis: u64,
+        through: u64,
+    ) -> DbResult<usize> {
         // Phase 1: scan all history version entries, group by key.
         // ts-keys ([TS_TAG][v_be], 9 bytes) are skipped: decode_version_key
         // returns None for them (separator 0x00 != VERSION_SEP).
         // Snapshot once so both scans use the same retention boundary.
         let min_alive = self.gate.min_alive();
         // The newest version committed before the cutoff: what is older than a
-        // row's newest version up to it was replaced before the cutoff.
+        // row's newest version up to it was replaced before the cutoff. Clamped
+        // to the ceiling: a version above it stays this pass.
         let before = match cutoff_millis.checked_sub(1) {
-            Some(last) => self.version_at_or_before_ts(last).await?.unwrap_or(0),
+            Some(last) => self
+                .version_at_or_before_ts(last)
+                .await?
+                .unwrap_or(0)
+                .min(through),
             None => 0,
         };
         let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
@@ -633,6 +653,10 @@ impl MvccStore {
                 let Some((orig, version)) = decode_version_key(&phys_key) else {
                     continue;
                 };
+                // Above the ceiling: not this purge, marker or no marker.
+                if version > through {
+                    continue;
+                }
                 // A deleted row of which only the tombstone is left.
                 let dead = value.is_empty()
                     && version <= min_alive

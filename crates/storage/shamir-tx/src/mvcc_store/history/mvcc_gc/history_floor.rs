@@ -3,25 +3,22 @@
 //! depends on the retention policy: a table that keeps only the current
 //! version stores a block ceiling — never below the exact floor of any
 //! removal already on disk — and writes nothing while the floor advances
-//! inside one block, so an ordinary write pays no extra durable write for
-//! the floor. Any other policy stores the exact floor. Either way the
-//! value is in its own `transact` BEFORE the removals land, published to
-//! the in-memory "on disk" marker only when that `transact` succeeded, so
-//! a restart recovers a bound no removal can slip past. The recovered
-//! bound is clamped to the highest version still in the log, so the
-//! current version is never refused; erased data stays refused.
+//! inside one block; any other policy stores the exact floor. Either way
+//! the value rides in the SAME `transact` as the removals it covers, and
+//! the in-memory "on disk" marker is raised only when that `transact`
+//! succeeded, so a restart recovers a bound no removal can slip past.
+//! The recovered bound is taken verbatim from storage — never lowered to
+//! the keys that happen to survive a purge, and never to a gate's version
+//! counter, which proves nothing about this log's history.
 
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use futures::StreamExt;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{KvOp, RecordKey};
-use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
 
 use super::super::super::MvccStore;
 use crate::repo_tx_gate::SnapshotGuard;
-use crate::version_codec::decode_version_key;
 
 /// Neither a version key nor a commit-time key: both are at least 9 bytes.
 const FLOOR_KEY: [u8; 2] = [0x00, b'F'];
@@ -42,7 +39,7 @@ fn purge_through_key() -> RecordKey {
     Bytes::from_static(&PURGE_THROUGH_KEY).into()
 }
 
-fn floor_op(floor: u64) -> KvOp {
+pub(super) fn floor_op(floor: u64) -> KvOp {
     KvOp::Set(floor_key(), Bytes::copy_from_slice(&floor.to_le_bytes()))
 }
 
@@ -127,75 +124,71 @@ impl MvccStore {
                     Err(error) => return Err(error),
                 };
                 self.history_floor_ceiling.store(stored, Ordering::Release);
-                let recovered = if stored == 0 {
-                    0
-                } else {
-                    // Clamp to what the log still holds, so a live version
-                    // is never refused for having been reserved ahead.
-                    stored.min(self.highest_stored_version().await?)
-                };
-                self.history_floor.fetch_max(recovered, Ordering::AcqRel);
+                // The stored bound is recovered verbatim. A purge may have
+                // taken the newest keys, so what survives is NOT a lower
+                // bound, and a gate's version counter says nothing about
+                // what was ever committed on this log — neither may lower
+                // the floor. The stored value already covers every
+                // removal that landed before the restart.
+                self.history_floor.fetch_max(stored, Ordering::AcqRel);
                 self.history_floor_loaded.store(true, Ordering::Release);
             }
         }
         Ok(self.history_floor.load(Ordering::Acquire))
     }
 
-    /// The highest version the history log still holds, from the version
-    /// keys themselves (the ts-index is not durable for this purpose).
-    async fn highest_stored_version(&self) -> DbResult<u64> {
-        let mut highest = 0u64;
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
-        futures::pin_mut!(stream);
-        while let Some(batch) = stream.next().await {
-            for (physical, _) in batch? {
-                if let Some((_, version)) = decode_version_key(&physical) {
-                    highest = highest.max(version);
-                }
-            }
-        }
-        Ok(highest)
-    }
-
-    /// Raise the exact floor in memory before the removal becomes visible,
-    /// and persist the policy's value — the block ceiling for a
-    /// current-only table, the exact floor otherwise — in its own
-    /// `transact` before any version is removed. Serialized with the cold
-    /// load and with concurrent removers, so what lands on disk never
-    /// steps back below what memory has already refused.
-    pub(super) async fn raise_history_floor(&self, to: u64) -> DbResult<()> {
+    /// Raise the exact floor in memory before the removal becomes visible
+    /// and decide the value to persist with the removals: the block
+    /// ceiling for a current-only table, the exact floor otherwise. When
+    /// the disk already covers the target, nothing is reserved and no lock
+    /// is taken. Otherwise the metadata lock is HELD and returned with the
+    /// target: the caller must put `floor_op(target)` into the SAME
+    /// `transact` as the removals and call [`Self::settle_history_floor`]
+    /// after it succeeded, so a never-crossing cancellation leaves the
+    /// disk value unchanged and a later removal persists the floor again.
+    /// The fence pairs with `pin_as_of` and happens before the caller's
+    /// `scan_floor`.
+    pub(super) async fn raise_history_floor(
+        &self,
+        to: u64,
+    ) -> DbResult<Option<(u64, tokio::sync::MutexGuard<'_, ()>)>> {
         if to == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let before = self.history_floor().await?;
         if to > before {
             self.history_floor.fetch_max(to, Ordering::AcqRel);
-            // Pairs with the fence of `pin_as_of`.
+            // Pairs with the fence of `pin_as_of`; must be observed before
+            // the caller decides what a running scan still needs.
             fence(Ordering::SeqCst);
         }
         let current_only = self.retention().is_current_only();
-        let target = if current_only {
-            ceiling_of(self.history_floor.load(Ordering::Acquire))
-        } else {
-            self.history_floor.load(Ordering::Acquire)
+        let target = || {
+            let memory = self.history_floor.load(Ordering::Acquire);
+            if current_only {
+                ceiling_of(memory)
+            } else {
+                memory
+            }
         };
-        if target <= self.history_floor_ceiling.load(Ordering::Acquire) {
-            return Ok(());
+        if target() <= self.history_floor_ceiling.load(Ordering::Acquire) {
+            return Ok(None);
         }
-        let _guard = self.history_floor_lock.lock().await;
+        let guard = self.history_floor_lock.lock().await;
         // Another remover may have crossed while we waited for the lock;
         // the memory floor only ever grows, so recompute from it as is.
-        let target = if current_only {
-            ceiling_of(self.history_floor.load(Ordering::Acquire))
-        } else {
-            self.history_floor.load(Ordering::Acquire)
-        };
+        let target = target();
         if target <= self.history_floor_ceiling.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(None);
         }
-        self.history.transact(vec![floor_op(target)]).await?;
-        self.history_floor_ceiling.store(target, Ordering::Release);
-        Ok(())
+        Ok(Some((target, guard)))
+    }
+
+    /// A removal `transact` that carried `floor_op(target)` succeeded: the
+    /// value is on disk, so later reserving may rely on it.
+    pub(super) fn settle_history_floor(&self, stored: u64) {
+        self.history_floor_ceiling
+            .fetch_max(stored, Ordering::Release);
     }
 
     /// Keep what a read as of `version` needs for as long as the guard lives.

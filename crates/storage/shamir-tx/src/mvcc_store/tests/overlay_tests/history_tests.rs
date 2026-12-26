@@ -198,6 +198,81 @@ async fn purge_below_ts_respects_live_snapshot_floor() {
     mvcc.set_test_now(0);
 }
 
+/// #2628: the purge-through marker and the reclamation share one boundary.
+/// Writes that land after the marker is published (v3..v5) must survive a
+/// purge capped at the marker even with an unbounded time cutoff — an
+/// uncapped purge would reclaim them while the journal still serves their
+/// events, which the marker does not cover. A tombstone above the boundary
+/// survives too, `through: 0` removes nothing, and a later uncapped purge
+/// cleans up.
+#[tokio::test]
+async fn purge_below_ts_through_never_exceeds_the_marker() {
+    let mvcc = make_mvcc();
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+
+    let key = RecordKey::from(Bytes::from("k"));
+    mvcc.set_test_now(1_000);
+    mvcc.set_versioned(key.clone(), Bytes::from("v1"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(2_000);
+    let v2 = mvcc
+        .set_versioned(key.clone(), Bytes::from("v2"))
+        .await
+        .unwrap();
+
+    // The marker is published; v3..v5 are the writes that land afterwards.
+    mvcc.record_purge_through(v2).await.unwrap();
+    for (ts, value) in [(3_000, "v3"), (4_000, "v4"), (5_000, "v5")] {
+        mvcc.set_test_now(ts);
+        mvcc.set_versioned(key.clone(), Bytes::from(value))
+            .await
+            .unwrap();
+    }
+
+    // A lone tombstone of another key, written entirely above the boundary
+    // (no value version under it).
+    let t = RecordKey::from(Bytes::from("t"));
+    mvcc.set_test_now(6_000);
+    mvcc.delete_versioned(t.clone()).await.unwrap();
+
+    // A ceiling of 0 removes nothing at all.
+    let removed = mvcc.purge_below_ts_through(u64::MAX, 0).await.unwrap();
+    assert_eq!(removed, 0, "through=0 removes nothing");
+
+    // Capped at the marker: only v1 is reclaimed. v2..v5 and the
+    // above-boundary tombstone survive.
+    let removed = mvcc.purge_below_ts_through(u64::MAX, v2).await.unwrap();
+    assert_eq!(
+        removed, 1,
+        "only v1 goes under the cap; v2 (the marker) stays"
+    );
+    let versions: Vec<u64> = mvcc
+        .history_of(b"k")
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.version)
+        .collect();
+    assert_eq!(versions, vec![v2, v2 + 1, v2 + 2, v2 + 3]);
+    assert_eq!(mvcc.history_of(b"t").await.unwrap().len(), 1);
+    assert_eq!(mvcc.purge_through().await.unwrap(), v2);
+
+    // A later uncapped purge cleans what the cap held back; only the
+    // current version remains for `k`, and the lone tombstone is gone.
+    mvcc.purge_below_ts(u64::MAX).await.unwrap();
+    let versions: Vec<u64> = mvcc
+        .history_of(b"k")
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.version)
+        .collect();
+    assert_eq!(versions, vec![v2 + 3], "only the current v5 remains");
+    assert!(mvcc.history_of(b"t").await.unwrap().is_empty());
+    assert_eq!(mvcc.purge_through().await.unwrap(), v2, "monotone");
+}
+
 /// Unknown-ts version: a version whose ts-key is missing is NEVER
 /// purged (can't prove it's old enough).
 #[tokio::test]

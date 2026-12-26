@@ -42,6 +42,8 @@ struct IoCountingStore {
     transact_calls: AtomicUsize,
     /// Incremented in `get` when the key is a 9-byte ts key (TS_TAG 0x00).
     ts_reads: AtomicUsize,
+    /// Set ops on the floor key (`[0x00, b'F']`), across all `transact`s.
+    transact_floor_sets: AtomicUsize,
     removals_seen: Arc<AtomicUsize>,
     streamed_reclaim: Arc<AtomicBool>,
 }
@@ -55,6 +57,7 @@ impl IoCountingStore {
             max_transact_remove_ops: AtomicUsize::new(0),
             transact_calls: AtomicUsize::new(0),
             ts_reads: AtomicUsize::new(0),
+            transact_floor_sets: AtomicUsize::new(0),
             removals_seen: Arc::new(AtomicUsize::new(0)),
             streamed_reclaim: Arc::new(AtomicBool::new(false)),
         }
@@ -96,6 +99,14 @@ impl Store for IoCountingStore {
         }
         self.max_transact_remove_ops
             .fetch_max(remove_ops, Ordering::SeqCst);
+        let floor_sets = ops
+            .iter()
+            .filter(
+                |op| matches!(op, KvOp::Set(k, _) if k.len() == 2 && k.as_ref() == [0x00, b'F']),
+            )
+            .count();
+        self.transact_floor_sets
+            .fetch_add(floor_sets, Ordering::SeqCst);
         self.inner.transact(ops).await
     }
     fn iter_stream(
@@ -171,6 +182,11 @@ async fn rv_tx_088de4b5_age_scan_reclaim_batches_removals_into_one_transact() {
         "three writes + ONE batched reclaim transact"
     );
     assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        1,
+        "the exact floor rides in the SAME reclaim transact as the removals"
+    );
+    assert_eq!(
         history.transact_remove_ops.load(Ordering::SeqCst),
         2,
         "the reclaimed version's data+ts keys must be removed via ONE batched \
@@ -209,6 +225,12 @@ async fn rv_tx_088de4b5_fast_path_deferred_anchor_removal_is_batched() {
         history.transact_calls.load(Ordering::SeqCst),
         4,
         "3 writes + ONE batched deferred-anchor reclaim transact = 4"
+    );
+    assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        1,
+        "the reserved block ceiling rides in the SAME reclaim transact, \
+         not in its own write"
     );
     assert_eq!(
         history.ts_reads.load(Ordering::SeqCst),
@@ -339,4 +361,42 @@ async fn rv_tx_fb689ad7_vacuum_reports_scan_failure_and_retries() {
         .await
         .is_ok());
     assert_eq!(mvcc.ts_index_len(), 2);
+}
+
+/// The reserved floor ceiling is written once per version block and rides
+/// in the SAME transact as the reclaim: 1025 current-only overwrites
+/// reserve the first block exactly once (floor reaches 1024, still
+/// covered); the 1026th write pushes the floor to 1025 and opens the
+/// second block with exactly one more Set. Total transacts stay
+/// `2*N - 2` (each write, plus one reclaim transact from the third on).
+#[tokio::test]
+async fn floor_ceiling_sets_count_once_per_block_across_many_overwrites() {
+    let history = Arc::new(IoCountingStore::new());
+    let mvcc = make_counting_mvcc(history.clone());
+    let key = RecordKey::from(Bytes::from_static(b"block_key"));
+
+    for i in 1..=1025u32 {
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        1,
+        "one block, one floor Set"
+    );
+
+    mvcc.set_versioned(key.clone(), Bytes::from_static(b"v1026"))
+        .await
+        .unwrap();
+    assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        2,
+        "crossing into the second block adds exactly one Set"
+    );
+    assert_eq!(
+        history.transact_calls.load(Ordering::SeqCst),
+        2 * 1026 - 2,
+        "no transact exists just for the floor"
+    );
 }

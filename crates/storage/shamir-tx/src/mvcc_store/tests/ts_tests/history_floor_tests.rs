@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -158,14 +159,81 @@ async fn current_only_reserves_the_floor_block_once() {
         "overwrites inside the block write nothing"
     );
 
-    // The reservation survives a restart: what is gone stays refused, the
-    // newest version stays answerable.
+    // The reservation survives a restart: what is gone stays refused, and
+    // the reservation itself keeps refusing up to the block boundary —
+    // the stored ceiling is recovered verbatim, never lowered to whatever
+    // keys happen to survive.
     let reopened = store_over(Arc::clone(&history), 0).1;
     assert!(matches!(
         reopened.pin_as_of(1).await,
         Err(DbError::AsOfBelowHistoryFloor { .. })
     ));
-    assert!(reopened.pin_as_of(8).await.is_ok(), "the current version");
+    assert!(
+        matches!(
+            reopened.pin_as_of(8).await,
+            Err(DbError::AsOfBelowHistoryFloor { .. })
+        ),
+        "below the recovered ceiling is refused, even though v8 itself exists"
+    );
+    assert!(
+        reopened.pin_as_of(1024).await.is_ok(),
+        "the reserved ceiling itself is accepted"
+    );
+}
+
+/// A deleted row whose value AND tombstone are reclaimed must still be
+/// refused after a restart, with a fresh gate and with a stale positive
+/// one: the floor is recovered verbatim, never lowered to the keys that
+/// survive (with `keep_a`, only the older row `a` survives — the old
+/// recovery clamped to it and accepted the read of `b`'s insertion).
+#[tokio::test]
+async fn a_reclaimed_tombstone_stays_refused_after_a_restart() {
+    for keep_a in [false, true] {
+        let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        let (_, mvcc) = store_over(Arc::clone(&history), 0);
+        if keep_a {
+            mvcc.set_versioned(RecordKey::from_slice(b"a"), Bytes::from_static(b"A"))
+                .await
+                .unwrap();
+        }
+        let b = RecordKey::from_slice(b"b");
+        let inserted = mvcc
+            .set_versioned(b.clone(), Bytes::from_static(b"B"))
+            .await
+            .unwrap();
+        mvcc.delete_versioned(b.clone()).await.unwrap();
+        let removed = mvcc.vacuum_superseded(b.clone()).await.unwrap();
+        assert!(removed >= 2, "value and tombstone both go");
+        assert!(
+            mvcc.history_of(b"b").await.unwrap().is_empty(),
+            "keep_a={keep_a}: nothing of b remains"
+        );
+        assert_eq!(
+            mvcc.history_of(b"a").await.unwrap().is_empty(),
+            !keep_a,
+            "keep_a={keep_a}: only a's presence varies"
+        );
+
+        let fresh = store_over(Arc::clone(&history), 0).1;
+        assert!(
+            matches!(
+                fresh.pin_as_of(inserted).await,
+                Err(DbError::AsOfBelowHistoryFloor { .. })
+            ),
+            "keep_a={keep_a}: fresh gate refuses b's insertion"
+        );
+        // A gate seeded with a positive counter proves nothing about this
+        // log's history.
+        let stale_gate = Arc::new(RepoTxGate::new(inserted, inserted + 1));
+        let stale = MvccStore::new(Arc::clone(&history), stale_gate);
+        assert!(
+            matches!(
+                stale.pin_as_of(inserted).await,
+                Err(DbError::AsOfBelowHistoryFloor { .. })
+            ),
+            "keep_a={keep_a}: stale gate refuses b's insertion"
+        );
+    }
 }
 
 /// The purge-through marker (#2628) is durable and monotone: a restart
@@ -223,7 +291,8 @@ async fn a_deterministic_write_and_delete_model_matches_the_reads() {
         .iter()
         .map(|key| Bytes::from_static(key.as_bytes()))
         .collect();
-    let (_, mvcc) = store_over(Arc::new(InMemoryStore::new()), 0);
+    let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let (_, mvcc) = store_over(Arc::clone(&history), 0);
     let mut model: Vec<Timeline> = vec![Vec::new(); KEYS.len()];
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut held: Option<(u64, SnapshotGuard)> = None;
@@ -294,4 +363,87 @@ async fn a_deterministic_write_and_delete_model_matches_the_reads() {
     }
     assert!(accepted > 0, "the model must accept some historical pins");
     assert!(refused > 0, "the model must refuse some historical pins");
+
+    // Make every key live so the streaming comparison sees all of them.
+    drop(held);
+    let mut latest = 0u64;
+    for (key, key_name) in KEYS.iter().enumerate() {
+        let value = Bytes::from(format!("final-{key}"));
+        latest = mvcc
+            .set_versioned(RecordKey::from_slice(key_name.as_bytes()), value.clone())
+            .await
+            .unwrap();
+        model[key].push((latest, Some(value)));
+    }
+    let mut latest_after_writes = latest;
+
+    // Open a snapshot stream at `latest`, consume one batch, then keep
+    // writing against all keys (3 seeded cycles, so old versions are
+    // actually reclaimed) while the stream stays open: the drained
+    // stream must still be exactly the oracle at open.
+    let expected_at_open: Vec<(Bytes, Bytes)> = (0..KEYS.len())
+        .filter_map(|k| snapshot_at(&model, k, latest).map(|value| (key_bytes[k].clone(), value)))
+        .collect();
+    {
+        let stream = mvcc.snapshot_stream(1, latest);
+        futures::pin_mut!(stream);
+        let opened: Vec<(Bytes, Bytes)> = stream.next().await.unwrap().unwrap();
+        assert_eq!(opened.len(), 1, "one key per batch at batch size 1");
+        assert_eq!(&opened, &expected_at_open[..1], "first batch matches");
+        let mut seed_end = seed ^ 0xABCD_1234u64;
+        for (i, key_name) in KEYS.iter().cycle().take(9).enumerate() {
+            mvcc.set_test_now(300_000 + i as u64 * 1000);
+            let key = i % KEYS.len();
+            let random = xorshift(&mut seed_end);
+            let delete = (random >> 5).is_multiple_of(5);
+            let record = RecordKey::from_slice(key_name.as_bytes());
+            let value = Bytes::from(format!("post-{i}"));
+            let version = if delete {
+                mvcc.delete_versioned(record).await.unwrap()
+            } else {
+                mvcc.set_versioned(record, value.clone()).await.unwrap()
+            };
+            model[key].push((version, (!delete).then_some(value)));
+            latest_after_writes = version;
+        }
+        let mut drained = opened;
+        while let Some(batch) = stream.next().await {
+            drained.extend(batch.unwrap());
+        }
+        assert_eq!(
+            drained, expected_at_open,
+            "stream pinned at its open version"
+        );
+    }
+    drop(mvcc);
+
+    // Restart over the same history with a gate seeded at the actual
+    // latest version (a positive counter proves nothing about this log's
+    // history): old
+    // points stay refused, and the current stream matches the final
+    // oracle. `pin_as_of` is NOT called on the latest version: recovery
+    // conservatively refuses anything below the stored ceiling, and the
+    // streams below carry the answer instead.
+    let reopened = MvccStore::new(
+        Arc::clone(&history),
+        Arc::new(RepoTxGate::new(latest_after_writes, 1)),
+    );
+    assert!(matches!(
+        reopened.pin_as_of(1).await,
+        Err(DbError::AsOfBelowHistoryFloor { .. })
+    ));
+    let expected_final: Vec<(Bytes, Bytes)> = (0..KEYS.len())
+        .filter_map(|k| {
+            snapshot_at(&model, k, latest_after_writes).map(|value| (key_bytes[k].clone(), value))
+        })
+        .collect();
+    let stream = reopened.current_stream(1);
+    futures::pin_mut!(stream);
+    let mut actual: Vec<(Bytes, Bytes)> = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        assert_eq!(batch.len(), 1, "one key per batch at batch size 1");
+        actual.extend(batch);
+    }
+    assert_eq!(actual, expected_final, "current stream after the restart");
 }

@@ -24,10 +24,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   never silently incomplete.
 - A table that keeps only the current version records its history floor in
   blocks of 1024 versions, and writes nothing extra while the floor advances
-  inside one block. After a restart the stored floor is a block ceiling: it
-  can stand above the exact floor, and a historical read of additional
-  versions inside that block is then conservatively refused instead of
-  answered incompletely.
+  inside one block. After a restart the persisted block ceiling is used
+  directly as the floor: it can stand above the exact removal point, so
+  until the version count catches up an explicit `AsOf` read of a point
+  inside the last partially-used block — even one the previous run
+  answered — may be refused. `Latest` reads are unaffected.
 
 ### #2613, #2628
 - Fixed: the `history()` documentation claimed deleted rows appear with
@@ -41,9 +42,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   the purge had failed, so the operator believed erased data was done.
   It now returns an error when the transfer fails, and the purged version
   is remembered as a durable per-table watermark so an ordinary
-  subscriber with `from_version` receives a gap marker instead of events
-  for rows that were deleted and purged (debug-level logs for subscribe
-  and unsubscribe).
+  subscriber with `from_version` receives a required `Gap` frame at that
+  watermark — retried like an event frame, ending in `Closed` once
+  accepted — instead of events for rows that were deleted and purged (debug-level
+  logs for subscribe and unsubscribe). The same watermark limits
+  reclamation: writes above it remain for a later purge.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
