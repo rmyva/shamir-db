@@ -8,10 +8,8 @@ use tokio::sync::OwnedSemaphorePermit;
 
 /// An acquired compile-gate permit, still bound to its engine.
 ///
-/// Opaque to callers: the permit is alive for as long as the value exists and
-/// its `run` (or one of the source-service methods) keeps it — including the
-/// fixed-stack worker spawned inside the job, which moves the underlying
-/// [`OwnedSemaphorePermit`] onward so the Drop point is the worker's real exit.
+/// Consumed by the blocking job, which holds the permit until it finishes,
+/// including any scoped worker and subsequent host compilation.
 pub struct CompileGatePermit {
     pub(in crate::wasm) engine: Arc<WasmEngine>,
     pub(in crate::wasm) permit: OwnedSemaphorePermit,
@@ -24,8 +22,7 @@ impl CompileGatePermit {
     }
 
     /// Dispatches `job` on the compile thread under this already-acquired
-    /// permit. The permit is owned by the job frame; a job that moves it into
-    /// a worker thread keeps it alive until that worker exits. Under
+    /// permit. A caller timeout does not cancel the job. Under
     /// [`AdmissionPolicy::Admission`] the join is capped by its own
     /// `AdmissionLimits::max_compile_time` budget (independent of the permit
     /// wait's budget); under [`AdmissionPolicy::Load`] the join has no time cap.
@@ -110,12 +107,9 @@ pub(in crate::wasm) async fn acquire_compile_permit(
 ///
 /// Under [`AdmissionPolicy::Admission`] the wait for the permit and the join
 /// of the job are each capped by their own `max_compile_time` budget (two
-/// independent caps, not one shared deadline). On expiry the call returns an
-/// error but the job cannot be cancelled and finishes in the background (the
-/// structural caps are the real bound on its work); a job that holds the
-/// permit in its own worker keeps it until that worker's real exit (see
-/// `gate::lang_compile`). Under [`AdmissionPolicy::Load`] there is no time
-/// cap, the semaphore still applies.
+/// independent caps, not one shared deadline). A wait timeout starts no job.
+/// A join timeout leaves the blocking job running with its permit until it
+/// finishes. Under [`AdmissionPolicy::Load`] only the semaphore applies.
 ///
 /// The acquire half of this pair is public through
 /// [`crate::wasm::engine::WasmEngine::acquire_compile_permit`].

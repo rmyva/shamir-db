@@ -1,5 +1,6 @@
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::Path;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -187,16 +188,57 @@ async fn drop_removes_the_socket_file() {
     assert!(!path.exists(), "Drop must unlink the socket path");
 }
 
-/// RV-TRANSPORT-IPC-3C21F8FA: if restricting the socket file's permissions
-/// fails after `bind` created the file, the socket file must be removed
-/// before the error propagates — otherwise it leaks with default (wide)
-/// permissions and poisons the next start ("address in use").
+#[tokio::test]
+async fn longest_endpoint_with_one_byte_leaf_accepts_connections() {
+    let root = tempfile::tempdir_in("/tmp").expect("short temp root");
+    let limit = std::mem::size_of::<libc::sockaddr_un>()
+        - std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let padding = limit - root.path().as_os_str().len() - 4;
+    let parent = root.path().join("x".repeat(padding));
+    std::fs::create_dir(&parent).expect("long parent");
+    let endpoint = parent.join("s");
+    let path = endpoint.to_str().expect("utf8");
+    assert_eq!(path.len(), limit - 1);
+    for invalid in [String::new(), format!("{path}x")] {
+        assert_eq!(
+            IpcListener::bind(&invalid)
+                .await
+                .err()
+                .expect("invalid")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    check_initial_mode_and_cleanup(&endpoint).await;
+    let mut listener = IpcListener::bind(path).await.expect("maximum-length bind");
+    let mut client = crate::connect(path).await.expect("connect");
+    let mut server = listener.accept().await.expect("accept");
+    client.write_u8(42).await.expect("write");
+    assert_eq!(server.read_u8().await.expect("read"), 42);
+    drop(listener);
+    assert!(!endpoint.exists());
+}
+
 #[tokio::test]
 async fn rv_transport_ipc_3c21f8fa_failed_chmod_removes_socket_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("shamir-test.sock");
 
-    let result = crate::unix::IpcListener::bind_with(&path, |staged_path| {
+    check_initial_mode_and_cleanup(&path).await;
+    // Verify safe rebinding after cleanup: the real `bind` (real chmod)
+    // must succeed on the same path now that the failed socket file is gone.
+    let rebound = IpcListener::bind(path.to_str().expect("utf8 path")).await;
+    assert!(rebound.is_ok(), "re-bind after cleanup must succeed");
+    drop(rebound);
+}
+
+async fn check_initial_mode_and_cleanup(path: &Path) {
+    let observed = std::cell::Cell::new(false);
+    let result = crate::unix::IpcListener::bind_with(path, |staged_path| {
+        let inode = std::fs::symlink_metadata(staged_path).expect("initial socket inode");
+        assert!(inode.file_type().is_socket());
+        assert_eq!(inode.permissions().mode() & 0o7777 & !0o600, 0);
+        observed.set(true);
         let staging_parent = staged_path.parent().expect("staging parent");
         assert_eq!(
             std::fs::metadata(staging_parent)
@@ -212,24 +254,19 @@ async fn rv_transport_ipc_3c21f8fa_failed_chmod_removes_socket_file() {
     })
     .await;
 
+    assert!(observed.get(), "must reach the pre-chmod observation");
     assert!(result.is_err(), "bind_with must propagate the perms error");
     assert!(
         !path.exists(),
         "socket file must be removed on set_permissions failure"
     );
     assert_eq!(
-        std::fs::read_dir(dir.path())
+        std::fs::read_dir(path.parent().expect("parent"))
             .expect("read temp directory")
             .count(),
         0,
         "failed bind must clean up the private staging directory"
     );
-
-    // Verify safe rebinding after cleanup: the real `bind` (real chmod)
-    // must succeed on the same path now that the failed socket file is gone.
-    let rebound = IpcListener::bind(path.to_str().expect("utf8 path")).await;
-    assert!(rebound.is_ok(), "re-bind after cleanup must succeed");
-    drop(rebound);
 }
 
 /// RV-TRANSPORT-IPC-07D10AFD: bind-on-existing-path semantics pin — a

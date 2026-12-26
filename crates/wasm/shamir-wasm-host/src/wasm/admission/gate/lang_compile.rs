@@ -11,31 +11,16 @@
 //!
 //! # Lifecycle: exactly ONE compile-gate permit
 //!
-//! Both factories derive the admission policy from the engine (never the
-//! caller's `options.admission`), run `WasmEngine::validate_limits` first
-//! (mirroring `from_binary_admitted_blocking`), acquire one gate permit via
-//! `WasmEngine::acquire_compile_permit` and wrap the entire
-//! compile+admit+build body in `CompileGatePermit::run` — the same
-//! single-permit discipline as `check_module` and
-//! `WasmFunction::from_binary_admitted_blocking`, which are NEVER nested
-//! here (each owns its own gate). The permit wait and the join are capped
-//! by independent `max_compile_time` budgets; the wait expires BEFORE the
-//! permit is granted; a join timeout cannot cancel the worker and no output
-//! is persisted on expiry.
+//! The free factories validate limits before acquiring the permit. The split
+//! methods consume an existing permit and validate limits before dispatch.
+//! Both use engine admission limits and keep the permit in the blocking job
+//! through the scoped worker join, host admission and Wasmtime compilation.
+//! The worker scope joins even on unwind. Spawn failure releases the permit
+//! when the blocking job returns.
 //!
-//! # Permit acquire/hold/drop points
-//!
-//! * ACQUIRE: in `acquire_compile_permit` (directly, or inside
-//!   `run_gated_compile`), before the blocking job starts.
-//! * HOLD: the gate passes the owned permit into the job closure, which
-//!   moves it onward into the fixed-stack worker thread's closure.
-//! * DROP: the END OF THE WORKER THREAD's closure — the design rule
-//!   "retain the permit until the real worker exits, not merely until its
-//!   join handle is dropped". A timeout rejects the caller but never
-//!   cancels the running worker (which still holds the permit) and never
-//!   persists output.
-//! * SPAWN FAILURE: the worker never started, so the permit drops with the
-//!   blocking closure — the retention rule is about a RUNNING worker.
+//! Permit acquisition and waiting for the blocking job each have their own
+//! `max_compile_time` budget. A job timeout rejects the caller without
+//! cancelling the job or releasing its permit. Neither factory persists output.
 
 use crate::runtime::error::{FnResult, FunctionError};
 use crate::wasm::admission::gate::check::check_module_ungated;
@@ -49,7 +34,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OwnedSemaphorePermit;
 
 /// Fixed-stack worker size for the compiler (design sections 5/6). Stack
 /// size is not isolation: `catch_unwind` cannot protect against stack
@@ -85,9 +69,7 @@ impl WasmEngine {
 impl CompileGatePermit {
     /// Compiles `source` while holding this permit and assembles a hosted
     /// [`WasmFunction`]; consumes the permit. One gate permit covers compile
-    /// + admission + build; the permit drops with the fixed-stack worker's
-    /// real exit. The caller's `options.admission` is never trusted: it is
-    /// replaced by the engine's limits.
+    /// + admission + build. The engine limits replace `options.admission`.
     pub async fn create_shamir_source(
         self,
         source: String,
@@ -99,8 +81,8 @@ impl CompileGatePermit {
         options.admission = *self.engine().admission_limits();
         let policy = AdmissionPolicy::Admission(*self.engine().admission_limits());
         let engine = Arc::clone(self.engine());
-        self.run(&policy, move |permit| {
-            let (wasm, signature) = compile_in_worker(permit, &policy, source, options)?;
+        self.run(&policy, move |_permit| {
+            let (wasm, signature) = compile_in_worker(&policy, source, options)?;
             // Host-side second admission (the compiler already self-admitted
             // under the same limits).
             let report = admit_module(&wasm, &policy)?;
@@ -125,8 +107,8 @@ impl CompileGatePermit {
         options.admission = *self.engine().admission_limits();
         let policy = AdmissionPolicy::Admission(*self.engine().admission_limits());
         let engine = Arc::clone(self.engine());
-        self.run(&policy, move |permit| {
-            let (wasm, _) = compile_in_worker(permit, &policy, source, options)?;
+        self.run(&policy, move |_permit| {
+            let (wasm, _) = compile_in_worker(&policy, source, options)?;
             check_module_ungated(&engine, &wasm, &policy, mode)
         })
         .await
@@ -181,80 +163,65 @@ pub async fn check_shamir_source(
         .await
 }
 
-/// Runs `shamir_lang::compile` on the fixed-stack worker while holding the
-/// gate permit; returns the emitted bytes and optional checked-call signature.
-///
-/// Permit lifecycle: the permit acquired by the enclosing
-/// `run_gated_compile` is moved INTO the worker thread's closure here, so
-/// its Drop point is the end of the worker thread's closure (the worker's
-/// real exit), not this blocking closure's return — see the module docs.
-/// The worker is never cancelled; on a time-cap expiry the caller is
-/// rejected but the worker keeps running with the permit.
+/// Join the fixed-stack worker even on receive timeout or unwind, before
+/// the enclosing blocking job can release its permit.
 fn compile_in_worker(
-    permit: OwnedSemaphorePermit,
     policy: &AdmissionPolicy,
     source: String,
     options: CompileOptions,
 ) -> FnResult<(Vec<u8>, Option<Vec<u8>>)> {
     let (tx, rx) = mpsc::channel::<FnResult<(Vec<u8>, Option<Vec<u8>>)>>();
-    let worker = std::thread::Builder::new()
-        .name("shamir-lang-compile".to_string())
-        .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || {
-            // The gate permit's Drop point is the END of this closure — the
-            // worker's real exit — not the blocking closure's return.
-            let _permit = permit;
-            let outcome =
-                catch_unwind(AssertUnwindSafe(|| shamir_lang::compile(&source, &options)))
-                    .map(|compiled| {
-                        compiled
-                            .map(|module| (module.wasm, module.signature))
-                            .map_err(|error| render_compile_error(&error))
-                    })
-                    .unwrap_or_else(|payload| Err(render_panic(payload)));
-            // If the receiver is gone (timeout expiry) the send fails and
-            // is dropped: the worker still finishes and releases the permit.
-            let _ = tx.send(outcome.map_err(FunctionError::Compute));
-        })
-        .map_err(|error| {
-            // The worker never started, so the permit correctly drops with
-            // this blocking closure (retention is about a RUNNING worker).
-            FunctionError::Compute(format!(
-                "failed to spawn the shamir compile worker: {error}"
-            ))
-        })?;
-    // The receive cap comes from the policy, never from the caller:
-    // `Load` does not inherit the Admission timeout (design section 6).
-    let joined = match compile_time_cap(policy) {
-        Some(cap) => match rx.recv_timeout(cap) {
-            Ok(outcome) => outcome,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(FunctionError::Compute(format!(
-                "shamir compile exceeded the compile time cap of {cap:?}; \
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("shamir-lang-compile".to_string())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn_scoped(scope, move || {
+                let outcome =
+                    catch_unwind(AssertUnwindSafe(|| shamir_lang::compile(&source, &options)))
+                        .map(|compiled| {
+                            compiled
+                                .map(|module| (module.wasm, module.signature))
+                                .map_err(|error| render_compile_error(&error))
+                        })
+                        .unwrap_or_else(|payload| Err(render_panic(payload)));
+                let _ = tx.send(outcome.map_err(FunctionError::Compute));
+            })
+            .map_err(|error| {
+                FunctionError::Compute(format!(
+                    "failed to spawn the shamir compile worker: {error}"
+                ))
+            })?;
+        // The receive cap comes from the policy, never from the caller:
+        // `Load` does not inherit the Admission timeout (design section 6).
+        let joined = match compile_time_cap(policy) {
+            Some(cap) => match rx.recv_timeout(cap) {
+                Ok(outcome) => outcome,
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(FunctionError::Compute(format!(
+                    "shamir compile exceeded the compile time cap of {cap:?}; \
                  the module is rejected"
-            ))),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(FunctionError::Compute(
-                "I001: internal invariant: shamir compile worker closed its \
+                ))),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(FunctionError::Compute(
+                    "I001: internal invariant: shamir compile worker closed its \
                  channel without a result"
-                    .to_string(),
-            )),
-        },
-        None => match rx.recv() {
-            Ok(outcome) => outcome,
+                        .to_string(),
+                )),
+            },
+            None => match rx.recv() {
+                Ok(outcome) => outcome,
+                Err(_) => Err(FunctionError::Compute(
+                    "I001: internal invariant: shamir compile worker closed its \
+                 channel without a result"
+                        .to_string(),
+                )),
+            },
+        };
+        match worker.join() {
+            Ok(()) => joined,
             Err(_) => Err(FunctionError::Compute(
-                "I001: internal invariant: shamir compile worker closed its \
-                 channel without a result"
-                    .to_string(),
+                "I001: internal invariant: shamir compile worker join failed".to_string(),
             )),
-        },
-    };
-    // After a successful receive, rejoin the worker: catch_unwind already
-    // converts compile panics, so a join failure here is defensive only.
-    match worker.join() {
-        Ok(()) => joined,
-        Err(_) => Err(FunctionError::Compute(
-            "I001: internal invariant: shamir compile worker join failed".to_string(),
-        )),
-    }
+        }
+    })
 }
 
 /// The blocking-side receive cap: [`AdmissionPolicy::Admission`] inherits

@@ -30,7 +30,7 @@ impl SystemStore {
     /// Called at open or with the rebuild mutex held after invalidation.
     pub(super) async fn rebuild_function_metadata(&self) -> DbResult<Arc<FunctionMetadata>> {
         let mut metadata = FunctionMetadata::default();
-        for record in self.load_functions().await? {
+        for record in self.scan_function_rows().await? {
             let Some(name) = record.get("name").and_then(QueryValue::as_str) else {
                 continue;
             };
@@ -49,10 +49,11 @@ impl SystemStore {
             return Ok(snapshot);
         }
         let _guard = self.function_metadata_rebuild.lock().await;
-        match self.function_metadata.load_full() {
-            Some(snapshot) => Ok(snapshot),
-            None => self.rebuild_function_metadata().await,
-        }
+        // Only boot and writers may read payloads. A failed recovery (or a
+        // panicked writer) is not an authoritative empty catalogue.
+        self.function_metadata
+            .load_full()
+            .ok_or_else(|| DbError::Internal("function catalogue metadata unavailable".into()))
     }
 
     async fn publish_function_change(
@@ -75,6 +76,11 @@ impl SystemStore {
         }
         self.function_metadata.store(Some(snapshot));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_function_metadata_for_test(&self) {
+        self.function_metadata.store(None);
     }
 
     #[cfg(test)]
@@ -145,7 +151,7 @@ impl SystemStore {
     ) -> DbResult<()> {
         let mut rec = record.clone();
         meta.inject_into(&mut rec);
-        self.replace_function_record(name, &rec).await
+        self.mutate_function(name, Some(rec)).await
     }
 
     pub(super) async fn replace_function_record(
@@ -153,9 +159,45 @@ impl SystemStore {
         name: &str,
         record: &QueryValue,
     ) -> DbResult<()> {
-        let _guard = self.function_metadata_rebuild.lock().await;
+        self.mutate_function(name, Some(record.clone())).await
+    }
+
+    /// Remove a function catalogue entry by name.
+    pub async fn remove_function(&self, name: &str) -> DbResult<()> {
+        self.mutate_function(name, None).await
+    }
+
+    async fn mutate_function(&self, name: &str, record: Option<QueryValue>) -> DbResult<()> {
+        // Cancellation while queued writes nothing. Once admitted, the task
+        // owns serialization through commit, durability and publication.
+        let guard = self.function_metadata_rebuild.clone().lock_owned().await;
         self.catalogue_write_fault_gate()?;
-        let previous = self.function_metadata.swap(None);
+        let store = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let previous = store.function_metadata.swap(None);
+            let result = match &record {
+                Some(row) => store.persist_function_row(&name, row).await,
+                None => store.delete_function_row(&name).await,
+            };
+            if let Err(write_error) = result {
+                // The durability tail can fail after commit. Never restore
+                // old permissions on the assumption that nothing changed.
+                if let Err(recovery_error) = store.rebuild_function_metadata().await {
+                    log::error!("function metadata recovery failed: {recovery_error}");
+                }
+                return Err(write_error);
+            }
+            store
+                .publish_function_change(previous, &name, record.as_ref())
+                .await
+        })
+        .await
+        .map_err(|error| DbError::Internal(format!("function catalogue writer: {error}")))?
+    }
+
+    async fn persist_function_row(&self, name: &str, record: &QueryValue) -> DbResult<()> {
         let table = self.table(TABLE_FUNCTIONS).await?;
         // First-ever save: no prior row exists (and `name` is un-interned),
         // so the replace's DELETE half is skipped entirely.
@@ -205,16 +247,10 @@ impl SystemStore {
         .await
         .map_err(|e| DbError::Internal(e.to_string()))?;
         self.persist_table_interner(&table, None).await?;
-        self.flush_system_repo_durable(&table).await?;
-        self.publish_function_change(previous, name, Some(record))
-            .await
+        self.flush_system_repo_durable(&table).await
     }
 
-    /// Remove a function catalogue entry by name.
-    pub async fn remove_function(&self, name: &str) -> DbResult<()> {
-        let _guard = self.function_metadata_rebuild.lock().await;
-        self.catalogue_write_fault_gate()?;
-        let previous = self.function_metadata.swap(None);
+    async fn delete_function_row(&self, name: &str) -> DbResult<()> {
         let table = self.table(TABLE_FUNCTIONS).await?;
         // Never-written catalogue: nothing matches — absent, not an error.
         if table
@@ -223,7 +259,7 @@ impl SystemStore {
             .await?
             .is_none()
         {
-            return self.publish_function_change(previous, name, None).await;
+            return Ok(());
         }
         let op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new(TABLE_FUNCTIONS),
@@ -236,8 +272,7 @@ impl SystemStore {
         };
         self.delete_via_implicit_tx(&table, &op).await?;
         // Durable DDL — sync_wal + flush via shared helper.
-        self.flush_system_repo_durable(&table).await?;
-        self.publish_function_change(previous, name, None).await
+        self.flush_system_repo_durable(&table).await
     }
 
     /// Load every persisted user record (including `password_hash` —
@@ -257,6 +292,11 @@ impl SystemStore {
 
     /// Load every persisted function catalogue record.
     pub async fn load_functions(&self) -> DbResult<Vec<QueryValue>> {
+        let _guard = self.function_metadata_rebuild.lock().await;
+        self.scan_function_rows().await
+    }
+
+    async fn scan_function_rows(&self) -> DbResult<Vec<QueryValue>> {
         #[cfg(test)]
         self.count_function_catalogue_read();
         let table = self.table(TABLE_FUNCTIONS).await?;
@@ -281,6 +321,9 @@ impl SystemStore {
 
     /// Load a single function catalogue record by name.
     pub async fn load_function(&self, name: &str) -> DbResult<Option<QueryValue>> {
+        // A cancelled DDL caller may have released its per-name lock
+        // while its owned writer is still committing.
+        let _guard = self.function_metadata_rebuild.lock().await;
         #[cfg(test)]
         self.count_function_catalogue_read();
         let table = self.table(TABLE_FUNCTIONS).await?;

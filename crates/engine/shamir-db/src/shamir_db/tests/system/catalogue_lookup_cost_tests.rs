@@ -286,6 +286,92 @@ async fn rv_db_a7a29b02_factory_skip_has_repository_context_in_source() {
 }
 
 #[tokio::test]
+async fn failed_and_cancelled_catalogue_writes_publish_revocations_before_calls() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    let store = db.system_store();
+    let name = "revoked";
+    db.register_fn(name, false, |_, _, _| async { Ok(QueryValue::Null) })
+        .unwrap();
+    let mut fields = new_map();
+    fields.insert("name".to_string(), QueryValue::Str(name.into()));
+    fields.insert("lang".to_string(), QueryValue::Str("rust".into()));
+    fields.insert("kind".to_string(), ArtifactKind::Native.as_query_value());
+    fields.insert(
+        "source".to_string(),
+        QueryValue::Str("x".repeat(1024 * 1024)),
+    );
+    let mut record = QueryValue::Map(fields);
+    FunctionMeta::new(Visibility::Public, Security::Invoker, vec![], vec![])
+        .inject_into(&mut record);
+    let mut restricted = ResourceMeta::open();
+    restricted.mode = 0o700;
+    for cancel in [false, true] {
+        store
+            .save_function(name, &record, &ResourceMeta::open())
+            .await
+            .unwrap();
+        db.invoke_function_as(name, Params::new(), Actor::User(7))
+            .await
+            .unwrap();
+        if cancel {
+            let tail = store.arm_durability_tail_rendezvous(1);
+            {
+                let write = store.save_function(name, &record, &restricted);
+                tokio::pin!(write);
+                tokio::select! {
+                    () = tail.parked() => {},
+                    result = &mut write => panic!("write missed rendezvous: {result:?}"),
+                }
+            } // Drop the caller after commit but before publication.
+            assert!(futures::poll!(Box::pin(store.load_function_service(name))).is_pending());
+            assert!(futures::poll!(Box::pin(store.remove_function(name))).is_pending());
+            tail.release();
+        } else {
+            store.arm_durability_tail_faults(1);
+            let before = store.function_catalogue_byte_count();
+            store
+                .save_function(name, &record, &restricted)
+                .await
+                .expect_err("post-commit fault");
+            assert!(store.function_catalogue_byte_count() - before >= 1024 * 1024);
+        }
+        let before = store.function_catalogue_byte_count();
+        assert!(db
+            .invoke_function_as(name, Params::new(), Actor::User(7))
+            .await
+            .is_err());
+        db.invoke_function_as(name, Params::new(), Actor::System)
+            .await
+            .unwrap();
+        let rows = store.load_function_services().await.unwrap();
+        assert!(rows.iter().any(
+            |row| row.get("name").and_then(QueryValue::as_str) == Some(name)
+                && ResourceMeta::from_record(row).mode == restricted.mode
+        ));
+        let bytes = store.function_catalogue_byte_count() - before;
+        assert!((1..1024 * 100).contains(&bytes), "service reads: {bytes}");
+    }
+    // Model a recovery that could not publish. Even privileged calls
+    // must not turn an unknown catalogue into a cache miss or a scan.
+    store.invalidate_function_metadata_for_test();
+    let before = store.function_catalogue_byte_count();
+    assert!(db
+        .invoke_function_as(name, Params::new(), Actor::System)
+        .await
+        .is_err());
+    assert!(store.load_function_services().await.is_err());
+    assert_eq!(store.function_catalogue_byte_count(), before);
+    store.arm_durability_tail_faults(1);
+    store
+        .remove_function(name)
+        .await
+        .expect_err("post-delete fault");
+    let before = store.function_catalogue_byte_count();
+    assert!(store.load_function_service(name).await.unwrap().is_none());
+    assert_eq!(store.function_catalogue_byte_count(), before);
+}
+
+#[tokio::test]
 async fn invocation_reads_one_function_and_one_settings_snapshot() {
     let db = ShamirDb::init_memory().await.unwrap();
     db.register_fn("sample", false, |_, _, _| async {

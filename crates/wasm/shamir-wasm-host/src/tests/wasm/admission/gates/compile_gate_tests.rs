@@ -2,8 +2,8 @@
 
 use crate::tests::wasm::admission::support::{limits_with, module};
 use crate::{
-    check_module, AdmissionLimits, AdmissionPolicy, CompileOptions, FnResult, ModuleReport,
-    TierMode, WasmEngine, WasmEngineOptions, WasmFunction, WasmLimits,
+    check_module, AdmissionLimits, AdmissionPolicy, CompileOptions, FnResult, FunctionError,
+    ModuleReport, TierMode, WasmEngine, WasmEngineOptions, WasmFunction, WasmLimits,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -196,4 +196,30 @@ async fn held_permit_runs_the_source_check_and_is_released() {
         1,
         "the permit must be released after the job"
     );
+}
+
+#[tokio::test]
+async fn source_create_and_check_hold_the_gate_during_host_compilation() {
+    for create in [true, false] {
+        let engine = engine_with_gate(1);
+        let held = Arc::clone(&engine).acquire_compile_permit().await.unwrap();
+        let options = CompileOptions::default();
+        let limits = WasmLimits::default();
+        // Force the optimized path independently of fast-tier availability.
+        if create {
+            held.create_shamir_source(SCALAR.to_string(), options, limits, TierMode::Now)
+                .await
+                .unwrap();
+        } else {
+            held.check_shamir_source(SCALAR.to_string(), options, limits, TierMode::Now)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            engine.faults().host_compile_available.get(),
+            Some(&0),
+            "create={create}"
+        );
+        assert_eq!(engine.compile_permits().available_permits(), 1);
+    }
 }

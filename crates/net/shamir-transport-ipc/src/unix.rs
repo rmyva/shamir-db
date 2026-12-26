@@ -11,15 +11,11 @@
 //! scope (identity-guarded cleanup protects the final socket entry only).
 
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use tokio::net::{UnixListener as TokioUnixListener, UnixStream};
-
-// POSIX uid_t is an unsigned int on supported Unix targets.
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
+use tokio::net::{UnixListener as TokioUnixListener, UnixSocket, UnixStream};
 
 /// Owner-only (`0600`) Unix domain socket listener.
 pub struct IpcListener {
@@ -75,7 +71,7 @@ impl IpcListener {
             .unwrap_or(Path::new("/"));
         let parent_metadata = std::fs::metadata(parent)?;
         // SAFETY: geteuid has no preconditions and returns the effective UID of this process.
-        let effective_uid = unsafe { geteuid() };
+        let effective_uid = unsafe { libc::geteuid() };
         if parent_metadata.uid() != effective_uid || parent_metadata.mode() & 0o022 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -87,11 +83,18 @@ impl IpcListener {
         // staged name is one hard link; the published link keeps the
         // socket alive).
         let staging = StagingDir::create(parent, effective_uid)?;
-        let inner = TokioUnixListener::bind(&staging.socket_path)?;
+        let socket = UnixSocket::new_stream()?;
+        // A cancelled await leaves cleanup with the blocking job. It never
+        // publishes the socket, even if it has already started the helper.
+        let (staging, socket) = tokio::task::spawn_blocking(move || {
+            staging.bind_private(&socket)?;
+            Ok::<_, io::Error>((staging, socket))
+        })
+        .await??;
         let metadata = std::fs::symlink_metadata(&staging.socket_path)?;
-        if !metadata.file_type().is_socket() {
+        if !metadata.file_type().is_socket() || metadata.mode() & 0o7177 != 0 {
             return Err(io::Error::other(
-                "staged IPC endpoint was replaced before permissions were applied",
+                "staged IPC endpoint is not an owner-only socket",
             ));
         }
         let identity = (metadata.dev(), metadata.ino());
@@ -108,6 +111,7 @@ impl IpcListener {
                 "staged IPC socket is not exactly owner-only 0600",
             ));
         }
+        let inner = socket.listen(1024)?;
         // Publish: no-clobber link of the already-private socket. A stale
         // occupant of the public path is reclaimed first; a live one
         // refuses the bind and leaves the original untouched.
@@ -174,13 +178,92 @@ struct StagingDir {
 }
 
 impl StagingDir {
+    fn bind_private(&self, socket: &UnixSocket) -> io::Result<()> {
+        let fd = socket.as_raw_fd();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // Linux takes the creation mode from the socket inode. Cap it
+            // before bind even where a default ACL supersedes the umask.
+            // SAFETY: socket owns this live descriptor throughout fchmod.
+            if unsafe { libc::fchmod(fd, 0o600) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if self.socket_path.as_os_str().len() < 108 {
+                return socket.bind(&self.socket_path);
+            }
+        }
+        // Other Unix needs an isolated umask. A relative bind also avoids
+        // spending any of the public sun_path budget on the staging name.
+        let dir = std::fs::File::open(&self.dir)?;
+        let dir_fd = dir.as_raw_fd();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // Keep dir open through bind. Without a matching procfs alias,
+            // fall through to the isolated relative bind below.
+            let alias = PathBuf::from(format!("/proc/self/fd/{dir_fd}"));
+            let opened = dir.metadata()?;
+            if std::fs::metadata(&alias)
+                .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == (opened.dev(), opened.ino()))
+            {
+                return socket.bind(alias.join("s"));
+            }
+        }
+        // SAFETY: sockaddr_un contains integers and a byte array. Zeroing
+        // also terminates the single-byte relative name.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as _;
+        addr.sun_path[0] = b's' as _;
+        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 2) as libc::socklen_t;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            addr.sun_len = len as _;
+        }
+        let ptr = std::ptr::addr_of!(addr).cast::<libc::sockaddr>();
+
+        // SAFETY: only the child changes cwd and umask. Both descriptors and
+        // the initialized address are inherited. No allocation, unwinding,
+        // Rust cleanup or non-async-signal-safe calls before _exit. Binding
+        // changes the shared socket; only the parent verifies and listens.
+        let pid = unsafe {
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::umask(0o177);
+                if libc::fchdir(dir_fd) != 0 || libc::bind(fd, ptr, len) != 0 {
+                    libc::_exit(1);
+                }
+                libc::_exit(0);
+            }
+            pid
+        };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: wait for this specific child, with writable status storage.
+            if unsafe { libc::waitpid(pid, &mut status, 0) } == pid {
+                if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                    return Ok(());
+                }
+                return Err(io::Error::other("private IPC bind helper failed"));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
     /// Creates `.<pid-hex>_<suffix-hex>` under `parent` with `DirBuilder`
     /// mode `0700` (no global umask mutation; the umask can only narrow the
     /// mode, and the post-create check rejects a directory that lost owner
-    /// bits or gained group/other bits). A pre-existing entry is never
-    /// adopted: each occupied suffix is skipped. The compact name and the
-    /// single-character socket name keep the extra directory's cost to the
-    /// `sockaddr_un` path length minimal (macOS allows 104 bytes).
+    /// bits or gained group/other bits). Occupied names are skipped.
     fn create(parent: &Path, effective_uid: u32) -> io::Result<Self> {
         let pid = std::process::id();
         for suffix in 0..256u32 {

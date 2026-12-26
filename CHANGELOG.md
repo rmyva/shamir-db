@@ -18,17 +18,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Unix IPC socket permissions
 - Fixed: a newly bound Unix IPC socket could be visible at its public path
-  before its permissions were restricted. It is now created in a private
-  staging directory and published only after being restricted to owner-only.
+  before its permissions were restricted. The socket now starts owner-only
+  in a private directory and is published only after verifying mode 0600
+  and starting to listen. Staging no longer shortens the supported path.
 
 ### Function catalogue reads and compile deadlines
-- Fixed: calling stored functions and resolving checked nested calls now read
-  service metadata without loading the potentially large module/source fields.
-  Shamir create/check captures callable signatures under one compile permit.
-- Fixed: compile-permit waits now have their own admission compile-time cap,
-  rather than waiting indefinitely behind a busy gate. The permit wait and the
-  compile join are each capped by `max_compile_time` independently, not by one
-  shared deadline.
+- Fixed: stored function calls and checked nested calls now use service
+  metadata only. Even after a failed or cancelled catalogue write, service
+  lookups never reload modules or source code. If metadata is unavailable,
+  calls fail closed rather than relying on stale permissions.
+- Fixed: Shamir create/check now holds one permit from callable signature
+  collection through host-side admission and Wasmtime compilation. A timed-out
+  worker keeps its permit until it exits. Waiting for a permit and waiting for
+  compilation to finish each have an independent `max_compile_time` limit.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
