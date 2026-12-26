@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use shamir_engine_query::query::filter::eval::FilterNode;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::read::{exec, ReadQuery};
+use shamir_engine_query::query::read::{exec, CorruptRecordRef, ReadQuery};
 use shamir_storage::error::DbResult;
 use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
 use shamir_types::record_view::RecordView;
@@ -76,21 +76,35 @@ impl TableManager {
 
     /// Count the postings whose row still exists and passes the condition
     /// (#2616): a posting left behind by a delete between the lookups is a
-    /// stale entry, not a match. Returns the number of live rows.
+    /// stale entry, not a match, and a posting whose row no longer decodes
+    /// is corrupt, not a match: every counted row is validated before the
+    /// condition, matching the plain index scan. Returns the number of live
+    /// rows, the rows examined (rejects included) and the corrupt rows met.
     pub(crate) async fn count_live(
         &self,
         ids: &[RecordId],
         check: Option<&FilterNode>,
         ctx: &FilterContext<'_>,
-    ) -> DbResult<u64> {
+    ) -> DbResult<(u64, u64, Vec<CorruptRecordRef>)> {
         let mut kept = 0usize;
-        self.visit_rows(ids, None, |_, bytes| {
-            if row_passes(check, &bytes, ctx) {
-                kept += 1;
-            }
-            kept
-        })
-        .await?;
-        Ok(kept as u64)
+        let mut corrupt: Vec<CorruptRecordRef> = Vec::new();
+        let examined = self
+            .visit_rows(ids, None, |id, bytes| {
+                if !readable_row(&bytes) {
+                    corrupt.push(CorruptRecordRef {
+                        table: self.name().to_string(),
+                        id,
+                    });
+                } else if row_passes(check, &bytes, ctx) {
+                    kept += 1;
+                }
+                kept
+            })
+            .await?;
+        // Every examined row counts against the read budget, rejects too.
+        if let Some(meter) = ctx.row_byte_meter {
+            meter.viewed(examined);
+        }
+        Ok((kept as u64, examined, corrupt))
     }
 }

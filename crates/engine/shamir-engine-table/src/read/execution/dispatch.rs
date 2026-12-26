@@ -17,8 +17,8 @@ use crate::table_manager::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::Filter;
 use shamir_engine_query::query::read::{
-    exec, ExplainPlan, GroupBy, PlanType, QueryResult, QueryStats, ReadQuery, Select, SelectItem,
-    Temporal,
+    exec, CorruptRecordRef, ExplainPlan, GroupBy, PlanType, QueryResult, QueryStats, ReadQuery,
+    Select, SelectItem, Temporal,
 };
 
 use shamir_query_types::batch::ResultEncoding;
@@ -617,6 +617,9 @@ impl TableManager {
                         // through the index, with its stats.
                         let check = self.compile_row_filter_opt(query.r#where.as_ref()).await?;
                         let mut total: u64 = 0;
+                        // Rows the postings name that no longer decode: not
+                        // counted, but reported like any corrupt row.
+                        let mut corrupt: Vec<CorruptRecordRef> = Vec::new();
                         let mut index_usable = true;
                         // Equal members (1, 1.0) share postings, so several
                         // sets count their union.
@@ -629,7 +632,10 @@ impl TableManager {
                             // recomputes the count correctly.
                             match self.lookup_equal(idx_name, values).await? {
                                 Some(ids) if lookup_sets.len() == 1 => {
-                                    total = self.count_live(&ids, check.as_ref(), ctx).await?;
+                                    let (live, _, found) =
+                                        self.count_live(&ids, check.as_ref(), ctx).await?;
+                                    total = live;
+                                    corrupt = found;
                                 }
                                 Some(ids) => union.extend(ids.iter().copied()),
                                 None => {
@@ -648,7 +654,10 @@ impl TableManager {
                             };
                             if lookup_sets.len() > 1 {
                                 let ids: Vec<RecordId> = union.iter().copied().collect();
-                                total = self.count_live(&ids, check.as_ref(), ctx).await?;
+                                let (live, _, found) =
+                                    self.count_live(&ids, check.as_ref(), ctx).await?;
+                                total = live;
+                                corrupt.extend(found);
                             }
                             let row =
                                 aggregate_slot_row_qv(*alias, &QueryValue::Int(total as i64), ctx)?;
@@ -660,7 +669,8 @@ impl TableManager {
                                     records_returned: 1,
                                     execution_time_us: start.elapsed().as_micros() as u64,
                                 },
-                            ));
+                            )
+                            .with_corrupt_records(corrupt));
                         }
                     }
                 }
