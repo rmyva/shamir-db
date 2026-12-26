@@ -258,6 +258,25 @@ impl VectorBackend {
         stored_vector(rec, &path, dim, &self.descriptor.name, &self.skipped_rows)
     }
 
+    pub fn validate_write(
+        &self,
+        old: Option<&dyn RecordRef>,
+        new: &dyn RecordRef,
+    ) -> Result<bool, IndexError> {
+        let path = self.ipath();
+        let dim = self.adapter.load().adapter.dim();
+        let after = row_vector(new, &path, dim);
+        if matches!(after, RowVector::Refused(_)) {
+            if old.is_some_and(|o| o.materialize_at(&path) == new.materialize_at(&path)) {
+                return Ok(false);
+            }
+            refuse_bad_vector(new, &path, dim, &self.descriptor.name)?;
+        }
+        let before = old.map(|o| row_vector(o, &path, dim));
+        let before = before.filter(|v| !matches!(v, RowVector::Refused(_)));
+        Ok(before.as_ref() != Some(&after) && (after != RowVector::Absent || before.is_some()))
+    }
+
     /// Stored rows left out of the index by the admission rule.
     pub fn skipped_rows(&self) -> u64 {
         self.skipped_rows.load(Ordering::Relaxed)
@@ -423,30 +442,18 @@ impl IndexBackend for VectorBackend {
         Ok(Vec::new())
     }
 
-    /// tx-aware insert planning (HIGH-6).
-    ///
-    /// `tx_id == Some` → no-op here: the live HNSW graph is left
-    /// untouched. The executor stages the vector itself via
-    /// [`staged_vector`] → `TxContext::stage_vector`, so a dropped
-    /// (rolled-back) tx leaves no trace (RAII).
-    ///
-    /// `tx_id == None` → forwards to [`plan_insert`] (immediate
-    /// commit to the live graph).
     async fn plan_insert_tx(
         &self,
         rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
         tx_id: Option<shamir_tx::TxId>,
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        let dim = self.adapter.load().adapter.dim();
-        refuse_bad_vector(rec, &self.ipath(), dim, &self.descriptor.name)?;
-        if tx_id.is_none() {
+        if self.validate_write(None, rec)? && tx_id.is_none() {
             return self.plan_insert(rid, rec).await;
         }
         Ok(Vec::new())
     }
 
-    /// tx-aware update planning (HIGH-6). See [`plan_insert_tx`].
     async fn plan_update_tx(
         &self,
         rid: RecordId,
@@ -454,12 +461,7 @@ impl IndexBackend for VectorBackend {
         new: &(dyn RecordRef + Sync + '_),
         tx_id: Option<shamir_tx::TxId>,
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        // A stored value that does not change is not a new one.
-        if old.materialize_at(&self.ipath()) != new.materialize_at(&self.ipath()) {
-            let dim = self.adapter.load().adapter.dim();
-            refuse_bad_vector(new, &self.ipath(), dim, &self.descriptor.name)?;
-        }
-        if tx_id.is_none() {
+        if self.validate_write(Some(old), new)? && tx_id.is_none() {
             return self.plan_update(rid, old, new).await;
         }
         Ok(Vec::new())
@@ -498,10 +500,7 @@ impl IndexBackend for VectorBackend {
         _rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
     ) -> Option<Vec<f32>> {
-        match row_vector(rec, &self.ipath(), self.adapter.load().adapter.dim()) {
-            RowVector::Admitted(vector) => Some(vector),
-            _ => None,
-        }
+        self.vector_of(rec)
     }
 
     async fn lookup(&self, query: IndexQuery) -> Result<IndexResult, IndexError> {

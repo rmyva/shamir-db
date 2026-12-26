@@ -34,6 +34,7 @@ pub(crate) struct FitTestHook {
     pub(crate) release: tokio::sync::Notify,
     pub(crate) fail_before_publish: AtomicBool,
     pub(crate) fail_after_publish: AtomicBool,
+    pub(crate) fail_graph_build: AtomicBool,
     /// Last scheduled-fit failure as `(phase text, error)` — set in the
     /// `schedule_fit` error branch (test builds only).
     pub(crate) recorded_failure: std::sync::Mutex<Option<(&'static str, String)>>,

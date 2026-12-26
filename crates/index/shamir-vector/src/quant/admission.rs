@@ -3,8 +3,9 @@
 use shamir_index_core::backend::IndexError;
 use shamir_storage::error::DbError;
 use shamir_types::core::interner::InternerKey;
-use shamir_types::record_view::{RecordRef, ScalarRef};
+use shamir_types::record_view::RecordRef;
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What a row holds at the indexed field.
@@ -36,18 +37,18 @@ where
     if rec.is_null_at(path) {
         return RowVector::Absent;
     }
+    let seq = match rec.materialize_at(path) {
+        Some(InnerValue::List(items)) => items,
+        Some(InnerValue::Set(items)) => items.into_iter().collect(),
+        _ => return RowVector::Refused("a value that is not a list of numbers".into()),
+    };
     let mut vector = Vec::with_capacity(dim as usize);
-    let mut numeric = true;
-    let is_seq = rec.any_seq_elem(path, &mut |scalar| {
-        match scalar {
-            ScalarRef::F64(f) => vector.push(f as f32),
-            ScalarRef::Int(n) => vector.push(n as f32),
-            _ => numeric = false,
+    for item in seq.iter() {
+        match item {
+            InnerValue::F64(f) => vector.push(*f as f32),
+            InnerValue::Int(n) => vector.push(*n as f32),
+            _ => return RowVector::Refused("a value that is not a list of numbers".into()),
         }
-        !numeric
-    });
-    if is_seq.is_none() || !numeric {
-        return RowVector::Refused("a value that is not a list of numbers".into());
     }
     match check_vector(&vector, dim) {
         Ok(()) => RowVector::Admitted(vector),

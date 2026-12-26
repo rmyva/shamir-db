@@ -745,3 +745,38 @@ async fn huge_k_clamped_on_graph_path() {
     assert!(!r2.is_empty());
     assert!(r2.len() <= 300);
 }
+
+#[tokio::test]
+async fn non_finite_query_rejected_with_non_finite_query_on_all_search_paths() {
+    let adapter = HnswAdapter::new(2, VectorMetric::L2, HnswConfig::default());
+    for k in [0u32, 1] {
+        for q in [
+            [f32::NAN, 0.0],
+            [f32::INFINITY, 0.0],
+            [f32::NEG_INFINITY, 0.0],
+        ] {
+            let err = adapter
+                .search(&q, k, SearchOpts::default(), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, VectorError::NonFiniteQuery), "search k={k}");
+            let err = adapter.search_prefilter(&q, k, &[]).await.unwrap_err();
+            assert!(
+                matches!(err, VectorError::NonFiniteQuery),
+                "prefilter k={k}"
+            );
+            let err = adapter
+                .score_staged_candidates(&q, k, &[])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, VectorError::NonFiniteQuery), "staged k={k}");
+            let err = adapter.search_cofilter(&q, k, None, &[]).await.unwrap_err();
+            assert!(matches!(err, VectorError::NonFiniteQuery), "cofilter k={k}");
+        }
+    }
+    let valid = adapter
+        .search(&[1.0, 0.0], 1, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert!(valid.is_empty());
+}

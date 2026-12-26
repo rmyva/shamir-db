@@ -223,3 +223,104 @@ async fn rv_index_da21c946_postfit_failure_keeps_published_graph() {
     );
     clear_fit_test_hook(&adapter);
 }
+
+#[tokio::test]
+async fn rv_index_da21c946_graph_build_panic_drops_codes_and_rearm_publishes_all() {
+    let adapter = new_adapter();
+    let hook = install_fit_test_hook(&adapter);
+    hook.fail_graph_build.store(true, Ordering::Release);
+    let entered = hook.entered.notified();
+
+    for i in 0..256u64 {
+        adapter.upsert(rid(i), &vec8(i)).await.expect("upsert");
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), entered)
+        .await
+        .expect("fit task must reach the hook gate");
+    hook.release.notify_one();
+    wait_fit_settled(&adapter).await;
+
+    {
+        let rf = hook.recorded_failure.lock().expect("failure lock");
+        assert!(rf.is_some(), "graph-build failure must be recorded");
+    }
+    assert!(!hook.fail_graph_build.load(Ordering::Acquire));
+    assert!(
+        !adapter.is_quantized(),
+        "graph-build failure must leave the adapter un-quantized"
+    );
+    assert!(
+        (0..256usize).all(|i| !adapter.test_vectors_u8_contains(i)),
+        "a failed graph build must drop every claimed code"
+    );
+
+    clear_fit_test_hook(&adapter);
+    adapter
+        .upsert(rid(256), &vec8(256))
+        .await
+        .expect("re-arm upsert");
+    tokio::time::timeout(Duration::from_secs(30), wait_for_fit(&adapter))
+        .await
+        .expect("re-armed fit must complete");
+
+    assert!(
+        adapter.is_quantized(),
+        "re-armed fit must publish the quantized graph"
+    );
+    assert_eq!(
+        adapter.hnsw_u8_handle().expect("fitted").get_nb_point(),
+        257,
+        "the published graph must hold all 257 vectors"
+    );
+    assert!((0..=256usize).all(|i| adapter.test_vectors_u8_contains(i)));
+}
+
+#[tokio::test]
+async fn rv_index_da21c946_overflow_suppresses_later_fit_attempts() {
+    let adapter = new_adapter();
+    for i in 0..256u64 {
+        let mut v = vec8(i);
+        if i == 128 {
+            v[0] = 1.0e30;
+        }
+        adapter.upsert(rid(i), &v).await.expect("upsert");
+    }
+    wait_fit_settled(&adapter).await;
+
+    assert!(
+        !adapter.is_quantized(),
+        "an overflowing value range must refuse the fit"
+    );
+    let _hook = install_fit_test_hook(&adapter);
+    adapter
+        .upsert(rid(128), &vec8(256))
+        .await
+        .expect("upsert past refused fit");
+    assert_eq!(adapter.len(), 256);
+    assert!(
+        !adapter.state.fit_in_flight.load(Ordering::Acquire),
+        "a refused fit must not schedule a retry that would park at the hook"
+    );
+    wait_fit_settled(&adapter).await;
+
+    let hits = adapter
+        .search(
+            &vec8(1),
+            5,
+            SearchOpts {
+                ef_search: None,
+                oversample: None,
+            },
+            None,
+        )
+        .await
+        .expect("f32 search after refused fit");
+    assert_eq!(hits[0].0, rid(1), "nearest hit must be the probe vector");
+    assert!(
+        hits[0].1.abs() < 1e-6,
+        "self distance must be zero, got {}",
+        hits[0].1
+    );
+    clear_fit_test_hook(&adapter);
+}
