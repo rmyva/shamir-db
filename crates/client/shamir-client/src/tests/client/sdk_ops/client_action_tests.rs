@@ -30,7 +30,7 @@ const RETRYABLE: [&str; 13] = [
 ];
 
 /// `FAULT_CODE_CLIENT_ACTION` of TypeScript.
-const ACTIONS: [(&str, &str); 74] = [
+const ACTIONS: [(&str, &str); 75] = [
     ("unknown_db", "correct_or_refresh_selection"),
     ("unknown_repo", "correct_or_refresh_selection"),
     ("unknown_table", "refresh_schema_or_correct_table"),
