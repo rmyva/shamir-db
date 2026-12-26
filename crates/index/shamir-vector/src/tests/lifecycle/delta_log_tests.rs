@@ -30,6 +30,7 @@ use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::kind::{IndexKind, VectorBackendRef, VectorConfig, VectorMetric};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
+use shamir_tx::{IsolationLevel, TxContext, TxId};
 use shamir_types::core::interner::{Interner, TouchInd};
 use shamir_types::types::record_id::RecordId;
 use smallvec::SmallVec;
@@ -914,14 +915,20 @@ async fn replacement_rid_delta_chunk_replays_delete_then_upsert() {
         .unwrap();
 
     // One commit replaces rid(7) and delete-only tombstones rid(5); rid(3)
-    // rides along unaffected. Same payload shape as the engine's Phase 5d.
+    // rides along unaffected. Same payload shape as the engine's Phase 5d:
+    // the commit payload is built from a real TxContext's staging.
     let old_vec = lcg_vec(DIM as usize, 7);
     let new_vec = lcg_vec(DIM as usize, 900);
-    let vecs = vec![
-        (rid(3), lcg_vec(DIM as usize, 3)),
-        (rid(7), new_vec.clone()),
-    ];
-    let deleted = vec![rid(5), rid(7)];
+    let mut tx = TxContext::new(TxId::new(1), 0, 0, IsolationLevel::Snapshot);
+    const TABLE: u64 = 1;
+    tx.stage_vector_delete(TABLE, rid(5));
+    tx.stage_vector_delete(TABLE, rid(7));
+    tx.stage_vector(TABLE, rid(3), lcg_vec(DIM as usize, 3));
+    tx.stage_vector(TABLE, rid(7), new_vec.clone());
+    let vecs = tx.staged_vectors_for(TABLE).expect("staged vectors");
+    let deleted = tx
+        .staged_vector_deletes_for(TABLE)
+        .expect("staged vector deletes");
 
     // The engine's commit sequence (durability_access.rs): reserve chunk,
     // wait turn, promote, mark applied, release turn.
