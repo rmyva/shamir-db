@@ -244,7 +244,7 @@ class DeclaredEdgeAndPathRuleTest(unittest.TestCase):
         for path, expected in (
             ("crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs", server_e2e),
             ("crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs", server_e2e),
-            ("crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body.rs",
+            ("crates/server/shamir-sync/src/sync/replication/follower_loop/loop_body/run.rs",
              server_e2e | {"shamir-sync"}),
             ("crates/server/shamir-sync/src/sync/replication/supervisor/start.rs",
              server_e2e | {"shamir-sync"}),

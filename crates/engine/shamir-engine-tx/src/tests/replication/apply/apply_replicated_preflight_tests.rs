@@ -105,7 +105,9 @@ async fn unknown_table_is_rejected_without_version_or_downstream_event() {
     assert_refused(
         &follower(),
         &event(&["missing"]),
-        ApplyRejectReason::UnknownTable,
+        ApplyRejectReason::UnknownTable {
+            table: "missing".into(),
+        },
     )
     .await;
 }
@@ -115,7 +117,9 @@ async fn mixed_known_and_unknown_tables_write_nothing() {
     assert_refused(
         &follower(),
         &event(&["items", "missing"]),
-        ApplyRejectReason::UnknownTable,
+        ApplyRejectReason::UnknownTable {
+            table: "missing".into(),
+        },
     )
     .await;
 }
@@ -221,7 +225,14 @@ async fn missing_mvcc_store_is_rejected_without_base_write() {
         .per_table_mvcc()
         .remove_sync(&table_token_for("items"))
         .is_some());
-    assert_refused(&repo, &event(&["items"]), ApplyRejectReason::NoMvccStore).await;
+    assert_refused(
+        &repo,
+        &event(&["items"]),
+        ApplyRejectReason::NoMvccStore {
+            table: "items".into(),
+        },
+    )
+    .await;
     assert!(matches!(
         table
             .data_store()
@@ -229,4 +240,28 @@ async fn missing_mvcc_store_is_rejected_without_base_write() {
             .await,
         Err(DbError::NotFound(_))
     ));
+}
+
+#[test]
+fn only_schema_reasons_are_repairable_without_a_reseed() {
+    let table = || "items".to_string();
+    for reason in [
+        ApplyRejectReason::UnknownTable { table: table() },
+        ApplyRejectReason::NoMvccStore { table: table() },
+        ApplyRejectReason::IndexedTable {
+            table: table(),
+            index: "by_name".into(),
+        },
+    ] {
+        let message = reason.follower_schema_refusal().expect("schema refusal");
+        assert!(message.contains("'items'"), "{message}");
+    }
+    for reason in [
+        ApplyRejectReason::MissingValue,
+        ApplyRejectReason::UndecodablePayload,
+        ApplyRejectReason::MissingFieldBinding,
+        ApplyRejectReason::ConflictingFieldBinding,
+    ] {
+        assert_eq!(reason.follower_schema_refusal(), None, "{reason:?}");
+    }
 }

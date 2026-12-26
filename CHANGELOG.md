@@ -27,6 +27,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: `shamir_gc_runs_total` and `shamir_gc_entries_deleted_total` stayed at
   zero.
 
+### Replication: a schema mismatch on a follower no longer quarantines it
+- Fixed: a change for a table that the follower lacks, has indexed or keeps no
+  versions of put the whole subscription into quarantine (`resync_required`,
+  reads refused, new seed needed), with "journal gap" as the reason. The
+  subscription now stops in the state `schema_refused`; reads go on, the status
+  names the table and the index, and `Resume` continues after the repair.
+- Breaking: `CREATE INDEX` on a repository that is the destination of a
+  subscription is refused (`replication_destination_bound`).
+- Fixed: the guide told to `DROP` a quarantined subscription, which the server
+  refuses; it now describes the recovery that works.
+
 ### Replication: a read failure is not a journal gap
 - Fixed: a follower could mark its subscription `resync_required` and refuse
   reads, although the leader's journal was intact: after a large transaction, or

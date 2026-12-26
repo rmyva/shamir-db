@@ -824,7 +824,7 @@ async fn unknown_table_rejection_stops_follower_without_bookmark() {
             error,
             ReplError::ApplyRejected {
                 leader_version: 1,
-                reason: ApplyRejectReason::UnknownTable,
+                reason: ApplyRejectReason::UnknownTable { .. },
             }
         ),
         "unexpected error: {error:?}"

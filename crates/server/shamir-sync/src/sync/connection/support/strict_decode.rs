@@ -25,7 +25,7 @@ use shamir_connect::common::msgpack_extent;
 ///
 /// Visibility note: `pub(crate)` is the MINIMUM that still compiles —
 /// besides the connection-scope handshake sites, the replication
-/// follower loop (`sync/replication/follower_loop/loop_body.rs`)
+/// follower loop (`sync/replication/follower_loop/loop_body/run.rs`)
 /// imports this helper (module is re-exported `pub(crate)` in
 /// `connection/mod.rs` for the same reason).
 pub(crate) fn decode_strict<T: DeserializeOwned>(

@@ -360,8 +360,16 @@ VR-style epoch fencing protects against events from a stale leader, but
 * **DDL, schema and metadata are not replicated**, only transaction data
   writes. Create the same databases, repos and tables on the follower first;
   **do not create secondary indexes there**. A missing repo causes backoff
-  (`ReplError::UnknownFollowerRepo`); an event for a missing table stops the
-  loop with `ApplyRejected` before anything of it is applied.
+  (`ReplError::UnknownFollowerRepo`). `CREATE INDEX` on any table of a
+  repository that is the destination of a subscription is refused with
+  `replication_destination_bound`.
+* **An event the follower's schema cannot take stops the subscription, without
+  quarantine.** A missing table, an index on the table or a table without a
+  version store: nothing of the event is applied, reads stay available, the
+  subscription takes the state `schema_refused` and `status_message` names the
+  table (and the index). Repair the schema on the follower, then
+  `replication subscription-resume NAME`: it continues from the same bookmark.
+  Damaged or missing data still quarantines (`resync_required`).
 * **A replaced source table stops the follower.** Each pulled change carries the
   incarnation of the table it was written to; the follower records which one its
   table of that name follows. When the source table behind a name is dropped and
