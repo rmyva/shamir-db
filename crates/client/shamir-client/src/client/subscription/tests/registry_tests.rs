@@ -324,6 +324,57 @@ async fn route_registration_shutdown_stress_terminates_current_handles_once() {
     assert_no_residue(&state);
 }
 
+#[tokio::test]
+async fn renewed_closed_mark_survives_eviction_of_its_old_slot() {
+    let state = Lifecycle::new();
+    for id in 1..=1023u64 {
+        drop(register(&state, id));
+    }
+    // The re-close of 1 lands in the empty slot 1023; the next close
+    // displaces 1's STALE mark in slot 0 and must not touch the fresh entry.
+    drop(register(&state, 1));
+    drop(register(&state, 1024));
+    assert!(state.subs.contains(&1), "fresh closed entry must survive");
+    state.subs.route(sized(1, 4096));
+    assert_eq!(state.subs.early_total(), 0, "closed id consumed an event");
+    assert_eq!(state.subs.early_bytes(), 0, "closed id consumed bytes");
+
+    // Closes slot 1, whose displaced mark names the true oldest id 2.
+    drop(register(&state, 1025));
+    assert!(!state.subs.contains(&2), "the oldest mark must be evicted");
+    assert!(
+        state.subs.contains(&1),
+        "the fresh entry must not be evicted"
+    );
+
+    // The budget of early events still works for a genuinely fresh id.
+    state.subs.route(envelope(2048, 1));
+    assert_eq!(state.subs.early_total(), 1);
+    let mut fresh = register(&state, 2048);
+    assert_eq!(fresh.next().await.expect("early event").seq, 1);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn a_real_u64_max_id_is_evicted_like_any_other() {
+    let state = Lifecycle::new();
+    drop(register(&state, u64::MAX));
+    // Slot 1 displaces the empty-slot value `u64::MAX`; that must not evict
+    // the real id `u64::MAX` whose mark sits in slot 0.
+    drop(register(&state, 1));
+    assert!(state.subs.contains(&u64::MAX));
+    for id in 2..=1023u64 {
+        drop(register(&state, id));
+    }
+    // The ring wraps to slot 0 and evicts the id `u64::MAX` normally.
+    drop(register(&state, 1024));
+    assert!(!state.subs.contains(&u64::MAX));
+    assert!(state.subs.contains(&1024));
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
 fn sized(id: u64, bytes: usize) -> PushEnvelope {
     PushEnvelope {
         data: Some(vec![0; bytes]),

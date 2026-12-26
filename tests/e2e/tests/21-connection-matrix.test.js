@@ -14,7 +14,7 @@ const dgram = require('dgram');
 const process = require('process');
 const { Query, filter, write } = require('@shamir/client');
 const shamirClient = require('shamir-client');
-const { ShamirClient, ConnectTimeoutError, ServerIdentityChangedError } = shamirClient;
+const { ShamirClient, ConnectTimeoutError, ServerIdentityChangedError, ConnectionClosedError } = shamirClient;
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assert, assertEq, assertThrows, fixtures }) {
@@ -251,7 +251,7 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     await assertThrows(
       () =>
         c.reconnectQuic({ host: m.host, port: m.ports.quic, serverName: 'localhost', ...SESSION_TIMEOUTS }),
-      (e) => /client closed/.test(e.message),
+      (e) => e instanceof ConnectionClosedError && e.code === 'connection_closed' && e.unknownOutcome === false && e.retryable === false,
       'a closed client has no QUIC session to continue'
     );
   });
@@ -414,7 +414,7 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     await first.close();
     await assertThrows(
       () => first.reconnect({ host: m.host, port: m.ports.tcp, serverName: 'localhost', ...SESSION_TIMEOUTS }),
-      (e) => /client closed/.test(e.message),
+      (e) => e instanceof ConnectionClosedError && e.code === 'connection_closed' && e.unknownOutcome === false && e.retryable === false,
       'a closed client has no session to continue');
   });
 

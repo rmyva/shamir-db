@@ -38,15 +38,7 @@ async fn plain_session_is_refused_over_quic() {
         Err(e) => e,
         Ok(_) => panic!("binding change 0x00 -> QUIC must be refused"),
     };
-    assert!(
-        matches!(
-            err,
-            ClientError::PrimaryLoginRequired
-                | ClientError::Transport { .. }
-                | ClientError::ConnectionClosed(_, _)
-        ),
-        "{err}"
-    );
+    assert!(matches!(err, ClientError::PrimaryLoginRequired), "{err}");
     plain_client
         .ping()
         .await
@@ -72,15 +64,7 @@ async fn superseded_quic_generation_cannot_reconnect_again() {
         Err(e) => e,
         Ok(_) => panic!("a superseded generation must not reconnect"),
     };
-    assert!(
-        matches!(
-            err,
-            ClientError::PrimaryLoginRequired
-                | ClientError::Transport { .. }
-                | ClientError::ConnectionClosed(_, _)
-        ),
-        "{err}"
-    );
+    assert!(matches!(err, ClientError::PrimaryLoginRequired), "{err}");
     resumed
         .ping()
         .await

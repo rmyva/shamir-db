@@ -179,6 +179,24 @@ describe('WsFramer limits', () => {
     await expect(peer.framer.recv()).rejects.toThrow(/too many unread frames/);
   });
 
+  it('closes only past 64 MiB of unread frames after login', async () => {
+    const big = 16 * 1024 * 1024 - 64; // + 64 per-frame charge fills exactly
+    const peer = fakePeer();
+    peer.framer.markAuthenticated();
+    for (let i = 0; i < 4; i++) peer.frame(big);
+    expect(peer.close).not.toHaveBeenCalled();
+    expect((await peer.framer.recv()).length).toBe(big);
+
+    peer.frame(big);
+    expect(peer.close).not.toHaveBeenCalled();
+    expect((await peer.framer.recv()).length).toBe(big);
+
+    peer.frame(big + 1);
+    expect(peer.close).toHaveBeenCalledTimes(1);
+    // The queue is dropped, not handed out.
+    await expect(peer.framer.recv()).rejects.toThrow();
+  });
+
   it('keeps the same series after login, and frees the queue as it is read', async () => {
     const peer = fakePeer();
     peer.framer.markAuthenticated();

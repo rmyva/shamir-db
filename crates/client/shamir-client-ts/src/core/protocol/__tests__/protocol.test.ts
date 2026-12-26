@@ -988,6 +988,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const { p } = buildHandshake({
       authOkBody: encode({ error: 'bad\u001b[2J\n' + 'x'.repeat(200) }),
     });
-    await expect(p).rejects.toThrow(`authentication failed: bad??2J?${'x'.repeat(56)}`);
+    // The whole message: nothing past the cut.
+    await expect(p).rejects.toHaveProperty('message', `authentication failed: bad??2J?${'x'.repeat(56)}`);
   });
 });

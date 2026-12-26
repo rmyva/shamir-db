@@ -4,7 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
 use super::support::{listener, pair, streams, tls, webtransport_pair};
-use crate::limits::{self, PRE_LOGIN_RECEIVE_WINDOW};
+use crate::limits;
 use crate::{QuicConnection, QuicListener, QuicStream};
 
 /// Bytes the login lets through, more than the connection and the stream
@@ -58,7 +58,7 @@ async fn holds_until_the_lift(
 ) {
     let held = taken_until_blocked(&mut client_stream).await;
     assert!(
-        held > 0 && held <= PRE_LOGIN_RECEIVE_WINDOW as usize,
+        held > 0 && held <= 64 * 1024,
         "{held} bytes taken under the pre-login bound"
     );
     assert!(held >= 32 * 1024, "the bound is not a small window: {held}");
