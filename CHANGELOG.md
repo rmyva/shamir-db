@@ -149,14 +149,21 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: every update of a row indexed its unchanged vector again.
 - Fixed: with `sq8`, a very large coordinate could make searches return
   arbitrary rows. Such an index now stays on `f32`.
-- Fixed: a small vector index that accumulated more tombstoned (deleted) rows
-  than the compaction minimum never compacted — the old live-count condition
-  vetoed compaction no matter how much deletion churn had piled up, so deleted
-  rows stayed in the graph and in memory indefinitely. Compaction now fires
-  once the accumulated tombstones exceed the minimum, and the commit-path
-  trigger runs compaction and the background snapshot together without one
-  starving the other: the post-compaction snapshot is guaranteed to be written
-  instead of being silently lost to a racing trigger.
+- Fixed: `f32` compaction of production indexes now fires when the deleted
+  ratio reaches the threshold and either the minimum live rows or the minimum
+  tombstones are present — the old live-count veto let deletion churn pile up
+  in the graph and in memory indefinitely.
+- Fixed: the commit-path trigger runs compaction and the background snapshot
+  under one shared reservation, so a racing trigger can no longer silently
+  drop the post-compaction snapshot. The reservation is not a success
+  guarantee: a snapshot that fails is left to the ordinary snapshot path.
+- Fixed: indexes configured for `sq8` quantization are skipped by the
+  background compaction trigger. The quantizer refits from the source while
+  the live set is scanned into the compaction target, and that fitting race
+  could lose vectors; such indexes keep their tombstones until a safe
+  compaction path exists.
+- Fixed: a filtered vector search over an `sq8` index missed rows whose
+  quantized code was missing; such rows now fall back to their `f32` vector.
 
 ### `update` and `delete` by condition are bounded
 - Fixed: one `update` or `delete` over a large table loaded every matching row

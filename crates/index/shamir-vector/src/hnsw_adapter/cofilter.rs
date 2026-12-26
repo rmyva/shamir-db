@@ -99,30 +99,49 @@ impl HnswAdapter {
             if self.state.deleted.contains_sync(&internal) {
                 continue;
             }
-            if let Some(ctx) = &rescore_ctx {
-                // Post-fit: read codes, dequant + exact rescore.
-                // DEADLOCK FIX (#589 class): `read_sync`, NOT `read_async`
-                // — `vectors_u8` is scanned via `iter_sync` and mutated via
-                // `insert_sync`/`remove_sync` on the SAME worker threads.
-                let d_opt = self
-                    .state
+            // Fit catch-up window (post-flip, pre-claim): a pre-flip internal
+            // has NO code in `vectors_u8` yet while its f32 vector is still
+            // resident in `vectors` (the claim is what removes the f32 row).
+            // The old code scored ONLY u8 and silently dropped the candidate
+            // — a recall hole for every query that lands mid-catch-up. Fix:
+            // u8 → f32 fallback → u8 retry (the retry covers the candidate
+            // being claimed between the first two reads: the claim removes
+            // the f32 row and inserts the code, so the third read wins).
+            let distance = if let Some(ctx) = &rescore_ctx {
+                self.state
                     .vectors_u8
-                    .read_sync(&internal, |_, c| ctx.score(c));
-                if let Some(d) = d_opt {
-                    scored.push((rid, d));
-                }
+                    .read_sync(&internal, |_, c| ctx.score(c))
+                    .or_else(|| {
+                        self.state
+                            .vectors
+                            .read_sync(&internal, |_, v| dist.eval(query, v))
+                    })
+                    .or_else(|| {
+                        self.state
+                            .vectors_u8
+                            .read_sync(&internal, |_, c| ctx.score(c))
+                    })
             } else {
-                // DEADLOCK FIX (#589 class): `read_sync`, NOT `read_async`
-                // — `vectors` is scanned via `iter_sync` (fit snapshot/
-                // delta/catch-up) and mutated via `insert_sync`/`remove_sync`
-                // on the SAME worker threads.
-                let d_opt = self
-                    .state
+                // Preflip race twin: we read `quantized_active() == false`
+                // above, but a fit may flip and migrate THIS internal (claim
+                // removes the f32 row) before our `vectors` read. Re-check
+                // the flip and score the u8 code if it landed.
+                self.state
                     .vectors
-                    .read_sync(&internal, |_, v| dist.eval(query, v));
-                if let Some(d) = d_opt {
-                    scored.push((rid, d));
-                }
+                    .read_sync(&internal, |_, v| dist.eval(query, v))
+                    .or_else(|| {
+                        if !self.quantized_active() {
+                            return None;
+                        }
+                        let quantizer = self.state.quantizer.get()?;
+                        let ctx = RescoreCtx::new(self.metric, quantizer, query);
+                        self.state
+                            .vectors_u8
+                            .read_sync(&internal, |_, c| ctx.score(c))
+                    })
+            };
+            if let Some(d) = distance {
+                scored.push((rid, d));
             }
         }
 
@@ -181,6 +200,17 @@ impl HnswAdapter {
         scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(k as usize);
         Ok(scored)
+    }
+
+    /// Test-only: simulate the fit catch-up window for `internal` — the fit
+    /// has flipped (`quantized_active() == true`) but this pre-flip internal
+    /// has not been claimed yet: its u8 code is absent from `vectors_u8`
+    /// while its f32 vector is still resident in `vectors` (the claim is
+    /// what removes the f32 row). Compiles away in release builds.
+    #[cfg(test)]
+    pub(crate) fn test_simulate_catchup_window(&self, internal: usize, vec: Vec<f32>) {
+        let _ = self.state.vectors_u8.remove_sync(&internal);
+        let _ = self.state.vectors.insert_sync(internal, vec);
     }
 
     /// **Co-filter path** (V3.2): HNSW `search_filter` with an allow-set of

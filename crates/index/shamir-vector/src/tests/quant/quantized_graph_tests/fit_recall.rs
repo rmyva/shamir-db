@@ -477,3 +477,97 @@ async fn delete_on_quantized_index_body() {
         "deleted rid(5) appeared in search results"
     );
 }
+
+// =========================================================================
+// pre-filter during fit catch-up: a pre-claim internal (u8 code absent,
+// f32 vector still resident) must be scored via the f32 fallback, not
+// silently dropped
+// =========================================================================
+
+#[test]
+fn prefilter_catchup_missing_code_falls_back_to_f32() {
+    run_graph_test(
+        "prefilter_catchup_missing_code_falls_back_to_f32",
+        prefilter_catchup_missing_code_falls_back_to_f32_body(),
+    );
+}
+
+async fn prefilter_catchup_missing_code_falls_back_to_f32_body() {
+    let dim = 8u32;
+    let adapter = HnswAdapter::new_with_quantization(
+        dim,
+        VectorMetric::L2,
+        HnswConfig {
+            max_elements: 10_000,
+            m: 16,
+            max_layer: 16,
+            ef_construction: 200,
+            ef_search: 64,
+        },
+        Some(VectorQuantization::Sq8),
+    );
+
+    // Cross the fit threshold so the adapter flips to the u8 path, then wait
+    // for full convergence (all claims done, f32 buffer drained).
+    let data = clustered(300, dim as usize, 10, 0.2, 0xCA7C41);
+    let items: Vec<(RecordId, Vec<f32>)> = data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (rid(i as u64), v.clone()))
+        .collect();
+    adapter.upsert_batch(&items).await.unwrap();
+    crate::hnsw_adapter::await_fitted(&adapter).await;
+    assert!(adapter.is_quantized());
+
+    // Resolve rid(7)'s internal id BEFORE simulating the window.
+    let target_rid = rid(7);
+    let target_internal = {
+        let mut found: Option<usize> = None;
+        adapter.for_each_rid_to_internal(|r, internal| {
+            if r == target_rid {
+                found = Some(internal);
+            }
+        });
+        found.expect("rid(7) must resolve to an internal id")
+    };
+
+    // Deterministically recreate the catch-up window: post-flip, pre-claim
+    // (u8 code absent, f32 vector resident).
+    adapter.test_simulate_catchup_window(target_internal, data[7].clone());
+    assert!(
+        !adapter.test_vectors_u8_contains(target_internal),
+        "test setup: u8 code must be absent in the simulated window"
+    );
+
+    // Pre-filter over a candidate set containing the windowed candidate.
+    // Pre-fix the candidate was scored ONLY via `vectors_u8` and silently
+    // dropped (recall hole mid-catch-up); post-fix the f32 fallback scores it.
+    let candidates: Vec<RecordId> = (0..12u64).map(rid).collect();
+    let res = adapter
+        .search_prefilter(&data[7], 10, &candidates)
+        .await
+        .expect("search_prefilter");
+
+    assert!(
+        res.iter().any(|(r, _)| *r == target_rid),
+        "pre-filter dropped a fit catch-up candidate with a missing u8 code; \
+         the f32 fallback must score it"
+    );
+
+    // The fallback distance must be the exact f32 distance (L2 to itself = 0).
+    let d = res
+        .iter()
+        .find(|(r, _)| *r == target_rid)
+        .map(|(_, d)| *d)
+        .expect("target present");
+    assert_eq!(d, 0.0, "f32 fallback must yield the exact f32 distance");
+
+    // Neighbouring path must not change: results stay distance-sorted and
+    // restricted to the candidate set.
+    for w in res.windows(2) {
+        assert!(w[0].1 <= w[1].1, "pre-filter results must stay sorted");
+    }
+    for (r, _) in &res {
+        assert!(candidates.contains(r), "pre-filter leaked a non-candidate");
+    }
+}

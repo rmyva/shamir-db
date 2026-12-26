@@ -413,10 +413,24 @@ impl VectorBackend {
         let ratio_threshold = f64::from_bits(ratio_bits);
         let min_live = self.compaction_min_live.load(Ordering::Acquire) as usize;
 
-        // #2636 — accumulated deleted nodes above `min_live` trigger even on
-        // small graphs: `live_count() < min_live` used to veto compaction no
-        // matter how many tombstones had piled up.
-        if hnsw.deleted_ratio() < ratio_threshold && hnsw.deleted_count() <= min_live {
+        // #2636 — SQ8 data-loss guard: the deferred SQ8 fit can start while
+        // the live set is being scanned into the target, and a fit racing
+        // the scan can lose vectors; the production trigger cannot prove
+        // the scan finished fit-free, so it skips SQ8-configured graphs.
+        if hnsw.quantization_mode().is_some() {
+            return;
+        }
+
+        let deleted = hnsw.deleted_count();
+        let live = hnsw.live_count();
+        // #2636 — fire only on real deletion churn: nonzero deleted count,
+        // the ratio threshold reached, AND (enough live nodes OR enough
+        // tombstones). The old code fired on the ratio alone even with no
+        // tombstones, and vetoed a large tombstone pile via `min_live`.
+        if deleted == 0
+            || hnsw.deleted_ratio() < ratio_threshold
+            || (live < min_live && deleted < min_live)
+        {
             return;
         }
 
@@ -456,10 +470,16 @@ impl VectorBackend {
         let info_store = Arc::clone(info_store);
         let keyspace = self.snapshot_keyspace();
 
+        // #2636 — BOTH drop-guards are constructed BEFORE the spawn: a task
+        // dropped by a shutting-down runtime before its first poll would
+        // never build guards created inside it, leaving both flags stuck
+        // `true` forever.
+        let flight_guard = CompactionFlightGuard(Arc::clone(&compaction_in_flight));
+        let snapshot_guard = SnapshotFlightGuard(Arc::clone(&snapshot_in_flight));
+
         tokio::spawn(async move {
-            let _flight_guard = CompactionFlightGuard(compaction_in_flight);
-            // Hold the common reservation for the whole compaction run.
-            let _snapshot_guard = SnapshotFlightGuard(snapshot_in_flight);
+            let _flight_guard = flight_guard;
+            let _snapshot_guard = snapshot_guard;
             // Private fresh flag: the common reservation is already held by
             // this task, so the nested post-compaction snapshot's own CAS
             // runs against a fresh `false` and always succeeds.
