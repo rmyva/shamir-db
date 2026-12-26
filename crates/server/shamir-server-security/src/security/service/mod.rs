@@ -11,6 +11,18 @@
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
+use unit_text::{sh_word, systemd_word, xml_text};
+
+mod access_check;
+mod unit_text;
+
+#[cfg(windows)]
+pub use access_check::windows_objection;
+pub use access_check::{chain, check_install_paths, unix_objection, Role};
+pub use unit_text::{check_user_name, definition_path, refuse_password_argument};
+
+/// The account of the Windows service: it exists only for this service.
+pub const WINDOWS_SERVICE_ACCOUNT: &str = r"NT SERVICE\shamir-server";
 
 /// Service name used for both the systemd unit (`shamir-server.service`)
 /// and the Windows SCM registration.
@@ -21,7 +33,8 @@ pub const SERVICE_NAME: &str = "shamir-server";
 pub enum ServiceAction {
     /// Install the OS service. Requires elevated privileges.
     Install {
-        /// Optional service user (Linux only: sets `User=` in the systemd unit).
+        /// Service user (Linux, macOS, FreeBSD). Windows uses its own virtual
+        /// account; where a user cannot be honoured the install is refused.
         #[arg(long)]
         user: Option<String>,
     },
@@ -69,8 +82,8 @@ SystemCallFilter=~@privileged @resources
 /// The unit simply runs the existing foreground `run` subcommand;
 /// `foreground_shutdown()` already handles SIGTERM (systemd's `KillSignal`).
 pub fn systemd_unit(exe: &Path, config: &Path, user: Option<&str>) -> String {
-    let exe_display = exe.display();
-    let config_display = config.display();
+    let exe_word = systemd_word(&exe.to_string_lossy());
+    let config_word = systemd_word(&config.to_string_lossy());
     // Hiding home directories would hide a server installed in one.
     let in_home = [exe, config]
         .iter()
@@ -86,7 +99,7 @@ Description=ShamirDB Server
 After=network.target
 
 [Service]
-ExecStart="{exe_display}" --config "{config_display}" run
+ExecStart=:{exe_word} --config {config_word} run
 KillSignal=SIGTERM
 Restart=on-failure
 RestartSec=5
@@ -116,11 +129,92 @@ pub fn windows_image_path(exe: &Path, config: &Path) -> String {
     )
 }
 
+/// One right the Windows service account needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub path: PathBuf,
+    /// A folder passes the right on to what is inside it.
+    pub directory: bool,
+}
+
+impl Grant {
+    /// The arguments of `icacls` after the path.
+    pub fn icacls_arguments(&self) -> Vec<String> {
+        let rights = if self.directory { "(OI)(CI)M" } else { "M" };
+        let mut args = vec![
+            "/grant".to_string(),
+            format!("{WINDOWS_SERVICE_ACCOUNT}:{rights}"),
+        ];
+        if self.directory {
+            args.extend(["/T".to_string(), "/L".to_string()]);
+        }
+        args
+    }
+}
+
+/// What the account may write: the data directory and the log. A log next to
+/// the config or the program is granted as a file, so the account cannot
+/// change those folders.
+pub fn windows_grants(
+    exe: &Path,
+    config: &Path,
+    writes: &ServiceWrites,
+) -> anyhow::Result<Vec<Grant>> {
+    let Some(data_dir) = writes.data_dir.as_deref().filter(|d| d.is_absolute()) else {
+        anyhow::bail!("set `data_dir` to an absolute path: a service has its own working folder");
+    };
+    let protected = [config.parent(), exe.parent()];
+    if protected
+        .iter()
+        .flatten()
+        .any(|dir| dir.starts_with(data_dir))
+    {
+        anyhow::bail!(
+            "`data_dir` {} holds the program or the configuration: the service account \
+             could change them",
+            data_dir.display()
+        );
+    }
+    let mut grants = vec![Grant {
+        path: data_dir.to_path_buf(),
+        directory: true,
+    }];
+    match writes.log_file.as_deref() {
+        Some(log) if !log.is_absolute() => {
+            anyhow::bail!("set `logging.file` to an absolute path")
+        }
+        Some(log) => {
+            let parent = log
+                .parent()
+                .filter(|p| !protected.iter().flatten().any(|dir| dir.starts_with(p)));
+            grants.push(Grant {
+                path: parent.unwrap_or(log).to_path_buf(),
+                directory: parent.is_some(),
+            });
+        }
+        None => grants.push(Grant {
+            path: config.with_file_name("shamir-server.log"),
+            directory: false,
+        }),
+    }
+    grants.push(Grant {
+        path: config.with_extension("startup-error.log"),
+        directory: false,
+    });
+    Ok(grants)
+}
+
 /// Generate a macOS launchd `.plist` (pure, no IO). launchd sends SIGTERM on
 /// stop, which `foreground_shutdown()` already handles.
-pub fn launchd_plist(exe: &Path, config: &Path) -> String {
-    let exe_display = exe.display();
-    let config_display = config.display();
+pub fn launchd_plist(exe: &Path, config: &Path, user: Option<&str>) -> String {
+    let exe_display = xml_text(&exe.to_string_lossy());
+    let config_display = xml_text(&config.to_string_lossy());
+    let user_keys = user.map_or_else(String::new, |u| {
+        format!(
+            "    <key>UserName</key>\n    <string>{}</string>\n",
+            xml_text(u)
+        )
+    });
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -139,7 +233,7 @@ pub fn launchd_plist(exe: &Path, config: &Path) -> String {
     <true/>
     <key>KeepAlive</key>
     <true/>
-</dict>
+{user_keys}</dict>
 </plist>
 "#
     )
@@ -147,9 +241,16 @@ pub fn launchd_plist(exe: &Path, config: &Path) -> String {
 
 /// Generate a FreeBSD rc.d script (pure, no IO). rc.d stop sends SIGTERM via
 /// daemon(8); `foreground_shutdown()` handles it.
-pub fn rcd_script(exe: &Path, config: &Path) -> String {
-    let exe_display = exe.display();
-    let config_display = config.display();
+pub fn rcd_script(exe: &Path, config: &Path, user: Option<&str>) -> String {
+    let user_flag = user.map_or_else(String::new, |u| format!("-u {} ", sh_word(u)));
+    // rc.subr runs `command_args` through `eval`: each word is quoted for that
+    // pass, and the whole value once more for the assignment.
+    let args = format!(
+        "-r {user_flag}-P /var/run/shamir_server.pid -f {} --config {} run",
+        sh_word(&exe.to_string_lossy()),
+        sh_word(&config.to_string_lossy())
+    );
+    let args = sh_word(&args);
     format!(
         r#"#!/bin/sh
 
@@ -163,7 +264,7 @@ name="shamir_server"
 rcvar="shamir_server_enable"
 pidfile="/var/run/${{name}}.pid"
 command="/usr/sbin/daemon"
-command_args="-r -P ${{pidfile}} -f \"{exe_display}\" --config \"{config_display}\" run"
+command_args={args}
 
 load_rc_config $name
 run_rc_command "$1"
@@ -175,24 +276,50 @@ run_rc_command "$1"
 // OS side-effects (cfg-gated, NOT tested in the suite)
 // ---------------------------------------------------------------------------
 
+/// What the Windows service account has to write.
+#[derive(Debug, Default, Clone)]
+pub struct ServiceWrites {
+    pub data_dir: Option<PathBuf>,
+    /// `logging.file`; unset means `shamir-server.log` next to the config.
+    pub log_file: Option<PathBuf>,
+}
+
+/// Whether `--user` can be honoured on `os` (a `std::env::consts::OS` value).
+pub fn check_user_supported(os: &str, user: Option<&str>) -> anyhow::Result<()> {
+    let Some(user) = user else {
+        return Ok(());
+    };
+    match os {
+        "linux" | "macos" | "freebsd" => check_user_name(user),
+        "windows" => anyhow::bail!(
+            "--user is not supported on Windows: the service runs as {WINDOWS_SERVICE_ACCOUNT}"
+        ),
+        other => anyhow::bail!("--user is not supported on {other}"),
+    }
+}
+
 /// Install the service on the current platform.
 ///
-/// Resolves absolute paths for the executable and config file, then delegates
-/// to the platform-specific installer. Prints a human-readable summary and
-/// next-steps.
-pub fn install(config: &Path, user: Option<&str>) -> anyhow::Result<()> {
+/// Resolves absolute paths for the executable and config file, refuses unsafe
+/// ones, then delegates to the platform-specific installer.
+pub fn install(config: &Path, user: Option<&str>, writes: &ServiceWrites) -> anyhow::Result<()> {
+    check_user_supported(std::env::consts::OS, user)?;
     let exe = std::env::current_exe()?;
     let exe = absolute(&exe)?;
     let config = absolute(config)?;
+    definition_path(&exe)?;
+    definition_path(&config)?;
+    check_install_paths(&exe, &config)?;
 
     #[cfg(target_os = "linux")]
     {
+        let _ = writes;
         install_systemd(&exe, &config, user)?;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = user;
-        install_launchd(&exe, &config)?;
+        let _ = writes;
+        install_launchd(&exe, &config, user)?;
     }
     #[cfg(any(
         target_os = "freebsd",
@@ -201,13 +328,12 @@ pub fn install(config: &Path, user: Option<&str>) -> anyhow::Result<()> {
         target_os = "dragonfly"
     ))]
     {
-        let _ = user;
-        install_rcd(&exe, &config)?;
+        let _ = writes;
+        install_rcd(&exe, &config, user)?;
     }
     #[cfg(windows)]
     {
-        let _ = user;
-        install_windows(&exe, &config)?;
+        install_windows(&exe, &config, writes)?;
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -219,7 +345,7 @@ pub fn install(config: &Path, user: Option<&str>) -> anyhow::Result<()> {
         windows
     )))]
     {
-        let _ = (&exe, &config, user);
+        let _ = (&exe, &config, user, writes);
         anyhow::bail!("service install is not supported on this platform");
     }
 
@@ -389,10 +515,13 @@ fn status_systemd() -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "macos")]
-fn install_launchd(exe: &Path, config: &Path) -> anyhow::Result<()> {
+fn install_launchd(exe: &Path, config: &Path, user: Option<&str>) -> anyhow::Result<()> {
     use std::io::Write;
 
-    let plist = launchd_plist(exe, config);
+    if user.is_none() {
+        println!("WARNING: without --user the service runs as root");
+    }
+    let plist = launchd_plist(exe, config, user);
     let plist_path = "/Library/LaunchDaemons/com.shamir.server.plist";
 
     let mut f = match std::fs::File::create(plist_path) {
@@ -463,11 +592,14 @@ fn status_launchd() -> anyhow::Result<()> {
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-fn install_rcd(exe: &Path, config: &Path) -> anyhow::Result<()> {
+fn install_rcd(exe: &Path, config: &Path, user: Option<&str>) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    let script = rcd_script(exe, config);
+    if user.is_none() {
+        println!("WARNING: without --user the service runs as root");
+    }
+    let script = rcd_script(exe, config, user);
     let script_path = "/usr/local/etc/rc.d/shamir_server";
 
     let mut f = match std::fs::File::create(script_path) {
@@ -552,7 +684,8 @@ fn status_rcd() -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn install_windows(exe: &Path, config: &Path) -> anyhow::Result<()> {
+fn install_windows(exe: &Path, config: &Path, writes: &ServiceWrites) -> anyhow::Result<()> {
+    let grants = windows_grants(exe, config, writes)?;
     let bin_path = windows_image_path(exe, config);
 
     let exit = std::process::Command::new("sc.exe")
@@ -565,11 +698,21 @@ fn install_windows(exe: &Path, config: &Path) -> anyhow::Result<()> {
             "auto",
             "DisplayName=",
             "ShamirDB Server",
+            "obj=",
+            WINDOWS_SERVICE_ACCOUNT,
         ])
         .status();
 
     match exit {
         Ok(s) if s.success() => {
+            // The account's SID resolves only once the service exists.
+            if let Err(e) = apply_grants(&grants) {
+                let _ = std::process::Command::new("sc.exe")
+                    .args(["delete", SERVICE_NAME])
+                    .status();
+                return Err(e);
+            }
+
             // Best-effort: configure SCM to auto-restart on failure.
             // Restart up to 3 times with a 5 s delay; reset the failure
             // counter after 24 h. Ignore errors — the service is already
@@ -586,6 +729,10 @@ fn install_windows(exe: &Path, config: &Path) -> anyhow::Result<()> {
                 .status();
 
             println!("installed Windows service '{SERVICE_NAME}'");
+            println!("  account: {WINDOWS_SERVICE_ACCOUNT}");
+            for grant in &grants {
+                println!("  may write: {}", grant.path.display());
+            }
             println!("  crash auto-restart: configured (3x, 5 s delay, 24 h reset)");
             println!();
             println!("Next steps:");
@@ -605,6 +752,28 @@ fn install_windows(exe: &Path, config: &Path) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_grants(grants: &[Grant]) -> anyhow::Result<()> {
+    for grant in grants {
+        if grant.directory {
+            std::fs::create_dir_all(&grant.path)?;
+        } else {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&grant.path)?;
+        }
+        let status = std::process::Command::new("icacls.exe")
+            .arg(&grant.path)
+            .args(grant.icacls_arguments())
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("icacls failed for {}", grant.path.display());
+        }
+    }
     Ok(())
 }
 
