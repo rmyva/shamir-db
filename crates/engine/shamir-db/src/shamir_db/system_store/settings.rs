@@ -1,3 +1,5 @@
+use shamir_collections::TFxSet;
+use shamir_storage::types::Repo;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
@@ -6,7 +8,7 @@ use crate::{DbError, DbResult};
 
 use super::store::{
     dval_from_qv, dval_map1, TABLE_PUBLICATIONS, TABLE_REPLICATION_PROFILES, TABLE_ROLES,
-    TABLE_SETTINGS, TABLE_SUBSCRIPTIONS, TABLE_USERS,
+    TABLE_SCHEMA_MIGRATION_EVENTS, TABLE_SETTINGS, TABLE_SUBSCRIPTIONS, TABLE_USERS,
 };
 use super::SystemStore;
 
@@ -223,31 +225,50 @@ fn field_name_doc(name: &str) -> QueryValue {
 }
 
 impl SystemStore {
-    /// Mint every fixed system field spelling under one admission per table
-    /// (FK1 §A lane fkp5). Idempotent: already-interned names re-intern as
-    /// no-ops, so reopen of a persistent store is safe.
+    /// Mint every fixed system field spelling under one shared admission
+    /// (FK1 §A lane fkp5) and persist the shared dictionary once.
+    /// Idempotent: already-interned names re-intern as no-ops, so reopen of a
+    /// persistent store is safe.
     pub(super) async fn mint_fixed_system_fields(&self) -> DbResult<()> {
+        let repo = self.system_repo()?;
+        let backing = repo.seed_backing_repo();
+        let mut existing = TFxSet::default();
+        for store in backing.stores_list().await? {
+            existing.insert(store);
+        }
         // Cold table opens take repository admission themselves: resolve every
         // table BEFORE holding this admission (the order every other catalogue
         // writer uses), or the open waits on the permit held here.
-        let mut tables = Vec::with_capacity(SYSTEM_TABLE_FIELDS.len());
-        for (table_name, fields) in SYSTEM_TABLE_FIELDS {
-            tables.push((self.table(table_name).await?, *fields));
+        for &(table_name, _) in SYSTEM_TABLE_FIELDS {
+            if matches!(
+                table_name,
+                TABLE_ROLES | TABLE_REPLICATION_PROFILES | TABLE_PUBLICATIONS
+            ) {
+                let stores = repo.table_stores(table_name);
+                if !stores.is_empty() && stores.iter().all(|name| !existing.contains(name)) {
+                    continue;
+                }
+            }
+            self.table(table_name).await?;
         }
-        let permit = self
-            .system_repo()?
+        // The shared dictionary is one per repository (the repo interner is
+        // handed to every cold table open, see `catalog_access.rs`), so ALL
+        // spellings mint through this one already-opened handle under ONE
+        // admission, followed by ONE persist.
+        let table = self.table(TABLE_SCHEMA_MIGRATION_EVENTS).await?;
+        let permit = repo
             .write_domain()
             .admit()
             .await
             .map_err(|e| DbError::Internal(e.to_string()))?;
-        for (table, fields) in &tables {
+        for (_, fields) in SYSTEM_TABLE_FIELDS {
             for field in *fields {
                 table
                     .intern_query_value_admitted(&permit, &field_name_doc(field))
                     .await?;
             }
-            table.persist_interner_admitted(&permit).await?;
         }
+        table.persist_interner_admitted(&permit).await?;
         Ok(())
     }
 }

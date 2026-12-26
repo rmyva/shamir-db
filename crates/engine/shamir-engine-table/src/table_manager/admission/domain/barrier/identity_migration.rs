@@ -278,6 +278,7 @@ impl TableManager {
         {
             return Ok(());
         }
+        let migration_started = Instant::now();
         log::info!(
             "identity migration: rebuilding base index postings in identity v2 for table '{}'",
             self.name
@@ -380,6 +381,10 @@ impl TableManager {
         shamir_index::persistence::save_index_identity_version(&self.info_store).await?;
         self.identity_migrated_this_open
             .store(true, Ordering::Release);
+        log::info!(
+            "identity migration: complete in {:?}",
+            migration_started.elapsed()
+        );
         Ok(())
     }
 
