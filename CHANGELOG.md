@@ -16,6 +16,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Server resource limits
+- Repository and process dictionary alerts now fire on the first evaluation
+  showing at least 80% of either the name or byte quota. New repository gauges
+  expose usage and limits. Rapid growth can exhaust a quota before notification.
+- The pre-auth limiter now tracks at most 8,192 subnets overall and 512 IPv6
+  /64s per /48, both live and on snapshot restore. An IPv4 /16 contains at most
+  256 /24s. New subnets exceeding either limit are rate-limited without evicting
+  active ones.
+- Omitting `argon2_concurrent_max` now allows 6 concurrent user-creation KDFs
+  instead of 64. At 128 MiB each, the old default alone could exceed the
+  shipped service's 4 GiB limit. Explicit settings are unchanged.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

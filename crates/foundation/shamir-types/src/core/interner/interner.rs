@@ -301,6 +301,11 @@ impl Interner {
             .refund(1, logical_bytes, resident_name_cost(name_len));
     }
 
+    /// Effective repository limits after hydration clamps, if enabled.
+    pub fn quota_limits(&self) -> Option<InternerQuota> {
+        self.quota
+    }
+
     /// Returns the admitted distinct-name and UTF-8 byte counters.
     pub fn quota_usage(&self) -> (u64, u64) {
         self.counters.snapshot()
