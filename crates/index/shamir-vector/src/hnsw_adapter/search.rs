@@ -754,7 +754,7 @@ impl HnswAdapter {
                 out.push((rid, score));
             }
         }
-        out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
         out.truncate(k as usize);
         Ok(out)
     }
@@ -828,7 +828,7 @@ impl HnswAdapter {
                 }
             }
         }
-        out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
         out.truncate(k as usize);
         Ok(out)
     }
@@ -896,7 +896,7 @@ impl HnswAdapter {
                 }
             }
         }
-        out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
         out.truncate(k as usize);
         Ok(out)
     }

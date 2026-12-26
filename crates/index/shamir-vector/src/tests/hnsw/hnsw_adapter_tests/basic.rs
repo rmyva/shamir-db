@@ -252,7 +252,7 @@ async fn recall_at_10_on_1k_vectors() {
             (*r, d)
         })
         .collect();
-    dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    dists.sort_by(|a, b| a.1.total_cmp(&b.1));
     let gt_top10: TFxSet<RecordId> = dists.iter().take(10).map(|(r, _)| *r).collect();
 
     let hnsw_results = adapter

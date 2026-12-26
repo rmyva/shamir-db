@@ -148,6 +148,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `validation` error.
 - Fixed: a word repeated in a query was read from the index once per repeat.
   A ranked search now holds one word's entries at a time.
+- Fixed: the BM25 inverse document frequency could go below zero when a stale
+  document counter disagreed with the postings, making a term lower a
+  document's score. It is clamped at zero now.
+- Breaking: The `unicode` tokenizer now retains an attached U+0301 instead of
+  splitting a word there. Drop and recreate affected `unicode` indexes.
+- Fixed: a vector search with a query of the wrong length or containing NaN
+  or infinite coordinates now fails with a clear validation error instead of
+  returning arbitrary or empty results.
+  Pessimistic reads validate before locking candidate rows.
+- Fixed: vector search results are ordered by a total order over distances,
+  so NaN or equal distances can no longer break the ranking.
 
 ### Catalogue and access rules
 - Fixed: a disk repository whose store or journal directory was gone was created

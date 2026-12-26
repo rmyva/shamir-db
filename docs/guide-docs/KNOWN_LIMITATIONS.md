@@ -396,6 +396,20 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 - **Old `stemmed_*` indexes are not detected.** An index filled by a build that
   cut words only at spaces keeps its old entries until it is dropped and created
   again.
+- **The `unicode` tokenizer now keeps an attached combining acute accent
+  (U+0301) inside a word instead of splitting the word there; n-gram indexes
+  still split a word at the mark; whitespace and `stemmed_*` tokenizers are
+  unchanged.** Nothing marks an old `unicode` index as such: one filled by an
+  earlier build keeps its split entries until it is dropped and created again.
+  Tokens are compared as written, without Unicode normalisation: composed and
+  decomposed forms of the same word are different tokens.
+- **Vector tombstones are never compacted and vectors are stored twice.** A
+  non-quantized vector index holds each live vector both in the HNSW graph and
+  in a lookup map — roughly 8 × `dim` bytes per live vector plus 4 × `dim`
+  bytes per tombstone, excluding graph, map and allocator overhead. The
+  compaction that would drop tombstones is not wired into any production path,
+  and the rebuild at a restart that drops them is not a guaranteed or
+  scheduled cleanup mechanism (see `docs/guide-docs/guide/06-search.md` §11).
 - **Ranked search reads every entry of each query word.** The entries are not
   counted in the rows a request examined and have no limit of their own; a query
   holds at most 1024 different words.
