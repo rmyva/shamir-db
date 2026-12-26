@@ -16,6 +16,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Added
+- Optional top-level server-config key `backup_allowed_roots`: an allowlist
+  of existing absolute root directories that operator-started online backup
+  destinations must resolve under (fail closed: an empty list denies every
+  manual backup, a destination outside every root is refused before any
+  write). Nothing changes without the key — absent `backup_allowed_roots`
+  keeps the previous manual-destination behaviour exactly; scheduled runs
+  from the `backup` block are unaffected (#2630).
+
 ### Fixed
 - The offline logical import no longer throws away a finished load with
   `staged stores still locked` when closing its stores takes longer than
@@ -24,6 +33,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Subscription pushes waiting to be written now count in the reply byte
   budget, under the same per-session share as replies. Before, the queued
   frames of a connection were limited only by their number (#2638).
+
+- Pull replication page encoding now reserves the exact MessagePack array
+  header for the truncated prefix length (1/3/5 bytes instead of a fixed
+  5-byte worst case) (#2625), so a single journal event that fits its real
+  header is no longer refused as an empty page, and a full page that fits
+  the budget is still returned as one whole encoding.
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default

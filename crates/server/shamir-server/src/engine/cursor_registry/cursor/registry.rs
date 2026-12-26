@@ -278,6 +278,37 @@ impl CursorRegistry {
         cursor_id: u64,
         sid: &[u8; 32],
     ) -> Result<(Arc<Cursor>, FetchLease), CursorRegistryError> {
+        // The clock is passed UNEVALUATED and sampled exactly once, at the
+        // lifetime check inside the common body below.
+        self.get_owned_for_fetch_with(cursor_id, sid, Instant::now)
+    }
+
+    /// Explicit-clock twin of [`Self::get_owned_for_fetch`] (test seam): the
+    /// production wrapper passes `Instant::now` unevaluated; tests pass a
+    /// chosen instant so lifetime edges are deterministic without real-time
+    /// waits. Test-only: no production caller, so `#[cfg(test)]` avoids a
+    /// dead-code diagnostic in release builds.
+    #[cfg(test)]
+    pub(crate) fn get_owned_for_fetch_at(
+        &self,
+        cursor_id: u64,
+        sid: &[u8; 32],
+        now: Instant,
+    ) -> Result<(Arc<Cursor>, FetchLease), CursorRegistryError> {
+        self.get_owned_for_fetch_with(cursor_id, sid, || now)
+    }
+
+    /// Common body of [`Self::get_owned_for_fetch`] and its explicit-clock
+    /// twin. The clock is taken as `impl FnOnce() -> Instant` so production
+    /// samples the real clock (`Instant::now`) precisely where it is
+    /// consumed — AFTER the [`FetchLease`] is constructed and the
+    /// owner/expiry balance is settled — never before admission.
+    fn get_owned_for_fetch_with(
+        &self,
+        cursor_id: u64,
+        sid: &[u8; 32],
+        clock: impl FnOnce() -> Instant,
+    ) -> Result<(Arc<Cursor>, FetchLease), CursorRegistryError> {
         let arc = match self.open.get(&cursor_id) {
             Some(r) => {
                 // Increment WHILE the shard read-guard `r` is still alive —
@@ -300,8 +331,10 @@ impl CursorRegistry {
             return Err(CursorRegistryError::CursorOwnershipMismatch);
         }
         let lease = FetchLease(Arc::clone(&arc));
-        // Refused here; the reaper frees it (the lease is dropped on return).
-        if arc.is_past_lifetime(Instant::now()) {
+        // The clock is sampled HERE, after the lease exists and the
+        // ownership balance is settled. Refused here; the reaper frees it
+        // (the lease is dropped on return, balancing the increment).
+        if arc.is_past_lifetime(clock()) {
             return Err(CursorRegistryError::CursorExpired);
         }
         Ok((arc, lease))

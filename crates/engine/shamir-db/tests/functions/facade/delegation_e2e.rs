@@ -16,6 +16,7 @@
 //!      bypasses that wire-level gate, exactly as the negative-gate tests
 //!      below already do.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,9 +26,11 @@ use shamir_db::engine::repo::RepoConfig;
 use shamir_db::engine::table::TableConfig;
 use shamir_db::query::auth::CreateUserOp;
 use shamir_db::query::batch::BatchRequest;
+use shamir_db::shamir_db::FunctionSource;
 use shamir_db::{
     PortError, PortErrorKind, PrincipalInfo, PrincipalResolver, ShamirDb, UserAdminPort,
 };
+use shamir_engine::function::{CreateFunctionOptions, Security};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
@@ -312,6 +315,19 @@ type CreateUserCall = (String, Vec<String>, Option<String>);
 struct RecordingPort {
     calls: Mutex<Vec<CreateUserCall>>,
     drop_calls: Mutex<Vec<String>>,
+    /// Opt-in state for drop-deletion proofs: whether `holder` still exists
+    /// in the simulated directory. Default `false`, so every existing test
+    /// keeps the old `Ok(false)` behaviour; the deletion test seeds it via
+    /// `mark_holder_present`, and `drop_user("holder")` swaps it to `false`,
+    /// returning the previous value like a real directory would.
+    holder_present: AtomicBool,
+}
+
+impl RecordingPort {
+    /// Seed the double so `holder` exists (deletion-proof tests only).
+    fn mark_holder_present(&self) {
+        self.holder_present.store(true, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -331,7 +347,13 @@ impl UserAdminPort for RecordingPort {
     }
     async fn drop_user(&self, name: &str) -> Result<bool, PortError> {
         self.drop_calls.lock().unwrap().push(name.to_string());
-        Ok(false)
+        if name == "holder" {
+            // Swap-to-false, returning the previous presence: the recorded
+            // call now reflects an ACTUAL deletion, not just forwarding.
+            Ok(self.holder_present.swap(false, Ordering::SeqCst))
+        } else {
+            Ok(false)
+        }
     }
     async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
         Ok(())
@@ -767,4 +789,136 @@ async fn an_owner_of_objects_is_not_dropped() {
 
     assert!(error.to_string().contains("1 database(s)"), "{error}");
     assert!(port.drop_calls.lock().unwrap().is_empty());
+}
+
+// ===========================================================================
+// E. Function-only owner — a principal who owns ONLY a definer function
+// (task #2630): DROP USER must refuse while they hold the function and the
+// port must never be reached; once the function's ownership is transferred
+// back to System through the real owner-metadata path, the SAME drop
+// succeeds and records exactly the holder.
+// ===========================================================================
+
+/// Identity-echo WAT (same minimal slice-2 ABI module as
+/// `create_function_gating.rs`) — compiled to WASM so the test creates a
+/// real function without the cargo/wasm32 toolchain.
+const FN_WAT: &str = r#"
+(module
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 1024))
+  (func (export "shamir_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (local.get $ptr) (local.get $len)))
+    (local.get $ptr))
+  (func (export "shamir_call") (param $ptr i32) (param $len i32) (result i64)
+    (i64.or
+      (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+      (i64.extend_i32_u (local.get $len)))))
+"#;
+
+fn fn_wasm() -> Vec<u8> {
+    wat::parse_str(FN_WAT).unwrap()
+}
+
+/// Drop-user refusal counts a lone definer function among the held objects.
+#[tokio::test]
+async fn drop_user_refused_while_only_a_definer_function_is_owned() {
+    let shamir = setup().await;
+    let holder = Actor::User(1001);
+
+    // System creates the definer function, then sets its owner to the
+    // holder — who owns NO database, repository or table.
+    let opts = CreateFunctionOptions {
+        security: Security::Definer,
+        ..CreateFunctionOptions::default()
+    };
+    shamir
+        .create_function_with_opts_as(
+            "holder_definer_fn",
+            FunctionSource::Wasm(&fn_wasm()),
+            opts,
+            Actor::System,
+        )
+        .await
+        .expect("system creates the definer function");
+    shamir
+        .set_resource_meta(
+            &ResourcePath::function("holder_definer_fn"),
+            &ResourceMeta {
+                owner: holder.clone(),
+                group: None,
+                mode: 0o700,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        shamir.functions().contains("holder_definer_fn"),
+        "function must exist"
+    );
+
+    let port = Arc::new(RecordingPort::default());
+    port.mark_holder_present();
+    let shamir = shamir
+        .with_user_admin_port(port.clone() as Arc<dyn UserAdminPort>)
+        .with_principal_resolver(Arc::new(OneUser(1001)));
+
+    let req = one_op(ddl::drop_user("holder").hmac("dummy").build().unwrap());
+    let err = shamir
+        .execute_as(Actor::System, "testdb", &req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("validation"), "{err}");
+    assert!(
+        err.to_string().contains("function"),
+        "the refusal must name the held function: {err}"
+    );
+    assert!(
+        port.drop_calls.lock().unwrap().is_empty(),
+        "the port must NOT be reached while the user still owns the function"
+    );
+    assert!(
+        port.holder_present.load(Ordering::SeqCst),
+        "the refused drop must not delete the holder from the directory"
+    );
+    assert!(
+        shamir.functions().contains("holder_definer_fn"),
+        "the refused drop must not delete the function"
+    );
+
+    // Transfer the function's ownership back to System through the real
+    // owner-metadata path; the holder now owns nothing.
+    shamir
+        .set_resource_meta(
+            &ResourcePath::function("holder_definer_fn"),
+            &ResourceMeta {
+                owner: Actor::System,
+                group: None,
+                mode: 0o700,
+            },
+        )
+        .await
+        .unwrap();
+
+    // The SAME drop now succeeds and records exactly `holder`; the function
+    // is still present — the refusal was about ownership, not the function.
+    let req = one_op(ddl::drop_user("holder").hmac("dummy").build().unwrap());
+    shamir
+        .execute_as(Actor::System, "testdb", &req)
+        .await
+        .expect("drop succeeds once the holder owns nothing");
+    assert_eq!(
+        port.drop_calls.lock().unwrap().as_slice(),
+        ["holder"],
+        "exactly one recorded drop of holder"
+    );
+    assert!(
+        !port.holder_present.load(Ordering::SeqCst),
+        "the successful drop must have deleted the holder from the directory"
+    );
+    assert!(
+        shamir.functions().contains("holder_definer_fn"),
+        "the function must survive the user drop"
+    );
 }

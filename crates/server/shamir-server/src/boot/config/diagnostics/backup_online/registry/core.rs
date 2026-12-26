@@ -129,7 +129,9 @@ use super::super::progress_attribution::{
     final_per_repo_progress, final_per_repo_progress_bytes, full_error_chain, live_copied_repos,
     unix_nanos,
 };
-use super::super::schedule::destination::{scheduled_preflight, validate_destination};
+use super::super::schedule::destination::{
+    scheduled_preflight, validate_allowed_destination, validate_destination,
+};
 use super::super::schedule::retention_pass::{
     bounded_manifest_bytes, manifest_capture, scheduled_retention_pass, MarkerProvisioning,
     PendingAdoptions,
@@ -225,6 +227,11 @@ pub struct OnlineBackupRegistry {
     schedule: Arc<backup_metrics::ScheduleState>,
     /// Counts each runner thread until its body ends.
     background_jobs: Arc<BackgroundJobs>,
+    /// Optional allowlist of absolute root directories a MANUAL backup
+    /// destination must live under. `None` (the constructors' default)
+    /// keeps the historical behaviour — the destination is validated only
+    /// against `data_dir`. Scheduled runs are never subject to it.
+    allowed_roots: Option<Vec<PathBuf>>,
 }
 
 /// Test-only post-run callback: given the protocol's published snapshot
@@ -279,7 +286,17 @@ impl OnlineBackupRegistry {
             maintenance: None,
             schedule: Arc::new(backup_metrics::ScheduleState::default()),
             background_jobs: Arc::default(),
+            allowed_roots: None,
         }
+    }
+
+    /// Restrict MANUAL backup destinations to the given configured roots
+    /// (absolute, existing directories). The launcher wires the server
+    /// config's `backup_allowed_roots` through here; when unset the
+    /// historical data-dir validation alone applies.
+    pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_roots = Some(roots);
+        self
     }
 
     /// The registry's own schedule-state handle: the scheduler's exit guard
@@ -366,6 +383,11 @@ impl OnlineBackupRegistry {
         };
         if scheduled.is_none() {
             validate_destination(&to, &self.data_dir)?;
+            // Manual runs only: a configured allowlist is enforced ON TOP
+            // of the offline-equivalent check above, never instead of it.
+            if let Some(roots) = &self.allowed_roots {
+                validate_allowed_destination(&to, roots)?;
+            }
         }
         let db = self
             .db

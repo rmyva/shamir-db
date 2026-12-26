@@ -25,9 +25,12 @@ use shamir_query_builder::filter::{eq, or, regex};
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::Insert;
 use shamir_query_types::batch::SubBatchOp;
-use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
+use shamir_query_types::read::query_result::{QueryResultValue, QueryResultValueKind};
+use shamir_query_types::read::{FieldId, OpSlot, ReadQuery, ScopeTable};
+use shamir_query_types::subscribe::SubscribeOp;
 use shamir_query_types::subscription_wire::{
     decode_push, decode_subscription_data, PushKind, SubscriptionData, SubscriptionPush,
+    SubscriptionResultValue,
 };
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
@@ -288,6 +291,112 @@ async fn an_oversized_subscription_is_refused() {
     }
 }
 
+/// A `SubscribeOp` over the valid `main.items` source whose serialized size
+/// measures exactly `target` bytes, via the equality literal its source
+/// filter carries. Sized by the REAL `wire_encode` the prevalidator measures
+/// with (`retained_size::fits` on the op), with the probe literal drawn from
+/// the same MessagePack `str32` length class as the final padding, so the
+/// measured overhead transfers exactly. The padding lives in a supported
+/// `eq` filter — never in a fake table name, so no table-existence check is
+/// disturbed.
+fn subscribe_op_sized_to(resolver: &Rc<dyn FieldResolver>, target: usize) -> SubscribeOp {
+    let source = |literal: String| {
+        SourceBuilder::table(TableRef::with_repo("main", "items"))
+            .filter(eq(resolver.as_ref(), "a", literal).expect("filter"))
+            .build()
+    };
+    let probe = "x".repeat(0x1_0000);
+    let overhead = wire_encode(&Subscribe::source(source(probe.clone())).build())
+        .expect("encode probe op")
+        .len()
+        - probe.len();
+    let op = Subscribe::source(source("x".repeat(target - overhead))).build();
+    let encoded_len = wire_encode(&op).expect("encode op").len();
+    assert_eq!(
+        encoded_len, target,
+        "serialized op must measure exactly {target} bytes"
+    );
+    op
+}
+
+/// Send one top-level `Subscribe` op as a superuser with a push channel and
+/// a registry, and decode the generic grant slot exactly like the 64-source
+/// test.
+async fn subscribe_op(
+    handler: &ShamirDbHandler,
+    conn: &ConnectionServices,
+    op: SubscribeOp,
+) -> DbResponse {
+    let mut batch = Batch::new();
+    batch.subscribe("s", op);
+    batch.scopes([main_scope(handler.db()).await.1]);
+    let request = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        batch: batch.build(),
+    };
+    let response = send(handler, &session(1, true), conn, request).await;
+    let DbResponse::Batch { mut response } = response else {
+        return response;
+    };
+    for result in response.results.values_mut() {
+        if result.value.is_some() {
+            result
+                .resolve_value(QueryResultValueKind::Grant)
+                .expect("slot value is a typed grant");
+        }
+    }
+    DbResponse::Batch { response }
+}
+
+/// Exactly 256 KiB of serialized `SubscribeOp` is accepted: the
+/// retained-op budget is inclusive, and a supported padded `eq` filter is
+/// what carries the size.
+#[tokio::test]
+async fn a_subscription_op_at_the_256_kib_boundary_is_accepted() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, _scope) = main_scope(handler.db()).await;
+    // A subscribe needs a push channel and a registry, or activation is a
+    // no-op and no grant is ever minted.
+    let (frames, _observed) = mpsc::channel(16);
+    let registry = Arc::new(SubscriptionRegistry::new());
+    let conn = ConnectionServices {
+        conn_id: 1,
+        push: Some(Arc::new(FrameSink(frames))),
+        extensions: Some(registry as Arc<dyn Any + Send + Sync>),
+    };
+    let op = subscribe_op_sized_to(&resolver, 256 * 1024);
+    let response = subscribe_op(&handler, &conn, op).await;
+    let DbResponse::Batch { response } = response else {
+        panic!("expected a Batch reply with subscribe grant, got {response:?}");
+    };
+    let grants = response
+        .results
+        .values()
+        .filter_map(|result| match result.value.as_ref() {
+            Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant))) => Some(grant),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(grants.len(), 1, "exactly one subscribe grant: {response:?}");
+    let grant = grants[0];
+    assert!(grant.sub.is_some(), "expected successful grant: {grant:?}");
+    assert!(grant.error.is_none(), "expected no error: {grant:?}");
+}
+
+/// One byte past the 256 KiB retained-op budget is refused in prevalidation.
+#[tokio::test]
+async fn a_subscription_op_one_byte_past_the_256_kib_boundary_is_refused() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, _scope) = main_scope(handler.db()).await;
+    let conn = ConnectionServices::without_push(0);
+    let op = subscribe_op_sized_to(&resolver, 256 * 1024 + 1);
+    assert_fault(
+        subscribe_op(&handler, &conn, op).await,
+        WireFaultCode::Validation,
+    );
+}
+
 #[tokio::test]
 async fn an_oversized_cursor_query_is_refused() {
     let handler = ShamirDbHandler::new(database().await);
@@ -295,6 +404,191 @@ async fn an_oversized_cursor_query_is_refused() {
     let conn = ConnectionServices::without_push(0);
     let mut query = Query::with_repo("main", "items").build().expect("query");
     query.r#where = Some(eq(resolver.as_ref(), "a", "x".repeat(300 * 1024)).expect("filter"));
+    let incarnation: [u8; 16] = scope.incarnation.try_into().expect("16 bytes");
+    let request = create_cursor("app", query, 1, "main", incarnation);
+    assert_fault(
+        send(&handler, &session(1, true), &conn, request).await,
+        WireFaultCode::Validation,
+    );
+}
+
+/// Exactly 64 sources are accepted: the cap is inclusive, not one below.
+#[tokio::test]
+async fn a_subscription_with_64_sources_is_accepted() {
+    let handler = ShamirDbHandler::new(database().await);
+    // A subscribe needs a push channel and a registry, or activation is a
+    // no-op and no grant is ever minted.
+    let (frames, _observed) = mpsc::channel(16);
+    let registry = Arc::new(SubscriptionRegistry::new());
+    let conn = ConnectionServices {
+        conn_id: 1,
+        push: Some(Arc::new(FrameSink(frames))),
+        extensions: Some(registry as Arc<dyn Any + Send + Sync>),
+    };
+    // Exactly at the 64-source cap (`MAX_SUBSCRIPTION_SOURCES`).
+    let source = SourceBuilder::table(TableRef::with_repo("main", "items")).build();
+    let mut batch = Batch::new();
+    batch.subscribe("s", Subscribe::sources(vec![source; 64]).build());
+    batch.scopes([main_scope(handler.db()).await.1]);
+    let request = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        batch: batch.build(),
+    };
+    let response = send(&handler, &session(1, true), &conn, request).await;
+    let DbResponse::Batch { mut response } = response else {
+        panic!("expected a Batch reply with subscribe grant, got {response:?}");
+    };
+    // The grant arrives as a generic-decoded value slot; resolve it explicitly
+    // as a typed grant before inspecting it.
+    for result in response.results.values_mut() {
+        if result.value.is_some() {
+            result
+                .resolve_value(QueryResultValueKind::Grant)
+                .expect("slot value is a typed grant");
+        }
+    }
+    let grants = response
+        .results
+        .values()
+        .filter_map(|result| match result.value.as_ref() {
+            Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant))) => Some(grant),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(grants.len(), 1, "exactly one subscribe grant: {response:?}");
+    let grant = grants[0];
+    assert!(grant.sub.is_some(), "expected successful grant: {grant:?}");
+    assert!(grant.error.is_none(), "expected no error: {grant:?}");
+    assert_eq!(grant.sources_count, 64);
+}
+
+/// The LOWER edge of the same source-count contract the 64-source test
+/// pins: prevalidation bounds only the upper side (at most 64 sources), so
+/// a subscription with ZERO sources is admitted — no per-source table or
+/// access checks fire. Activation is traced end to end with none: an empty
+/// source list yields no repos, no changefeed attach and no vector-first
+/// target (the watch opens empty, the activation barrier still releases,
+/// and the bridge then self-closes once `wait_for_closed(&[])` resolves
+/// immediately) — but the batch response's grant is minted synchronously by
+/// the handler, and it carries `sources_count == 0` with a live sub id.
+#[tokio::test]
+async fn a_subscription_with_no_sources_is_accepted() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (frames, _observed) = mpsc::channel(16);
+    let registry = Arc::new(SubscriptionRegistry::new());
+    let conn = ConnectionServices {
+        conn_id: 1,
+        push: Some(Arc::new(FrameSink(frames))),
+        extensions: Some(registry as Arc<dyn Any + Send + Sync>),
+    };
+    let mut batch = Batch::new();
+    batch.subscribe("s", Subscribe::sources(Vec::new()).build());
+    batch.scopes([main_scope(handler.db()).await.1]);
+    let request = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        batch: batch.build(),
+    };
+    let response = send(&handler, &session(1, true), &conn, request).await;
+    let DbResponse::Batch { mut response } = response else {
+        panic!("expected a Batch reply with subscribe grant, got {response:?}");
+    };
+    for result in response.results.values_mut() {
+        if result.value.is_some() {
+            result
+                .resolve_value(QueryResultValueKind::Grant)
+                .expect("slot value is a typed grant");
+        }
+    }
+    let grants = response
+        .results
+        .values()
+        .filter_map(|result| match result.value.as_ref() {
+            Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant))) => Some(grant),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(grants.len(), 1, "exactly one subscribe grant: {response:?}");
+    let grant = grants[0];
+    assert!(grant.sub.is_some(), "expected successful grant: {grant:?}");
+    assert!(grant.error.is_none(), "expected no error: {grant:?}");
+    assert_eq!(grant.sources_count, 0);
+}
+
+/// A query over `items` whose serialized size measures exactly `target`
+/// bytes, plus the exact equality literal it filters `a` on. The padding
+/// literal is sized by measuring `wire_encode` with a probe literal from
+/// the same MessagePack `str` length class (`str32`, > 0xFFFF bytes) as
+/// the final padding, so the measured overhead transfers exactly.
+fn cursor_query_sized_to(resolver: &Rc<dyn FieldResolver>, target: usize) -> (ReadQuery, String) {
+    let probe = "x".repeat(0x1_0000);
+    let mut query = Query::with_repo("main", "items").build().expect("query");
+    query.r#where = Some(eq(resolver.as_ref(), "a", probe.clone()).expect("filter"));
+    let overhead = wire_encode(&query).expect("encode probe query").len() - probe.len();
+    let literal = "x".repeat(target - overhead);
+    query.r#where = Some(eq(resolver.as_ref(), "a", literal.clone()).expect("filter"));
+    let encoded_len = wire_encode(&query).expect("encode query").len();
+    assert_eq!(
+        encoded_len, target,
+        "serialized query must measure exactly {target} bytes"
+    );
+    (query, literal)
+}
+
+/// Two identical rows in `items` whose `a` matches the boundary query's
+/// equality literal, so a `page_len = 1` cursor has a second page.
+async fn seed_two_rows(
+    handler: &ShamirDbHandler,
+    resolver: &Rc<dyn FieldResolver>,
+    scope: ScopeTable,
+    a: String,
+) {
+    let mut batch = Batch::new();
+    batch.insert(
+        "seed",
+        Insert::with_repo("main", "items")
+            .rows([doc! { "a" => a.clone() }, doc! { "a" => a }])
+            .build(resolver.as_ref())
+            .expect("seed inserts"),
+    );
+    batch.scopes([scope]);
+    handler
+        .db()
+        .execute_as(Actor::System, "app", &batch.build())
+        .await
+        .expect("seed rows");
+}
+
+/// Exactly 256 KiB is accepted: the retained-query budget is inclusive.
+#[tokio::test]
+async fn a_cursor_query_at_the_256_kib_boundary_is_accepted() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, scope) = main_scope(handler.db()).await;
+    let (query, literal) = cursor_query_sized_to(&resolver, 256 * 1024);
+    seed_two_rows(&handler, &resolver, scope.clone(), literal).await;
+    let conn = ConnectionServices::without_push(0);
+    let incarnation: [u8; 16] = scope.incarnation.try_into().expect("16 bytes");
+    let request = create_cursor("app", query, 1, "main", incarnation);
+    let response = send(&handler, &session(1, true), &conn, request).await;
+    match response {
+        DbResponse::CursorPage { has_more, .. } => {
+            assert!(
+                has_more,
+                "two rows at page_len 1 must register a cursor with more to fetch"
+            );
+        }
+        other => panic!("expected a CursorPage, got {other:?}"),
+    }
+}
+
+/// One byte past the 256 KiB retained-query budget is refused.
+#[tokio::test]
+async fn a_cursor_query_one_byte_past_the_256_kib_boundary_is_refused() {
+    let handler = ShamirDbHandler::new(database().await);
+    let (resolver, scope) = main_scope(handler.db()).await;
+    let conn = ConnectionServices::without_push(0);
+    let (query, _literal) = cursor_query_sized_to(&resolver, 256 * 1024 + 1);
     let incarnation: [u8; 16] = scope.incarnation.try_into().expect("16 bytes");
     let request = create_cursor("app", query, 1, "main", incarnation);
     assert_fault(

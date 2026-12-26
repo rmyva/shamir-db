@@ -74,6 +74,7 @@ pub fn make_test_config(temp: &TempDir, addr: &str) -> Config {
         },
         replication: None,
         backup: None,
+        backup_allowed_roots: None,
     }
 }
 
