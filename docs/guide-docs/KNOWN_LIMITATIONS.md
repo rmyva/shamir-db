@@ -384,6 +384,12 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   their words are still compared as the field's `fts` index compares them.
   Words are compared as written, without word endings, on a field with no `fts`
   index, in a `$cond` condition and in the filter of a live subscription.
+- **Old `stemmed_*` indexes are not detected.** An index filled by a build that
+  cut words only at spaces keeps its old entries until it is dropped and created
+  again.
+- **Ranked search reads every entry of each query word.** The entries are not
+  counted in the rows a request examined and have no limit of their own; a query
+  holds at most 1024 different words.
 - **One vector index per table.** DDL refuses to create a second vector
   index on a table that already has one, regardless of field or
   dimension — `staged_vectors` in `TxContext` keys by table token (not

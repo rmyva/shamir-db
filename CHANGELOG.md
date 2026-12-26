@@ -127,6 +127,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Breaking: one request may use at most 64 different `regex`/`like`/`ilike`
   patterns of 128 KiB in total; equal ones count once.
 
+### Full-text search: punctuation and long queries
+- Breaking: `stemmed_*` indexes now cut words at punctuation, not only at
+  spaces, so `cats,` is found by `cat` and `the,` is a stop word. Existing
+  `stemmed_*` indexes must be dropped and created again: their old entries are
+  not converted, and nothing marks an old index as such.
+- Breaking: a full-text query may hold at most 1024 different words; more is a
+  `validation` error.
+- Fixed: a word repeated in a query was read from the index once per repeat.
+  A ranked search now holds one word's entries at a time.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the
