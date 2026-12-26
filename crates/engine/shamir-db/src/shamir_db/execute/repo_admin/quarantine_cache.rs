@@ -137,6 +137,26 @@ impl ResyncQuarantineCache {
         }
         claims
     }
+    /// Pending keys claimed by the EXACT subscription `name` — claim shape
+    /// `name:generation:token`, split from the right twice so names may
+    /// contain colons. Row-independent: a claim survives even when its
+    /// durable row is already gone (failed flush), and must stay retrievable
+    /// for the confirmed-drop retry.
+    pub(crate) fn pending_keys_for_subscription(&self, name: &str) -> Vec<(String, String)> {
+        let snapshot = self.snapshot.load();
+        let mut keys = Vec::new();
+        for (key, owners) in snapshot.pending.iter() {
+            if owners.iter().any(|claim| {
+                claim
+                    .rsplit_once(':')
+                    .and_then(|(owner, _token)| owner.rsplit_once(':'))
+                    .is_some_and(|(claim_name, _generation)| claim_name == name)
+            }) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
     pub(crate) fn owner_claims_for_subscription(
         &self,
         name: &str,

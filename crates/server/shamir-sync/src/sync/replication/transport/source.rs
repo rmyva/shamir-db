@@ -159,7 +159,7 @@ pub fn encode_pull_page(
 /// is a journal gap: the follower asks again.
 pub fn pull_read_fault(error: &DbError) -> WireFaultCode {
     match error {
-        DbError::ResyncRequired { .. } => WireFaultCode::Validation,
+        DbError::ResyncRequired { .. } => WireFaultCode::ResyncRequired,
         // The next event alone exceeds the journal page.
         DbError::Validation(_) => WireFaultCode::ResultTooLarge,
         _ => WireFaultCode::Internal,

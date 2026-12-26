@@ -14,7 +14,7 @@ export function computeTagHex(platform:Platform,key:Uint8Array,canonical:Uint8Ar
 export function signCanonical(platform:Platform,sessionId:Uint8Array,canonical:Uint8Array):string{return computeTagHex(platform,deriveSessionHmacKey(platform,sessionId),canonical);}
 /** Canonical DTO shape: unsigned (no required tag) and `cascade` as a plain flag. */
 type CanonOf<T> = T extends unknown ? Omit<T, 'hmac' | 'cascade'> & { hmac?: string; cascade?: boolean } : never;
-export type BatchCanonicalOp = CanonOf<DropDbOp|DropRepoOp|DropTableOp|DropIndexOp|DropUserOp|StartMigrationOp|CommitMigrationOp|RollbackMigrationOp|GrantRoleOp|RevokeRoleOp|ChmodOp|ChownOp|ChgrpOp|CreateUserOp|SetRetentionOp|PurgeHistoryOp|CreateGroupOp|DropGroupOp|RenameGroupOp|AddGroupMemberOp|RemoveGroupMemberOp|CreateFunctionOp|DropFunctionOp|DropValidatorOp|CreateValidatorOp|{drop_replication_profile:string;hmac?:string}|{drop_publication:string;hmac?:string}|{drop_subscription:string;hmac?:string}>;
+export type BatchCanonicalOp = CanonOf<DropDbOp|DropRepoOp|DropTableOp|DropIndexOp|DropUserOp|StartMigrationOp|CommitMigrationOp|RollbackMigrationOp|GrantRoleOp|RevokeRoleOp|ChmodOp|ChownOp|ChgrpOp|CreateUserOp|SetRetentionOp|PurgeHistoryOp|CreateGroupOp|DropGroupOp|RenameGroupOp|AddGroupMemberOp|RemoveGroupMemberOp|CreateFunctionOp|DropFunctionOp|DropValidatorOp|CreateValidatorOp|{drop_replication_profile:string;hmac?:string}|{drop_publication:string;hmac?:string}|{drop_subscription:string;hmac?:string;confirm_quarantine?:boolean}>;
 export type DbCanonicalOp={op:'create_scram_user';name:string;password?:string;roles?:string[];hmac?:string}|(Omit<SetSuperuserOp,'hmac'>&{hmac?:string})|(Omit<SetReplicatorOp,'hmac'>&{hmac?:string})|(Omit<KickSessionsOp,'hmac'|'session'>&{session?:number|bigint|null;hmac?:string});
 class Encoder {
   private readonly chunks:Uint8Array[]=[PREFIX]; constructor(tag:number){this.raw(new Uint8Array([tag>>8,tag&255]));}
@@ -66,7 +66,7 @@ export function canonicalBatchOp(db:string,op:BatchCanonicalOp):Uint8Array {
  case'create_validator':{const x=op as CreateValidatorOp;e.str(x.create_validator);e.bool(x.replace);e.opt(x.source,v=>e.digest(v));e.opt(x.wasm,v=>e.digest(v));break;}
  case'drop_replication_profile':{const x=op as {drop_replication_profile:string};e.str(x.drop_replication_profile);break;}
  case'drop_publication':{const x=op as {drop_publication:string};e.str(x.drop_publication);break;}
- case'drop_subscription':{const x=op as {drop_subscription:string};e.str(x.drop_subscription);break;}
+ case'drop_subscription':{const x=op as {drop_subscription:string;confirm_quarantine?:boolean};e.str(x.drop_subscription);if(x.confirm_quarantine===true){e.bool(true);}break;}
  }
  return e.finish();
 }

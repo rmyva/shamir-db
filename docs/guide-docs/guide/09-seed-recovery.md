@@ -32,13 +32,23 @@ REFUSED with the same typed `resync_required` error, as is a plain
 
 1. See the quarantine via status/list (reads and local pulls of the covered
    repos are refused; Pause/SetProfile/Resume are refused too).
-2. Leave the old subscription as it is: `DROP` of a quarantined subscription
-   is refused, and this version has no way to lift the quarantine in the old
-   data directory.
+2. Optionally retire the old subscription with an explicit confirmation:
+   `DROP SUBSCRIPTION` of a quarantined subscription is refused by default
+   with `replication_destination_quarantined`; passing the confirmation
+   (wire field `confirm_quarantine`, `false` unless set — Rust builder
+   `.confirm_quarantine()`, TypeScript/Node `{ confirmQuarantine: true }`,
+   shell `--confirm-quarantine`) allows the drop. Afterwards the repository
+   is an ORDINARY one: its data stays on disk and is readable as ordinary
+   data, including its seed metadata (receipt, baseline, bookmark), but
+   nothing proves it current — do not promote it without verifying against
+   the source. The drop releases every destination this subscription
+   covered, unless a destination is independently quarantined by another
+   subscription. Dropping is not a repair; it only retires the row.
 3. Install the replacement seed with the real installer
    (`replication-seed-export` / `-install`; the export refuses a repository
-   without a single committed write) — install it into a NEW follower
-   data directory: the installer refuses an existing ordinary destination
+   without a single committed write) — the NEW SEED TARGET is still a NEW
+   follower data directory, whether or not the old subscription was dropped:
+   the installer refuses an existing ordinary destination
    repository/database (`check_seed_target` in `seed/catalogue.rs` rejects an
    "existing ordinary or conflicting repository" and an "existing ordinary
    destination database"), so recovery means recreating/rebinding the follower
@@ -378,7 +388,9 @@ not a power-loss guarantee beyond the configured storage durability.
   or reseed.
 * **No secondary indexes on the follower.** Index definitions are
   exported as explicitly-excluded metadata; the follower runs with
-  indexes disabled.
+  indexes disabled. A follower without a seed cannot take a table with a
+  `unique` or foreign-key rule either: both need an index, and indexes
+  under a subscription are refused (see [guide 08](./08-interconnect.md)).
 * **Whole-repository scope only.** One artifact = one `(db, repo)`; the
   subscription is a single whole-repository pull.
 * **A replaced table stops the follower.** A format 2 artifact names the source

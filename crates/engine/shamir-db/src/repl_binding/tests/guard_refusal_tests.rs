@@ -253,10 +253,6 @@ async fn drop_quarantined_subscription_refused_with_typed_code() {
         Some("replication_destination_quarantined"),
         "the quarantine refusal must carry the dedicated code: {err}"
     );
-    assert!(
-        err.to_string().contains("in-place abandonment"),
-        "the refusal must state in-place abandonment is not supported: {err}"
-    );
 }
 
 /// B2 (round 5): with the terminal flush fault armed, the quarantine keys

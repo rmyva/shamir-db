@@ -239,6 +239,7 @@ fn drop_subscription_op_roundtrip() {
     let op = DropSubscriptionOp {
         drop_subscription: "sub1".to_string(),
         hmac: None,
+        confirm_quarantine: false,
     };
     let back: DropSubscriptionOp = from_qv(to_qv(&op));
     assert_eq!(back, op);

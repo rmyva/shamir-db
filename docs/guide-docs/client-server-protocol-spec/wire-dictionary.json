@@ -14903,6 +14903,20 @@
        "value": "Option::is_none"
       }
      ]
+    },
+    {
+     "name": "confirm_quarantine",
+     "wire": "confirm_quarantine",
+     "type": "bool",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "is_false"
+      }
+     ]
     }
    ]
   },

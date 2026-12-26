@@ -28,7 +28,7 @@ pub(super) const INTERACTIVE_HELP: &str = r#"commands:
   version show | version stamp | version migrate
   replication subscriptions | replication publications | replication status | replication hello --node-id ID | replication pull DATABASE REPO FROM [--limit N]
   replication profile-create NAME --file PATH [--yes] | replication profile-drop NAME [--yes] | replication publication-create NAME --scope DB[/REPO[/TABLE]] [--yes] | replication publication-drop NAME [--yes]
-  replication subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused] [--yes] | replication subscription-drop NAME [--yes] | replication subscription-pause NAME [--yes] | replication subscription-resume NAME [--yes] | replication subscription-set-profile NAME PROFILE [--yes]
+  replication subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused] [--yes] | replication subscription-drop NAME [--confirm-quarantine] [--yes] | replication subscription-pause NAME [--yes] | replication subscription-resume NAME [--yes] | replication subscription-set-profile NAME PROFILE [--yes]
   data count DATABASE REPO TABLE | data head DATABASE REPO TABLE N | data get DATABASE REPO TABLE KEY [SCOPE]
   data query DATABASE [--file PATH] [--page-size N]
   data insert DATABASE [--file PATH] [--yes] | data update DATABASE [--file PATH] [--yes] | data delete DATABASE [--file PATH] [--yes] | data upsert DATABASE [--file PATH] [--yes] | data apply DATABASE [--file PATH] [--yes]

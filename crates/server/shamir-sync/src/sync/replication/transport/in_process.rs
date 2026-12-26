@@ -159,7 +159,7 @@ impl ReplSource for InProcessReplSource {
                 {
                     return Ok(ReplResponse::Error {
                         leader_epoch: self.epoch(),
-                        fault_code: WireFaultCode::Validation,
+                        fault_code: WireFaultCode::ResyncRequired,
                     });
                 }
                 let identity = instance
@@ -237,7 +237,7 @@ impl ReplSource for InProcessReplSource {
         if self.leader.read_quarantine_reason(db, repo).is_some() {
             return Ok(ReplResponse::Error {
                 leader_epoch: self.epoch(),
-                fault_code: WireFaultCode::Validation,
+                fault_code: WireFaultCode::ReplicationDestinationQuarantined,
             });
         }
         // Reuse the same journal-read path as the wire handler.
@@ -337,7 +337,7 @@ impl ReplSource for InProcessReplSource {
                     if self.leader.read_quarantine_reason(db, repo).is_some() {
                         return Ok(ReplResponse::Error {
                             leader_epoch: self.epoch(),
-                            fault_code: WireFaultCode::Validation,
+                            fault_code: WireFaultCode::ReplicationDestinationQuarantined,
                         });
                     }
                 }
@@ -429,7 +429,7 @@ impl ReplSource for InProcessReplSource {
         if self.leader.read_quarantine_reason(db, repo).is_some() {
             return Ok(ReplResponse::Error {
                 leader_epoch: self.epoch(),
-                fault_code: WireFaultCode::Validation,
+                fault_code: WireFaultCode::ReplicationDestinationQuarantined,
             });
         }
 

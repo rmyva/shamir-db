@@ -46,6 +46,8 @@ export interface CreateSubscriptionOp {
 export interface DropSubscriptionOp {
   drop_subscription: string;
   hmac: string;
+  /** Release the quarantine held for this subscription (omitted = false). */
+  confirm_quarantine?: boolean;
 }
 export interface AlterSubscriptionOp {
   alter_subscription: string;

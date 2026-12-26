@@ -174,6 +174,120 @@ async fn resync_required_round_trips_through_status_and_list_then_refuses_recove
     );
 }
 
+/// S5c-X round 2: an ordinary drop of a quarantined subscription stays
+/// refused, but `.confirm_quarantine()` releases the quarantine: the durable
+/// drop removes the row and rolls back this subscription's own cache claims,
+/// so ordinary reads of the previously covered destination succeed again.
+/// Red on the old code: the op had no `confirm_quarantine` field and every
+/// drop of a quarantined row was refused unconditionally.
+#[tokio::test]
+async fn confirmed_drop_releases_quarantine_and_restores_ordinary_reads() {
+    let shamir = setup().await;
+
+    // Concrete binding so the drop guard resolves real (db, repo) keys.
+    let instance = shamir.get_db("testdb").unwrap();
+    instance
+        .add_repo(
+            RepoConfig::new("main", BoxRepoFactory::in_memory())
+                .add_table(crate::engine::table::TableConfig::new("users")),
+        )
+        .await
+        .unwrap();
+
+    let mut b = Batch::new();
+    b.id(1);
+    b.op(
+        "crp",
+        replication_profile("profile_a").stream(
+            repl_scope("testdb").repo("main").build(),
+            ReplDirection::Pull,
+            ReplMode::ReadOnly,
+        ),
+    );
+    b.op(
+        "cs",
+        subscription("sub_a", "tcp://leader:9000", "pub_a", "profile_a"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .unwrap();
+
+    shamir
+        .mark_subscription_resync_required("sub_a", 100, 42)
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        Some("resync_required".into())
+    );
+
+    // The DEFAULT (unconfirmed) drop stays refused with the typed code.
+    let mut b = Batch::new();
+    b.id(2);
+    b.op(
+        "drop",
+        drop_subscription("sub_a")
+            .hmac("dummy")
+            .build()
+            .expect("drop subscription builder"),
+    );
+    let error = shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some("replication_destination_quarantined"),
+        "unconfirmed drop must stay refused: {error}"
+    );
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        Some("resync_required".into()),
+        "refused DROP must not mutate the row"
+    );
+
+    // While quarantined, the covered destination refuses ordinary reads.
+    let outcome = shamir.read_changelog_bounded("testdb", "main", 0, 10).await;
+    let refused = match outcome {
+        Err(error) => error,
+        Ok(_) => panic!("quarantined read must be refused before the confirmed drop"),
+    };
+    assert_eq!(refused.code(), Some("resync_required"), "{refused}");
+
+    // The CONFIRMED drop succeeds and releases the quarantine.
+    let mut b = Batch::new();
+    b.id(3);
+    b.op(
+        "drop",
+        drop_subscription("sub_a")
+            .hmac("dummy")
+            .confirm_quarantine()
+            .build()
+            .expect("confirmed drop subscription builder"),
+    );
+    shamir
+        .execute("testdb", &b.try_build().unwrap())
+        .await
+        .expect("confirmed drop must succeed");
+    assert_eq!(
+        sub_field(&shamir, "sub_a", "state").await,
+        None,
+        "the confirmed drop must have deleted the row"
+    );
+
+    // The previously covered destination accepts ordinary reads again: the
+    // changelog is non-empty (Some) and returns no typed quarantine refusal.
+    let log = shamir
+        .read_changelog_bounded("testdb", "main", 0, 10)
+        .await
+        .expect("ordinary read must succeed after the confirmed release");
+    assert!(
+        log.is_some(),
+        "the changelog read must return actual data after release"
+    );
+}
+
 /// `mark_subscription_resync_required` on a subscription name that does not
 /// exist is a no-op (does not error) — the subscription may have been
 /// dropped concurrently by an admin command racing with gap detection.

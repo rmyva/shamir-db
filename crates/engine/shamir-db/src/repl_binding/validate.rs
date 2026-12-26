@@ -50,14 +50,17 @@ pub(crate) fn bound_error(
     }
 }
 
-/// Build the typed R1 refusal. Truthful remedy ONLY: in-place abandonment
-/// of a quarantined subscription is not supported in this version.
+/// Build the typed R1 refusal. Truthful remedy ONLY: an ordinary DROP of a
+/// quarantined subscription is refused — the operator must re-send the drop
+/// with `confirm_quarantine: true`, which releases the quarantine on the
+/// durable drop (local data stays in place; seed data is NOT removed).
 pub(crate) fn quarantined_error(name: &str, db: &str, repo: &str) -> DbError {
     DbError::ReplicationDestinationQuarantined {
         detail: format!(
             "subscription '{name}' is quarantined (destination '{db}/{repo}'): \
-             DROP SUBSCRIPTION is refused — in-place abandonment of a quarantined \
-             subscription is not supported in this version"
+             DROP SUBSCRIPTION is refused — re-send the drop with confirm_quarantine \
+             to release the quarantine (local data stays in place; seed data is \
+             NOT removed)"
         ),
     }
 }
@@ -375,10 +378,18 @@ impl ShamirDb {
     /// while its bound destination is covered by a (possibly prepublished)
     /// quarantine-cache key (round 5 B2). Dropping is not evidence that its
     /// data became consistent; the typed
-    /// [`DbError::ReplicationDestinationQuarantined`] carries ONLY the
-    /// truthful remedy: in-place abandonment of a quarantined subscription
-    /// is not supported in this version.
-    pub(crate) async fn ensure_drop_allowed(&self, name: &str) -> DbResult<()> {
+    /// [`DbError::ReplicationDestinationQuarantined`] carries the truthful
+    /// remedy: re-send the drop with `confirm_quarantine`.
+    ///
+    /// `confirm_quarantine` skips the refusal loop; claim retirement for the
+    /// confirmed drop is resolved by the caller from the quarantine cache
+    /// (`pending_keys_for_subscription`), which also covers a row lost to a
+    /// previous failed flush.
+    pub(crate) async fn ensure_drop_allowed(
+        &self,
+        name: &str,
+        confirm_quarantine: bool,
+    ) -> DbResult<()> {
         let Some(row) = self.read_subscription_row(name).await? else {
             return Ok(());
         };
@@ -392,6 +403,9 @@ impl ShamirDb {
         } else {
             destinations
         };
+        if confirm_quarantine {
+            return Ok(());
+        }
         for (db, repo) in &checked {
             if row_is_quarantined(&row)
                 || self.destination_is_pending_quarantined(db, Some(repo.as_str()))

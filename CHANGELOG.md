@@ -39,6 +39,44 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Fixed: `shamir_gc_runs_total` and `shamir_gc_entries_deleted_total` stayed at
   zero.
 
+### A quarantined subscription can be dropped on purpose
+- Fixed: a quarantined (`resync_required`) subscription could never be
+  dropped, so its stale replica data was locked away forever in the old data
+  directory. `DROP SUBSCRIPTION` now accepts an explicit confirmation: the
+  wire field `confirm_quarantine` (default `false`), the Rust builder
+  `.confirm_quarantine()`, `{ confirmQuarantine: true }` in the TypeScript
+  and Node clients, `--confirm-quarantine` in the shell. Without the
+  confirmation the drop stays refused with
+  `replication_destination_quarantined`.
+- Breaking: Rust code that constructs `DropSubscriptionOp` as a struct
+  literal must now name the new `confirm_quarantine: false` field. The wire
+  format is unchanged for existing senders: the field is optional and
+  defaults to `false`, so an unconfirmed drop from an older client is
+  refused as before.
+- With the confirmation the drop releases every destination the
+  subscription covered (each repository becomes an ordinary one, unless
+  independently quarantined by another subscription). Its data stays on
+  disk and reads as ordinary data, including its seed metadata, but nothing
+  proves it current: verify it against the source before promoting it. The
+  replacement seed is still installed into a NEW follower data directory.
+- Documented: publications do not filter what a leader serves (a pull needs
+  only the `replicator` role and read rights on the repository), and
+  deleting a publication stops no replica at once.
+- Documented: `leader_epoch` is always `1` from a production leader; the
+  lineage/history-epoch identity fence is what stops a stale source. The
+  replication lag metric is the value observed at the last successful pull
+  and does not grow during an outage; the stream state is covered by the
+  `ShamirReplicationStreamDown` alert and
+  `shamir_replication_lag_versions`.
+- Documented: a follower without a seed cannot take tables whose `unique`
+  or foreign-key rules need an index; the seed export refuses foreign-key
+  (and `references`) rules outright and excludes the indexes such rules
+  need; the leader keeps at most 1024 live-replica slots per repository
+  (600 s each) with no per-account quota.
+- Changed: a leader now distinguishes missing identity-fence support
+  (`unsupported_operation`) from a quarantined source (`resync_required`
+  or, at the final Pull check, `replication_destination_quarantined`).
+
 ### Replication: a schema mismatch on a follower no longer quarantines it
 - Fixed: a change for a table that the follower lacks, has indexed or keeps no
   versions of put the whole subscription into quarantine (`resync_required`,

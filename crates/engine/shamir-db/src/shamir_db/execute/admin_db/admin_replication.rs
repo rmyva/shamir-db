@@ -511,12 +511,30 @@ impl ShamirAdminExecutor {
             .await
             .map_err(|e| err(e.to_string()))?;
 
-        // S5c-X PR8b-2: dropping a quarantined subscription is refused —
-        // dropping is not evidence of consistency.
+        // Quiesce before ANY mutation; with `confirm_quarantine` the guard
+        // is skipped and the claims below are retired after the delete.
         self.shamir
-            .ensure_drop_allowed(&name)
+            .ensure_drop_allowed(&name, op.confirm_quarantine)
             .await
-            .map_err(repl_guard_error_to_batch)?; // quiesce (below) before ANY mutation
+            .map_err(repl_guard_error_to_batch)?;
+        // Pending quarantine claims of this exact subscription name — even
+        // when a previous failed flush left NO durable row — must be retired
+        // by the confirmed drop. Capture them before the quiesce/delete: the
+        // rollback must target the claims present at guard time.
+        let release_keys = if op.confirm_quarantine {
+            self.shamir
+                .resync_quarantine
+                .pending_keys_for_subscription(&name)
+        } else {
+            Vec::new()
+        };
+        let release_claims = if release_keys.is_empty() {
+            Vec::new()
+        } else {
+            self.shamir
+                .resync_quarantine
+                .owner_claims_for_subscription(&name, &release_keys)
+        };
         self.shamir
             .quiesce_subscription_lease_locked(&name, &_control)
             .await;
@@ -536,12 +554,21 @@ impl ShamirAdminExecutor {
             .flush_system_repo_durable(&table)
             .await
             .map_err(|error| err(error.to_string()))?;
-        if result {
+        if result || op.confirm_quarantine {
             // PR8b: the delete can remove a non-quarantined row's cache
-            // entry (boxed: Round-14).
+            // entry (boxed: Round-14); a confirmed retry (row already gone)
+            // must still refresh before the claim rollback.
             Box::pin(self.shamir.refresh_resync_quarantine_cache())
                 .await
                 .map_err(|e| err(e.to_string()))?;
+        }
+        // Confirmed drop: release ONLY this subscription's own claims, per
+        // claim token, after durability + refresh succeeded. Other owners'
+        // claims over the same keys are preserved.
+        for claim in release_claims {
+            self.shamir
+                .resync_quarantine
+                .rollback_pending(&claim, release_keys.clone());
         }
         Ok(admin_result(mpack!({
             "dropped_subscription": @(QueryValue::Str(name)),
@@ -625,7 +652,10 @@ impl ShamirAdminExecutor {
                     "",
                     "resync_required",
                     format!(
-                        "subscription '{name}' is quarantined (resync_required): DROP of a quarantined subscription is refused in this version; install a replacement seed per guide/09-seed-recovery.md, then Resume"
+                        "subscription '{name}' is quarantined (resync_required): a confirmed \
+                         DROP only abandons the subscription without repairing the stale data; \
+                         to recover, install a replacement seed into a NEW follower directory \
+                         per guide/09-seed-recovery.md, then Resume"
                     ),
                 ));
             }

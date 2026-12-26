@@ -572,7 +572,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   state `schema_refused`, without quarantine and without advancing the
   bookmark, and continues on `Resume` after the schema is repaired.
   `CREATE INDEX` on a subscribed repository is refused; the check is not
-  atomic with a subscription being created at the same moment. Sources:
+  atomic with a subscription being created at the same moment. For the same
+  reason a follower without a seed cannot take tables whose rules need an
+  index (`unique`, foreign keys). The seed export refuses foreign-key (and
+  `references`) rules outright (`UNPORTABLE`,
+  `crates/server/shamir-sync/src/sync/replication_seed/export/schema_as_names.rs`)
+  and excludes the indexes such rules need.
+  Sources:
   `crates/engine/shamir-engine/src/tx/apply_replicated.rs`,
   `crates/server/shamir-sync/src/sync/replication/follower_loop`.
 - **Journal pulls preserve settled version order; cold recovery reconciles
@@ -693,21 +699,31 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   non-retryable), and local changefeed/journal pulls
   (`read_changelog_bounded`, the local subscriber bridge) fail with
   `DbError::ResyncRequired` — the consumer must reseed, not keep tailing
-  stale state; the downstream serve refusal (`downstream_resync_required`,
-  PR8) is unchanged. Status, `ReplicationStatus`/`ListSubscriptions`
+  stale state. Pull returns `resync_required` (32) at admission or journal
+  read and `replication_destination_quarantined` (55) if quarantine is
+  detected at the final check before replying. Status, `ReplicationStatus`/`ListSubscriptions`
   (which already echo `state` and `status_message` verbatim), DESCRIBE and
   other admin ops stay readable so the operator can see why; the
   quarantine lifts only through the operator path: the row carries a durable
   `quarantined` marker (plus the `resync_from_receipt` baseline), so plain
   admin `Resume` — and even `Pause`/`SetProfile` — of a quarantined
   subscription are refused with the typed `resync_required` error; the
-  quarantined subscription itself cannot be dropped, and its data directory
-  stays quarantined; the procedure is to install a replacement
-  seed with the real installer — into a NEW follower data directory (the
-  installer refuses an existing ordinary destination repository/database) —
-  which creates a FRESH paused subscription bound to the new `seed_receipt`,
+  quarantined subscription cannot be dropped without an explicit
+  confirmation (wire field `confirm_quarantine`, default `false`: Rust
+  builder `.confirm_quarantine()`, TypeScript/Node `{ confirmQuarantine:
+  true }`, shell `--confirm-quarantine`); without it the drop is refused
+  with `replication_destination_quarantined`. With the confirmation the
+  drop succeeds and EVERY destination the subscription covered is released
+  (each becomes an ordinary repository, unless independently quarantined by
+  another subscription): its data stays on disk and reads as ordinary data,
+  including its seed metadata, but nothing proves it current - do not
+  promote it without verifying against the source. The replacement seed
+  still goes into a NEW follower data directory (the installer refuses an
+  existing ordinary destination repository/database), which creates a FRESH
+  paused subscription bound to the new `seed_receipt`,
   then `Resume` that fresh row, per the
-  runbook. Runtime clean-horizon checkpoints
+  runbook.
+  Runtime clean-horizon checkpoints
   bound the retained local WAL; retention enforcement follows the configured
   refusal or conservative GAP policy. PR4 cold reconciliation means an
   unclean crash alone no longer implies reseeding: a seed is needed when the
@@ -790,18 +806,47 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   advertises speculative consistency, not linearizability. A refused
   bookmark marks the subscription `resync_required` (counter
   `shamir_repl_resync_required_total`) and it stays quarantined until a
-  replacement seed is installed (and since PR8b ordinary reads and local
+  replacement seed is installed or the subscription is dropped with the
+  explicit `confirm_quarantine` confirmation (and since PR8b ordinary reads
+  and local
   changefeed pulls of the destination fail with `resync_required` while it
   lasts); legacy peers omitting lineage/epoch
   identity are refused (`MissingIdentity`) and never adopted. Sources:
   `crates/server/shamir-sync/src/sync/replication/identity_fence`,
   `crates/engine/shamir-engine-repo/src/meta/repo_identity.rs`,
   `crates/engine/shamir-engine/src/repo/durability_policy/`.
-- **Duplicate loops and bookmark crash risk.** Two subscriptions for the
-  same `(db, repo)` start two loops; bookmark advancement is not atomic.
-  The bookmark is stored in `__tx__` without flush ordering against follower
-  data, so after a crash it may be ahead of the data. This persistence risk
-  is **not verified on the on-disk engine**.
+- **One owner per repository; the bookmark lags the data at worst.** The
+  supervisor admits one owner per `(db, repo)`: a second subscription
+  covering the same repository is marked terminal `duplicate_owner` at
+  start (`supervisor/start.rs`). The receipt pipeline materializes data,
+  counters, local journal and the receipt in ONE atomic batch, then a
+  separate later checkpoint writes bookmark+J and retires the receipt
+  (`follower_durability/receipt/`): a crash between the two costs at most
+  a re-read of the same batch, never a bookmark ahead of the applied data.
+- **Live-replica tracking is capped, first-come, and per repository.**
+  Positions of pulling replicas are held in memory per repository, at
+  most 1024 entries, each forgotten after 600 s without a pull; a replica
+  past the cap silently holds nothing and the journal's age limit no
+  longer waits for it. The id is taken from the pull request, so one
+  replication account can occupy all 1024 places for 10 minutes; there is
+  no per-account quota (`durability_handle/live_replicas.rs`).
+- **`leader_epoch` is always 1; the lag metric is the last observed
+  value.** No production code path raises the epoch (only tests do), so
+  the VR-style stale-leader branch is unreachable; what fences a stale or
+  recreated source is the lineage/history-epoch identity fence (above).
+  `shamir_replication_lag_versions` is recomputed only on a
+  successful pull, so during an outage it does not grow; alert on
+  `ShamirReplicationStreamDown` instead.
+- **Publications do not filter what is served.** Pull is authorized by
+  the `replicator` role (or superuser) plus `Read` on the repository; the
+  leader does not consult publications. Deleting a publication stops no
+  replica at once; a seeded follower notices only at its next seeded
+  validation (Resume/Hello checks).
+- **Unseeded followers cannot take index-based rules.** `unique` and
+  foreign-key rules need an index, and indexes under a subscription are
+  refused (`replication_destination_bound`); the seed export refuses
+  foreign-key (and `references`) rules outright and excludes the indexes
+  such rules need (see `guide/09-seed-recovery.md` section 8).
 - **No on/off switch.** The follower `SubscriptionSupervisor` always boots and
   the leader-side `ReplRequest::Pull` is served to any superuser/replicator
   session (`crates/server/shamir-server/src/boot/config.rs`,

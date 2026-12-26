@@ -1227,6 +1227,7 @@ export const SLICE_STRUCTS = Object.freeze({
     fields: Object.freeze([
       Object.freeze({ index: 0, wire: 'drop_subscription', type: 'string', option: false, serde: [] }),
       Object.freeze({ index: 1, wire: 'hmac', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 2, wire: 'confirm_quarantine', type: 'bool', option: false, dv: false, serde: [['default'], ['skip_serializing_if', 'is_false']] }),
     ]),
   }),
   'AlterSubscriptionOp': Object.freeze({ deny: true, fields: Object.freeze([Object.freeze({ index: 0, wire: 'alter_subscription', type: 'string', option: false, serde: [] }), Object.freeze({ index: 1, wire: 'action', type: 'SubAction', option: false, serde: [] })]) }),
