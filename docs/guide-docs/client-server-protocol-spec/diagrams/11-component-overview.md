@@ -57,7 +57,7 @@ flowchart TB
     end
     
     subgraph "Defence Layer"
-        RateLimit["Rate Limit<br/>per-subnet token bucket<br/>(8,192 subnets; warmup /4 first 60s)"]
+        RateLimit["Rate Limit<br/>per-subnet token bucket (warmup /4 first 60s)<br/>Live and restore: 8,192 total; 512 IPv6 /64s per /48<br/>IPv4 /16 contains 256 /24s"]
         Backoff["Backoff<br/>per (subnet, user_hash)<br/>100ms × 2^N, cap 30s"]
         Lockout["Lockout<br/>persisted, batched 5s<br/>50 fails, reset after 5 idle min"]
         Semaphore["Argon2 Semaphore<br/>capacity = argon2_concurrent_max<br/>(gates user-creation KDF only)"]

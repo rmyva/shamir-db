@@ -543,7 +543,7 @@ Cost: один `u64 <=` compare per request — тривиально.
 
 Trade-off: добавляет ~50ms latency per handshake. Acceptable — Argon2id уже занимает ~2с.
 
-8.6. **Restart warmup window**: первые 60 секунд после старта скорость для каждой подсети равна `max(1, floor(auth_init_rate_per_second / 4))`, по умолчанию 2/с. Лимитер хранит до 8 192 подсетей. При заполнении новая подсеть получает обычный отказ `rate_limited` (native: закрытие до первого кадра без ответа); известные подсети сохраняют свои счётчики.
+8.6. **Restart warmup window**: первые 60 секунд после старта скорость для каждой подсети равна `max(1, floor(auth_init_rate_per_second / 4))`, по умолчанию 2/с. При работе и восстановлении из снимка лимитер хранит до 8 192 подсетей суммарно и до 512 IPv6 `/64` на один `/48`. В IPv4 `/16` всего 256 разных `/24`. При превышении любого из лимитов новая подсеть получает обычный отказ `rate_limited` (native: закрытие до первого кадра без ответа); известные подсети сохраняют свои счётчики.
 
 8.7. **Server clock requirements**: server MUST использовать synchronized clock (NTP с smoothed time источниками или PTP). Большие clock jumps (>5 секунд назад) могут invalidate live tickets; jumps вперёд могут expire active sessions. При detection clock anomaly (`abs(now - last_observed) > 5s`) — log warning event + рекомендуется manual `revokeAllTickets`.
 

@@ -6,6 +6,29 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  - name: dictionary alerts fire on the first evaluation after a five-second jump
+    interval: 5s
+    input_series:
+      - series: 'shamir_interner_repo_names{instance="a",db="app",repo="main"}'
+        values: '79x11 80'
+      - series: 'shamir_interner_repo_max_names{instance="a",db="app",repo="main"}'
+        values: '100x12'
+      - series: 'shamir_interner_process_logical_bytes{instance="a"}'
+        values: '799x11 990'
+      - series: 'shamir_interner_process_max_bytes{instance="a"}'
+        values: '1000x12'
+    promql_expr_test:
+      - expr: ALERTS{alertname=~"ShamirInterner.*"}
+        eval_time: 0m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 1m
+        exp_samples:
+          - labels: '{alertname="ShamirInternerRepoNearCap"}'
+            value: 1
+          - labels: '{alertname="ShamirInternerProcessNearCap"}'
+            value: 1
+
   - name: either dictionary dimension reaches 80 percent independently at each scope
     interval: 1m
     input_series:

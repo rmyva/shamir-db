@@ -72,6 +72,8 @@ use std::sync::Arc;
 pub const RATE_LIMIT_AUTH_INIT_PER_SECOND: u32 = 10;
 /// Maximum number of subnet buckets retained by the in-memory limiter.
 pub const MAX_TRACKED_SUBNETS: usize = 8192;
+/// A single IPv6 /48 cannot consume more than 1/16 of the global slots.
+const MAX_IPV6_SUBNETS_PER_48: usize = 512;
 /// Spec §8.6 warmup divisor.
 pub const WARMUP_DIVISOR: u32 = 4;
 /// Spec §8.6 warmup window.
@@ -165,6 +167,8 @@ type SubnetHasher = std::hash::BuildHasherDefault<rustc_hash::FxHasher>;
 /// [`Self::with_snapshot_sink`] / [`Self::persist_snapshot`].
 pub struct InMemoryRateLimiter {
     buckets: DashMap<Subnet, BucketState, SubnetHasher>,
+    /// Always lock the bucket shard before the /48 shard, including during GC.
+    ipv6_parents: DashMap<[u8; 6], usize, SubnetHasher>,
     /// Includes pending inserts. DashMap publishes the buckets, not this counter.
     tracked: AtomicUsize,
     /// Wall-clock at server-process start. Used to detect warmup window.
@@ -221,6 +225,7 @@ impl InMemoryRateLimiter {
         };
         Self {
             buckets: DashMap::with_hasher(SubnetHasher::default()),
+            ipv6_parents: DashMap::with_hasher(SubnetHasher::default()),
             tracked: AtomicUsize::new(0),
             startup_at_ns,
             rate_per_sec,
@@ -273,6 +278,7 @@ impl InMemoryRateLimiter {
         };
         let mut limiter = Self {
             buckets: DashMap::with_hasher(SubnetHasher::default()),
+            ipv6_parents: DashMap::with_hasher(SubnetHasher::default()),
             tracked: AtomicUsize::new(0),
             startup_at_ns,
             rate_per_sec,
@@ -326,6 +332,47 @@ impl InMemoryRateLimiter {
         Ok(true)
     }
 
+    fn ipv6_parent(subnet: Subnet) -> Option<[u8; 6]> {
+        match subnet {
+            Subnet::V4(_) => None,
+            Subnet::V6([a, b, c, d, e, f, _, _]) => Some([a, b, c, d, e, f]),
+        }
+    }
+
+    fn reserve_global(&self) -> bool {
+        self.tracked
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_TRACKED_SUBNETS).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    // Called only under a vacant bucket guard. DashMap entry can grow a shard,
+    // so check existing parents without allocating and reserve before insertion.
+    fn reserve_bucket(&self, subnet: Subnet) -> bool {
+        let Some(key) = Self::ipv6_parent(subnet) else {
+            return self.reserve_global();
+        };
+        if let Some(mut count) = self.ipv6_parents.get_mut(&key) {
+            if *count >= MAX_IPV6_SUBNETS_PER_48 || !self.reserve_global() {
+                return false;
+            }
+            *count += 1;
+            return true;
+        }
+        if !self.reserve_global() {
+            return false;
+        }
+        // Another bucket shard may have created and filled this parent meanwhile.
+        let mut count = self.ipv6_parents.entry(key).or_insert(0);
+        if *count >= MAX_IPV6_SUBNETS_PER_48 {
+            self.tracked.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
     /// Load buckets from `snapshot`, discarding idle ones and resetting
     /// every surviving bucket's `last_refill_at_ns` to `boot_at_ns` so the
     /// downtime grants no free refill. Idempotent; existing in-memory state
@@ -335,10 +382,10 @@ impl InMemoryRateLimiter {
         // result matches what `gc` would have produced at capture time.
         let cutoff = snapshot.captured_at_ns.saturating_sub(5 * ns::MINUTE);
         self.buckets.clear();
-        let tracked = self.tracked.get_mut();
-        *tracked = 0;
+        self.ipv6_parents.clear();
+        *self.tracked.get_mut() = 0;
         for (subnet, mut bucket) in snapshot.buckets {
-            if *tracked == MAX_TRACKED_SUBNETS {
+            if self.tracked_subnets() == MAX_TRACKED_SUBNETS {
                 break;
             }
             if bucket.last_refill_at_ns < cutoff {
@@ -348,8 +395,13 @@ impl InMemoryRateLimiter {
             // re-anchor refill to the fresh boot instant (no free refill
             // across downtime — see module docs).
             bucket.last_refill_at_ns = boot_at_ns;
-            if self.buckets.insert(subnet, bucket).is_none() {
-                *tracked += 1;
+            match self.buckets.entry(subnet) {
+                Entry::Occupied(mut entry) => *entry.get_mut() = bucket,
+                Entry::Vacant(entry) => {
+                    if self.reserve_bucket(subnet) {
+                        entry.insert(bucket);
+                    }
+                }
             }
         }
     }
@@ -412,13 +464,7 @@ impl RateLimiter for InMemoryRateLimiter {
                 }
             }
             Entry::Vacant(entry) => {
-                if self
-                    .tracked
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        (n < MAX_TRACKED_SUBNETS).then_some(n + 1)
-                    })
-                    .is_err()
-                {
+                if !self.reserve_bucket(subnet) {
                     return RateDecision::RateLimited {
                         retry_after_secs: 1,
                     };
@@ -438,10 +484,18 @@ impl RateLimiter for InMemoryRateLimiter {
         // Drop buckets idle for >5 minutes.
         let cutoff = now_ns.saturating_sub(5 * ns::MINUTE);
         let mut removed = 0;
-        self.buckets.retain(|_, b| {
-            let idle = b.last_refill_at_ns < cutoff;
-            removed += usize::from(idle);
-            !idle
+        self.buckets.retain(|subnet, b| {
+            if b.last_refill_at_ns >= cutoff {
+                return true;
+            }
+            if let Some(key) = Self::ipv6_parent(*subnet) {
+                self.ipv6_parents.remove_if_mut(&key, |_, count| {
+                    *count -= 1;
+                    *count == 0
+                });
+            }
+            removed += 1;
+            false
         });
         self.tracked.fetch_sub(removed, Ordering::Relaxed);
     }
