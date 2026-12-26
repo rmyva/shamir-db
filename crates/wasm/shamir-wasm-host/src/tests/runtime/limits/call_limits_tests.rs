@@ -155,6 +155,29 @@ fn batch_put_quota_bounds_entries_bytes_and_one_value() {
 }
 
 #[test]
+fn aggregate_byte_quota_is_exact_refused_one_over_and_reused_after_replacement() {
+    let batch = BatchContext::with_quota(GlobalsQuota {
+        max_entries: 100,
+        max_bytes: 21,
+        max_value_bytes: 100,
+    });
+    let put = |key: &str, len| batch.try_put(key.to_string(), QueryValue::Null, len);
+
+    put("a", 12).unwrap();
+    put("b", 7).unwrap();
+    assert_eq!(batch.bytes_used(), 21);
+    assert_eq!(put("c", 0), Err(GlobalsQuotaError::Bytes { max: 21 }));
+    assert_eq!(batch.bytes_used(), 21, "a refusal keeps the tally");
+    assert!(batch.get("a").is_some() && batch.get("b").is_some());
+    assert!(batch.get("c").is_none());
+
+    put("a", 11).unwrap();
+    put("c", 0).unwrap();
+    assert!(batch.get("c").is_some());
+    assert_eq!(batch.bytes_used(), 21);
+}
+
+#[test]
 fn guest_value_bounds_count_elements_and_depth() {
     let array_of_nils = |n: u64| {
         let mut bytes = vec![0xdd];
@@ -209,6 +232,58 @@ async fn guest_batch_put_over_the_quota_is_refused() {
     assert!(error.to_string().contains("quota"), "got {error}");
     assert!(context.get("a").is_some());
     assert!(context.get("b").is_none());
+}
+
+#[tokio::test]
+async fn guest_batch_put_value_over_the_element_cap_is_refused_and_keeps_the_batch() {
+    const OVER_WAT: &str = r#"
+(module
+  (import "shamir_host" "batch_put" (func $put (param i32 i32 i32 i32)))
+  (memory (export "memory") 16)
+  (data (i32.const 1024) "first")
+  (data (i32.const 1032) "big")
+  (data (i32.const 1040) "\dd\00\0f\42\40")
+  (data (i32.const 1036) "\c0")
+  (func (export "shamir_alloc") (param i32) (result i32) (i32.const 2048))
+  (func (export "shamir_call") (param i32 i32) (result i64)
+    (call $put (i32.const 1024) (i32.const 5) (i32.const 1036) (i32.const 1))
+    (memory.fill (i32.const 1045) (i32.const 192) (i32.const 1000000))
+    (call $put (i32.const 1032) (i32.const 3) (i32.const 1040) (i32.const 1000005))
+    (i64.or (i64.shl (i64.const 1036) (i64.const 32)) (i64.const 1)))
+)
+"#;
+    let exact_wat = OVER_WAT
+        .replace(r"\42\40", r"\42\3f")
+        .replace("1000000", "999999")
+        .replace("1000005", "1000004");
+
+    let context = Arc::new(BatchContext::new());
+    let batch = FnBatch::with_context(Arc::clone(&context));
+
+    let engine = Arc::new(WasmEngine::new().unwrap());
+    let exact =
+        WasmFunction::from_wat(Arc::clone(&engine), &exact_wat, WasmLimits::default()).unwrap();
+    exact
+        .call(&FnCtx::new(), &batch, &Params::new())
+        .await
+        .expect("the exact payload is inside the cap");
+    assert!(context.get("first").is_some());
+    assert!(context.get("big").is_some(), "exact payload bytes count");
+
+    let context = Arc::new(BatchContext::new());
+    let batch = FnBatch::with_context(Arc::clone(&context));
+    let over = WasmFunction::from_wat(engine, OVER_WAT, WasmLimits::default()).unwrap();
+    let error = over
+        .call(&FnCtx::new(), &batch, &Params::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, FunctionError::Compute(msg)
+            if msg.contains("batch_put") && msg.contains("elements")),
+        "the host import refused the value, not a trap before it: {error}"
+    );
+    assert!(context.get("first").is_some(), "the first put survived");
+    assert!(context.get("big").is_none());
 }
 
 #[tokio::test]
