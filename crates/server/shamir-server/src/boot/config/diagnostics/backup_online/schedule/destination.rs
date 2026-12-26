@@ -75,13 +75,15 @@ pub(in crate::boot::config::diagnostics::backup_online) fn validate_destination(
 /// walk — only `ErrorKind::NotFound` continues upward, any other error is
 /// propagated (fail closed), and a DANGLING symlink is treated as "exists"
 /// so the subsequent `canonicalize` fails and propagates. An existing
-/// proper ancestor (non-empty suffix) must be a directory; it is
-/// canonicalized and the destination's non-existent suffix is appended —
-/// the suffix components are already-vetted `file_name`s (relative roots
-/// and `..` are rejected up front). Symlinks are not special-cased beyond
-/// that: an alias resolving OUTSIDE every root fails the canonical
-/// `starts_with` containment, while an alias resolving inside a root is
-/// permitted (operator-trusted local directories).
+/// proper ancestor (non-empty suffix) must RESOLVE to a directory: the
+/// ancestor is canonicalized first (following its symlink) and the check
+/// runs on the resolved path — an alias to a directory is accepted. The
+/// destination's non-existent suffix is appended to the canonical
+/// ancestor — the suffix components are already-vetted `file_name`s
+/// (relative roots and `..` are rejected up front). Symlinks are not
+/// special-cased beyond that: an alias resolving OUTSIDE every root fails
+/// the canonical `starts_with` containment, while an alias resolving
+/// inside a root is permitted (operator-trusted local directories).
 ///
 /// ALL configured roots are validated before anything is permitted:
 /// relative roots are forbidden outright, and a configuration with no
@@ -159,9 +161,9 @@ fn destination_canonical_within_existing(
         |error: std::io::Error, path: &Path| invalid(format!("probe {}: {error}", path.display()));
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     let mut current = to;
-    let found = loop {
+    let ancestor = loop {
         match std::fs::symlink_metadata(current) {
-            Ok(metadata) => break (current, metadata),
+            Ok(_) => break current,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io(error, current)),
         }
@@ -180,20 +182,20 @@ fn destination_canonical_within_existing(
         suffix.push(name.to_os_string());
         current = parent;
     };
-    let (ancestor, metadata) = found;
-    // A proper ancestor (the destination has a suffix below it) must be a
-    // real directory — following symlinks, so an alias to a directory is
-    // accepted while a dangling link fails here and stays failed.
-    if !suffix.is_empty() && !metadata.is_dir() {
+    let mut canonical = ancestor
+        .canonicalize()
+        .map_err(|error| invalid(format!("canonicalize {}: {error}", ancestor.display())))?;
+    // A proper ancestor (the destination has a suffix below it) must RESOLVE
+    // to a real directory: the canonical form follows a symlinked ancestor,
+    // so an alias to a directory is accepted while a dangling link already
+    // failed `canonicalize` above and stays failed.
+    if !suffix.is_empty() && !canonical.is_dir() {
         return Err(invalid(format!(
             "nearest existing ancestor of {} is not a directory: {}",
             to.display(),
             ancestor.display()
         )));
     }
-    let mut canonical = ancestor
-        .canonicalize()
-        .map_err(|error| invalid(format!("canonicalize {}: {error}", ancestor.display())))?;
     for component in suffix.iter().rev() {
         canonical.push(component);
     }

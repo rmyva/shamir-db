@@ -910,14 +910,31 @@ async fn allowed_roots_admit_root_child_and_refuse_similar_prefix_sibling() {
     assert!(!sibling.exists(), "a refused start must not write");
 
     // Then the positive case: not yet created, the nearest existing
-    // ancestor of the destination is the configured root itself.
+    // ancestor is the configured root itself. Admission returns the run's
+    // id and destination; the runner is waited out under the same deadline.
     let to = allowed_root.join("child-not-yet-created");
-    registry
+    let (id, destination) = registry
         .start(to.clone())
         .expect("child of a configured root must be admitted");
-    if registry.status().running {
-        cancel_and_wait(&registry, deadline);
-    }
+    assert!(!id.is_empty(), "the admitted run carries a backup id");
+    assert_eq!(destination, to, "the run targets the requested child");
+    assert!(
+        wait_until(|| !registry.status().running, deadline),
+        "run must end on its own before cleanup"
+    );
+    // The fixture is small, so the run COMPLETES (no cancel issued):
+    // clean last_error, `Done` stage, manifest under the snapshot dir.
+    let after = registry.status();
+    assert_eq!(after.last_error, None, "run must complete cleanly");
+    assert_eq!(format!("{:?}", after.stage), "Done");
+    assert!(
+        after
+            .dest_dir
+            .expect("snapshot dir")
+            .join("manifest.json")
+            .is_file(),
+        "manifest"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&parent);
@@ -956,11 +973,28 @@ async fn unset_allowed_roots_keep_manual_destinations_outside_source_allowed() {
         .expect("fixture within the bound");
 
     let to = dest_root();
-    registry
+    // Admission asserts the returned id/path; the run is waited out (no cancel).
+    let (id, _destination) = registry
         .start(to.clone())
         .expect("None must keep the historical manual behaviour");
-    assert!(registry.status().running);
-    cancel_and_wait(&registry, deadline);
+    assert!(!id.is_empty(), "the admitted run carries a backup id");
+    assert!(
+        wait_until(|| !registry.status().running, deadline),
+        "run must end on its own before cleanup"
+    );
+    // The fixture is small, so the run COMPLETES (no cancel issued):
+    // clean last_error, `Done` stage, manifest under the snapshot dir.
+    let after = registry.status();
+    assert_eq!(after.last_error, None, "run must complete cleanly");
+    assert_eq!(format!("{:?}", after.stage), "Done");
+    assert!(
+        after
+            .dest_dir
+            .expect("snapshot dir")
+            .join("manifest.json")
+            .is_file(),
+        "manifest"
+    );
     let _ = std::fs::remove_dir_all(&to);
     let _ = std::fs::remove_dir_all(&root);
 }

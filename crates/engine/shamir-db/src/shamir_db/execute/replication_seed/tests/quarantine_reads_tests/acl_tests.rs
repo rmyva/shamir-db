@@ -5,15 +5,40 @@
 //! authorized `Actor::System` still gets the typed refusal.
 
 use crate::access::{Actor, ResourceMeta, ResourcePath};
+use crate::engine::repo::repo_types::BoxRepoFactory;
+use crate::engine::repo::RepoConfig;
+use crate::ShamirDb;
 use shamir_query_types::batch::BatchError;
 
-use super::{quarantine, seed_row, setup};
+use super::{quarantine, seed_row};
+
+/// Like `setup` in the sibling `cases.rs`, but the repos are registered
+/// through the `ShamirDb` facade (`ShamirDb::add_repo`) — the
+/// catalogue-persisted registration production performs. ACL-path tests
+/// mutate per-repo `ResourceMeta` (`ResourcePath::store`), which must
+/// land on a catalogue-registered repo, not the raw `DbInstance::add_repo`
+/// setup.
+async fn setup_catalogued() -> ShamirDb {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db("testdb").await.expect("create_db");
+    for repo in ["main", "side"] {
+        shamir
+            .add_repo(
+                "testdb",
+                RepoConfig::new(repo, BoxRepoFactory::in_memory())
+                    .add_table(crate::engine::table::TableConfig::new("users")),
+            )
+            .await
+            .unwrap();
+    }
+    shamir
+}
 
 /// A closed destination is indistinguishable from a missing one, and neither
 /// leaks the quarantine marker; the authorized system actor does hit it.
 #[tokio::test]
 async fn t16_tx_begin_as_rights_before_quarantine() {
-    let shamir = setup().await;
+    let shamir = setup_catalogued().await;
     seed_row(&shamir).await;
     quarantine(&shamir, "sub", "prof", "main").await;
     // Database readable by everyone; the destination repo closed to users.
