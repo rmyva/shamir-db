@@ -81,7 +81,10 @@ fn boot_config(data_dir: PathBuf) -> Config {
     config.security.connection.auth_init_timeout_ms = 120_000;
     config.security.connection.max_active_connections = CONNECTION_LIMIT;
     config.security.connection.max_active_connections_per_ip = 0;
-    config.security.query_limits.max_result_size_bytes = CAP;
+    // The reply budget stays exactly CAP (the gauges assert that cap); the
+    // result cap is halved so the boot-time headroom rule holds — a cap
+    // must keep room for two max-size responses (#2617).
+    config.security.query_limits.max_result_size_bytes = CAP / 2;
     config.security.query_limits.max_inflight_response_bytes = Some(CAP);
     config
 }

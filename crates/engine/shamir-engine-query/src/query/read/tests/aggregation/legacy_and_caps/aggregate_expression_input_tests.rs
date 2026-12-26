@@ -575,3 +575,62 @@ fn overlay_cond_input_compiles_once_per_query() {
         "overlay $cond must compile once per query, not once per row",
     );
 }
+
+/// #2599 (grouped scalar projections): a `$cond` nested in a
+/// `SelectItem::Function` argument was recompiled for EVERY DISTINCT group —
+/// each group's first-row evaluation built its own `$cond` caches. The
+/// projection arguments are now prescanned once at query scope
+/// (`AggregateScan::new`), so one grouped query over any number of groups
+/// compiles the condition exactly once, and every group still gets its own
+/// projection result.
+#[test]
+fn grouped_function_projection_cond_compiles_once_per_query() {
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let ctx = FilterContext::new(&interner, &refs).with_scalars(ScalarResolver::builtins_only());
+    let group_by = GroupBy {
+        fields: vec![IdPath::new(vec![FieldId::new(fid(&interner, "v")).unwrap()]).unwrap()],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    };
+    // One row per DISTINCT group; the projection takes the `then` branch
+    // only in the v == 2 group.
+    let mut values = Vec::new();
+    for index in 0..8 {
+        values.push(QueryValue::Int(index));
+    }
+    let records = rows(&interner, &values);
+    let select = selection(vec![SelectItem::Function {
+        name: "strings/upper".to_string(),
+        args: vec![cond(eq_v(&interner, 2), lit_str("then"), lit_str("else"))],
+        alias: OutputSlot(1),
+    }]);
+    let result = try_apply_group_by(&records, &group_by, &select, &interner, &ctx).unwrap();
+    assert_eq!(result.len(), 8, "eight DISTINCT groups");
+    // Groups arrive in key order, but match them by their group key value
+    // (`v`) instead of relying on that order.
+    let expected = |v: i64| {
+        if v == 2 {
+            QueryValue::Str("THEN".to_string())
+        } else {
+            QueryValue::Str("ELSE".to_string())
+        }
+    };
+    for group in &result {
+        let v = match group.get("v") {
+            Some(QueryValue::Int(v)) => *v,
+            other => panic!("group key 'v' missing or not an int: {other:?}"),
+        };
+        assert_eq!(
+            group.get("strings/upper"),
+            Some(&expected(v)),
+            "group v={v} projection output",
+        );
+    }
+    assert_eq!(
+        crate::query::filter::compile::test_cond_compiles(),
+        1,
+        "grouped $cond projection must compile once per query, not once per group",
+    );
+}

@@ -25,15 +25,25 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   read, the same as the stream transports.
 - Fixed: one session that stopped reading its replies could hold the whole
   reply byte budget, so other sessions waited behind it. A session now gets a
-  bounded share of the reply budget and a second session still gets its reply
-  in time. This is a per-session share, not a per-user quota: one account
-  spread over many sessions still holds a proportional part of the budget.
+  bounded share of the reply budget (half of the cap) and a second session
+  still gets its reply in time. This is a per-session share, not a per-user
+  quota: one account spread over many sessions still holds a proportional
+  part of the budget.
+- Breaking: a configured `security.query_limits.max_inflight_response_bytes`
+  smaller than twice `max_result_size_bytes` is refused at boot with a
+  validation error. The old rule (at least one max-size response) let the
+  first session's reply occupy the whole budget for its lifetime; the new
+  rule keeps the other half available to competing sessions. Shipped
+  profiles (at least 4×) are unaffected, and an explicit `null` (unbounded)
+  stays accepted.
 - Fixed: a parked point read (`GetRecord`) and a cursor page fetch waited
   without a deadline, so a stuck reader could hold them indefinitely. Both now
   give up after a bounded wait instead of blocking the connection.
 - Fixed: a `$cond` condition in an aggregate input — in particular under a
   transaction-local interner overlay — was recompiled for every row of the
-  query. It is compiled once per query, however many rows arrive.
+  query, and the same recompilation hit a `$cond` inside a grouped
+  projection whenever no plan-local cache was prepared. It is compiled once
+  per query, however many rows or groups arrive.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old

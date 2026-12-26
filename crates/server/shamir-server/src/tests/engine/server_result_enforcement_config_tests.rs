@@ -68,7 +68,14 @@ fn server_result_enforcement_shipped_profiles_parse_and_validate() {
             assert!(config.validate().is_err(), "zero cap must remain invalid",);
             config.security.query_limits.max_result_size_bytes = 2;
             config.security.query_limits.max_inflight_response_bytes = Some(1);
-            assert!(config.validate().is_err(), "reserve must admit the cap");
+            assert!(
+                config.validate().is_err(),
+                "the budget must keep headroom for two max-size responses (#2617)",
+            );
+            config.security.query_limits.max_inflight_response_bytes = Some(4);
+            config
+                .validate()
+                .expect("exactly twice the result cap is the coherent minimum");
         }
     }
 }

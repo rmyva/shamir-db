@@ -842,11 +842,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   until it is written to the client. One session never holds
   more than half of the cap at once (#2617), so a session that stops
   reading its replies cannot take the whole budget — the other half stays
-  available to every other session. A single reply larger than that share
-  is still admitted while the session holds nothing else — on a small cap,
-  whose share is below one reply, every reply takes this path and its
-  session holds the whole budget until it is written — and refusable
-  growth past the share fails the batch for the budget. A batch with any
+  available to every other session. The boot refuses a configured cap below
+  twice `max_result_size_bytes` — a smaller cap would let the first reply
+  occupy the whole budget for its lifetime; the shipped profiles sit at 4×
+  or more, and an explicit `null` (unbounded) stays accepted. With that
+  headroom in place the share is never smaller than one max-size reply, so
+  refusable growth past the share fails the batch for the budget, and a
+  batch with any
   write keeps its whole reservation from the start, so once a write's
   effects are committed its reply's extra bytes are counted, not refused.
   A per-session

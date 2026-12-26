@@ -119,6 +119,19 @@ impl<'a, 'c> AggregateScan<'a, 'c> {
                 prescan_field_path_cache(input, interner, &mut field_path_cache);
                 prescan_query_ref_cache(input, &mut query_ref_cache);
             }
+            // Scalar projections (`SelectItem::Function`) are evaluated on
+            // each group's first row; prescanning their arguments here — at
+            // query scope, into the same caches every group shares — keeps
+            // `$cond` compilation once per query, not once per group
+            // (#2599). The args live in the query's `Select`, so their
+            // addresses stay valid for the cache's whole lifetime.
+            if let SelectItem::Function { args, .. } = item {
+                for arg in args {
+                    prescan_cond_cache(arg, interner, &mut cond_cache);
+                    prescan_field_path_cache(arg, interner, &mut field_path_cache);
+                    prescan_query_ref_cache(arg, &mut query_ref_cache);
+                }
+            }
         }
         Ok(Self {
             select,

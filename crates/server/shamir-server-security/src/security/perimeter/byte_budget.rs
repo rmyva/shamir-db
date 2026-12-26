@@ -99,6 +99,12 @@ struct Inner {
     /// keyed by the full session id. `entry_sync` serializes same-session
     /// share check, global CAS and charge; lines are removed at zero.
     sessions: scc::HashMap<[u8; 32], usize, THasher>,
+    /// Under loom only: a modeled lock serializing keyed critical sections,
+    /// so a real (non-modeled) scc bucket lock is never held while the loom
+    /// scheduler switches threads — a second contender entering the same
+    /// bucket would block on an OS primitive loom cannot explore.
+    #[cfg(loom)]
+    share_lock: loom::sync::Mutex<()>,
     /// Hard cap in bytes. `None` = unbounded (preserves pre-RI-15
     /// behavior: `acquire` always succeeds immediately).
     cap: Option<usize>,
@@ -169,6 +175,8 @@ impl ByteBudget {
                 used: AtomicUsize::new(0),
                 waiters: AtomicUsize::new(0),
                 sessions: scc::HashMap::with_hasher(THasher::default()),
+                #[cfg(loom)]
+                share_lock: loom::sync::Mutex::new(()),
                 cap,
                 notify: Notify::new(),
             }),
@@ -386,6 +394,8 @@ impl ByteBudget {
             }
             match (session, share) {
                 (Some(key), Some(share)) => {
+                    #[cfg(loom)]
+                    let _share_critical = self.inner.share_lock.lock().unwrap();
                     let mut entry = self.inner.sessions.entry_sync(key).or_insert(0);
                     let mine = *entry.get();
                     if mine != 0 && mine.saturating_add(bytes) > share {

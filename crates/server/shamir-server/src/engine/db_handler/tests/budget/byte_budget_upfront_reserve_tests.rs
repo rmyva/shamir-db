@@ -684,17 +684,20 @@ async fn execute_select_as(
 /// #2617 — while one session of an account holds its (shrunk) reply
 /// reservation, ANOTHER session of the same account still gets its actual
 /// reply, and the first session's next request is refused at its full share
-/// (`server_busy`) even though the cap itself still has room.
+/// (`server_busy`) even though the global gate itself is free.
 #[tokio::test]
 async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
-    // The cap splits into two 64 KiB shares; a read starts at exactly the
-    // `RESULT_BUDGET_FLOOR` reservation, so the first session fills its
-    // whole share with one request.
-    const CAP: usize = 128 * 1024;
+    // Shares are `cap / 2`, exactly two floor reservations. With
+    // `max_result_size_bytes = FLOOR`, `execute`'s upfront estimate is
+    // capped at FLOOR (execute.rs clamps the error allowance into the
+    // max_result_size cap), so every number here is exact. Bob's reply is
+    // dropped before Alice retries, so the GLOBAL gate is free and the
+    // final refusal is provably share-driven, not cap-driven.
     const FLOOR: usize = 64 * 1024;
+    const CAP: usize = 2 * FLOOR;
     let budget = ByteBudget::new(Some(CAP));
     let query_limits = QueryLimitsCap {
-        max_result_size_bytes: CAP,
+        max_result_size_bytes: FLOOR,
         enforce_result_size: true,
         ..QueryLimitsCap::UNLIMITED
     };
@@ -714,14 +717,40 @@ async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
         held1.bytes_reserved()
     );
 
+    // Fill Alice's share exactly: a keyed reservation of the remainder.
+    let filler = budget
+        .acquire_for_session(alice.session_id, FLOOR - held1.bytes_reserved())
+        .await;
+    assert_eq!(
+        budget.used(),
+        CAP / 2,
+        "Alice's share must be fully occupied before Bob competes"
+    );
+
     // The other session of the SAME account still gets its actual reply.
-    let (reply, guard2) = execute_select_as(&handler, &bob).await;
+    // Direct timeout: a share or cap bug must fail fast, not hang.
+    let (reply, guard2) =
+        tokio::time::timeout(Duration::from_secs(5), execute_select_as(&handler, &bob))
+            .await
+            .expect("Bob's request must complete without waiting on Alice's share");
     assert!(matches!(reply, DbResponse::Batch { .. }), "got {reply:?}");
-    assert!(guard2.is_some());
-    drop(guard2);
+    let held2 = guard2.expect("bounded budget must stash a guard");
+    assert!(
+        held2.bytes_reserved() <= FLOOR,
+        "the competing session's reply stays bounded, got {}",
+        held2.bytes_reserved()
+    );
+
+    // Free the global gate: only Alice's full share remains held.
+    drop(held2);
+    assert_eq!(
+        budget.used(),
+        CAP / 2,
+        "Alice's share is still fully occupied before her retry"
+    );
 
     // The first session's share is spent: its next request is refused
-    // after the bounded wait, although the cap itself still has room.
+    // after the bounded wait.
     tokio::time::pause();
     let started = tokio::time::Instant::now();
     let (refused, none) = execute_select_as(&handler, &alice).await;
@@ -733,11 +762,7 @@ async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
     assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
     assert!(none.is_none(), "a refused request holds nothing");
     assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
-    assert!(
-        budget.used() < CAP,
-        "the cap itself still had room: {} of {CAP}",
-        budget.used()
-    );
+    drop(filler);
     drop(held1);
     assert_eq!(budget.used(), 0);
 }

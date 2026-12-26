@@ -178,11 +178,13 @@ pub struct QueryLimitsConfig {
     /// `None`, since that is now an explicit escape hatch rather than "the
     /// default nobody thought about".
     ///
-    /// When set (to any `Some(_)`, including the new default), MUST be
-    /// `>= max_result_size_bytes` — otherwise no single max-size batch
-    /// could ever be admitted; `Config::validate` rejects that
-    /// configuration at startup. The derived default trivially satisfies
-    /// this (it IS `4 * max_result_size_bytes`'s own default).
+    /// When set (to any `Some(_)`, including the new default), MUST be at
+    /// least twice `max_result_size_bytes` (#2617: one session's reply may
+    /// hold a full max-size response — its half of the budget — and the
+    /// other half must still admit a competing request);
+    /// `Config::validate` rejects that configuration at startup. The
+    /// derived default trivially satisfies this (it IS
+    /// `4 * max_result_size_bytes`'s own default).
     #[serde(default = "default_max_inflight_response_bytes")]
     pub max_inflight_response_bytes: Option<usize>,
     /// R4b-1 follow-up: per-session concurrent in-flight REQUEST cap — how

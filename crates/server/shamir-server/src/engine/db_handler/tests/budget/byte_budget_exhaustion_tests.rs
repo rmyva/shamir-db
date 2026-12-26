@@ -151,9 +151,13 @@ async fn main_scope(handler: &ShamirDbHandler) -> ScopeTable {
 }
 
 /// Run the raw numeric wire handler for a SELECT-all batch, scoped like a
-/// dispatch task. Returns the response plus its writer reservation.
+/// dispatch task. Returns the response plus its writer reservation. The
+/// caller picks the session id: same-share accounting (#2617) charges
+/// keyed acquisitions to their session, so concurrent requests in one test
+/// must use distinct ids.
 async fn execute_select_with_guard(
     handler: &ShamirDbHandler,
+    session: Session,
 ) -> (DbResponse, Option<ByteBudgetGuard>) {
     let req = shamir_query_types::wire::DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
@@ -161,7 +165,6 @@ async fn execute_select_with_guard(
         batch: select_all_batch(handler).await,
     };
     let req_bytes = shamir_query_types::wire::codec::wire_encode(&req).expect("encode request");
-    let session = alice_session();
     let conn = ConnectionServices::without_push(0);
     run_with_guard_slot(async {
         let reply = handler
@@ -172,6 +175,15 @@ async fn execute_select_with_guard(
         (response, take_stashed_guard())
     })
     .await
+}
+
+/// `alice_session()` with a distinct session id: `Session::new` zeroes the
+/// id, and two requests sharing the zero id would land on one reply-budget
+/// share (#2617) instead of two global-budget slots.
+fn session_with_id(id: u8) -> Session {
+    let mut session = alice_session();
+    session.session_id = [id; 32];
+    session
 }
 
 /// Measure the actual serialized size of one SELECT-all response by
@@ -227,8 +239,9 @@ async fn exhaustion_blocks_until_release() {
     // accounting. A loose upfront cap (e.g. `one_response * 2`) would make
     // request 2's upfront reserve alone nearly saturate this test's cap
     // on top of request 1's already-held actual bytes. Mirrors production's
-    // config-load invariant that the RI-15 cap is always >=
-    // `max_result_size_bytes`; without ANY realistic cap here the upfront
+    // config-load invariant that the RI-15 cap is always at least
+    // 2 * `max_result_size_bytes` (#2617 reply-budget share); without ANY
+    // realistic cap here the upfront
     // estimate would fall back to the client's raw 10 MiB default, which
     // could never fit this tiny test-sized budget at all.
     let query_limits = QueryLimitsCap {
@@ -237,12 +250,14 @@ async fn exhaustion_blocks_until_release() {
     };
     let handler = Arc::new(build_handler(50, budget.clone(), query_limits).await);
 
-    // Two "in-flight responses" saturate the budget.
-    let (resp1, guard1) = execute_select_with_guard(&handler).await;
+    // Two "in-flight responses" saturate the budget — distinct sessions:
+    // same-share accounting (#2617) charges each keyed request to its own
+    // session, so one zeroed id would trip the share instead of the cap.
+    let (resp1, guard1) = execute_select_with_guard(&handler, session_with_id(0xA1)).await;
     assert!(matches!(resp1, DbResponse::Batch { .. }));
     let guard1 = guard1.expect("bounded budget must stash a guard");
 
-    let (resp2, guard2) = execute_select_with_guard(&handler).await;
+    let (resp2, guard2) = execute_select_with_guard(&handler, session_with_id(0xB2)).await;
     assert!(matches!(resp2, DbResponse::Batch { .. }));
     let guard2 = guard2.expect("bounded budget must stash a guard");
 
@@ -265,7 +280,9 @@ async fn exhaustion_blocks_until_release() {
 
     // A third concurrent response cannot fit — it must block.
     let handler_clone = Arc::clone(&handler);
-    let third = tokio::spawn(async move { execute_select_with_guard(&handler_clone).await });
+    let third = tokio::spawn(async move {
+        execute_select_with_guard(&handler_clone, session_with_id(0xC3)).await
+    });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
@@ -313,7 +330,7 @@ async fn release_on_simulated_write_error_recovers_budget() {
     };
     let handler = build_handler(50, budget.clone(), query_limits).await;
 
-    let (resp, guard) = execute_select_with_guard(&handler).await;
+    let (resp, guard) = execute_select_with_guard(&handler, session_with_id(0xD4)).await;
     assert!(matches!(resp, DbResponse::Batch { .. }));
     let guard = guard.expect("bounded budget must stash a guard");
     // The reply carries `execution_time_us` as a variable-width integer, so two
@@ -336,7 +353,7 @@ async fn release_on_simulated_write_error_recovers_budget() {
     );
 
     // Budget must be usable again immediately — no permanent leak.
-    let (resp2, guard2) = execute_select_with_guard(&handler).await;
+    let (resp2, guard2) = execute_select_with_guard(&handler, session_with_id(0xE5)).await;
     assert!(matches!(resp2, DbResponse::Batch { .. }));
     drop(guard2);
 }
