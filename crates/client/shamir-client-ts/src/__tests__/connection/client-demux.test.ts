@@ -105,7 +105,7 @@ describe('ShamirClient rid-demux (unit)', () => {
     // rid=2 gets a normal response.
     socket.pushFrame(numericResponseEnvelope(2, encodeDbResponse({ kind: 'pong' })));
 
-    await expect(p1).rejects.toThrow('protocol error: not authorised');
+    await expect(p1).rejects.toThrow('protocol error: not?authorised');
     await expect(p2).resolves.toEqual({ kind: 'pong' });
     await client.close();
   });
@@ -183,8 +183,8 @@ describe('ShamirClient rid-demux (unit)', () => {
 
     socket.pushFrame(numericErrorEnvelope(undefined, 'server fatal: shutting down'));
 
-    await expect(p1).rejects.toThrow('protocol error: server fatal: shutting down');
-    await expect(p2).rejects.toThrow('protocol error: server fatal: shutting down');
+    await expect(p1).rejects.toThrow('protocol error: server?fatal??shutting?down');
+    await expect(p2).rejects.toThrow('protocol error: server?fatal??shutting?down');
     await client.close().catch(() => undefined);
   });
 
@@ -208,6 +208,45 @@ describe('ShamirClient rid-demux (unit)', () => {
     );
 
     await expect(p1).rejects.toThrow('db error [unknown_field_id]: Unknown field id');
+    await client.close();
+  });
+
+  // Old code put the server's text into the error message as it came.
+  it('a hostile envelope code is cut to a code and cleaned', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    const p1 = client.ping();
+    await awaitRequests(socket, 1);
+
+    const hostile = 'bad\u001b[2J\n' + 'x'.repeat(200);
+    socket.pushFrame(numericErrorEnvelope(1, hostile));
+
+    const error = await p1.catch((e: Error) => e) as Error & { code?: string };
+    const cleaned = `bad??2J?${'x'.repeat(56)}`;
+    expect(error.message).toBe(`protocol error: ${cleaned}`);
+    expect(error.code).toBe(cleaned);
+    await client.close();
+  });
+
+  // Old code let a throwing observer escape the reader loop; the loop runs
+  // `void`-ed, so its rejection would crash the Node process.
+  it('a throwing onUnroutedFrame does not end the reader', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 5000 });
+    let observerCalled = 0;
+    client.onUnroutedFrame = () => {
+      observerCalled += 1;
+      throw new Error('observer bug');
+    };
+
+    const res = encodeDbResponse({ kind: 'pong' });
+    socket.pushFrame(numericResponseEnvelope(undefined, res));
+
+    const p1 = client.ping();
+    await awaitRequests(socket, 1);
+    socket.pushFrame(numericResponseEnvelope(1, res));
+
+    await expect(p1).resolves.toEqual({ kind: 'pong' });
+    expect(observerCalled).toBe(1);
     await client.close();
   });
 });

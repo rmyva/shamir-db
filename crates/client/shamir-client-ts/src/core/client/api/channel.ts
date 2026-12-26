@@ -338,7 +338,7 @@ export class RequestChannel {
         if (rid !== undefined) {
           const waiter = this.takePending(rid);
           if (waiter) waiter.reject(new ShamirServerError(error, lostWrite(waiter)));
-          else this.onUnrouted(frame);
+          else this.safeUnrouted(frame);
           continue;
         }
         // An error that names no request ends the channel.
@@ -352,10 +352,19 @@ export class RequestChannel {
       const waiter = rid === undefined ? undefined : this.takePending(rid);
       if (waiter === undefined) {
         // rid-less or unknown (late/stale) reply.
-        this.onUnrouted(frame);
+        this.safeUnrouted(frame);
         continue;
       }
       this.settle(waiter, frame.frame.res);
+    }
+  }
+
+  /** `onUnrouted` with the same no-escape rule as the push route. */
+  private safeUnrouted(frame: ServerSessionFrame): void {
+    try {
+      this.onUnrouted(frame);
+    } catch {
+      // The observer's error stays with the observer.
     }
   }
 

@@ -85,3 +85,23 @@ describe('TlsFrameSocket', () => {
     expect(closes.length).toBe(1);
   });
 });
+
+
+describe('TlsFrameSocket, a frame cut into single bytes', () => {
+  // Old code joined the whole chunk list again for every byte: quadratic.
+  // Per frame the split prefix and the body are joined once each (two
+  // concats), never re-joined on every later chunk.
+  it('joins a number of chunks linear in the bytes received', () => {
+    const { fake, messages } = setup();
+    const whole = frame(new Uint8Array(2000).fill(7));
+    const concat = vi.spyOn(Buffer, 'concat');
+    for (let i = 0; i < whole.length; i += 1) fake.emit('data', whole.subarray(i, i + 1));
+    const joined = concat.mock.calls.reduce((sum, call) => sum + call[0].length, 0);
+    const calls = concat.mock.calls.length;
+    concat.mockRestore();
+    expect(messages).toHaveLength(1);
+    expect(Array.from(messages[0]!)).toEqual(Array.from(whole));
+    expect(calls).toBeLessThanOrEqual(2);
+    expect(joined).toBeLessThanOrEqual(2 * whole.length);
+  });
+});

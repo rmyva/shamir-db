@@ -978,6 +978,16 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const { p } = buildHandshake({
       authOkBody: encode({ error: 'bad creds' }),
     });
-    await expect(p).rejects.toThrow(/authentication failed: bad creds/);
+    // `printableServerCode` keeps only letters, digits and `_-.`: the space
+    // becomes `?`.
+    await expect(p).rejects.toThrow('authentication failed: bad?creds');
+  });
+
+  // Old code put the server's word into the error message as it came.
+  it('cuts and cleans a hostile server word in the msg4 error map', async () => {
+    const { p } = buildHandshake({
+      authOkBody: encode({ error: 'bad\u001b[2J\n' + 'x'.repeat(200) }),
+    });
+    await expect(p).rejects.toThrow(`authentication failed: bad??2J?${'x'.repeat(56)}`);
   });
 });
