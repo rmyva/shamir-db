@@ -1157,6 +1157,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_connections_limit` | gauge | нет | Глобальный лимит соединений; 0 без ограничения | конфигурация | Проверить лимит |
 | `shamir_connections_rejected_total` | counter | нет | Отказы на глобальном лимите | прирост 0 | Проверить активность и limit |
 | `shamir_connections_rejected_per_ip_total` | counter | нет | Отказы на лимите одного адреса | прирост 0 | Клиенты за прокси, балансировщиком, NAT или мостом Docker приходят с одного адреса: поднять `max_active_connections_per_ip` или поставить 0 |
+| `shamir_listener_failures_total` | counter | `transport` | Остановки слушателя, после которых сервер заново привязывает тот же адрес (сейчас считает только QUIC) | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач подряд `/readyz` отвечает 503 |
 | `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | не выше cap | Проверить ожидания и резервы batch |
 | `shamir_inflight_response_bytes_cap` | gauge | нет | Предел бюджета; −1 без ограничения | конфигурация | Проверить конфигурацию |
 | `shamir_response_budget_waiters` | gauge | нет | Ожидающие резервирование байтов | 0 | Проверить used/cap и result caps |
