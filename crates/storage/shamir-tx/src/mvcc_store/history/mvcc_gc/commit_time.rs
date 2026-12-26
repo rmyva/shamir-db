@@ -57,15 +57,28 @@ impl MvccStore {
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.
     ///
-    /// The ONE `transact` is the only durable step, and the floor value
-    /// rides FIRST in it. A sequential backend may stop the batch at any
-    /// prefix; whatever prefix lands, the floor is always ahead of the
-    /// removals it covers, so a stopped batch only over-refuses. The
-    /// floor metadata lock serializes the rare batch that carries one.
-    pub(super) async fn remove_versions(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
+    /// The WHOLE removal — locks, the one `transact`, and the in-memory
+    /// cleanup (ts-index, overlay) — runs in one owned task over the
+    /// store's shared state: a cancelled caller cannot leave reclaimed
+    /// data visible in the overlay or skip the cleanup. The floor value
+    /// rides FIRST in the `transact`: a sequential backend that stops at
+    /// any prefix always has the bound ahead of the removals it covers,
+    /// which only over-refuses.
+    pub(super) async fn remove_versions(&self, doomed: Vec<Doomed>) -> DbResult<usize> {
         if doomed.is_empty() {
             return Ok(0);
         }
+        let owner = self.owned_handle();
+        tokio::spawn(async move { owner.remove_versions_owned(doomed).await })
+            .await
+            .map_err(|error| {
+                shamir_storage::error::DbError::Internal(format!("history removal worker: {error}"))
+            })?
+    }
+
+    /// The removal body, run on the owned handle: the guard of a
+    /// floor-bearing batch lives through the cleanup below.
+    async fn remove_versions_owned(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
         // Raised before the removal is visible; when the disk value does
         // not yet cover the floor, the metadata lock is HELD and the value
         // rides in the same `transact` as the removals below.
@@ -161,14 +174,10 @@ impl MvccStore {
                 }
             }
         }
-        if let Some((target, guard)) = floor {
-            // Floor-bearing batch: the owning metadata task keeps the lock
-            // and publishes the disk marker even if this caller is
-            // cancelled mid-`transact`.
-            self.persist_metadata(guard, ops, self.history_floor_ceiling.clone(), target)
-                .await?;
-        } else {
-            self.history.transact(ops).await?;
+        self.history.transact(ops).await?;
+        if let Some((target, _guard)) = &floor {
+            self.history_floor_ceiling
+                .fetch_max(*target, std::sync::atomic::Ordering::Release);
         }
 
         for (ts, version) in gone_times {

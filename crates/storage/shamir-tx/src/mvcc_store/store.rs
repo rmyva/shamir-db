@@ -69,94 +69,50 @@ pub(crate) fn decode_ts_key(physical: &[u8]) -> Option<u64> {
 ///
 /// See [module-level documentation](self) for the design rationale.
 pub struct MvccStore {
+    inner: Arc<MvccState>,
+}
+
+/// All shared state of one [`MvccStore`], behind one `Arc`: an owned
+/// removal task holds a clone of it past the caller's lifetime. Fields are
+/// `pub(crate)` only (nothing exposed outside the crate), and there is no
+/// `DerefMut` — mutation goes through `MvccStore`'s methods.
+#[doc(hidden)]
+pub struct MvccState {
     pub(crate) history: Arc<dyn Store>,
     pub(crate) gate: Arc<RepoTxGate>,
-    /// In-memory coordination state: key → record cell (latest committed version).
-    /// Cold start: first `get_at` for a key does a range scan, populates cache.
-    ///
-    /// Keyed on [`RecordKey`] (task #532): the commit / publish / reservation
-    /// paths already hold a `RecordKey`, so this avoids the redundant
-    /// `RecordKey → Bytes → RecordKey` heap round-trip that a `Bytes` key
-    /// forced on every op. `RecordKey` hashes / compares byte-identically to
-    /// the equivalent `Bytes` (both go through the raw slice), so `&[u8]`
-    /// probes (`current_version` / `live_version`) still work via
-    /// `Borrow<[u8]>`.
+    /// Key → record cell (latest committed version), keyed on [`RecordKey`]
+    /// (task #532; hashes byte-identically to `Bytes`).
     pub(crate) cells: SccHashMap<RecordKey, RecordCell, THasher>,
-    /// Level-3 pessimistic lock registry. Populated ONLY for keys locked by a
-    /// `Pessimistic` tx; stays empty otherwise → zero overhead on the snapshot
-    /// / serializable read/write hot paths. Each entry is an `Arc<KeyLock>`
-    /// shared between concurrent requesters of the same key.
+    /// Pessimistic-lock registry; empty unless a `Pessimistic` tx locks keys.
     pub(crate) locks: SccHashMap<RecordKey, Arc<KeyLockInner>, THasher>,
-    /// T1b.2: history-retention policy (lock-free `ArcSwap<Retention>`).
-    /// Defaults to [`Retention::current_only`] (eager vacuum). Set via
-    /// [`Self::set_retention`].
+    /// History-retention policy (lock-free `ArcSwap`); set via `set_retention`.
     pub(crate) retention: ArcSwap<Retention>,
-    /// T1c: wall-clock millis source for per-version commit timestamps.
-    /// `0` = use the real clock (`SystemTime`); a non-zero frozen value is
-    /// for deterministic retention tests (see [`Self::set_test_now`]).
-    /// Retention is calendar time (wall clock), so `SystemTime` is correct
-    /// here — NOT a monotonic clock (we need to reason about "60 seconds ago").
+    /// Wall-clock millis source; `0` = real clock, non-zero = frozen for
+    /// deterministic retention tests (`set_test_now`).
     pub(crate) test_now_millis: AtomicU64,
-    /// The production overlay contains visible writes not yet drained to the
-    /// durable history log. Read paths consult it before the history store.
+    /// Visible writes not yet drained to the durable history log; read
+    /// paths consult it before the history store.
     pub(crate) overlay: VersionedOverlay,
-    /// D2 P1d-2b: per-version COMMIT-TIME timestamp, stamped on the ack-path
-    /// (`apply_committed_visible`) and READ (non-destructively) by the drainer
-    /// (`write_committed_to_history` / `write_committed_batch_to_history`).
-    /// The cutover moved the durable `record_ts` write OFF the ack-path into
-    /// the drainer, but the ts VALUE must reflect COMMIT time, not drain time
-    /// (the drainer runs arbitrarily later, and a frozen test clock or a real
-    /// clock that advanced would mis-stamp the version — breaking
-    /// age-retention / as-of-by-ts). So we capture the commit-time millis
-    /// here at ack and the drainer writes THAT into history.
-    ///
-    /// A14: entries are read NON-DESTRUCTIVELY (a plain `get`, not `remove`)
-    /// so that two independent drain paths racing for the SAME version (the
-    /// background drainer vs. a forced `flush_buffers`/`drain_to_history`)
-    /// both observe the correct commit-time ts — a destructive `remove` made
-    /// the second caller fall back to `now_millis()` and overwrite the
-    /// correct ts. Reclamation is decoupled: [`Self::gc_overlay_to`] sweeps
-    /// the stamp once the version is durable. Cold recovery (overlay empty)
-    /// finds no entry and falls back to `now_millis()` — its conservative
-    /// pre-cutover behaviour (recovery already could not reconstruct the
-    /// original ts).
+    /// Per-version COMMIT-TIME millis, stamped on the ack-path and read
+    /// non-destructively by the drainer (A14: two racing drain paths must
+    /// both see the correct ts). Swept by `gc_overlay_to` once durable.
     pub(crate) pending_ts: SccHashMap<u64, u64, THasher>,
-    /// L6: set `true` when a snapshot is (or was recently) active during a
-    /// vacuum_key call. The targeted-remove fast path fires only when this is
-    /// `false` (no accumulated old versions from a snapshot epoch). Cleared
-    /// after a full scan-path vacuum runs with `active_snapshots_empty()`.
+    /// Set when a snapshot was active during a vacuum; the targeted fast
+    /// path fires only while this is `false`.
     pub(crate) vacuum_needs_scan: AtomicBool,
-    /// Phase 3: in-memory ts-ordered index for `version_at_or_before_ts`.
-    /// Key: `(Reverse(ts_millis), Reverse(version))` — reversed so that a forward
-    /// `range((Reverse(target_ts), Reverse(u64::MAX)).., &guard).next()` yields the
-    /// entry with the largest version whose ts ≤ target_ts, in O(log N + K), where
-    /// K is the number of qualifying timestamps. Value is unit (the version
-    /// is embedded in the key). Rebuilt from `history` ts-keys on first query if empty.
+    /// In-memory ts-ordered index for `version_at_or_before_ts`, keyed
+    /// `(Reverse(ts), Reverse(version))`; rebuilt lazily from history.
     pub(crate) ts_index: TreeIndex<(Reverse<u64>, Reverse<u64>), ()>,
-    /// Whether the ts_index has been populated from history (lazy rebuild on first query).
+    /// Whether the ts_index has been populated from history.
     pub(crate) ts_index_ready: AtomicBool,
-    /// #1032: mutual exclusion between the two independent paths that both
-    /// write to `history` for this table — the background [`Drainer`]'s
-    /// periodic [`Self::write_committed_batch_to_history`] and a forced,
-    /// synchronous [`Self::drain_to_history`] (table RENAME's Phase F.2).
-    /// Both ultimately call `self.history.transact(...)`; a real CI
-    /// reproduction (task #1032) showed the two calls landing in the same
-    /// second can hang indefinitely — the doc at A14 (`pending_ts`, above)
-    /// already anticipated the two paths racing for the SAME data and
-    /// judged it data-safe (idempotent ops), but never anticipated the
-    /// underlying storage layer hanging under two genuinely concurrent
-    /// `transact` calls. `drain_to_history` holds this for its ENTIRE
-    /// duration (a one-shot admin op, low frequency, `tokio::sync::Mutex`
-    /// is the sanctioned exception for "guard held across `.await`,
-    /// bounded contention" per CLAUDE.md); `write_committed_batch_to_history`
-    /// (the Drainer's periodic path) takes it for the duration of its batch
-    /// write too. It must WAIT (#1234): an earlier `try_lock` deferral
-    /// returned `Ok(())` without writing, and `Drainer::drain_step` then
-    /// finalized the entries (durable mark, WAL commit, overlay GC) as if
-    /// they had landed.
+    /// Mutual exclusion between the Drainer's periodic batch write and a
+    /// forced `drain_to_history` (rename's Phase F.2). Sanctioned
+    /// `tokio::sync::Mutex` (guard held across `.await`, low frequency);
+    /// it must WAIT (#1234) — a deferral finalized entries that never
+    /// landed.
     pub(crate) drain_exclusive: tokio::sync::Mutex<()>,
-    /// Rows with an older version the retention may let go, and the time in
-    /// millis from which to look at them.
+    /// Rows with an older version the retention may let go, and the time
+    /// in millis from which to look at them.
     pub(crate) superseded: SccHashMap<RecordKey, u64, THasher>,
     /// Taken only to count down a commit time several rows share.
     pub(crate) shared_time_lock: tokio::sync::Mutex<()>,
@@ -174,6 +130,14 @@ pub struct MvccStore {
     pub(crate) history_floor_loaded: AtomicBool,
 }
 
+impl std::ops::Deref for MvccStore {
+    type Target = MvccState;
+
+    fn deref(&self) -> &MvccState {
+        &self.inner
+    }
+}
+
 impl MvccStore {
     /// Create a new MVCC store from a history store and a gate.
     ///
@@ -182,25 +146,35 @@ impl MvccStore {
     /// custom [`Retention`].
     pub fn new(history: Arc<dyn Store>, gate: Arc<RepoTxGate>) -> Self {
         Self {
-            history,
-            gate,
-            cells: SccHashMap::with_hasher(THasher::default()),
-            locks: SccHashMap::with_hasher(THasher::default()),
-            retention: ArcSwap::new(Arc::new(Retention::current_only())),
-            test_now_millis: AtomicU64::new(0),
-            overlay: VersionedOverlay::new(),
-            pending_ts: SccHashMap::with_hasher(THasher::default()),
-            vacuum_needs_scan: AtomicBool::new(false),
-            ts_index: TreeIndex::new(),
-            ts_index_ready: AtomicBool::new(false),
-            drain_exclusive: tokio::sync::Mutex::new(()),
-            superseded: SccHashMap::with_hasher(THasher::default()),
-            shared_time_lock: tokio::sync::Mutex::new(()),
-            history_floor: AtomicU64::new(0),
-            history_floor_ceiling: Arc::new(AtomicU64::new(0)),
-            purge_through_cache: tokio::sync::OnceCell::new(),
-            history_floor_lock: Arc::new(tokio::sync::Mutex::new(())),
-            history_floor_loaded: AtomicBool::new(false),
+            inner: Arc::new(MvccState {
+                history,
+                gate,
+                cells: SccHashMap::with_hasher(THasher::default()),
+                locks: SccHashMap::with_hasher(THasher::default()),
+                retention: ArcSwap::new(Arc::new(Retention::current_only())),
+                test_now_millis: AtomicU64::new(0),
+                overlay: VersionedOverlay::new(),
+                pending_ts: SccHashMap::with_hasher(THasher::default()),
+                vacuum_needs_scan: AtomicBool::new(false),
+                ts_index: TreeIndex::new(),
+                ts_index_ready: AtomicBool::new(false),
+                drain_exclusive: tokio::sync::Mutex::new(()),
+                superseded: SccHashMap::with_hasher(THasher::default()),
+                shared_time_lock: tokio::sync::Mutex::new(()),
+                history_floor: AtomicU64::new(0),
+                history_floor_ceiling: Arc::new(AtomicU64::new(0)),
+                purge_through_cache: tokio::sync::OnceCell::new(),
+                history_floor_lock: Arc::new(tokio::sync::Mutex::new(())),
+                history_floor_loaded: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// A handle sharing this store's state: the removal task owns it, so
+    /// locks and in-memory cleanup survive a cancelled caller.
+    pub(in crate::mvcc_store) fn owned_handle(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
         }
     }
 
