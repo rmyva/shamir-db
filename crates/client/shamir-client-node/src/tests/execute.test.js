@@ -488,6 +488,33 @@ test('a transaction has one form of tx_id and abort_code', async () => {
   }
 });
 
+test('a batch reply has one form of tx_id and abort_code', async () => {
+  const { Batch, Query } = await builders();
+  const { reply } = await codec();
+  const batch = row => reply({
+    kind: 'batch',
+    response: {
+      id: 1, results: {}, execution_plan: [], execution_time_us: 0,
+      transaction: {
+        tx_id: BigInt(row.tx_id), status: 'aborted', materialized: false,
+        ...(row.abort_code === null ? {} : { abort_code: BigInt(row.abort_code) }),
+      },
+    },
+  });
+  const read = Batch.create('r').transactional().add('r', Query.from('items')).build();
+  for (const row of INTEGERS.accepted) {
+    const client = start(batch(row));
+    const resp = await client.execute('shop', read);
+    assert.equal(resp.transaction.tx_id, BigInt(row.tx_id), row.name);
+    assert.equal(resp.transaction.abort_code,
+      row.abort_code === null ? undefined : Number(row.abort_code), row.name);
+  }
+  for (const row of INTEGERS.refused) {
+    const client = start(batch(row));
+    await assert.rejects(() => client.execute('shop', read), /abort_code/, row.name);
+  }
+});
+
 test('a visibility timeout keeps its positions', async () => {
   const { reply } = await codec();
   const client = start(reply({
