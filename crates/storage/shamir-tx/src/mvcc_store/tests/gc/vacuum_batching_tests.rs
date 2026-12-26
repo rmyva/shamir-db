@@ -44,6 +44,12 @@ struct IoCountingStore {
     ts_reads: AtomicUsize,
     /// Set ops on the floor key (`[0x00, b'F']`), across all `transact`s.
     transact_floor_sets: AtomicUsize,
+    /// When armed, fail the `transact` right AFTER the first `Remove` op
+    /// has been applied (sequential-backend prefix fault).
+    fail_after_first_remove: AtomicBool,
+    /// When armed, fail the `transact` on the floor `Set` itself, before
+    /// any removal is applied.
+    fail_on_floor_set: AtomicBool,
     removals_seen: Arc<AtomicUsize>,
     streamed_reclaim: Arc<AtomicBool>,
 }
@@ -58,6 +64,8 @@ impl IoCountingStore {
             transact_calls: AtomicUsize::new(0),
             ts_reads: AtomicUsize::new(0),
             transact_floor_sets: AtomicUsize::new(0),
+            fail_after_first_remove: AtomicBool::new(false),
+            fail_on_floor_set: AtomicBool::new(false),
             removals_seen: Arc::new(AtomicUsize::new(0)),
             streamed_reclaim: Arc::new(AtomicBool::new(false)),
         }
@@ -107,7 +115,35 @@ impl Store for IoCountingStore {
             .count();
         self.transact_floor_sets
             .fetch_add(floor_sets, Ordering::SeqCst);
-        self.inner.transact(ops).await
+        // Without an armed fault, delegate whole — the batching assertions
+        // measure one `transact` call, not per-op application.
+        if !self.fail_after_first_remove.load(Ordering::SeqCst)
+            && !self.fail_on_floor_set.load(Ordering::SeqCst)
+        {
+            return self.inner.transact(ops).await;
+        }
+        // Armed: apply op by op like the sequential `Store::transact`
+        // default, injecting the fault at its seam.
+        for op in ops {
+            match op {
+                KvOp::Set(key, value) => {
+                    if key.len() == 2
+                        && key.as_ref() == [0x00, b'F']
+                        && self.fail_on_floor_set.load(Ordering::SeqCst)
+                    {
+                        return Err(DbError::Storage("injected floor fault".into()));
+                    }
+                    self.inner.set(key, value).await?;
+                }
+                KvOp::Remove(key) => {
+                    self.inner.remove(key).await?;
+                    if self.fail_after_first_remove.load(Ordering::SeqCst) {
+                        return Err(DbError::Storage("injected removal fault".into()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     fn iter_stream(
         &self,
@@ -398,5 +434,114 @@ async fn floor_ceiling_sets_count_once_per_block_across_many_overwrites() {
         history.transact_calls.load(Ordering::SeqCst),
         2 * 1026 - 2,
         "no transact exists just for the floor"
+    );
+}
+
+/// A sequential backend may stop a batch at any prefix. The floor rides
+/// FIRST, so a stop after the first removal leaves the bound on disk: the
+/// reopened store refuses the incomplete read, while the orphaned ts key
+/// is harmless. On the old floor-last ordering this test finds the version
+/// gone with no floor on disk — an accepted incomplete read.
+#[tokio::test]
+async fn a_stop_after_the_first_removal_still_refuses_after_a_reopen() {
+    let history = Arc::new(IoCountingStore::new());
+    let mvcc = make_counting_mvcc(history.clone());
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"fault_key"));
+    for i in 1..=3u8 {
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+    }
+    mvcc.set_retention(Retention {
+        max_age_secs: None,
+        max_count: Some(1),
+        min_count: None,
+    })
+    .unwrap();
+    history
+        .fail_after_first_remove
+        .store(true, Ordering::SeqCst);
+    let error = mvcc.vacuum_key(key.as_ref(), 3).await.unwrap_err();
+    assert!(matches!(error, DbError::Storage(_)));
+
+    // Sequential prefix applied: the floor is durable, the version is
+    // gone, its ts key is the orphan a prefix stop leaves behind.
+    let floor_key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
+    let floor = history.get(floor_key).await.unwrap();
+    assert_eq!(
+        u64::from_le_bytes(floor.as_ref().try_into().unwrap()),
+        2,
+        "the exact floor of the removal, applied FIRST"
+    );
+    assert!(matches!(
+        history
+            .get(encode_version_key(key.as_ref(), 1).into())
+            .await,
+        Err(DbError::NotFound(_))
+    ));
+    assert!(
+        history
+            .get(crate::mvcc_store::ts_key(1).into())
+            .await
+            .is_ok(),
+        "the batch stopped after the removal, before the ts removal"
+    );
+
+    // Reopen: the incomplete read is refused; the kept version answers.
+    let reopened = make_counting_mvcc(history.clone());
+    assert!(matches!(
+        reopened.pin_as_of(1).await,
+        Err(DbError::AsOfBelowHistoryFloor { .. })
+    ));
+    assert!(reopened.pin_as_of(2).await.is_ok());
+}
+
+/// The mirror fault: the batch stops at the floor `Set` itself, before
+/// any removal. Nothing was removed, so nothing may be refused — the
+/// version stays and answers after a reopen.
+#[tokio::test]
+async fn a_stop_before_any_removal_keeps_the_version_readable() {
+    let history = Arc::new(IoCountingStore::new());
+    let mvcc = make_counting_mvcc(history.clone());
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"fault_key2"));
+    for i in 1..=3u8 {
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+    }
+    mvcc.set_retention(Retention {
+        max_age_secs: None,
+        max_count: Some(1),
+        min_count: None,
+    })
+    .unwrap();
+    history.fail_on_floor_set.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        mvcc.vacuum_key(key.as_ref(), 3).await,
+        Err(DbError::Storage(_))
+    ));
+
+    // Nothing was applied: the version and its ts key are intact, no
+    // floor was written.
+    assert!(history
+        .get(encode_version_key(key.as_ref(), 1).into())
+        .await
+        .is_ok());
+    assert!(history
+        .get(crate::mvcc_store::ts_key(1).into())
+        .await
+        .is_ok());
+    let floor_key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
+    assert!(matches!(
+        history.get(floor_key).await,
+        Err(DbError::NotFound(_))
+    ));
+
+    let reopened = make_counting_mvcc(history.clone());
+    assert!(
+        reopened.pin_as_of(1).await.is_ok(),
+        "nothing was removed, so nothing is refused"
     );
 }

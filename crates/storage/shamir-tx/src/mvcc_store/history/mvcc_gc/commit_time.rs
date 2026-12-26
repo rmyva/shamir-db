@@ -57,11 +57,11 @@ impl MvccStore {
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.
     ///
-    /// cancel-safe: yes — the ONE `transact` is the only durable step, and
-    /// it carries the floor value together with the removals it covers.
-    /// A cancelled call leaves the disk exactly as before, or atomically
-    /// with both; the floor metadata lock is held until the `transact`
-    /// settled, so an older floor value can never overwrite a newer one on disk.
+    /// The ONE `transact` is the only durable step, and the floor value
+    /// rides FIRST in it. A sequential backend may stop the batch at any
+    /// prefix; whatever prefix lands, the floor is always ahead of the
+    /// removals it covers, so a stopped batch only over-refuses. The
+    /// floor metadata lock serializes the rare batch that carries one.
     pub(super) async fn remove_versions(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
         if doomed.is_empty() {
             return Ok(0);
@@ -125,7 +125,16 @@ impl MvccStore {
             }
         }
 
-        let mut ops: Vec<KvOp> = Vec::with_capacity(doomed.len() + times.len());
+        // The floor Set is the FIRST operation: the storage contract
+        // permits a sequential batch that stops at any prefix, so the
+        // bound is always durable before the removals it covers. A stop
+        // after the floor only over-refuses; a stop before it leaves
+        // every version in place.
+        let mut ops: Vec<KvOp> =
+            Vec::with_capacity(doomed.len() + times.len() + usize::from(floor.is_some()));
+        if let Some((target, _guard)) = &floor {
+            ops.push(floor_op(*target));
+        }
         for entry in &doomed {
             ops.push(KvOp::Remove(entry.phys.clone().into()));
         }
@@ -151,9 +160,6 @@ impl MvccStore {
                     gone_times.push((ts, version));
                 }
             }
-        }
-        if let Some((target, _guard)) = &floor {
-            ops.push(floor_op(*target));
         }
         self.history.transact(ops).await?;
         if let Some((target, _)) = floor {

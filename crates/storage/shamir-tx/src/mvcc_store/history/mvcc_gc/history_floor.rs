@@ -87,7 +87,10 @@ impl MvccStore {
     /// removed, so once a purged version is gone the marker already covers
     /// it; a marker that outruns an aborted purge only widens the replay
     /// gap, which is the fail-closed direction. The cache is raised only
-    /// after the durable write succeeded.
+    /// after the durable write succeeded. The marker rides in a
+    /// `transact`, not a plain `set`: a write-back buffer forwards a
+    /// `transact` to the backing store immediately, while a `set` sits in
+    /// dirty memory that a killed process loses.
     pub async fn record_purge_through(&self, version: u64) -> DbResult<()> {
         if version == 0 {
             return Ok(());
@@ -97,12 +100,11 @@ impl MvccStore {
             return Ok(());
         }
         self.history
-            .set(
+            .transact(vec![KvOp::Set(
                 purge_through_key(),
                 Bytes::copy_from_slice(&version.to_le_bytes()),
-            )
-            .await
-            .map(|_| ())?;
+            )])
+            .await?;
         if let Some(cache) = self.purge_through_cache.get() {
             cache.fetch_max(version, Ordering::Release);
         }

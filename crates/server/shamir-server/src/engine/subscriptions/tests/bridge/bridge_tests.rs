@@ -1,6 +1,12 @@
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::BoundedJournalRead;
+use shamir_db::ShamirDb;
+use shamir_query_types::subscription_wire::{decode_push, PushKind};
 use shamir_tx::ChangelogEvent;
 use tokio::sync::broadcast;
 
@@ -32,9 +38,53 @@ async fn maximum_cursor_never_wraps_to_zero() {
         &mut states,
         true,
         |_, _| async { panic!("exhausted cursor cannot deliver") },
-        |_| async { panic!("exhausted cursor cannot report a gap") },
+        |_, _| async { panic!("exhausted cursor cannot report a gap") },
     )
     .await
     .unwrap();
     assert_eq!(states[0].cursor, u64::MAX);
+}
+
+/// Accepts the gap frame only on the second attempt: a sink's transient
+/// backpressure. Every attempt must carry the same required frame.
+struct RetryGap(AtomicUsize);
+
+impl PushSink for RetryGap {
+    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+        let gap = decode_push(&frame).unwrap();
+        assert_eq!(gap.kind, PushKind::Gap);
+        assert_eq!(gap.gap_at, Some(10));
+        assert_eq!(gap.seq, 0);
+        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            Err(PushRejected)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// The journal gap is a required frame: the repo's delivery gate retries the
+// rejected gap, advances the sequence once on acceptance, and the sequence
+// is NOT advanced for the rejected attempt.
+#[tokio::test]
+async fn journal_gap_retries_once_and_advances_sequence() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    db.create_db("test_db").await.unwrap();
+    db.add_repo(
+        "test_db",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users")),
+    )
+    .await
+    .unwrap();
+    let rx = db
+        .subscribe_changelog("test_db", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    let sink = Arc::new(RetryGap(AtomicUsize::new(0)));
+    let push: Arc<dyn PushSink> = sink.clone();
+    let seq = AtomicU64::new(0);
+    crate::subscriptions::push::push_journal_gap(&rx.delivery_gate(), &push, 1, &seq, 10).await;
+    assert_eq!(seq.load(Ordering::Relaxed), 1);
+    assert_eq!(sink.0.load(Ordering::Relaxed), 2);
 }

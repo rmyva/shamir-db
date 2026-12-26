@@ -14,11 +14,13 @@ use super::super::MvccStore;
 /// three fields can't be one atomic).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {
-    /// AGE cap: reclaim versions whose commit timestamp is older than
-    /// `max_age_secs` seconds (a version with no recorded ts is treated as
-    /// "unknown age" and conservatively KEPT by the age axis).
+    /// AGE cap: reclaim old versions whose age — counted from the moment
+    /// the version was REPLACED, not from its own write — is strictly
+    /// beyond `max_age_secs` seconds (a version with no recorded ts is
+    /// treated as "unknown age" and conservatively KEPT by the age axis).
     pub max_age_secs: Option<u64>,
-    /// COUNT cap: keep at most N old versions per key (`None` = unlimited).
+    /// COUNT cap: keep at most N OLD versions per key (the current version
+    /// is not counted; `None` = unlimited).
     pub max_count: Option<u64>,
     /// COUNT floor: always keep ≥ M newest old versions per key, EVEN IF
     /// older than `max_age_secs` (this is `min_count`'s real job — protect

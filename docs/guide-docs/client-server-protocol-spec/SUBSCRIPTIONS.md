@@ -146,7 +146,7 @@ client                                            server
   │ ◄─────────────────────────────────────────────  │
   │  push=event   (live changes, indefinitely)      │
   │ ◄─────────────────────────────────────────────  │
-  │  push=gap         (optional, on lag/resume)     │
+  │  push=gap         (only on a journal or purged-history gap)     │
   │  push=slow_consumer (optional, on backpressure) │
   │  push=closed      (terminal, best-effort)       │
 ```
@@ -376,7 +376,7 @@ as `{push, sub, seq, data?, gap_at?}`.
 | `1` (`sub`) | u64 | yes | Subscription id from the grant. |
 | `2` (`seq`) | u64 | yes | Per-sub monotonic sequence. Advanced only on successful push. |
 | `3` (`data`) | bytes (opaque) | only on `Event` | Payload bytes — encoding depends on `DeliverMode` (§5). |
-| `4` (`gap_at`) | u64 | only on `Gap` | Position of the gap; its meaning depends on the cause (§9, §13): the inclusive upper bound of a purged-history gap, the unservable `from_version` after an actual journal gap, or absent on a lag gap. |
+| `4` (`gap_at`) | u64 | only on `Gap` | Position of the gap; its meaning depends on the cause (§9, §13): the inclusive upper bound of a purged-history gap, or the position the journal supplies for an actual journal gap. |
 
 `data` is a MessagePack bin and is opaque at this boundary; decoding is per-`DeliverMode`.
 
@@ -388,18 +388,19 @@ as `{push, sub, seq, data?, gap_at?}`.
 |-----------------|-----------------------------------------------------------------------------------------------------------------------|
 | `event`         | A change has been delivered. `data` carries the payload per the negotiated `DeliverMode`.                             |
 | `ready`         | The initial snapshot is complete. Emitted **only** when the grant was issued with `initial: true`. Live events follow. |
-| `gap`           | Events between `gap_at` (or "unknown" if absent) and the current cursor were missed. Consumer SHOULD reconcile out-of-band. |
+| `gap`           | Events at or before `gap_at` (or an unknown range if absent) were missed. Consumer SHOULD reconcile out-of-band. |
 | `slow_consumer` | A required Event, Ready, or Gap frame could not be accepted after `SLOW_CONSUMER_THRESHOLD` attempts (default `100`), separated by 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are best-effort. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
 | `closed`        | Terminal. The subscription is gone server-side; no further pushes will arrive. Consumer SHOULD release local state.   |
 
-`gap` is emitted in three situations:
+`gap` is emitted in two situations:
 
 1. **Journal gap**: the journal itself reports a gap — versions it cannot
    account for. `gap_at` is the position the journal supplies for the gap;
    this is not a page-size limit — the journal serves older versions page
-   by page.
-2. **Live lag**: the changefeed broadcast lagged this consumer. `gap_at` is absent.
-3. **Purged history**: the subscriber lacks the rights to see journal events of
+   by page. **Live lag is NOT a gap**: when the changefeed broadcast lags a
+   consumer, the server only schedules another journal read (§13); no
+   `gap` frame is sent for lag alone.
+2. **Purged history**: the subscriber lacks the rights to see journal events of
    versions a `PurgeHistory` has covered on the source table, or the purge marker
    cannot be read (fail-closed). With a readable marker, `gap_at` is the table's
    persisted purge-through watermark; it is **inclusive** — the event at

@@ -167,9 +167,12 @@ Wire shape and semantics live in
   and logical export/import. An `in_memory` repository keeps nothing across a
   restart, the policy included. A replication follower does not take the
   leader's policy: set it on each node.
-* **The three knobs** (`retention.rs:18-28`): `max_age_secs` (age cap),
-  `max_count` (version-count cap), `min_count` (always-keep floor). Caps
-  intersect (tighter prunes); the floor overrides `max_age`.
+* **The three knobs** (`retention.rs:18-28`): `max_age_secs` (age cap — a
+  version's age counts from the moment it was replaced, not from when the
+  version itself was written, and only an age strictly beyond the cap
+  reclaims), `max_count` (cap on old versions — the current version is not
+  counted), `min_count` (always-keep floor over old versions). The floor
+  overrides `max_age`.
 
 #### `PurgeHistory` — imperative one-shot history purge by *time*
 
@@ -186,27 +189,27 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
   purge primitive.**
 * **Auth:** `Action::Manage` on the table
   (`admin_retention.rs:92-103`) — wire-protocol, not operator-only.
-* **Effect** (`admin_retention.rs:107-146` → `MvccStore::purge_below_ts` at
+* **Effect** (`admin_retention.rs` → `MvccStore::purge_below_ts_through` at
   `crates/storage/shamir-tx/src/mvcc_store/history/mvcc_gc/vacuum.rs`):
-  1. **Drain first.** `repo.drainer().drain_all(&repo)` is forced
-     (`admin_retention.rs:114-126`) so that any committed-but-not-yet-drained
-     versions sitting in the in-memory overlay are flushed to `history` before
-     the purge scans it. This prevents a purge from missing the freshest
-     tail.
-  2. **Reclaim eligible history versions.** A version is reclaimed iff
-     (a) its commit timestamp is *known* and `< cutoff`, AND (b) it is not
-     the current version (`C1 SACRED`), AND (c) it is not pinned by a live
-     snapshot (`< min_alive`), AND (d) it is not the single anchor version
-     kept so the oldest live snapshot can still resolve a stale read
-     (`mvcc_gc/vacuum.rs`).
-  3. **Lockstep ts-key removal.** Each reclaimed version's `ts_key(version)`
-     is removed alongside, so timestamps never outlive their versions.
-  4. **Overlay prune.** If the version is also `≤ durable_watermark`, its
-     in-memory overlay copy is dropped (`mvcc_gc/vacuum.rs`).
+  1. **Drain first, and fail closed.** The repository's journal tail is
+     drained into `history` before the purge scans it, so the purge cannot
+     miss the freshest versions. A failed drain refuses the purge with an
+     error — the reply never reports success over an incomplete transfer.
+  2. **Reclaim superseded values.** Only values whose replacement lies
+     strictly before the cutoff go; a value replaced exactly at the cutoff
+     remains, and the newest version at or before the cutoff stays as the
+     read boundary. The live current rows always stay, as do versions
+     pinned by a live snapshot and the single anchor kept so the oldest
+     pinned read can still resolve. One exception: a deleted row's lone
+     tombstone can itself be removed when it is old enough and nothing
+     needs it. Rows sharing a commit carry the same commit time; that time
+     is removed only with the last version using it.
+  3. **Overlay prune.** A reclaimed version also leaves the in-memory
+     overlay once it is at most the durable watermark (`mvcc_gc/vacuum.rs`).
 
-#### `Delete` — remove the *current* version of a record
+#### `Delete` — remove the current LIVE version of a record
 
-`PurgeHistory` **never** reclaims the current version of a key
+`PurgeHistory` **never** reclaims the current LIVE version of a key
 (`mvcc_gc/vacuum.rs` — `C1 SACRED: never reclaim the current version`). To
 remove a data subject's *current* record you must `Delete` it. A `Delete`
 (`MvccStore::delete_versioned`, `crates/storage/shamir-tx/src/mvcc_store/mod.rs:912-…`)
@@ -245,10 +248,16 @@ Compose the primitives:
 2. **Delete each record's current value** — issue a `Delete` for each
    primary key in the result set. This writes tombstones.
 3. **Force history reclaim** — issue `PurgeHistory` with
-   `scope: { older_than: { timestamp: <now> } }` (or `older_than_age:
-   { age_secs: 0 }`) to reclaim every non-current, non-pinned history
-   version older than "now" for that table. Combined with step 2's
-   tombstones, this reclaims the **values** of all prior versions.
+   `scope: { older_than: { timestamp: <now> } }` to reclaim the history
+   versions whose replacement lies strictly before "now" for that table.
+   `older_than_age: { age_secs: 0 }` computes the same cutoff from the
+   server clock, but there is NO guarantee that age zero purges everything:
+   the live current version stays, a value replaced exactly at the cutoff
+   stays, the newest version at or before the cutoff stays as the read
+   boundary, versions pinned by a live snapshot or an online backup stay,
+   and a version whose commit time is unknown stays. A reply of
+   `purged: 0` is therefore NOT proof of erasure; check the residuals of
+   steps 4–7 instead.
 4. **Wait for WAL truncation + LSM compaction** (§2.3) before claiming the
    data is physically gone from disk. If the table carries a **vector (HNSW)
    index**, also account for index-resident embeddings that survive until HNSW

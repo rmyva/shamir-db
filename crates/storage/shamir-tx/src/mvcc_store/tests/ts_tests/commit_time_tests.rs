@@ -140,12 +140,14 @@ async fn a_sweep_keeps_a_tombstone_inside_the_age_window() {
     mvcc.set_test_now(90_000);
     commit(&mvcc, &[("a", None)]).await;
 
-    // The old version is past the window, the removal is not.
+    // The old version was replaced at 90_000: its age counts from the
+    // replacement, so at 150_000 it is 60s old — inside the 100s window,
+    // kept next to the young tombstone. Both go once past the window.
     mvcc.set_test_now(150_000);
     for due in mvcc.take_superseded() {
         mvcc.vacuum_superseded(due).await.unwrap();
     }
-    assert_eq!(count_history_entries(&mvcc).await, 1);
+    assert_eq!(count_history_entries(&mvcc).await, 2);
 
     mvcc.set_test_now(300_000);
     for due in mvcc.take_superseded() {

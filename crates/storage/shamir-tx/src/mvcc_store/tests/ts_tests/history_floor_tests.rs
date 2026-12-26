@@ -4,6 +4,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::storage_membuffer::{MemBufferConfig, MemBufferStore};
 use shamir_storage::types::{RecordKey, Store};
 
 use crate::mvcc_store::{MvccStore, Retention};
@@ -446,4 +447,106 @@ async fn a_deterministic_write_and_delete_model_matches_the_reads() {
         actual.extend(batch);
     }
     assert_eq!(actual, expected_final, "current stream after the restart");
+}
+
+/// A `MemBufferStore` wrapper drops its dirty `set` writes on `Drop` (only
+/// `transact` reaches the backing store), so a purge marker published with
+/// `set` dies with the process while the reclaimed versions do not: the
+/// reopened table would let subscribers replay the purged rows' events.
+/// This regression builds the wrapper under a throwaway current-thread
+/// runtime and drops that runtime before any work, so the wrapper's flusher
+/// is never polled — a deterministic "killed process". The marker must
+/// still cover every reclaimed version on the bare reopened backing.
+#[test]
+fn purge_marker_survives_a_write_back_buffer_without_a_flush() {
+    let backing: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let wrapper: Arc<dyn Store> = {
+        // Constructed under this runtime so any Handle capture succeeds;
+        // the runtime is dropped before any operation, so its flusher task
+        // (if one was spawned) is never polled.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let store = {
+            let _entered = runtime.enter();
+            MemBufferStore::new(Arc::clone(&backing), MemBufferConfig::default())
+        };
+        drop(runtime);
+        Arc::new(store)
+    };
+
+    let ops = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    ops.block_on(async move {
+        // Sentinel through the wrapper: buffered only, absent on the backing
+        // while the wrapper lives (nothing flushed it yet).
+        let sentinel = RecordKey::from_slice(b"\x00S");
+        wrapper
+            .set(sentinel.clone(), Bytes::from_static(b"s"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                backing.get(sentinel.clone()).await,
+                Err(DbError::NotFound(_))
+            ),
+            "a buffered set must not reach the backing store on its own"
+        );
+
+        let gate = Arc::new(RepoTxGate::fresh());
+        let mvcc = MvccStore::new(Arc::clone(&wrapper), Arc::clone(&gate));
+        mvcc.set_retention(Retention::keep_history()).unwrap();
+        let _v1 = write(&mvcc, "v1").await;
+        let _v2 = write(&mvcc, "v2").await;
+        let v3 = write(&mvcc, "v3").await;
+        mvcc.record_purge_through(v3).await.unwrap();
+        let removed = mvcc.purge_below_ts_through(u64::MAX, v3).await.unwrap();
+        assert_eq!(
+            removed, 1,
+            "only v1 goes: v2 is the protected anchor at min_alive=3"
+        );
+
+        // Drop discards the dirty buffer without flushing it (best-effort
+        // shutdown): the sentinel is gone with it.
+        drop(mvcc);
+        drop(wrapper);
+        assert!(
+            matches!(backing.get(sentinel).await, Err(DbError::NotFound(_))),
+            "the buffer's dirty writes are lost on drop, by design"
+        );
+
+        // Reopen the bare backing: the marker still covers every reclaimed
+        // version, v1 stays gone and refused, and the anchor v2 plus the
+        // current v3 survive on the backing store.
+        let reopened = MvccStore::new(Arc::clone(&backing), gate);
+        assert_eq!(
+            reopened.purge_through().await.unwrap(),
+            v3,
+            "the purge marker must survive the write-back buffer"
+        );
+        let versions: Vec<u64> = reopened
+            .history_of(b"k")
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.version)
+            .collect();
+        assert_eq!(
+            versions,
+            vec![v3 - 1, v3],
+            "anchor v2 and current v3 remain"
+        );
+        assert_eq!(
+            reopened.get_at(b"k", 1).await.unwrap(),
+            None,
+            "the reclaimed v1 is gone from the backing store"
+        );
+        assert!(matches!(
+            reopened.pin_as_of(1).await,
+            Err(DbError::AsOfBelowHistoryFloor { .. })
+        ));
+    });
 }

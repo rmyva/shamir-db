@@ -618,21 +618,14 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     true
                 }
             };
-            let emit_gap = |at| {
-                let push = &push;
-                let seq = &seq;
-                async move {
-                    let frame = encode_outer_frame(
-                        PushKind::Gap,
-                        sub_id,
-                        seq.load(Ordering::Relaxed),
-                        None,
-                        Some(at),
-                    );
-                    if let Ok(frame) = frame {
-                        let _ = push.try_push(frame);
-                    }
-                }
+            let emit_gap = |ri: usize, at| {
+                crate::subscriptions::push::push_journal_gap(
+                    &delivery_gates[ri],
+                    &push,
+                    sub_id,
+                    &seq,
+                    at,
+                )
             };
             if from_version.is_some() {
                 if let Err(error) = JournalDrain::run(

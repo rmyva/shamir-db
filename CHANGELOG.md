@@ -47,6 +47,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   accepted — instead of events for rows that were deleted and purged (debug-level
   logs for subscribe and unsubscribe). The same watermark limits
   reclamation: writes above it remain for a later purge.
+- Fixed: on a storage backend that applies a transaction operation by
+  operation, a reclaimed version could land while its history-floor update
+  did not. After a restart, reads inside the lost floor were answered
+  incompletely instead of refused; the durable order now holds there too.
+- Fixed: the purge watermark could sit in a write-back buffer and be lost
+  when the server was killed, letting a restarted server replay purged
+  rows' events to subscribers. It now reaches the backing store before any
+  version is removed.
+- Fixed: a subscription `Gap` frame could be dropped when the client's
+  queue was momentarily full and did not advance the stream. Gaps are now
+  required frames: retried with backpressure and delivered once, in
+  sequence.
 
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
