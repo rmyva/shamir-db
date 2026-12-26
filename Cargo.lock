@@ -4383,6 +4383,7 @@ dependencies = [
  "shamir-transport-tcp",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "web-transport-proto",
 ]
 

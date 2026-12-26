@@ -329,7 +329,14 @@ export class RequestChannel {
       }
 
       if (frame.kind === 'push') {
-        this.router.route(toPushEnvelope(frame.push));
+        // A throwing subscription handler must not escape: this loop is
+        // started `void`-ed, and a rejection of it crashes Node.
+        const envelope = toPushEnvelope(frame.push);
+        try {
+          this.router.route(envelope);
+        } catch {
+          // The handler's error stays with the handler; the session keeps reading.
+        }
         continue;
       }
 

@@ -75,6 +75,14 @@ impl QuicListener {
         self.endpoint.close(0u32.into(), b"");
     }
 
+    /// Test-only alias of `stop` for dependent crates' regression
+    /// tests, where the crate itself is not under `cfg(test)`; production
+    /// builds never enable the feature.
+    #[cfg(all(feature = "test-util", not(test)))]
+    pub fn stop_for_test(&self) {
+        self.endpoint.close(0u32.into(), b"");
+    }
+
     /// The bound address.
     pub fn local_addr(&self) -> Result<SocketAddr, QuicError> {
         Ok(self.endpoint.local_addr()?)

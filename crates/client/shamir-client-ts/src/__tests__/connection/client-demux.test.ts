@@ -17,6 +17,7 @@ import { describe, it, expect } from 'vitest';
 import { encodeDbResponse } from '../../core/support/wire-dict/root/response.js';
 import {
   numericErrorEnvelope,
+  numericPushEnvelope,
   numericResponseEnvelope,
 } from '../../core/support/wire-dict/__tests__/numeric-envelope.js';
 import {
@@ -247,6 +248,32 @@ describe('ShamirClient rid-demux (unit)', () => {
 
     await expect(p1).resolves.toEqual({ kind: 'pong' });
     expect(observerCalled).toBe(1);
+    await client.close();
+  });
+
+  // Old code let a throwing subscription handler escape the reader loop, the
+  // same way as the observer above: the push route of the read loop invoked
+  // the handler directly, so its rejection ended the reading and the pending
+  // request was never settled.
+  it('a throwing push handler does not end the reader', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 5000 });
+    let handlerCalled = 0;
+    client.subscriptions.register(1, () => {
+      handlerCalled += 1;
+      throw new Error('handler bug');
+    });
+
+    const res = encodeDbResponse({ kind: 'pong' });
+    const p1 = client.ping();
+    await awaitRequests(socket, 1);
+    socket.pushFrame(
+      numericPushEnvelope('event', 1, 0, { data: new Uint8Array([1, 2, 3]) }),
+    );
+    socket.pushFrame(numericResponseEnvelope(1, res));
+
+    await expect(p1).resolves.toEqual({ kind: 'pong' });
+    expect(handlerCalled).toBe(1);
+    client.subscriptions.unregister(1);
     await client.close();
   });
 });

@@ -29,6 +29,24 @@ function pushFromLiteral(hexStr: string): PushEnvelope {
 }
 
 describe('SubscriptionRouter', () => {
+  it('detaches every handler although one throws on detach', () => {
+    const router = new SubscriptionRouter();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const lost = new Error('lost');
+    const seen: Array<Error | undefined> = [];
+    router.register(1, {
+      onEvent: () => {},
+      onDetached: () => {
+        throw new Error('handler bug');
+      },
+    });
+    router.register(2, { onEvent: () => {}, onDetached: (error) => seen.push(error) });
+
+    expect(() => router.end(lost)).not.toThrow();
+    expect(seen).toEqual([lost]);
+    warn.mockRestore();
+  });
+
   it('routes event to registered handler', () => {
     const router = new SubscriptionRouter();
     const received: SubscriptionEvent[] = [];

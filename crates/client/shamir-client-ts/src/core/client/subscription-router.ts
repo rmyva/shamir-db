@@ -208,7 +208,14 @@ export class SubscriptionRouter {
   }
 
   private detach(id: SubId, handler: SubscriptionHandler, error?: Error): void {
-    if (isDetachable(handler)) handler.onDetached?.(error);
+    if (!isDetachable(handler)) return;
+    // Called from the `void`-ed reader on a lost connection: a throw here would
+    // crash Node and leave the other handlers attached.
+    try {
+      handler.onDetached?.(error);
+    } catch (thrown) {
+      console.warn(`subscription ${String(id)}: onDetached threw`, thrown);
+    }
   }
 
   private dropEarly(id: SubId): void {

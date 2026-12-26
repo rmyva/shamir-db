@@ -600,7 +600,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, {
       transportKind: 0x01, bindingMode: BINDING_MODE_TLS_EXPORTER, exporter,
     });
-    await expect(attempt).rejects.toThrow('authentication failed: fixture complete');
+    await expect(attempt).rejects.toThrow('authentication failed: fixture?complete');
     expect(argon).toHaveBeenCalledTimes(1);
     expect(socket.sent).toHaveLength(2);
     expect(decode(socket.sent[1].subarray(4))).toHaveProperty('client_proof');

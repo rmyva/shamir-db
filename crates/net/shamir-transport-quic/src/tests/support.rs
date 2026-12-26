@@ -111,7 +111,7 @@ pub(super) async fn webtransport_pair(
         let (mut connect_send, mut connect_recv) =
             connection.open_bi().await.expect("connect stream");
         let url = format!("https://localhost:{}/shamir/v1/browser", addr.port())
-            .parse()
+            .parse::<url::Url>()
             .expect("url");
         let origin = web_transport_proto::http::HeaderValue::from_static("https://browser.example");
         let connect = web_transport_proto::ConnectRequest::new(url)
