@@ -22,8 +22,6 @@ pub(crate) use evaluation::semantics::numeric_cmp;
 
 // Re-export DTOs from the shared types crate.
 pub use compile::compile_filter_with_context;
-#[cfg(test)]
-pub(crate) use compile::try_compile_filter_with_context;
 pub use compile::{compile_filter, try_compile_filter};
 #[cfg(any(test, feature = "test-util"))]
 pub use compile::{cond_compiles, reset_cond_compile_counter};
