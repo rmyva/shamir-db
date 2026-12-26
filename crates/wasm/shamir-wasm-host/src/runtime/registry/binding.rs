@@ -1,6 +1,6 @@
 use super::identity::CallIdentity;
 use crate::runtime::contract::ShamirFunction;
-use crate::wasm::ModuleHash;
+use crate::wasm::{ModuleHash, TierReport};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -46,6 +46,11 @@ impl RegistryBinding {
 
     pub(crate) fn artifact(&self) -> &Arc<dyn ShamirFunction> {
         &self.0.artifact
+    }
+
+    /// Tier snapshot of the captured artifact itself, never of a later holder of the name.
+    pub fn tier_report(&self) -> Option<TierReport> {
+        self.0.artifact.tier_report()
     }
 
     /// Module hash for the captured artifact, when the implementation exposes one.

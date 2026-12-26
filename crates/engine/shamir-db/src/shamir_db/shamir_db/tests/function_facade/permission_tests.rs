@@ -1,4 +1,4 @@
-use super::support::{echo_variant_wasm, echo_wasm, stored_row, tamper_row};
+use super::support::{echo_variant_wasm, echo_wasm, put_row, stored_row, tamper_row};
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
 use crate::shamir_db::shamir_db::{ArtifactKind, KIND_FIELD};
 use crate::shamir_db::{FunctionState, ShamirDb};
@@ -20,6 +20,31 @@ fn path_of(name: &str) -> ResourcePath {
     ResourcePath::Function {
         name: name.to_string(),
     }
+}
+
+#[tokio::test]
+async fn absent_legacy_row_is_not_a_registry_only_function() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    put_row(&db, "legacy", &echo_wasm(), vec![]).await;
+    let row = stored_row(&db, "legacy").await;
+    db.load_functions_at_boot(&[row]).await.expect("boot");
+    let binding = db.functions().capture("legacy").expect("legacy binding");
+    assert_eq!(binding.artifact_id(), None);
+    db.system_store()
+        .remove_function("legacy")
+        .await
+        .expect("remove only the row");
+    assert!(matches!(
+        db.describe_function_as("legacy", OTHER).await,
+        Err(DbError::NotFound(_))
+    ));
+    assert_eq!(
+        db.describe_function_as("argon2id", OTHER)
+            .await
+            .expect("builtin")
+            .lang,
+        "native"
+    );
 }
 
 #[tokio::test]

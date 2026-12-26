@@ -25,6 +25,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   and starting to listen. Staging no longer shortens the supported path.
 
 ### Function catalogue reads and compile deadlines
+- Fixed: describing a private function during rename or removal could reveal
+  runtime details. Describe now withholds those details while the name is changing.
 - Fixed: concurrent catalogue changes could expose private function details
   or exports. Describe and export now check read and write permissions,
   respectively, on the exact record returned by the catalogue.
