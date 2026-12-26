@@ -61,6 +61,30 @@ fn argon2_concurrency_defaults_to_six_and_validates_overrides() {
     }
 }
 
+/// #2600 — the default concurrency keeps the password hashing within half the
+/// memory limit of the shipped service. The old default of 64 asked for 8 GiB
+/// against a limit of 4.
+#[test]
+fn the_default_argon2_ceiling_fits_the_service_memory_limit() {
+    let unit = include_str!("../../../../../../../deploy/shamir-db.service");
+    let limit_gib: u64 = unit
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("MemoryMax=")?
+                .strip_suffix('G')?
+                .parse()
+                .ok()
+        })
+        .expect("the unit sets MemoryMax in gigabytes");
+    let src = config_with_listeners(&[listener_with("tcp", "")]);
+    let cfg: Config = ktav::from_str(&src).unwrap();
+    let ceiling_kib = u64::from(cfg.argon2_concurrent_max) * u64::from(cfg.kdf_defaults.memory_kb);
+    assert!(
+        ceiling_kib * 2 <= limit_gib * 1024 * 1024,
+        "{ceiling_kib} KiB against {limit_gib} GiB"
+    );
+}
+
 #[test]
 fn every_valid_listener_kind_still_parses() {
     let tcp: ListenerConfig = ktav::from_str(&listener_with("tcp", ""))
