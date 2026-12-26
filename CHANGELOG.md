@@ -28,6 +28,24 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   instead of 64. At 128 MiB each, the old default alone could exceed the
   shipped service's 4 GiB limit. Explicit settings are unchanged.
 
+### The first start of the server is cheaper on a slow disk
+- Fixed: a first start no longer flushes the freshly created repository identity
+  twice, persists the shared field-name dictionary once instead of per system
+  table, and leaves the roles, replication-profiles and publications catalogues
+  unopened until first access on a fresh directory. Recovery, bumps, retries
+  and the power-loss durability of identity and dictionary writes are
+  unchanged, and interrupted startups re-run the idempotent mint on next boot.
+- Added: startup logs, at info level, the start and elapsed time of each phase
+  (storage open, bootstrap, system tables, migrations and recovery, default
+  database, listeners including observability), so a slow or failed start
+  names where the time went. The lines contain no secrets.
+
+### A fresh data directory does not pay for an index migration it does not need
+- Fixed: first start now initializes the index identity version directly for
+  tables with empty metadata. Previously it entered the blocking migration
+  even when there were no indexes. Existing and interrupted migrations still
+  rebuild on open.
+
 ### The history of a table tells what it no longer has
 - Fixed: `max_count` and `min_count` counted the current version, so one old
   version fewer than asked for was kept. They count old versions only.

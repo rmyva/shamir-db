@@ -77,10 +77,7 @@ impl RepoIdentity {
     // Cross-crate seam: the RepoInstance shell and the tx commit core bump and
     // load the repo identity record.
     pub async fn load_or_create(store: &Arc<dyn Store>) -> DbResult<Self> {
-        let (identity, _) = Self::load_record(store).await?;
-        // Also flush an existing record: a preceding cancelled/failed create
-        // may have completed set but not flush. No caller acknowledges it early.
-        store.flush().await?;
+        let (identity, _) = Self::load_record(store, true).await?;
         Ok(identity)
     }
 
@@ -106,7 +103,9 @@ impl RepoIdentity {
     }
 
     pub async fn bump(store: &Arc<dyn Store>, operation: Option<[u8; 16]>) -> DbResult<Self> {
-        let (mut identity, receipt) = Self::load_record(store).await?;
+        // `flush_existing: false`: `bump` persists through `save_record_inner`
+        // itself.
+        let (mut identity, receipt) = Self::load_record(store, false).await?;
         if operation.is_some() && operation == receipt {
             store.flush().await?;
             return Ok(identity);
@@ -123,10 +122,25 @@ impl RepoIdentity {
         Ok(identity)
     }
 
-    async fn load_record(store: &Arc<dyn Store>) -> DbResult<(Self, Option<[u8; 16]>)> {
+    /// `flush_existing` flushes only when a record already existed (the
+    /// recovery case); on the NotFound path `save_record` flushes once inside,
+    /// so the caller must not flush again.
+    async fn load_record(
+        store: &Arc<dyn Store>,
+        flush_existing: bool,
+    ) -> DbResult<(Self, Option<[u8; 16]>)> {
         let key = RecordKey::from_slice(MetaKey::RepoIdentity.as_record_id().as_bytes());
         match store.get(key).await {
-            Ok(bytes) => Self::decode_record(&bytes),
+            Ok(bytes) => {
+                let record = Self::decode_record(&bytes)?;
+                if flush_existing {
+                    // Also flush an existing record: a preceding
+                    // cancelled/failed create may have completed set but not
+                    // flush. No caller acknowledges it early.
+                    store.flush().await?;
+                }
+                Ok(record)
+            }
             Err(DbError::NotFound(_)) => {
                 let identity = Self {
                     lineage_id: Self::new_lineage_id()?,

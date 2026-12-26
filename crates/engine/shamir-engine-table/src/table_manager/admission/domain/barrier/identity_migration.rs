@@ -139,6 +139,17 @@ impl TableManager {
         if !need {
             return Ok(false);
         }
+        if self
+            .info_store
+            .iter_stream(1)
+            .next()
+            .await
+            .transpose()?
+            .is_none()
+        {
+            shamir_index::persistence::save_index_identity_version(&self.info_store).await?;
+            return Ok(false);
+        }
         self.run_base_identity_migration(permit, false).await?;
         Ok(true)
     }
@@ -267,6 +278,7 @@ impl TableManager {
         {
             return Ok(());
         }
+        let migration_started = Instant::now();
         log::info!(
             "identity migration: rebuilding base index postings in identity v2 for table '{}'",
             self.name
@@ -369,6 +381,10 @@ impl TableManager {
         shamir_index::persistence::save_index_identity_version(&self.info_store).await?;
         self.identity_migrated_this_open
             .store(true, Ordering::Release);
+        log::info!(
+            "identity migration: complete in {:?}",
+            migration_started.elapsed()
+        );
         Ok(())
     }
 

@@ -317,7 +317,15 @@ impl ShamirDb {
         let parent = system_dir.as_deref().and_then(|p| p.parent());
         let data_root = parent.map(std::path::Path::to_path_buf);
 
+        let system_tables_started = std::time::Instant::now();
+        log::info!("startup phase 'system tables' started");
         let system_store = SystemStore::init_with_durability(config, durability).await?;
+        log::info!(
+            "startup phase 'system tables' complete in {:?}",
+            system_tables_started.elapsed()
+        );
+        let catalogues_started = std::time::Instant::now();
+        log::info!("startup phase 'functions and catalogues' started");
 
         let dbs = Arc::new(DashMap::with_hasher(THasher::default()));
         let admin_user_locks = Arc::new(DashMap::with_hasher(THasher::default()));
@@ -428,6 +436,12 @@ impl ShamirDb {
             shamir.check_seed_catalogue().await?;
         }
         // Renames a crash cut short, before any row is read by name.
+        let migrations_started = std::time::Instant::now();
+        log::info!(
+            "startup phase 'functions and catalogues' complete in {:?}",
+            catalogues_started.elapsed()
+        );
+        log::info!("startup phase 'migrations and recovery' started");
         Box::pin(shamir.finish_renames()).await?;
         // Load existing databases; `__system__` is reserved internally.
         let db_records = shamir.system_store.load_databases().await?;
@@ -606,6 +620,10 @@ impl ShamirDb {
         // S5c-X PR8b: rebuild the read-quarantine cache from the persisted
         // subscription rows — a `resync_required` quarantine survives restart.
         shamir.refresh_resync_quarantine_cache().await?;
+        log::info!(
+            "startup phase 'migrations and recovery' complete in {:?}",
+            migrations_started.elapsed()
+        );
 
         Ok(shamir)
     }
