@@ -1,4 +1,4 @@
-"""Canned-data tests only; run by the PR selftest job, never benchmark code."""
+"""Canned-data tests only; run by the CI unit-test steps, never benchmark code."""
 import importlib.util
 import json
 from pathlib import Path

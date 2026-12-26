@@ -176,6 +176,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - Breaking: the Windows service no longer accepts `--bootstrap-password` on its
   command line.
 
+### Release and CI
+- Fixed: a release by tag would have stopped: the check for the version heading
+  of this file could not match, and the release expected signature files that
+  the signing tool does not write. A release carries a `.bundle` per archive, as
+  `deploy/VERIFY.md` describes.
+- A release build restores no shared CI cache.
+- Fixed: the release notes preamble said that there is no online backup.
+- The performance runner guide names the settings that protect a self-hosted
+  runner of a public repository.
+
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
   or of an older format) came back empty after a restart, or with only the

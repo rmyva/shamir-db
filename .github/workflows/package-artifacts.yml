@@ -43,6 +43,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        if: github.ref_type != 'tag'  # a release build restores no shared cache
       - name: Generate validated target notice
         shell: bash
         run: |
@@ -235,6 +236,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        if: github.ref_type != 'tag'  # a release build restores no shared cache
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: client-rust-bundle
@@ -283,7 +285,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
           cache-dependency-path: crates/client/shamir-client-ts/package-lock.json
       - name: Build generated JS and declarations
         working-directory: crates/client/shamir-client-ts
@@ -371,10 +373,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+        if: github.ref_type != 'tag'  # a release build restores no shared cache
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '22'
-          cache: npm
+          cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
           cache-dependency-path: crates/client/shamir-client-node/package-lock.json
       - name: Build the release binding
         working-directory: crates/client/shamir-client-node
