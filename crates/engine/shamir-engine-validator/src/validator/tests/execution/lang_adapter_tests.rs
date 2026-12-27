@@ -238,3 +238,32 @@ async fn adapter_stop_propagates_through_the_decoder() {
         }
     );
 }
+
+/// #2619 — a validator with no free place answers the write with the typed
+/// server-busy code, not a validation refusal.
+#[tokio::test]
+async fn adapter_refuses_busy_with_the_server_busy_code() {
+    let engine = WasmEngine::new()
+        .expect("engine constructed")
+        .with_call_limits(CallLimits {
+            root: 0,
+            nested: 0,
+            validators: 0,
+            memory_bytes: usize::MAX,
+        });
+    let validator = WasmRecordValidator::new(validator_on(engine, REQUIRE_NAME).await);
+    let interner = Interner::new();
+    let _ = interner
+        .touch_ind_unmetered("name")
+        .expect("fixture name interns");
+    let actor = Actor::System;
+    let ctx = ValidatorCtx::new(&actor, REPO, &interner);
+    let qv = record_map(&[("name", QueryValue::Str("ada".to_string()))]);
+    let fields = OwnedFields::new(&qv, &interner);
+    let got = validator.validate(Some(&fields), None, &ctx).await;
+    assert!(got.stop, "busy must stop the write");
+    let [ValidationError(fault)] = got.errors.as_slice() else {
+        panic!("one invocation fault, got {:?}", got.errors);
+    };
+    assert!(matches!(fault.code, WireFaultCode::ServerBusy), "{fault:?}");
+}
