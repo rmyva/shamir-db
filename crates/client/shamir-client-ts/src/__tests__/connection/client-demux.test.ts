@@ -17,6 +17,7 @@ import { describe, it, expect } from 'vitest';
 import { encodeDbResponse } from '../../core/support/wire-dict/root/response.js';
 import {
   numericErrorEnvelope,
+  numericPushEnvelope,
   numericResponseEnvelope,
 } from '../../core/support/wire-dict/__tests__/numeric-envelope.js';
 import {
@@ -105,7 +106,7 @@ describe('ShamirClient rid-demux (unit)', () => {
     // rid=2 gets a normal response.
     socket.pushFrame(numericResponseEnvelope(2, encodeDbResponse({ kind: 'pong' })));
 
-    await expect(p1).rejects.toThrow('protocol error: not authorised');
+    await expect(p1).rejects.toThrow('protocol error: not?authorised');
     await expect(p2).resolves.toEqual({ kind: 'pong' });
     await client.close();
   });
@@ -183,8 +184,8 @@ describe('ShamirClient rid-demux (unit)', () => {
 
     socket.pushFrame(numericErrorEnvelope(undefined, 'server fatal: shutting down'));
 
-    await expect(p1).rejects.toThrow('protocol error: server fatal: shutting down');
-    await expect(p2).rejects.toThrow('protocol error: server fatal: shutting down');
+    await expect(p1).rejects.toThrow('protocol error: server?fatal??shutting?down');
+    await expect(p2).rejects.toThrow('protocol error: server?fatal??shutting?down');
     await client.close().catch(() => undefined);
   });
 
@@ -208,6 +209,134 @@ describe('ShamirClient rid-demux (unit)', () => {
     );
 
     await expect(p1).rejects.toThrow('db error [unknown_field_id]: Unknown field id');
+    await client.close();
+  });
+
+  // Old code put the server's text into the error message as it came.
+  it('a hostile envelope code is cut to a code and cleaned', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    const p1 = client.ping();
+    await awaitRequests(socket, 1);
+
+    const hostile = 'bad\u001b[2J\n' + 'x'.repeat(200);
+    socket.pushFrame(numericErrorEnvelope(1, hostile));
+
+    const error = await p1.catch((e: Error) => e) as Error & { code?: string };
+    const cleaned = `bad??2J?${'x'.repeat(56)}`;
+    expect(error.message).toBe(`protocol error: ${cleaned}`);
+    expect(error.code).toBe(cleaned);
+    await client.close();
+  });
+
+  /**
+   * Boundaries of the envelope error-word cut (`printableServerCode`, cap 64):
+   * exactly the cap passes whole, one byte above is cut, the empty word stays
+   * empty, and a known envelope code keeps its retryable classification.
+   */
+  it('envelope error word at the cap, above it, empty, and a known code', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    const pCap = client.ping(); // rid=1
+    await awaitRequests(socket, 1);
+    socket.pushFrame(numericErrorEnvelope(1, 'y'.repeat(64)));
+    const cap = await pCap.catch((e: Error) => e) as Error & { retryable?: boolean };
+    expect(cap.message).toBe(`protocol error: ${'y'.repeat(64)}`);
+    expect(cap.retryable).toBe(false);
+
+    const pOver = client.ping(); // rid=2
+    await awaitRequests(socket, 2);
+    socket.pushFrame(numericErrorEnvelope(2, 'z'.repeat(65)));
+    const over = await pOver.catch((e: Error) => e) as Error & { code?: string };
+    expect((over as { code?: string }).code).toBe('z'.repeat(64));
+
+    const pEmpty = client.ping(); // rid=3
+    await awaitRequests(socket, 3);
+    socket.pushFrame(numericErrorEnvelope(3, ''));
+    const empty = await pEmpty.catch((e: Error) => e) as Error & { code?: string };
+    expect(empty.message).toBe('protocol error: ');
+    expect((empty as { code?: string }).code).toBe('');
+
+    const pKnown = client.ping(); // rid=4
+    await awaitRequests(socket, 4);
+    socket.pushFrame(numericErrorEnvelope(4, 'rate_limited'));
+    const known = await pKnown.catch((e: Error) => e) as Error & { retryable?: boolean };
+    expect(known.message).toBe('protocol error: rate_limited');
+    expect(known.retryable).toBe(true);
+    await client.close();
+  });
+
+  // Old code let a throwing observer escape the reader loop; the loop runs
+  // `void`-ed, so its rejection would crash the Node process.
+  it('a throwing onUnroutedFrame does not end the reader', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 5000 });
+    let observerCalled = 0;
+    client.onUnroutedFrame = () => {
+      observerCalled += 1;
+      throw new Error('observer bug');
+    };
+
+    const res = encodeDbResponse({ kind: 'pong' });
+    socket.pushFrame(numericResponseEnvelope(undefined, res));
+
+    const p1 = client.ping();
+    await awaitRequests(socket, 1);
+    socket.pushFrame(numericResponseEnvelope(1, res));
+
+    await expect(p1).resolves.toEqual({ kind: 'pong' });
+    expect(observerCalled).toBe(1);
+    await client.close();
+  });
+
+  /**
+   * A response frame whose `res` body cannot be decoded (not a numeric
+   * msgpack map) rejects only its own request (`settle` catches the decode
+   * throw and rejects the waiter); the reader loop must survive, so the next
+   * request still resolves.
+   */
+  it('an undecodable reply body rejects only its request and the reader survives', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    const p1 = client.ping(); // rid=1
+    await awaitRequests(socket, 1);
+
+    // Valid envelope, `res` is a msgpack string: not keyed by numeric field
+    // ids, so `decodeDbReply` throws before any shape classification.
+    socket.pushFrame(numericResponseEnvelope(1, new Uint8Array([0xa1, 0x61])));
+
+    const error = await p1.catch((e: Error) => e) as Error;
+    expect(error.message).toMatch(/not keyed by numeric field ids/);
+
+    const p2 = client.ping(); // rid=2
+    await awaitRequests(socket, 2);
+    socket.pushFrame(numericResponseEnvelope(2, encodeDbResponse({ kind: 'pong' })));
+    await expect(p2).resolves.toEqual({ kind: 'pong' });
+    await client.close();
+  });
+
+  // Old code let a throwing subscription handler escape the reader loop, the
+  // same way as the observer above: the push route of the read loop invoked
+  // the handler directly, so its rejection ended the reading and the pending
+  // request was never settled.
+  it('a throwing push handler does not end the reader', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 5000 });
+    let handlerCalled = 0;
+    client.subscriptions.register(1, () => {
+      handlerCalled += 1;
+      throw new Error('handler bug');
+    });
+
+    const res = encodeDbResponse({ kind: 'pong' });
+    const p1 = client.ping();
+    await awaitRequests(socket, 1);
+    socket.pushFrame(
+      numericPushEnvelope('event', 1, 0, { data: new Uint8Array([1, 2, 3]) }),
+    );
+    socket.pushFrame(numericResponseEnvelope(1, res));
+
+    await expect(p1).resolves.toEqual({ kind: 'pong' });
+    expect(handlerCalled).toBe(1);
+    client.subscriptions.unregister(1);
     await client.close();
   });
 });

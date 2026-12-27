@@ -23,7 +23,7 @@ pub(crate) use crate::client::session::mux::lifecycle::{
 pub(crate) use crate::client::session::mux::reader::{await_pending_response, reader_task};
 
 pub(crate) use binding::ChannelBinding;
-pub(crate) use dial::{dial_ipc, dial_tcp_plain, dial_tcp_tls, Dialed};
+pub(crate) use dial::{dial_ipc, dial_quic, dial_tcp_plain, dial_tcp_tls, Dialed};
 pub(crate) use dial_ws::{dial_ws_browser, dial_ws_native};
 pub use tls_trust::WssTrust;
 pub(crate) use tls_trust::{build_connector, parse_server_name};

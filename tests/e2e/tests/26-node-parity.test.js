@@ -83,6 +83,8 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     const receipt = await admin.txCommit(db, opened.tx_handle, { mode: 'strict' });
     assertEq(receipt.status, 'committed');
     assertEq(typeof receipt.tx_id, 'bigint');
+    assertEq(typeof opened.snapshot_version, 'bigint');
+    assertEq(typeof receipt.commit_version, 'bigint');
     const seen = await admin.waitForVisibility(db, 'main', receipt.commit_version, { mode: 'strict' });
     assertEq(seen.state, 'visible');
 
@@ -121,6 +123,17 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
       () => admin.fetchNext(open.cursor_id),
       (e) => e instanceof ShamirDbError && e.code === 'cursor_not_found'
     );
+  });
+
+  test('a subscription id outside u64 is refused by the native binding itself', async () => {
+    const { admin } = await fixture();
+    // `openSubscription` is inherited from the native class: no wrapper check runs.
+    for (const bad of [-1n, 1n << 64n]) {
+      await assertThrows(
+        async () => admin.openSubscription(bad),
+        (e) => /subId must be an unsigned 64-bit integer/.test(e.message)
+      );
+    }
   });
 
   test('subscription: named pushes, then unsubscribe', async () => {
@@ -492,9 +505,11 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     const plain = { host: m.host, port: m.ports.plain, ...TIMEOUTS };
     const ipc = { addr: m.ipcAddr, ...TIMEOUTS };
     const browser = { ...tcp, port: m.ports.browser, caPem: m.caPem };
+    const quic = { ...tcp, port: m.ports.quic };
     const transports = [
       ['connectKey', tcp, 'reconnect', tcp],
       ['connectKeyWs', ws, 'reconnectWs', ws],
+      ['connectKeyQuic', quic, 'reconnectQuic', quic],
       ['connectKeyPlain', plain, 'reconnectPlain', plain],
       ['connectKeyLocal', ipc, 'reconnectLocal', ipc],
       ['connectKeyWsBrowser', { ...browser, origin: m.browserOrigin }, 'reconnectWsBrowser', browser],

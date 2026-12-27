@@ -679,7 +679,7 @@ async fn snapshot_id_order_and_keyset_matrix() {
 async fn snapshot_vector_pessimistic_parity_of_ordered_scores() {
     for isolation in [IsolationLevel::Snapshot, IsolationLevel::Pessimistic] {
         for residual in [false, true] {
-            for mutation in ["insert", "update", "delete"] {
+            for mutation in ["insert", "update", "delete", "label"] {
                 let (repo, table, ids) = fixture("cosine").await;
                 let (mut tx, _guard) = repo.begin_tx(isolation).await.unwrap();
                 match mutation {
@@ -702,6 +702,19 @@ async fn snapshot_vector_pessimistic_parity_of_ordered_scores() {
                     "delete" => {
                         assert!(table.delete_tx(ids[1], Some(&mut tx)).await.unwrap());
                     }
+                    "label" => {
+                        // Only the label moves: the embedding and its residual
+                        // membership stay, so the transaction still sees its
+                        // own (unchanged) vector.
+                        assert!(table
+                            .update_tx(
+                                ids[1],
+                                &row(&table, 8, &[0.8, 0.6], true).await,
+                                Some(&mut tx),
+                            )
+                            .await
+                            .unwrap());
+                    }
                     _ => unreachable!(),
                 }
                 let expected: Vec<i64> = match (mutation, residual) {
@@ -711,6 +724,8 @@ async fn snapshot_vector_pessimistic_parity_of_ordered_scores() {
                     ("update", true) => vec![2, 3],
                     ("delete", false) => vec![0, 2, 3],
                     ("delete", true) => vec![2, 3],
+                    ("label", false) => vec![0, 8, 2],
+                    ("label", true) => vec![8, 2, 3],
                     _ => unreachable!(),
                 };
                 let q = query(&table, residual, 3).await;

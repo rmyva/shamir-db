@@ -1,5 +1,5 @@
 //! `shamir-numa` — NUMA-topology abstraction and per-node replicated
-//! read-mostly state for S.H.A.M.I.R.
+//! read-mostly state for ShamirDB
 //!
 //! # Why this crate exists
 //!
@@ -12,7 +12,7 @@
 //! (Hennessy & Patterson §5.2–5.3; Drepper, *What Every Programmer Should
 //! Know About Memory*, §5).
 //!
-//! S.H.A.M.I.R.'s hot read-mostly registries (index definitions, validator
+//! ShamirDB's hot read-mostly registries (index definitions, validator
 //! bindings, interner snapshots) already live in `ArcSwap` cells after the
 //! #292 / #304 campaign. This crate adds the NUMA dimension: a
 //! [`NodeReplicated<T>`] keeps **one `ArcSwap<T>` per NUMA node**, so a reader

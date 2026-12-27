@@ -15,7 +15,7 @@ Why
 How
     For every build tool T the script runs::
 
-        cargo tree --locked --workspace --all-features --target all \
+        cargo tree --locked --workspace --all-features --target <each of TARGETS> \
             -e normal,build,dev -i T --depth 1 --prefix none --format "{p}"
 
     ``-i`` inverts the graph, so the lines at depth 1 are the DIRECT
@@ -26,6 +26,15 @@ How
     ``wasmtime-internal-jit-debug``, ``openssl-sys``) is asserted with the
     same ``cargo tree -i``: the crate being PRESENT in the built graph is
     a failure, even though it may still sit in ``Cargo.lock`` unused.
+
+    Only the platforms we ship or support are asked about (owner decision
+    2026-12-27): ``quinn-proto`` needs ``ring`` for wasm32 alone, a target no
+    product build has.
+
+    Cargo resolves some target-specific build dependencies for the machine it
+    runs on, whatever ``--target`` says (``aws-lc-sys`` -> ``pkg-config`` shows
+    on Linux, not on Windows). An allowlist entry is therefore stale only when
+    ``--target all`` does not show it either.
 
 Exit codes: 0 clean, 1 policy violation (unknown dependent, stale
 allowlist entry, or a deny-listed crate in the graph), 2 tooling error
@@ -72,6 +81,16 @@ DENY_LIST = (
     "openssl-sys",
 )
 
+# The platforms we ship or support. A new one is added here and in
+# docs/native-code.md before its first release.
+TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+)
+
 TREE_TIMEOUT_SECONDS = 300
 
 # e.g.  aws-lc-sys v1.12.4 (*)   |  libz-sys v1.1.20
@@ -84,7 +103,9 @@ ABSENT_MARKERS = ("did not match any packages",)
 DEFAULT_RUNNER = subprocess.run  # replaced by tests
 
 
-def run_cargo_tree(package: str, runner=DEFAULT_RUNNER) -> tuple[int, str, str]:
+def run_cargo_tree(
+    package: str, runner=DEFAULT_RUNNER, targets: tuple[str, ...] = TARGETS
+) -> tuple[int, str, str]:
     """Run the inverted ``cargo tree`` query for ``package``.
 
     Returns ``(returncode, stdout, stderr)``; the single place where cargo
@@ -96,8 +117,7 @@ def run_cargo_tree(package: str, runner=DEFAULT_RUNNER) -> tuple[int, str, str]:
         "--locked",
         "--workspace",
         "--all-features",
-        "--target",
-        "all",
+        *(arg for target in targets for arg in ("--target", target)),
         "-e",
         "normal,build,dev",
         "-i",
@@ -138,14 +158,16 @@ def parse_packages(tree_text: str) -> set[str]:
     return names
 
 
-def query_graph(package: str, runner) -> tuple[int, set[str], str]:
+def query_graph(
+    package: str, runner, targets: tuple[str, ...] = TARGETS
+) -> tuple[int, set[str], str]:
     """Query ``package`` in the built graph; return (exit_code, names, error).
 
     ``names`` holds the queried package (when present) and its direct
     dependents; empty means the package is not in the graph.  exit_code 2
     is a cargo/tooling failure (the error string says why).
     """
-    rc, out, err = run_cargo_tree(package, runner)
+    rc, out, err = run_cargo_tree(package, runner, targets)
     if rc == 0:
         return 0, parse_packages(out), ""
     if any(marker in err for marker in ABSENT_MARKERS):
@@ -174,7 +196,14 @@ def main(argv: list[str] | None = None, *, runner=DEFAULT_RUNNER) -> int:
                 " (see docs/native-code.md; adding it needs an owner decision"
                 " + allowlist and doc entry in the same PR)" % (tool, name)
             )
-        for name in sorted(ALLOWLIST[tool] - dependents):
+        unseen = ALLOWLIST[tool] - dependents
+        if unseen:
+            code, anywhere, error = query_graph(tool, runner, ("all",))
+            if code == 2:
+                tooling_errors.append(error)
+                continue
+            unseen -= anywhere
+        for name in sorted(unseen):
             violations.append(
                 "stale allowlist entry: %r no longer depends on build tool %r"
                 " — remove it from the allowlist and docs/native-code.md" % (name, tool)

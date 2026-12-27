@@ -124,10 +124,11 @@ describe('endpointFromOptions', () => {
     });
   });
 
-  it('rejects tls.ca with the browser profile', () => {
-    expect(() =>
-      endpointFromOptions({ host: 'h', port: 1, tls: { ca: 'PEM' } }),
-    ).toThrow(/tls\.ca is only supported/);
+  it('keeps tls.ca on the browser profile', () => {
+    expect(endpointFromOptions({ host: 'h', port: 1, tls: { ca: 'PEM' } })).toMatchObject({
+      kind: 'ws-browser',
+      tls: { rejectUnauthorized: true, ca: 'PEM' },
+    });
   });
 
   it('rejects an unknown transport', () => {

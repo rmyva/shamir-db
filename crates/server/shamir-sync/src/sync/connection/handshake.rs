@@ -55,6 +55,7 @@ pub(super) fn audit_emit(
             TransportKind::Tcp => "tcp",
             TransportKind::WebSocket => "ws",
             TransportKind::Unix => "unix",
+            TransportKind::Quic => "quic",
         },
         user,
         format!("{:?}", subnet),

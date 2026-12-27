@@ -132,12 +132,32 @@ pub async fn v2_scram_exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let binding = Binding {
+        transport: TransportKind::Tcp,
+        mode: BindingMode::TlsExporter,
+        exporter,
+    };
+    v2_scram_exchange_bound(stream, username, password, binding, None).await
+}
+
+/// [`v2_scram_exchange`] for another channel binding; `origin` is the browser
+/// profile's `Origin`.
+pub async fn v2_scram_exchange_bound<S>(
+    stream: &mut S,
+    username: &str,
+    password: &[u8],
+    binding: Binding,
+    origin: Option<&str>,
+) -> HeldSession
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let client_nonce = [0x53; 32];
     let username = NormalizedUsername::from_raw(username).expect("username");
     let init = WireAuthInit {
         user: username.as_str().to_owned(),
         client_nonce: client_nonce.to_vec(),
-        binding_mode: BindingMode::TlsExporter.as_u8(),
+        binding_mode: binding.mode.as_u8(),
         version: 2,
     };
     let mut application_frames = 0usize;
@@ -182,9 +202,9 @@ where
         argon2_version: challenge.argon2_version,
     };
     let transport = ChallengeIdentityTransport {
-        transport_kind: TransportKind::Tcp,
-        binding_mode: BindingMode::TlsExporter,
-        tls_exporter_or_zeros: &exporter,
+        transport_kind: binding.transport,
+        binding_mode: binding.mode,
+        tls_exporter_or_zeros: &binding.exporter,
     };
     let challenge_input = build_challenge_identity_input(
         &server_pub_key,
@@ -206,9 +226,9 @@ where
         server_nonce: &server_nonce,
         salt: &salt,
         kdf_params,
-        transport_kind: TransportKind::Tcp,
-        binding_mode: BindingMode::TlsExporter,
-        tls_exporter_or_zeros: &exporter,
+        transport_kind: binding.transport,
+        binding_mode: binding.mode,
+        tls_exporter_or_zeros: &binding.exporter,
         supported_version: ProtocolVersion(2),
     })
     .expect("build v2 auth_message");
@@ -267,9 +287,9 @@ where
     );
     let identity_input = build_identity_input(
         &auth_ok_pub_key,
-        TransportKind::Tcp,
-        BindingMode::TlsExporter,
-        &exporter,
+        binding.transport,
+        binding.mode,
+        &binding.exporter,
         &auth_message,
         &session_id,
         auth_ok.expires_at_ns,
@@ -284,10 +304,10 @@ where
         ActivationClient::from_auth_message(&derived.client_key, auth_message.as_bytes())
             .expect("derive activation holder key");
     let profile = SessionBindingProfile::new(
-        listener_profile_name(TransportKind::Tcp).to_owned(),
-        TransportKind::Tcp,
-        BindingMode::TlsExporter,
-        exporter,
+        listener_profile_name(binding.transport).to_owned(),
+        binding.transport,
+        binding.mode,
+        binding.exporter,
     );
 
     let challenge_bytes = read_frame(stream).await.expect("read activation challenge");
@@ -302,7 +322,7 @@ where
         &challenge.challenge.challenge,
         &session_identity,
         SESSION_AUDIENCE,
-        None,
+        origin,
         &profile,
     );
     let confirm = ActivationConfirmFrame {
@@ -332,10 +352,5 @@ where
         application_frames, 7,
         "hello, challenge, proof, auth_ok, activation challenge, activation confirm, activation grant"
     );
-    let binding = Binding {
-        transport: TransportKind::Tcp,
-        mode: BindingMode::TlsExporter,
-        exporter,
-    };
     Activation::new(&derived.client_key, &auth_message, session_id, binding).grant(&grant_bytes)
 }

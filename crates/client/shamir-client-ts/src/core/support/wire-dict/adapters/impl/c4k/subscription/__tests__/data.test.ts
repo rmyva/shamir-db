@@ -66,7 +66,7 @@ describe('inner SubscriptionData union', () => {
     expect(record.key).toBe('k');
     expect(record.value).toBe(42);
     expect(record.valuePresent).toBe(true);
-    expect(record.commitVersion).toBe(7);
+    expect(record.commitVersion).toBe(7n);
     expect(encodeSubscriptionData(record)).toEqual(bytes);
   });
 
@@ -75,7 +75,7 @@ describe('inner SubscriptionData union', () => {
     if (absent.variant !== 'records') throw new Error('expected records');
     expect(absent.valuePresent).toBe(false);
     expect(absent.value).toBeUndefined();
-    expect(absent.commitVersion).toBe(3);
+    expect(absent.commitVersion).toBe(3n);
 
     const presentNil = decodeSubscriptionData(vectorBytes('subdata-live-records-present-nil'));
     if (presentNil.variant !== 'records') throw new Error('expected records');
@@ -92,7 +92,7 @@ describe('inner SubscriptionData union', () => {
     expect(keys.table).toBe('users');
     expect(keys.op).toBe('delete');
     expect(keys.key).toBe('k');
-    expect(keys.commitVersion).toBe(9);
+    expect(keys.commitVersion).toBe(9n);
     expect(keys).not.toHaveProperty('value');
     expect(encodeSubscriptionData(keys)).toEqual(bytes);
   });
@@ -100,23 +100,23 @@ describe('inner SubscriptionData union', () => {
   it('snapshot rows reuse 0/1 with version 0 (data_tests.rs)', () => {
     const snapshot = decodeSubscriptionData(vectorBytes('subdata-snapshot-records'));
     if (snapshot.variant !== 'records') throw new Error('expected records');
-    expect(snapshot.commitVersion).toBe(0);
+    expect(snapshot.commitVersion).toBe(0n);
     // The user value is the literal DVal tree shared with the write ops: a
     // document map is keyed by the canonical FieldId BIN key (`c4 01 01` for
     // field id 1), whose named form is the bigint field id.
     expect(snapshot.value).toEqual({ entries: [{ key: 1n, value: 'k' }] });
     const keysSnapshot = decodeSubscriptionData(vectorBytes('subdata-snapshot-keys'));
     if (keysSnapshot.variant !== 'keys') throw new Error('expected keys');
-    expect(keysSnapshot.commitVersion).toBe(0);
+    expect(keysSnapshot.commitVersion).toBe(0n);
   });
 
   it('live and snapshot Keys rows pass through the production receive path', () => {
     const live = receiveThroughHandle(vectorBytes('subdata-keys-delete'));
     expect(live?.variant).toBe('keys');
-    if (live?.variant === 'keys') expect(live.commitVersion).toBe(9);
+    if (live?.variant === 'keys') expect(live.commitVersion).toBe(9n);
     const snapshot = receiveThroughHandle(vectorBytes('subdata-snapshot-keys'));
     expect(snapshot?.variant).toBe('keys');
-    if (snapshot?.variant === 'keys') expect(snapshot.commitVersion).toBe(0);
+    if (snapshot?.variant === 'keys') expect(snapshot.commitVersion).toBe(0n);
   });
 
   it('reactive success decodes the bare BatchResponse (data_tests.rs)', () => {
@@ -212,7 +212,7 @@ describe('inner SubscriptionData union', () => {
     expect(keys.table).toBe('users');
     expect(keys.op).toBe('delete');
     expect(keys.key).toBe('k');
-    expect(keys.commitVersion).toBe(42);
+    expect(keys.commitVersion).toBe(42n);
     expect(encodeSubscriptionData(keys)).toEqual(bytes);
   });
 
@@ -242,7 +242,7 @@ describe('the table incarnation of a change', () => {
       op: 'delete' as const,
       key: 'k',
       valuePresent: false,
-      commitVersion: 3,
+      commitVersion: 3n,
       sourceOrdinal: 0,
     };
     const without = encodeSubscriptionData(bare);

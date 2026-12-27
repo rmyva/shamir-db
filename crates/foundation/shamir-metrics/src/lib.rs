@@ -1,5 +1,5 @@
 //! `shamir-metrics` — fixed-bucket atomic histogram with a torn-free seqlock
-//! snapshot for S.H.A.M.I.R. (design `docs/dev-artifacts/design/engine-metrics.md` §3).
+//! snapshot for ShamirDB (design `docs/dev-artifacts/design/engine-metrics.md` §3).
 //!
 //! Zero production dependencies beyond `std`: every engine layer can record
 //! into it without a cycle. The engine keeps state, the server polls

@@ -56,8 +56,12 @@ struct Prepared<'a> {
 fn key_admin_channel(session: &Session) -> KeyAdminChannel {
     match (session.transport_kind, session.binding_mode) {
         (TransportKind::Unix, _) => KeyAdminChannel::LocalIpc,
-        (TransportKind::WebSocket, BindingMode::TlsNoExport) => KeyAdminChannel::Browser,
-        (TransportKind::Tcp, _) | (TransportKind::WebSocket, _) => KeyAdminChannel::Native,
+        (TransportKind::WebSocket | TransportKind::Quic, BindingMode::TlsNoExport) => {
+            KeyAdminChannel::Browser
+        }
+        (TransportKind::Tcp | TransportKind::WebSocket | TransportKind::Quic, _) => {
+            KeyAdminChannel::Native
+        }
     }
 }
 

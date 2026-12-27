@@ -35,6 +35,7 @@ const EXPORTS: Record<string, Difference> = {
   SubscriptionHandle: { node: 'LiveSubscription', why: 'runLive and subscribe hand it out' },
   SubscriptionRouter: { node: 'ShamirClient.subscriptions', why: 'client.subscriptions is that router' },
   RestNonceReuseError: { why: 'the caller cannot supply a REST nonce' },
+  WebTransportUnavailableError: { why: 'only a browser runtime can lack WebTransport' },
   extractReceipts: pureFunction,
   decodeChangesSince: pureFunction,
   canonicalBatchOp: pureFunction,

@@ -10,6 +10,7 @@
 import type { ChannelBinding } from '../../../protocol/session/index.js';
 import {
   BINDING_MODE_TLS_NO_EXPORT,
+  TRANSPORT_KIND_QUIC,
   TRANSPORT_KIND_TCP,
   TRANSPORT_KIND_UNIX,
   TRANSPORT_KIND_WS,
@@ -41,6 +42,7 @@ export function authKeyChannelKind(binding: ChannelBinding | undefined): AuthKey
     case TRANSPORT_KIND_UNIX:
       return 'local-ipc';
     case TRANSPORT_KIND_WS:
+    case TRANSPORT_KIND_QUIC:
       return binding.bindingMode === BINDING_MODE_TLS_NO_EXPORT ? 'browser' : 'native';
     case TRANSPORT_KIND_TCP:
       return 'native';

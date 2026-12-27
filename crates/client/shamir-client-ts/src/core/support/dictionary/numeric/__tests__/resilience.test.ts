@@ -7,6 +7,7 @@ import { Query } from '../../../../builders/read/query.js';
 import { filter } from '../../../../builders/read/filter.js';
 import { NumericSession } from '../session.js';
 import { lowerForWire } from '../executor.js';
+import { ReplyNamer } from '../name-reply.js';
 import { cacheWith, execute, fakeServer, snapshot } from './fixtures.js';
 
 const OK = async () => ({ kind: 'batch', response: { results: {} } }) as Record<string, unknown>;
@@ -167,5 +168,24 @@ describe('a host transport with its own ShamirDbError class', () => {
       return OK();
     });
     expect([...(absent ?? [])]).toEqual(['age']);
+  });
+});
+
+describe('member names chosen by the server', () => {
+  type Transform = (repo: string, raw: unknown) => Promise<Record<string, unknown>>;
+
+  // `service` and `rule` rebuild server objects member by member; a plain
+  // assignment of `__proto__` would replace the prototype of the copy.
+  it('__proto__ stays an own member of a service payload and of a schema rule', async () => {
+    const namer = new ReplyNamer('app', cacheWith(['age']), async () => {}) as unknown as {
+      service: Transform;
+      rule: Transform;
+    };
+    for (const method of ['service', 'rule'] as const) {
+      const out = await namer[method]('main', JSON.parse('{"__proto__": {"polluted": true}}'));
+      expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+      expect(Object.keys(out)).toEqual(['__proto__']);
+      expect(out['polluted']).toBeUndefined();
+    }
   });
 });

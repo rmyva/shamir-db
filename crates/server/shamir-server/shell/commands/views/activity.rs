@@ -89,7 +89,7 @@ const MAX_DB_NAME_BYTES: usize = 255;
 const MAX_OP_KIND_BYTES: usize = 64;
 
 /// Exactly the transports `transport_label` in the server emits.
-const TRANSPORTS: [&str; 3] = ["tcp", "ws", "ipc"];
+const TRANSPORTS: [&str; 4] = ["tcp", "ws", "ipc", "quic"];
 
 /// R5 step 4 activity commands.
 #[derive(Debug, Clone)]

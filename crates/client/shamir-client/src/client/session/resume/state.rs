@@ -114,6 +114,13 @@ impl Client {
         self.handed_over(next)
     }
 
+    /// [`Self::reconnect`] over QUIC; see
+    /// [`ReconnectState::reconnect_quic`].
+    pub async fn reconnect_quic(&self, opts: ReconnectOptions) -> Result<Self, ClientError> {
+        let next = self.snapshot_state().reconnect_quic(opts).await;
+        self.handed_over(next)
+    }
+
     /// [`Self::reconnect`] over the native WebSocket listener.
     pub async fn reconnect_ws(&self, opts: ReconnectOptions) -> Result<Self, ClientError> {
         let next = self.snapshot_state().reconnect_ws(opts).await;

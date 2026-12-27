@@ -24,7 +24,7 @@ and an entry in this document must land in the same PR.
 ## Gate allowlist — direct dependents of each build tool
 
 The gate runs `cargo tree -i <tool>` over the whole workspace (all
-features, all targets, normal + build + dev edges) and compares the direct
+features, the platforms below, normal + build + dev edges) and compares the direct
 dependents with this list in both directions: an unknown dependent and a
 stale entry both fail.
 
@@ -35,14 +35,24 @@ stale entry both fail.
 | `pkg-config` | `aws-lc-sys` |
 | `bindgen` | `libproc` |
 
-The graph is an inventory over every feature and target, not a statement
+Platforms asked about: `x86_64` and `aarch64` Linux (gnu), `x86_64` Windows
+(msvc), `x86_64` and `aarch64` macOS, the ones we ship or support. A new
+platform is added to `TARGETS` in the gate before its first release. Crates
+needed only elsewhere do not count: `quinn-proto` (QUIC) needs `ring` for
+`wasm32` alone, and no product build has that target.
+
+Cargo resolves some target-specific build dependencies for the machine it runs
+on: `aws-lc-sys` depends on `pkg-config` on Linux and not on Windows. So the
+gate calls an entry stale only when no platform at all shows it.
+
+The graph is an inventory over every feature and supported platform, not a statement
 of what one product build compiles. Entries that appear in it without
 compiling C in a product build: `generator` (loom only), `blake3` (its
 `cc` build-dependency is inactive under the `pure` feature), `libproc`
 (macOS only, no C is compiled), `cmake` (only a helper of `aws-lc-sys`).
 
 Hard deny list — these must never be in the built graph, even though some
-remain in `Cargo.lock` as unused entries: `ring`, `libmimalloc-sys`,
+remain in `Cargo.lock` as unused entries for the platforms above: `ring`, `libmimalloc-sys`,
 `zstd-sys`, `wasmtime-internal-jit-debug`, `openssl-sys`. Presence in the
 `cargo tree` graph, not in the lockfile, is what fails.
 

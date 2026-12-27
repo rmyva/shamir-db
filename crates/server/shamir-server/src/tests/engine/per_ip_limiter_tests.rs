@@ -115,3 +115,29 @@ fn per_ip_refusals_are_counted_apart_from_global_ones() {
     assert_eq!(global.rejected_per_ip_total(), 2);
     assert_eq!(global.rejected_total(), 0);
 }
+
+#[test]
+fn addresses_of_one_ipv6_64_share_a_count() {
+    let l = PerIpLimiter::new(1);
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let first = l.try_acquire(ip("2001:db8:1:2::1")).expect("first");
+    assert!(l
+        .try_acquire(ip("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+        .is_none());
+    assert_eq!(l.active(ip("2001:db8:1:2::9")), 1);
+    let _next_net = l.try_acquire(ip("2001:db8:1:3::1")).expect("another /64");
+    drop(first);
+    let _again = l.try_acquire(ip("2001:db8:1:2::2")).expect("released");
+}
+
+#[test]
+fn an_ipv4_mapped_address_is_the_ipv4_host() {
+    let l = PerIpLimiter::new(1);
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let mapped = l.try_acquire(ip("::ffff:192.0.2.1")).expect("mapped");
+    assert!(l.try_acquire(ip("192.0.2.1")).is_none());
+    // IPv4 hosts are counted one by one, not by subnet.
+    let _other = l.try_acquire(ip("::ffff:192.0.2.2")).expect("another host");
+    drop(mapped);
+    assert_eq!(l.active(ip("192.0.2.1")), 0);
+}

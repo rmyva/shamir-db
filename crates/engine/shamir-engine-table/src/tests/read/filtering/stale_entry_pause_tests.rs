@@ -507,6 +507,11 @@ async fn a_text_hit_is_checked_against_the_row() {
     overwrite(&fx, id, 1, "one", "two years alone").await;
     let result = read(&fx.table, &query).await;
     assert!(result.records.is_empty(), "{:?}", result.records);
+    // A deleted row is the same refusal: the stale posting must not resurrect
+    // the row.
+    remove(&fx, id).await;
+    let result = read(&fx.table, &query).await;
+    assert!(result.records.is_empty(), "{:?}", result.records);
 }
 
 // ─── min/max: sorted index walk, then the read of the named row ──────────────

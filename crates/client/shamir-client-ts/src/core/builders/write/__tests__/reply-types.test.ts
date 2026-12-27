@@ -6,8 +6,16 @@
 import { describe, it, expect } from 'vitest';
 import type {
   DdlOpStatus as NodeDdlOpStatus,
+  PushData as NodePushData,
   TransactionInfo as NodeTransactionInfo,
+  TxOpened as NodeTxOpened,
+  VisibilityState as NodeVisibilityState,
 } from '../../../../../../shamir-client-node/js/wrapper.js';
+import type { TxOpened } from '../../../client/api/internals.js';
+import type {
+  SubscriptionKeyRecord,
+  SubscriptionRecord,
+} from '../../../support/wire-dict/adapters/impl/c4k/subscription/data.js';
 import { numericResponseEnvelope } from '../../../support/wire-dict/__tests__/numeric-envelope.js';
 import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import { openFakeSessionClient, waitFor } from '../../../../__tests__/connection/session-wire/session-peer.js';
@@ -33,7 +41,14 @@ const DECLARED: [
   Same<DdlOpStatus, NodeDdlOpStatus>,
   Same<NodeTransactionInfo['tx_id'], bigint>,
   Same<Required<NodeTransactionInfo>['abort_code'], number>,
-] = [true, true, true, true, true, true, true, true, true];
+  Same<Required<TransactionInfo>['snapshot_version' | 'commit_version'], bigint>,
+  Same<Required<NodeTransactionInfo>['snapshot_version' | 'commit_version'], bigint>,
+  Same<TxOpened['snapshot_version'], bigint>,
+  Same<NodeTxOpened['snapshot_version'], bigint>,
+  Same<(SubscriptionRecord | SubscriptionKeyRecord)['commitVersion'], bigint>,
+  Same<Extract<NodePushData, { variant: 'records' | 'keys' }>['commitVersion'], bigint>,
+  Same<Extract<NodeVisibilityState, { state: 'pending' }>['visible_through' | 'blocking_version'], bigint>,
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
 
 const OP_ID = '8DfbjXLth7APvt3qQPgtf';
 const ABOVE_SAFE = 9007199254740993n;

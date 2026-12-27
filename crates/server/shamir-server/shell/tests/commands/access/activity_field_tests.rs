@@ -97,7 +97,7 @@ fn hostile_values_render_the_placeholder() {
         let request = project_request(&request_row("admin", db, "write")).expect("projects");
         assert_eq!(request["db"], INVALID, "hostile request db");
     }
-    for transport in ["quic", "Tcp", escape, "", TOKEN_SHAPE] {
+    for transport in ["udp", "Tcp", escape, "", TOKEN_SHAPE] {
         let session = project_session(&session_row("admin", transport)).expect("projects");
         assert_eq!(session["transport"], INVALID, "undocumented transport");
     }

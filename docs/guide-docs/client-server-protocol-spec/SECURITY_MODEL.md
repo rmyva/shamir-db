@@ -111,6 +111,13 @@ before user lookup or Argon2id and closed before any application bytes.
 
 ---
 
+**QUIC and WebTransport.** A `kind: quic` listener gives the same guarantees as
+TCP+TLS (`tls_exporter`) or browser WSS (`tls_no_export`), see
+[TRANSPORT_QUIC.md](TRANSPORT_QUIC.md). Only QUIC v1 and no 0-RTT are served; an
+address is validated (Retry) before it takes a connection slot. Before login a
+peer can have at most 64 KiB wait unread. Connection slots are counted per host
+(IPv6: `/64`).
+
 ## 3. Compromise Recovery (overview)
 
 Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.

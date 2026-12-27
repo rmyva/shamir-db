@@ -8,6 +8,7 @@
 
 import type { ChannelBinding } from './binding.js';
 import type { Socket } from '../../support/platform.js';
+import type { WebTransportOptions } from '../../types/connection.js';
 
 /**
  * TLS trust options. Trust is `rejectUnauthorized` (default true) plus `ca`
@@ -21,11 +22,13 @@ export interface SessionTlsOptions {
 
 export type SessionEndpoint =
   | { kind: 'ws-browser'; url: string; origin: string; tls?: SessionTlsOptions }
+  | ({ kind: 'webtransport'; url: string; origin: string } & WebTransportOptions)
   | { kind: 'ws-native'; url: string; tls?: SessionTlsOptions }
   | { kind: 'tcp'; host: string; port: number; tls?: SessionTlsOptions }
   | { kind: 'tcp-plain'; host: string; port: number }
   | { kind: 'ipc'; addr: string };
 
+export type WebTransportSessionEndpoint = Extract<SessionEndpoint, { kind: 'webtransport' }>;
 export type TcpSessionEndpoint = Extract<SessionEndpoint, { kind: 'tcp' }>;
 export type TcpPlainSessionEndpoint = Extract<SessionEndpoint, { kind: 'tcp-plain' }>;
 export type WsNativeSessionEndpoint = Extract<SessionEndpoint, { kind: 'ws-native' }>;

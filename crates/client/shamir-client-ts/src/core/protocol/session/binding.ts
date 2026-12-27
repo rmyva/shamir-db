@@ -11,11 +11,12 @@ import {
   BINDING_MODE_TLS_EXPORTER,
   BINDING_MODE_NONE,
   TRANSPORT_KIND_TCP,
+  TRANSPORT_KIND_QUIC,
 } from '../scram.js';
 
 /** Channel-binding description handed to the handshake step (design 2.2). */
 export interface ChannelBinding {
-  transportKind: 0x01 | 0x02 | 0x03;
+  transportKind: 0x01 | 0x02 | 0x03 | 0x04;
   bindingMode: 0x00 | 0x01 | 0x02;
   /** 32-byte TLS exporter, or 32 zero bytes when the transport has none. */
   exporter: Uint8Array;
@@ -36,6 +37,19 @@ function zeroExporter(): Uint8Array {
 export function browserWsBinding(): ChannelBinding {
   return {
     transportKind: TRANSPORT_KIND_WS,
+    bindingMode: BINDING_MODE_TLS_NO_EXPORT,
+    exporter: zeroExporter(),
+  };
+}
+
+/**
+ * Binding for the browser profile of a QUIC listener (WebTransport): a browser
+ * exposes no TLS exporter, so `BINDING_MODE_TLS_NO_EXPORT` and 32 zero bytes.
+ * Returns a FRESH object with a fresh exporter array on every call.
+ */
+export function webTransportBinding(): ChannelBinding {
+  return {
+    transportKind: TRANSPORT_KIND_QUIC,
     bindingMode: BINDING_MODE_TLS_NO_EXPORT,
     exporter: zeroExporter(),
   };

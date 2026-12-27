@@ -52,6 +52,20 @@ describe('TlsFrameSocket', () => {
     expect(messages.map((m) => Array.from(m))).toEqual([Array.from(a), Array.from(b)]);
   });
 
+  // The ceiling is exclusive: a frame of exactly MAX_FRAME_SIZE_DEFAULT is
+  // accepted, so the head alone must not destroy the socket and the body
+  // must still be awaited. A minimal body chunk proves the wait; no message
+  // is delivered until the whole body arrives.
+  it('accepts a declared length of exactly MAX_FRAME_SIZE_DEFAULT', () => {
+    const { fake, messages, closes } = setup();
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(MAX_FRAME_SIZE_DEFAULT, 0);
+    fake.emit('data', Buffer.concat([head, Buffer.from([1])]));
+    expect(fake.destroy).not.toHaveBeenCalled();
+    expect(closes.length).toBe(0);
+    expect(messages.length).toBe(0);
+  });
+
   it('destroys the socket when the declared length exceeds the ceiling', () => {
     const { fake, messages, closes } = setup();
     const head = Buffer.alloc(4);
@@ -83,5 +97,25 @@ describe('TlsFrameSocket', () => {
     fake.emit('error', new Error('boom'));
     fake.emit('close');
     expect(closes.length).toBe(1);
+  });
+});
+
+
+describe('TlsFrameSocket, a frame cut into single bytes', () => {
+  // Old code joined the whole chunk list again for every byte: quadratic.
+  // Per frame the split prefix and the body are joined once each (two
+  // concats), never re-joined on every later chunk.
+  it('joins a number of chunks linear in the bytes received', () => {
+    const { fake, messages } = setup();
+    const whole = frame(new Uint8Array(2000).fill(7));
+    const concat = vi.spyOn(Buffer, 'concat');
+    for (let i = 0; i < whole.length; i += 1) fake.emit('data', whole.subarray(i, i + 1));
+    const joined = concat.mock.calls.reduce((sum, call) => sum + call[0].length, 0);
+    const calls = concat.mock.calls.length;
+    concat.mockRestore();
+    expect(messages).toHaveLength(1);
+    expect(Array.from(messages[0]!)).toEqual(Array.from(whole));
+    expect(calls).toBeLessThanOrEqual(2);
+    expect(joined).toBeLessThanOrEqual(2 * whole.length);
   });
 });

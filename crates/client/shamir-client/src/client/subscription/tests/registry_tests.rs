@@ -1,10 +1,19 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_collections::TFxSet;
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use tokio::sync::{mpsc, oneshot};
+use tracing::subscriber::Subscriber;
+use tracing::{
+    span::{Attributes, Record},
+    Event, Id, Level, Metadata,
+};
 
-use crate::client::subscription::{SubscriptionHandle, EARLY_BUFFER_CAP, EARLY_BUFFER_TOTAL_CAP};
+use crate::client::subscription::{
+    logs_drop, SubscriptionHandle, CLOSED_MARKS_CAP, EARLY_BUFFER_BYTES_CAP, EARLY_BUFFER_CAP,
+    EARLY_BUFFER_TOTAL_CAP,
+};
 use crate::client::transport::{HookPoint, Lifecycle};
 use crate::error::CloseCause;
 
@@ -313,4 +322,166 @@ async fn route_registration_shutdown_stress_terminates_current_handles_once() {
         assert_eq!(handle.termination(), Some(CloseCause::PeerEof));
     }
     assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn renewed_closed_mark_survives_eviction_of_its_old_slot() {
+    let state = Lifecycle::new();
+    for id in 1..=1023u64 {
+        drop(register(&state, id));
+    }
+    // The re-close of 1 lands in the empty slot 1023; the next close
+    // displaces 1's STALE mark in slot 0 and must not touch the fresh entry.
+    drop(register(&state, 1));
+    drop(register(&state, 1024));
+    assert!(state.subs.contains(&1), "fresh closed entry must survive");
+    state.subs.route(sized(1, 4096));
+    assert_eq!(state.subs.early_total(), 0, "closed id consumed an event");
+    assert_eq!(state.subs.early_bytes(), 0, "closed id consumed bytes");
+
+    // Closes slot 1, whose displaced mark names the true oldest id 2.
+    drop(register(&state, 1025));
+    assert!(!state.subs.contains(&2), "the oldest mark must be evicted");
+    assert!(
+        state.subs.contains(&1),
+        "the fresh entry must not be evicted"
+    );
+
+    // The budget of early events still works for a genuinely fresh id.
+    state.subs.route(envelope(2048, 1));
+    assert_eq!(state.subs.early_total(), 1);
+    let mut fresh = register(&state, 2048);
+    assert_eq!(fresh.next().await.expect("early event").seq, 1);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn a_real_u64_max_id_is_evicted_like_any_other() {
+    let state = Lifecycle::new();
+    drop(register(&state, u64::MAX));
+    // Slot 1 displaces the empty-slot value `u64::MAX`; that must not evict
+    // the real id `u64::MAX` whose mark sits in slot 0.
+    drop(register(&state, 1));
+    assert!(state.subs.contains(&u64::MAX));
+    for id in 2..=1023u64 {
+        drop(register(&state, id));
+    }
+    // The ring wraps to slot 0 and evicts the id `u64::MAX` normally.
+    drop(register(&state, 1024));
+    assert!(!state.subs.contains(&u64::MAX));
+    assert!(state.subs.contains(&1024));
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+fn sized(id: u64, bytes: usize) -> PushEnvelope {
+    PushEnvelope {
+        data: Some(vec![0; bytes]),
+        ..envelope(id, 0)
+    }
+}
+
+// Old code: a dropped handle left no entry, so its late events filled the
+// early budget for the rest of the connection.
+#[tokio::test]
+async fn late_events_of_dropped_handles_do_not_use_the_early_budget() {
+    let state = Lifecycle::new();
+    for id in 1..=4u64 {
+        drop(register(&state, id));
+        for seq in 0..EARLY_BUFFER_CAP as u64 {
+            state.subs.route(envelope(id, seq));
+        }
+    }
+    assert_eq!(state.subs.early_total(), 0);
+    state.subs.route(envelope(50, 7));
+    let mut handle = register(&state, 50);
+    assert_eq!(handle.next().await.expect("early event").seq, 7);
+
+    // A new registration of a closed number replaces the mark.
+    let mut again = register(&state, 1);
+    state.subs.route(envelope(1, 9));
+    assert_eq!(again.next().await.expect("live event").seq, 9);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn closed_marks_are_bounded_and_the_oldest_goes_first() {
+    let state = Lifecycle::new();
+    for id in 0..=CLOSED_MARKS_CAP as u64 {
+        drop(register(&state, id));
+    }
+    assert_eq!(state.subs.marks_held(), CLOSED_MARKS_CAP);
+    assert!(!state.subs.contains(&0));
+    assert!(state.subs.contains(&1));
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+// Old code bounded only the number of events, not their bytes.
+#[tokio::test]
+async fn the_early_budget_counts_bytes() {
+    let state = Lifecycle::new();
+    let half = EARLY_BUFFER_BYTES_CAP / 2;
+    state.subs.route(sized(1, half));
+    state.subs.route(sized(2, half));
+    assert_eq!(state.subs.early_bytes(), EARLY_BUFFER_BYTES_CAP);
+    state.subs.route(sized(3, 1));
+    assert!(!state.subs.contains(&3));
+    assert_eq!(state.subs.early_total(), 2);
+    drop(register(&state, 1));
+    assert_eq!(state.subs.early_bytes(), half);
+    state.subs.route(sized(3, 1));
+    assert!(state.subs.contains(&3));
+    state.shutdown(CloseCause::PeerEof);
+    assert_eq!(state.subs.early_bytes(), 0);
+}
+
+#[test]
+fn dropped_pushes_are_logged_ever_more_rarely() {
+    let logged: Vec<usize> = (1..=20).filter(|n| logs_drop(*n)).collect();
+    assert_eq!(logged, [1, 2, 4, 8, 16]);
+}
+
+/// #2589 report point 5: old code wrote a `warn!` line for EVERY push a slow
+/// reader lost; now the 1st, 2nd, 4th, 8th, 16th dropped push is logged and
+/// the rest are silent.
+#[test]
+fn a_full_channel_is_logged_ever_more_rarely() {
+    struct CountWarn(Arc<AtomicUsize>);
+    impl Subscriber for CountWarn {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            meta.level() <= &Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if event.metadata().level() == &Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let state = Lifecycle::new();
+    // Capacity 1, prefilled: every `try_send` of the live route is a lost push.
+    let (sender, _rx) = mpsc::channel(1);
+    sender.try_send(envelope(1, 999)).expect("prefill");
+    let (term_tx, _term_rx) = oneshot::channel();
+    state
+        .subs
+        .register(1, sender, term_tx)
+        .expect("open registration");
+    let warns = Arc::new(AtomicUsize::new(0));
+    tracing::subscriber::with_default(CountWarn(Arc::clone(&warns)), || {
+        for seq in 0..20u64 {
+            state.subs.route(envelope(1, seq));
+        }
+    });
+    assert_eq!(warns.load(Ordering::SeqCst), 5);
 }

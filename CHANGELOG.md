@@ -16,6 +16,75 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Clients: closed subscriptions, early events, server text
+- Events arriving for a closed subscription were held until the connection
+  ended and used up the room for early events, so later subscriptions lost
+  their first events. All clients now discard them. The room for early events
+  is also limited to 32 MiB of data, and the TypeScript client no longer
+  writes a console line for each dropped event; the Rust and Node clients log
+  a slow consumer's drops ever more rarely. In the Rust and Node clients, a
+  reused subscription id no longer lets late events consume the early budget
+  on old mark expiry.
+- Breaking: an envelope error with a code the client does not know now leaves a
+  write's outcome unknown (it used to mean "not applied"). Only
+  `session_expired`, `session_invalidated` and `rate_limited` mean that.
+- The server's error word in client error messages is cut to 64 characters of
+  letters, digits, `_`, `-` and `.`.
+- A TCP frame arriving in very small pieces no longer costs the TypeScript
+  client time quadratic in their number.
+- A synchronous exception from `onUnroutedFrame` or a subscription push
+  handler no longer stops the TypeScript client from reading subsequent
+  replies; before, it ended the read loop and could end the Node process.
+- In the TypeScript client, replacing a subscription id's handle no longer
+  tears down the handle that now owns the route: a detached handle whose
+  id was already taken over finishes its own stream only, and the
+  replacement keeps receiving events (#2588).
+
+### TypeScript client: certificate check and WebSocket limits
+- Breaking (Node): on the default transport `ws-browser`,
+  `tls: { rejectUnauthorized: false }` is now refused unless the host is
+  loopback. That profile is not bound to the TLS channel, so with the check off
+  the server pin alone did not protect the session. Pass the CA certificate in
+  `tls.ca` (now accepted on `ws-browser` in Node), or use `transport: 'tcp'` or
+  `'ws-native'`.
+- A WebSocket peer could make the client hold far more memory than the 16 MiB
+  frame limit allows. Now a larger frame and too many unread frames (little
+  before login) end the connection, a framing error closes the socket, and Node
+  no longer offers compression. In a browser a message is checked only after the
+  browser has received it whole.
+
+### QUIC
+- A QUIC listener whose endpoint stopped is bound again by itself, with an
+  error line and `shamir_listener_failures_total`; after three failures in a
+  row `/readyz` answers 503. Before, QUIC stayed off until a restart.
+- Before login a QUIC connection holds at most 64 KiB of unread bytes (2 MiB
+  after it), and one `auth_init_timeout_ms` covers everything up to the first
+  frame. Only QUIC v1 is served.
+- The per-address connection limit (every transport) counts an IPv6 `/64` as
+  one host and `::ffff:a.b.c.d` as its IPv4 address. Breaking: clients in one
+  `/64` now share `max_active_connections_per_ip`.
+- New: a `kind: quic` listener (UDP) serves the same login, messages and limits
+  as TCP+TLS over one QUIC stream. `profile: tls_exporter` is for native
+  clients; `profile: tls_no_export` serves browsers over WebTransport at
+  `/shamir/v1/browser`, with the same required `Origin` allowlist as the browser
+  WebSocket. No 0-RTT, no address migration, no fallback to TCP. Every new
+  connection costs one extra round trip (the server validates the address).
+- New, Rust client: `connect_quic`, `connect_key_quic` and `reconnect_quic`.
+  The shell takes `transport: quic` in a profile.
+- New, Node package `shamir-client`: `connectQuic`, `connectKeyQuic` and
+  `reconnectQuic` (also on an exported `ReconnectState`), with the options and
+  errors of the TCP calls. A blocked UDP path ends in `ConnectTimeoutError`.
+- New, TypeScript client: `transport: 'webtransport'` for password login, key
+  login and reconnect, with optional `webTransport.serverCertificateHashes` and
+  `webTransport.implementation`. Where the runtime has no `WebTransport` (Node),
+  the call rejects with `WebTransportUnavailableError`.
+- Breaking (TypeScript types only): `SessionTransport` has the new value
+  `'webtransport'`, so a `switch` over all its values needs the case.
+- Breaking: `TransportKind` in `shamir-connect` and `ListenerKind` in the server
+  have a new variant.
+- The text of the client's connect timeout now says that the server did not
+  answer.
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
@@ -650,6 +719,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   without a word. Compare with `7n`, and convert `tx_id` before
   `JSON.stringify`. A reply with an `abort_code` above
   `Number.MAX_SAFE_INTEGER` is refused as malformed.
+- Breaking: in the same way `snapshot_version` and `commit_version` are a
+  `bigint` in every reply of both clients, also when small: opened and committed
+  transactions, the transaction of a batch or an error, receipts, and the
+  `commitVersion` of a subscription push. Before, a small value came as a
+  `number` from the Node client and in places from the TypeScript client, and the
+  declared type was `number | bigint`. Compare with `9n`, not `9`.
+- Breaking (Node client): `visible_through` and `blocking_version` of a pending
+  visibility are always a `bigint`, as in the TypeScript client; a small value
+  came as a `number` before.
 
 ### Documentation site
 - New: the sources of a documentation site (`website/`), built from
@@ -703,9 +781,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `state.kind` never matched. A failed operation carries `fault`, not `detail`.
   No run-time change.
 - Fixed: integers of replies declared as `number` can be `bigint`: query
-  statistics, pagination counters, `estimated_rows`, `execution_time_us`, and
-  the `tx_id` and `abort_code` of a transaction (these two are a `bigint` also
-  when small). `abort_code` was declared a `string`.
+  statistics, pagination counters, `estimated_rows` and `execution_time_us`.
+  `abort_code` was declared a `string`; the form of the integers of a
+  transaction is described above.
 - Fixed: `batch.execute(client, db)` and `ApplicationMigrationClient` did not
   type-check with the client of the Node package. `execute` now returns the
   reply type of the client it is given.

@@ -39,6 +39,23 @@ enum DemuxResult {
     Push(PushEnvelope),
 }
 
+/// The envelope code as it may reach a log or a terminal: the server's text,
+/// cut to a code's length and alphabet.
+fn printable_code(raw: &str) -> String {
+    raw.chars()
+        .take(MAX_CODE_CHARS)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+const MAX_CODE_CHARS: usize = 64;
+
 /// Container nesting a post-auth frame may carry: `[role, rid, bin]` is 1 deep and a
 /// push `[3, {..}]` 2 deep; anything deeper is hostile.
 const MAX_FRAME_DEPTH: usize = 8;
@@ -222,7 +239,7 @@ pub(crate) async fn reader_task<R>(
             DemuxResult::Response { rid, payload } => (rid, Ok(payload)),
             DemuxResult::Error { rid, error } => {
                 let refusal = ClientError::Server {
-                    code: error,
+                    code: printable_code(&error),
                     outcome: LostOutcome::Unknown,
                 };
                 (rid, Err(refusal))

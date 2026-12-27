@@ -31,6 +31,7 @@ impl Source<'_> {
 enum Dial {
     Tls(core::ReconnectOptions),
     Ws(core::ReconnectOptions),
+    Quic(core::ReconnectOptions),
     Plain(core::ReconnectOptions),
     WsBrowser(core::ReconnectOptions, core::WssTrust),
     Local(core::ReconnectLocalOptions),
@@ -39,7 +40,9 @@ enum Dial {
 impl Dial {
     fn set_addr(&mut self, addr: std::net::SocketAddr) {
         match self {
-            Dial::Tls(o) | Dial::Ws(o) | Dial::Plain(o) | Dial::WsBrowser(o, _) => o.addr = addr,
+            Dial::Tls(o) | Dial::Ws(o) | Dial::Quic(o) | Dial::Plain(o) | Dial::WsBrowser(o, _) => {
+                o.addr = addr
+            }
             Dial::Local(_) => {}
         }
     }
@@ -69,6 +72,7 @@ macro_rules! attempt {
             match dial {
                 Dial::Tls(opts) => $target.reconnect(opts).await,
                 Dial::Ws(opts) => $target.reconnect_ws(opts).await,
+                Dial::Quic(opts) => $target.reconnect_quic(opts).await,
                 Dial::Plain(opts) => $target.reconnect_plain(opts).await,
                 Dial::WsBrowser(opts, trust) => $target.reconnect_ws_browser(opts, trust).await,
                 Dial::Local(opts) => $target.reconnect_local(opts).await,
@@ -149,6 +153,16 @@ pub(crate) fn reconnect_ws<'env>(
     opts: ReconnectOptions,
 ) -> Result<PromiseRaw<'env, ShamirClient>> {
     let plan = to_host(&source, opts, Dial::Ws)?;
+    spawn(env, source, plan)
+}
+
+/// `reconnectQuic` of a client or state.
+pub(crate) fn reconnect_quic<'env>(
+    env: &'env Env,
+    source: Source<'_>,
+    opts: ReconnectOptions,
+) -> Result<PromiseRaw<'env, ShamirClient>> {
+    let plan = to_host(&source, opts, Dial::Quic)?;
     spawn(env, source, plan)
 }
 

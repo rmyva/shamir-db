@@ -4,7 +4,15 @@ import { describe, expect, it } from 'vitest';
 import { decodeDbReply } from '../../support/wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import { encodeDbResponse } from '../../support/wire-dict/root/response.js';
 
-interface Row { name: string; tx_id: string; abort_code: string | null }
+interface Row {
+  name: string;
+  tx_id: string;
+  abort_code: string | null;
+  snapshot_version: string | null;
+  commit_version: string | null;
+}
+
+const version = (value: string | null) => (value === null ? undefined : BigInt(value));
 
 /** The table the Node client is tested against too. */
 const INTEGERS = JSON.parse(readFileSync(new URL(
@@ -17,6 +25,8 @@ const aborted = (row: Row) => ({
   status: 'aborted',
   materialized: false,
   ...(row.abort_code === null ? {} : { abort_code: BigInt(row.abort_code) }),
+  ...(row.snapshot_version === null ? {} : { snapshot_version: BigInt(row.snapshot_version) }),
+  ...(row.commit_version === null ? {} : { commit_version: BigInt(row.commit_version) }),
 });
 
 /** The replies that carry a transaction, each with the place it is read from. */
@@ -36,9 +46,21 @@ describe.each(REPLIES)('integers of a transaction in a %s reply', (_kind, reply,
     const transaction = pick(decoded(reply(row))) as Record<string, unknown>;
     expect(transaction['tx_id']).toBe(BigInt(row.tx_id));
     expect(transaction['abort_code']).toBe(row.abort_code === null ? undefined : Number(row.abort_code));
+    expect(transaction['snapshot_version']).toBe(version(row.snapshot_version));
+    expect(transaction['commit_version']).toBe(version(row.commit_version));
   });
 
   it.each(INTEGERS.refused)('refuses $name', (row) => {
     expect(() => decoded(reply(row))).toThrow('abort_code');
+  });
+});
+
+describe('the version of an opened transaction', () => {
+  it.each(INTEGERS.accepted.filter((row) => row.snapshot_version !== null))('$name', (row) => {
+    const reply = decoded({
+      kind: 'tx_opened', tx_handle: 5n,
+      snapshot_version: BigInt(row.snapshot_version!), isolation: 'snapshot',
+    });
+    expect(reply['snapshot_version']).toBe(BigInt(row.snapshot_version!));
   });
 });

@@ -312,9 +312,9 @@ export interface TransactionInfo {
   abort_code?: number;
   /** Published commit error; status remains committed, never retry the writes. */
   error?: string;
-  /** Lossless wire dual: small integers decode as safe numbers; SDK normalizes to bigint. */
-  snapshot_version?: number | bigint;
-  commit_version?: number | bigint;
+  /** Positions over the whole u64 range: a `bigint`, also when small. */
+  snapshot_version?: bigint;
+  commit_version?: bigint;
   materialized: boolean;
   /** Required when committed; absent when aborted. Never defaults to visible. */
   visibility?: VisibilityState;

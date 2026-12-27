@@ -704,6 +704,7 @@ impl ServerLauncher {
             bound_ipc_paths,
             rest_addr,
             listener_tasks,
+            listener_health,
         } = match spawned {
             Ok(listeners) => listeners,
             Err((error, connections_settled, listeners_settled)) => {
@@ -795,6 +796,7 @@ impl ServerLauncher {
                     .upgrade()
                     .map_or_else(Default::default, |handler| handler.activity_counts())
             }));
+            state.set_listener_health(listener_health);
             bind_load_source(&state, conn_limiter, &session_store, &derivation_gate);
             // Record what the data-path bound to — `/info` surfaces this.
             state.set_bound_addrs(bound_addrs.iter().filter_map(|a| *a).collect());

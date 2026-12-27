@@ -483,8 +483,8 @@ describe('Batch — response type smoke', () => {
         tx_id: 7n,
         status: 'committed',
         visibility: { state: 'visible' },
-        snapshot_version: 5,
-        commit_version: 6,
+        snapshot_version: 5n,
+        commit_version: 6n,
         materialized: true,
       },
     };

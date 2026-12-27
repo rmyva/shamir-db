@@ -13,7 +13,7 @@ import { isRepeatable, refusedRequest } from '../../../client/api/repeatable.js'
 import type { TxOpened } from '../../../client/api/internals.js';
 import { CURRENT_QUERY_LANG_VERSION } from '../../../protocol/scram.js';
 import { commitTransaction } from '../../../visibility/commit.js';
-import { validateTransactionVisibility } from '../../../visibility/positions.js';
+import { keepBigInt, validateTransactionVisibility } from '../../../visibility/positions.js';
 import { responseError } from '../../../visibility/errors.js';
 import type { VisibilityState, VisibilityWait } from '../../../visibility/types.js';
 import { waitForVisibility } from '../../../visibility/wait.js';
@@ -180,11 +180,11 @@ export function createNumericExecutor(
           repo,
           ...(isolation === undefined ? {} : { isolation }),
         }), 'tx_opened');
-        return {
+        return keepBigInt({
           tx_handle: reply['tx_handle'] as number,
-          snapshot_version: reply['snapshot_version'] as number | bigint,
+          snapshot_version: reply['snapshot_version'] as bigint,
           isolation: reply['isolation'] as string,
-        };
+        }, ['snapshot_version']);
       },
       async txExecute(db, txHandle, batch) {
         const req = { op: 'tx_execute', query_version: CURRENT_QUERY_LANG_VERSION, db, tx_handle: txHandle, batch };

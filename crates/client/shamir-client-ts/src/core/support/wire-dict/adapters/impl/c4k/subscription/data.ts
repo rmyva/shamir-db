@@ -63,7 +63,7 @@ export interface SubscriptionRecord {
   readonly key: unknown;
   readonly value?: unknown;
   readonly valuePresent: boolean;
-  readonly commitVersion: SubId;
+  readonly commitVersion: bigint;
   readonly sourceOrdinal: SubId;
   /** The table's incarnation; only when the subscription asked for it. */
   readonly incarnation?: Uint8Array;
@@ -75,7 +75,7 @@ export interface SubscriptionKeyRecord {
   readonly table: string;
   readonly op: SubscriptionDataOp;
   readonly key: unknown;
-  readonly commitVersion: SubId;
+  readonly commitVersion: bigint;
   readonly sourceOrdinal: SubId;
   readonly incarnation?: Uint8Array;
 }
@@ -114,7 +114,7 @@ function readRowBody(
   reader: StrictReader,
   withValue: boolean,
   what: string,
-): { table: string; op: SubscriptionDataOp; key: unknown; value?: unknown; valuePresent: boolean; commitVersion: SubId; sourceOrdinal: SubId; incarnation?: Uint8Array } {
+): { table: string; op: SubscriptionDataOp; key: unknown; value?: unknown; valuePresent: boolean; commitVersion: bigint; sourceOrdinal: SubId; incarnation?: Uint8Array } {
   const versionField = withValue ? FIELD_COMMIT_VERSION : 3;
   const sourceField = withValue ? FIELD_SOURCE_ORDINAL_RECORDS : FIELD_SOURCE_ORDINAL_KEYS;
   const incarnationField = withValue ? FIELD_INCARNATION_RECORDS : FIELD_INCARNATION_KEYS;
@@ -157,7 +157,7 @@ function readRowBody(
     key: seen.get(FIELD_KEY),
     ...(withValue && value !== undefined ? { value } : {}),
     valuePresent: withValue && value !== undefined,
-    commitVersion: normalizeU64(seen.get(versionField) as bigint),
+    commitVersion: seen.get(versionField) as bigint,
     sourceOrdinal: normalizeU64(seen.get(sourceField) as bigint),
     ...(incarnation === undefined ? {} : { incarnation }),
   };

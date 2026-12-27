@@ -261,14 +261,17 @@ observability: {
   return configPath;
 }
 
-export function generateSelfSignedCert(dir: string): boolean {
+export function generateSelfSignedCert(dir: string, key: 'rsa' | 'ecdsa' = 'rsa'): boolean {
   try {
     const { execFileSync } = require('node:child_process') as typeof import('node:child_process');
     execFileSync('openssl', [
-      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      'req', '-x509', '-nodes',
+      // Ten days: a browser takes a certificate hash only for under two weeks.
+      ...(key === 'rsa'
+        ? ['-newkey', 'rsa:2048', '-days', '1']
+        : ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-days', '10']),
       '-keyout', path.join(dir, 'key.pem'),
       '-out', path.join(dir, 'cert.pem'),
-      '-days', '1',
       '-subj', '/CN=localhost',
       '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
     ], { stdio: 'ignore', timeout: 15_000 });
@@ -408,6 +411,8 @@ export interface MultiServerHandle {
   browserPort: number;
   /** `kind: tcp`, `profile: plain` loopback listener port (T9-8c). */
   tcpPlainPort: number;
+  /** Browser-profile QUIC listener port, with `webTransport`. */
+  webTransportPort?: number;
   /** REST listener port, with `restAuthority`. */
   restPort?: number;
   /** `kind: unix`, `profile: plain` local-IPC endpoint (T9-8c). */
@@ -426,6 +431,8 @@ export interface MultiServerOptions {
   /** Enables the REST listener for this authority. */
   restAuthority?: string;
   logLevel?: 'info' | 'debug';
+  /** Adds the browser-profile QUIC listener, over an ECDSA certificate. */
+  webTransport?: boolean;
 }
 
 /**
@@ -491,7 +498,15 @@ listeners: [
         kind: unix
         addr: ${unixAddr}
         profile: plain
-    }
+    }${opts.webTransport !== true ? '' : `
+    {
+        kind: quic
+        addr: 127.0.0.1:0
+        profile: tls_no_export
+        browser_origin_allowlist: [
+            ${origin}
+        ]
+    }`}
 ]
 
 tls: {
@@ -539,7 +554,7 @@ export async function startMultiListenerServer(
 ): Promise<MultiServerHandle> {
   assertServerBinaryFresh();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shamir-ts-e2e-multi-'));
-  if (!generateSelfSignedCert(dataDir)) {
+  if (!generateSelfSignedCert(dataDir, opts.webTransport === true ? 'ecdsa' : 'rsa')) {
     fs.rmSync(dataDir, { recursive: true, force: true });
     throw new Error('openssl not available — cannot generate self-signed cert');
   }
@@ -563,9 +578,9 @@ export async function startMultiListenerServer(
   ): BoundListener | undefined =>
     bound.find((l) => l.kind === kind && l.profile === profile);
 
-  let ports: { tcp: number; wsNative: number; browser: number; tcpPlain: number };
+  let ports: { tcp: number; wsNative: number; browser: number; tcpPlain: number; webTransport?: number };
   try {
-    ports = await new Promise<{ tcp: number; wsNative: number; browser: number; tcpPlain: number }>(
+    ports = await new Promise<typeof ports>(
       (resolve, reject) => {
         let done = false;
         const timer = setTimeout(() => {
@@ -586,6 +601,7 @@ export async function startMultiListenerServer(
           const wsNative = find(bound, 'Ws', 'TlsExporter');
           const tcp = find(bound, 'Tcp', 'TlsExporter');
           const tcpPlain = find(bound, 'Tcp', 'Plain');
+          const webTransport = find(bound, 'Quic', 'TlsNoExport');
           // The unix listener's bound line carries the socket/pipe path in
           // local_addr, which the port regex cannot parse — matching the
           // raw addr is robust.
@@ -598,7 +614,8 @@ export async function startMultiListenerServer(
             wsNative === undefined ||
             tcp === undefined ||
             tcpPlain === undefined ||
-            unixLine === undefined
+            unixLine === undefined ||
+            (opts.webTransport === true && webTransport === undefined)
           ) {
             return;
           }
@@ -611,6 +628,7 @@ export async function startMultiListenerServer(
                 wsNative: wsNative.port,
                 browser: browser.port,
                 tcpPlain: tcpPlain.port,
+                ...(webTransport === undefined ? {} : { webTransport: webTransport.port }),
               }),
             150,
           );
@@ -644,6 +662,7 @@ export async function startMultiListenerServer(
     wsNativePort: ports.wsNative,
     browserPort: ports.browser,
     tcpPlainPort: ports.tcpPlain,
+    ...(ports.webTransport === undefined ? {} : { webTransportPort: ports.webTransport }),
     ipcAddr: unixAddr,
     caPem,
     stop: async () => {

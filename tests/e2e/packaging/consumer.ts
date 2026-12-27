@@ -104,7 +104,26 @@ export async function checkMatrix(): Promise<void> {
   const nextPlain: ShamirClient = await plain.reconnectPlain({ host: '127.0.0.1', port: 1 });
   const nextLocal: ShamirClient = await local.reconnectLocal({ addr: 'shamir.sock' });
 
+  const quic: ShamirClient = await ShamirClient.connectQuic({
+    host: '127.0.0.1',
+    port: 1,
+    serverName: 'localhost',
+    username: 'u',
+    password: 'p',
+  });
+  const byKeyQuic: ShamirClient = await ShamirClient.connectKeyQuic({
+    ...key,
+    host: '127.0.0.1',
+    port: 1,
+    serverName: 'localhost',
+  });
+  const nextQuic: ShamirClient = await quic.reconnectQuic({ host: '127.0.0.1', port: 1, serverName: 'localhost' });
+  const resumed: ShamirClient = await quic
+    .reconnectState()
+    .reconnectQuic({ host: '127.0.0.1', port: 1, serverName: 'localhost' });
+
   console.log(ws, plain, local, byKey, byKeyLocal, next, nextPlain, nextLocal);
+  console.log(quic, byKeyQuic, nextQuic, resumed);
 }
 
 // Password change and server identity: type-level only, never called.
@@ -209,9 +228,14 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   const tx = await client.txBegin('db', 'main');
   const pending: BatchResponse = await client.txExecute('db', tx.tx_handle, {});
   const commit = await client.txCommit('db', tx.tx_handle);
-  const version: number | bigint | undefined = commit.commit_version;
+  const version: bigint | undefined = commit.commit_version;
+  const snapshot: bigint = tx.snapshot_version;
   await client.waitForVisibility('db', 'main', commit.commit_version ?? 0, { mode: 'strict' });
   const visible: 'visible' | 'pending' = commit.visibility.state;
+  const floor: bigint | undefined =
+    commit.visibility.state === 'pending' ? commit.visibility.visible_through : undefined;
+  const observed = await client.waitForVisibility('db', 'main', 1n, { mode: 'strict' });
+  const blocker: bigint | undefined = observed.state === 'pending' ? observed.blocking_version : undefined;
 
   const rest = await client.openRestSession('localhost:8443');
   const restReply: BatchResponse = await rest.execute('db', {});
@@ -225,6 +249,9 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   const subscription = await client.subscribe('db', {});
   const push = await subscription.next();
   const changed: 'put' | 'delete' | undefined = push.done ? undefined : push.value.data?.op;
+  const data = push.done ? undefined : push.value.data;
+  const changedAt: bigint | undefined =
+    data?.variant === 'records' || data?.variant === 'keys' ? data.commitVersion : undefined;
 
   const database = client.db('db');
   const found: (string | undefined)[] = (await database.rows({})).map((row) => row._id);
@@ -249,8 +276,8 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   await client.revokeAuthKey(added.kid);
 
   console.log(ids, status, touched, pending, version, visible, restReply, restKind, more, rows);
-  console.log(changed, found, ran, aliases, settled, serverVersion, opId, users, shapes);
-  console.log(backupStage, labels, txId, abortCode);
+  console.log(changed, changedAt, found, ran, aliases, settled, serverVersion, opId, users, shapes);
+  console.log(backupStage, labels, txId, abortCode, snapshot, floor, blocker);
 }
 
 void check();

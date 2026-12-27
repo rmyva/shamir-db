@@ -1,7 +1,7 @@
 use napi_derive::napi;
 
-/// Parameters of `client.reconnect` / `reconnectWs`. No credential is
-/// needed: the session key held by the client proves the session.
+/// Parameters of `client.reconnect` / `reconnectWs` / `reconnectQuic`. No
+/// credential is needed: the session key held by the client proves the session.
 #[napi(object)]
 pub struct ReconnectOptions {
     /// Server host; only its first resolved address is used.

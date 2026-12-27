@@ -70,8 +70,24 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   ) {
     this.router.register(subId, {
       onEvent: (ev) => this.push(ev),
-      onDetached: (error) => this.close(error),
+      onDetached: (error) => this.onDetached(error),
     });
+  }
+
+  /**
+   * Router-side detach (`clear()`, connection end, or another handle
+   * replaced this one). The router removes the handler from its map (or
+   * replaces it) BEFORE notifying, so a route that still exists for this
+   * id belongs to the replacement — finish this stream only and leave
+   * the route alone. Otherwise (clear(), connection end) unregister the
+   * owner's route as before.
+   */
+  private onDetached(error?: Error): void {
+    if (this.router.has(this.subId)) {
+      this.finish(error);
+    } else {
+      this.close(error);
+    }
   }
 
   /**
@@ -119,9 +135,15 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
    */
   private close(error?: Error): void {
     if (this.done) return;
+    this.finish(error);
+    this.router.unregister(normalizeSubId(this.subId));
+  }
+
+  /** Notification-local finishing: mark done and wake every waiter. */
+  private finish(error?: Error): void {
+    if (this.done) return;
     this.done = true;
     this.failure = error;
-    this.router.unregister(normalizeSubId(this.subId));
     for (const w of [...this.waiters]) {
       const queued = this.queue.shift();
       if (queued !== undefined) {

@@ -1,7 +1,7 @@
 /**
  * Connection matrix — every napi connection variant against ONE server that
- * exposes TCP+TLS, WS+TLS, the browser-profile WS+TLS listener, plain loopback
- * TCP and a local IPC listener — five listeners in all
+ * exposes TCP+TLS, WS+TLS, the browser-profile WS+TLS listener, QUIC, plain
+ * loopback TCP and a local IPC listener — six listeners in all
  * (see helpers/matrix-server.js).
  *
  * The matrix server is started lazily by the first test and stopped by the
@@ -10,10 +10,11 @@
 
 'use strict';
 
+const dgram = require('dgram');
 const process = require('process');
 const { Query, filter, write } = require('@shamir/client');
 const shamirClient = require('shamir-client');
-const { ShamirClient } = shamirClient;
+const { ShamirClient, ConnectTimeoutError, ServerIdentityChangedError, ConnectionClosedError } = shamirClient;
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assert, assertEq, assertThrows, fixtures }) {
@@ -162,12 +163,24 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     });
   }
 
-  test('matrix server starts with five listeners', async () => {
+  function quicSessionOpts(m, user) {
+    return {
+      host: m.host,
+      port: m.ports.quic,
+      serverName: 'localhost',
+      username: user.name,
+      password: user.password,
+      acceptNewHost: true,
+      ...SESSION_TIMEOUTS,
+    };
+  }
+
+  test('matrix server starts with six listeners', async () => {
     const m = await matrix();
     assert(m.caPem.includes('BEGIN CERTIFICATE'), 'caPem must be a PEM certificate');
     assert(m.ipcAddr.length > 0, 'ipc address must be set');
     assertEq(m.browserOrigin, 'https://shamir.test');
-    assertEq(Object.keys(m.ports).sort().join(','), 'browser,plain,rest,tcp,ws');
+    assertEq(Object.keys(m.ports).sort().join(','), 'browser,plain,quic,rest,tcp,ws');
   });
 
   // ─── connectWs ─────────────────────────────────────────────────────────
@@ -194,6 +207,76 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
       assertEq(rows.length, 1);
     } finally {
       await closeQuietly(c);
+    }
+  });
+
+  // ─── connectQuic ───────────────────────────────────────────────────────
+
+  test('connectQuic: scram session, ping and execute round trip', async () => {
+    const m = await matrix();
+    const c = await ShamirClient.connectQuic(quicSessionOpts(m, { name: m.user, password: m.password }));
+    try {
+      assertEq(c.sessionId().length, 32);
+      const pin = c.serverPubKeyPin();
+      assertEq(pin.length, 32);
+      assert(pin.some((b) => b !== 0), 'SCRAM session carries a real server pin');
+      await c.ping();
+      const db = await freshDb(c, 'mx_quic');
+      await writeRow(c, db, 'b', 7);
+      assertEq((await readRows(c, db, 'b')).length, 1);
+    } finally {
+      await closeQuietly(c);
+    }
+  });
+
+  test('connectQuic: trustedPin refuses a wrong pin and accepts the right one', async () => {
+    const m = await matrix();
+    const user = await ordinaryUser(await sharedAdmin(m));
+    const pin = Buffer.from((await sharedAdmin(m)).serverPubKeyPin());
+    const wrong = Buffer.from(pin);
+    wrong[0] ^= 1;
+    const opts = { ...quicSessionOpts(m, user), acceptNewHost: false };
+    await assertThrows(
+      () => ShamirClient.connectQuic({ ...opts, trustedPin: wrong }),
+      (e) => e instanceof ServerIdentityChangedError && e.presentedPin.equals(pin),
+      'a wrong trustedPin must be refused with the presented pin reported'
+    );
+    let c;
+    try {
+      c = await ShamirClient.connectQuic({ ...opts, trustedPin: pin });
+      await c.ping();
+    } finally {
+      if (c !== undefined) await c.close();
+    }
+    await assertThrows(
+      () =>
+        c.reconnectQuic({ host: m.host, port: m.ports.quic, serverName: 'localhost', ...SESSION_TIMEOUTS }),
+      (e) => e instanceof ConnectionClosedError && e.code === 'connection_closed' && e.unknownOutcome === false && e.retryable === false,
+      'a closed client has no QUIC session to continue'
+    );
+  });
+
+  test('connectQuic: a silent UDP port ends in a connect timeout', async () => {
+    // Takes the datagrams and never answers, as a blocked path does.
+    const silent = dgram.createSocket('udp4');
+    await new Promise((resolve) => silent.bind(0, '127.0.0.1', resolve));
+    try {
+      await assertThrows(
+        () =>
+          ShamirClient.connectQuic({
+            host: '127.0.0.1',
+            port: silent.address().port,
+            serverName: 'localhost',
+            username: 'u',
+            password: 'p',
+            acceptNewHost: true,
+            connectTimeoutMs: 1000,
+          }),
+        (e) => e instanceof ConnectTimeoutError && /UDP/.test(e.message),
+        'the timeout must name the UDP path'
+      );
+    } finally {
+      silent.close();
     }
   });
 
@@ -269,6 +352,20 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
       c.reconnectWs({ host: m.host, port: m.ports.ws, serverName: 'localhost', ...SESSION_TIMEOUTS }));
   });
 
+  test('reconnectQuic: a QUIC session continues over QUIC', async () => {
+    const m = await matrix();
+    const user = await ordinaryUser(await sharedAdmin(m));
+    const first = await ShamirClient.connectQuic(quicSessionOpts(m, user));
+    await assertReconnects(first, (c) =>
+      c.reconnectQuic({ host: m.host, port: m.ports.quic, serverName: 'localhost', ...SESSION_TIMEOUTS }));
+  });
+
+  test('reconnectQuic: TCP+TLS session continues over QUIC', async () => {
+    const m = await matrix();
+    await assertReconnects(await freshUserTcp(m), (c) =>
+      c.reconnectQuic({ host: m.host, port: m.ports.quic, serverName: 'localhost', ...SESSION_TIMEOUTS }));
+  });
+
   test('reconnectPlain: plain session continues over plain TCP', async () => {
     const m = await matrix();
     await assertReconnects(await freshUserPlain(m), (c) =>
@@ -317,7 +414,7 @@ module.exports = async function ({ test, assert, assertEq, assertThrows, fixture
     await first.close();
     await assertThrows(
       () => first.reconnect({ host: m.host, port: m.ports.tcp, serverName: 'localhost', ...SESSION_TIMEOUTS }),
-      (e) => /client closed/.test(e.message),
+      (e) => e instanceof ConnectionClosedError && e.code === 'connection_closed' && e.unknownOutcome === false && e.retryable === false,
       'a closed client has no session to continue');
   });
 

@@ -116,3 +116,18 @@ describe('PlainFrameSocket', () => {
     expect(fake.destroy).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('PlainFrameSocket, a frame cut into single bytes', () => {
+  // Old code joined the whole chunk list again for every byte: quadratic.
+  it('joins a number of chunks linear in the bytes received', () => {
+    const { fake, messages } = setup();
+    const whole = frame(new Uint8Array(2000).fill(7));
+    const concat = vi.spyOn(Buffer, 'concat');
+    for (let i = 0; i < whole.length; i += 1) fake.emit('data', whole.subarray(i, i + 1));
+    const joined = concat.mock.calls.reduce((sum, call) => sum + call[0].length, 0);
+    concat.mockRestore();
+    expect(messages).toHaveLength(1);
+    expect(Array.from(messages[0]!)).toEqual(Array.from(whole));
+    expect(joined).toBeLessThanOrEqual(2 * whole.length);
+  });
+});

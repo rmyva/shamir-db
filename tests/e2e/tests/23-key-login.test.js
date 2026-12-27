@@ -89,6 +89,13 @@ module.exports = async function ({ test, assertEq }) {
     );
   });
 
+  test('connectKeyQuic: key login over QUIC serves a request', async () => {
+    const { m, login } = await fixture();
+    await requestAndClose(
+      await ShamirClient.connectKeyQuic({ ...login, host: m.host, port: m.ports.quic, serverName: 'localhost' })
+    );
+  });
+
   test('connectKeyPlain: key login over plain TCP serves a request', async () => {
     const { m, login } = await fixture();
     await requestAndClose(await ShamirClient.connectKeyPlain({ ...login, host: m.host, port: m.ports.plain }));

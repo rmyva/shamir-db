@@ -65,8 +65,8 @@ export interface ConnectLocalOptions {
 }
 
 /**
- * Key-login parameters (`connectKey` / `connectKeyWs`): an enrolled Ed25519
- * key replaces the password. Nothing is signed before the server proves the
+ * Key-login parameters (`connectKey` / `connectKeyWs` / `connectKeyQuic`): an
+ * enrolled Ed25519 key replaces the password. Nothing is signed before the server proves the
  * pinned identity.
  */
 export interface ConnectKeyOptions {
@@ -113,9 +113,9 @@ export interface ConnectKeyLocalOptions
 }
 
 /**
- * Reconnect parameters (`reconnect` / `reconnectWs`). The new connection must
- * have the same channel binding as the session: TLS TCP and the native
- * WebSocket are interchangeable; plain TCP and TLS are not.
+ * Reconnect parameters (`reconnect` / `reconnectWs` / `reconnectQuic`). The new
+ * connection must have the same channel binding as the session: TLS TCP, the
+ * native WebSocket and QUIC are interchangeable; plain TCP and TLS are not.
  */
 export interface ReconnectOptions {
   host: string;

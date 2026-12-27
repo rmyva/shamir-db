@@ -81,19 +81,22 @@ subprocess) see `crates/server/shamir-server/tests/mvp_e2e.rs` and
 
 ## Connection matrix (`tests/21-connection-matrix.test.js`)
 
-Starts its own second `shamir-server` (`helpers/matrix-server.js`) with five
+Starts its own second `shamir-server` (`helpers/matrix-server.js`) with six
 listeners on ephemeral loopback ports (`addr: 127.0.0.1:0`):
 
 - `tcp`, `tls_exporter`
 - `ws`, `tls_exporter`, path `/shamir/v1`
 - `ws`, `tls_no_export`, path `/shamir/v1/browser`, with an Origin allowlist
+- `quic`, `tls_exporter` (UDP)
 - `tcp`, `plain` (loopback only)
 - `unix`, `plain` (Named Pipe on Windows, socket file in the tempdir elsewhere)
 
 It proves every surviving connection variant of the napi binding:
-`connectWs`, `connectPlain` (and its non-loopback refusal), `connectLocal`,
+`connectWs`, `connectQuic` (and the connect timeout on a silent UDP port),
+`connectPlain` (and its non-loopback refusal), `connectLocal`,
 `connectWsBrowser` (and its Origin refusals), and the reconnect family
-`reconnect` / `reconnectWs` / `reconnectPlain` / `reconnectLocal` (including
+`reconnect` / `reconnectWs` / `reconnectQuic` / `reconnectPlain` /
+`reconnectLocal` (including
 the refusal of a different channel binding). It also checks that
 the retired token exports (`ShamirTokenHttpClient`, `login`,
 `connectTokenWs`, `createApiToken`) are not exposed. The server is started

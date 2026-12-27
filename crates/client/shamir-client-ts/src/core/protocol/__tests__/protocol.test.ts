@@ -600,7 +600,7 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const attempt = runHandshake(platform, framer, USERNAME, PASSWORD, {
       transportKind: 0x01, bindingMode: BINDING_MODE_TLS_EXPORTER, exporter,
     });
-    await expect(attempt).rejects.toThrow('authentication failed: fixture complete');
+    await expect(attempt).rejects.toThrow('authentication failed: fixture?complete');
     expect(argon).toHaveBeenCalledTimes(1);
     expect(socket.sent).toHaveLength(2);
     expect(decode(socket.sent[1].subarray(4))).toHaveProperty('client_proof');
@@ -978,6 +978,17 @@ describe('runHandshake (unit, fake WsFramer + fake Platform)', () => {
     const { p } = buildHandshake({
       authOkBody: encode({ error: 'bad creds' }),
     });
-    await expect(p).rejects.toThrow(/authentication failed: bad creds/);
+    // `printableServerCode` keeps only letters, digits and `_-.`: the space
+    // becomes `?`.
+    await expect(p).rejects.toThrow('authentication failed: bad?creds');
+  });
+
+  // Old code put the server's word into the error message as it came.
+  it('cuts and cleans a hostile server word in the msg4 error map', async () => {
+    const { p } = buildHandshake({
+      authOkBody: encode({ error: 'bad\u001b[2J\n' + 'x'.repeat(200) }),
+    });
+    // The whole message: nothing past the cut.
+    await expect(p).rejects.toHaveProperty('message', `authentication failed: bad??2J?${'x'.repeat(56)}`);
   });
 });

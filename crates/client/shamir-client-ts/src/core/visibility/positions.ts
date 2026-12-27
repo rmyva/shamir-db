@@ -1,6 +1,20 @@
 import type { TransactionInfo } from '../types/write/batch.js';
 import type { VisibilityState, VisibilityWait } from './types.js';
 
+/**
+ * Names the members a host that narrows integers (the Node package) keeps as
+ * `bigint`. The mark is non-enumerable, so invisible to comparisons and
+ * serialization; a spread copy loses it.
+ */
+export function keepBigInt<T extends object>(target: T, members: readonly string[]): T {
+  return Object.defineProperty(target, Symbol.for('shamir.bigintMembers'), { value: members });
+}
+
+/** A `pending` visibility state whose positions stay `bigint` for every host. */
+export function pendingPositions<T extends object>(state: T, visible_through: bigint, blocking_version: bigint) {
+  return keepBigInt({ ...state, visible_through, blocking_version }, ['visible_through', 'blocking_version']);
+}
+
 export function position(value: unknown): bigint {
   if (typeof value === 'number' && (!Number.isSafeInteger(value) || value < 0)) {
     throw new Error('malformed u64 position');
@@ -31,7 +45,7 @@ export function normalizeVisibility(value: VisibilityState): VisibilityState {
   if (floor === 18446744073709551615n || blocker !== floor + 1n) {
     throw new Error('malformed transaction visibility metadata');
   }
-  return { ...value, visible_through: floor, blocking_version: blocker };
+  return pendingPositions(value, floor, blocker);
 }
 
 export function validateTransactionVisibility(transaction: TransactionInfo): void {

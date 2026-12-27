@@ -43,6 +43,16 @@ impl ReconnectState {
         connect_variants::reconnect_ws(env, Source::State(self), opts)
     }
 
+    /// Same as `reconnect` over a QUIC listener.
+    #[napi]
+    pub fn reconnect_quic<'env>(
+        &self,
+        env: &'env Env,
+        opts: ReconnectOptions,
+    ) -> Result<PromiseRaw<'env, ShamirClient>> {
+        connect_variants::reconnect_quic(env, Source::State(self), opts)
+    }
+
     /// Same as `reconnect` over plain loopback TCP.
     #[napi]
     pub fn reconnect_plain<'env>(

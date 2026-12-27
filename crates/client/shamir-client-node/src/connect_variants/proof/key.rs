@@ -18,6 +18,7 @@ use crate::{
 enum KeyTransport {
     Tls,
     Ws,
+    Quic,
     Plain,
     WsBrowser {
         origin: String,
@@ -39,6 +40,14 @@ pub(crate) fn connect_key_ws(
     opts: ConnectKeyOptions,
 ) -> Result<PromiseRaw<'_, ShamirClient>> {
     login(env, opts, KeyTransport::Ws)
+}
+
+/// `ShamirClient.connectKeyQuic`.
+pub(crate) fn connect_key_quic(
+    env: &Env,
+    opts: ConnectKeyOptions,
+) -> Result<PromiseRaw<'_, ShamirClient>> {
+    login(env, opts, KeyTransport::Quic)
 }
 
 /// `ShamirClient.connectKeyPlain`.
@@ -140,6 +149,7 @@ fn login(
             match transport {
                 KeyTransport::Tls => core::Client::connect_key(core_opts).await,
                 KeyTransport::Ws => core::Client::connect_key_ws(core_opts).await,
+                KeyTransport::Quic => core::Client::connect_key_quic(core_opts).await,
                 KeyTransport::Plain => core::Client::connect_key_plain(core_opts).await,
                 KeyTransport::WsBrowser { trust, .. } => {
                     core::Client::connect_key_ws_browser(core_opts, trust).await

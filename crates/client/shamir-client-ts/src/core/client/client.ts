@@ -455,7 +455,7 @@ export class ShamirClient {
     }
     return {
       tx_handle: r.tx_handle as number | bigint,
-      snapshot_version: r.snapshot_version as number | bigint,
+      snapshot_version: r.snapshot_version as bigint,
       isolation: r.isolation as string,
     };
   }

@@ -55,7 +55,7 @@ use crate::common::crypto::hmac_sha256;
 use crate::common::time::{ns, UnixNanos};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -90,20 +90,25 @@ pub fn username_hash(lockout_secret: &[u8; 32], username_nfc: &[u8]) -> [u8; 16]
     out
 }
 
+/// The address that stands for one host: an IPv4-mapped address is the IPv4
+/// one, an IPv6 address is its `/64` prefix.
+pub fn host_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        v4 => v4,
+    }
+}
+
 /// Reduce a client IP to its rate-limit subnet:
 /// - IPv4: `/24`
 /// - IPv6: `/64`
 pub fn subnet_of(ip: IpAddr) -> Subnet {
-    match ip {
+    match host_of(ip) {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
             Subnet::V4([oct[0], oct[1], oct[2]])
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                let oct = v4.octets();
-                return Subnet::V4([oct[0], oct[1], oct[2]]);
-            }
             let oct = v6.octets();
             let mut prefix = [0u8; 8];
             prefix.copy_from_slice(&oct[..8]);

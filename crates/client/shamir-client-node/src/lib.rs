@@ -2,7 +2,7 @@
 //!
 //! The Node API offers every capability of the server: password and Ed25519
 //! key login and session reconnect over TLS, WebSocket (native and
-//! browser-profile), plain loopback TCP and local IPC; batches, interactive
+//! browser-profile), QUIC, plain loopback TCP and local IPC; batches, interactive
 //! transactions, cursors, subscriptions, point reads, operator status and
 //! cancellation, user, key and session administration, replication and REST
 //! sessions.

@@ -1,5 +1,5 @@
 export type { ChannelBinding } from './binding.js';
-export { browserWsBinding, ipcBinding, tcpPlainBinding, tlsExporterBinding } from './binding.js';
+export { browserWsBinding, webTransportBinding, ipcBinding, tcpPlainBinding, tlsExporterBinding } from './binding.js';
 export type {
   SessionEndpoint,
   SessionLink,
@@ -7,6 +7,7 @@ export type {
   TcpSessionEndpoint,
   TcpPlainSessionEndpoint,
   WsNativeSessionEndpoint,
+  WebTransportSessionEndpoint,
   NativeSessionEndpoint,
 } from './endpoint.js';
 export type { SessionOpened } from './opened.js';

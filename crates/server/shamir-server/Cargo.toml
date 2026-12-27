@@ -40,6 +40,7 @@ shamir-tunables = { path = "../../foundation/shamir-tunables" }
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 shamir-transport-ws = { path = "../../net/shamir-transport-ws" }
 shamir-transport-ipc = { path = "../../net/shamir-transport-ipc" }
+shamir-transport-quic = { path = "../../net/shamir-transport-quic" }
 shamir-transport-http = { path = "../../net/shamir-transport-http" }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-db = { path = "../../engine/shamir-db" }
@@ -185,6 +186,11 @@ wat = "1.226"
 # E2E test in `tests/mvp_e2e.rs` runs a real client through TLS+SCRAM —
 # brought in here too so dev-only test paths see the same crate version.
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
+# QUIC loop regression tests drive a REAL stopped endpoint through the
+# transport's test-only `QuicListener::stop`; dev-only, never in production.
+shamir-transport-quic = { path = "../../net/shamir-transport-quic", features = [
+    "test-util",
+] }
 # Fluent request builder — used by e2e tests to construct read/write batches.
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
 bench-scale-tool = { workspace = true, features = ["async"] }

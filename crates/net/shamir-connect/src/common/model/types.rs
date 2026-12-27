@@ -39,6 +39,9 @@ pub enum TransportKind {
     /// zeroed channel binding); which OS primitive is in play is a
     /// deployment detail, not a protocol concept.
     Unix = 0x03,
+    /// QUIC transport, native and browser (WebTransport) profile (spec
+    /// TRANSPORT_QUIC.md).
+    Quic = 0x04,
 }
 
 impl TransportKind {
@@ -53,6 +56,7 @@ impl TransportKind {
             0x01 => Ok(Self::Tcp),
             0x02 => Ok(Self::WebSocket),
             0x03 => Ok(Self::Unix),
+            0x04 => Ok(Self::Quic),
             _ => Err(Error::InvalidInput("unknown transport_kind")),
         }
     }
