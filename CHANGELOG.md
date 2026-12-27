@@ -26,6 +26,17 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- Age-based background vacuum (`max_age_secs`) no longer leaves interior
+  gaps in a row's kept history: it reclaims only a contiguous oldest
+  prefix of each row's versions, stopping at the first version that any
+  retention cap or MVCC invariant keeps, and may keep more than the caps
+  strictly require rather than open a gap. Previously each version was
+  dropped independently by its own successor's commit time, which could
+  remove a version between two retained ones and make an `AS OF` read at
+  a kept moment return a wrong row. Because a hole also hid a version's
+  true replacement from the explicit `PurgeHistory` scan, the fix also
+  stops the purge from over-removing the predecessor of an already-dropped
+  version. Count-only retention behaviour is unchanged (#2652).
 - The offline logical import no longer throws away a finished load with
   `staged stores still locked` when closing its stores takes longer than
   10 seconds, as it can on a slow or busy disk.

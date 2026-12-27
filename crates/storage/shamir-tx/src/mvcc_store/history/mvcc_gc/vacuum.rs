@@ -417,69 +417,90 @@ impl MvccStore {
             None
         };
 
-        // Reclaim logic: iterate newest-first. A version is reclaimed only if
-        // ALL caps agree to drop it (and the snapshot invariants don't protect
-        // it). Concretely, reclaim iff:
+        // Reclaim logic: `old` holds the versions strictly older than
+        // `current` (C1 SACRED — the current version is never reclaimed),
+        // newest-first; `idx` ranks them newest-first and the immediate
+        // successor of `old[idx]` is `old[idx - 1]` (`current` for
+        // `idx == 0`), whose commit time proves the age. A version is
+        // reclaimed iff ALL applicable caps drop it:
         //   idx >= min_count                                  (floor keeps newest M)
         //   AND (max_count is None OR idx >= max_count)       (count cap drops it)
         //   AND (age_cutoff is None OR its ts < cutoff)       (age cap drops it;
-        //                                                       unknown ts → keep)
+        //                                                       unknown ts -> keep)
         //   AND version < min_alive                           (sacred snapshot floor)
         //   AND Some(version) != anchor                       (single anchor)
+        //
+        // #2652 - with an age cap the walk goes oldest-first and STOPS at
+        // the first version that has to stay: only a CONTIGUOUS oldest
+        // prefix is ever reclaimed. Dropping each version independently by
+        // its own successor time can leave interior holes between retained
+        // versions (commit times are not monotone in version order), which
+        // breaks AS OF reads between the kept moments. The Doomed list is
+        // therefore oldest-first too: a sequential backend that applies only
+        // a prefix of a failed transact, and the scan-floor retain filter,
+        // can then only shorten the prefix — never open a hole. Count-only
+        // drops are a prefix by construction (both count knobs rank
+        // newest-first); their historical newest-first submit order is
+        // restored before removal.
         let mut doomed: Vec<Doomed> = Vec::new();
         // Without a cell the newest stored version is the current one.
         let current = match cur_v {
             0 => entries.first().map_or(0, |(v, _)| *v),
             v => v,
         };
-        // Rank among the OLD versions: the current one does not count.
-        let mut older = 0usize;
-        let mut successor = current;
-        for (version, phys_key) in &entries {
-            if *version > current {
-                continue;
-            }
-            // The version that replaced this one, and its rank.
-            let replaced_by = std::mem::replace(&mut successor, *version);
-            // C1 SACRED: never reclaim the current version.
-            if *version == current {
-                continue;
-            }
-            let idx = older;
-            older += 1;
+        let age_enabled = age_cutoff_ms.is_some();
+        let old = &entries[entries.partition_point(|(v, _)| *v >= current)..];
+        for (idx, (version, phys_key)) in old.iter().enumerate().rev() {
+            // The version that replaced this one.
+            let replaced_by = if idx == 0 { current } else { old[idx - 1].0 };
+            // keep_from bounds the scan from above in version order: entries
+            // at or above it are outside the reclaimed range and cannot open
+            // a hole below the run.
             if *version >= keep_from {
                 continue;
             }
             // (floor) min_count protects the newest M versions unconditionally.
             if idx < min_count {
+                if age_enabled {
+                    break;
+                }
                 continue;
             }
-            // (count cap) within the count window → keep.
+            // (count cap) within the count window -> keep.
             if let Some(mc) = max_count {
                 if idx < mc {
+                    if age_enabled {
+                        break;
+                    }
                     continue;
                 }
             }
-            // (age cap) replaced within the window, or at an unknown time → keep.
+            // (age cap) replaced within the window, or at an unknown time
+            // -> keep, run ends. STRICT threshold: equality keeps.
             if let Some(cutoff) = age_cutoff_ms {
                 match self.commit_time_of(replaced_by).await {
                     Some(t) if t < cutoff => {}
                     Some(t) => {
-                        // Within the age window → keep.
                         wait_until(t.saturating_add(max_age_ms).saturating_add(1));
-                        continue;
+                        break;
                     }
-                    None => continue, // unknown ts → keep
+                    None => break, // unknown ts -> keep, run ends
                 }
             }
-            // (sacred floor) pinned by a live snapshot → keep.
+            // (sacred floor) pinned by a live snapshot -> keep.
             if *version >= min_alive {
                 wait_until(0);
+                if age_enabled {
+                    break;
+                }
                 continue;
             }
-            // (anchor) the single anchor serving a live snapshot → keep.
+            // (anchor) the single anchor serving a live snapshot -> keep.
             if Some(*version) == anchor {
                 wait_until(0);
+                if age_enabled {
+                    break;
+                }
                 continue;
             }
             doomed.push(Doomed {
@@ -488,6 +509,12 @@ impl MvccStore {
                 replaced_by,
                 forget: false,
             });
+        }
+        if !age_enabled {
+            // The walk above runs oldest-first, so count-only vacuum pushed
+            // oldest-first too; restore its historical newest-first submit
+            // order.
+            doomed.reverse();
         }
         let removed = self.remove_versions(doomed).await?;
 
