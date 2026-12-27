@@ -8,6 +8,7 @@ use crate::tests::support::log_sink::capture_session;
 use crate::tokenizer::token_identity;
 use crate::write_ops::IndexWriteOp;
 use bytes::Bytes;
+use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{IndexFamily, Provenance};
@@ -805,4 +806,129 @@ async fn rv_index_53cef405_ranked_token_identity_exact() {
         .await
         .unwrap();
     assert!(matches!(result, IndexResult::Ranked(rows) if rows.len() == 1 && rows[0].0 == rid));
+}
+
+#[tokio::test]
+async fn rv_index_2606_query_duplicates_join_to_one_weighted_scan() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_backend(&i, Arc::clone(&store));
+    let rid = RecordId::new();
+    apply_insert(&fts, &store, rid, &make_rec(&i, "rust is great")).await;
+
+    let lookup = |tokens| {
+        let fts = &fts;
+        async move {
+            fts.lookup(IndexQuery::Fts {
+                tokens,
+                mode: FtsMode::AndAll,
+                limit: None,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let single = match lookup(vec![token_identity("rust")]).await {
+        IndexResult::Ranked(rows) => rows,
+        _ => panic!("expected Ranked"),
+    };
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].0, rid);
+    let scans_single = fts.posting_scans();
+
+    let dupes = vec![token_identity("rust"); 10_000];
+    let weighted = match lookup(dupes).await {
+        IndexResult::Ranked(rows) => rows,
+        _ => panic!("expected Ranked"),
+    };
+    assert_eq!(weighted.len(), 1);
+    assert_eq!(weighted[0].0, rid);
+    assert!(weighted[0].1 > single[0].1);
+    assert!(
+        (weighted[0].1 - 10_000.0 * single[0].1).abs() <= 1e-3 * weighted[0].1,
+        "weight must scale the score: {} vs {}",
+        weighted[0].1,
+        single[0].1
+    );
+    assert_eq!(fts.posting_scans(), scans_single + 1);
+}
+
+#[tokio::test]
+async fn rv_index_2606_empty_token_list_scans_nothing() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_backend(&i, Arc::clone(&store));
+    let result = fts
+        .lookup(IndexQuery::Fts {
+            tokens: Vec::new(),
+            mode: FtsMode::AndAll,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, IndexResult::Ranked(rows) if rows.is_empty()));
+    assert_eq!(fts.posting_scans(), 0);
+}
+
+#[tokio::test]
+async fn rv_index_2606_too_many_distinct_words_validates_before_scans() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_backend(&i, Arc::clone(&store));
+
+    let tokens: Vec<_> = (0..1025)
+        .map(|n| token_identity(&format!("word{n}")))
+        .collect();
+    let result = fts
+        .lookup(IndexQuery::Fts {
+            tokens,
+            mode: FtsMode::AndAll,
+            limit: None,
+        })
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(IndexError::Db(e)) if matches!(**e, DbError::Validation(_))
+        ),
+        "expected Validation, got {result:?}"
+    );
+    assert_eq!(fts.posting_scans(), 0);
+}
+
+#[tokio::test]
+async fn rv_index_2606_one_thousand_word_doc_scans_each_word_once_with_single_live_list() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_backend(&i, Arc::clone(&store));
+    let rid = RecordId::new();
+    let text: String = (0..1024)
+        .map(|n| format!("word{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    apply_insert(&fts, &store, rid, &make_rec(&i, &text)).await;
+    let mut scans = fts.posting_scans();
+    for mode in [FtsMode::AndAll, FtsMode::OrAny] {
+        let tokens: Vec<_> = (0..1024)
+            .map(|n| token_identity(&format!("word{n}")))
+            .collect();
+        let result = fts
+            .lookup(IndexQuery::Fts {
+                tokens,
+                mode,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        let ranked = match result {
+            IndexResult::Ranked(rows) => rows,
+            _ => panic!("expected Ranked"),
+        };
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].0, rid);
+        assert_eq!(fts.posting_scans(), scans + 1024);
+        assert_eq!(fts.posting_list_peak(), 1);
+        assert_eq!(fts.posting_list_live(), 0);
+        scans = fts.posting_scans();
+    }
 }

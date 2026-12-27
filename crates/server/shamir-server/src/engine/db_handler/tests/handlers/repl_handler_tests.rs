@@ -677,7 +677,7 @@ async fn pull_refused_with_downstream_resync_required() {
         ReplResponse::Error { fault_code, .. } => {
             assert_eq!(
                 fault_code,
-                shamir_query_types::wire::WireFaultCode::Validation
+                shamir_query_types::wire::WireFaultCode::ResyncRequired
             );
         }
         other => panic!("expected Error(downstream_resync_required), got {other:?}"),

@@ -31,9 +31,9 @@
     ]
   },
   "scripts": {
-    "build": "napi build --platform --release --output-dir native --js index.js --dts index.d.ts",
+    "build": "napi build --platform --release --output-dir native --js index.js --dts index.d.ts && python -I ../../../packaging/clients/loader.py native/index.js",
     "prebuild:debug": "npm --prefix ../shamir-client-ts run build && tsc --target ES2022 --module commonjs --moduleResolution bundler --skipLibCheck --rootDir .. --outDir node_modules/.builder-test src/tests/builder-example.ts && node --test src/tests/wrapper.test.js src/tests/execute.test.js",
-    "build:debug": "napi build --platform --output-dir native --js index.js --dts index.d.ts",
+    "build:debug": "napi build --platform --output-dir native --js index.js --dts index.d.ts && python -I ../../../packaging/clients/loader.py native/index.js",
     "prepack": "python -I ../../../packaging/licenses/collect.py --profile binding --output THIRD-PARTY-LICENSES --project-licenses"
   },
   "dependencies": {

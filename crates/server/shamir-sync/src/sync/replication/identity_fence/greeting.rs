@@ -53,6 +53,8 @@ pub(crate) struct Greeting<'a> {
     pub(crate) identity_fence: bool,
     /// A Hello has been accepted.
     pub(crate) accepted: bool,
+    /// The journal floor the last accepted Hello gave for this repository.
+    pub(crate) journal_floor: u64,
     /// Nothing is pulled until a Hello is accepted.
     pub(crate) required: bool,
     /// [`ReplSource::sessions_lost`] when the last Hello was sent.
@@ -80,6 +82,12 @@ impl Greeting<'_> {
             self.accepted = false;
             self.required = true;
         }
+    }
+
+    /// Nothing is pulled until the leader has been greeted again.
+    pub(crate) fn ask_again(&mut self) {
+        self.accepted = false;
+        self.required = true;
     }
 
     /// Whether a Hello is to be sent now. An optional one waits out its
@@ -137,6 +145,12 @@ impl Greeting<'_> {
         self.retry_at = None;
         self.key_mismatch = None;
         self.key_reported = None;
+        if let ReplResponse::Hello { repos, .. } = &reply {
+            self.journal_floor = repos
+                .iter()
+                .find(|r| r.db == self.db_name && r.repo == self.repo_name)
+                .map_or(0, |r| r.journal_floor);
+        }
         self.followed = FollowedTables::from_hello(&reply, self.db_name, self.repo_name);
         self.trust.listed(self.followed.as_ref());
         Ok(())

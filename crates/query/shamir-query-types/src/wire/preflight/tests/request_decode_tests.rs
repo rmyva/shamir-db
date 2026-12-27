@@ -18,7 +18,9 @@ use crate::read::{ReadQuery, ScopeTable, Select};
 use crate::wire::codec::{wire_encode, StrictIdsError};
 use crate::wire::preflight::numeric_caps::{AliasCollection, NumericPreflightError};
 use crate::wire::preflight::numeric_root::RootRefusal;
-use crate::wire::preflight::raw_cursor::{RawCursorError, MAX_RAW_WIRE_DEPTH};
+use crate::wire::preflight::raw_cursor::{
+    walk_raw_body, walk_raw_request_body, RawCursorError, MAX_RAW_WIRE_DEPTH, MAX_REQUEST_VALUES,
+};
 use crate::wire::{
     ActiveKeysChoice, ChangePasswordSecrets, CursorId, DbRequest, ReplRequest,
     CURRENT_QUERY_LANG_VERSION,
@@ -856,5 +858,41 @@ fn bare_batch_body_passes_the_preliminary_limits_and_a_deep_one_does_not() {
         Err(RequestDecodeError::NumericDepth(
             RawCursorError::DepthExceeded
         ))
+    ));
+}
+
+/// An array of `count` nils: one value each, plus the array itself.
+fn nil_array(count: u32) -> Vec<u8> {
+    let mut body = vec![0xdd];
+    body.extend_from_slice(&count.to_be_bytes());
+    body.resize(body.len() + count as usize, 0xc0);
+    body
+}
+
+#[test]
+fn value_count_bound_is_inclusive() {
+    let at = nil_array(MAX_REQUEST_VALUES as u32 - 1);
+    let above = nil_array(MAX_REQUEST_VALUES as u32);
+    assert_eq!(walk_raw_request_body(&at), Ok(true));
+    assert_eq!(walk_raw_request_body(&above), Ok(false));
+    assert_eq!(walk_raw_request_body(&nil_array(0)), Ok(true));
+    assert_eq!(walk_raw_request_body(&[]), Err(RawCursorError::Truncated));
+    // Replies use the uncounted walk.
+    assert_eq!(walk_raw_body(&above), Ok(()));
+}
+
+/// The old raw pass accepted this and left it to the typed decoder.
+#[test]
+fn a_request_with_too_many_values_is_refused_before_the_typed_decode() {
+    // {numeric key: [nil, ...]}: admitted by the root check.
+    let mut body = vec![0x81, 0x02];
+    body.extend_from_slice(&nil_array(MAX_REQUEST_VALUES as u32));
+    assert!(matches!(
+        decode_db_request(&body),
+        Err(RequestDecodeError::TooManyValues)
+    ));
+    assert!(matches!(
+        check_batch_request_body(&body),
+        Err(RequestDecodeError::TooManyValues)
     ));
 }

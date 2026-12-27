@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::Actor;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -146,7 +146,7 @@ async fn reversed_hints_and_lag_recover_exact_journal_set() {
                 out.try_send(event.commit_version).unwrap();
                 std::future::ready(true)
             },
-            |_| async { panic!("lag is not a journal gap") },
+            |_, _| async { panic!("lag is not a journal gap") },
         )
         .await
         .unwrap();
@@ -182,7 +182,7 @@ async fn short_filtered_sparse_pages_continue_until_confirmed_empty() {
             }
             std::future::ready(true)
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     )
     .await
     .unwrap();
@@ -215,7 +215,7 @@ async fn confirmation_timeout_retries_without_another_commit() {
             out.try_send(event.commit_version).unwrap();
             std::future::ready(true)
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     )
     .await
     .unwrap();
@@ -251,7 +251,7 @@ async fn unresolved_prefix_parks_then_abort_progress_releases_without_hint() {
             out.try_send(event.commit_version).unwrap();
             std::future::ready(true)
         },
-        |_| async { panic!("unresolved prefix is not a gap") },
+        |_, _| async { panic!("unresolved prefix is not a gap") },
     );
     tokio::pin!(drain);
     tokio::select! {
@@ -287,7 +287,7 @@ async fn journal_gap_and_read_error_are_terminal_without_suffix() {
             &mut states,
             true,
             |_, _| async { panic!("terminal page cannot deliver suffix") },
-            |at| {
+            |_ri, at| {
                 out.try_send(at).unwrap();
                 std::future::ready(())
             },
@@ -308,14 +308,21 @@ struct Sink {
 }
 
 impl PushSink for Sink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let envelope = decode_push(&frame).unwrap();
-        if envelope.kind == PushKind::Event && envelope.seq == 1 {
-            self.rejected.notify_one();
-            return Err(PushRejected);
-        }
-        self.frames.try_send(envelope).unwrap();
-        Ok(())
+        let rejected = &self.rejected;
+        let frames = &self.frames;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            if envelope.kind == PushKind::Event && envelope.seq == 1 {
+                rejected.notify_one();
+                retained = Some(envelope);
+                return Err(PushRejected);
+            }
+            frames.try_send(envelope).unwrap();
+            Ok(())
+        }))
     }
 }
 
@@ -356,7 +363,7 @@ async fn rejected_second_frame_does_not_advance_event_cursor() {
                 true
             }
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     )
     .await;
     assert!(result.is_err());
@@ -384,7 +391,7 @@ async fn clean_idle_repo_does_not_read_or_wait_for_progress_again() {
         &mut states,
         false,
         |_, _| async { panic!("idle delivery") },
-        |_| async { panic!("idle gap") },
+        |_, _| async { panic!("idle gap") },
     );
     tokio::pin!(drain);
     // Drive until the drain reports the clean receiver-only waiting state.
@@ -459,14 +466,22 @@ struct SnapshotSink {
 }
 
 impl PushSink for SnapshotSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let envelope = decode_push(&frame).unwrap();
-        if !self.released.load(Ordering::Acquire) {
-            self.entered.notify_one();
-            return Err(PushRejected);
-        }
-        self.frames.try_send(envelope).unwrap();
-        Ok(())
+        let released = &self.released;
+        let entered = &self.entered;
+        let frames = &self.frames;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            if !released.load(Ordering::Acquire) {
+                entered.notify_one();
+                retained = Some(envelope);
+                return Err(PushRejected);
+            }
+            frames.try_send(envelope).unwrap();
+            Ok(())
+        }))
     }
 }
 
@@ -691,7 +706,7 @@ async fn subscribers_with_distinct_cursors_are_isolated_from_rejected_sink() {
         &mut slow_states,
         true,
         |_, _| try_push_event(&push, 1, &seq, b"blocked"),
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     );
     tokio::pin!(slow);
     tokio::select! {
@@ -709,7 +724,7 @@ async fn subscribers_with_distinct_cursors_are_isolated_from_rejected_sink() {
             out.try_send(event.commit_version).unwrap();
             std::future::ready(true)
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     )
     .await
     .unwrap();
@@ -743,7 +758,7 @@ async fn late_older_broadcast_after_delivery_does_not_duplicate() {
             out.try_send(event.commit_version).unwrap();
             std::future::ready(true)
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     );
     tokio::pin!(drain);
     tokio::select! {
@@ -796,7 +811,7 @@ async fn progress_wait_does_not_block_another_repository() {
             out.try_send((ri, event.commit_version)).unwrap();
             std::future::ready(true)
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     );
     tokio::pin!(drain);
     tokio::select! {
@@ -853,7 +868,7 @@ async fn an_ending_stream_drains_every_repository_to_its_end() {
             out.try_send((ri, event.commit_version)).unwrap();
             std::future::ready(true)
         },
-        |_| async { panic!("unexpected gap") },
+        |_, _| async { panic!("unexpected gap") },
     )
     .await
     .unwrap();

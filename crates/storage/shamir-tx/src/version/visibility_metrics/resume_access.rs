@@ -20,6 +20,15 @@ impl RepoTxGate {
         self.receipt_native.load(Ordering::Acquire)
     }
 
+    /// Opt this gate OUT of receipt-native visibility bounds
+    /// (engine-side follower abandonment, #2626): after the follower v3
+    /// provenance is durably retired, ordinary writes publish through the
+    /// standard guard path, so the materialize→publish bounding and the
+    /// watermark side effects of receipt materialization must stop.
+    pub fn disable_receipt_native_visibility(&self) {
+        self.receipt_native.store(false, Ordering::Release);
+    }
+
     /// Allocate a unique tx-id. Lock-free.
     pub fn fresh_tx_id(&self) -> TxId {
         TxId::new(self.next_tx_id.fetch_add(1, Ordering::Relaxed))

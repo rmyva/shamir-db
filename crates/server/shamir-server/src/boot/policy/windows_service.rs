@@ -78,15 +78,13 @@ fn service_main_inner() -> anyhow::Result<()> {
     let config_path = config_path_from_args(std::env::args_os())
         .ok_or_else(|| anyhow::anyhow!("--config and its value are required"))?;
 
+    crate::service::refuse_password_argument(&args)?;
+
     // Parse optional bootstrap flags.
     let skip_bootstrap = args.iter().any(|a| a == "--skip-bootstrap");
     let bootstrap_user = args
         .iter()
         .position(|a| a == "--bootstrap-user")
-        .and_then(|i| args.get(i + 1).cloned());
-    let bootstrap_password = args
-        .iter()
-        .position(|a| a == "--bootstrap-password")
         .and_then(|i| args.get(i + 1).cloned());
     let bootstrap_token_path = args
         .iter()
@@ -157,12 +155,6 @@ fn service_main_inner() -> anyhow::Result<()> {
     // Construct bootstrap policy.
     let bootstrap = if skip_bootstrap {
         BootstrapMode::Skip
-    } else if let Some(pw) = bootstrap_password {
-        BootstrapMode::Password {
-            username: bootstrap_user
-                .unwrap_or_else(|| crate::boot::bootstrap::DEFAULT_BOOTSTRAP_NAME.to_string()),
-            password: zeroize::Zeroizing::new(pw.into_bytes()),
-        }
     } else {
         BootstrapMode::RandomToken {
             username: bootstrap_user,

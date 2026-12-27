@@ -109,16 +109,16 @@ describe('hostile: byte substitutions 00/ff/7f/80 at every offset', () => {
     // (530 accept / 434 reject). The password-change key choice adds one
     // accept and two rejects, the fault codes 60..84 add 25 accepts, and
     // the eight artifact rows moved from reject to accept; with the login-key
-    // rows, later reply rows, the fault codes 98..111 and the journal holds: 1062 (627 / 435).
+    // rows, later reply rows, the fault codes 98..111 and the journal holds: 1063 (628 / 435).
     expect(
       corpusSize,
-      `corpus size mismatch: expected 1062 vectors, got ${corpusSize}; ` +
+      `corpus size mismatch: expected 1063 vectors, got ${corpusSize}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(1062);
+    ).toBe(1063);
     expect(
       accepts.length,
-      `accept seed count mismatch: expected 627, got ${accepts.length}; ` +
+      `accept seed count mismatch: expected 628, got ${accepts.length}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(627);
+    ).toBe(628);
   });
 });

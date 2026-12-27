@@ -255,15 +255,40 @@ async fn corrupt_missing_bindings_deleted_and_aborted_rows() {
     let manifest: Manifest = decode(&fs::read(out.join("manifest.mpack")).unwrap()).unwrap();
     assert!(manifest.tables.iter().all(|table| table.live_records == 0));
     assert_eq!(manifest.version, aborted);
-    let mut corrupt = TMap::default();
-    corrupt.insert(InternerKey::new(999999), InnerValue::Int(7));
-    mvcc.set_versioned_no_wait(
-        RecordKey::from_slice(key.as_slice()),
-        InnerValue::Map(corrupt).to_bytes().unwrap(),
-    )
-    .await
-    .unwrap();
-    assert!(export_open(
+}
+
+/// A record payload referencing an interner id with NO binding must fail the
+/// export with the typed "missing row binding" error — not an earlier
+/// unrelated rejection. Runs on its OWN fresh fixture: a prior export /
+/// abort on the same source must not mask or shadow the failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_row_binding_export_names_the_binding() {
+    let source = fixture().await;
+    let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
+    let table = repo.get_table("rows").await.unwrap();
+    let mvcc = table.mvcc_store_for_test().unwrap();
+    let manager = repo.repo_interner().await.unwrap();
+    let interner = manager.get().await.unwrap();
+
+    // Unit oracle: the corrupt payload decodes and references exactly one
+    // unbound id, which the fresh interner cannot resolve.
+    let mut corrupt_map = TMap::default();
+    corrupt_map.insert(InternerKey::new(999999), InnerValue::Int(7));
+    let corrupt = InnerValue::Map(corrupt_map).to_bytes().unwrap().to_vec();
+    let corrupt_ids = referenced(&corrupt).expect("corrupt payload decodes");
+    assert_eq!(corrupt_ids.len(), 1);
+    assert!(corrupt_ids.contains_key(&999999));
+    assert!(
+        interner.get_str(&InternerKey::new(999999)).is_none(),
+        "id 999999 must have no binding in the fresh interner"
+    );
+
+    mvcc.set_versioned_no_wait(RecordKey::from_slice(b"bad"), corrupt.into())
+        .await
+        .unwrap();
+    let dir = TempDir::new().unwrap();
+    let error = export_open(
         &source,
         "app",
         "main",
@@ -272,15 +297,32 @@ async fn corrupt_missing_bindings_deleted_and_aborted_rows() {
     )
     .await
     .unwrap_err()
-    .to_string()
-    .contains("binding"));
-    mvcc.set_versioned_no_wait(RecordKey::from_slice(key.as_slice()), vec![0xc1].into())
+    .to_string();
+    assert!(
+        error.contains("binding"),
+        "the export must reject the unbound interner id with the binding error: {error}"
+    );
+}
+
+/// An undecodable record payload must fail the export — on its OWN fresh
+/// fixture, so no earlier export on the same source can shadow the case.
+#[cfg(unix)]
+#[tokio::test]
+async fn corrupt_undecodable_record_export_fails_on_fresh_fixture() {
+    let source = fixture().await;
+    let repo = source.get_db("app").unwrap().get_repo("main").unwrap();
+    let table = repo.get_table("rows").await.unwrap();
+    let mvcc = table.mvcc_store_for_test().unwrap();
+    assert!(referenced(&[0xc1]).is_err(), "0xc1 is not a record map");
+    mvcc.set_versioned_no_wait(RecordKey::from_slice(b"bad"), vec![0xc1].into())
         .await
         .unwrap();
+    let dir = TempDir::new().unwrap();
     assert!(
         export_open(&source, "app", "main", &dir.path().join("corrupt"), 1024)
             .await
-            .is_err()
+            .is_err(),
+        "the export must refuse an undecodable record payload"
     );
 }
 

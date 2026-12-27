@@ -44,6 +44,10 @@ impl FunctionDdlLocks {
         let _ = self.acquired_hook.set(hook);
     }
 
+    pub(in crate::shamir_db::shamir_db) fn is_active(&self, name: &str) -> bool {
+        self.entries.contains_sync(name)
+    }
+
     #[cfg(test)]
     pub(in crate::shamir_db::shamir_db) fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -107,6 +111,20 @@ impl Drop for FunctionDdlGuard<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());
         drop(self.lease.take());
+    }
+}
+
+impl FunctionDdlGuard<'_> {
+    /// #2639: detach the guard from the borrowing [`FunctionDdlLocks`] so it
+    /// can cross `tokio::spawn`, keeping the mutex guard and key lease alive.
+    pub(in crate::shamir_db::shamir_db) fn into_owned(mut self) -> FunctionDdlGuard<'static> {
+        // Take both fields first: `self` would otherwise run `Drop`, which
+        // releases the mutex guard and removes the key lease.
+        FunctionDdlGuard {
+            guard: self.guard.take(),
+            lease: self.lease.take(),
+            _borrow: PhantomData,
+        }
     }
 }
 

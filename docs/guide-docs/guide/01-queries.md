@@ -77,8 +77,9 @@ db.query('users').where(filter.like('email', '%@example.com'))
 db.query('users').where(filter.ilike('email', '%@EXAMPLE.COM'))
 ```
 
-`%` is any sequence, `_` is one character. `ilike` is the case-insensitive
-variant.
+`%` is any sequence, `_` is one character; both match line breaks too, as in
+SQL. `ilike` is the case-insensitive variant. In `regex`, `.` does not match a
+line break unless the pattern starts with `(?s)`.
 
 ### `exists` / `notExists` — whether a record has the field
 

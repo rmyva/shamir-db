@@ -14,13 +14,38 @@ use super::super::support::{add_repository, has_row, open, try_open};
 
 /// Three repositories of database `a`, closed again. Returns them in the
 /// order of the catalogue, each with its rows; repository `r` lives in `a-r`.
-async fn three_repositories(root: &Path) -> Vec<(String, Vec<RecordId>)> {
+async fn three_repositories(root: &Path, legacy: bool) -> Vec<(String, Vec<RecordId>)> {
     let db = open(root).await;
     db.create_db("a").await.unwrap();
     let mut added = Vec::new();
     for repo in ["r1", "r2", "r3"] {
         let ids = add_repository(&db, root, "a", repo, &format!("a-{repo}")).await;
         added.push((repo.to_string(), ids));
+    }
+    if legacy {
+        // Old rows without the `on_disk` marker reach the backend instead of
+        // the loss check, so the broken directory is refused by the store.
+        for mut row in db.system_store().load_repositories().await.unwrap() {
+            let crate::types::value::QueryValue::Map(fields) = &mut row else {
+                panic!("the repository record is a map");
+            };
+            assert!(fields.shift_remove("on_disk").is_some());
+            // The save merges with the stored row, so the old shape is
+            // written as a fresh row: the catalogued one is removed first.
+            let name = row["repo_name"].as_str().unwrap();
+            db.system_store()
+                .remove_repository("a", name)
+                .await
+                .unwrap();
+            db.system_store().save_repository_meta(&row).await.unwrap();
+            let rewritten = db
+                .system_store()
+                .load_repository_record("a", name)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(rewritten.get("on_disk").is_none());
+        }
     }
     let rows = db.system_store().load_repositories().await.unwrap();
     let ordered = rows
@@ -49,7 +74,7 @@ async fn next(finished: &mut UnboundedReceiver<(String, bool)>) -> (String, bool
 #[tokio::test]
 async fn a_held_repository_does_not_hold_back_the_others() {
     let dir = tempfile::tempdir().unwrap();
-    let repos = three_repositories(dir.path()).await;
+    let repos = three_repositories(dir.path(), false).await;
     let (probe, mut finished) = OpenProbe::install(dir.path(), &format!("a-{}", repos[0].0));
 
     let (opened, ()) = tokio::join!(try_open(dir.path(), false), async {
@@ -76,7 +101,7 @@ async fn a_held_repository_does_not_hold_back_the_others() {
 #[tokio::test]
 async fn the_first_failed_row_is_reported_and_the_others_still_open() {
     let dir = tempfile::tempdir().unwrap();
-    let repos = three_repositories(dir.path()).await;
+    let repos = three_repositories(dir.path(), true).await;
     let [first, second, third] = [0, 1, 2].map(|row| format!("a-{}", repos[row].0));
 
     // Not a directory: the backend refuses it.

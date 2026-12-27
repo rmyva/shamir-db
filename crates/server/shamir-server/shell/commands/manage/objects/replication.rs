@@ -74,6 +74,10 @@ pub(in crate::shell) enum ReplicationCli {
     },
     SubscriptionDrop {
         name: String,
+        /// Also release the quarantine held for this subscription (local
+        /// data stays in place; seed data is NOT removed).
+        #[arg(long)]
+        confirm_quarantine: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -270,9 +274,24 @@ impl ReplicationCli {
                 let guard = Guard::Change { yes };
                 Plan::admin(id, "CreateSubscription", guard, op, Reply::Ack)
             }
-            Self::SubscriptionDrop { name, yes } => {
-                let loss = format!("the subscription {name} and its pull position");
-                let op = ddl::drop_subscription(name)
+            Self::SubscriptionDrop {
+                name,
+                confirm_quarantine,
+                yes,
+            } => {
+                let loss = format!(
+                    "the subscription {name} and its pull position{}",
+                    if confirm_quarantine {
+                        " (quarantine released; local data stays in place)"
+                    } else {
+                        ""
+                    }
+                );
+                let mut op = ddl::drop_subscription(name);
+                if confirm_quarantine {
+                    op = op.confirm_quarantine();
+                }
+                let op = op
                     .hmac(String::new())
                     .build()
                     .map_err(|_| ShellError::Usage)?;

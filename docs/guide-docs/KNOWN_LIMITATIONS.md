@@ -39,6 +39,17 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 ## 1. Transactions
 
+- **One `update` or `delete` cannot change more rows than a transaction holds.**
+  The rows are collected in memory before anything is staged; past
+  `max_tx_bytes` (else 64 MiB) of row bytes the statement is refused with
+  `tx_too_large`, a `delete` included. There is no streaming mass write: split
+  the work by a narrower condition. The limit is checked per statement against
+  the rows already staged; inserts and upserts are not stopped by it before the
+  commit or the end of the interactive step. The deadline and cancellation are
+  checked between scan batches of 1000 rows, not during the foreign-key scans
+  or while the changes are staged. Sources:
+  `crates/engine/shamir-engine-table/src/write/update/select_rows.rs`,
+  `crates/engine/shamir-engine-table/src/write/update/row_budget.rs`.
 - **Write acknowledgements wait for contiguous settlement, not just their own
   projection.** For a transaction that allocates a version and ordinary
   non-transactional writes, the visibility wait requires W to reach that version:
@@ -77,6 +88,17 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   agree with each other or with one moment belong into a `snapshot` transaction.
   Sources: `crates/storage/shamir-tx/src/mvcc_store/write_receipt/cell_publish.rs`,
   `crates/storage/shamir-tx/src/gate/repo_tx_gate/core.rs`.
+- **`count(*)` over an indexed equality reads the rows it counts, not the whole
+  table.** With one `eq` or `in` condition on a regular or unique index and
+  nothing else, only the postings of the index lookup are read and checked
+  against the condition, so a row deleted or changed at that moment is not
+  counted. Other aggregate answers taken while rows change can still differ
+  from a later `select`. Source:
+  `crates/engine/shamir-engine-table/src/read/execution/dispatch.rs`.
+- **Search in a `pessimistic` transaction scans the table.** Vector, full-text
+  and functional conditions there do not use their index, and a vector search
+  holds shared locks on every row its other conditions admit (all rows when
+  there are none) until the transaction ends.
 - **Snapshot/Serializable table reads trade shortcuts for correctness.**
   Latest-state counter, secondary-index, MIN/MAX and sorted-order shortcuts
   are bypassed inside these transactions: reads scan the pinned MVCC snapshot
@@ -201,6 +223,15 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   index operations, reservations and read tracking.
 
 ## 2. Schemas
+
+- **One writer can exhaust the shared field-name dictionary.** All tables in a
+  repository share durable names. Deleting rows or restarting does not reclaim
+  those names. At the name or UTF-8 byte limit, new names are refused for all
+  writers in that repository; exhausting the shared process budget affects all
+  repositories in the process. Existing names remain usable. Monitor
+  `ShamirInternerRepoNearCap` and `ShamirInternerProcessNearCap`. Both fire
+  on the first evaluation showing at least 80% usage. Scraping, evaluation
+  and delivery take time: the quota can run out before notification.
 
 - **Rules given to `create_table` are enforced; earlier builds ignored
   them.** A table created with `schema` by an earlier build has no rules:
@@ -363,6 +394,26 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   their words are still compared as the field's `fts` index compares them.
   Words are compared as written, without word endings, on a field with no `fts`
   index, in a `$cond` condition and in the filter of a live subscription.
+- **Old `stemmed_*` indexes are not detected.** An index filled by a build that
+  cut words only at spaces keeps its old entries until it is dropped and created
+  again.
+- **The `unicode` tokenizer now keeps an attached combining acute accent
+  (U+0301) inside a word instead of splitting the word there; n-gram indexes
+  still split a word at the mark; whitespace and `stemmed_*` tokenizers are
+  unchanged.** Nothing marks an old `unicode` index as such: one filled by an
+  earlier build keeps its split entries until it is dropped and created again.
+  Tokens are compared as written, without Unicode normalisation: composed and
+  decomposed forms of the same word are different tokens.
+- **Vector tombstones are never compacted and vectors are stored twice.** A
+  non-quantized vector index holds each live vector both in the HNSW graph and
+  in a lookup map — roughly 8 × `dim` bytes per live vector plus 4 × `dim`
+  bytes per tombstone, excluding graph, map and allocator overhead. The
+  compaction that would drop tombstones is not wired into any production path,
+  and the rebuild at a restart that drops them is not a guaranteed or
+  scheduled cleanup mechanism (see `docs/guide-docs/guide/06-search.md` §11).
+- **Ranked search reads every entry of each query word.** The entries are not
+  counted in the rows a request examined and have no limit of their own; a query
+  holds at most 1024 different words.
 - **One vector index per table.** DDL refuses to create a second vector
   index on a table that already has one, regardless of field or
   dimension — `staged_vectors` in `TxContext` keys by table token (not
@@ -459,13 +510,19 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   best-effort `gap` push (§9 of the same doc); there is no
   client-presentable resume token that guarantees exactly-once replay.
 - **Chronic push backpressure closes the subscription.** Required Event,
-  Ready, and Gap frames retain their serialized bytes for up to
-  `SLOW_CONSUMER_THRESHOLD` attempts (100), with 5 ms between attempts:
-  495 ms of retry sleep per frame, plus executor scheduling latency.
-  No event is silently dropped while the subscription stays open. On
-  exhaustion the bridge attempts `slow_consumer`, then `closed` (both
-  best-effort), and tears the subscription down; the client must reconcile
-  out-of-band and re-subscribe. See
+  Ready, and Gap frames hold their exact framed bytes in the reply byte
+  budget, under the session's share, from the first enqueue attempt through
+  queue retries until the write completes or the queued message is
+  discarded. Retry timing is unchanged: up to `SLOW_CONSUMER_THRESHOLD`
+  attempts (100), with 5 ms between attempts — 495 ms of retry sleep per
+  frame, plus executor scheduling latency. If the reservation cannot be
+  made, the frame is dropped immediately and the existing slow-consumer
+  shutdown path runs; on retry exhaustion the bridge attempts
+  `slow_consumer`, then `closed` (both best-effort), and tears the
+  subscription down. The temporary framing/encoding copies made while
+  wrapping a frame stay outside the ledger. No event is silently dropped
+  while the subscription stays open; the client must reconcile out-of-band
+  and re-subscribe. See
   `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` (bounded retry)
   and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`
   (best-effort terminal notification).
@@ -476,6 +533,14 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   single-leader replication is intended for read replicas, not clustering/HA.
   **`ReplMode::ReadOnly` is not enforced:** a follower accepts local writes.
   See [`guide/08-interconnect.md`](guide/08-interconnect.md).
+- **One transaction's journal event must fit one reply.** The leader accepts
+  transactions of up to 64 MiB, but a Pull reply is at most 16 MiB. A follower
+  cannot pass an event larger than that (a mass `UPDATE`/`DELETE`, or many large
+  rows in one transaction): the leader answers `ResultTooLarge`, the follower
+  keeps its data and its `active` state, retries, and after repeated failures
+  says so in `status_message`. There is no chunked transfer and no limit at
+  commit yet, so on a replicated repository split large writes into smaller
+  transactions; a follower already stopped there needs a new seed.
 - **Replicated map field ids are translated, not shared between interners.**
   Pull envelopes carry per-event id-to-name bindings; apply preflights referenced
   ids, persists follower-local bindings, and rewrites Put payloads before apply.
@@ -532,9 +597,18 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   first; **do not create secondary indexes there**. A missing follower repo
   causes backoff with `ReplError::UnknownFollowerRepo`
   (`crates/server/shamir-sync/src/sync/replication/follower_loop`). An
-  event touching a missing table is rejected with `UnknownTable` before version
-  allocation; the follower loop stops with `ApplyRejected` without advancing
-  the bookmark across that event. Sources:
+  event touching a missing table, an indexed table or a table without a version
+  store is rejected before version allocation; the subscription stops in the
+  state `schema_refused`, without quarantine and without advancing the
+  bookmark, and continues on `Resume` after the schema is repaired.
+  `CREATE INDEX` on a subscribed repository is refused; the check is not
+  atomic with a subscription being created at the same moment. For the same
+  reason a follower without a seed cannot take tables whose rules need an
+  index (`unique`, foreign keys). The seed export refuses foreign-key (and
+  `references`) rules outright (`UNPORTABLE`,
+  `crates/server/shamir-sync/src/sync/replication_seed/export/schema_as_names.rs`)
+  and excludes the indexes such rules need.
+  Sources:
   `crates/engine/shamir-engine/src/tx/apply_replicated.rs`,
   `crates/server/shamir-sync/src/sync/replication/follower_loop`.
 - **Journal pulls preserve settled version order; cold recovery reconciles
@@ -638,7 +712,8 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   starts with its first write after a server start: until then nothing is
   removed.
 - **Detected gaps stop replication, but `Resume` does not repair data.**
-  When the leader reports a `gap_at` at or after the requested `from_version`,
+  When the leader reports a `gap_at` at or after the requested `from_version`
+  and confirms it (`gap_first`/`gap_through` or the journal floor),
   the loop stops before applying the response's events with
   `ReplError::JournalGap`; the supervisor marks the subscription
   `resync_required`, visible via `ReplicationStatus`/`ListSubscriptions`.
@@ -654,20 +729,34 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   non-retryable), and local changefeed/journal pulls
   (`read_changelog_bounded`, the local subscriber bridge) fail with
   `DbError::ResyncRequired` — the consumer must reseed, not keep tailing
-  stale state; the downstream serve refusal (`downstream_resync_required`,
-  PR8) is unchanged. Status, `ReplicationStatus`/`ListSubscriptions`
+  stale state. Pull returns `resync_required` (32) at admission or journal
+  read and `replication_destination_quarantined` (55) if quarantine is
+  detected at the final check before replying. Status, `ReplicationStatus`/`ListSubscriptions`
   (which already echo `state` and `status_message` verbatim), DESCRIBE and
   other admin ops stay readable so the operator can see why; the
   quarantine lifts only through the operator path: the row carries a durable
   `quarantined` marker (plus the `resync_from_receipt` baseline), so plain
   admin `Resume` — and even `Pause`/`SetProfile` — of a quarantined
   subscription are refused with the typed `resync_required` error; the
-  the procedure is to DROP the quarantined subscription, install a replacement
-  seed with the real installer — into a NEW follower data directory (the
-  installer refuses an existing ordinary destination repository/database) —
-  which creates a FRESH paused subscription bound to the new `seed_receipt`,
+  quarantined subscription cannot be dropped without an explicit
+  confirmation (wire field `confirm_quarantine`, default `false`: Rust
+  builder `.confirm_quarantine()`, TypeScript/Node `{ confirmQuarantine:
+  true }`, shell `--confirm-quarantine`); without it the drop is refused
+  with `replication_destination_quarantined`. With the confirmation the
+  drop succeeds and EVERY destination the subscription covered is released
+  (each becomes an ordinary repository, unless independently quarantined by
+  another subscription): its data stays on disk and reads as ordinary data,
+  but nothing proves it current - do not promote it without verifying
+  against the source. The detached repository keeps no usable follower
+  seed provenance (the receipt/bookmark are detached at the drop
+  checkpoint), so it cannot Resume again; recovery by replacement seed is
+  independent and still goes into a NEW follower data directory (the
+  installer refuses an existing ordinary destination repository/database),
+  which creates a FRESH
+  paused subscription bound to the new `seed_receipt`,
   then `Resume` that fresh row, per the
-  runbook, or drop the subscription. Runtime clean-horizon checkpoints
+  runbook.
+  Runtime clean-horizon checkpoints
   bound the retained local WAL; retention enforcement follows the configured
   refusal or conservative GAP policy. PR4 cold reconciliation means an
   unclean crash alone no longer implies reseeding: a seed is needed when the
@@ -712,8 +801,17 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   RAM-only. This stops silent history swaps; it does NOT repair the
   follower's data — recovery stays the operator runbook above, and since
   PR8b ordinary reads and local changefeed pulls of the quarantined
-  destination are refused (`resync_required`) until the operator reseeds
-  via the DROP + install + Resume procedure described above. Pre-PR7
+  destination are refused (`resync_required`) — replacing the follower in
+  a SEPARATE directory does not lift the OLD directory's quarantine: only
+  an explicit `confirm_quarantine` `DROP` releases the old destinations
+  (unless another subscription still owns them). The confirmed drop
+  finishes any outstanding receipt first; part of it may already be
+  persisted, and a receipt that cannot be finished prevents deleting the
+  subscription — remedy the cause and retry. On success the
+  repository becomes an ordinary writable one, with its stale data NOT
+  repaired and the follower's seed provenance (receipt, bookmark) not
+  preserved. Replacement-seed recovery is independent of the drop:
+  install + Resume as described above. Pre-PR7
   subscriptions adopt the first observed identity once (one WARN line).
   Identity lives in the actual advancing bookmark value and is preserved on
   every advance. Missing identity fails closed even on first contact; no
@@ -749,19 +847,56 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   old bookmark and its previously served speculative pages: this mode
   advertises speculative consistency, not linearizability. A refused
   bookmark marks the subscription `resync_required` (counter
-  `shamir_repl_resync_required_total`) and it stays quarantined until a
-  replacement seed is installed (and since PR8b ordinary reads and local
+  `shamir_repl_resync_required_total`) and it stays quarantined: replacing
+  the follower in a SEPARATE directory does not lift the OLD directory's
+  quarantine; only dropping the subscription with the explicit
+  `confirm_quarantine` confirmation releases the old destinations, unless
+  another subscription still owns them (and since PR8b ordinary reads
+  and local
   changefeed pulls of the destination fail with `resync_required` while it
-  lasts); legacy peers omitting lineage/epoch
+  lasts); ordinary writes of a shared destination stay blocked only while an
+  unresolved reservation from an interrupted apply exists — the LAST
+  confirmed drop finishes the outstanding receipt first (applied versions
+  and a verified journal suffix survive; allocations proven never written
+  settle as aborted) and then retires the seed provenance; legacy peers omitting lineage/epoch
   identity are refused (`MissingIdentity`) and never adopted. Sources:
   `crates/server/shamir-sync/src/sync/replication/identity_fence`,
   `crates/engine/shamir-engine-repo/src/meta/repo_identity.rs`,
   `crates/engine/shamir-engine/src/repo/durability_policy/`.
-- **Duplicate loops and bookmark crash risk.** Two subscriptions for the
-  same `(db, repo)` start two loops; bookmark advancement is not atomic.
-  The bookmark is stored in `__tx__` without flush ordering against follower
-  data, so after a crash it may be ahead of the data. This persistence risk
-  is **not verified on the on-disk engine**.
+- **One owner per repository; the bookmark lags the data at worst.** The
+  supervisor admits one owner per `(db, repo)`: a second subscription
+  covering the same repository is marked terminal `duplicate_owner` at
+  start (`supervisor/start.rs`). The receipt pipeline materializes data,
+  counters, local journal and the receipt in ONE atomic batch, then a
+  separate later checkpoint writes bookmark+J and retires the receipt
+  (`follower_durability/receipt/`): a crash between the two costs at most
+  a re-read of the same batch, never a bookmark ahead of the applied data.
+- **Live-replica tracking is nominally capped, first-come, and per
+  repository.** Positions of pulling replicas are held in memory per
+  repository, to a nominal threshold of 1024 entries (the count check and
+  insert are not one step, so concurrent starts can overshoot),
+  each forgotten after 600 s without a pull; a replica past the threshold
+  silently holds nothing and the journal's age limit no
+  longer waits for it. The id is taken from the pull request, so one
+  replication account can occupy the places for 10 minutes; there is
+  no per-account quota (`durability_handle/live_replicas.rs`).
+- **`leader_epoch` is always 1; the lag metric is the last observed
+  value.** No production code path raises the epoch (only tests do), so
+  the VR-style stale-leader branch is unreachable; what fences a stale or
+  recreated source is the lineage/history-epoch identity fence (above).
+  `shamir_replication_lag_versions` is recomputed only on a
+  successful pull, so during an outage it does not grow; alert on
+  `ShamirReplicationStreamDown` instead.
+- **Publications do not filter what is served.** Pull is authorized by
+  the `replicator` role (or superuser) plus `Read` on the repository; the
+  leader does not consult publications. Deleting a publication stops no
+  replica at once; a seeded follower notices only at its next seeded
+  validation (Resume/Hello checks).
+- **Unseeded followers cannot take index-based rules.** `unique` and
+  foreign-key rules need an index, and indexes under a subscription are
+  refused (`replication_destination_bound`); the seed export refuses
+  foreign-key (and `references`) rules outright and excludes the indexes
+  such rules need (see `guide/09-seed-recovery.md` section 8).
 - **No on/off switch.** The follower `SubscriptionSupervisor` always boots and
   the leader-side `ReplRequest::Pull` is served to any superuser/replicator
   session (`crates/server/shamir-server/src/boot/config.rs`,
@@ -799,7 +934,25 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   (`crates/server/shamir-server-security/src/security/perimeter/byte_budget.rs`) makes a request wait for
   room, up to 30 s; a request that gets none is refused with `server_busy`
   before anything of it runs, and can be sent again. A reply holds its share
-  until it is written to the client. A client that does not read is
+  until it is written to the client. One session never holds
+  more than half of the cap at once (#2617), so a session that stops
+  reading its replies cannot take the whole budget — the other half stays
+  available to every other session. The boot refuses a configured cap below
+  twice `max_result_size_bytes` — a smaller cap would let the first reply
+  occupy the whole budget for its lifetime; the shipped profiles sit at 4×
+  or more, and an explicit `null` (unbounded) stays accepted. With that
+  headroom in place the share is never smaller than one max-size reply, so
+  refusable growth past the share fails the batch for the budget, and a
+  batch with any
+  write keeps its whole reservation from the start, so once a write's
+  effects are committed its reply's extra bytes are counted, not refused.
+  A subscription acknowledgement whose encoded reply grows past the budget
+  is refused `server_busy` like any other reply: its subscription
+  reservations are removed and no grant is emitted, so the client never
+  sees grants for subscriptions that no longer exist.
+  A per-session
+  share is not a per-user quota: one account spread over many sessions
+  still holds a proportional part of the budget. A client that does not read is
   disconnected after 30 s plus the time its reply takes at 128 KiB/s, so
   several slow readers of very long replies can still make others wait. An
   operator who genuinely needs unbounded behavior can still opt back in by
@@ -849,6 +1002,21 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   evaluated in every read plan, but `*` next to a named or computed column is
   refused, because it is not defined how the two would be merged. Name the
   columns instead.
+
+- **The request budget counts bytes as sent, not as decoded.** A decoded
+  request can take many times its size; one request is bounded by the value
+  count (`LIMITS_REFERENCE.md`), the sum of concurrent ones below 64 KiB each
+  or dense in values is not bounded by the 256 MiB.
+- **The per-account share of the request budget is charged per connection's
+  account.** The share (16 MiB) bounds what one
+  account's sessions hold together, but it amounts to a de-facto per-user
+  quota on large request bodies: an account with more than one oversized body
+  in flight is refused with `server_busy` while a smaller account is not.
+  The stream
+  transports close the connection when the share or the budget refuses a
+  body; HTTP answers 503 before the body is read. A reply's bytes are not
+  share-bounded the same way: once a write's effects are committed, its
+  reply's extra bytes are counted, not refused.
 
 ## 7. Numbers
 

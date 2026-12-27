@@ -12,12 +12,11 @@
 //!      - **epoch-fence (§5.2):** if the reply's epoch is strictly lower
 //!        than the max seen, terminate with [`ReplError::StaleLeaderEpoch`];
 //!        otherwise record the new max;
-//!      - **gap-stop (§5.3 / R1 simplification):** if the reply carries
-//!        `gap_at: Some(g)` with `g > from_version`, the follower is
-//!        permanently missing `[from_version, g)` — log at `warn!`/`error!`
-//!        and terminate with [`ReplError::JournalGap`] WITHOUT applying any
-//!        events in that same reply (the supervisor marks the subscription
-//!        `resync_required`; full automated snapshot reseed is R2);
+//!      - **gap-stop (§5.3 / R1 simplification):** a `gap_at >= from_version`
+//!        that the reply's `gap_first`/`gap_through` or the Hello's journal
+//!        floor confirms ends the loop with [`ReplError::JournalGap`] without
+//!        applying anything from that reply (the supervisor marks the
+//!        subscription `resync_required`); an unconfirmed one is asked again;
 //!      - decode the events payload (`Vec<ReplicatedEvent>`);
 //!      - apply the decoded batch through `apply_replicated_batch`: reserve
 //!        a flushed local-version upper bound before any history write, then

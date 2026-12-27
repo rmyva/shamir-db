@@ -36,8 +36,9 @@ impl VectorAdapter for RecordingAdapter {
     }
 
     async fn upsert_batch(&self, items: &[(RecordId, Vec<f32>)]) -> Result<(), VectorError> {
-        if items.iter().any(|(_, vec)| vec.len() != 1) {
-            return Err(VectorError::Internal("invalid dimension".into()));
+        // A negative coordinate stands for a failing store of the batch.
+        if items.iter().any(|(_, vec)| vec[0] < 0.0) {
+            return Err(VectorError::Internal("injected failure".into()));
         }
         let mut state = self.state.lock().unwrap();
         state.1.push(items.len());
@@ -118,7 +119,7 @@ async fn replay_batches_are_bounded_and_preserve_order_across_boundaries() {
 }
 
 #[tokio::test]
-async fn replay_rejects_nonfinite_delta_vector_without_mutating_adapter() {
+async fn replay_leaves_a_nonfinite_delta_vector_out() {
     let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     append_delta(
         &store,
@@ -130,24 +131,17 @@ async fn replay_rejects_nonfinite_delta_vector_without_mutating_adapter() {
     .unwrap();
 
     let adapter = HnswAdapter::new(1, VectorMetric::L2, HnswConfig::default());
-    let result = replay_delta(&store, "nonfinite", 0, &adapter).await;
-    assert!(
-        matches!(&result, Err(SnapshotError::Backend(message)) if message.contains("non-finite vector body")),
-        "expected non-finite delta refusal, got {result:?}"
-    );
-    assert_eq!(adapter.len(), 0);
-    assert!(adapter
-        .search(&[0.0], 10, SearchOpts::default(), None)
+    replay_delta(&store, "nonfinite", 0, &adapter)
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert_eq!(adapter.len(), 0);
 }
 
 #[tokio::test]
 async fn replay_batch_error_stops_later_operations() {
     let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let ops = vec![
-        DeltaOp::Upsert(rid(1), vec![1.0, 2.0]),
+        DeltaOp::Upsert(rid(1), vec![-1.0]),
         DeltaOp::Delete(rid(2)),
         DeltaOp::Upsert(rid(3), vec![3.0]),
     ];

@@ -471,6 +471,7 @@ fn fault_code(code: &str) -> Option<WireFaultCode> {
         "unsupported_query_version" => WireFaultCode::UnsupportedQueryVersion,
         "transaction_aborted" => WireFaultCode::TransactionAborted,
         "tx_rollback_only" => WireFaultCode::TxRollbackOnly,
+        "as_of_below_history_floor" => WireFaultCode::AsOfBelowHistoryFloor,
         _ => return None,
     })
 }

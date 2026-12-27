@@ -79,6 +79,7 @@ export const WIRE_FAULT_CODE_LABELS: readonly string[] = Object.freeze([
   'unsupported_query_version',
   'transaction_aborted',
   'tx_rollback_only',
+  'as_of_below_history_floor',
 ]);
 
 /** Highest registered fault code. */

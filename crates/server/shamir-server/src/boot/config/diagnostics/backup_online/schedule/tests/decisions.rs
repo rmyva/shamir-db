@@ -1,6 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::mem::discriminant;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -29,6 +31,52 @@ async fn expect_event(events: &mut mpsc::Receiver<Event>, expected: ScheduledRes
         .expect("scheduler stopped before publishing outcome");
     assert_eq!(discriminant(&result), discriminant(&expected));
     at
+}
+
+/// Operator-trusted symlink aliases (Unix): the nearest-existing-ancestor
+/// walk RESOLVES a symlinked ancestor (canonicalize) before the directory
+/// check, so a nonexistent child beneath a link to a real directory is
+/// accepted like the same child beneath the real directory — while a link
+/// resolving OUTSIDE every configured root still fails the canonical
+/// containment. No race or security sandbox claim: operators control the
+/// local filesystem.
+#[cfg(unix)]
+#[test]
+fn symlinked_ancestor_resolves_before_the_directory_check() {
+    let validate = super::super::destination::validate_allowed_destination;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let real = root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    // Alias INSIDE the root: link -> root/real.
+    let link = root.join("link");
+    symlink(&real, &link).unwrap();
+    // Alias resolving OUTSIDE the root: out -> <temp>/outside.
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let outside_link = root.join("out");
+    symlink(&outside, &outside_link).unwrap();
+
+    // The plain (link-free) nonexistent child is accepted (control).
+    validate(&real.join("child"), std::slice::from_ref(&root))
+        .expect("a plain nonexistent child inside the root is accepted");
+
+    // The same nonexistent child beneath the alias is accepted too: the
+    // ancestor `link` canonicalizes to `real`, which is a directory.
+    validate(
+        &link.join("child").join("grandchild"),
+        std::slice::from_ref(&root),
+    )
+    .expect("a nonexistent child beneath an alias inside the root is accepted");
+
+    // A nonexistent child beneath an alias resolving outside every root is
+    // denied by canonical containment.
+    let err = validate(&outside_link.join("child").join("grandchild"), &[root]).unwrap_err();
+    assert!(
+        matches!(err, StartBackupError::InvalidDestination(_)),
+        "{err:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

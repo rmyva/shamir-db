@@ -2,6 +2,9 @@
 //! replication destination fail closed; status/DESCRIBE stay readable;
 //! healthy and non-replicated repos are unaffected.
 
+#[path = "acl_tests.rs"]
+mod acl_tests;
+
 use super::validation::{assert_absent_quarantined, numeric_status_response};
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;

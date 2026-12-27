@@ -16,10 +16,11 @@ import pathlib
 import re
 import tarfile
 
+NODE_LOADER = "package/native/index.js"
 REQUIRED_MEMBERS = {
     "rust-bundle": ("Cargo.toml", "Cargo.lock", "crates/client/shamir-client/src/lib.rs"),
     "ts": ("package/dist/index.js", "package/dist/index.d.ts", "package/dist/browser.js"),
-    "node": ("package/js/wrapper.js", "package/js/wrapper.d.ts"),
+    "node": ("package/js/wrapper.js", "package/js/wrapper.d.ts", NODE_LOADER),
 }
 FILENAME_EXTENSION = {
     "rust-bundle": ".tar.gz",
@@ -94,7 +95,8 @@ def record(file: pathlib.Path, tag: str, revision: str) -> None:
     file.with_name(file.name + ".release-meta").write_text(manifest_text(tag, revision), encoding="utf-8")
 
 
-def verify(kind: str, file: pathlib.Path, tag: str, revision: str) -> None:
+def verify(kind: str, file: pathlib.Path, tag: str, revision: str,
+           node_loader_reference: bytes | pathlib.Path | None = None) -> None:
     expected_name = f"{FILENAME_PREFIX[kind]}-{tag}{FILENAME_EXTENSION[kind]}"
     if file.name != expected_name:
         raise PackageError(f"attachment filename {file.name!r} does not match the release tag {tag!r} (expected {expected_name!r})")
@@ -114,8 +116,23 @@ def verify(kind: str, file: pathlib.Path, tag: str, revision: str) -> None:
         manifest = parse_meta(members["RELEASE-MANIFEST"].decode("utf-8"), f"{file.name}:RELEASE-MANIFEST")
         if manifest["tag"] != tag or manifest["revision"] != revision:
             raise PackageError(f"{file.name}: internal RELEASE-MANIFEST disagrees with the release being verified")
-    if kind == "node" and not any(name.startswith("package/native/") and name.endswith(".node") for name in members):
-        raise PackageError(f"{file.name}: native binding tarball carries no prebuilt .node module")
+    if kind == "node":
+        if isinstance(node_loader_reference, pathlib.Path):
+            trusted_loader = node_loader_reference.read_bytes()
+        else:
+            trusted_loader = node_loader_reference
+        if trusted_loader is None:
+            raise PackageError("node verification requires a trusted loader reference (--node-loader-reference)")
+        # The checked-in loader may be checked out with CRLF endings; compare
+        # after normalizing line endings only (loader.py does the same).
+        loader = members[NODE_LOADER].replace(b"\r\n", b"\n")
+        if loader != trusted_loader.replace(b"\r\n", b"\n"):
+            raise PackageError(
+                f"{file.name}: packaged node loader {NODE_LOADER} does not match the trusted "
+                "reference loader captured before the build"
+            )
+        if not any(name.startswith("package/native/") and name.endswith(".node") for name in members):
+            raise PackageError(f"{file.name}: native binding tarball carries no prebuilt .node module")
 
 
 def main() -> int:
@@ -134,13 +151,19 @@ def main() -> int:
     verify_parser.add_argument("--file", required=True, type=pathlib.Path)
     verify_parser.add_argument("--tag", required=True)
     verify_parser.add_argument("--revision", required=True)
+    verify_parser.add_argument(
+        "--node-loader-reference",
+        type=pathlib.Path,
+        help="checked-in package/native/index.js captured before the npm build; required for --kind node",
+    )
     args = parser.parse_args()
     if args.command == "manifest":
         args.output.write_text(manifest_text(args.tag, args.revision), encoding="utf-8")
     elif args.command == "record":
         record(args.file, args.tag, args.revision)
     else:
-        verify(args.kind, args.file, args.tag, args.revision)
+        verify(args.kind, args.file, args.tag, args.revision,
+               node_loader_reference=args.node_loader_reference)
         print(f"verified {args.file.name} against tag {args.tag} revision {args.revision}")
     return 0
 

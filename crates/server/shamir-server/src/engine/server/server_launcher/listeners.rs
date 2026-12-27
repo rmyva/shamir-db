@@ -89,6 +89,9 @@ pub(super) struct ListenerEnv<'a> {
     pub(super) handler: &'a Arc<dyn RequestHandler>,
     pub(super) meta: &'a Arc<ServerMetaStore>,
     pub(super) handler_concrete: &'a Arc<ShamirDbHandler>,
+    /// The process-wide in-flight response-byte budget (RI-15) — the SAME
+    /// instance the handler clones; every stream listener shares it.
+    pub(super) response_budget: &'a crate::byte_budget::ByteBudget,
     pub(super) conn_tasks: &'a ConnTasks,
 }
 
@@ -152,6 +155,7 @@ impl ListenerEnv<'_> {
             auth_init_timeout,
             self.meta,
             self.handler_concrete.db(),
+            self.response_budget,
             self.conn_tasks.clone(),
         )
     }

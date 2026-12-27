@@ -143,16 +143,10 @@ impl TableManager {
         // empty staging stays in the write set and this tx loses the read-only commit fast path.
         tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
 
-        // HIGH-6: stage the new vector tx-locally (apply_committed_vectors
-        // upsert-replaces the prior committed entry at commit time).
-        self.stage_vectors(id, value, tx).await;
-        // gap#1 (update branch): if the update REMOVES the embedding field,
-        // stage a vector delete — otherwise the old vector stays live in the
-        // graph as a ghost (the tx path has no non-tx `plan_update` else-
-        // branch tombstone). See `stage_vector_deletes_on_update`.
-        if let Some(old_val) = &old {
-            self.stage_vector_deletes_on_update(id, old_val, value, tx)
-                .await;
+        // HIGH-6: stage vector changes tx-locally (promoted at commit).
+        match &old {
+            Some(old_val) => self.stage_vectors_on_update(id, old_val, value, tx).await,
+            None => self.stage_vectors(id, value, tx).await,
         }
 
         self.stage_mutation(
@@ -286,12 +280,7 @@ impl TableManager {
                     // empty staging stays in the write set and this tx loses the read-only commit fast path.
                     tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
                     // HNSW vector staging (RecordRef-generic via the backend trait).
-                    for backend in self.index2_registry.all_backends().await {
-                        if let Some(v) = backend.staged_vector(id, &new_view).await {
-                            tx.stage_vector(token, id, v);
-                        }
-                    }
-                    self.stage_vector_deletes_on_update(id, &old_view, &new_view, tx)
+                    self.stage_vectors_on_update(id, &old_view, &new_view, tx)
                         .await;
 
                     (ops, 0_i64)
@@ -354,8 +343,7 @@ impl TableManager {
                     // Staging is ensured before vector staging; if `stage_mutation` below fails, the
                     // empty staging stays in the write set and this tx loses the read-only commit fast path.
                     tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
-                    self.stage_vectors(id, &new_tree, tx).await;
-                    self.stage_vector_deletes_on_update(id, &old_tree, &new_tree, tx)
+                    self.stage_vectors_on_update(id, &old_tree, &new_tree, tx)
                         .await;
 
                     (ops, 0_i64)

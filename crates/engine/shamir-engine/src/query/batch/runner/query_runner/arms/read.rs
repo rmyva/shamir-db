@@ -630,15 +630,13 @@ impl<'a> QueryRunner<'a> {
                     .stats
                     .as_ref()
                     .and_then(|stats| stats.index_used.as_deref());
-                let count_all = matches!(
-                    query.select.items.as_slice(),
-                    [shamir_engine_query::query::read::SelectItem::CountAll { .. }]
-                );
                 let viewed = match index {
-                    // Counter/index count shortcuts inspect count/posting metadata,
-                    // not table rows. MIN loads and examines exactly one source row.
+                    // Counter count shortcut inspects count metadata, not table
+                    // rows. MIN loads and examines exactly one source row. An
+                    // indexed count rechecks every posting row and `count_live`
+                    // has already metered those, so it needs no zero guess: the
+                    // `has_viewed_rows` guard above keeps it single-counted.
                     Some("__record_counter__") => 0,
-                    Some(name) if count_all && name.starts_with("idx_") => 0,
                     Some(name) if name.ends_with("_min") => 1,
                     _ => result
                         .stats

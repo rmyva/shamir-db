@@ -213,6 +213,30 @@ describe('dropSubscription', () => {
     const canonical = canonicalBatchOp('', { drop_subscription: 'sub1' });
     expect(dropSubscription(signer, 'sub1')).toEqual({ drop_subscription: 'sub1', hmac: signer.hmacTagHex(canonical) });
   });
+
+  it('confirmQuarantine: true emits confirm_quarantine and signs it into the hmac', () => {
+    const signer = { hmacTagHex: (canonical: Uint8Array) => `signed:${Array.from(canonical).join(',')}` };
+    const plain = canonicalBatchOp('', { drop_subscription: 'sub1' });
+    const expected = new Uint8Array([...plain, 1]);
+    expect(Array.from(canonicalBatchOp('', { drop_subscription: 'sub1', confirm_quarantine: true }))).toEqual(
+      Array.from(expected)
+    );
+    expect(dropSubscription(signer, 'sub1', { confirmQuarantine: true })).toEqual({
+      drop_subscription: 'sub1',
+      confirm_quarantine: true,
+      hmac: signer.hmacTagHex(expected),
+    });
+  });
+
+  it('confirmQuarantine false/undefined omits confirm_quarantine (same canonical as default)', () => {
+    const signer = { hmacTagHex: (canonical: Uint8Array) => `signed:${Array.from(canonical).join(',')}` };
+    const canonical = canonicalBatchOp('', { drop_subscription: 'sub1' });
+    expect(dropSubscription(signer, 'sub1', { confirmQuarantine: false })).toEqual({
+      drop_subscription: 'sub1',
+      hmac: signer.hmacTagHex(canonical),
+    });
+    expect(dropSubscription(signer, 'sub1', {})).toEqual(dropSubscription(signer, 'sub1'));
+  });
 });
 
 // ── alterSubscription (SubAction externally-tagged enum) ────────────

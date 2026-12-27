@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use shamir_query_types::wire::WireFaultCode;
 use shamir_types::types::value::QueryValue;
-use shamir_wasm_host::{FnBatch, FnCtx, Params, ShamirFunction};
+use shamir_wasm_host::{FnBatch, FnCtx, FunctionError, Params, ShamirFunction};
 
 use crate::validator::{
     decode_validation_result,
@@ -53,7 +53,7 @@ impl RecordValidator for WasmRecordValidator {
         ctx: &ValidatorCtx<'_>,
     ) -> Validation {
         // 1. Build FnCtx with the actor from ValidatorCtx.
-        let fn_ctx = FnCtx::new().with_actor(ctx.actor.clone());
+        let fn_ctx = FnCtx::new().with_actor(ctx.actor.clone()).as_validator();
         let batch = FnBatch::new();
 
         // 2. Materialise the records into QueryValue (de-intern happens here;
@@ -76,6 +76,9 @@ impl RecordValidator for WasmRecordValidator {
         // 4. Invoke the WASM guest.
         let result = match self.function.call(&fn_ctx, &batch, &params).await {
             Ok(v) => v,
+            Err(FunctionError::Busy(_)) => {
+                return wasm_invocation_error(WireFaultCode::ServerBusy);
+            }
             Err(e) => {
                 // Invocation failure — surface as a stop-rejection with a
                 // numeric code so `run_validators_loop` can detect it.

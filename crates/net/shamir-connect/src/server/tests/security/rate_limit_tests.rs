@@ -2,10 +2,11 @@ use crate::common::time::{ns, UnixNanos};
 use crate::server::lockout::Subnet;
 use crate::server::rate_limit::{
     BucketState, InMemoryRateLimiter, RateDecision, RateLimitSnapshot, RateLimitSnapshotError,
-    RateLimitSnapshotSink, RateLimiter, RATE_LIMIT_AUTH_INIT_PER_SECOND, WARMUP_DIVISOR,
-    WARMUP_WINDOW_NS,
+    RateLimitSnapshotSink, RateLimiter, MAX_TRACKED_SUBNETS, RATE_LIMIT_AUTH_INIT_PER_SECOND,
+    WARMUP_DIVISOR, WARMUP_WINDOW_NS,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 struct FailingSink;
 impl RateLimitSnapshotSink for FailingSink {
@@ -37,6 +38,177 @@ fn failed_snapshot_load_starts_empty_and_save_preserves_throttle() {
 
 fn s(b: u8) -> Subnet {
     Subnet::V4([10, 0, b])
+}
+
+fn ipv6_prefix(id: usize) -> Subnet {
+    // Spread the global-cap fixtures across distinct /48s.
+    Subnet::V6(((id as u64) << 16).to_be_bytes())
+}
+
+fn sibling(id: u16) -> Subnet {
+    let [hi, lo] = id.to_be_bytes();
+    Subnet::V6([0x20, 1, 0x0d, 0xb8, 0, 1, hi, lo])
+}
+
+#[test]
+fn one_ipv6_parent_cannot_crowd_out_other_networks() {
+    let limiter = InMemoryRateLimiter::with_rate(0, 1);
+    let now = WARMUP_WINDOW_NS;
+    for id in 0..512 {
+        assert_eq!(limiter.check(sibling(id), now), RateDecision::Allowed);
+    }
+    for id in [512, 513, u16::MAX] {
+        assert!(matches!(
+            limiter.check(sibling(id), now),
+            RateDecision::RateLimited { .. }
+        ));
+    }
+    assert_eq!(limiter.tracked_subnets(), 512);
+    let adjacent = Subnet::V6([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0]);
+    assert_eq!(limiter.check(adjacent, now), RateDecision::Allowed);
+    assert_eq!(limiter.check(s(1), now), RateDecision::Allowed);
+    assert_eq!(
+        limiter.check(sibling(0), now + ns::SECOND),
+        RateDecision::Allowed
+    );
+    assert_eq!(limiter.tracked_subnets(), 514);
+}
+
+#[test]
+fn skewed_snapshot_counts_only_fresh_unique_children_and_gc_releases_slots() {
+    let now = 10 * ns::MINUTE;
+    let empty = BucketState {
+        micro_tokens: 0,
+        last_refill_at_ns: now,
+    };
+    let stale = BucketState {
+        last_refill_at_ns: now - 5 * ns::MINUTE - 1,
+        ..empty
+    };
+    let mut buckets = vec![(sibling(600), stale), (sibling(0), empty)];
+    buckets.extend((0..=512).map(|id| (sibling(id), empty)));
+    buckets.extend([(s(1), empty), (ipv6_prefix(1), empty)]);
+    let snapshot = RateLimitSnapshot {
+        buckets,
+        captured_at_ns: now,
+    };
+    let limiter = InMemoryRateLimiter::with_snapshot(snapshot, now);
+    let saved = limiter.snapshot().buckets;
+    assert_eq!(saved.len(), 514);
+    assert_eq!(limiter.tracked_subnets(), 514);
+    for subnet in [sibling(511), s(1), ipv6_prefix(1)] {
+        assert!(saved.iter().any(|(key, _)| *key == subnet));
+        assert!(matches!(
+            limiter.check(subnet, now),
+            RateDecision::RateLimited { .. }
+        ));
+    }
+    for subnet in [sibling(512), sibling(600)] {
+        assert!(!saved.iter().any(|(key, _)| *key == subnet));
+        assert!(matches!(
+            limiter.check(subnet, now),
+            RateDecision::RateLimited { .. }
+        ));
+    }
+
+    // Keep one child live. Exactly 511 slots should reopen, not all 512.
+    let later = now + 5 * ns::MINUTE + 1;
+    assert_eq!(limiter.check(sibling(0), later), RateDecision::Allowed);
+    limiter.gc(later);
+    assert_eq!(limiter.tracked_subnets(), 1);
+    for id in 1..512 {
+        assert_eq!(limiter.check(sibling(id), later), RateDecision::Allowed);
+    }
+    assert!(matches!(
+        limiter.check(sibling(512), later),
+        RateDecision::RateLimited { .. }
+    ));
+    let expired = later + 5 * ns::MINUTE + 1;
+    limiter.gc(expired);
+    assert_eq!(limiter.tracked_subnets(), 0);
+    assert_eq!(limiter.check(sibling(512), expired), RateDecision::Allowed);
+}
+
+#[test]
+fn concurrent_siblings_share_the_last_parent_slot() {
+    let limiter = InMemoryRateLimiter::new(0);
+    for id in 0..511 {
+        assert_eq!(limiter.check(sibling(id), 0), RateDecision::Allowed);
+    }
+    let start = Barrier::new(8);
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for id in 511..519 {
+            let start = &start;
+            let limiter = &limiter;
+            workers.push(scope.spawn(move || {
+                start.wait();
+                limiter.check(sibling(id), 0)
+            }));
+        }
+        let allowed = workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .filter(|d| *d == RateDecision::Allowed)
+            .count();
+        assert_eq!(allowed, 1);
+    });
+    assert_eq!(limiter.tracked_subnets(), 512);
+    assert_eq!(limiter.snapshot().buckets.len(), 512);
+}
+
+#[test]
+fn new_subnet_admission_is_bounded_and_existing_subnets_still_refill() {
+    let limiter = InMemoryRateLimiter::with_rate(0, 1);
+    let now = WARMUP_WINDOW_NS + 1;
+    assert_eq!(limiter.tracked_subnets(), 0);
+    for id in 0..MAX_TRACKED_SUBNETS {
+        assert_eq!(limiter.check(ipv6_prefix(id), now), RateDecision::Allowed);
+    }
+    for subnet in [ipv6_prefix(MAX_TRACKED_SUBNETS), s(1), ipv6_prefix(0)] {
+        assert!(matches!(
+            limiter.check(subnet, now),
+            RateDecision::RateLimited { .. }
+        ));
+    }
+    assert_eq!(limiter.tracked_subnets(), MAX_TRACKED_SUBNETS);
+    assert_eq!(limiter.snapshot().buckets.len(), MAX_TRACKED_SUBNETS);
+    assert_eq!(
+        limiter.check(ipv6_prefix(0), now + ns::SECOND),
+        RateDecision::Allowed
+    );
+}
+
+#[test]
+fn snapshot_restore_is_capped_and_gc_reopens_admission() {
+    let now = 10 * ns::MINUTE;
+    let empty = BucketState {
+        micro_tokens: 0,
+        last_refill_at_ns: now,
+    };
+    let mut buckets = vec![(ipv6_prefix(0), empty)];
+    // A duplicate must not consume a second slot.
+    buckets.extend((0..=MAX_TRACKED_SUBNETS).map(|id| (ipv6_prefix(id), empty)));
+    let snapshot = RateLimitSnapshot {
+        buckets,
+        captured_at_ns: now,
+    };
+    let restored = InMemoryRateLimiter::with_snapshot(snapshot, now);
+    assert_eq!(restored.tracked_subnets(), MAX_TRACKED_SUBNETS);
+    assert_eq!(restored.snapshot().buckets.len(), MAX_TRACKED_SUBNETS);
+    assert!(matches!(
+        restored.check(ipv6_prefix(MAX_TRACKED_SUBNETS - 1), now),
+        RateDecision::RateLimited { .. }
+    ));
+    let boundary = now + 5 * ns::MINUTE;
+    restored.gc(boundary);
+    assert!(matches!(
+        restored.check(s(1), boundary),
+        RateDecision::RateLimited { .. }
+    ));
+    restored.gc(boundary + 1);
+    assert_eq!(restored.tracked_subnets(), 0);
+    assert_eq!(restored.check(s(1), boundary + 1), RateDecision::Allowed);
 }
 
 #[test]

@@ -307,6 +307,7 @@ pub fn drop_subscription(name: impl Into<String>) -> DropSubscription {
     DropSubscription {
         name: name.into(),
         hmac: None,
+        confirm_quarantine: false,
     }
 }
 
@@ -314,6 +315,7 @@ pub fn drop_subscription(name: impl Into<String>) -> DropSubscription {
 pub struct DropSubscription {
     name: String,
     hmac: Option<String>,
+    confirm_quarantine: bool,
 }
 
 impl DropSubscription {
@@ -324,6 +326,13 @@ impl DropSubscription {
         self
     }
 
+    /// Also release the quarantine on drop (local data stays in place).
+    /// Default: false.
+    pub fn confirm_quarantine(mut self) -> Self {
+        self.confirm_quarantine = true;
+        self
+    }
+
     /// Finalize into a [`BatchOp`]. Fails with [`BuilderError::MissingHmac`]
     /// when no `.hmac(tag)` was attached.
     pub fn build(self) -> Result<BatchOp, BuilderError> {
@@ -331,6 +340,7 @@ impl DropSubscription {
         Ok(BatchOp::DropSubscription(DropSubscriptionOp {
             drop_subscription: self.name,
             hmac: Some(hmac),
+            confirm_quarantine: self.confirm_quarantine,
         }))
     }
 }

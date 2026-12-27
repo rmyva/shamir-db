@@ -219,10 +219,17 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
+      # The provenance tests run the shipped loader under Node in a sandbox;
+      # install Node explicitly instead of relying on the preinstalled runner
+      # version (same pinned action the ts/node jobs use; no new dependency).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22'
       - name: Run client package provenance tests
-        run: python3 -I -m unittest discover -s packaging/clients -p test_client_packages.py
+        run: python3 -I -m unittest discover -s packaging/clients -p 'test_*.py'
       - name: layout check
         run: python3 -I scripts/ci/check_layout.py
       - name: private paths check
@@ -234,7 +241,7 @@ jobs:
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
       # digest-pinned image, only when deploy/alerts changed since the base
       # (manual dispatch and the weekly schedule always run it).
-      - uses: ./.github/actions/alert-rules
+      - uses: ./.github/actions/gates/alert-rules
       - name: wasm32 guest check (matrix flag)
         if: needs.affected.outputs.run_wasm32 == 'true'
         shell: bash
@@ -317,10 +324,17 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
+      # The provenance tests run the shipped loader under Node in a sandbox;
+      # install Node explicitly instead of relying on the preinstalled runner
+      # version (same pinned action the ts/node jobs use; no new dependency).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: '22'
       - name: Run client package provenance tests
-        run: python3 -I -m unittest discover -s packaging/clients -p test_client_packages.py
+        run: python3 -I -m unittest discover -s packaging/clients -p 'test_*.py'
       # FULL-tier layout check (same as the fast tier's; together the two
       # cover every PR and every master push).
       - name: layout check
@@ -334,7 +348,7 @@ jobs:
       # Prometheus rules (deploy/alerts): `promtool check rules` from a
       # digest-pinned image, only when deploy/alerts changed since the base
       # (manual dispatch and the weekly schedule always run it).
-      - uses: ./.github/actions/alert-rules
+      - uses: ./.github/actions/gates/alert-rules
 
   # Lint on ubuntu and windows on every PR (macOS: weekly, macos.yml).
   # Crucial for cross-platform correctness:
@@ -1071,6 +1085,14 @@ jobs:
       # four check categories (advisories, bans, licenses, sources) run.
       - run: cargo deny check
         if: steps.deps.outputs.rust == 'true'
+      # The tools keep their own lock files; only advisories apply to them.
+      - name: cargo deny advisories (tools)
+        if: steps.deps.outputs.rust == 'true'
+        run: |
+          cargo deny --manifest-path tools/fuzz/Cargo.toml check advisories
+          cargo deny --manifest-path tools/rust-guard/Cargo.toml check advisories
+      - uses: ./.github/actions/gates/dependency-audit
+        if: steps.deps.outputs.npm == 'true'
       - run: python3 -I scripts/ci/gates/npm_licenses_check.py
         if: needs.affected.outputs.run_deny == 'true'
       # Native-code allowlist gate (docs/native-code.md): fails when a crate
@@ -1799,6 +1821,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
           python3 -I scripts/ci/matrix/test_matrix.py --check --metadata cargo-metadata.json
           # Every Rust test runs in some job, also when only its file changed.
           python3 -I scripts/ci/gates/compiled/coverage_check.py --metadata cargo-metadata.json

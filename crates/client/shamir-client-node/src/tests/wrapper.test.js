@@ -575,7 +575,8 @@ test('a fault code of a newer server keeps its number', async () => {
     '../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt'), 'utf8')
     .split(/\r?\n/).find((line) => line.startsWith('unknown_code\t')).split('\t');
   assert.ok(hex);
-  response = errorBuf(112);
+  // The number comes from the shared vector: a registered code is not "unknown".
+  response = errorBuf(Number(/\((\d+)\)/.exec(code)[1]));
   await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), (error) =>
     error instanceof wrapper.ShamirDbError && error.code === code
     && !error.retryable && wrapper.isOutcomeUnknown(error));

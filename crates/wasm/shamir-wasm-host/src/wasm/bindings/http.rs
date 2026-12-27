@@ -1,5 +1,6 @@
 use super::super::wasm_function::{read_guest_mem, write_value_to_guest, HostState};
 use crate::gateway::net_gateway::{HttpRequest, HttpResponse};
+use crate::runtime::context::decode_guest_value;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::QueryValue;
 
@@ -140,7 +141,7 @@ pub(in crate::wasm) fn host_http_fetch(
             net = caller.data().net.clone();
         }
 
-        let req_val = QueryValue::from_bytes(&req_bytes)
+        let req_val = decode_guest_value(&req_bytes)
             .map_err(|e| wasmtime::Error::msg(format!("http_fetch: request decode error: {e}")))?;
         let http_req = decode_http_request(&req_val).map_err(wasmtime::Error::msg)?;
 

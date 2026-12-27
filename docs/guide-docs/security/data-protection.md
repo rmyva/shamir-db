@@ -167,9 +167,17 @@ Wire shape and semantics live in
   and logical export/import. An `in_memory` repository keeps nothing across a
   restart, the policy included. A replication follower does not take the
   leader's policy: set it on each node.
-* **The three knobs** (`retention.rs:18-28`): `max_age_secs` (age cap),
-  `max_count` (version-count cap), `min_count` (always-keep floor). Caps
-  intersect (tighter prunes); the floor overrides `max_age`.
+* **The three knobs** (`retention.rs:18-28`): `max_age_secs` (age cap — a
+  version's age counts from the moment it was replaced, not from when the
+  version itself was written, and only an age strictly beyond the cap
+  reclaims), `max_count` (cap on old versions — the current version is not
+  counted), `min_count` (always-keep floor over old versions). The floor
+  overrides `max_age`. A version is reclaimed only when the applicable
+  caps BOTH agree (count and age), and age-based background vacuum
+  reclaims only a contiguous oldest prefix of each row's versions: it
+  stops at the first version any cap or MVCC invariant keeps and would
+  rather keep more than the caps strictly require than open an interior
+  gap in a row's history (#2652).
 
 #### `PurgeHistory` — imperative one-shot history purge by *time*
 
@@ -186,27 +194,41 @@ Wire shape: `crates/query/shamir-query-types/src/admin/types/db/retention.rs`:
   purge primitive.**
 * **Auth:** `Action::Manage` on the table
   (`admin_retention.rs:92-103`) — wire-protocol, not operator-only.
-* **Effect** (`admin_retention.rs:107-146` → `MvccStore::purge_below_ts` at
+* **Effect** (`admin_retention.rs` → `MvccStore::purge_below_ts_through` at
   `crates/storage/shamir-tx/src/mvcc_store/history/mvcc_gc/vacuum.rs`):
-  1. **Drain first.** `repo.drainer().drain_all(&repo)` is forced
-     (`admin_retention.rs:114-126`) so that any committed-but-not-yet-drained
-     versions sitting in the in-memory overlay are flushed to `history` before
-     the purge scans it. This prevents a purge from missing the freshest
-     tail.
-  2. **Reclaim eligible history versions.** A version is reclaimed iff
-     (a) its commit timestamp is *known* and `< cutoff`, AND (b) it is not
-     the current version (`C1 SACRED`), AND (c) it is not pinned by a live
-     snapshot (`< min_alive`), AND (d) it is not the single anchor version
-     kept so the oldest live snapshot can still resolve a stale read
-     (`mvcc_gc/vacuum.rs`).
-  3. **Lockstep ts-key removal.** Each reclaimed version's `ts_key(version)`
-     is removed alongside, so timestamps never outlive their versions.
-  4. **Overlay prune.** If the version is also `≤ durable_watermark`, its
-     in-memory overlay copy is dropped (`mvcc_gc/vacuum.rs`).
+  1. **Drain first, and fail closed.** The repository's journal tail is
+     drained into `history` before the purge scans it, so the purge cannot
+     miss the freshest versions. A failed drain refuses the purge with an
+     error — the reply never reports success over an incomplete transfer.
+  2. **Reclaim superseded values, in one run per row.** A value goes
+     only when the IMMEDIATE next version of the SAME row AMONG THE
+     VERSIONS THE LOG STILL HOLDS has a known
+     commit timestamp strictly before the cutoff and within the purge's
+     version ceiling — that successor alone proves the value was
+     replaced. The purge removes a RUN of versions from the oldest one
+     and STOPS at the first version that has to stay: no gap is made, so
+     no evidence has to be kept between purges. While the history, the
+     cutoff and the protections (live snapshots, the anchor, current
+     rows) stay unchanged, repeating the same purge removes nothing more;
+     a changed cutoff, a new write, or a lifted protection can justify a
+     new run. A successor whose timestamp is missing, or
+     not strictly before the cutoff (a value replaced exactly at the
+     cutoff, or a clock set back interleaving earlier stamps) keeps the
+     value and ends the run, even when a later version of the row is old
+     enough — age can never skip an unproven successor. The live current
+     rows always stay, as do versions pinned by a live snapshot and the
+     single anchor kept so the oldest pinned read can still resolve. One
+     exception: a deleted row's lone tombstone is judged by its OWN
+     deletion timestamp and can itself be removed when it is old enough
+     and nothing needs it.
+     Rows sharing a commit carry the same commit time; that time is removed
+     only with the last version using it.
+  3. **Overlay prune.** A reclaimed version also leaves the in-memory
+     overlay once it is at most the durable watermark (`mvcc_gc/vacuum.rs`).
 
-#### `Delete` — remove the *current* version of a record
+#### `Delete` — remove the current LIVE version of a record
 
-`PurgeHistory` **never** reclaims the current version of a key
+`PurgeHistory` **never** reclaims the current LIVE version of a key
 (`mvcc_gc/vacuum.rs` — `C1 SACRED: never reclaim the current version`). To
 remove a data subject's *current* record you must `Delete` it. A `Delete`
 (`MvccStore::delete_versioned`, `crates/storage/shamir-tx/src/mvcc_store/mod.rs:912-…`)
@@ -245,10 +267,19 @@ Compose the primitives:
 2. **Delete each record's current value** — issue a `Delete` for each
    primary key in the result set. This writes tombstones.
 3. **Force history reclaim** — issue `PurgeHistory` with
-   `scope: { older_than: { timestamp: <now> } }` (or `older_than_age:
-   { age_secs: 0 }`) to reclaim every non-current, non-pinned history
-   version older than "now" for that table. Combined with step 2's
-   tombstones, this reclaims the **values** of all prior versions.
+   `scope: { older_than: { timestamp: <now> } }` to reclaim the history
+   versions superseded strictly before "now" for that table.
+   `older_than_age: { age_secs: 0 }` computes the same cutoff from the
+   server clock, but there is NO guarantee that age zero purges everything:
+   the live current version stays, a value replaced exactly at the cutoff
+   stays, a value whose IMMEDIATE next same-row version has no timestamp
+   or one not strictly before the cutoff stays (even when a still later
+   version is old enough — a clock reversal cannot skip a successor), the
+   purge stops at that first staying version instead of leaving a gap,
+   and versions pinned by a live snapshot or an
+   online backup stay. A reply of
+   `purged: 0` is therefore NOT proof of erasure; check the residuals of
+   steps 4–7 instead.
 4. **Wait for WAL truncation + LSM compaction** (§2.3) before claiming the
    data is physically gone from disk. If the table carries a **vector (HNSW)
    index**, also account for index-resident embeddings that survive until HNSW
@@ -261,6 +292,16 @@ Compose the primitives:
    (`durability.changelog_retention_max_age_secs`,
    `durability.changelog_retention_max_bytes`). Until then a superuser can
    read the old values with `changes_since` and a new replica receives them.
+   An ordinary reader cannot: each `PurgeHistory` records the journal
+   version it covers as a durable per-table cutoff, and a subscriber
+   without full rights resuming from before that cutoff receives one
+   terminal `Gap` frame instead of the purged rows' events — even when the
+   purge ran with a nonzero age and even after a server restart. The
+   cutoff is written before any version is removed, so a purge that fails
+   part-way never widens what a reader can see. A superuser's journal view
+   is not restricted. `PurgeHistory` refuses with an error when the journal
+   tail cannot first be drained into history, so it never reports success
+   over an incomplete transfer.
    Three things delay the age limit: a replica that is pulling and has not
    read the versions yet, a journal hold of a replica's first load, and a
    repository that has had no write since the server started (its cut begins
@@ -276,8 +317,12 @@ Compose the primitives:
 
 For **time-based retention** (e.g. "drop all data older than 90 days"),
 `SetRetention` is the right tool: set `max_age_secs: 86400 * 90` once and
-the server removes over-age versions in the background. Add a periodic
-`PurgeHistory` to cover versions that were waiting when the server stopped.
+the server removes over-age versions in the background. The removal is
+oldest first and stops at the first version that is still retained: it
+may keep more than the caps strictly require rather than open a gap in a
+row's kept history (#2652). Add a periodic
+`PurgeHistory` to cover versions that were waiting when the server
+stopped.
 
 ### 2.3 Latency: "purge issued" → "physically gone from disk"
 

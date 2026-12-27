@@ -4,6 +4,7 @@
 pub mod helpers;
 
 mod binding_recreation_tests;
+mod drop_detach_tests;
 mod durability_predicate_tests;
 mod publication_subscription_tests;
 mod resync_quarantine_tests;

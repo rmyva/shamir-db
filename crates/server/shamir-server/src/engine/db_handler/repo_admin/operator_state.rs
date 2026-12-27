@@ -253,6 +253,7 @@ fn db_error_response(e: shamir_db::DbError) -> DbResponse {
 /// budget did not free up within [`RESPONSE_BUDGET_WAIT`].
 async fn reserve_record_budget_upfront(
     handler: &ShamirDbHandler,
+    session: &Session,
 ) -> Result<Option<ByteBudgetGuard>, ()> {
     let budget_active = handler.byte_budget.cap().is_some();
     let cap_active = handler.query_limits.max_result_size_bytes < usize::MAX;
@@ -261,7 +262,8 @@ async fn reserve_record_budget_upfront(
     }
     handler
         .byte_budget
-        .acquire_within(
+        .acquire_for_session_within(
+            session.session_id,
             handler.query_limits.max_result_size_bytes,
             RESPONSE_BUDGET_WAIT,
         )
@@ -438,7 +440,7 @@ impl ShamirDbHandler {
 
         // 5. Upfront RI-15 slice (both gates active only — see above),
         //    released by drop on every early-return path below.
-        let Ok(budget_guard) = reserve_record_budget_upfront(self).await else {
+        let Ok(budget_guard) = reserve_record_budget_upfront(self, session).await else {
             return server_busy_response();
         };
 
@@ -603,13 +605,30 @@ impl ShamirDbHandler {
                             // No unchecked growth: release before
                             // re-acquiring, avoiding self-deadlock.
                             drop(guard);
-                            self.byte_budget.acquire(bytes.len()).await
+                            None
                         } else {
                             guard.shrink_to(bytes.len());
-                            guard
+                            Some(guard)
                         }
                     }
-                    None => self.byte_budget.acquire(bytes.len()).await,
+                    None => None,
+                };
+                let guard = match guard {
+                    Some(guard) => guard,
+                    None => {
+                        match self
+                            .byte_budget
+                            .acquire_for_session_within(
+                                session.session_id,
+                                bytes.len(),
+                                RESPONSE_BUDGET_WAIT,
+                            )
+                            .await
+                        {
+                            Some(guard) => guard,
+                            None => return server_busy_response(),
+                        }
+                    }
                 };
                 stash_guard(guard);
             }

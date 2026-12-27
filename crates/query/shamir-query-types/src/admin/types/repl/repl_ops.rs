@@ -159,8 +159,10 @@ pub struct CreatePublicationOp {
     pub scopes: Vec<ReplScope>,
 }
 
-/// Drop a publication. Active subscriptions to it become stale and stop
-/// receiving new events.
+/// Drop a publication. Deleting the publication alone does not bar a Pull:
+/// active subscriptions remain authorized and keep pulling (the seeded
+/// Hello handshake does consult the publication, so a reseed of a
+/// subscription pointing at the deleted publication can be refused).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DropPublicationOp {
@@ -191,8 +193,8 @@ pub struct CreateSubscriptionOp {
     pub paused: bool,
 }
 
-/// Drop a subscription. The node stops pulling from the upstream; already-
-/// applied data is unaffected.
+/// Drop a subscription. Removes the subscription and releases the
+/// quarantine; local data is left in place — seed data is NOT removed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DropSubscriptionOp {
@@ -200,6 +202,10 @@ pub struct DropSubscriptionOp {
     pub drop_subscription: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hmac: Option<String>,
+    /// When true, also release the quarantine held for this subscription
+    /// (only sent when set; default false; local data stays in place).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub confirm_quarantine: bool,
 }
 
 /// Action taken by [`AlterSubscriptionOp`] on an existing subscription.

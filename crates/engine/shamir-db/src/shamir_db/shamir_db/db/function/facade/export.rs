@@ -16,20 +16,19 @@ impl ShamirDb {
     /// Return the stored module bytes, source and hash after verifying them.
     /// A hash mismatch marks the function corrupt and fails closed.
     pub async fn export_function_as(&self, name: &str, actor: Actor) -> DbResult<FunctionExport> {
-        self.authorize_access(
-            &actor,
-            &ResourcePath::Function {
-                name: name.to_string(),
-            },
-            Action::Write,
-        )
-        .await
-        .map_err(|e| DbError::Function(e.to_string()))?;
+        let path = ResourcePath::Function {
+            name: name.to_string(),
+        };
+        self.authorize_access(&actor, &path, Action::Write)
+            .await
+            .map_err(|e| DbError::Function(e.to_string()))?;
         let row = self
             .system_store
             .load_function(name)
             .await?
             .ok_or_else(|| DbError::NotFound(format!("function '{name}' not found")))?;
+        self.authorize_function_row(&actor, &path, Action::Write, &row)
+            .await?;
         let no_module = || DbError::Function(format!("function '{name}' has no exportable module"));
         if ArtifactKind::from_record(&row) == ArtifactKind::Native {
             return Err(no_module());

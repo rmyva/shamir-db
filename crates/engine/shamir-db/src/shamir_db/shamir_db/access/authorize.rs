@@ -162,6 +162,36 @@ impl ShamirDb {
                 });
             }
         };
+        self.authorize_leaf(actor, user_id, path, action, meta, memo)
+            .await
+    }
+
+    // A full read can wait behind a writer after the service snapshot passed.
+    pub(in crate::shamir_db::shamir_db) async fn authorize_function_row(
+        &self,
+        actor: &Actor,
+        path: &ResourcePath,
+        action: Action,
+        row: &QueryValue,
+    ) -> DbResult<()> {
+        let meta = super::meta::checked_meta(row, "function")?;
+        let Actor::User(user_id) = actor else {
+            return Ok(());
+        };
+        self.authorize_leaf(actor, *user_id, path, action, meta, None)
+            .await
+            .map_err(|e| crate::DbError::Function(e.to_string()))
+    }
+
+    async fn authorize_leaf(
+        &self,
+        actor: &Actor,
+        user_id: u64,
+        path: &ResourcePath,
+        action: Action,
+        meta: ResourceMeta,
+        memo: Option<&super::batch_gate::AclMemo>,
+    ) -> Result<(), AccessError> {
         let in_group = self
             .resolve_in_group(user_id, &meta, memo)
             .await
@@ -251,7 +281,7 @@ impl ShamirDb {
         };
         let record = self
             .system_store
-            .load_function(name)
+            .load_function_service(name)
             .await
             .map_err(|error| {
                 log::warn!(
@@ -423,7 +453,7 @@ impl ShamirDb {
         // Load the raw function record directly so we can distinguish
         // "record found" from "error / not present" (the latter must not
         // escalate the caller to the open()-default owner of System).
-        let Ok(Some(rec)) = self.system_store.load_function(fn_name).await else {
+        let Ok(Some(rec)) = self.system_store.load_function_service(fn_name).await else {
             return caller.clone();
         };
         Self::effective_fn_actor_from_record(&rec, caller)

@@ -196,6 +196,7 @@ const FAULT_CODE_NAMES = {
   109: 'unsupported_query_version',
   110: 'transaction_aborted',
   111: 'tx_rollback_only',
+  112: 'as_of_below_history_floor',
 };
 
 /** Local prose for the typed fault's optional numeric members. */
@@ -321,6 +322,7 @@ function isCursorHandleLost(error) {
 const VISIBILITY_CODES = new Set([
   'as_of_visibility_timeout',
   'as_of_future_version',
+  'as_of_below_history_floor',
   'as_of_reopen_required',
   'resync_required',
   'visibility_future_version',

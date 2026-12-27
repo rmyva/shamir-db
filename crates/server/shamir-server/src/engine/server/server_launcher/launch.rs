@@ -379,6 +379,10 @@ impl ServerLauncher {
                 shutdown_token.clone(),
             )
             .with_background_jobs(Arc::clone(&background_jobs));
+            let registry = match config.backup_allowed_roots.clone() {
+                Some(roots) => registry.with_allowed_roots(roots),
+                None => registry,
+            };
             Arc::new(match maintenance_gate.as_ref() {
                 Some(gate) => registry.with_maintenance_gate(gate.clone()),
                 None => registry,
@@ -430,6 +434,11 @@ impl ServerLauncher {
         // the system store, so we skip and just use them.
         // Creating `default` over repositories left without it would take
         // them over: they wait for `doctor`, and the server starts without it.
+        let default_db_phase = std::time::Instant::now();
+        tracing::info!(
+            phase = "default database",
+            "startup phase 'default database' started"
+        );
         let default_held = shamir
             .held_out_repositories()
             .await
@@ -446,7 +455,20 @@ impl ServerLauncher {
             let default_db = on_heap(|| super::helpers::ensure_default_database(&shamir))
                 .await
                 .map_err(|e| LaunchFailure::after_lock(e, &config.data_dir, &mut data_dir_lock))?;
-            if !default_db.has_repo("main") {
+            // A `main` closed for a lost directory is not created anew.
+            let main_lost = shamir
+                .lost_repositories()
+                .await
+                .map_err(|e| {
+                    LaunchFailure::after_lock(
+                        BootError::ShamirDbInit(format!("catalogue: {e}")),
+                        &config.data_dir,
+                        &mut data_dir_lock,
+                    )
+                })?
+                .iter()
+                .any(|(db, repo, _)| db == "default" && repo == "main");
+            if !default_db.has_repo("main") && !main_lost {
                 // A dropped `default.main` may have left a directory behind.
                 let path = on_heap(|| shamir.unused_repository_dir(&default_main_path))
                     .await
@@ -470,6 +492,11 @@ impl ServerLauncher {
                 tracing::info!(?path, "created durable default.main repo");
             }
         }
+        tracing::info!(
+            phase = "default database",
+            elapsed = ?default_db_phase.elapsed(),
+            "startup phase 'default database' complete"
+        );
 
         // Replay the wire-tables registry: re-register every table that a
         // wire client created in a previous boot so its data file is
@@ -528,6 +555,7 @@ impl ServerLauncher {
         .with_cursor_limits(CursorLimitsCap {
             max_cursors_per_session: config.security.cursors.max_cursors_per_session,
             idle_timeout_secs: config.security.cursors.idle_timeout_secs,
+            max_lifetime_secs: config.security.cursors.max_lifetime_secs,
             max_cursor_page_size: config.security.cursors.max_cursor_page_size,
         })
         .with_byte_budget(byte_budget.clone())
@@ -645,6 +673,11 @@ impl ServerLauncher {
         //       loop. They share the root `shutdown_token` created at the top
         //       of `launch()` — `shutdown()` cancels it once and every accept
         //       loop observes the cancel on its next `select!` poll.
+        let listeners_phase = std::time::Instant::now();
+        tracing::info!(
+            phase = "listeners",
+            "startup phase 'listeners' started (data ports, then observability)"
+        );
         let listener_env = ListenerEnv {
             config: &config,
             identity: &identity,
@@ -661,6 +694,7 @@ impl ServerLauncher {
             handler: &handler,
             meta: &meta,
             handler_concrete: &handler_concrete,
+            response_budget: &byte_budget,
             conn_tasks: &conn_tasks,
         };
         let spawned = on_heap(|| spawn_listeners(&listener_env, &shutdown_token)).await;
@@ -855,6 +889,11 @@ impl ServerLauncher {
                 });
             }
         };
+        tracing::info!(
+            phase = "listeners",
+            elapsed = ?listeners_phase.elapsed(),
+            "startup phase 'listeners' complete (data ports and observability bound)"
+        );
         // 10b. Now that every listener is bound, converge the follower loops
         //      to the declarative `system/subscriptions` catalogue and spawn a
         //      periodic reconcile-tick so a subscription added/paused/dropped

@@ -9,7 +9,9 @@
 use std::sync::{Arc, Mutex};
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
+use shamir_connect::server::conn_services::{
+    ConnectionServices, PreparedPush, PushRejected, PushSink,
+};
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
@@ -41,9 +43,14 @@ struct RecordingPush {
 }
 
 impl PushSink for RecordingPush {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        self.frames.lock().expect("push mutex").push(frame);
-        Ok(())
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let frames = &self.frames;
+        let mut retained = Some(frame);
+        Ok(Box::new(move || {
+            let frame = retained.take().ok_or(PushRejected)?;
+            frames.lock().expect("push mutex").push(frame);
+            Ok(())
+        }))
     }
 }
 

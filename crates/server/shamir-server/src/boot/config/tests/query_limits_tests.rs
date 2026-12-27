@@ -4,7 +4,9 @@
 //! comment and `Config::validate`) — and, when the key is OMITTED, must
 //! resolve to `shamir_tunables::instance_defaults::CONN_MAX_IN_FLIGHT`.
 
-use crate::config::{resolve_worker_threads, Config, ConfigError, ReadCacheConfig};
+use crate::config::{
+    resolve_worker_threads, Config, ConfigError, CursorLimitsConfig, ReadCacheConfig,
+};
 use crate::tests::boot::config::ktav_edit::insert_value;
 
 const EXAMPLE: &str = include_str!("../../../../../../../deploy/server.example.ktav");
@@ -88,5 +90,58 @@ fn worker_threads_follow_the_machine_and_the_setting() {
     assert_eq!(resolve_worker_threads(Some("12"), 2).unwrap(), 12);
     for bad in ["0", "-1", "many", "4096"] {
         assert!(resolve_worker_threads(Some(bad), 8).is_err(), "{bad}");
+    }
+}
+
+/// The `security.cursors` block: omitted, it resolves to the documented
+/// default constants; an explicit minimum of 1 for every field is
+/// accepted; each zero is rejected at config load (there is no legitimate
+/// 0-means-disabled reading).
+#[test]
+fn cursor_limits_default_and_reject_zero_minimums() {
+    let cfg: Config = ktav::from_str(EXAMPLE).unwrap();
+    assert_eq!(cfg.security.cursors.max_cursors_per_session, 16);
+    assert_eq!(cfg.security.cursors.idle_timeout_secs, 60);
+    assert_eq!(cfg.security.cursors.max_lifetime_secs, 600);
+    assert_eq!(cfg.security.cursors.max_cursor_page_size, 10_000);
+    cfg.validate().unwrap();
+
+    // The minimum one above zero is accepted for every field.
+    let mut minimal = cfg;
+    minimal.security.cursors = CursorLimitsConfig {
+        max_cursors_per_session: 1,
+        idle_timeout_secs: 1,
+        max_lifetime_secs: 1,
+        max_cursor_page_size: 1,
+    };
+    minimal.validate().unwrap();
+
+    // Each zero field is a validation error naming the offending field.
+    for (name, set_zero) in [
+        (
+            "max_cursor_page_size",
+            (|c: &mut Config| c.security.cursors.max_cursor_page_size = 0) as fn(&mut Config),
+        ),
+        (
+            "idle_timeout_secs",
+            (|c: &mut Config| c.security.cursors.idle_timeout_secs = 0) as fn(&mut Config),
+        ),
+        (
+            "max_lifetime_secs",
+            (|c: &mut Config| c.security.cursors.max_lifetime_secs = 0) as fn(&mut Config),
+        ),
+        (
+            "max_cursors_per_session",
+            (|c: &mut Config| c.security.cursors.max_cursors_per_session = 0) as fn(&mut Config),
+        ),
+    ] {
+        let mut cfg: Config = ktav::from_str(EXAMPLE).unwrap();
+        set_zero(&mut cfg);
+        match cfg.validate() {
+            Err(ConfigError::Validation(reason)) => {
+                assert!(reason.contains(name), "zero {name}: {reason}");
+            }
+            other => panic!("zero {name} must be rejected, got {other:?}"),
+        }
     }
 }

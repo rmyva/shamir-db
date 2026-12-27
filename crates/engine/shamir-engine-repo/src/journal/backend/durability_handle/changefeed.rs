@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_storage::error::{DbError, DbResult};
+use shamir_storage::error::DbResult;
 
 use super::DurabilityHandle;
 
@@ -112,7 +112,7 @@ impl DurabilityHandle {
             .await;
         if let Some(observed) = observed {
             if let Some(error) = observed.error() {
-                return Err(DbError::Storage(error.to_owned()));
+                return Err(error);
             }
         }
         Ok(crate::BoundedJournalRead {

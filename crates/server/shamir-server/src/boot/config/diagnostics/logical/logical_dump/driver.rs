@@ -446,6 +446,8 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
                                 "engine",
                                 "path",
                                 "durability",
+                                // Local fact about the folders; not exported.
+                                "on_disk",
                                 "owner",
                                 "group",
                                 "mode",

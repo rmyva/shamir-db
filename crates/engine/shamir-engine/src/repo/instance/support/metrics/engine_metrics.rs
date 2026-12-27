@@ -5,13 +5,14 @@ use crate::repo::durability_policy::{Histogram, HistogramSnapshot, LATENCY_NS_BO
 use shamir_engine_table::index_metrics::{IndexBuildObserver, IndexMetricKind};
 
 /// Stable error labels. Unlisted and absent codes are recorded as `other`.
-pub const ERROR_LABELS: [&str; 20] = [
+pub const ERROR_LABELS: [&str; 21] = [
     "write_committed_visibility_pending",
     "visibility_future_version",
     "visibility_wait_invalid",
     "as_of_visibility_timeout",
     "repo_requires_reopen",
     "as_of_future_version",
+    "as_of_below_history_floor",
     "as_of_reopen_required",
     "table_migrating",
     "version_conflict",

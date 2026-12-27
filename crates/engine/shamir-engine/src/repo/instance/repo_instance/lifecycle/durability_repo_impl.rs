@@ -270,7 +270,7 @@ impl RepoInstance {
             self.ensure_replication_armed().await?;
         }
         let first = self
-            .read_changelog_bounded_impl(from_version, limit, false, None)
+            .read_changelog_bounded_impl(from_version, limit, true, None)
             .await?;
         let group = self.wal_group().await?;
         crate::repo::durability_policy::read_replication_page(
@@ -278,7 +278,7 @@ impl RepoInstance {
             &group,
             mode,
             &self.core.durability_handle().durability_metrics,
-            |clamp| self.read_changelog_bounded_impl(from_version, limit, false, clamp),
+            |clamp| self.read_changelog_bounded_impl(from_version, limit, true, clamp),
         )
         .await
     }

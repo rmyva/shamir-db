@@ -17,12 +17,15 @@ impl Default for Bm25Params {
     }
 }
 
-/// Inverse document frequency.
+/// Inverse document frequency, clamped at zero.
 ///   idf(t) = ln((N - df + 0.5) / (df + 0.5) + 1)
+/// If a stale stats counter disagrees with the postings (df > N), the raw
+/// value goes negative and would push a term's score below zero; the clamp
+/// keeps every term contribution nonnegative.
 pub fn idf(total_docs: u64, doc_freq: u64) -> f64 {
     let n = total_docs as f64;
     let df = doc_freq as f64;
-    ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
+    (((n - df + 0.5) / (df + 0.5) + 1.0).ln()).max(0.0)
 }
 
 /// Per-term BM25 contribution for one document.

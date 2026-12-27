@@ -21,7 +21,7 @@
 //!     argon2_version: 19   # 0x13
 //! }
 //!
-//! argon2_concurrent_max: 64
+//! argon2_concurrent_max: 6
 //!
 //! # Memory of all read caches together; 0 turns read caching off.
 //! read_cache: {
@@ -132,7 +132,7 @@ pub struct Config {
     /// override them.
     #[serde(deserialize_with = "sections::kdf_defaults")]
     pub kdf_defaults: KdfConfig,
-    /// Server-wide cap on concurrent Argon2id derivations (spec §8 = 64).
+    /// Server-wide cap on concurrent Argon2id derivations (default: 6).
     #[serde(default = "default_argon2_max")]
     pub argon2_concurrent_max: u32,
     /// One entry per network endpoint the server should expose.
@@ -166,6 +166,16 @@ pub struct Config {
     #[serde(default)]
     #[serde(deserialize_with = "sections::backup")]
     pub backup: Option<BackupScheduleConfig>,
+    /// Optional allowlist of absolute root directories an operator-started
+    /// online backup destination must live under. Absent/`None` keeps the
+    /// historical behaviour: the destination is validated only against the
+    /// source data dir. When set, EVERY configured root must already exist
+    /// as an absolute directory and the destination must resolve inside one
+    /// of them (see the backup_online `validate_allowed_destination`
+    /// helper); a configuration with no valid root denies every manual
+    /// backup. Scheduled runs are unaffected.
+    #[serde(default)]
+    pub backup_allowed_roots: Option<Vec<PathBuf>>,
 }
 
 pub use crate::replication::{ReplicationConfig, UpstreamPins};
@@ -499,7 +509,7 @@ pub struct TlsConfig {
 }
 
 fn default_argon2_max() -> u32 {
-    64
+    6
 }
 
 fn default_auth_init_rate_per_second() -> u32 {
@@ -641,15 +651,18 @@ impl Config {
         validate_query_limit!(max_page_size, max_page_size, 1);
         validate_query_limit!(max_offset, max_offset, 0);
 
-        // RI-15: the global in-flight response-byte budget, if set, must be
-        // able to admit at least one max-size batch response — otherwise
-        // every batch that legitimately fills `max_result_size_bytes` would
-        // be permanently rejected by the budget gate.
+        // RI-15: the global in-flight response-byte budget, if set, must
+        // leave room for TWO max-size batch responses (#2617): one
+        // session's reply may legally hold a full `max_result_size_bytes`
+        // (its half of the budget), and the other half must still admit a
+        // competing request's reservation — otherwise the first reply
+        // starves everyone else for the budget's whole lifetime.
+        // The division form avoids overflow at huge byte values.
         if let Some(max_inflight) = self.security.query_limits.max_inflight_response_bytes {
             let max_result = self.security.query_limits.max_result_size_bytes;
-            if max_inflight < max_result {
+            if max_inflight / 2 < max_result {
                 return Err(ConfigError::Validation(format!(
-                    "security.query_limits.max_inflight_response_bytes ({max_inflight}) must be >= max_result_size_bytes ({max_result}) — otherwise no single max-size batch could ever be admitted"
+                    "security.query_limits.max_inflight_response_bytes ({max_inflight}) must be at least twice max_result_size_bytes ({max_result}) — one session's reply may hold a full max-size response, and the other half of the budget must still admit a competing request"
                 )));
             }
         }
@@ -699,6 +712,11 @@ impl Config {
             return Err(ConfigError::Validation(
                 "security.cursors.idle_timeout_secs must be >= 1 (a zero idle timeout would evict every cursor almost immediately, disabling the feature outright)"
                     .into(),
+            ));
+        }
+        if self.security.cursors.max_lifetime_secs == 0 {
+            return Err(ConfigError::Validation(
+                "security.cursors.max_lifetime_secs must be >= 1".into(),
             ));
         }
         if self.security.cursors.max_cursors_per_session == 0 {

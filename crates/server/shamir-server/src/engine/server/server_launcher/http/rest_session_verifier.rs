@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use shamir_connect::common::handle::SessionHandle;
 use shamir_connect::server::family::cell::AdmissionPermit;
 use shamir_connect::server::family::error::FamilyError;
 use shamir_connect::server::family::snapshot::FamilyGenerationSnapshot;
@@ -13,8 +14,10 @@ use shamir_connect::server::rest_nonce::transcript::{
 };
 use shamir_connect::server::session::{Session, SessionStore};
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
+use shamir_sync::connection::RequestBudget;
 use shamir_transport_http::{
-    RestPendingRequest, RestRequestHead, RestSessionVerifier, RestVerifyError, VerifiedRestSession,
+    RestHeld, RestPendingRequest, RestRequestHead, RestSessionVerifier, RestVerifyError,
+    VerifiedRestSession,
 };
 
 use crate::user_directory::FjallUserDirectory;
@@ -81,6 +84,9 @@ impl Stores {
 /// Verifies REST requests of one listener.
 pub(in crate::engine::server::server_launcher) struct RestSessionVerifierImpl {
     stores: Arc<Stores>,
+    /// The process-wide request-body budget: HTTP charges the same bytes
+    /// (and the same per-account share) as the stream transports (CR #2597).
+    request_budget: RequestBudget,
     authority: String,
     audience: String,
 }
@@ -102,6 +108,7 @@ impl RestSessionVerifierImpl {
                 sessions,
                 user_dir,
             }),
+            request_budget: RequestBudget::default(),
             authority,
             audience,
         }
@@ -148,6 +155,20 @@ impl RestSessionVerifier for RestSessionVerifierImpl {
             permit,
             claim,
         }))
+    }
+
+    fn admit_body(&self, handle: &SessionHandle, body_len: usize) -> Option<RestHeld> {
+        let user_id = self
+            .stores
+            .families
+            .snapshot_for_handle(handle)
+            .map(|family| family.user_id)?;
+        match self.request_budget.try_admit_for(user_id, body_len) {
+            Ok(Some(admitted)) => Some(Box::new(admitted) as RestHeld),
+            // Small uncharged body: accepted without a reservation.
+            Ok(None) => Some(Box::new(())),
+            Err(_) => None,
+        }
     }
 }
 

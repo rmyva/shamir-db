@@ -265,6 +265,7 @@ async fn create_cursor_rejects_past_per_session_cap() {
         CursorLimitsCap {
             max_cursors_per_session: cap,
             idle_timeout_secs: u64::MAX,
+            max_lifetime_secs: u64::MAX,
             max_cursor_page_size: u32::MAX,
         },
     )
@@ -331,6 +332,7 @@ async fn idle_timeout_eviction_then_fetch_returns_expired() {
         CursorLimitsCap {
             max_cursors_per_session: 16,
             idle_timeout_secs: 60,
+            max_lifetime_secs: u64::MAX,
             max_cursor_page_size: u32::MAX,
         },
     )
@@ -739,6 +741,7 @@ async fn exhausted_first_page_cursors_never_exhaust_the_session_cap() {
         CursorLimitsCap {
             max_cursors_per_session: cap,
             idle_timeout_secs: u64::MAX,
+            max_lifetime_secs: u64::MAX,
             max_cursor_page_size: u32::MAX,
         },
     )

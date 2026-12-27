@@ -28,7 +28,7 @@ pub enum TokenizerKind {
     Ngram {
         n: u8,
     },
-    /// Full pipeline: whitespace split → lowercase → optional stopwords
+    /// Full pipeline: word split → lowercase → optional stopwords
     /// → optional snowball stemming.  `language` selects both the
     /// stopword list and the stemmer algorithm.
     Full {

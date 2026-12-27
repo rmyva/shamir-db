@@ -10,3 +10,4 @@ mod repo_dirs;
 mod tests;
 
 pub(in crate::shamir_db::shamir_db) use reclaimer::Reclaimer;
+pub(in crate::shamir_db) use repo_dirs::{missing_dir, repo_parts};

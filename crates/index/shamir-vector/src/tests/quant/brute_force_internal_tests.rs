@@ -1,13 +1,122 @@
-use super::{apply_op, BruteForceAdapter, BruteWork, WriteOp, CHUNK_LEN};
+use super::{apply_op, BruteForceAdapter, BruteWork, HeapEntry, WriteOp, CHUNK_LEN};
 use crate::adapter::{SearchOpts, VectorAdapter, VectorError};
 use shamir_index_core::kind::VectorMetric;
 use shamir_types::types::record_id::RecordId;
+use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
 fn rid(n: usize) -> RecordId {
     let mut bytes = [0; 16];
     bytes[8..].copy_from_slice(&(n as u64).to_be_bytes());
     RecordId(bytes)
+}
+
+#[test]
+fn push_topk_orders_nan_and_signed_zero_by_total_cmp() {
+    for (first, second) in [(f32::NAN, 1.0), (0.0, -0.0)] {
+        let mut heap = std::collections::BinaryHeap::new();
+        super::push_topk(&mut heap, 1, rid(1), first);
+        super::push_topk(&mut heap, 1, rid(2), second);
+        assert_eq!(heap.pop().unwrap().rid, rid(2));
+    }
+}
+
+#[test]
+fn push_topk_multi_element_heap_keeps_total_order() {
+    let mut heap = BinaryHeap::new();
+    super::push_topk(&mut heap, 3, rid(1), 1.0);
+    super::push_topk(&mut heap, 3, rid(4), f32::NAN);
+    assert_eq!(heap.peek().unwrap().rid, rid(4));
+    assert_eq!(heap.len(), 2);
+    super::push_topk(&mut heap, 3, rid(2), -0.0);
+    super::push_topk(&mut heap, 3, rid(3), 0.0);
+    assert_eq!(heap.peek().unwrap().rid, rid(1));
+    assert_eq!(heap.len(), 3);
+    super::push_topk(&mut heap, 3, rid(6), 0.5);
+    assert_eq!(heap.peek().unwrap().rid, rid(6));
+    assert_eq!(heap.len(), 3);
+    for expected in [6, 3, 2] {
+        assert_eq!(heap.pop().unwrap().rid, rid(expected));
+    }
+}
+
+#[test]
+fn heap_entry_cmp_and_equality_are_coherent() {
+    let entry = |n: usize, dist: f32| HeapEntry { rid: rid(n), dist };
+    let nan = entry(1, f32::NAN);
+    let one = entry(1, 1.0);
+    let minus_zero = entry(2, -0.0);
+    let plus_zero = entry(3, 0.0);
+    assert_eq!(nan.cmp(&one), std::cmp::Ordering::Greater);
+    assert_eq!(minus_zero.cmp(&plus_zero), std::cmp::Ordering::Less);
+    assert_eq!(minus_zero.cmp(&minus_zero), std::cmp::Ordering::Equal);
+    assert!(
+        nan == entry(9, f32::NAN),
+        "NaN entry equals itself via total_cmp"
+    );
+    assert!(minus_zero != plus_zero);
+    assert!(minus_zero == entry(9, -0.0), "equal dist equal entry");
+    assert!(nan != one);
+    assert_eq!(one.cmp(&nan), std::cmp::Ordering::Less);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn search_refuses_nonfinite_and_misshapen_queries_and_answers_staged_exactly() {
+    let adapter = BruteForceAdapter::new(2, VectorMetric::L2);
+    // A valid query at k = 0 answers empty without touching the index.
+    let empty = adapter
+        .search(&[1.0, 0.0], 0, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    // NaN / ±infinity queries are refused at k = 0 and k = 1 alike: the
+    // validation runs before the k shortcut.
+    for bad in [
+        vec![f32::NAN, 0.0],
+        vec![f32::INFINITY, 0.0],
+        vec![f32::NEG_INFINITY, 0.0],
+    ] {
+        for k in [0, 1] {
+            let result = adapter.search(&bad, k, SearchOpts::default(), None).await;
+            assert!(
+                matches!(result, Err(VectorError::NonFiniteQuery)),
+                "non-finite query must be a validation error: {result:?}"
+            );
+        }
+    }
+    // Dimension errors: empty and too long.
+    let result = adapter.search(&[], 1, SearchOpts::default(), None).await;
+    assert!(matches!(
+        result,
+        Err(VectorError::DimMismatch {
+            expected: 2,
+            got: 0
+        })
+    ));
+    let result = adapter
+        .search(&[1.0, 0.0, 1.0], 1, SearchOpts::default(), None)
+        .await;
+    assert!(matches!(
+        result,
+        Err(VectorError::DimMismatch {
+            expected: 2,
+            got: 3
+        })
+    ));
+    // Valid staged neighbour: exact scoring over the caller's own rows.
+    let staged = [(rid(7), vec![0.9, 0.1]), (rid(8), vec![0.0, 1.0])];
+    let top = adapter
+        .search(&[1.0, 0.0], 1, SearchOpts::default(), Some(&staged))
+        .await
+        .unwrap();
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].0, rid(7), "known staged id is the nearest");
+    assert!(
+        (top[0].1 - 0.02_f32.sqrt()).abs() < 1e-5,
+        "l2 distance {}",
+        top[0].1
+    );
+    adapter.shutdown().await;
 }
 
 #[test]

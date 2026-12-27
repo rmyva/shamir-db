@@ -166,6 +166,35 @@ impl RepoInstance {
         crate::meta::repl_bookmark::load_replication_bookmark(&info_store).await
     }
 
+    /// Engine-side safe detachment from replication (#2626).
+    ///
+    /// DB-caller contract: invoke AFTER the subscription's lease has
+    /// quiesced and BEFORE deleting the subscription/catalogue entry.
+    ///
+    /// Serialized on this repository's receipt worker. Finishes any
+    /// outstanding Prepared/Materialized apply from the LOCAL durable
+    /// receipt through the normal checkpoint/publish path (no upstream
+    /// events, no offered-identity verification), then durably retires the
+    /// follower v3 provenance (bookmark record, receipt key, stale
+    /// seed-install receipt) in ONE atomic batch — never before that
+    /// checkpoint — raising the recovery floor markers to the certified
+    /// horizon so ordinary recovery keeps every applied version. A no-op on
+    /// an ordinary repository. On failure the durable state is unchanged or
+    /// advanced only at a durable pause point; a retry is idempotent.
+    /// cancel-safe: partial — cancelling the caller leaves the worker
+    /// running the abandonment to its next durable pause point.
+    ///
+    /// `confirmed: false` (unconfirmed DROP) runs the preflight INSIDE the
+    /// same serialized job: unresolved parked versions, a write reservation
+    /// or an outstanding receipt refuse with the typed
+    /// `DbError::ReplicationDestinationQuarantined` before any retirement.
+    pub async fn abandon_replication(&self, confirmed: bool) -> DbResult<()> {
+        let info_store = self.tx_info_store().await?;
+        self.core
+            .submit_abandon_receipt(info_store, confirmed)
+            .await
+    }
+
     /// Run a single non-tx write as an implicit single-op BATCH transaction.
     ///
     /// The body lives in `query/batch/control/implicit.rs`.

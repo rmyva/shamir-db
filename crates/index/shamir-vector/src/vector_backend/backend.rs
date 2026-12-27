@@ -3,6 +3,7 @@
 //! live in [`super::maintenance`].
 
 use crate::adapter::VectorAdapter;
+use crate::admission::{refuse_bad_vector, row_vector, split_admissible, stored_vector, RowVector};
 use crate::snapshot::{self, SnapshotError, SnapshotManifest};
 use crate::vector_backend::maintenance::ve;
 use crate::vector_backend::slot::AdapterSlot;
@@ -18,7 +19,7 @@ use shamir_tunables::instance_defaults::{
     VECTOR_COMPACTION_RATIO_THRESHOLD,
 };
 use shamir_types::core::interner::InternerKey;
-use shamir_types::record_view::{RecordRef, ScalarRef};
+use shamir_types::record_view::RecordRef;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use smallvec::SmallVec;
@@ -67,6 +68,7 @@ pub struct VectorBackend {
     /// on EVERY fallback to a data-store-scan rebuild; NOT on a snapshot
     /// load. Exposed via [`rebuild_count`] (tests prove the snapshot path).
     full_rebuild_count: AtomicU64,
+    skipped_rows: AtomicU64,
     /// V2.3 (#402) — number of vector mutations (upserts + deletes) appended
     /// to the delta-log since the last successful generation flip. Bumped by
     /// `append_vector_delta` (Phase 5d) and reset to 0 by the background
@@ -184,6 +186,7 @@ impl VectorBackend {
             adapter: Arc::new(ArcSwap::from(Arc::new(AdapterSlot::live(adapter)))),
             info_store: store_lock,
             full_rebuild_count: AtomicU64::new(0),
+            skipped_rows: AtomicU64::new(0),
             delta_count: Arc::new(AtomicU64::new(0)),
             snapshot_in_flight: Arc::new(AtomicBool::new(false)),
             next_delta_idx: Arc::new(AtomicU64::new(0)),
@@ -249,34 +252,34 @@ impl VectorBackend {
             .collect()
     }
 
-    /// Extract the embedding vector from `rec` via `any_seq_elem`.
-    ///
-    /// Returns `Some(Vec<f32>)` iff the field at `ipath` is a sequence whose
-    /// elements are ALL numeric (F64/Int); `None` otherwise. Widening vs the
-    /// legacy walk: `any_seq_elem` accepts List OR Set (vectors are always
-    /// List in practice — harmless) and silently skips non-scalar elements
-    /// (never occurs with well-formed vector data; matches the plan's
-    /// documented behaviour).
-    fn extract_vec(&self, rec: &dyn RecordRef) -> Option<Vec<f32>> {
-        let ipath = self.ipath();
-        let mut v: Vec<f32> = Vec::with_capacity(4);
-        let mut bad = false;
-        let is_seq = rec.any_seq_elem(&ipath, &mut |sr| {
-            match sr {
-                ScalarRef::F64(f) => v.push(f as f32),
-                ScalarRef::Int(n) => v.push(n as f32),
-                _ => {
-                    bad = true;
-                    return true; // short-circuit any_seq_elem
-                }
+    /// A stored row's vector; see [`stored_vector`].
+    fn stored_vec(&self, rec: &dyn RecordRef) -> Option<Vec<f32>> {
+        let (path, dim) = (self.ipath(), self.adapter.load().adapter.dim());
+        stored_vector(rec, &path, dim, &self.descriptor.name, &self.skipped_rows)
+    }
+
+    pub fn validate_write(
+        &self,
+        old: Option<&dyn RecordRef>,
+        new: &dyn RecordRef,
+    ) -> Result<bool, IndexError> {
+        let path = self.ipath();
+        let dim = self.adapter.load().adapter.dim();
+        let after = row_vector(new, &path, dim);
+        if matches!(after, RowVector::Refused(_)) {
+            if old.is_some_and(|o| o.materialize_at(&path) == new.materialize_at(&path)) {
+                return Ok(false);
             }
-            false // keep going
-        });
-        if is_seq.is_some() && !bad {
-            Some(v)
-        } else {
-            None
+            refuse_bad_vector(new, &path, dim, &self.descriptor.name)?;
         }
+        let before = old.map(|o| row_vector(o, &path, dim));
+        let before = before.filter(|v| !matches!(v, RowVector::Refused(_)));
+        Ok(before.as_ref() != Some(&after) && (after != RowVector::Absent || before.is_some()))
+    }
+
+    /// Stored rows left out of the index by the admission rule.
+    pub fn skipped_rows(&self) -> u64 {
+        self.skipped_rows.load(Ordering::Relaxed)
     }
 }
 
@@ -325,7 +328,7 @@ impl IndexBackend for VectorBackend {
         rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        if let Some(v) = self.extract_vec(rec) {
+        if let Some(v) = self.stored_vec(rec) {
             // RV-INDEX-9F62C8DF: one lease covers primary + mirror; the
             // primary is authoritative (its error returns), the mirror never
             // fails the user's write — a mirror error fails the generation.
@@ -361,7 +364,7 @@ impl IndexBackend for VectorBackend {
         _old: &(dyn RecordRef + Sync + '_),
         new: &(dyn RecordRef + Sync + '_),
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        if let Some(v) = self.extract_vec(new) {
+        if let Some(v) = self.stored_vec(new) {
             let mut lease = self.enter_write().await;
             let target = lease.target().cloned();
             if let Some(t) = &target {
@@ -439,28 +442,18 @@ impl IndexBackend for VectorBackend {
         Ok(Vec::new())
     }
 
-    /// tx-aware insert planning (HIGH-6).
-    ///
-    /// `tx_id == Some` → no-op here: the live HNSW graph is left
-    /// untouched. The executor stages the vector itself via
-    /// [`staged_vector`] → `TxContext::stage_vector`, so a dropped
-    /// (rolled-back) tx leaves no trace (RAII).
-    ///
-    /// `tx_id == None` → forwards to [`plan_insert`] (immediate
-    /// commit to the live graph).
     async fn plan_insert_tx(
         &self,
         rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
         tx_id: Option<shamir_tx::TxId>,
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        if tx_id.is_none() {
+        if self.validate_write(None, rec)? && tx_id.is_none() {
             return self.plan_insert(rid, rec).await;
         }
         Ok(Vec::new())
     }
 
-    /// tx-aware update planning (HIGH-6). See [`plan_insert_tx`].
     async fn plan_update_tx(
         &self,
         rid: RecordId,
@@ -468,7 +461,7 @@ impl IndexBackend for VectorBackend {
         new: &(dyn RecordRef + Sync + '_),
         tx_id: Option<shamir_tx::TxId>,
     ) -> Result<Vec<IndexWriteOp>, IndexError> {
-        if tx_id.is_none() {
+        if self.validate_write(Some(old), new)? && tx_id.is_none() {
             return self.plan_update(rid, old, new).await;
         }
         Ok(Vec::new())
@@ -507,12 +500,7 @@ impl IndexBackend for VectorBackend {
         _rid: RecordId,
         rec: &(dyn RecordRef + Sync + '_),
     ) -> Option<Vec<f32>> {
-        let vec = self.extract_vec(rec)?;
-        let expected = self.adapter.load().adapter.dim();
-        if vec.len() != expected as usize {
-            return None;
-        }
-        Some(vec)
+        self.vector_of(rec)
     }
 
     async fn lookup(&self, query: IndexQuery) -> Result<IndexResult, IndexError> {
@@ -524,7 +512,7 @@ impl IndexBackend for VectorBackend {
                     .adapter
                     .search(&vec, k, opts, None)
                     .await
-                    .map_err(ve)?;
+                    .map_err(super::maintenance::query_ve)?;
                 Ok(IndexResult::Ranked(results))
             }
             _ => Err(IndexError::Backend(
@@ -548,7 +536,7 @@ impl IndexBackend for VectorBackend {
                     .adapter
                     .search(&vec, k, opts, staged_vectors)
                     .await
-                    .map_err(ve)?;
+                    .map_err(super::maintenance::query_ve)?;
                 Ok(IndexResult::Ranked(results))
             }
             _ => Err(IndexError::Backend(
@@ -568,12 +556,16 @@ impl IndexBackend for VectorBackend {
                 t.fail("overlapping mutation to the same RID inside one generation".into());
             }
         }
-        let res = lease.slot().adapter.apply_committed_vectors(vecs).await;
+        let (vecs, refused) = split_admissible(vecs, lease.slot().adapter.dim());
+        for rid in refused {
+            lease.slot().adapter.delete(rid).await.map_err(ve)?;
+        }
+        let res = lease.slot().adapter.apply_committed_vectors(&vecs).await;
         // F3: unfinished-Drop invalidation on the primary-error path — see
         // `plan_insert`. The mirror is skipped when the primary failed.
         res.map_err(ve)?;
         if let Some(t) = &target {
-            t.mirror_committed(vecs).await;
+            t.mirror_committed(&vecs).await;
         }
         lease.finish();
         Ok(())
@@ -652,7 +644,7 @@ impl IndexBackend for VectorBackend {
                 let rid = RecordId(arr);
                 let rec = InnerValue::from_bytes(&val_bytes)
                     .map_err(|e| IndexError::Backend(e.to_string()))?;
-                if let Some(v) = self.extract_vec(&rec as &dyn RecordRef) {
+                if let Some(v) = self.stored_vec(&rec as &dyn RecordRef) {
                     items.push((rid, v));
                 }
             }
@@ -909,7 +901,10 @@ impl IndexBackend for VectorBackend {
     /// HWM is bumped AFTER the write lands so a crash leaves a duplicate-index
     /// chunk on the next attempt (`Store::set` overwrites — last-writer-wins).
     fn vector_of(&self, row: &(dyn RecordRef + Sync)) -> Option<Vec<f32>> {
-        self.extract_vec(row)
+        match row_vector(row, &self.ipath(), self.adapter.load().adapter.dim()) {
+            RowVector::Admitted(vector) => Some(vector),
+            _ => None,
+        }
     }
     async fn append_vector_delta(
         &self,
@@ -922,11 +917,15 @@ impl IndexBackend for VectorBackend {
             return Ok(None);
         }
         let mut ops: Vec<snapshot::DeltaOp> = Vec::with_capacity(vecs.len() + deleted.len());
-        for (rid, vec) in vecs {
-            ops.push(snapshot::DeltaOp::Upsert(*rid, vec.clone()));
-        }
-        for rid in deleted {
+        let (admitted, refused) = split_admissible(vecs, self.adapter.load().adapter.dim());
+        // Live-promotion order (explicit deletes, refused, admitted upserts
+        // last): a RID deleted and re-added in one commit must replay as
+        // delete-then-upsert, else the replacement is dropped on replay.
+        for rid in deleted.iter().chain(&refused) {
             ops.push(snapshot::DeltaOp::Delete(*rid));
+        }
+        for (rid, vec) in admitted {
+            ops.push(snapshot::DeltaOp::Upsert(rid, vec));
         }
         let keyspace = self.snapshot_keyspace();
         let idx = self.next_delta_idx.fetch_add(1, Ordering::AcqRel);

@@ -357,7 +357,7 @@ Labels with a code of their own beside the ones named elsewhere on this page:
 | `validation` | `CircularDependency`, `UnknownAlias`, `AfterPathIgnored`, `InvalidWhenFilter`, `InvalidCondCondition` |
 | `timeout` | `ExecutionTimedOut` (the cooperative execution deadline) or `Timeout`. A non-transactional batch can have applied earlier writes |
 | `lock_timeout` | `LockTimeout` |
-| `server_busy` | Server refused this operation. Examples (not exhaustive): bounded admission above `2 × argon2_concurrent_max`, permit-wait deadline expiry, or clock read/calculation failure; clock failure can also cause a refusal during permit acquisition. The Argon2 refusal counter counts these refusals. Post-auth per-session in-flight-slot refusal also uses `server_busy` but does not increment the Argon2 counter. The refused operation itself made no change; this does not establish that other operations in a mixed batch did not execute or mutate state. Retry only a known-refused, plain top-level `CreateScramUser` with backoff; a generic `query` error does not prove a busy refusal. |
+| `server_busy` | Server refused this operation. Examples (not exhaustive): bounded admission above `2 × argon2_concurrent_max`, permit-wait deadline expiry, or clock read/calculation failure; clock failure can also cause a refusal during permit acquisition. The Argon2 refusal counter counts these refusals. Post-auth per-session in-flight-slot refusal also uses `server_busy` but does not increment the Argon2 counter. A function call or a WASM validator that finds no free place or memory also uses `server_busy`: a refused validator write was not made, while a function refused on a nested call may already have written through earlier, non-transactional operations. The refused operation itself made no change; this does not establish that other operations in a mixed batch did not execute or mutate state. Retry only a known-refused, plain top-level `CreateScramUser` with backoff; a generic `query` error does not prove a busy refusal. |
 | `unknown_db` | Untagged `QueryError` with empty alias and message containing `not found` (legacy heuristic, can include repository lookup failures) |
 | `access_denied` | Untagged `QueryError` beginning `access denied:`; also forwarded when explicitly coded, including `the authorized table registration changed during the request` (the table name of a batch or table/index DDL holds another table than the one authorized; retry authorizes again) |
 | `query` | Other untagged `QueryError` |
@@ -440,6 +440,7 @@ again. Serialized cursor page rejection is `cursor_page_too_large`, not
 | Code | Meaning / action |
 |---|---|
 | `as_of_future_version` | Requested version exceeds the repository allocation high-water mark; use an existing version or a consistent snapshot position. |
+| `as_of_below_history_floor` | The history the point needs has been removed (retention or purge); read a later version or time. |
 | `as_of_reopen_required` | Requested allocated version cannot settle because the repository requires reopen; reopen/reconcile before retrying. |
 
 Allocated AsOf positions above the contiguous completion watermark wait until

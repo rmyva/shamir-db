@@ -121,6 +121,7 @@ fn make_config(data_dir: PathBuf, port: u16) -> Config {
             allow_public_metrics: false,
         },
         replication: None,
+        backup_allowed_roots: None,
         backup: None,
     };
     // The auth_init token buckets are rehydrated across a restart on the same

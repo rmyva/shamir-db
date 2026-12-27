@@ -25,6 +25,7 @@ runs:
         fi
     - uses: dtolnay/rust-toolchain@eb0a44f258ec94ab9ee0f14f998f4cf332c25d3a  # 1.95.0
     - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31  # v2
+      if: github.ref_type != 'tag'  # a release build restores no shared cache
     - name: Build shamir-server release binary
       shell: bash
       run: cargo build --release --locked -p shamir-server
@@ -45,7 +46,7 @@ runs:
     - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
       with:
         node-version: '22'
-        cache: npm
+        cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
         cache-dependency-path: crates/client/shamir-client-ts/package-lock.json
     - name: Install TypeScript client dependencies
       shell: bash

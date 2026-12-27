@@ -14,6 +14,11 @@ pub trait ReadVisibilityScope: Send + Sync {
     fn cancel_handle(&self) -> Option<&CancelHandle> {
         None
     }
+
+    /// Whether the execution may go on: its deadline and cancellation.
+    fn check_running(&self) -> Result<(), DbError> {
+        Ok(())
+    }
 }
 
 /// Policy-enabled per-read byte meter (result-size accounting).

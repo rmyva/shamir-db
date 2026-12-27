@@ -49,6 +49,31 @@ fn unicode_mixed() {
 }
 
 #[test]
+fn unicode_keeps_attached_accent() {
+    let t = UnicodeTokenizer;
+    assert_eq!(t.tokenize("caf\u{0301}e"), vec!["caf\u{0301}e"]);
+    assert_eq!(t.tokenize("caf\u{0301}es"), vec!["caf\u{0301}es"]);
+    assert_eq!(
+        t.tokenize("caf\u{0301}e, tr\u{0301}es bien"),
+        vec!["caf\u{0301}e", "tr\u{0301}es", "bien"]
+    );
+}
+
+#[test]
+fn unicode_drops_unattached_accent() {
+    // A stress mark with no word to attach to starts nothing and joins
+    // nothing: it stays a separator, as before.
+    let t = UnicodeTokenizer;
+    assert_eq!(t.tokenize("\u{0301}abc"), vec!["abc"]);
+    assert_eq!(
+        t.tokenize("ab\u{0301}\u{0301}cd"),
+        vec!["ab\u{0301}\u{0301}cd"]
+    );
+    assert_eq!(t.tokenize("ab \u{0301} cd"), vec!["ab", "cd"]);
+    assert!(t.tokenize("\u{0301}").is_empty());
+}
+
+#[test]
 fn rv_index_605eec5d_golden_token_hash() {
     assert_eq!(
         token_identity("hello"),
@@ -330,4 +355,48 @@ fn rv_index_a570106d_full_folds_non_ascii_upper() {
     let t = FullTokenizer::new(StemLanguage::Russian, false, false);
     let tokens = t.tokenize("Москва");
     assert_eq!(tokens, vec!["москва"]);
+}
+
+#[test]
+fn full_tokenizer_cuts_words_at_punctuation() {
+    let t = FullTokenizer::new(StemLanguage::English, true, true);
+    assert_eq!(t.tokenize("The, cats... the-dogs."), vec!["cat", "dog"]);
+}
+
+#[test]
+fn full_tokenizer_keeps_marks_inside_a_word() {
+    let t = FullTokenizer::new(StemLanguage::Tamil, false, false);
+    // A virama and a combining stress mark do not end a word.
+    for word in [
+        "\u{ba4}\u{bae}\u{bbf}\u{bb4}\u{bcd}",
+        "\u{437}\u{430}\u{301}\u{43c}\u{43e}\u{43a}",
+    ] {
+        assert_eq!(t.tokenize(word), vec![word]);
+    }
+}
+
+#[test]
+fn full_tokenizer_empty_and_punctuation_only_yield_nothing() {
+    let t = FullTokenizer::new(StemLanguage::English, true, true);
+    assert!(t.tokenize("").is_empty());
+    assert!(t.tokenize("...").is_empty());
+    assert!(t.tokenize(" , ! ? ; ").is_empty());
+}
+
+#[test]
+fn russian_punctuation_neighbors_stem_like_spaced_words() {
+    let t = FullTokenizer::new(StemLanguage::Russian, false, true);
+    let punct = t.tokenize("кот,кот");
+    let spaced = t.tokenize("кот кот");
+    assert_eq!(punct.len(), 2, "punctuation must split into two words");
+    assert_eq!(punct, spaced);
+    assert!(!punct[0].is_empty());
+    assert!(!punct[1].is_empty());
+}
+
+#[test]
+fn whitespace_tokenizer_keeps_punctuation_attached() {
+    let t = WhitespaceTokenizer;
+    assert_eq!(t.tokenize("cats,"), vec!["cats,"]);
+    assert_eq!(t.tokenize("(cats)"), vec!["(cats)"]);
 }

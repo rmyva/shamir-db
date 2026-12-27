@@ -26,6 +26,14 @@ use crate::dispatch::{
 use crate::framing::{read_body, read_head, BodyReadError, HeadReadError, RequestHead};
 use crate::route::{resolve_route, Route, RouteError};
 
+/// #2617 reservation-lifetime regressions: driven through the REAL
+/// `process_request` over a duplex pipe, child of this module so the
+/// private request/response types stay test-visible without widening any
+/// production visibility.
+#[cfg(test)]
+#[path = "tests/session_tests.rs"]
+mod reservation_lifetime;
+
 /// How long to keep reading (discarding) after the response so an
 /// still-uploading client can receive it.
 const LINGER_TIMEOUT: Duration = Duration::from_millis(500);
@@ -444,6 +452,18 @@ where
         Ok(pending) => pending,
         Err(error) => return Some(refusal(error)),
     };
+    // The body's bytes are charged against the account's share of the shared
+    // ingress budget BEFORE the body is read (CR #2597); a refused charge
+    // answers 503 instead of reading an unbounded queue of bodies. A body
+    // past the size cap is not charged: the read below answers 413 for it.
+    let body_reservation = if body_len <= limits.max_body_bytes {
+        match verifier.admit_body(&handle, body_len) {
+            Some(reservation) => Some(reservation),
+            None => return Some(RestResponse::empty(RestStatus::ServiceUnavailable)),
+        }
+    } else {
+        None
+    };
 
     let read = tokio::select! {
         _ = shutdown.cancelled() => return None,
@@ -488,7 +508,10 @@ where
         Err(RestDispatchError::Internal) => RestResponse::empty(RestStatus::InternalServerError),
     };
     // The in-flight slot is the request's until the response is written.
+    // The body reservation is already spent: the body is fully read and
+    // dispatched, so it is released HERE, not held on the write path.
     response.retain.push(Box::new(session));
+    drop(body_reservation);
     Some(response)
 }
 

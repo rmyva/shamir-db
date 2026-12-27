@@ -605,7 +605,7 @@ impl ShamirDbHandler {
         // residency. `None` when there's no natural upfront estimate
         // (unbounded budget or inactive per-page cap); `enforce_page_budget`
         // falls back to its post-hoc-only acquire in that case.
-        let Ok(budget_guard) = reserve_page_budget_upfront(self).await else {
+        let Ok(budget_guard) = reserve_page_budget_upfront(self, session).await else {
             return server_busy_response();
         };
 
@@ -860,7 +860,7 @@ impl ShamirDbHandler {
         // an already-flipped cursor whose triggering page was thrown away.
         // `budget_guard` (reserved upfront, before the read above) is
         // shrunk to the actual size here rather than acquired fresh.
-        let bytes = match enforce_page_budget(self, &response, budget_guard).await {
+        let bytes = match enforce_page_budget(self, session, &response, budget_guard).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 drop(state);

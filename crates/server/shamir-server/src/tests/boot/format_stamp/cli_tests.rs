@@ -26,6 +26,7 @@ fn doctor_args(apply: bool) -> DoctorArgs {
         repo: None,
         table: None,
         apply,
+        accept_loss: false,
         pretty: false,
         json: false,
     }

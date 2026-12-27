@@ -64,7 +64,7 @@ impl JournalDrain {
         S: JournalSource,
         D: FnMut(usize, ChangelogEvent) -> F,
         F: Future<Output = bool>,
-        G: FnMut(u64) -> GF,
+        G: FnMut(usize, u64) -> GF,
         GF: Future<Output = ()>,
     {
         loop {
@@ -107,7 +107,7 @@ impl JournalDrain {
                     return Err("journal repository quarantined".to_owned());
                 }
                 if let Some(at) = page.read.gap_at {
-                    gap(at).await;
+                    gap(ri, at).await;
                     return Err("journal gap requires resynchronization".to_owned());
                 }
                 let empty = page.read.events.is_empty();

@@ -551,6 +551,7 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         | ClientError::RequestIdMismatch { .. }
         | ClientError::AsOfVisibilityTimeout { .. }
         | ClientError::AsOfFutureVersion { .. }
+        | ClientError::AsOfBelowHistoryFloor { .. }
         | ClientError::AsOfReopenRequired { .. }
         | ClientError::VisibilityFutureVersion { .. }
         | ClientError::VisibilityWaitInvalid { .. }

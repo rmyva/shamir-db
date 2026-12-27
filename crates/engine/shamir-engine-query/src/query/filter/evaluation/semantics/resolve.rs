@@ -398,21 +398,14 @@ pub fn resolve_filter_query(
         // `$cond`'s condition is not special-cased; it inherits this
         // behaviour rather than introducing a new error path.
         FilterValue::Cond { cond } => {
-            let node = if ctx.interner_overlay_ids.is_some() {
-                Some(Arc::new(
-                    crate::query::filter::try_compile_filter_with_context(&cond.condition, ctx)
-                        .ok()?,
-                ))
-            } else {
-                match ctx
-                    .cond_cache
-                    .and_then(|cache| cond_cache_get(cache, &cond.condition))
-                {
-                    Some(node) => Some(Arc::clone(node)),
-                    None => {
-                        compile_cond_cached(&ctx.local_cond_cache, &cond.condition, ctx.interner)
-                    }
-                }
+            // Prepared plan-local cache first, then the context-local
+            // cache; overlay mode used to recompile on every row (#2599).
+            let node = match ctx
+                .cond_cache
+                .and_then(|cache| cond_cache_get(cache, &cond.condition))
+            {
+                Some(node) => Some(Arc::clone(node)),
+                None => compile_cond_cached(&ctx.local_cond_cache, &cond.condition, ctx.interner),
             }?;
             let matched = node.matches(record, ctx);
             if matched {

@@ -84,6 +84,21 @@ pub(super) async fn holds_data(dir: &Path) -> bool {
     }
 }
 
+/// The store or journal directory of a repository that is not there.
+pub(in crate::shamir_db) async fn missing_dir(dir: &Path) -> Option<PathBuf> {
+    for part in [dir.to_path_buf(), wal_dir(dir)] {
+        if !tokio::fs::metadata(&part).await.is_ok_and(|m| m.is_dir()) {
+            return Some(part);
+        }
+    }
+    None
+}
+
+/// Store and journal directories of a repository.
+pub(in crate::shamir_db) fn repo_parts(dir: &Path) -> [PathBuf; 2] {
+    [dir.to_path_buf(), wal_dir(dir)]
+}
+
 async fn exists(path: &Path) -> bool {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => true,

@@ -86,29 +86,9 @@ function requireNative() {
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-android-arm64')
-        const bindingPackageVersion = require('shamir-client-android-arm64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 'arm') {
       try {
         return require('./shamir-client.android-arm-eabi.node')
-      } catch (e) {
-        loadErrors.push(e)
-      }
-      try {
-        const binding = require('shamir-client-android-arm-eabi')
-        const bindingPackageVersion = require('shamir-client-android-arm-eabi/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
       } catch (e) {
         loadErrors.push(e)
       }
@@ -123,29 +103,9 @@ function requireNative() {
         } catch (e) {
           loadErrors.push(e)
         }
-        try {
-          const binding = require('shamir-client-win32-x64-gnu')
-          const bindingPackageVersion = require('shamir-client-win32-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
-        } catch (e) {
-          loadErrors.push(e)
-        }
       } else {
         try {
           return require('./shamir-client.win32-x64-msvc.node')
-        } catch (e) {
-          loadErrors.push(e)
-        }
-        try {
-          const binding = require('shamir-client-win32-x64-msvc')
-          const bindingPackageVersion = require('shamir-client-win32-x64-msvc/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
         } catch (e) {
           loadErrors.push(e)
         }
@@ -156,29 +116,9 @@ function requireNative() {
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-win32-ia32-msvc')
-        const bindingPackageVersion = require('shamir-client-win32-ia32-msvc/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 'arm64') {
       try {
         return require('./shamir-client.win32-arm64-msvc.node')
-      } catch (e) {
-        loadErrors.push(e)
-      }
-      try {
-        const binding = require('shamir-client-win32-arm64-msvc')
-        const bindingPackageVersion = require('shamir-client-win32-arm64-msvc/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
       } catch (e) {
         loadErrors.push(e)
       }
@@ -191,45 +131,15 @@ function requireNative() {
     } catch (e) {
       loadErrors.push(e)
     }
-    try {
-      const binding = require('shamir-client-darwin-universal')
-      const bindingPackageVersion = require('shamir-client-darwin-universal/package.json').version
-      if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-        throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-      }
-      return binding
-    } catch (e) {
-      loadErrors.push(e)
-    }
     if (process.arch === 'x64') {
       try {
         return require('./shamir-client.darwin-x64.node')
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-darwin-x64')
-        const bindingPackageVersion = require('shamir-client-darwin-x64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 'arm64') {
       try {
         return require('./shamir-client.darwin-arm64.node')
-      } catch (e) {
-        loadErrors.push(e)
-      }
-      try {
-        const binding = require('shamir-client-darwin-arm64')
-        const bindingPackageVersion = require('shamir-client-darwin-arm64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
       } catch (e) {
         loadErrors.push(e)
       }
@@ -243,29 +153,9 @@ function requireNative() {
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-freebsd-x64')
-        const bindingPackageVersion = require('shamir-client-freebsd-x64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 'arm64') {
       try {
         return require('./shamir-client.freebsd-arm64.node')
-      } catch (e) {
-        loadErrors.push(e)
-      }
-      try {
-        const binding = require('shamir-client-freebsd-arm64')
-        const bindingPackageVersion = require('shamir-client-freebsd-arm64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
       } catch (e) {
         loadErrors.push(e)
       }
@@ -280,29 +170,9 @@ function requireNative() {
         } catch (e) {
           loadErrors.push(e)
         }
-        try {
-          const binding = require('shamir-client-linux-x64-musl')
-          const bindingPackageVersion = require('shamir-client-linux-x64-musl/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
-        } catch (e) {
-          loadErrors.push(e)
-        }
       } else {
         try {
           return require('./shamir-client.linux-x64-gnu.node')
-        } catch (e) {
-          loadErrors.push(e)
-        }
-        try {
-          const binding = require('shamir-client-linux-x64-gnu')
-          const bindingPackageVersion = require('shamir-client-linux-x64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
         } catch (e) {
           loadErrors.push(e)
         }
@@ -314,29 +184,9 @@ function requireNative() {
         } catch (e) {
           loadErrors.push(e)
         }
-        try {
-          const binding = require('shamir-client-linux-arm64-musl')
-          const bindingPackageVersion = require('shamir-client-linux-arm64-musl/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
-        } catch (e) {
-          loadErrors.push(e)
-        }
       } else {
         try {
           return require('./shamir-client.linux-arm64-gnu.node')
-        } catch (e) {
-          loadErrors.push(e)
-        }
-        try {
-          const binding = require('shamir-client-linux-arm64-gnu')
-          const bindingPackageVersion = require('shamir-client-linux-arm64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
         } catch (e) {
           loadErrors.push(e)
         }
@@ -348,29 +198,9 @@ function requireNative() {
         } catch (e) {
           loadErrors.push(e)
         }
-        try {
-          const binding = require('shamir-client-linux-arm-musleabihf')
-          const bindingPackageVersion = require('shamir-client-linux-arm-musleabihf/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
-        } catch (e) {
-          loadErrors.push(e)
-        }
       } else {
         try {
           return require('./shamir-client.linux-arm-gnueabihf.node')
-        } catch (e) {
-          loadErrors.push(e)
-        }
-        try {
-          const binding = require('shamir-client-linux-arm-gnueabihf')
-          const bindingPackageVersion = require('shamir-client-linux-arm-gnueabihf/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
         } catch (e) {
           loadErrors.push(e)
         }
@@ -382,29 +212,9 @@ function requireNative() {
         } catch (e) {
           loadErrors.push(e)
         }
-        try {
-          const binding = require('shamir-client-linux-loong64-musl')
-          const bindingPackageVersion = require('shamir-client-linux-loong64-musl/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
-        } catch (e) {
-          loadErrors.push(e)
-        }
       } else {
         try {
           return require('./shamir-client.linux-loong64-gnu.node')
-        } catch (e) {
-          loadErrors.push(e)
-        }
-        try {
-          const binding = require('shamir-client-linux-loong64-gnu')
-          const bindingPackageVersion = require('shamir-client-linux-loong64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
         } catch (e) {
           loadErrors.push(e)
         }
@@ -416,29 +226,9 @@ function requireNative() {
         } catch (e) {
           loadErrors.push(e)
         }
-        try {
-          const binding = require('shamir-client-linux-riscv64-musl')
-          const bindingPackageVersion = require('shamir-client-linux-riscv64-musl/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
-        } catch (e) {
-          loadErrors.push(e)
-        }
       } else {
         try {
           return require('./shamir-client.linux-riscv64-gnu.node')
-        } catch (e) {
-          loadErrors.push(e)
-        }
-        try {
-          const binding = require('shamir-client-linux-riscv64-gnu')
-          const bindingPackageVersion = require('shamir-client-linux-riscv64-gnu/package.json').version
-          if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-            throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-          return binding
         } catch (e) {
           loadErrors.push(e)
         }
@@ -449,29 +239,9 @@ function requireNative() {
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-linux-ppc64-gnu')
-        const bindingPackageVersion = require('shamir-client-linux-ppc64-gnu/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 's390x') {
       try {
         return require('./shamir-client.linux-s390x-gnu.node')
-      } catch (e) {
-        loadErrors.push(e)
-      }
-      try {
-        const binding = require('shamir-client-linux-s390x-gnu')
-        const bindingPackageVersion = require('shamir-client-linux-s390x-gnu/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
       } catch (e) {
         loadErrors.push(e)
       }
@@ -485,45 +255,15 @@ function requireNative() {
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-openharmony-arm64')
-        const bindingPackageVersion = require('shamir-client-openharmony-arm64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 'x64') {
       try {
         return require('./shamir-client.openharmony-x64.node')
       } catch (e) {
         loadErrors.push(e)
       }
-      try {
-        const binding = require('shamir-client-openharmony-x64')
-        const bindingPackageVersion = require('shamir-client-openharmony-x64/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
-      } catch (e) {
-        loadErrors.push(e)
-      }
     } else if (process.arch === 'arm') {
       try {
         return require('./shamir-client.openharmony-arm.node')
-      } catch (e) {
-        loadErrors.push(e)
-      }
-      try {
-        const binding = require('shamir-client-openharmony-arm')
-        const bindingPackageVersion = require('shamir-client-openharmony-arm/package.json').version
-        if (bindingPackageVersion !== '0.1.0' && process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          throw new Error(`Native binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-        }
-        return binding
       } catch (e) {
         loadErrors.push(e)
       }
@@ -652,33 +392,6 @@ if (!nativeBinding || forceWasi) {
       loadErrors.push(candidateError)
     }
   }
-  if (!wasiBindingLoaded && (!__napiWasiFlavorRequested || __napiWasiFlavor === 'wasm32-wasi')) {
-    let candidateError = null
-    let candidateFailed = false
-    try {
-      candidateError = __napiWasiResolveCandidate('shamir-client-wasm32-wasi', true, undefined)
-      candidateFailed = candidateError !== null
-      if (!candidateFailed) {
-        if (process.env.NAPI_RS_ENFORCE_VERSION_CHECK && process.env.NAPI_RS_ENFORCE_VERSION_CHECK !== '0') {
-          const bindingPackageVersion = require('shamir-client-wasm32-wasi/package.json').version
-          if (bindingPackageVersion !== '0.1.0') {
-            throw new Error(`WASI binding package version mismatch, expected 0.1.0 but got ${bindingPackageVersion}. You can reinstall dependencies to fix this issue.`)
-          }
-        }
-        wasiBinding = require('shamir-client-wasm32-wasi')
-        nativeBinding = wasiBinding
-        __napiLoadedBindingTarget = 'wasm32-wasi'
-        wasiBindingLoaded = true
-      }
-    } catch (err) {
-      candidateError = err
-      candidateFailed = true
-    }
-    if (candidateFailed) {
-      wasiBindingErrors.push(candidateError)
-      loadErrors.push(candidateError)
-    }
-  }
   if (
     !wasiBindingLoaded &&
     forceWasi &&
@@ -701,9 +414,9 @@ if (!nativeBinding || forceWasi) {
 if (!nativeBinding) {
   if (loadErrors.length > 0) {
     const error = new Error(
-      `Cannot find native binding. ` +
-        `npm has a bug related to optional dependencies (https://github.com/npm/cli/issues/4828). ` +
-        'Please try `npm i` again after removing both package-lock.json and node_modules directory.',
+      `Cannot find native binding of shamir-client for ${process.platform}-${process.arch}. ` +
+        'This package carries no working file for this platform and none is published ' +
+        'to the npm registry: build the binding from the sources of the project.',
     )
     // assign instead of the `new Error(message, { cause })` options form,
     // which Node < 16.9 silently ignores

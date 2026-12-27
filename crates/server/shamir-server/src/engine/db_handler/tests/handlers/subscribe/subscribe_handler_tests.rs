@@ -5,7 +5,9 @@ use tokio::time::Instant;
 
 use shamir_collections::TMap;
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
+use shamir_connect::server::conn_services::{
+    ConnectionServices, PreparedPush, PushRejected, PushSink,
+};
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::access::Actor;
@@ -63,8 +65,8 @@ impl Drop for ActivationHookRelease {
 struct NoopPush;
 
 impl PushSink for NoopPush {
-    fn try_push(&self, _frame: Vec<u8>) -> Result<(), PushRejected> {
-        Ok(())
+    fn prepare_push(&self, _frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        Ok(Box::new(|| Ok(())))
     }
 }
 
@@ -395,10 +397,16 @@ async fn activation_revalidates_source(cap: Option<usize>) {
         pushed: tokio::sync::Notify,
     }
     impl PushSink for RecordingPush {
-        fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-            self.frames.lock().expect("push mutex").push(frame);
-            self.pushed.notify_one();
-            Ok(())
+        fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+            let frames = &self.frames;
+            let pushed = &self.pushed;
+            let mut retained = Some(frame);
+            Ok(Box::new(move || {
+                let frame = retained.take().ok_or(PushRejected)?;
+                frames.lock().expect("push mutex").push(frame);
+                pushed.notify_one();
+                Ok(())
+            }))
         }
     }
 

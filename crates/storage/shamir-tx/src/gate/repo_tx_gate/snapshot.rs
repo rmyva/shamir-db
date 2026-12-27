@@ -214,6 +214,13 @@ impl RepoTxGate {
         }
     }
 
+    /// Whether a registered snapshot reads at exactly `version`.
+    pub(crate) fn holds_snapshot(&self, version: u64) -> bool {
+        self.active_snapshots
+            .read_sync(&version, |_, _| ())
+            .is_some()
+    }
+
     /// Pin the floor of a scan for as long as the returned guard lives.
     /// `floor` is evaluated under the opening barrier, so no version visible
     /// at it can be reclaimed between its read and the registration.

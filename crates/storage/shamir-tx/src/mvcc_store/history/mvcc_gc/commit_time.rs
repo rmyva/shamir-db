@@ -5,8 +5,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
+#[cfg(test)]
+use std::future::Future;
 
 use super::super::super::{ts_key, MvccStore};
+use super::history_floor::floor_op;
 use crate::version_codec::decode_version_key;
 
 /// The stored value of a commit time: the millis (u64 LE), followed for a
@@ -47,6 +50,12 @@ pub(super) struct Doomed {
     pub(super) phys: Bytes,
     /// The stored commit time, when the caller has read it already.
     pub(super) time: Option<Bytes>,
+    /// Reads below this version would miss the removed one (`0`: none would).
+    pub(super) replaced_by: u64,
+    /// Forget the row's cell after the removal: a lone tombstone whose row
+    /// is fully gone. The owned task runs it with the cleanup, so a
+    /// cancelled caller cannot leave the cell behind.
+    pub(super) forget: bool,
 }
 
 impl MvccStore {
@@ -54,11 +63,37 @@ impl MvccStore {
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.
     ///
-    /// cancel-safe: yes — the one `transact` is the only durable step.
+    /// The WHOLE removal — locks, the one `transact`, and the in-memory
+    /// cleanup (ts-index, overlay) — runs in one owned task over the
+    /// store's shared state: a cancelled caller cannot leave reclaimed
+    /// data visible in the overlay or skip the cleanup. The floor value
+    /// rides FIRST in the `transact`: a sequential backend that stops at
+    /// any prefix always has the bound ahead of the removals it covers,
+    /// which only over-refuses.
     pub(super) async fn remove_versions(&self, doomed: Vec<Doomed>) -> DbResult<usize> {
         if doomed.is_empty() {
             return Ok(0);
         }
+        let owner = self.owned_handle();
+        tokio::spawn(async move { owner.remove_versions_owned(doomed).await })
+            .await
+            .map_err(|error| {
+                shamir_storage::error::DbError::Internal(format!("history removal worker: {error}"))
+            })?
+    }
+
+    /// The removal body, run on the owned handle: the guard of a
+    /// floor-bearing batch lives through the cleanup below.
+    async fn remove_versions_owned(&self, mut doomed: Vec<Doomed>) -> DbResult<usize> {
+        // Raised before the removal is visible; when the disk value does
+        // not yet cover the floor, the metadata lock is HELD and the value
+        // rides in the same `transact` as the removals below.
+        let replaced = doomed.iter().map(|d| d.replaced_by).max().unwrap_or(0);
+        let floor = self.raise_history_floor(replaced).await?;
+        // The fence in `raise_history_floor` pairs with `pin_as_of`, so a
+        // read pinned meanwhile keeps what it needs.
+        let pinned = self.gate.scan_floor();
+        doomed.retain(|d| d.replaced_by <= pinned);
         let mut times: TFxMap<u64, Option<Bytes>> = TFxMap::default();
         for entry in &doomed {
             if let Some((_, version)) = decode_version_key(&entry.phys) {
@@ -83,7 +118,25 @@ impl MvccStore {
         let _count_down = if shared.is_empty() {
             None
         } else {
-            Some(self.shared_time_lock.lock().await)
+            #[cfg(test)]
+            {
+                // Test rendezvous: signal only when the poll came back
+                // PENDING — a queued worker, demonstrably behind another.
+                let mut lock = std::pin::pin!(self.shared_time_lock.lock());
+                let guard = std::future::poll_fn(|cx| match lock.as_mut().poll(cx) {
+                    std::task::Poll::Ready(guard) => std::task::Poll::Ready(guard),
+                    std::task::Poll::Pending => {
+                        self.shared_time_lock_contention.notify_one();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                Some(guard)
+            }
+            #[cfg(not(test))]
+            {
+                Some(self.shared_time_lock.lock().await)
+            }
         };
         // Rows of shared times that are still there: a second removal of the
         // same row must not count twice.
@@ -109,7 +162,16 @@ impl MvccStore {
             }
         }
 
-        let mut ops: Vec<KvOp> = Vec::with_capacity(doomed.len() + times.len());
+        // The floor Set is the FIRST operation: the storage contract
+        // permits a sequential batch that stops at any prefix, so the
+        // bound is always durable before the removals it covers. A stop
+        // after the floor only over-refuses; a stop before it leaves
+        // every version in place.
+        let mut ops: Vec<KvOp> =
+            Vec::with_capacity(doomed.len() + times.len() + usize::from(floor.is_some()));
+        if let Some((target, _guard)) = &floor {
+            ops.push(floor_op(*target));
+        }
         for entry in &doomed {
             ops.push(KvOp::Remove(entry.phys.clone().into()));
         }
@@ -137,6 +199,10 @@ impl MvccStore {
             }
         }
         self.history.transact(ops).await?;
+        if let Some((target, _guard)) = &floor {
+            self.history_floor_ceiling
+                .fetch_max(*target, std::sync::atomic::Ordering::Release);
+        }
 
         for (ts, version) in gone_times {
             self.ts_index_remove(ts, version);
@@ -147,6 +213,9 @@ impl MvccStore {
             if let Some((row, version)) = decode_version_key(&entry.phys) {
                 if version <= durable {
                     self.overlay.remove(row, version);
+                    if entry.forget {
+                        self.forget_cell(row, version);
+                    }
                 }
             }
         }

@@ -689,6 +689,12 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
             TransactionAbortReason::TxRollbackOnly,
             WireFaultCode::TxRollbackOnly,
         ),
+        (
+            112,
+            "as_of_below_history_floor",
+            TransactionAbortReason::AsOfBelowHistoryFloor,
+            WireFaultCode::AsOfBelowHistoryFloor,
+        ),
     ];
     for (id, label, reason, code) in table {
         assert_eq!(reason.as_u64(), id);
@@ -700,7 +706,7 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
         assert_eq!(TransactionAbortReason::from(code), reason);
         assert_eq!(reason.fault(), WireFault::code(code));
     }
-    assert_eq!(TransactionAbortReason::from_number(112), None);
+    assert_eq!(TransactionAbortReason::from_number(113), None);
     assert_eq!(TransactionAbortReason::from_number(u64::MAX), None);
 }
 

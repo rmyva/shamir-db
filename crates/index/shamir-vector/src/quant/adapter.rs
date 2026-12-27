@@ -12,8 +12,28 @@ pub use shamir_index_core::search_opts::SearchOpts;
 pub enum VectorError {
     #[error("dimension mismatch: expected {expected}, got {got}")]
     DimMismatch { expected: u32, got: u32 },
+    #[error("query contains a non-finite (NaN or infinite) coordinate")]
+    NonFiniteQuery,
     #[error("adapter error: {0}")]
     Internal(String),
+}
+
+impl VectorError {
+    /// Validate a query vector before it reaches a search backend:
+    /// length must equal `dim` and every coordinate must be finite
+    /// (NaN/inf distances would poison top-k ordering).
+    pub fn validate_query(dim: u32, query: &[f32]) -> Result<(), VectorError> {
+        if query.len() != dim as usize {
+            return Err(VectorError::DimMismatch {
+                expected: dim,
+                got: u32::try_from(query.len()).unwrap_or(u32::MAX),
+            });
+        }
+        if query.iter().any(|c| !c.is_finite()) {
+            return Err(VectorError::NonFiniteQuery);
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]

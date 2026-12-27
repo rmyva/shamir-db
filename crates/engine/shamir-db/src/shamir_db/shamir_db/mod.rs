@@ -2,6 +2,7 @@ mod access;
 mod catalog;
 mod core;
 mod db;
+pub(in crate::shamir_db) use db::{missing_dir, repo_parts};
 #[path = "../execute/repo_admin/revocation/mod.rs"]
 mod revocation;
 pub use revocation::receiver::{ChangelogDeliveryGate, ChangelogReceiver};

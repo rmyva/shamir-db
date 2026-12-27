@@ -57,14 +57,15 @@ pub const USER_DIRECTORY_DIR: &str = "users";
 /// Fixture database name.
 pub const DB_NAME: &str = "app";
 
-/// Wire-level batch cap (query-builder `BatchLimits::default().max_queries`);
-/// the fixtures stay safely below it.
-pub const MAX_QUERIES_PER_BATCH: usize = 50;
+/// Rows of one multi-row insert of the streaming builder. One insert is one
+/// commit: an insert per record committed every row by itself and left the
+/// 1 GiB build at the edge of its budget on a slow runner.
+const STREAM_ROWS_PER_INSERT: usize = 25;
 
-/// Ops per batch used by the streaming builder (≤ [`MAX_QUERIES_PER_BATCH`]).
-const STREAM_BATCH_OPS: usize = 25;
-
-const _: () = assert!(STREAM_BATCH_OPS <= MAX_QUERIES_PER_BATCH);
+/// Inserts between two flushes of the streaming builder. A flush after every
+/// insert was 80% of the build time; 16 still keeps the buffered part far
+/// below the dataset.
+const STREAM_INSERTS_PER_FLUSH: usize = 16;
 
 /// Fixed seed of the streaming dataset's deterministic generator.
 pub const STREAM_SEED: u64 = 0x5EED_D00D_C0FF_EE01;
@@ -384,7 +385,7 @@ pub async fn build_small_fixture(root: &Path) -> SmallFixture {
 /// `bulk` with table `many` (7,000 small records of ~8 KiB text plus a
 /// 256-byte binary tag) and table `large` (40 values of 256 KiB binary,
 /// `enable_indexes`, non-default `ttl_ms`). Generated from
-/// [`STREAM_SEED`] in bounded batches of [`STREAM_BATCH_OPS`] inserts with
+/// [`STREAM_SEED`] in multi-row inserts of [`STREAM_ROWS_PER_INSERT`] rows with
 /// periodic flushes, so no phase ever holds the dataset in memory. Record
 /// keys are engine-minted canonical base58 `RecordId`s.
 pub async fn build_streaming_fixture(root: &Path) -> StreamingFixture {
@@ -445,54 +446,40 @@ pub async fn build_streaming_fixture_scaled(
         scope_of(&home, DB_NAME, "bulk", &["id", "seed", "pad", "tag"]).await;
     let (large_resolver, large_scope) = scope_of(&home, DB_NAME, "bulk", &["id", "blob"]).await;
     let mut rng = Rng::new(STREAM_SEED);
-    let mut pending = 0usize;
-    let mut batch = Batch::new();
-    batch.scopes([many_scope.clone(), large_scope.clone()]);
-    for i in 0..small_records {
-        let mut row = new_map();
-        row.insert("id".to_string(), QueryValue::Int(i as i64));
-        row.insert("seed".to_string(), QueryValue::Int(rng.next() as i64));
-        row.insert("pad".to_string(), QueryValue::Str(pad_text(&mut rng)));
-        row.insert("tag".to_string(), QueryValue::Bin(tag_bytes(&mut rng)));
-        batch.op(
-            format!("put_many_{i:06}"),
-            write::Insert::with_repo("bulk", "many")
-                .row_dval(DVal::Map(qv_row(many_resolver.as_ref(), &row)))
-                .build(many_resolver.as_ref())
-                .expect("row lowers"),
-        );
-        pending += 1;
-        if pending == STREAM_BATCH_OPS {
-            home.execute(DB_NAME, &batch.build()).await.unwrap();
-            batch = Batch::new();
-            batch.scopes([many_scope.clone(), large_scope.clone()]);
-            pending = 0;
-            // Keep the buffer from accumulating the dataset in memory.
-            home.flush_all_waiting().await.unwrap();
+    let mut inserts = 0;
+    for start in (0..small_records).step_by(STREAM_ROWS_PER_INSERT) {
+        let mut insert = write::Insert::with_repo("bulk", "many");
+        for i in start..small_records.min(start + STREAM_ROWS_PER_INSERT) {
+            let mut row = new_map();
+            row.insert("id".to_string(), QueryValue::Int(i as i64));
+            row.insert("seed".to_string(), QueryValue::Int(rng.next() as i64));
+            row.insert("pad".to_string(), QueryValue::Str(pad_text(&mut rng)));
+            row.insert("tag".to_string(), QueryValue::Bin(tag_bytes(&mut rng)));
+            insert = insert.row_dval(DVal::Map(qv_row(many_resolver.as_ref(), &row)));
         }
-    }
-    for i in 0..large_records {
-        let mut row = new_map();
-        row.insert("id".to_string(), QueryValue::Int(i as i64));
-        row.insert("blob".to_string(), QueryValue::Bin(blob_bytes(&mut rng)));
+        let mut batch = Batch::new();
+        batch.scopes([many_scope.clone(), large_scope.clone()]);
         batch.op(
-            format!("put_large_{i:04}"),
-            write::Insert::with_repo("bulk", "large")
-                .row_dval(DVal::Map(qv_row(large_resolver.as_ref(), &row)))
-                .build(large_resolver.as_ref())
-                .expect("row lowers"),
+            format!("put_many_{start:06}"),
+            insert.build(many_resolver.as_ref()).expect("rows lower"),
         );
-        pending += 1;
-        if pending == STREAM_BATCH_OPS {
-            home.execute(DB_NAME, &batch.build()).await.unwrap();
-            batch = Batch::new();
-            batch.scopes([many_scope.clone(), large_scope.clone()]);
-            pending = 0;
-            home.flush_all_waiting().await.unwrap();
-        }
+        execute_insert(&home, &batch, &mut inserts).await;
     }
-    if pending > 0 {
-        home.execute(DB_NAME, &batch.build()).await.unwrap();
+    for start in (0..large_records).step_by(STREAM_ROWS_PER_INSERT) {
+        let mut insert = write::Insert::with_repo("bulk", "large");
+        for i in start..large_records.min(start + STREAM_ROWS_PER_INSERT) {
+            let mut row = new_map();
+            row.insert("id".to_string(), QueryValue::Int(i as i64));
+            row.insert("blob".to_string(), QueryValue::Bin(blob_bytes(&mut rng)));
+            insert = insert.row_dval(DVal::Map(qv_row(large_resolver.as_ref(), &row)));
+        }
+        let mut batch = Batch::new();
+        batch.scopes([many_scope.clone(), large_scope.clone()]);
+        batch.op(
+            format!("put_large_{start:04}"),
+            insert.build(large_resolver.as_ref()).expect("rows lower"),
+        );
+        execute_insert(&home, &batch, &mut inserts).await;
     }
     home.flush_all_waiting().await.unwrap();
 
@@ -505,6 +492,16 @@ pub async fn build_streaming_fixture_scaled(
         ],
         payload_bytes: (small_records * (STREAM_PAD_CHARS + STREAM_TAG_BYTES)
             + large_records * STREAM_BLOB_BYTES) as u64,
+    }
+}
+
+/// Executes one insert of the streaming builder and flushes after every
+/// [`STREAM_INSERTS_PER_FLUSH`]th, so the buffer never holds the dataset.
+async fn execute_insert(home: &ShamirDb, batch: &Batch, inserts: &mut usize) {
+    home.execute(DB_NAME, &batch.build()).await.unwrap();
+    *inserts += 1;
+    if inserts.is_multiple_of(STREAM_INSERTS_PER_FLUSH) {
+        home.flush_all_waiting().await.unwrap();
     }
 }
 

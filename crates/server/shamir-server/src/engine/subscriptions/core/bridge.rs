@@ -508,6 +508,37 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         if !rights.delivers(source_ordinal) {
                             continue;
                         }
+                        // #2628: a restricted subscriber must not see the
+                        // journal events of purged versions. If the change's
+                        // version is covered by the table's persisted
+                        // purge-through marker, send one gap through the
+                        // watermark and close the stream (the journal drain
+                        // ends on `false`); resuming after the watermark is
+                        // the subscriber's re-sync. An unreadable marker
+                        // fails closed: gap, never the event.
+                        if !rights.unrestricted() {
+                            let gap_at =
+                                match watch.purge_watermark_of(db, db_name, source_ordinal).await {
+                                    Some(watermark) if event.commit_version <= watermark => {
+                                        Some(watermark)
+                                    }
+                                    Some(_) => None,
+                                    None => Some(event.commit_version), // fail closed
+                                };
+                            if let Some(gap_at) = gap_at {
+                                if let Ok(frame) = encode_outer_frame(
+                                    PushKind::Gap,
+                                    sub_id,
+                                    seq.load(Ordering::Relaxed),
+                                    None,
+                                    Some(gap_at),
+                                ) {
+                                    let _ =
+                                        push_required_gated(gate, push, sub_id, seq, frame).await;
+                                }
+                                return false;
+                            }
+                        }
                         let at = ChangeAt {
                             db,
                             db_name,
@@ -587,21 +618,14 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     true
                 }
             };
-            let emit_gap = |at| {
-                let push = &push;
-                let seq = &seq;
-                async move {
-                    let frame = encode_outer_frame(
-                        PushKind::Gap,
-                        sub_id,
-                        seq.load(Ordering::Relaxed),
-                        None,
-                        Some(at),
-                    );
-                    if let Ok(frame) = frame {
-                        let _ = push.try_push(frame);
-                    }
-                }
+            let emit_gap = |ri: usize, at| {
+                crate::subscriptions::push::push_journal_gap(
+                    &delivery_gates[ri],
+                    &push,
+                    sub_id,
+                    &seq,
+                    at,
+                )
             };
             if from_version.is_some() {
                 if let Err(error) = JournalDrain::run(

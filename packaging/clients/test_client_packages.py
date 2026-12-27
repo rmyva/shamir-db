@@ -18,6 +18,7 @@ SPEC.loader.exec_module(packages)
 RUST_MANIFEST = "tag=pr-7\nrevision=abc123\n"
 TS_PACKAGE_JSON = b'{"name": "@shamir/client", "version": "0.1.0-alpha.1"}\n'
 NODE_PACKAGE_JSON = b'{"name": "shamir-client", "version": "0.1.0"}\n'
+NODE_LOADER = b"module.exports = require('./shamir-client.node');\n"
 LIB_RS = b"pub fn placeholder() {}\n"
 
 
@@ -58,7 +59,7 @@ class ClientPackageTests(unittest.TestCase):
             ("package/package.json", NODE_PACKAGE_JSON),
             ("package/js/wrapper.js", b"module.exports = require('./native/index.js');\n"),
             ("package/js/wrapper.d.ts", b"export declare class ShamirClient {}\n"),
-            ("package/native/index.js", b"module.exports = require('./shamir-client.node');\n"),
+            ("package/native/index.js", NODE_LOADER),
             ("package/native/shamir-client.win32-x64-msvc.node", b"\x00binary binding\x00"),
         ])
 
@@ -74,7 +75,8 @@ class ClientPackageTests(unittest.TestCase):
             ("ts", self.ts_tarball()),
             ("node", self.node_tarball()),
         ):
-            packages.verify(kind, file, "pr-7", "abc123")
+            packages.verify(kind, file, "pr-7", "abc123",
+                            node_loader_reference=NODE_LOADER if kind == "node" else None)
 
     def test_verify_rejects_a_filename_mislabeled_for_the_release(self) -> None:
         file = self.rust_bundle(name="shamir-client-bundle-pr-8.tar.gz")
@@ -142,7 +144,48 @@ class ClientPackageTests(unittest.TestCase):
         ])
         packages.record(file, "pr-7", "abc123")
         with self.assertRaises(packages.PackageError):
-            packages.verify("node", file, "pr-7", "abc123")
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
+
+    def test_verify_rejects_a_node_tarball_whose_loader_is_missing(self) -> None:
+        root = pathlib.Path(tempfile.mkdtemp())
+        file = root / "shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz"
+        write_tar(file, [
+            ("package/package.json", NODE_PACKAGE_JSON),
+            ("package/js/wrapper.js", b"module.exports = require('./native/index.js');\n"),
+            ("package/js/wrapper.d.ts", b"export declare class ShamirClient {}\n"),
+            ("package/native/shamir-client.win32-x64-msvc.node", b"\x00binary binding\x00"),
+        ])
+        packages.record(file, "pr-7", "abc123")
+        with self.assertRaisesRegex(packages.PackageError, "package/native/index.js"):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
+
+    def test_verify_rejects_a_node_tarball_with_a_foreign_require_in_the_loader(self) -> None:
+        file = self.build("shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz", [
+            ("package/package.json", NODE_PACKAGE_JSON),
+            ("package/js/wrapper.js", b"module.exports = require('./native/index.js');\n"),
+            ("package/js/wrapper.d.ts", b"export declare class ShamirClient {}\n"),
+            ("package/native/index.js", b"require('left-pad');\n" + NODE_LOADER),
+            ("package/native/shamir-client.win32-x64-msvc.node", b"\x00binary binding\x00"),
+        ])
+        with self.assertRaisesRegex(packages.PackageError, "does not match the trusted"):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
+
+    def test_verify_node_tolerates_a_crlf_checked_out_reference(self) -> None:
+        root = pathlib.Path(tempfile.mkdtemp())
+        reference = root / "native-index.js"
+        reference.write_bytes(NODE_LOADER.replace(b"\n", b"\r\n"))
+        packages.verify("node", self.node_tarball(), "pr-7", "abc123", node_loader_reference=reference)
+
+    def test_verify_rejects_a_node_tarball_when_no_loader_reference_is_supplied(self) -> None:
+        file = self.node_tarball()
+        with self.assertRaises(packages.PackageError):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=None)
+
+    def test_verify_node_accepts_a_trusted_loader_reference_from_a_path(self) -> None:
+        root = pathlib.Path(tempfile.mkdtemp())
+        reference = root / "native-index.js"
+        reference.write_bytes(NODE_LOADER)
+        packages.verify("node", self.node_tarball(), "pr-7", "abc123", node_loader_reference=reference)
 
 
 if __name__ == "__main__":

@@ -128,6 +128,10 @@ impl Tokenizer for WhitespaceTokenizer {
 }
 
 /// Split on non-alphanumeric boundaries (unicode-aware), lowercase.
+///
+/// A combining acute accent (U+0301, the stress mark written inside a word in
+/// decomposed form, e.g. "é" as "e" + U+0301) is kept inside the word when it
+/// follows a letter; it is still skipped when it has no word to attach to.
 #[derive(Clone)]
 pub struct UnicodeTokenizer;
 
@@ -136,7 +140,7 @@ impl Tokenizer for UnicodeTokenizer {
         let mut tokens = Vec::new();
         let mut start = None;
         for (i, ch) in text.char_indices() {
-            if ch.is_alphanumeric() {
+            if ch.is_alphanumeric() || (ch == '\u{0301}' && start.is_some()) {
                 if start.is_none() {
                     start = Some(i);
                 }
@@ -262,7 +266,23 @@ fn stem_algorithm(lang: StemLanguage) -> rust_stemmers::Algorithm {
     }
 }
 
-/// Full-pipeline FTS tokenizer: whitespace split → lowercase →
+/// A character of a word: letter, digit, or a mark or joiner written inside one
+/// (stress and vowel signs, virama), which `is_alphanumeric` rejects.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(c,
+            '\u{0300}'..='\u{036F}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}'
+            | '\u{0B82}'
+            | '\u{0BCD}'
+            | '\u{200C}'
+            | '\u{200D}')
+}
+
+/// Full-pipeline FTS tokenizer: split at non-word characters → lowercase →
 /// optional language-specific stopwords → optional snowball stemming.
 ///
 /// Read-only after construction; safe to share across threads without
@@ -307,7 +327,10 @@ impl FullTokenizer {
 impl Tokenizer for FullTokenizer {
     fn tokenize<'a>(&self, text: &'a str) -> Vec<Cow<'a, str>> {
         let mut out = Vec::with_capacity(4);
-        for word in text.split_whitespace() {
+        for word in text.split(|c: char| !is_word_char(c)) {
+            if word.is_empty() {
+                continue;
+            }
             let lowered: Cow<'a, str> = lowercase_cow(word);
             if let Some(sw) = self.stopwords {
                 if sw.contains(lowerd_str(&lowered)) {

@@ -1,5 +1,5 @@
 //! STRICT-DECODERS (#2203): the follower pull-loop's peer `events` payload
-//! decoder (`loop_body.rs`, step 7) must consume exactly one MessagePack
+//! decoder (`loop_body/decode.rs`, step 7) must consume exactly one MessagePack
 //! value spanning the whole payload. These tests mirror the production
 //! call site: leader Pull event bytes use the numeric wire codec, and appended
 //! bytes or named maps are refused as typed `ReplError::Decode` errors.

@@ -123,3 +123,37 @@ async fn check_accepts_every_optimize_mode() {
         assert_eq!(report.hash, expected);
     }
 }
+
+#[tokio::test]
+async fn saturated_compile_gate_prevents_callable_snapshot() {
+    let db = ShamirDb::init_memory().await.expect("init");
+    let store = db.system_store();
+    let limits = db.wasm_engine.admission_limits();
+    let mut held = Vec::new();
+    for _ in 0..limits.max_concurrent_compiles.max(1) {
+        held.push(
+            db.wasm_engine
+                .clone()
+                .acquire_compile_permit()
+                .await
+                .unwrap(),
+        );
+    }
+    // The identifier triggers the conservative call scan even with no callees.
+    let check = || {
+        db.check_function(
+            FunctionSource::Shamir("@entry scalar caller() -> i64 { return 1; }"),
+            TierMode::Auto,
+        )
+    };
+    store.reset_function_catalogue_reads();
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    assert!(check().await.is_err());
+    assert!(start.elapsed() >= limits.max_compile_time);
+    assert_eq!(store.function_catalogue_read_count(), 0);
+    tokio::time::resume();
+    drop(held.pop().expect("one free slot"));
+    check().await.expect("one slot covers snapshot and compile");
+    assert_eq!(store.function_catalogue_read_count(), 1);
+}

@@ -159,7 +159,10 @@ fn engine_configures_explicit_wasm_stack_budget_on_both_tiers() {
     let mut checked = 0usize;
     for tier_engine in std::iter::once(engine.engine()).chain(engine.fast_engine()) {
         assert_eq!(tier_engine.get_max_wasm_stack(), 512 * 1024);
-        assert_eq!(tier_engine.get_async_stack_size(), 2 * 1024 * 1024);
+        assert_eq!(
+            tier_engine.get_async_stack_size(),
+            WasmEngine::ASYNC_STACK_BYTES
+        );
         checked += 1;
     }
     assert!(checked >= 1, "optimized engine must be present");
