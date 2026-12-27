@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Stand-in for the crate-private `shamir_storage::types::RecordStream`.
-type RecordStream = Pin<Box<dyn Stream<Item = DbResult<Vec<(RecordKey, Bytes)>> + Send>>>;
+type RecordStream = Pin<Box<dyn Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>>;
 
 /// `InMemoryStore` wrapper that counts every `flush()` call.
 struct FlushCountingStore {

@@ -132,7 +132,7 @@ impl Inner {
         if let Some(mut entry) = self.sessions.get_sync(&session) {
             let held = entry.get().saturating_sub(bytes);
             if held == 0 {
-                entry.remove_entry();
+                let _ = entry.remove_entry();
             } else {
                 *entry.get_mut() = held;
             }
@@ -181,7 +181,7 @@ impl Inner {
                     // growth is strict.
                     if total > share && (mine != 0 || strict) {
                         if mine == 0 {
-                            entry.remove_entry();
+                            let _ = entry.remove_entry();
                         }
                         return false;
                     }
@@ -195,7 +195,7 @@ impl Inner {
                             // A zero-byte charge must not leave an empty
                             // ledger line behind.
                             if total == 0 {
-                                entry.remove_entry();
+                                let _ = entry.remove_entry();
                             } else {
                                 *entry.get_mut() = total;
                             }
@@ -203,7 +203,7 @@ impl Inner {
                         }
                         Err(actual) => {
                             if mine == 0 {
-                                entry.remove_entry();
+                                let _ = entry.remove_entry();
                             }
                             current = actual;
                             continue;
@@ -621,7 +621,7 @@ impl BudgetGrowth {
                         }
                         Err(actual) => {
                             if held == 0 {
-                                entry.remove_entry();
+                                let _ = entry.remove_entry();
                             }
                             current = actual;
                         }

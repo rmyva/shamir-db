@@ -178,7 +178,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   inside the last partially-used block — even one the previous run
   answered — may be refused. `Latest` reads are unaffected.
 
-### #2613, #2628
+### Purged and deleted rows stay gone
 - Fixed: the `history()` documentation claimed deleted rows appear with
   their past versions. `history()` covers live rows only; a deleted row's
   past versions are visible only through `AsOf` reads.

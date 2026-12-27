@@ -293,6 +293,7 @@ fn seeded_raw_fjall_image_reboots_atomic_batch_capable_and_applies() {
 ///   guards UNARMED: nothing outstanding, NO reservation, and both floor
 ///   trackers settle through the aborted third allocation; the late record stays absent
 ///   across the confirmed DROP and the reboot.
+///
 /// The operator runbook (quarantine mark, ordinary DROP refused, confirmed
 /// DROP) runs on the STILL-OPEN repository; ordinary writes complete bounded
 /// (timeout, never sleeps) and advance the visible floor, before and after a

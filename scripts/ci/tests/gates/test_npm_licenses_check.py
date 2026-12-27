@@ -445,7 +445,8 @@ def push_trigger(text):
             return None  # a branches-only push never runs on a tag
         return "push"  # a filter such as `paths:` still covers tags
     # Block list form: `on:\n  - push` (or without push: no push trigger).
-    for line in lines[1:]:
+    # With mapping keys, a `- push` line is a list value, not a trigger.
+    for line in [] if entries else lines[1:]:
         if line.strip() and not line[0].isspace():
             break
         if re.match(r"\s*-\s*['\"]?push['\"]?\s*$", line.split("#", 1)[0]):
@@ -508,6 +509,13 @@ class TagCacheGuardTests(unittest.TestCase):
             self.assertEqual(
                 unguarded_tag_caches(Path(tmp)),
                 [f"{RELEASE_REL}:8: cache restore without a '{GUARD}' guard"])
+
+    def test_list_value_named_push_is_not_a_push_trigger(self):
+        # A dispatch input may offer "push" as a choice (fuzz-nightly.yml).
+        body = ("on:\n  workflow_dispatch:\n    inputs:\n      target:\n"
+                "        options:\n          - push\njobs: {}\n")
+        self.assertIsNone(push_trigger(body))
+        self.assertEqual(push_trigger("on:\n  - push\njobs: {}\n"), "push")
 
     def test_fixture_guarded_cache_passes(self):
         body = ("on:\n  push:\n    tags:\n      - 'v*'\n"
@@ -822,8 +830,8 @@ class AuditSelfCheckTests(unittest.TestCase):
                     contextlib.redirect_stderr(err):
                 code = kvc.main([])
         self.assertEqual(code, 1)
-        self.assertIn("npm is not available", err)
-        self.assertNotIn("PASSED", out + err)
+        self.assertIn("npm is not available", err.getvalue())
+        self.assertNotIn("PASSED", out.getvalue() + err.getvalue())
 
     def test_timeout_fails_closed(self):
         with mock.patch.object(kvc.shutil, "which",
@@ -836,8 +844,8 @@ class AuditSelfCheckTests(unittest.TestCase):
                     contextlib.redirect_stderr(err):
                 code = kvc.main([])
         self.assertEqual(code, 1)
-        self.assertIn("network failure", err)
-        self.assertNotIn("PASSED", out + err)
+        self.assertIn("network failure", err.getvalue())
+        self.assertNotIn("PASSED", out.getvalue() + err.getvalue())
 
     def test_fixture_lockfile_pins_a_vulnerable_production_dependency(self):
         document = kvc.fixture_lockfile()
