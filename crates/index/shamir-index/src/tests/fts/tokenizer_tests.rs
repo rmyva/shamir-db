@@ -400,3 +400,22 @@ fn whitespace_tokenizer_keeps_punctuation_attached() {
     assert_eq!(t.tokenize("cats,"), vec!["cats,"]);
     assert_eq!(t.tokenize("(cats)"), vec!["(cats)"]);
 }
+
+// #2607: an ASCII apostrophe is punctuation, not a word character, so
+// "don't" and "it's" split into two words each; the stop-word check runs on
+// the split parts against the curated English list ("it" is a stop word,
+// "don", "t" and "s" are not).
+#[test]
+fn rv_index_2607_ascii_apostrophe_splits_with_english_stopwords() {
+    let t = FullTokenizer::new(StemLanguage::English, true, true);
+    assert_eq!(t.tokenize("don't"), vec!["don", "t"]);
+    assert_eq!(t.tokenize("it's"), vec!["s"]);
+    assert_eq!(
+        t.tokenize("don't it's don't"),
+        vec!["don", "t", "s", "don", "t"]
+    );
+
+    // Without the English stop-word list the "it" part survives.
+    let t = FullTokenizer::new(StemLanguage::English, false, false);
+    assert_eq!(t.tokenize("it's"), vec!["it", "s"]);
+}

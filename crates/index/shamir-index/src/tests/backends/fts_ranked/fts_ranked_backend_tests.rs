@@ -854,6 +854,72 @@ async fn rv_index_2606_query_duplicates_join_to_one_weighted_scan() {
 }
 
 #[tokio::test]
+async fn rv_index_2606_repeated_words_rank_multi_row_all_and_any_modes() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_backend(&i, Arc::clone(&store));
+    let rid_a = RecordId::try_from_bytes(&[0xa1; 16]).unwrap();
+    let rid_b = RecordId::try_from_bytes(&[0xb2; 16]).unwrap();
+    let rid_c = RecordId::try_from_bytes(&[0xc3; 16]).unwrap();
+    apply_insert(&fts, &store, rid_a, &make_rec(&i, "alpha alpha beta")).await;
+    apply_insert(&fts, &store, rid_b, &make_rec(&i, "alpha beta beta beta")).await;
+    apply_insert(&fts, &store, rid_c, &make_rec(&i, "alpha gamma")).await;
+
+    let lookup = |tokens: Vec<Vec<u8>>, mode: FtsMode| {
+        let fts = &fts;
+        async move {
+            match fts
+                .lookup(IndexQuery::Fts {
+                    tokens,
+                    mode,
+                    limit: None,
+                })
+                .await
+                .unwrap()
+            {
+                IndexResult::Ranked(rows) => rows,
+                _ => panic!("expected Ranked"),
+            }
+        }
+    };
+    // Scores are hand-computed BM25 (k1 = 1.2, b = 0.75, default params);
+    // N = 3, avg_dl = 3, idf(alpha) = ln(8/7) (df 3), idf(beta) = ln(1.6) (df 2).
+    let idf_alpha = (8.0f32 / 7.0).ln();
+    let idf_beta = 1.6f32.ln();
+    // tf norm: a (dl 3): alpha 1.375, beta 1.0; b (dl 4): alpha 0.88, beta 22/15;
+    // c (dl 2): alpha 2.2/1.9.
+    let (a_alpha, a_beta) = (idf_alpha * 1.375, idf_beta);
+    let (b_alpha, b_beta) = (idf_alpha * 0.88, idf_beta * 22.0 / 15.0);
+    let c_alpha = idf_alpha * 2.2 / 1.9;
+    let ids = |rows: &[(RecordId, f32)]| rows.iter().map(|(rid, _)| *rid).collect::<Vec<_>>();
+    // Query holds alpha twice and beta once: the joined scan reads two
+    // posting lists, not one per token (red on the old repeated-scan code).
+    let scans_before = fts.posting_scans();
+    let dupes = vec![
+        token_identity("alpha"),
+        token_identity("alpha"),
+        token_identity("beta"),
+    ];
+    let and_rows = lookup(dupes.clone(), FtsMode::AndAll).await;
+    assert_eq!(ids(&and_rows), vec![rid_b, rid_a]);
+    assert!((and_rows[0].1 - (2.0 * b_alpha + b_beta)).abs() < 1e-3);
+    assert!((and_rows[1].1 - (2.0 * a_alpha + a_beta)).abs() < 1e-3);
+    assert_eq!(fts.posting_scans(), scans_before + 2);
+    let or_rows = lookup(dupes, FtsMode::OrAny).await;
+    assert_eq!(ids(&or_rows), vec![rid_b, rid_a, rid_c]);
+    assert!((or_rows[2].1 - 2.0 * c_alpha).abs() < 1e-3);
+    // Doubling alpha in the query adds one more alpha contribution per document.
+    let singles = lookup(
+        vec![token_identity("alpha"), token_identity("beta")],
+        FtsMode::AndAll,
+    )
+    .await;
+    assert!((singles[0].1 - (b_alpha + b_beta)).abs() < 1e-3);
+    assert!((singles[1].1 - (a_alpha + a_beta)).abs() < 1e-3);
+    assert!((and_rows[1].1 - (singles[1].1 + a_alpha)).abs() < 1e-3);
+}
+
+#[tokio::test]
 async fn rv_index_2606_empty_token_list_scans_nothing() {
     let i = Interner::new();
     let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
