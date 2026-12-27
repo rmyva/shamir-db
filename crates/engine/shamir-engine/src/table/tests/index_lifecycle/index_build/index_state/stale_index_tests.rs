@@ -1,4 +1,4 @@
-//! Regression test: `lookup_records_via_index` silently skips stale index
+//! Regression test: `select_rows_for_write` silently skips stale index
 //! entries (index postings pointing at record IDs absent from the table).
 //!
 //! On the **pre-fix** code the per-record `self.get(id).await?` call
@@ -9,7 +9,7 @@
 //! `IndexManager::on_record_created` API (called with a fabricated
 //! `RecordId` never inserted into the table) and then drives an
 //! index-backed `execute_delete` whose WHERE clause matches the
-//! indexed field+value, forcing `lookup_records_via_index` to encounter
+//! indexed field+value, forcing `select_rows_for_write` to encounter
 //! both the real and the stale id.
 
 use crate::db_instance::db_instance::DbInstance;
@@ -116,7 +116,7 @@ async fn scope(tbl: &crate::table::TableManager) -> std::rc::Rc<dyn FieldResolve
 /// though the index contains a stale posting pointing at a non-existent
 /// record.
 ///
-/// Pre-fix behaviour: `lookup_records_via_index` called `self.get(id)`
+/// Pre-fix behaviour: `select_rows_for_write` called `self.get(id)`
 /// per-record; the stale id caused a `NotFound` error → `Err(...)`.
 ///
 /// Post-fix behaviour: `get_many` returns `None` for the stale id,

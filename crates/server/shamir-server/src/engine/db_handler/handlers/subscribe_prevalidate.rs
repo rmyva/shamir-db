@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use shamir_collections::TMap;
 use shamir_db::access::{Action, Actor, ResourcePath};
+use shamir_db::query::filter::PatternBudget;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{
     filter_reads_batch, subscription_reserved_field, BatchOp, BatchRequest, BatchResponse,
@@ -28,6 +29,10 @@ use shamir_query_types::subscription_wire::{SubscribeGrant, SubscriptionResultVa
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 
 use super::admin::is_coarse_admin_gate_exempt;
+use crate::cursor_registry::retained_size;
+
+/// Most sources one subscription may name.
+const MAX_SUBSCRIPTION_SOURCES: usize = 64;
 
 fn table_unavailable_response() -> Box<DbResponse> {
     Box::new(crate::db_handler::db_error_response(
@@ -104,10 +109,20 @@ async fn prevalidate_subscriptions(
     {
         return Some(nested_subscribe_refusal());
     }
+    let mut patterns = PatternBudget::default();
     for visit in BatchTreeVisitor::new(&batch.queries) {
         let BatchOp::Subscribe(op) = &visit.entry.op else {
             continue;
         };
+        // The bridge keeps the op as long as the subscription lives.
+        if op.subscribe.len() > MAX_SUBSCRIPTION_SOURCES
+            || !retained_size::fits(op, retained_size::MAX_RETAINED_QUERY_BYTES)
+        {
+            return Some(Box::new(crate::db_handler::db_error_response(
+                "validation",
+                "a subscription is too large: at most 64 sources and 256 KiB",
+            )));
+        }
         if matches!(actor, Actor::User(_)) && delivers_admin_ops(&op.deliver) {
             return Some(Box::new(crate::db_handler::db_error_response(
                 "permission_denied",
@@ -126,7 +141,7 @@ async fn prevalidate_subscriptions(
                 "a reactive delivery may not write into a table it subscribes to",
             )));
         }
-        if let Err(refusal) = validate_subscribe(db, db_name, actor, op).await {
+        if let Err(refusal) = validate_subscribe(db, db_name, actor, op, &mut patterns).await {
             return Some(refusal);
         }
     }
@@ -239,6 +254,7 @@ async fn validate_subscribe(
     db_name: &str,
     actor: &Actor,
     op: &SubscribeOp,
+    patterns: &mut PatternBudget,
 ) -> Result<(), Box<DbResponse>> {
     // Compiled once and kept: an id no record can carry would stay wrong.
     if subscription_reserved_field(op).is_some() {
@@ -275,7 +291,9 @@ async fn validate_subscribe(
                     message,
                 )));
             }
-            if let Err(message) = shamir_db::query::filter::check_filter_patterns(filter) {
+            if let Err(message) =
+                shamir_db::query::filter::check_filter_patterns_within(filter, patterns)
+            {
                 return Err(Box::new(crate::db_handler::db_error_response(
                     "query", message,
                 )));

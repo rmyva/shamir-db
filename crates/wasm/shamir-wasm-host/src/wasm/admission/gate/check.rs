@@ -79,6 +79,8 @@ fn check_optimized(engine: &WasmEngine, wasm: &[u8]) -> FnResult<()> {
     let uncached = engine.uncached_optimized_engine()?;
     // The dry-run compiles on the cache-less engine — also a miss.
     note_miss();
+    #[cfg(test)]
+    engine.observe_host_compile();
     let module = Module::from_binary(uncached, wasm).map_err(compile_error)?;
     pre_instantiate(uncached, &module)
 }

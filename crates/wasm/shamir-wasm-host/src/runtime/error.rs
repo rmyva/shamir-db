@@ -67,6 +67,10 @@ pub enum FunctionError {
     #[error("wasm guest interrupted (wall-clock deadline exceeded)")]
     Interrupted,
 
+    /// No place or memory for another instance right now; retry later.
+    #[error("server busy: {0}")]
+    Busy(String),
+
     /// The off-thread task carrying the computation was cancelled or panicked.
     #[error("function task cancelled")]
     Cancelled,
@@ -81,13 +85,14 @@ impl FunctionError {
     /// Stable, server-minted code of the failure that actually ESCAPES, or
     /// `None` for every non-refusal failure.
     ///
-    /// Only [`FunctionError::DbRefused`] can answer `Some`: a plain compute,
+    /// Only [`FunctionError::DbRefused`] and [`FunctionError::Busy`] answer `Some`: a plain compute,
     /// user, or host-contract failure yields no code even if an earlier
     /// gateway call was refused elsewhere in the invocation, and nothing is
     /// stored outside the escaping error.
     pub fn code(&self) -> Option<&str> {
         match self {
             FunctionError::DbRefused { code, .. } => code.as_deref(),
+            FunctionError::Busy(_) => Some("server_busy"),
             _ => None,
         }
     }

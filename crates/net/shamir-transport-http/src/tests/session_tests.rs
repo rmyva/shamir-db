@@ -1,8 +1,10 @@
 //! End-to-end session verification tests: real nonce store, real family
 //! store, real holder signatures.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -27,9 +29,10 @@ use shamir_connect::server::rest_nonce::transcript::{
 };
 use shamir_connect::server::session::{Session, SessionPermissions};
 
+use super::{write_response, RestStatus};
 use crate::config::{RestLimits, RestServerConfig};
 use crate::dispatch::{
-    RestConnectionGate, RestDispatcher, RestHeld, RestPendingRequest, RestRequestHead,
+    RestConnectionGate, RestDispatcher, RestHeld, RestPendingRequest, RestReply, RestRequestHead,
     RestSessionVerifier, RestVerifyError, VerifiedRestSession,
 };
 use crate::tests::support::{
@@ -50,6 +53,13 @@ struct RestTestVerifier {
     clock: Arc<AtomicU64>,
     /// Signalled after each admission.
     admitted: Arc<Notify>,
+    /// Declared body lengths at or above this are refused by the ingress
+    /// charge (`admit_body` answers `None` → 503 before the body is read).
+    refuse_body_from: Option<usize>,
+    /// Live RAII body-charge tokens (#2617 observable witness).
+    live_tokens: Arc<AtomicUsize>,
+    /// Signalled when `admit_body` has charged a body.
+    body_charged: Arc<Notify>,
 }
 
 /// An admitted request: the family slot and the claimed nonce.
@@ -90,6 +100,30 @@ impl RestSessionVerifier for RestTestVerifier {
             permit,
             claim,
         }))
+    }
+
+    fn admit_body(&self, _handle: &SessionHandle, body_len: usize) -> Option<RestHeld> {
+        if self.refuse_body_from.is_some_and(|from| body_len >= from) {
+            None
+        } else {
+            self.live_tokens.fetch_add(1, Ordering::AcqRel);
+            self.body_charged.notify_one();
+            Some(Box::new(BodyChargeToken {
+                live: Arc::clone(&self.live_tokens),
+            }))
+        }
+    }
+}
+
+/// Observable RAII token returned by `admit_body`: its `Drop` is the
+/// deterministic release witness the budget tests assert against.
+struct BodyChargeToken {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for BodyChargeToken {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -183,6 +217,17 @@ struct RestEnv {
 impl RestEnv {
     /// Boot a server over real stores for `audience`/`authority`.
     async fn start(audience: &str, authority: &str, limits: RestLimits) -> Self {
+        Self::start_refusing_bodies_from(audience, authority, limits, None).await
+    }
+
+    /// Same, with the verifier's ingress charge refusing declared bodies at
+    /// or above `refuse_body_from` bytes (503 before the body is read).
+    async fn start_refusing_bodies_from(
+        audience: &str,
+        authority: &str,
+        limits: RestLimits,
+        refuse_body_from: Option<usize>,
+    ) -> Self {
         let signer = HolderSigner::Ed25519(Ed25519Keypair::from_seed(&[0x41; 32]));
         let families = Arc::new(SessionFamilyStore::new());
         let nonces = Arc::new(RestNonceStore::new());
@@ -192,12 +237,17 @@ impl RestEnv {
             .unwrap()
             .with_limits(limits);
         let admitted = Arc::new(Notify::new());
+        let live_tokens = Arc::new(AtomicUsize::new(0));
+        let body_charged = Arc::new(Notify::new());
         let verifier = RestTestVerifier {
             families: Arc::clone(&families),
             nonces: Arc::clone(&nonces),
             expected_audience: config.audience().to_owned(),
             clock: Arc::clone(&clock),
             admitted: Arc::clone(&admitted),
+            refuse_body_from,
+            live_tokens: Arc::clone(&live_tokens),
+            body_charged: Arc::clone(&body_charged),
         };
         let dispatcher = Arc::new(RecordingDispatcher::replying(REPLY.to_vec()));
         let verifier_dyn: Arc<dyn RestSessionVerifier> = Arc::new(verifier);
@@ -567,6 +617,28 @@ async fn refused_admission_answers_before_any_body_arrives() {
     env.stop().await;
 }
 
+/// CR #2597: a valid nonce and proof are not enough — a body whose ingress
+/// charge the verifier refuses is answered 503 before ANY body byte arrives
+/// (the connection sends only headers), and the dispatcher sees nothing.
+#[tokio::test]
+async fn refused_body_charge_answers_503_before_the_body_arrives() {
+    let env =
+        RestEnv::start_refusing_bodies_from(AUDIENCE, AUTHORITY, RestLimits::default(), Some(1024))
+            .await;
+    // Valid nonce, valid proof; the DECLARED length (2 KiB) is what the
+    // charge sees — the client never sends a body byte.
+    let body = vec![0xab; 2048];
+    let nonce = env.issue();
+    let fields = base_fields(&env, &env.handle, &nonce, 7, &body);
+    let proof = prove(&fields, &env.signer);
+    let headers = signed_headers(&env.handle, &nonce, &proof, 7, &body);
+    let head = http_request("POST", REST_REQUEST_PATH, &headers, b"");
+    let response = send(&env.server, &head).await;
+    assert_eq!(response.status, 503);
+    assert!(env.dispatcher.seen().is_empty());
+    env.stop().await;
+}
+
 /// Shutdown closes a connection whose body is still arriving, without a reply,
 /// and the server task ends.
 #[tokio::test]
@@ -614,6 +686,9 @@ async fn refused_connection_is_closed_before_tls() {
         expected_audience: AUDIENCE.to_owned(),
         clock: Arc::new(AtomicU64::new(NOW)),
         admitted: Arc::new(Notify::new()),
+        refuse_body_from: None,
+        live_tokens: Arc::new(AtomicUsize::new(0)),
+        body_charged: Arc::new(Notify::new()),
     };
     let server = spawn_gated_server(
         RestServerConfig::new(AUTHORITY).unwrap(),
@@ -630,4 +705,291 @@ async fn refused_connection_is_closed_before_tls() {
         .expect("refused connection stayed open");
     assert!(response.is_empty());
     server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// #2617 HTTP lifetime: the charge token is driven DIRECTLY through the
+// parent module's private `process_request` over a duplex pipe and
+// manually polled with a no-op waker, so every lifetime observation is
+// deterministic - no spawned server, no notify races.
+// ---------------------------------------------------------------------------
+
+/// Manual stores + verifier wired to the observable `live_tokens` counter.
+struct DrivenEnv {
+    config: RestServerConfig,
+    families: Arc<SessionFamilyStore>,
+    nonces: Arc<RestNonceStore>,
+    handle: SessionHandle,
+    signer: HolderSigner,
+    audience: String,
+    live_tokens: Arc<AtomicUsize>,
+    body_charged: Arc<Notify>,
+    verifier: RestTestVerifier,
+}
+
+impl DrivenEnv {
+    fn start() -> Self {
+        let signer = HolderSigner::Ed25519(Ed25519Keypair::from_seed(&[0x41; 32]));
+        let families = Arc::new(SessionFamilyStore::new());
+        let nonces = Arc::new(RestNonceStore::new());
+        let clock = Arc::new(AtomicU64::new(NOW));
+        let opened = open_family(&families, &signer, AUDIENCE);
+        let config = RestServerConfig::new(AUTHORITY)
+            .unwrap()
+            .with_limits(RestLimits::default());
+        let audience = config.audience().to_owned();
+        let live_tokens = Arc::new(AtomicUsize::new(0));
+        let body_charged = Arc::new(Notify::new());
+        let verifier = RestTestVerifier {
+            families: Arc::clone(&families),
+            nonces: Arc::clone(&nonces),
+            expected_audience: audience.clone(),
+            clock: Arc::clone(&clock),
+            admitted: Arc::new(Notify::new()),
+            refuse_body_from: None,
+            live_tokens: Arc::clone(&live_tokens),
+            body_charged: Arc::clone(&body_charged),
+        };
+        Self {
+            config,
+            families,
+            nonces,
+            handle: opened.handle,
+            signer,
+            audience,
+            live_tokens,
+            body_charged,
+            verifier,
+        }
+    }
+
+    fn issue(&self) -> RestNonce {
+        self.nonces
+            .issue(&self.families, &self.handle, &self.audience, NOW)
+            .unwrap()
+    }
+
+    fn fields(&self, nonce: &RestNonce, request_id: u32, body: &[u8]) -> RestRequestProofFields {
+        let snapshot = self.families.snapshot_for_handle(&self.handle).unwrap();
+        RestRequestProofFields {
+            handle_digest: snapshot.handle_digest,
+            generation: snapshot.generation.as_u64(),
+            generation_nonce: *snapshot.generation_nonce.as_bytes(),
+            request_nonce: *nonce.as_bytes(),
+            audience: self.audience.clone(),
+            authority: AUTHORITY.to_owned(),
+            method: "POST".to_owned(),
+            path: REST_REQUEST_PATH.to_owned(),
+            content_type: REST_CONTENT_TYPE.to_owned(),
+            request_id,
+            body_sha256: sha256(body),
+        }
+    }
+}
+
+/// A dispatcher that records the request and then PARKS until the test
+/// releases it through `release`.
+struct GatedDispatcher {
+    reached: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl RestDispatcher for GatedDispatcher {
+    fn dispatch<'a>(
+        &'a self,
+        _session: &'a VerifiedRestSession,
+        _request_id: u32,
+        _body: &'a [u8],
+    ) -> crate::dispatch::RestDispatchFuture<'a> {
+        self.reached.notify_one();
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            release.notified().await;
+            Ok(RestReply::new(REPLY.to_vec()))
+        })
+    }
+}
+
+/// Shared wiring for the driven lifetime tests: real stores, the
+/// observable `live_tokens` counter, a gated dispatcher and a duplex pipe
+/// whose client half the test drives byte by byte.
+fn driven_setup() -> (
+    DrivenEnv,
+    GatedDispatcher,
+    tokio_util::sync::CancellationToken,
+) {
+    let env = DrivenEnv::start();
+    let gated = GatedDispatcher {
+        reached: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    (env, gated, tokio_util::sync::CancellationToken::new())
+}
+
+fn noop_context() -> Context<'static> {
+    Context::from_waker(Waker::noop())
+}
+
+/// A signal that never comes fails the test instead of hanging it.
+async fn signalled(signal: &Notify) {
+    tokio::time::timeout(Duration::from_secs(30), signal.notified())
+        .await
+        .expect("the signal never came");
+}
+
+/// #2617 HTTP lifetime: the charge token is LIVE while an admitted body is
+/// still incomplete, and a shutdown releases it inside the very poll that
+/// observes the cancellation - the response is never produced.
+#[tokio::test]
+async fn charge_token_is_live_on_an_admitted_incomplete_body() {
+    let (env, gated, shutdown) = driven_setup();
+    let body = vec![0xab; 1024];
+    let nonce = env.issue();
+    let fields = env.fields(&nonce, 7, &body);
+    let proof = prove(&fields, &env.signer);
+    let headers = signed_headers(&env.handle, &nonce, &proof, 7, &body);
+    // Head plus only the first 16 body bytes: the body never completes.
+    let mut partial = http_request("POST", REST_REQUEST_PATH, &headers, b"");
+    partial.extend_from_slice(&body[..16]);
+
+    let (mut client, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mut driven = Box::pin(super::process_request(
+        &mut server_io,
+        &env.config,
+        &env.verifier,
+        &gated,
+        &shutdown,
+    ));
+
+    let mut cx = noop_context();
+    client.write_all(&partial).await.unwrap();
+    // ONE poll drives head read, admission, the charge and parks the body
+    // read on the missing bytes (all input is already buffered).
+    assert!(driven.as_mut().poll(&mut cx).is_pending());
+    // The notify permit was stored during that poll: returns immediately.
+    signalled(&env.body_charged).await;
+    assert_eq!(
+        env.live_tokens.load(Ordering::Acquire),
+        1,
+        "the charge token must be live while the body is incomplete"
+    );
+
+    // Shutdown while the body is incomplete: no response, token released.
+    shutdown.cancel();
+    assert!(matches!(driven.as_mut().poll(&mut cx), Poll::Ready(None)));
+    assert_eq!(
+        env.live_tokens.load(Ordering::Acquire),
+        0,
+        "the shutdown must release the charge token"
+    );
+}
+
+/// #2617 HTTP lifetime: a client EOF while the body is still arriving ends
+/// the request WITHOUT a reply inside the same poll that observes the EOF,
+/// releasing the charge token.
+#[tokio::test]
+async fn charge_token_is_released_on_client_eof() {
+    let (env, gated, shutdown) = driven_setup();
+    let body = vec![0xab; 1024];
+    let nonce = env.issue();
+    let fields = env.fields(&nonce, 7, &body);
+    let proof = prove(&fields, &env.signer);
+    let headers = signed_headers(&env.handle, &nonce, &proof, 7, &body);
+    let mut partial = http_request("POST", REST_REQUEST_PATH, &headers, b"");
+    partial.extend_from_slice(&body[..16]);
+
+    let (mut client, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mut driven = Box::pin(super::process_request(
+        &mut server_io,
+        &env.config,
+        &env.verifier,
+        &gated,
+        &shutdown,
+    ));
+
+    let mut cx = noop_context();
+    client.write_all(&partial).await.unwrap();
+    // ONE poll parks the body read on the missing bytes.
+    assert!(driven.as_mut().poll(&mut cx).is_pending());
+    // The notify permit was stored during that poll.
+    signalled(&env.body_charged).await;
+
+    // Client EOF mid-body: the read reports the truncated body, and the
+    // refusal (with the token dropped) is produced in this same poll.
+    client.shutdown().await.unwrap();
+    let Poll::Ready(Some(response)) = driven.as_mut().poll(&mut cx) else {
+        panic!("EOF must finish the request with a refusal");
+    };
+    assert_eq!(response.status, RestStatus::BadRequest);
+    assert_eq!(
+        env.live_tokens.load(Ordering::Acquire),
+        0,
+        "the EOF must release the charge token"
+    );
+}
+
+/// #2617 HTTP lifetime: while the dispatcher is BLOCKED inside `dispatch`,
+/// the token is live; releasing it finishes `dispatch`, the token drops at
+/// the dispatch boundary BEFORE the response is written (asserted while
+/// the response is still held by the test), and the written response
+/// reaches the client byte for byte.
+#[tokio::test]
+async fn charge_token_is_released_at_the_dispatch_boundary() {
+    let (env, gated, shutdown) = driven_setup();
+    let body = vec![0xab; 256];
+    let nonce = env.issue();
+    let fields = env.fields(&nonce, 7, &body);
+    let proof = prove(&fields, &env.signer);
+    let raw = http_request(
+        "POST",
+        REST_REQUEST_PATH,
+        &signed_headers(&env.handle, &nonce, &proof, 7, &body),
+        &body,
+    );
+
+    let (mut client, mut server_io) = tokio::io::duplex(64 * 1024);
+    let mut driven = Box::pin(super::process_request(
+        &mut server_io,
+        &env.config,
+        &env.verifier,
+        &gated,
+        &shutdown,
+    ));
+
+    let mut cx = noop_context();
+    client.write_all(&raw).await.unwrap();
+    // ONE poll drives charge, verification and the PARKED dispatcher.
+    assert!(driven.as_mut().poll(&mut cx).is_pending());
+    signalled(&env.body_charged).await;
+    signalled(&gated.reached).await;
+    assert_eq!(
+        env.live_tokens.load(Ordering::Acquire),
+        1,
+        "the token must be live while the dispatcher is blocked"
+    );
+
+    gated.release.notify_one();
+    let Poll::Ready(Some(response)) = driven.as_mut().poll(&mut cx) else {
+        panic!("the released dispatch must produce the reply");
+    };
+    // The token is released at the dispatch boundary, while the response
+    // is still held - NOT retained to the socket write.
+    assert_eq!(
+        env.live_tokens.load(Ordering::Acquire),
+        0,
+        "the token must not be retained to the socket write"
+    );
+
+    // The held response's fields are checked directly (private to this
+    // module's parent), then encoded to the wire for the byte observation.
+    assert_eq!(response.status, RestStatus::Ok);
+    assert_eq!(response.body, REPLY.to_vec());
+    drop(driven);
+    write_response(&mut server_io, &env.config, response).await;
+    drop(server_io);
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).await.unwrap();
+    let parsed = parse_response(&wire);
+    assert_eq!(parsed.status, 200);
+    assert_eq!(parsed.body, REPLY.to_vec());
 }

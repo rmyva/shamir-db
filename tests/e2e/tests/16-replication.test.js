@@ -588,4 +588,34 @@ module.exports = async function ({ client, server, fixtures, test, assert, asser
       },
     });
   });
+
+  test('drop_subscription with confirmQuarantine: true on a non-existent name (wire/signature contract)', async () => {
+    // The builder only sets confirm_quarantine for `confirmQuarantine: true`.
+    const op = replication.dropSubscription(hmac.signerFor(client), 'sub_never_existed', {
+      confirmQuarantine: true,
+    });
+    assertEq(op.confirm_quarantine, true, `builder should emit confirm_quarantine: ${JSON.stringify(op)}`);
+    const plain = replication.dropSubscription(hmac.signerFor(client), 'sub_never_existed');
+    assert(
+      !('confirm_quarantine' in plain),
+      `default builder must omit confirm_quarantine: ${JSON.stringify(plain)}`
+    );
+
+    // A confirmed drop of a name that never existed succeeds with existed=false,
+    // proving the confirmed request (hmac over the flag) decodes server-side.
+    const dropResp = await client.execute(db, {
+      id: 'quarantine-drop-subscription',
+      queries: { d: op },
+    });
+    assertEq(
+      dropResp.results.d.records[0].dropped_subscription,
+      'sub_never_existed',
+      `drop_subscription (confirmQuarantine) response: ${JSON.stringify(dropResp.results.d)}`
+    );
+    assertEq(
+      dropResp.results.d.records[0].existed,
+      false,
+      `drop_subscription (confirmQuarantine) should report existed=false: ${JSON.stringify(dropResp.results.d)}`
+    );
+  });
 };

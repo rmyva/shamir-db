@@ -16,9 +16,14 @@
 //! test binaries need no fixture crate at runtime; the lineage test below
 //! keeps the mirror in check.
 
+use crate::adapter::{SearchOpts, VectorAdapter};
+use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
 use crate::quant_meta::QuantMeta;
 use crate::sq8::Sq8Quantizer;
 use shamir_bench_utils::vector_data::{Lcg as BenchLcg, LCG_INC, LCG_MULT};
+use shamir_index_core::kind::{VectorMetric, VectorQuantization};
+use shamir_types::types::record_id::RecordId;
+use std::sync::atomic::Ordering;
 
 /// `from_quantizer` ↔ `to_quantizer` round-trips the params exactly.
 #[test]
@@ -204,7 +209,7 @@ fn approx_dot_close_to_f32_dot() {
             rels.push((approx - truth).abs() / truth.abs());
         }
     }
-    rels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    rels.sort_by(f32::total_cmp);
     let median = rels[rels.len() / 2];
     // SQ8 approx-dot of clustered [-1,1]+noise data: the median relative
     // error stays small. The per-pair MAX can be large when the true dot
@@ -347,7 +352,7 @@ fn recall_topk_within_two_percent_drop() {
                 (i, s)
             })
             .collect();
-        truth_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        truth_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         let truth_ids: Vec<usize> = truth_scores.iter().take(k).map(|(i, _)| *i).collect();
 
         // Approx top-k by approx_dot over the quantized codes.
@@ -355,7 +360,7 @@ fn recall_topk_within_two_percent_drop() {
         let mut approx_scores: Vec<(usize, f32)> = (0..codes.len())
             .map(|i| (i, q.approx_dot(&q_codes, &codes[i])))
             .collect();
-        approx_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        approx_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         let approx_ids: Vec<usize> = approx_scores.iter().take(k).map(|(i, _)| *i).collect();
 
         total_recall += recall_at_k(&truth_ids, &approx_ids);
@@ -575,4 +580,53 @@ fn rv_bench_utils_a7605ff1_lcg_lineage_matches_bench_utils() {
             );
         }
     }
+}
+
+// Old code: `s * s` overflowed, the fit "succeeded" and every distance was 0.
+#[test]
+fn try_fit_refuses_a_range_that_overflows() {
+    let training = vec![vec![0.0f32, 1.0], vec![1e30, 2.0]];
+    assert!(Sq8Quantizer::try_fit(&training, 2).is_none());
+    assert!(Sq8Quantizer::try_fit(&[vec![0.0, 1.0]], 2).is_some());
+}
+
+#[test]
+fn try_fit_min_sq_adjacent_bits_and_cumulative_overflow() {
+    let two_pow_64 = f32::from_bits(0x5f80_0000);
+    let below = f32::from_bits(0x5f7f_ffff);
+    assert!(Sq8Quantizer::try_fit(&[vec![below]], 1).is_some());
+    assert!(Sq8Quantizer::try_fit(&[vec![two_pow_64]], 1).is_none());
+    let half = f32::from_bits(0x5f35_04f3);
+    assert!(Sq8Quantizer::try_fit(&[vec![half, half]], 2).is_some());
+    assert!(Sq8Quantizer::try_fit(&[vec![below, below]], 2).is_none());
+}
+
+// Old code: the adapter switched to a u8 graph whose distances were all NaN.
+#[tokio::test]
+async fn adapter_with_an_outlier_stays_on_f32() {
+    let adapter = HnswAdapter::new_with_quantization(
+        2,
+        VectorMetric::L2,
+        HnswConfig::default(),
+        Some(VectorQuantization::Sq8),
+    );
+    let mut items: Vec<(RecordId, Vec<f32>)> = (1..=300u16)
+        .map(|n| {
+            let mut id = [0u8; 16];
+            id[..2].copy_from_slice(&n.to_be_bytes());
+            (RecordId(id), vec![f32::from(n), 1.0])
+        })
+        .collect();
+    items.push((RecordId([0xff; 16]), vec![1e30, 1.0]));
+    adapter.upsert_batch(&items).await.unwrap();
+    while adapter.state.fit_in_flight.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!adapter.is_quantized());
+    assert!((0..=items.len()).all(|i| !adapter.test_vectors_u8_contains(i)));
+    let hits = adapter
+        .search(&[1.0, 1.0], 1, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].0, items[0].0);
 }

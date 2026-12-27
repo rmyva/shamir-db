@@ -5,7 +5,7 @@ use super::metrics::resolve;
 use super::metrics::CallMetricsEntry;
 use crate::gateway::db_gateway::DbGateway;
 use crate::gateway::net_gateway::NetGateway;
-use crate::runtime::context::{BatchContext, GlobalVars};
+use crate::runtime::context::{BatchContext, GlobalVars, InstanceLimits};
 #[cfg(test)]
 use crate::runtime::error::FnResult;
 use crate::runtime::registry::{ActiveCallPath, FunctionRegistry, StoredCallResolver};
@@ -17,7 +17,6 @@ use shamir_collections::TFxSet;
 use shamir_types::access::Actor;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
-use wasmtime::StoreLimits;
 #[cfg(test)]
 use wasmtime::{Linker, Store, StoreLimitsBuilder};
 
@@ -31,7 +30,7 @@ use wasmtime::{Linker, Store, StoreLimitsBuilder};
 /// recursion depth tracking so host-import callbacks can reach them
 /// through [`wasmtime::Caller::data`].
 pub(crate) struct HostState {
-    pub(in crate::wasm) limits: StoreLimits,
+    pub(in crate::wasm) limits: InstanceLimits,
     pub(in crate::wasm) batch: Arc<BatchContext>,
     pub(in crate::wasm) globals: Arc<GlobalVars>,
     pub(in crate::wasm) registry: Option<Arc<FunctionRegistry>>,
@@ -82,7 +81,7 @@ pub(crate) struct HostState {
 #[cfg(test)]
 fn test_state(db: Option<Arc<dyn DbGateway>>, repo: String) -> HostState {
     HostState {
-        limits: StoreLimitsBuilder::new().build(),
+        limits: InstanceLimits::new(StoreLimitsBuilder::new().build(), None),
         batch: Arc::new(BatchContext::new()),
         globals: Arc::new(GlobalVars::new()),
         registry: None,

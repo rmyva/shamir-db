@@ -6,9 +6,9 @@ use crate::wire::preflight::{
 };
 use crate::wire::scalars::wire_fault::WireFaultCode;
 
-/// `{14: {0: 112, 11: "later"}}`: a code and a member from the future.
+/// `{14: {0: 113, 11: "later"}}`: a code and a member from the future.
 const UNKNOWN_CODE: &[u8] = &[
-    0x81, 0x0e, 0x82, 0x00, 0x70, 0x0b, 0xa5, b'l', b'a', b't', b'e', b'r',
+    0x81, 0x0e, 0x82, 0x00, 0x71, 0x0b, 0xa5, b'l', b'a', b't', b'e', b'r',
 ];
 /// `{14: {0: 10, 11: 1}}`: a known code with a member from the future.
 const UNKNOWN_MEMBER: &[u8] = &[0x81, 0x0e, 0x82, 0x00, 0x0a, 0x0b, 0x01];
@@ -21,7 +21,7 @@ fn an_unregistered_code_keeps_its_number() {
     assert!(decode_db_response(UNKNOWN_CODE).is_err());
     assert_eq!(
         decode_future_fault(UNKNOWN_CODE),
-        Some(FutureFault::Unknown(112))
+        Some(FutureFault::Unknown(113))
     );
 }
 

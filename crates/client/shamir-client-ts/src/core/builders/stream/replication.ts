@@ -135,9 +135,20 @@ export function subscription(
   return op;
 }
 
-/** Drop a subscription (HMAC-gated). */
-export function dropSubscription(signer: HmacSigner, name: string): DropSubscriptionOp {
-  const unsigned = { drop_subscription: name };
+/**
+ * Drop a subscription (HMAC-gated). `options.confirmQuarantine` releases the
+ * quarantine held for this subscription (the destination keeps its possibly
+ * stale data as ordinary data); only `true` is sent on the wire.
+ */
+export function dropSubscription(
+  signer: HmacSigner,
+  name: string,
+  options?: { confirmQuarantine?: boolean },
+): DropSubscriptionOp {
+  const unsigned: { drop_subscription: string; confirm_quarantine?: boolean } = {
+    drop_subscription: name,
+  };
+  if (options?.confirmQuarantine === true) unsigned.confirm_quarantine = true;
   return { ...unsigned, hmac: signer.hmacTagHex(canonicalBatchOp('', unsigned)) };
 }
 

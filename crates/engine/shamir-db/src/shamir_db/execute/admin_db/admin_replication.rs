@@ -511,15 +511,35 @@ impl ShamirAdminExecutor {
             .await
             .map_err(|e| err(e.to_string()))?;
 
-        // S5c-X PR8b-2: dropping a quarantined subscription is refused —
-        // dropping is not evidence of consistency.
-        self.shamir
-            .ensure_drop_allowed(&name)
+        // Quiesce before ANY mutation; the guard returns (claims, targets).
+        let (claim_keys, detach_targets) = self
+            .shamir
+            .ensure_drop_allowed(&name, op.confirm_quarantine)
             .await
-            .map_err(repl_guard_error_to_batch)?; // quiesce (below) before ANY mutation
+            .map_err(repl_guard_error_to_batch)?;
+        let release_claims = if claim_keys.is_empty() {
+            Vec::new()
+        } else {
+            self.shamir
+                .resync_quarantine
+                .owner_claims_for_subscription(&name, &claim_keys)
+        };
         self.shamir
             .quiesce_subscription_lease_locked(&name, &_control)
             .await;
+        // Detach EVERY last-owner target through the SAME serialized
+        // receipt-worker Abandon job (after quiescence, before the delete):
+        // confirmed always detaches; unconfirmed detaches only a HEALTHY
+        // follower — the authoritative guards (parked versions, reservation,
+        // outstanding receipt) run INSIDE the job, refusing with the typed
+        // `replication_destination_quarantined`.
+        self.shamir
+            .abandon_drop_targets(&name, op.confirm_quarantine, &detach_targets)
+            .await
+            .map_err(|e| match e {
+                DbError::ReplicationDestinationQuarantined { .. } => repl_guard_error_to_batch(e),
+                other => err(other.to_string()),
+            })?;
 
         let del_op = crate::query::write::DeleteOp {
             delete_from: crate::query::TableRef::new("subscriptions"),
@@ -536,12 +556,17 @@ impl ShamirAdminExecutor {
             .flush_system_repo_durable(&table)
             .await
             .map_err(|error| err(error.to_string()))?;
-        if result {
-            // PR8b: the delete can remove a non-quarantined row's cache
-            // entry (boxed: Round-14).
+        if result || op.confirm_quarantine {
+            // Refresh before the claim rollback (also covers the retry).
             Box::pin(self.shamir.refresh_resync_quarantine_cache())
                 .await
                 .map_err(|e| err(e.to_string()))?;
+        }
+        // Release ONLY this subscription's own claims, per claim token.
+        for claim in release_claims {
+            self.shamir
+                .resync_quarantine
+                .rollback_pending(&claim, claim_keys.clone());
         }
         Ok(admin_result(mpack!({
             "dropped_subscription": @(QueryValue::Str(name)),
@@ -625,7 +650,10 @@ impl ShamirAdminExecutor {
                     "",
                     "resync_required",
                     format!(
-                        "subscription '{name}' is quarantined (resync_required): DROP of a quarantined subscription is refused in this version; install a replacement seed per guide/09-seed-recovery.md, then Resume"
+                        "subscription '{name}' is quarantined (resync_required): a confirmed \
+                         DROP only abandons the subscription without repairing the stale data; \
+                         to recover, install a replacement seed into a NEW follower directory \
+                         per guide/09-seed-recovery.md, then Resume"
                     ),
                 ));
             }

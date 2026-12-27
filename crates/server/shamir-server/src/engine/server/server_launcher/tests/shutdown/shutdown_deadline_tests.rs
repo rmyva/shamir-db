@@ -843,6 +843,7 @@ fn bind_config(data_dir: PathBuf, listener: String, observability: String) -> Co
             allow_public_metrics: false,
         },
         replication: None,
+        backup_allowed_roots: None,
         backup: None,
     };
     // The REQUESTED listener goes through unchanged: an occupied address is the

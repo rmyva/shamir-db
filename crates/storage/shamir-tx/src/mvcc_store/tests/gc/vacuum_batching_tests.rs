@@ -42,6 +42,14 @@ struct IoCountingStore {
     transact_calls: AtomicUsize,
     /// Incremented in `get` when the key is a 9-byte ts key (TS_TAG 0x00).
     ts_reads: AtomicUsize,
+    /// Set ops on the floor key (`[0x00, b'F']`), across all `transact`s.
+    transact_floor_sets: AtomicUsize,
+    /// When armed, fail the `transact` right AFTER the first `Remove` op
+    /// has been applied (sequential-backend prefix fault).
+    fail_after_first_remove: AtomicBool,
+    /// When armed, fail the `transact` on the floor `Set` itself, before
+    /// any removal is applied.
+    fail_on_floor_set: AtomicBool,
     removals_seen: Arc<AtomicUsize>,
     streamed_reclaim: Arc<AtomicBool>,
 }
@@ -55,6 +63,9 @@ impl IoCountingStore {
             max_transact_remove_ops: AtomicUsize::new(0),
             transact_calls: AtomicUsize::new(0),
             ts_reads: AtomicUsize::new(0),
+            transact_floor_sets: AtomicUsize::new(0),
+            fail_after_first_remove: AtomicBool::new(false),
+            fail_on_floor_set: AtomicBool::new(false),
             removals_seen: Arc::new(AtomicUsize::new(0)),
             streamed_reclaim: Arc::new(AtomicBool::new(false)),
         }
@@ -96,7 +107,43 @@ impl Store for IoCountingStore {
         }
         self.max_transact_remove_ops
             .fetch_max(remove_ops, Ordering::SeqCst);
-        self.inner.transact(ops).await
+        let floor_sets = ops
+            .iter()
+            .filter(
+                |op| matches!(op, KvOp::Set(k, _) if k.len() == 2 && k.as_ref() == [0x00, b'F']),
+            )
+            .count();
+        self.transact_floor_sets
+            .fetch_add(floor_sets, Ordering::SeqCst);
+        // Without an armed fault, delegate whole — the batching assertions
+        // measure one `transact` call, not per-op application.
+        if !self.fail_after_first_remove.load(Ordering::SeqCst)
+            && !self.fail_on_floor_set.load(Ordering::SeqCst)
+        {
+            return self.inner.transact(ops).await;
+        }
+        // Armed: apply op by op like the sequential `Store::transact`
+        // default, injecting the fault at its seam.
+        for op in ops {
+            match op {
+                KvOp::Set(key, value) => {
+                    if key.len() == 2
+                        && key.as_ref() == [0x00, b'F']
+                        && self.fail_on_floor_set.load(Ordering::SeqCst)
+                    {
+                        return Err(DbError::Storage("injected floor fault".into()));
+                    }
+                    self.inner.set(key, value).await?;
+                }
+                KvOp::Remove(key) => {
+                    self.inner.remove(key).await?;
+                    if self.fail_after_first_remove.load(Ordering::SeqCst) {
+                        return Err(DbError::Storage("injected removal fault".into()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
     fn iter_stream(
         &self,
@@ -153,49 +200,28 @@ async fn rv_tx_088de4b5_age_scan_reclaim_batches_removals_into_one_transact() {
         .await
         .unwrap();
 
-    // 100s later — the vacuum triggered by this write reclaims v1 by age.
+    // v1 is replaced here, so it is young; 100s later the next write takes it.
     mvcc.set_test_now(100_001);
     mvcc.set_versioned(key.clone(), Bytes::from_static(b"new1"))
         .await
         .unwrap();
-
-    // w1 and w2 each issue ONE write transact; w2's vacuum adds exactly ONE
-    // batched reclaim transact (3 total). A split into two one-op transacts
-    // would make this 4.
-    assert_eq!(
-        history.transact_calls.load(Ordering::SeqCst),
-        3,
-        "w1 + w2 writes + ONE batched reclaim transact = 3"
-    );
-    // Exactly ONE ts read for the reclaimed version (the age check, reused
-    // for the prune); the pre-fix duplicate lookup for the index prune
-    // would push this to 2.
-    assert_eq!(
-        history.ts_reads.load(Ordering::SeqCst),
-        1,
-        "the reclaimed version must be looked up exactly once (age check \
-         reused for the prune)"
-    );
-
-    // w3: one write transact; its vacuum age-checks v2 (within the window →
-    // keep, one more ts read) and reclaims nothing.
+    mvcc.set_test_now(200_002);
     mvcc.set_versioned(key.clone(), Bytes::from_static(b"new2"))
         .await
         .unwrap();
 
-    // The reclaim actually happened: v1 gone, v2 (age-kept) + v3 (current).
+    // v1 gone, v2 (age-kept) + v3 (current).
     assert_eq!(count_history_entries(&mvcc).await, 2);
     assert_eq!(
         history.transact_calls.load(Ordering::SeqCst),
         4,
-        "w3 adds exactly its own write transact (no reclaim work)"
+        "three writes + ONE batched reclaim transact"
     );
     assert_eq!(
-        history.ts_reads.load(Ordering::SeqCst),
-        2,
-        "v2's age check at w3 is the only further ts read"
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        1,
+        "the exact floor rides in the SAME reclaim transact as the removals"
     );
-
     assert_eq!(
         history.transact_remove_ops.load(Ordering::SeqCst),
         2,
@@ -235,6 +261,12 @@ async fn rv_tx_088de4b5_fast_path_deferred_anchor_removal_is_batched() {
         history.transact_calls.load(Ordering::SeqCst),
         4,
         "3 writes + ONE batched deferred-anchor reclaim transact = 4"
+    );
+    assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        1,
+        "the reserved block ceiling rides in the SAME reclaim transact, \
+         not in its own write"
     );
     assert_eq!(
         history.ts_reads.load(Ordering::SeqCst),
@@ -359,10 +391,446 @@ async fn rv_tx_fb689ad7_vacuum_reports_scan_failure_and_retries() {
     assert!(history
         .get(encode_version_key(&key, 2).into())
         .await
-        .is_err());
+        .is_ok());
     assert!(history
         .get(encode_version_key(&key, 3).into())
         .await
         .is_ok());
-    assert_eq!(mvcc.ts_index_len(), 1);
+    assert_eq!(mvcc.ts_index_len(), 2);
+}
+
+/// The reserved floor ceiling is written once per version block and rides
+/// in the SAME transact as the reclaim: 1025 current-only overwrites
+/// reserve the first block exactly once (floor reaches 1024, still
+/// covered); the 1026th write pushes the floor to 1025 and opens the
+/// second block with exactly one more Set. Total transacts stay
+/// `2*N - 2` (each write, plus one reclaim transact from the third on).
+#[tokio::test]
+async fn floor_ceiling_sets_count_once_per_block_across_many_overwrites() {
+    let history = Arc::new(IoCountingStore::new());
+    let mvcc = make_counting_mvcc(history.clone());
+    let key = RecordKey::from(Bytes::from_static(b"block_key"));
+
+    for i in 1..=1025u32 {
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        1,
+        "one block, one floor Set"
+    );
+
+    mvcc.set_versioned(key.clone(), Bytes::from_static(b"v1026"))
+        .await
+        .unwrap();
+    assert_eq!(
+        history.transact_floor_sets.load(Ordering::SeqCst),
+        2,
+        "crossing into the second block adds exactly one Set"
+    );
+    assert_eq!(
+        history.transact_calls.load(Ordering::SeqCst),
+        2 * 1026 - 2,
+        "no transact exists just for the floor"
+    );
+}
+
+/// A sequential backend may stop a batch at any prefix. The floor rides
+/// FIRST, so a stop after the first removal leaves the bound on disk: the
+/// reopened store refuses the incomplete read, while the orphaned ts key
+/// is harmless. On the old floor-last ordering this test finds the version
+/// gone with no floor on disk — an accepted incomplete read.
+#[tokio::test]
+async fn a_stop_after_the_first_removal_still_refuses_after_a_reopen() {
+    let history = Arc::new(IoCountingStore::new());
+    let mvcc = make_counting_mvcc(history.clone());
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"fault_key"));
+    for i in 1..=3u8 {
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+    }
+    mvcc.set_retention(Retention {
+        max_age_secs: None,
+        max_count: Some(1),
+        min_count: None,
+    })
+    .unwrap();
+    history
+        .fail_after_first_remove
+        .store(true, Ordering::SeqCst);
+    let error = mvcc.vacuum_key(key.as_ref(), 3).await.unwrap_err();
+    assert!(matches!(error, DbError::Storage(_)));
+
+    // Sequential prefix applied: the floor is durable, the version is
+    // gone, its ts key is the orphan a prefix stop leaves behind.
+    let floor_key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
+    let floor = history.get(floor_key).await.unwrap();
+    assert_eq!(
+        u64::from_le_bytes(floor.as_ref().try_into().unwrap()),
+        2,
+        "the exact floor of the removal, applied FIRST"
+    );
+    assert!(matches!(
+        history
+            .get(encode_version_key(key.as_ref(), 1).into())
+            .await,
+        Err(DbError::NotFound(_))
+    ));
+    assert!(
+        history
+            .get(crate::mvcc_store::ts_key(1).into())
+            .await
+            .is_ok(),
+        "the batch stopped after the removal, before the ts removal"
+    );
+
+    // Reopen: the incomplete read is refused; the kept version answers.
+    let reopened = make_counting_mvcc(history.clone());
+    assert!(matches!(
+        reopened.pin_as_of(1).await,
+        Err(DbError::AsOfBelowHistoryFloor { .. })
+    ));
+    assert!(reopened.pin_as_of(2).await.is_ok());
+}
+
+/// The mirror fault: the batch stops at the floor `Set` itself, before
+/// any removal. Nothing was removed, so nothing may be refused — the
+/// version stays and answers after a reopen.
+#[tokio::test]
+async fn a_stop_before_any_removal_keeps_the_version_readable() {
+    let history = Arc::new(IoCountingStore::new());
+    let mvcc = make_counting_mvcc(history.clone());
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"fault_key2"));
+    for i in 1..=3u8 {
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+    }
+    mvcc.set_retention(Retention {
+        max_age_secs: None,
+        max_count: Some(1),
+        min_count: None,
+    })
+    .unwrap();
+    history.fail_on_floor_set.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        mvcc.vacuum_key(key.as_ref(), 3).await,
+        Err(DbError::Storage(_))
+    ));
+
+    // Nothing was applied: the version and its ts key are intact, no
+    // floor was written.
+    assert!(history
+        .get(encode_version_key(key.as_ref(), 1).into())
+        .await
+        .is_ok());
+    assert!(history
+        .get(crate::mvcc_store::ts_key(1).into())
+        .await
+        .is_ok());
+    let floor_key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
+    assert!(matches!(
+        history.get(floor_key).await,
+        Err(DbError::NotFound(_))
+    ));
+
+    let reopened = make_counting_mvcc(history.clone());
+    assert!(
+        reopened.pin_as_of(1).await.is_ok(),
+        "nothing was removed, so nothing is refused"
+    );
+}
+
+/// Out-of-order writer completion (finding: reversed vacuum order) must
+/// not lower the floor. Two writers complete backwards: the vacuum of the
+/// older write runs after the vacuum of the newer one. The deferred anchor
+/// only ever moves forward, so the stale vacuum defers nothing and the
+/// version the newer writer deferred survives; the newer vacuum then
+/// removes it with the correct successor, crossing the 1024 reservation
+/// boundary in the same removal.
+#[tokio::test]
+async fn reversed_vacuum_completion_never_removes_a_newer_deferred_anchor() {
+    let history = Arc::new(InMemoryStore::new());
+    let gate = Arc::new(RepoTxGate::new(1022, 1));
+    let mvcc = MvccStore::new(history.clone() as Arc<dyn Store>, gate);
+    // Keep everything on write so the vacuums below are explicit calls.
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"ooo_key"));
+    for value in [b"v1".as_slice(), b"v2", b"v3"] {
+        mvcc.set_versioned(key.clone(), Bytes::copy_from_slice(value))
+            .await
+            .unwrap();
+    }
+    mvcc.set_retention(Retention::current_only()).unwrap();
+
+    // The NEWER writer vacuums first: it defers v1024 as its anchor and
+    // has nothing older of its own to remove.
+    mvcc.vacuum_key(key.as_ref(), 1024).await.unwrap();
+    // The OLDER writer's vacuum runs now: its stale anchor request must
+    // not replace v1024, let alone remove it as "replaced by 1023".
+    mvcc.vacuum_key(key.as_ref(), 1023).await.unwrap();
+    // An equal replay of the newer writer's own anchor defers nothing.
+    mvcc.vacuum_key(key.as_ref(), 1024).await.unwrap();
+
+    // v1024 is still there and still answers.
+    {
+        let reopened = MvccStore::new(
+            history.clone() as Arc<dyn Store>,
+            Arc::new(RepoTxGate::new(1024, 1)),
+        );
+        assert_eq!(
+            reopened.get_at(b"ooo_key", 1024).await.unwrap(),
+            Some(Bytes::from_static(b"v2")),
+            "the deferred v1024 survived the stale vacuum"
+        );
+    }
+
+    // The newer writer's vacuum removes v1024 with successor 1025 — its
+    // ceiling reservation (2048) crosses the 1024 boundary in this batch.
+    mvcc.vacuum_key(key.as_ref(), 1025).await.unwrap();
+    assert!(matches!(
+        history
+            .get(encode_version_key(key.as_ref(), 1024).into())
+            .await,
+        Err(DbError::NotFound(_))
+    ));
+    assert_eq!(
+        mvcc.history_floor().await.unwrap(),
+        1025,
+        "the exact in-memory floor is the true successor"
+    );
+
+    // In-run, refusal is exact: only the removed version is refused.
+    assert!(matches!(
+        mvcc.pin_as_of(1024).await,
+        Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
+    ));
+    for version in [1025, 2047, 2048] {
+        assert!(
+            mvcc.pin_as_of(version).await.is_ok(),
+            "in-run, {version} is inside or above the block and accepted"
+        );
+    }
+
+    // After a reopen the stored ceiling stands verbatim (2048): every
+    // point below it is conservatively refused, the ceiling accepted.
+    for seed in [1u64, 1025] {
+        let reopened = MvccStore::new(
+            history.clone() as Arc<dyn Store>,
+            Arc::new(RepoTxGate::new(seed, seed + 1)),
+        );
+        assert_eq!(
+            reopened.history_floor().await.unwrap(),
+            2048,
+            "recovered verbatim from storage"
+        );
+        assert!(matches!(
+            reopened.pin_as_of(1024).await,
+            Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
+        ));
+        for version in [1025, 2047] {
+            assert!(matches!(
+                reopened.pin_as_of(version).await,
+                Err(shamir_storage::error::DbError::AsOfBelowHistoryFloor { .. })
+            ));
+        }
+        assert!(reopened.pin_as_of(2048).await.is_ok());
+    }
+}
+
+// ========================================================================
+// Explicit purge across batches — a short batch stops the purge
+// ========================================================================
+
+/// Forwards to a shared backing and provides two deterministic rendezvous
+/// points for the short-batch purge regression: `get_many` call #1 (the
+/// purge's own first-batch scan, before its floor raise and filter) and
+/// the FIRST `transact` carrying a floor `Set` (`[0x00, b'F']`) — which
+/// lands strictly AFTER that batch's retain filter, on the fixed and the
+/// unfixed code alike. Gated by `armed`, so fixture setup never trips a
+/// rendezvous.
+struct RendezvousStore {
+    inner: Arc<InMemoryStore>,
+    armed: std::sync::atomic::AtomicBool,
+    get_many_calls: AtomicUsize,
+    floor_transacts: AtomicUsize,
+    entered_a: Arc<tokio::sync::Notify>,
+    release_a: Arc<tokio::sync::Notify>,
+    entered_b: Arc<tokio::sync::Notify>,
+    release_b: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Store for RendezvousStore {
+    async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
+        self.inner.insert(value).await
+    }
+    async fn set(&self, key: RecordKey, value: Bytes) -> DbResult<bool> {
+        self.inner.set(key, value).await
+    }
+    async fn get(&self, key: RecordKey) -> DbResult<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn remove(&self, key: RecordKey) -> DbResult<bool> {
+        self.inner.remove(key).await
+    }
+    async fn get_many(&self, keys: Vec<RecordKey>) -> DbResult<Vec<Option<Bytes>>> {
+        // Count only armed calls: the first armed call is the purge's own
+        // first-batch scan.
+        if self.armed.load(Ordering::SeqCst)
+            && self.get_many_calls.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            self.entered_a.notify_one();
+            self.release_a.notified().await;
+        }
+        self.inner.get_many(keys).await
+    }
+    async fn transact(&self, ops: Vec<KvOp>) -> DbResult<()> {
+        let is_floor_set = self.armed.load(Ordering::SeqCst)
+            && ops.iter().any(
+                |op| matches!(op, KvOp::Set(k, _) if k.len() == 2 && k.as_ref() == [0x00, b'F']),
+            );
+        if is_floor_set && self.floor_transacts.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered_b.notify_one();
+            self.release_b.notified().await;
+        }
+        self.inner.transact(ops).await
+    }
+    fn iter_stream(
+        &self,
+        batch_size: usize,
+    ) -> Pin<Box<dyn futures::Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>> {
+        self.inner.iter_stream(batch_size)
+    }
+    fn scan_prefix_stream(
+        &self,
+        prefix: Bytes,
+        batch_size: usize,
+    ) -> Pin<Box<dyn futures::Stream<Item = DbResult<Vec<(RecordKey, Bytes)>>> + Send>> {
+        self.inner.scan_prefix_stream(prefix, batch_size)
+    }
+}
+
+/// A late historical read (pinned AFTER the purge read `min_alive`, via
+/// `pin_as_of`, and held through the first batch's retain filter) makes
+/// the first batch come back SHORT: remove_versions kept what the new
+/// scan floor needs. The purge must stop there. Red without the repair:
+/// the old code went on to the second and third batches once the pin was
+/// released, keeping older versions and dropping later ones of the same
+/// row — a hole in the row's timeline. Fixture evidence: `total - 2`
+/// candidate entries over three 256-entry batches (`2 * MAINT_SCAN_BATCH
+/// + 4` writes), and rendezvous B is reached on both the fixed and the
+/// unfixed code because it sits AFTER the filter inside the first
+/// floor-bearing `transact`.
+#[tokio::test]
+async fn a_short_batch_stops_the_purge_before_the_next_one() {
+    let entered_a = Arc::new(tokio::sync::Notify::new());
+    let release_a = Arc::new(tokio::sync::Notify::new());
+    let entered_b = Arc::new(tokio::sync::Notify::new());
+    let release_b = Arc::new(tokio::sync::Notify::new());
+    let inner = Arc::new(InMemoryStore::new());
+    let rendezvous = Arc::new(RendezvousStore {
+        inner: Arc::clone(&inner),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        get_many_calls: AtomicUsize::new(0),
+        floor_transacts: AtomicUsize::new(0),
+        entered_a: Arc::clone(&entered_a),
+        release_a: Arc::clone(&release_a),
+        entered_b: Arc::clone(&entered_b),
+        release_b: Arc::clone(&release_b),
+    });
+    let mvcc = Arc::new(MvccStore::new(
+        rendezvous.clone(),
+        Arc::new(RepoTxGate::fresh()),
+    ));
+    mvcc.set_retention(Retention::keep_history()).unwrap();
+    let key = RecordKey::from(Bytes::from_static(b"k"));
+    // 2 * MAINT_SCAN_BATCH + 4 versions; keep-history writes perform no
+    // history reads, so the armed rendezvous cannot trip during setup.
+    let total = 2 * MAINT_SCAN_BATCH + 4;
+    for step in 1..=total as u64 {
+        mvcc.set_test_now(step * 1000);
+        mvcc.set_versioned(key.clone(), Bytes::from(format!("v{step}")))
+            .await
+            .unwrap();
+    }
+    // Eligible candidates: everything but the current version and the
+    // anchor (the newest version below the floor) = total - 2.
+    let eligible = total - 2;
+    assert!(
+        eligible > MAINT_SCAN_BATCH,
+        "the fixture spans more than one batch"
+    );
+
+    rendezvous
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let caller = tokio::spawn({
+        let mvcc = Arc::clone(&mvcc);
+        async move { mvcc.purge_below_ts(1_000_000_000).await }
+    });
+
+    // Rendezvous A: the purge's first-batch scan, after `min_alive` and
+    // before the batch's floor raise and filter. Pin a late historical
+    // read (v10), held through the batch's retain filter.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_a.notified())
+        .await
+        .expect("the first batch scan reached its rendezvous (watchdog)");
+    let pin = mvcc.pin_as_of(10).await.unwrap();
+    release_a.notify_one();
+
+    // Rendezvous B: the first floor-bearing `transact`, strictly after
+    // the batch's retain filter — reached on both the fixed and the
+    // unfixed code. Release the pin exactly once here, before the
+    // transaction is allowed to finish.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_b.notified())
+        .await
+        .expect("the first floor transaction reached its rendezvous (watchdog)");
+    drop(pin);
+    release_b.notify_one();
+
+    let removed = caller.await.unwrap().unwrap();
+
+    // The repaired purge stopped after the short batch: exactly the
+    // proven prefix v1..v9 went (9 of 256 given).
+    assert_eq!(removed, 9, "the short batch stopped the purge");
+    // Physical survivors on the bare backing: the removed prefix is gone,
+    // EVERY later version is still there — no hole across batches.
+    for version in 1..=total as u64 {
+        match inner
+            .get(encode_version_key(key.as_ref(), version).into())
+            .await
+        {
+            Ok(_) => assert!(
+                version >= 10,
+                "version {version}: removed prefix must be gone"
+            ),
+            Err(DbError::NotFound(_)) => assert!(
+                version < 10,
+                "version {version}: kept survivors must be present"
+            ),
+            Err(error) => panic!("version {version}: {error}"),
+        }
+    }
+
+    // Reopen over the bare backing with a gate seeded at the real
+    // watermark: the timeline is the same contiguous run.
+    drop(mvcc);
+    let reopened = MvccStore::new(
+        inner as Arc<dyn Store>,
+        Arc::new(RepoTxGate::new(total as u64, (total + 1) as u64)),
+    );
+    let versions: Vec<u64> = reopened
+        .history_of(b"k")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.version)
+        .collect();
+    assert_eq!(versions, (10..=total as u64).collect::<Vec<_>>());
 }

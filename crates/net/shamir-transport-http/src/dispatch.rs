@@ -167,6 +167,20 @@ pub trait RestSessionVerifier: Send + Sync {
         head: RestRequestHead,
         now_ns: u64,
     ) -> Result<Box<dyn RestPendingRequest>, RestVerifyError>;
+
+    /// Reserve the request body's bytes from the shared ingress budget
+    /// BEFORE any body byte is read (CR #2597: HTTP obeys the same budget
+    /// as the stream transports). `handle` resolves the account whose
+    /// share is charged; `body_len` is the head's declared length. `None`
+    /// refuses the request with 503; the reservation is released when the
+    /// dispatch returns (the body is fully read by then), before the
+    /// response goes to the socket. A `Some` holding an empty token accepts an
+    /// uncharged (small) body. Default: no byte budget, every body is
+    /// accepted uncharged.
+    fn admit_body(&self, handle: &SessionHandle, body_len: usize) -> Option<RestHeld> {
+        let _ = (handle, body_len);
+        Some(Box::new(()))
+    }
 }
 
 /// Future produced by [`RestDispatcher::dispatch`].

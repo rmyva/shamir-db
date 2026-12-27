@@ -186,7 +186,7 @@ async fn update_matches_staged_insert_index_arm() {
         .unwrap();
 
     // UPDATE ... WHERE status == "pending" — a simple Eq on the INDEXED
-    // field, so `lookup_records_via_index` returns Some(...) (the index
+    // field, so `select_rows_for_write` returns Some(...) (the index
     // arm). The index itself has no entry for the staged row (never
     // committed), so the index lookup alone would return empty — the
     // staged-only fold-in must still find and match it.

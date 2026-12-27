@@ -4368,6 +4368,7 @@ dependencies = [
 name = "shamir-transport-ipc"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "libc",
  "shamir-private-dir",
  "tempfile",
  "tokio",

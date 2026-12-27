@@ -667,6 +667,7 @@ fn drop_subscription_serde_and_classify() {
     let op = typed_roundtrip(BatchOp::DropSubscription(DropSubscriptionOp {
         drop_subscription: "sub1".to_string(),
         hmac: None,
+        confirm_quarantine: false,
     }));
     match &op {
         BatchOp::DropSubscription(d) => assert_eq!(d.drop_subscription, "sub1"),

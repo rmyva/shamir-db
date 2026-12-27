@@ -30,7 +30,17 @@ pub(crate) struct ScopeRowMeter<'a> {
 
 impl<'a> ScopeRowMeter<'a> {
     pub(crate) fn new(scope: &'a ExecScope, metrics: Option<&'a dyn QueryMetrics>) -> Option<Self> {
-        (metrics.is_some() || scope.enforce_result_size()).then(|| Self {
+        let forced = {
+            #[cfg(test)]
+            {
+                super::execution_deadline::viewed_row_scope_active_for_test()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        (metrics.is_some() || scope.enforce_result_size() || forced).then(|| Self {
             scope,
             metrics,
             viewed: AtomicU64::new(0),
@@ -90,6 +100,8 @@ impl<'a> ScopeRowMeter<'a> {
             return;
         }
         self.viewed.fetch_add(rows, Ordering::Relaxed);
+        #[cfg(test)]
+        super::execution_deadline::note_viewed_row_for_test(rows);
         if let Some(metrics) = self.metrics {
             metrics.record_rows(rows, 0);
         }
@@ -435,6 +447,12 @@ impl ReadVisibilityScope for ExecScope {
 
     fn cancel_handle(&self) -> Option<&CancelHandle> {
         self.cancel.as_deref()
+    }
+
+    fn check_running(&self) -> Result<(), DbError> {
+        // Io carries the typed refusal through `DbResult`.
+        self.check()
+            .map_err(|error| DbError::Io(std::io::Error::other(error)))
     }
 }
 

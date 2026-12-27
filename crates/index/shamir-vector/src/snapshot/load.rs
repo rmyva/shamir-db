@@ -2,6 +2,7 @@
 //! delta-log (append / replay / generation flip) of the snapshot codec.
 
 use crate::adapter::VectorAdapter;
+use crate::admission::split_admissible;
 use crate::hnsw_adapter::{HnswAdapter, ShamirDist};
 use crate::quantized_dist::ShamirDistU8;
 use crate::sq8::Sq8Quantizer;
@@ -710,6 +711,18 @@ async fn flush_replay_upserts(
     adapter: &dyn VectorAdapter,
     upserts: &mut Vec<(RecordId, Vec<f32>)>,
 ) -> Result<(), SnapshotError> {
+    // A journalled vector the graph refuses is left out, not a failed open.
+    let (admitted, refused) = split_admissible(upserts, adapter.dim());
+    if !refused.is_empty() {
+        log::warn!("vector delta replay: {} vector(s) left out", refused.len());
+        for rid in refused {
+            adapter
+                .delete(rid)
+                .await
+                .map_err(|e| SnapshotError::Backend(format!("delta delete: {e}")))?;
+        }
+        *upserts = admitted;
+    }
     if !upserts.is_empty() {
         adapter
             .upsert_batch(upserts)

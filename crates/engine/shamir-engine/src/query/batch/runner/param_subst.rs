@@ -42,6 +42,7 @@
 //! established and that OQL relies on throughout (WHERE, `when`, `for_each`'s
 //! `over`).
 
+use crate::query::filter::PatternBudget;
 use serde_bytes::ByteBuf;
 use shamir_query_types::write::DVal;
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -318,7 +319,8 @@ pub(in crate::query::batch) fn resolve_insert_records(
 fn validate_marker_guards(marker: &FilterValue, original: &DVal) -> Result<(), WriteValueError> {
     shamir_query_types::filter::check_filter_value_depth(marker)
         .map_err(WriteValueError::NestingTooDeep)?;
-    crate::query::filter::check_filter_value_patterns(marker).map_err(|message| {
+    let mut patterns = PatternBudget::default();
+    crate::query::filter::check_filter_value_patterns(marker, &mut patterns).map_err(|message| {
         WriteValueError::MalformedMarker(format!(
             "marker {:?} failed executable filter guards: {message}",
             original

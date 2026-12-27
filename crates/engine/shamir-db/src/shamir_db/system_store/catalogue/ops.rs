@@ -9,12 +9,16 @@ use shamir_types::types::value::QueryValue;
 use crate::access::Actor;
 use crate::engine::repo::RenamePersistOutcome;
 use crate::engine::table::record_cow::RecordCow;
+use crate::shamir_db::shamir_db::missing_dir;
 
 use super::super::store::{
     dval_from_qv, dval_map1, dval_map2, TABLE_DATABASES, TABLE_REPOSITORIES, TABLE_TABLES,
 };
 use super::super::SystemStore;
 use super::rename_key::TableRenameKey;
+
+/// Repository row field: its two directories have existed.
+const ON_DISK: &str = "on_disk";
 
 /// The `identity` field of a database row, or `None` when absent. A legacy row
 /// has no identity: a projection may report it as Null while the full row omits
@@ -171,7 +175,14 @@ impl SystemStore {
     ) -> DbResult<()> {
         self.catalogue_write_fault_gate()?;
         let catalogued = path.map(|path| self.catalogue_repo_path(path));
-        let record = crate::shamir_db::repo_durability::repository_record(
+        let on_disk = match path {
+            Some(path) => {
+                let dir = self.resolved_repo_path(path);
+                missing_dir(Path::new(&dir)).await.is_none()
+            }
+            None => false,
+        };
+        let mut record = crate::shamir_db::repo_durability::repository_record(
             db_name,
             repo_name,
             engine,
@@ -179,6 +190,10 @@ impl SystemStore {
             meta,
             durability,
         );
+        // Set only once both directories exist: a start then requires them.
+        if let (true, QueryValue::Map(fields)) = (on_disk, &mut record) {
+            fields.insert(ON_DISK.to_string(), QueryValue::Bool(true));
+        }
         let table = self.table(TABLE_REPOSITORIES).await?;
         let op = crate::query::write::SetOp {
             set: crate::query::TableRef::new(TABLE_REPOSITORIES),

@@ -199,7 +199,7 @@ async fn prefilter_matches_brute_force_ground_truth() {
         let d = dist.eval(&query, &v);
         ground_truth.push((cand_rid, d));
     }
-    ground_truth.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    ground_truth.sort_by(|a, b| a.1.total_cmp(&b.1));
     ground_truth.truncate(k as usize);
 
     // Pre-filter is EXACT — must match ground truth exactly (same RIDs, same order).

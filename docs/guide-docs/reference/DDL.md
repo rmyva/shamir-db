@@ -166,6 +166,17 @@ one; [reading the past](OQL.md#reading-the-past) needs more.
 | `max_age_secs` | drop versions older than this |
 | `min_count` | but always keep this many, whatever their age |
 
+The age of a version counts from the time it was replaced. A read as of a point
+whose versions have been removed is refused (`as_of_below_history_floor`).
+After a restart, a table that keeps only the current version recovers its
+floor rounded up to the next block ceiling, so an explicit read as of a point
+below that ceiling may be refused — at the latest committed version too —
+until enough versions are written for the block to pass; `Latest` reads are
+unaffected. A purge reclaims only through the watermark captured when it
+started; an ordinary subscriber whose resume meets changes covered by that
+watermark receives a required `Gap` frame, retried a bounded number of times
+before the subscription ends.
+
 ```ts
 await db.run(ddl.setRetention(client, 'shop', 'orders', { max_age_secs: 30 * 86400, min_count: 1 }));
 await db.run(ddl.purgeHistory(client, 'shop', 'orders', ddl.olderThanAge(90 * 86400)));

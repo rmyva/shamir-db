@@ -22,6 +22,7 @@ use super::support::{
     EchoHandler, FixtureCores, PeerHandle, CREDENTIAL_SEED,
 };
 use crate::byte_budget::ByteBudget;
+use crate::connection::{RequestBudget, UNCHARGED_REQUEST_BYTES};
 use crate::framer::{CloseIntent, Framer};
 use crate::sync::connection::request_loop::WriterMsg;
 use crate::sync::connection::session::writer_task::run_writer_task;
@@ -548,9 +549,13 @@ async fn write_to_a_parked_peer(len: usize, reads_after: Option<Duration>) -> (D
     let (framer, mut peer) = duplex();
     let (_reader, mut writer) = framer.split();
     let budget = ByteBudget::new(Some(len));
+    let push_budget = ByteBudget::unbounded();
     let (tx, mut rx) = tokio::sync::mpsc::channel(PEER_CAPACITY + 1);
     for _ in 0..PEER_CAPACITY {
-        assert!(tx.try_send(WriterMsg::Push(framed(8))).is_ok());
+        let guard = push_budget
+            .try_acquire_for_session([0u8; 32], 0)
+            .expect("an unbounded push budget admits a no-op guard");
+        assert!(tx.try_send(WriterMsg::Push(framed(8), guard)).is_ok());
     }
     let guard = budget.acquire(len).await;
     assert!(tx
@@ -608,4 +613,177 @@ async fn a_long_reply_gets_time_in_proportion_to_its_size() {
 async fn a_client_that_reads_late_still_gets_every_reply() {
     let (_, held) = write_to_a_parked_peer(1024, Some(Duration::from_secs(20))).await;
     assert_eq!(held, 0);
+}
+
+// #2597 — authenticated account binding of the request budget: a charged
+// frame is admitted only while its ACCOUNT's share has room, even when the
+// global gate has headroom.
+
+/// Account id of the fixture login, derived from the family snapshot the
+/// production `run_request_loop` stamps connections with.
+fn fixture_account(cores: &FixtureCores, grant: &super::support::ClientGrant) -> [u8; 16] {
+    cores
+        .family_store
+        .snapshot_for_handle(&grant.grant.handle)
+        .expect("the login registered its family")
+        .user_id
+}
+
+/// The same charged frame (body above `UNCHARGED_REQUEST_BYTES`) on a
+/// connection whose account share is FREE must be admitted and echoed.
+async fn charged_frame_is_admitted_and_echoed(
+    cores: &FixtureCores,
+    budget: &RequestBudget,
+    account: [u8; 16],
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = cores.connection(Arc::new(EchoHandler::new(Arc::clone(&seen))));
+    Arc::get_mut(&mut ctx)
+        .expect("the context is uniquely owned before spawn")
+        .request_budget = budget.clone();
+    let (framer, mut peer) = duplex();
+    let join = FixtureCores::spawn(ctx, framer);
+    let grant = tokio::time::timeout(
+        Duration::from_secs(5),
+        scram_login(&mut peer, super::support::FIXTURE_PASSWORD.as_bytes()),
+    )
+    .await
+    .expect("SCRAM login must complete within the bound");
+    // The production stamp binds this connection to the SAME account.
+    assert_eq!(fixture_account(cores, &grant), account);
+
+    let body = vec![0xAA; UNCHARGED_REQUEST_BYTES + 1024];
+    peer.send_frame(request_frame(&grant.grant, &grant.holder, 0, 1, &body))
+        .await;
+    let echoed = tokio::time::timeout(Duration::from_secs(5), expect_response(&mut peer))
+        .await
+        .expect("the admitted charged frame must be echoed within the bound");
+    match echoed {
+        SessionFrame::Response(response) => {
+            assert_eq!(response.request_id, Some(1));
+            assert_eq!(response.res, body, "the observed payload must match");
+        }
+        other => panic!("expected the charged frame's echo, got {other:?}"),
+    }
+    assert_eq!(
+        seen.lock().expect("seen lock").len(),
+        1,
+        "the admitted charged frame must reach the handler"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        peer.close_inbound();
+        expect_close(&mut peer).await
+    })
+    .await
+    .expect("close within the bound");
+    tokio::time::timeout(Duration::from_secs(5), join)
+        .await
+        .expect("connection task must finish within the bound")
+        .expect("connection task must not panic");
+}
+
+/// A charged frame on a connection whose account share is already spent
+/// must CLOSE BEFORE DISPATCH — despite global headroom — while a small
+/// uncharged body on the same connection bypasses, and an independent
+/// login on a released share admits the same charged frame again.
+#[tokio::test]
+async fn charged_frames_bound_to_the_account_share() {
+    let (cores, _derived) = FixtureCores::open_with_stored_key();
+    // Derive the real account from an ordinary login on a probe connection,
+    // then close the probe so no detached connection stays behind.
+    let (mut probe, probe_grant, _seen) = login_with_echo(&cores).await;
+    let account = fixture_account(&cores, &probe_grant);
+    probe.close_inbound();
+    let probe_closed = tokio::time::timeout(Duration::from_secs(5), expect_close(&mut probe))
+        .await
+        .expect("the probe must close within the bound");
+    let _ = probe_closed;
+
+    // Test-local budget: share = `BODY + 4096` (the framer charges the
+    // WHOLE signed frame, so the share must exceed the body).
+    const BODY: usize = UNCHARGED_REQUEST_BYTES + 1024;
+    const SHARE: usize = BODY + 4096;
+    let budget = RequestBudget::new(ByteBudget::new(Some(SHARE * 16)), Duration::from_secs(30));
+    // The charged frame must be charged (above the uncharged bound) and
+    // must fit an EMPTY share.
+    let probe_frame = request_frame(
+        &probe_grant.grant,
+        &probe_grant.holder,
+        0,
+        1,
+        &vec![0xAA; BODY],
+    );
+    assert!(probe_frame.len() > UNCHARGED_REQUEST_BYTES);
+    assert!(probe_frame.len() <= SHARE);
+    // Fill the account's share from an INDEPENDENT handle of the budget;
+    // keep the lease alive for the whole spent phase.
+    let filler = budget
+        .admit_for(account, SHARE)
+        .await
+        .expect("the filler must charge within the share")
+        .expect("the filler is charged, not bypassed");
+
+    // Inject the test-local budget BEFORE spawn; `run_request_loop` stamps
+    // the same account from its own family snapshot.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = cores.connection(Arc::new(EchoHandler::new(Arc::clone(&seen))));
+    Arc::get_mut(&mut ctx)
+        .expect("the context is uniquely owned before spawn")
+        .request_budget = budget.clone();
+    let (framer, mut peer) = duplex();
+    let join = FixtureCores::spawn(ctx, framer);
+    let grant = tokio::time::timeout(
+        Duration::from_secs(5),
+        scram_login(&mut peer, super::support::FIXTURE_PASSWORD.as_bytes()),
+    )
+    .await
+    .expect("SCRAM login must complete within the bound");
+
+    // Small uncharged frame while the share is held: bypasses, echoed.
+    peer.send_frame(request_frame(&grant.grant, &grant.holder, 0, 1, &[0x0a]))
+        .await;
+    let echoed = tokio::time::timeout(Duration::from_secs(5), expect_response(&mut peer))
+        .await
+        .expect("the small frame must be echoed within the bound");
+    match echoed {
+        SessionFrame::Response(response) => assert_eq!(response.request_id, Some(1)),
+        other => panic!("expected the small frame's echo, got {other:?}"),
+    }
+    assert_eq!(
+        seen.lock().expect("seen lock").len(),
+        1,
+        "the small uncharged frame must reach the handler"
+    );
+
+    // First charged frame: the account's share is spent, so the loop must
+    // check and CLOSE before dispatch, despite global headroom.
+    peer.send_frame(request_frame(
+        &grant.grant,
+        &grant.holder,
+        1,
+        2,
+        &vec![0xAA; BODY],
+    ))
+    .await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), expect_close(&mut peer))
+        .await
+        .expect("the charged close must arrive within the bound");
+    assert!(
+        closed.is_empty(),
+        "a share-spent charged frame closes with no reply"
+    );
+    assert_eq!(
+        seen.lock().expect("seen lock").len(),
+        1,
+        "the charged frame must be refused BEFORE dispatch"
+    );
+    tokio::time::timeout(Duration::from_secs(5), join)
+        .await
+        .expect("the closed connection's task must end within the bound")
+        .expect("the connection task must not panic");
+
+    // Release the share; an INDEPENDENT login (fresh connection, injected
+    // budget, empty share ledger) then admits the same charged frame.
+    drop(filler);
+    charged_frame_is_admitted_and_echoed(&cores, &budget, account).await;
 }

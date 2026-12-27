@@ -12,6 +12,8 @@ mod storage;
 pub(in crate::wire::preflight) use cursor::{
     read_frame, read_unsigned_id, skip_value_at_depth, Frame, RawCursor,
 };
-pub use cursor::{walk_raw_body, RawCursorError, MAX_RAW_WIRE_DEPTH};
+pub use cursor::{
+    walk_raw_body, walk_raw_request_body, RawCursorError, MAX_RAW_WIRE_DEPTH, MAX_REQUEST_VALUES,
+};
 pub(in crate::wire::preflight) use filter_value::walk_filter_value;
 pub(crate) use storage::{walk_storage_value, walk_template_storage_value};

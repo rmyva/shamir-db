@@ -603,7 +603,7 @@ async fn list_indexes_gated_by_table_list() {
     let mut b = Batch::new();
     b.id(1);
     b.op("op", ddl::list_indexes("items").repo("main"));
-    let err = shamir
+    let closed = shamir
         .execute_as(
             Actor::User(OTHER),
             "testdb",
@@ -611,13 +611,22 @@ async fn list_indexes_gated_by_table_list() {
         )
         .await
         .unwrap_err();
-    assert_eq!(
-        err.code(),
-        Some("access_denied"),
-        "expected access_denied for List::Indexes, got: {:?} ({})",
-        err.code(),
-        err
-    );
+
+    let mut b = Batch::new();
+    b.id(1);
+    b.op("op", ddl::list_indexes("no_such_table").repo("main"));
+    let missing = shamir
+        .execute_as(
+            Actor::System,
+            "testdb",
+            &b.try_build().expect("batch request encoding"),
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(closed.code(), Some("unknown_table"), "{closed}");
+    assert_eq!(missing.code(), closed.code());
+    assert_eq!(missing.to_string(), closed.to_string());
 }
 
 // ============================================================================

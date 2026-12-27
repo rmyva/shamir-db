@@ -6,7 +6,7 @@ use super::super::super::registry::SubscriptionRegistry;
 use super::pausing_sink::PausingSink;
 use super::quarantine_termination_tests::{bridge_database, quarantine, write_user};
 use crate::subscriptions::tests::bridge::bridge_snapshot_cut_tests::{Hook, HOOK};
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::Actor;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
 use shamir_query_types::batch::BatchLimits;
@@ -17,10 +17,20 @@ use tokio::sync::mpsc;
 struct RecordingSink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for RecordingSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        self.0
-            .try_send(decode_push(&frame).unwrap())
-            .map_err(|_| PushRejected)
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = decode_push(&frame).unwrap();
+        let tx = &self.0;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            match tx.try_send(envelope) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 
@@ -104,7 +114,12 @@ async fn bridge_is_revoked_while_event_retries_backpressure() {
         .await
         .expect("seed write_user timed out");
     let (frames, mut observed) = mpsc::channel(32);
-    let sink = PausingSink::new(frames);
+    // Real ledger for the retained retry: the blocked event keeps its
+    // reservation while the sink refuses; the gate closing (quarantine)
+    // must leave it empty again.
+    let budget = crate::byte_budget::ByteBudget::new(Some(1 << 20));
+    let ledger_session = [0x71u8; 32];
+    let sink = PausingSink::with_budget(frames, budget, ledger_session);
     let entered = sink.entered.notified();
     tokio::pin!(entered);
     entered.as_mut().enable();
@@ -141,6 +156,10 @@ async fn bridge_is_revoked_while_event_retries_backpressure() {
     tokio::time::timeout(Duration::from_secs(30), entered.as_mut())
         .await
         .expect("backpressure hook entry timed out");
+    assert!(
+        sink.used() > 0,
+        "the refused event keeps its reservation while retrying"
+    );
     tokio::time::timeout(Duration::from_secs(30), quarantine(&db))
         .await
         .expect("quarantine setup timed out");
@@ -157,6 +176,11 @@ async fn bridge_is_revoked_while_event_retries_backpressure() {
         .expect("bridge task exit timed out")
         .unwrap();
     assert_eq!(registry.count(), 0);
+    assert_eq!(
+        sink.used(),
+        0,
+        "the gate closing releases the retained reservation"
+    );
 }
 
 #[tokio::test]

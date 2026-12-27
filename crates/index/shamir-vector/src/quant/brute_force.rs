@@ -226,7 +226,7 @@ fn push_topk(heap: &mut BinaryHeap<HeapEntry>, k: usize, rid: RecordId, dist: f3
         // BinaryHeap is a max-heap on `Ord`; HeapEntry orders by dist
         // ascending semantics inverted below (so peek = worst). Swap
         // if the candidate beats the current worst.
-        if dist < top.dist {
+        if dist.total_cmp(&top.dist).is_lt() {
             heap.pop();
             heap.push(HeapEntry { rid, dist });
         }
@@ -243,7 +243,7 @@ struct HeapEntry {
 
 impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.dist == other.dist
+        self.cmp(other) == Ordering::Equal
     }
 }
 impl Eq for HeapEntry {}
@@ -254,10 +254,7 @@ impl PartialOrd for HeapEntry {
 }
 impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Treat NaN as Equal (matches the old `partial_cmp(...).unwrap_or(Equal)`).
-        self.dist
-            .partial_cmp(&other.dist)
-            .unwrap_or(Ordering::Equal)
+        self.dist.total_cmp(&other.dist)
     }
 }
 
@@ -303,12 +300,7 @@ impl VectorAdapter for BruteForceAdapter {
         // approximate-search-only). `opts.oversample` is consumed at the
         // ENGINE level (P3 / V3.1): the engine requests `k′ = k × oversample`
         // candidates, so BruteForce sees a widened `k` and returns that many.
-        if query.len() as u32 != self.dim {
-            return Err(VectorError::DimMismatch {
-                expected: self.dim,
-                got: query.len() as u32,
-            });
-        }
+        VectorError::validate_query(self.dim, query)?;
         let k = if k == 0 {
             return Ok(vec![]);
         } else {
@@ -398,6 +390,6 @@ fn exact_search(
         }
     }
     let mut out: Vec<(RecordId, f32)> = heap.into_iter().map(|e| (e.rid, e.dist)).collect();
-    out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
     Ok(out)
 }

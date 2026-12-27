@@ -87,6 +87,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::boot::config::diagnostics::logical::export_online::OnlineExport;
 use crate::byte_budget::ByteBudget;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 // Wire DTOs are defined once in `shamir-query-types::wire` so that the
 // SDK (`shamir-client`) and the server share the same definition. Re-
@@ -575,6 +576,21 @@ impl ShamirDbHandler {
     }
 }
 
+/// Bodies above this decode off the async worker.
+const OFF_WORKER_BODY_BYTES: usize = 1024 * 1024;
+
+/// Run `decode`, telling a multi-thread runtime to move its other tasks away
+/// for a large body.
+fn off_worker_if_large<T>(len: usize, decode: impl FnOnce() -> T) -> T {
+    if len > OFF_WORKER_BODY_BYTES
+        && Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(decode)
+    } else {
+        decode()
+    }
+}
+
 impl RequestHandler for ShamirDbHandler {
     fn handle<'a>(
         &'a self,
@@ -595,7 +611,10 @@ impl RequestHandler for ShamirDbHandler {
         request_id: Option<u32>,
     ) -> shamir_connect::server::dispatch::HandlerFuture<'a> {
         Box::pin(async move {
-            let request = match super::super::native_handler::decode_request_gated(req) {
+            let decoded = off_worker_if_large(req.len(), || {
+                super::super::native_handler::decode_request_gated(req)
+            });
+            let request = match decoded {
                 Ok(request) => request,
                 Err(refused) => {
                     let response =

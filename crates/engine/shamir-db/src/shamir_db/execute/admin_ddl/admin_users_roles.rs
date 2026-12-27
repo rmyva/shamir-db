@@ -13,11 +13,12 @@
 //! Without an installed port these four handlers return `not_supported`
 //! (hard cutover, not a soft Store-B fallback).
 
-use crate::access::{Action, ResourcePath};
+use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
 use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
 use crate::shamir_db::gateway::ports::PortErrorKind;
 use crate::types::value::QueryValue;
+use crate::DbResult;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
@@ -70,6 +71,30 @@ impl ShamirAdminExecutor {
         })))?
     }
 
+    /// Catalogue objects `owner` owns, as "count kind" for each kind held.
+    async fn owned_objects(&self, owner: Actor) -> DbResult<Vec<String>> {
+        let store = self.shamir.system_store();
+        let kinds = [
+            ("database(s)", store.load_databases().await?),
+            ("repository(ies)", store.load_repositories().await?),
+            ("table(s)", store.load_tables().await?),
+            ("function(s)", store.load_functions().await?),
+            ("function folder(s)", store.load_function_folders().await?),
+            ("group(s)", store.load_groups().await?),
+            ("validator(s)", store.load_validators().await?),
+        ];
+        Ok(kinds
+            .iter()
+            .filter_map(|(kind, rows)| {
+                let owned = rows
+                    .iter()
+                    .filter(|row| ResourceMeta::from_record(row).owner == owner)
+                    .count();
+                (owned > 0).then(|| format!("{owned} {kind}"))
+            })
+            .collect())
+    }
+
     pub(super) async fn handle_drop_user(
         &self,
         op: &crate::query::auth::DropUserOp,
@@ -104,6 +129,27 @@ impl ShamirAdminExecutor {
                 "user administration is not configured on this server".to_string(),
             ));
         };
+        // Objects would keep an owner that no longer exists.
+        if let Some(user) = self
+            .shamir
+            .principal_resolver()
+            .and_then(|r| r.resolve_by_name(&op.drop_user))
+        {
+            let owned = self
+                .owned_objects(Actor::User(user.principal64))
+                .await
+                .map_err(|e| err_code("query", e.to_string()))?;
+            if !owned.is_empty() {
+                return Err(err_code(
+                    "validation",
+                    format!(
+                        "user '{}' still owns {}; change their owner first",
+                        op.drop_user,
+                        owned.join(", ")
+                    ),
+                ));
+            }
+        }
         let existed = port
             .drop_user(&op.drop_user)
             .await

@@ -21,11 +21,6 @@ on:
         description: Include integration test targets (scripts/test.sh --full)
         type: string
         default: 'false'
-  # A workflow that exists only on a branch cannot be dispatched through the
-  # API, so the FLAKE-2 branch also runs it when this file changes.
-  push:
-    branches: [fix/windows-flush-stall]
-    paths: [".github/workflows/flake-loop.yml"]
 
 permissions:
   contents: read

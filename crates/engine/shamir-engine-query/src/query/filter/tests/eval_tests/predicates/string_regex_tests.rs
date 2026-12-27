@@ -342,3 +342,37 @@ fn unknown_field_id_compiles_directly_and_matches_nothing() {
         );
     }
 }
+
+// Red before: `%` and `_` stopped at a line break.
+#[test]
+fn like_wildcards_match_a_line_break_and_regex_does_not() {
+    let interner = Interner::new();
+    let record = make_email_record(&interner, "line1\nfoo bar");
+    let refs = empty_refs();
+    let ctx = FilterContext::new(&interner, &refs);
+    let field = || FieldTarget::Source(id_path(&interner, &["email"]));
+
+    for pattern in ["%foo%", "line1%", "line1_foo bar"] {
+        let like = Filter::Like {
+            field: field(),
+            pattern: pattern.to_string(),
+        };
+        assert!(
+            compile_filter(&like, &interner).matches(&record, &ctx),
+            "like {pattern:?}"
+        );
+        let ilike = Filter::ILike {
+            field: field(),
+            pattern: pattern.to_uppercase(),
+        };
+        assert!(
+            compile_filter(&ilike, &interner).matches(&record, &ctx),
+            "ilike {pattern:?}"
+        );
+    }
+    let regex = Filter::Regex {
+        field: field(),
+        pattern: "line1.foo".to_string(),
+    };
+    assert!(!compile_filter(&regex, &interner).matches(&record, &ctx));
+}

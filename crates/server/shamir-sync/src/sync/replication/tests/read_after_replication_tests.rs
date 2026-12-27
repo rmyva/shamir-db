@@ -626,7 +626,7 @@ async fn matrix_unknown_table_bookmark() {
             error,
             ReplError::ApplyRejected {
                 leader_version,
-                reason: ApplyRejectReason::UnknownTable,
+                reason: ApplyRejectReason::UnknownTable { .. },
             } if leader_version == rejected_version
         ),
         "unexpected error: {error:?}"

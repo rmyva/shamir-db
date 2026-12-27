@@ -8,6 +8,7 @@ use shamir_engine::db_instance::replay_to::DroppedTable;
 use shamir_engine::function::EnvPolicy;
 use shamir_engine::repo::durability_policy::{effective_wal_segment_bytes, resolve};
 
+use super::lost::lost_part;
 use crate::engine::repo::{DurabilityPolicy, RepoConfig};
 use crate::shamir_db::repo_durability::durability_from_record;
 use crate::shamir_db::shamir_db::catalog::group_tables_by_repo;
@@ -221,6 +222,16 @@ impl ShamirDb {
 
     /// Writes only to the repository's own stores.
     async fn open_repository(&self, opening: Opening) -> DbResult<()> {
+        // Opening would create it empty: it stays closed, the others open.
+        if let Some(missing) = lost_part(&opening.record).await {
+            log::error!(
+                "repository '{}' is not opened: '{}' is missing. Restore it, or accept the \
+                 loss with `shamir-server doctor --accept-loss --apply`",
+                opening.name,
+                missing.display()
+            );
+            return Ok(());
+        }
         // Fail closed, before registry insertion, including J load
         // and gap/J persistence failures. Do not silently skip repos.
         self.seed_boot_gate(&opening.engine, opening.path.as_deref())

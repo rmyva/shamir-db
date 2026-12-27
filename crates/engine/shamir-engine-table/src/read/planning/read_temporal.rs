@@ -116,6 +116,14 @@ impl TableManager {
             At::Timestamp(t) => match mvcc.version_at_or_before_ts(t).await? {
                 Some(v) => v,
                 None => {
+                    // The commit times before the floor are gone with their versions.
+                    let floor = mvcc.history_floor().await?;
+                    if floor > 0 {
+                        return Err(DbError::AsOfBelowHistoryFloor {
+                            requested: 0,
+                            floor,
+                        });
+                    }
                     return Err(shamir_storage::error::DbError::Validation(format!(
                             "AsOf(Timestamp({t})): no committed version with recorded ts ≤ {t}ms found; \
                              ensure the table has MVCC history and the timestamp is not earlier than all \
@@ -124,6 +132,8 @@ impl TableManager {
                 }
             },
         };
+        // Refused below the history floor; kept readable until this read ends.
+        let _history = mvcc.pin_as_of(version).await?;
 
         // The changefeed handle carries the same repo gate as the MVCC store.
         // Standalone MVCC tables must attach it too: an eager floor cannot
@@ -606,7 +616,9 @@ impl TableManager {
 
     /// T4-history: the per-record version timeline.
     ///
-    /// Semantics: "the history of the records that currently match".
+    /// Semantics: "the history of the LIVE rows that currently match".
+    /// A deleted record contributes NO rows — its past versions are
+    /// visible only through `AsOf` reads.
     /// The matched record ids are resolved with the EXISTING
     /// current-state filter path (a streaming scan + the compiled
     /// `where` callback — the same machinery `read_collecting` uses,
@@ -641,13 +653,10 @@ impl TableManager {
         // ── 1. Resolve matched record ids (reuse the current-state
         //     filter path). We stream every record, apply the compiled
         //     `where` callback, and keep only the RecordIds of the
-        //     records that match RIGHT NOW. The current InnerValue is
-        //     kept too — `history_of` already returns the current
-        //     value, but having it lets us skip ids whose main value
-        //     vanished between the match and the history call (a
-        //     deleted record contributes only historical rows, which
-        //     is the documented semantics; we still ask history_of
-        //     for them).
+        //     records that match RIGHT NOW. Deleted records are not
+        //     matched by this scan, so `history()` covers live rows
+        //     only; a deleted record's past versions are visible only
+        //     through `AsOf` reads.
         let filter_cb: Option<FilterNode> =
             self.compile_row_filter_opt(query.r#where.as_ref()).await?;
 

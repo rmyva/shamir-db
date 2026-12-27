@@ -22,7 +22,7 @@ mod write;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub use support::test_seams::test_support;
-pub use write::given_set_reply;
+pub use write::{given_set_reply, RowBudget};
 
 #[doc(hidden)]
 pub use table_manager::AUTO_VERIFY_EVERY_N_WRITES;

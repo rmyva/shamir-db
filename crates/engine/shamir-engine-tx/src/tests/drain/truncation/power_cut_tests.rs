@@ -122,6 +122,71 @@ async fn background_drain_waits_for_the_wal_fsync() {
     assert_eq!(gate.durable_watermark(), gate.last_committed());
 }
 
+/// The commit timestamp of a row is stable across a drain + reopen: the
+/// store pins it from its own clock at commit (`set_test_now`), the drain
+/// materializes it durably in `history` (with the ack-path stamp, not the
+/// drain time), and the reopened store still reads the row exactly at that
+/// timestamp and not one millisecond before.
+#[tokio::test]
+#[serial]
+async fn commit_timestamp_survives_drain_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clock");
+
+    let repo = RepoInstance::from_factory(
+        "clock".into(),
+        BoxRepoFactory::fjall_raw(path.clone()),
+        vec![TableConfig::new("t")],
+    )
+    .await
+    .unwrap();
+    repo.disable_background_drainer_for_test();
+    let table = repo.get_table("t").await.unwrap();
+    let mvcc = table.mvcc_store_ref().unwrap().clone();
+
+    mvcc.set_test_now(5000);
+    let rid = commit_one(&repo, "clocked").await;
+
+    assert_eq!(
+        mvcc.version_at_or_before_ts(4_999).await.unwrap(),
+        None,
+        "no version at ts 4999"
+    );
+    let version = mvcc
+        .version_at_or_before_ts(5_000)
+        .await
+        .unwrap()
+        .expect("the commit is visible at ts 5000");
+    let at_5000 = mvcc.get_at(rid.as_bytes(), version).await.unwrap();
+    let latest = table.get(rid).await.unwrap();
+    assert!(
+        matches!(&latest, InnerValue::Str(s) if s == "clocked"),
+        "the committed row reads back: {latest:?}"
+    );
+    assert!(at_5000.is_some(), "the row must exist at its commit stamp");
+
+    repo.drainer().drain_all(&repo.core).await.unwrap();
+    drop((mvcc, table, repo));
+    let repo = reopen_disk_repo("clock", path, vec![TableConfig::new("t")]).await;
+    let table = repo.get_table("t").await.unwrap();
+    let mvcc = table.mvcc_store_ref().unwrap().clone();
+    assert_eq!(
+        mvcc.version_at_or_before_ts(4_999).await.unwrap(),
+        None,
+        "after reopen: still absent one millis before the stamp"
+    );
+    let version = mvcc
+        .version_at_or_before_ts(5_000)
+        .await
+        .unwrap()
+        .expect("after reopen: the commit is visible at ts 5000");
+    let reopened = mvcc.get_at(rid.as_bytes(), version).await.unwrap();
+    assert_eq!(
+        reopened, at_5000,
+        "after reopen the row is visible exactly at its commit stamp"
+    );
+}
+
 #[tokio::test]
 #[serial]
 async fn a_rename_waits_for_the_wal_fsync() {

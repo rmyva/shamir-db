@@ -28,6 +28,8 @@ pub enum ValidatorFailure {
     /// The validator invocation failed (WASM trap, undecodable return,
     /// function error).
     Invocation { id: RecordId, reason: String },
+    /// No capacity to run the validator now: the record was not judged.
+    Busy { id: RecordId },
 }
 
 impl std::fmt::Display for ValidatorFailure {
@@ -60,6 +62,7 @@ impl std::fmt::Display for ValidatorFailure {
                 Ok(())
             }
             Self::Missing { id } => write!(f, "validator {id} not found in registry (fail-closed)"),
+            Self::Busy { id } => write!(f, "validator {id} could not run: server busy"),
             Self::Invocation { id, reason } => {
                 write!(f, "validator {id} invocation failed: {reason}")
             }

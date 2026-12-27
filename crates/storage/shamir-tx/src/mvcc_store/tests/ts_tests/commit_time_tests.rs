@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use shamir_storage::error::DbError;
-use shamir_storage::types::{KvOp, RecordKey};
+use shamir_storage::types::{KvOp, RecordKey, Store};
 
 use crate::mvcc_store::tests::gc::helpers::{count_history_entries, make_mvcc};
+use crate::mvcc_store::tests::gc::test_stores::pausable_store::PausableStore;
 use crate::mvcc_store::{ts_key, MvccStore, Retention};
 use crate::repo_tx_gate::RepoTxGate;
 use crate::version_codec::encode_version_key;
+use shamir_storage::storage_membuffer::{MemBufferConfig, MemBufferStore};
 
 fn row(key: &str) -> RecordKey {
     RecordKey::from(Bytes::copy_from_slice(key.as_bytes()))
@@ -64,17 +66,23 @@ async fn a_row_of_an_old_commit_ages_out_after_another_row_went_first() {
     mvcc.set_test_now(1);
     let shared = commit(&mvcc, &[("a", Some("a1")), ("b", Some("b1"))]).await;
 
+    mvcc.set_test_now(2);
+    for (key, value) in [("a", "a2"), ("b", "b2")] {
+        mvcc.set_versioned(row(key), Bytes::from(value))
+            .await
+            .unwrap();
+    }
     mvcc.set_test_now(200_000);
-    mvcc.set_versioned(row("a"), Bytes::from_static(b"a2"))
+    mvcc.set_versioned(row("a"), Bytes::from_static(b"a3"))
         .await
         .unwrap();
-    assert_eq!(entries_of(&mvcc, "a").await, 1);
+    assert_eq!(entries_of(&mvcc, "a").await, 2);
     assert!(time_is_stored(&mvcc, shared).await, "`b` still uses it");
 
-    mvcc.set_versioned(row("b"), Bytes::from_static(b"b2"))
+    mvcc.set_versioned(row("b"), Bytes::from_static(b"b3"))
         .await
         .unwrap();
-    assert_eq!(entries_of(&mvcc, "b").await, 1);
+    assert_eq!(entries_of(&mvcc, "b").await, 2);
     assert!(!time_is_stored(&mvcc, shared).await, "no row is left");
 }
 
@@ -134,12 +142,14 @@ async fn a_sweep_keeps_a_tombstone_inside_the_age_window() {
     mvcc.set_test_now(90_000);
     commit(&mvcc, &[("a", None)]).await;
 
-    // The old version is past the window, the removal is not.
+    // The old version was replaced at 90_000: its age counts from the
+    // replacement, so at 150_000 it is 60s old — inside the 100s window,
+    // kept next to the young tombstone. Both go once past the window.
     mvcc.set_test_now(150_000);
     for due in mvcc.take_superseded() {
         mvcc.vacuum_superseded(due).await.unwrap();
     }
-    assert_eq!(count_history_entries(&mvcc).await, 1);
+    assert_eq!(count_history_entries(&mvcc).await, 2);
 
     mvcc.set_test_now(300_000);
     for due in mvcc.take_superseded() {
@@ -189,4 +199,142 @@ async fn purge_yields_between_batches() {
     .await;
     purged.unwrap();
     assert!(pending >= 2, "yielded {pending} times");
+}
+
+/// A cancelled countdown must keep the shared-time lock with the owned
+/// task: the second remover waits for it, and the shared time goes only
+/// when its LAST row goes. Both variants pause the first sweep mid-batch
+/// (at the floor `Set`, or at the countdown `Set` for a lone tombstone
+/// without a floor); the aborted caller leaves the lock held, the second
+/// vacuum of the other row stays pending until the release, and the
+/// cleanup lands in the owning task. Red without the owned task: the
+/// aborted caller drops the lock and skips the cleanup.
+#[tokio::test]
+async fn cancelled_shared_countdown_keeps_last_row_serialized() {
+    for floor in [false, true] {
+        let backing = Arc::new(PausableStore::new());
+        let buffered = Arc::new(MemBufferStore::new(
+            Arc::clone(&backing) as Arc<dyn Store>,
+            MemBufferConfig::default(),
+        ));
+        let mvcc = Arc::new(MvccStore::new(
+            buffered as Arc<dyn Store>,
+            Arc::new(RepoTxGate::fresh()),
+        ));
+        mvcc.set_test_now(1);
+        let a_rows: &[(&str, Option<&'static str>)] = if floor {
+            &[("a", Some("a1")), ("b", None)]
+        } else {
+            &[("a", None), ("b", None)]
+        };
+        let shared = commit(&mvcc, a_rows).await;
+        if floor {
+            mvcc.set_test_now(2);
+            commit(&mvcc, &[("a", Some("a2"))]).await;
+        }
+
+        backing.arm();
+        let caller = tokio::spawn({
+            let mvcc = Arc::clone(&mvcc);
+            async move { mvcc.vacuum_superseded(row("a")).await }
+        });
+        backing.entered.notified().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(
+            mvcc.shared_time_lock.try_lock().is_err(),
+            "the owned task keeps the shared-time lock while paused"
+        );
+
+        // The second remover waits for the lock, before the release: its
+        // owned worker polls the shared countdown lock and fires the
+        // contention rendezvous only when that poll came back PENDING —
+        // it is demonstrably queued behind the cancelled sweep. The
+        // timeout keeps a regression from hanging the suite.
+        let second = tokio::spawn({
+            let mvcc = Arc::clone(&mvcc);
+            async move { mvcc.vacuum_superseded(row("b")).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mvcc.shared_time_lock_contention.notified(),
+        )
+        .await
+        .expect("the second remover reached the contested countdown");
+
+        backing.release();
+        second.await.unwrap().unwrap();
+
+        assert!(!time_is_stored(&mvcc, shared).await, "the last row took it");
+        assert!(mvcc.overlay.get(b"a", shared).is_none());
+        assert!(mvcc.overlay.get(b"b", shared).is_none());
+        assert_eq!(mvcc.ts_index_len(), usize::from(floor));
+        if floor {
+            assert_eq!(
+                mvcc.get_current_bytes(b"a").await.unwrap(),
+                Some(Bytes::from_static(b"a2")),
+                "the surviving version answers"
+            );
+        } else {
+            // The cancelled tombstone sweep still cleaned up: the owned
+            // task forgot the cell with the removal.
+            assert_eq!(mvcc.cell_count(), 0);
+        }
+    }
+}
+
+/// Red before the overlay guard: with an overlapping cleanup having
+/// removed only the durable value, both the sweep and the purge took the
+/// tombstone away while the older value was still visible in the overlay
+/// — a current read resurrected the deleted row. Now both paths wait
+/// (retry) until the older overlay copy is gone, then drop the lone
+/// tombstone; the row stays absent throughout.
+#[tokio::test]
+async fn a_sweep_and_a_purge_wait_for_the_older_overlay_to_drain() {
+    for purge in [false, true] {
+        let mvcc = make_mvcc();
+        mvcc.set_test_now(1);
+        let v1 = mvcc
+            .set_versioned(row("a"), Bytes::from_static(b"a1"))
+            .await
+            .unwrap();
+        let tombstone = mvcc.delete_versioned(row("a")).await.unwrap();
+        assert!(mvcc.overlay.get(b"a", v1).is_some(), "undrained value");
+
+        // A partially completed overlapping cleanup: only the durable
+        // value key is gone; the older overlay copy remains.
+        mvcc.history_store()
+            .remove(encode_version_key(b"a", v1).into())
+            .await
+            .unwrap();
+
+        if purge {
+            mvcc.purge_below_ts(u64::MAX).await.unwrap();
+        } else {
+            mvcc.vacuum_superseded(row("a")).await.unwrap();
+        }
+        // The tombstone stays: removing it would expose the older overlay.
+        assert!(mvcc
+            .history_store()
+            .get(encode_version_key(b"a", tombstone).into())
+            .await
+            .is_ok());
+        assert!(mvcc.get_current_bytes(b"a").await.unwrap().is_none());
+
+        // The write drains: the overlay copy goes, the retry drops the
+        // lone tombstone, and the row remains absent.
+        mvcc.overlay.remove(b"a", v1);
+        if purge {
+            mvcc.purge_below_ts(u64::MAX).await.unwrap();
+        } else {
+            mvcc.vacuum_superseded(row("a")).await.unwrap();
+        }
+        assert!(matches!(
+            mvcc.history_store()
+                .get(encode_version_key(b"a", tombstone).into())
+                .await,
+            Err(DbError::NotFound(_))
+        ));
+        assert!(mvcc.get_current_bytes(b"a").await.unwrap().is_none());
+    }
 }

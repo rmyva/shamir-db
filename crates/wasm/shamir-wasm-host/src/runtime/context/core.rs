@@ -19,12 +19,16 @@ use crate::wasm::FuelObserver;
 use shamir_collections::{TFxSet, THasher};
 use shamir_types::access::Actor;
 use shamir_types::types::value::QueryValue;
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{AcqRel, Acquire},
+};
 use std::sync::Arc;
 
 use super::super::error::FnResult;
 use super::super::params::Params;
 use super::super::registry::{ActiveCallPath, FunctionRegistry, StoredCallResolver};
-use super::globals::GlobalVars;
+use super::globals::{GlobalVars, GlobalsQuota, GlobalsQuotaError};
 use crate::gateway::db_gateway::DbGateway;
 use crate::gateway::net_gateway::NetGateway;
 
@@ -40,14 +44,83 @@ use crate::gateway::net_gateway::NetGateway;
 /// invariants — no `std::sync::Mutex` / `RwLock` / `parking_lot`.
 pub struct BatchContext {
     data: scc::HashMap<String, QueryValue, THasher>,
+    /// Charges of guest writes ([`BatchContext::try_put`]) only.
+    entries: AtomicUsize,
+    bytes: AtomicUsize,
+    costs: scc::HashMap<String, usize, THasher>,
+    quota: GlobalsQuota,
 }
 
 impl BatchContext {
     /// Create an empty batch context.
     pub fn new() -> Self {
+        Self::with_quota(GlobalsQuota::default())
+    }
+
+    /// An empty batch context whose guest writes are bounded by `quota`.
+    pub fn with_quota(quota: GlobalsQuota) -> Self {
         Self {
             data: scc::HashMap::with_hasher(THasher::default()),
+            entries: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            costs: scc::HashMap::with_hasher(THasher::default()),
+            quota,
         }
+    }
+
+    pub fn quota(&self) -> GlobalsQuota {
+        self.quota
+    }
+
+    /// Guest write under the quota; `encoded_len` is the size of the value.
+    /// Replacing a key is charged for the difference.
+    pub fn try_put(
+        &self,
+        key: String,
+        value: QueryValue,
+        encoded_len: usize,
+    ) -> Result<(), GlobalsQuotaError> {
+        let quota = self.quota;
+        if encoded_len > quota.max_value_bytes {
+            return Err(GlobalsQuotaError::ValueTooLarge {
+                len: encoded_len,
+                max: quota.max_value_bytes,
+            });
+        }
+        let cost = key.len().saturating_add(encoded_len);
+        // The entry guard serialises writers of one key.
+        let entry = self.costs.entry_sync(key.clone());
+        let (old, fresh) = match &entry {
+            scc::hash_map::Entry::Occupied(e) => (*e.get(), 0),
+            scc::hash_map::Entry::Vacant(_) => (0, 1),
+        };
+        self.entries
+            .fetch_update(AcqRel, Acquire, |n| {
+                Some(n + fresh).filter(|n| *n <= quota.max_entries)
+            })
+            .map_err(|_| GlobalsQuotaError::Entries {
+                max: quota.max_entries,
+            })?;
+        if self
+            .bytes
+            .fetch_update(AcqRel, Acquire, |n| {
+                Some(n.saturating_sub(old).saturating_add(cost)).filter(|n| *n <= quota.max_bytes)
+            })
+            .is_err()
+        {
+            self.entries.fetch_sub(fresh, AcqRel);
+            return Err(GlobalsQuotaError::Bytes {
+                max: quota.max_bytes,
+            });
+        }
+        match entry {
+            scc::hash_map::Entry::Occupied(mut e) => *e.get_mut() = cost,
+            scc::hash_map::Entry::Vacant(e) => {
+                e.insert_entry(cost);
+            }
+        }
+        self.put(key, value);
+        Ok(())
     }
 
     /// Insert or replace a value.
@@ -187,6 +260,8 @@ pub struct FnCtx {
     net: Option<Arc<dyn NetGateway>>,
     secret_grants: Arc<TFxSet<String>>,
     actor: Actor,
+    /// Takes a place of the validator reserve instead of a function's.
+    validator: bool,
     /// Shared FREE-capacity pool of the exclusive fuel-lease accounting
     /// (P0.1): consumption leaves the pool at reservation time; unused fuel
     /// is refunded on settlement. NOT "remaining fuel including outstanding
@@ -218,6 +293,7 @@ impl FnCtx {
             net: None,
             secret_grants: Arc::new(TFxSet::default()),
             actor: Actor::System,
+            validator: false,
             fuel_budget: None,
             #[cfg(test)]
             fuel_observer: None,
@@ -240,6 +316,7 @@ impl FnCtx {
             net: None,
             secret_grants: Arc::new(TFxSet::default()),
             actor: Actor::System,
+            validator: false,
             fuel_budget: None,
             #[cfg(test)]
             fuel_observer: None,
@@ -439,6 +516,16 @@ impl FnCtx {
     pub(crate) fn with_shared_secret_grants(mut self, grants: Arc<TFxSet<String>>) -> Self {
         self.secret_grants = grants;
         self
+    }
+
+    /// Builder: this invocation validates a write.
+    pub fn as_validator(mut self) -> Self {
+        self.validator = true;
+        self
+    }
+
+    pub(crate) fn is_validator(&self) -> bool {
+        self.validator
     }
 
     /// Builder: set the actor that initiated this invocation (R2).

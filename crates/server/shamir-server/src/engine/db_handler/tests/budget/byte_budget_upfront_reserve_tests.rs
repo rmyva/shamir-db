@@ -27,7 +27,8 @@ use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
-use shamir_query_types::read::{FieldId, ScopeTable};
+use shamir_query_types::filter::FilterValue;
+use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse};
 
@@ -657,6 +658,245 @@ async fn upfront_reserve_blocks_second_execution_before_it_completes_alt_size() 
     assert!(matches!(resp2, DbResponse::Batch { .. }));
     drop(guard2);
     assert_eq!(budget.used(), 0);
+}
+
+/// Run one SELECT-all batch for `session` through the real `execute`, with
+/// `run_with_guard_slot`/`take_stashed_guard` scoped exactly like a real
+/// dispatch task.
+async fn execute_select_as(
+    handler: &ShamirDbHandler,
+    session: &Session,
+) -> (DbResponse, Option<ByteBudgetGuard>) {
+    let conn = ConnectionServices::without_push(0);
+    run_with_guard_slot(async {
+        let response = handler
+            .execute_with_rid(
+                &ExecuteCtx::new(session, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                select_all_batch(handler).await,
+            )
+            .await;
+        (response, take_stashed_guard())
+    })
+    .await
+}
+
+/// #2617 — while one session of an account holds its (shrunk) reply
+/// reservation, ANOTHER session of the same account still gets its actual
+/// reply, and the first session's next request is refused at its full share
+/// (`server_busy`) even though the global gate itself is free.
+#[tokio::test]
+async fn a_second_session_gets_its_reply_while_the_first_holds_its_share() {
+    // Shares are `cap / 2`, exactly two floor reservations. With
+    // `max_result_size_bytes = FLOOR`, `execute`'s upfront estimate is
+    // capped at FLOOR (execute.rs clamps the error allowance into the
+    // max_result_size cap), so every number here is exact. Bob's reply is
+    // dropped before Alice retries, so the GLOBAL gate is free and the
+    // final refusal is provably share-driven, not cap-driven.
+    const FLOOR: usize = 64 * 1024;
+    const CAP: usize = 2 * FLOOR;
+    let budget = ByteBudget::new(Some(CAP));
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: FLOOR,
+        enforce_result_size: true,
+        ..QueryLimitsCap::UNLIMITED
+    };
+    let handler = build_handler(3, budget.clone(), query_limits).await;
+
+    let mut alice = alice_session();
+    alice.session_id = [0xAB; 32];
+    let mut bob = alice_session();
+    bob.session_id = [0xCD; 32];
+
+    let (first, guard1) = execute_select_as(&handler, &alice).await;
+    assert!(matches!(first, DbResponse::Batch { .. }));
+    let held1 = guard1.expect("bounded budget must stash a guard");
+    assert!(
+        held1.bytes_reserved() <= FLOOR,
+        "a read starts at the floor reservation, got {}",
+        held1.bytes_reserved()
+    );
+
+    // Fill Alice's share exactly: a keyed reservation of the remainder.
+    let filler = budget
+        .acquire_for_session(alice.session_id, FLOOR - held1.bytes_reserved())
+        .await;
+    assert_eq!(
+        budget.used(),
+        CAP / 2,
+        "Alice's share must be fully occupied before Bob competes"
+    );
+
+    // The other session of the SAME account still gets its actual reply.
+    // Direct timeout: a share or cap bug must fail fast, not hang.
+    let (reply, guard2) =
+        tokio::time::timeout(Duration::from_secs(5), execute_select_as(&handler, &bob))
+            .await
+            .expect("Bob's request must complete without waiting on Alice's share");
+    assert!(matches!(reply, DbResponse::Batch { .. }), "got {reply:?}");
+    let held2 = guard2.expect("bounded budget must stash a guard");
+    assert!(
+        held2.bytes_reserved() <= FLOOR,
+        "the competing session's reply stays bounded, got {}",
+        held2.bytes_reserved()
+    );
+
+    // Free the global gate: only Alice's full share remains held.
+    drop(held2);
+    assert_eq!(
+        budget.used(),
+        CAP / 2,
+        "Alice's share is still fully occupied before her retry"
+    );
+
+    // The first session's share is spent: its next request is refused
+    // after the bounded wait.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let (refused, none) = execute_select_as(&handler, &alice).await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    let DbResponse::Error { fault } = refused else {
+        panic!("a share-spent session must be refused, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(none.is_none(), "a refused request holds nothing");
+    assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
+    drop(filler);
+    drop(held1);
+    assert_eq!(budget.used(), 0);
+}
+
+/// A write reserves its FULL `max_result_size` estimate BEFORE any effect.
+/// Parameterized over a plain write and the SAME write nested in a
+/// one-iteration ForEach body (`BatchTreeVisitor` sees nested writes the
+/// same way, so both variants need the full reservation up front). With the
+/// session one byte into its share, the write must refuse `server_busy`
+/// after the paused deadline — the old floor-reservation policy started the
+/// write small and grew only after committing. The earlier read stays
+/// intact, and the write succeeds once the byte is released.
+#[tokio::test]
+async fn a_write_reserves_full_before_effects_plain_and_nested() {
+    for nested in [false, true] {
+        run_write_reservation_witness(nested).await;
+    }
+}
+
+async fn run_write_reservation_witness(nested: bool) {
+    const CAP: usize = 256 * 1024;
+    const MAX_RESULT: usize = 128 * 1024;
+    let budget = ByteBudget::new(Some(CAP));
+    let query_limits = QueryLimitsCap {
+        max_result_size_bytes: MAX_RESULT,
+        enforce_result_size: true,
+        ..QueryLimitsCap::UNLIMITED
+    };
+    let handler = build_handler(1, budget.clone(), query_limits).await;
+    let mut alice = alice_session();
+    alice.session_id = [0xAB; 32];
+
+    // One byte of the session's share held: the write's full 128 KiB
+    // reservation can no longer fit the share.
+    let held = budget.acquire_for_session(alice.session_id, 1).await;
+
+    // A pure READ starts small and succeeds beside the held byte.
+    let (read, read_guard) = execute_select_as(&handler, &alice).await;
+    assert!(matches!(read, DbResponse::Batch { .. }));
+    assert!(read_guard.is_some());
+    drop(read_guard);
+
+    // Prepare the write batch (write admission + dictionary fence) BEFORE
+    // the clock pause: only the budget wait may run under the pause.
+    let prepared_write = write_batch(&handler, nested).await;
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let conn = ConnectionServices::without_push(0);
+    let refused = run_with_guard_slot(async {
+        handler
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                prepared_write,
+            )
+            .await
+    })
+    .await;
+    let waited = started.elapsed();
+    tokio::time::resume();
+    let DbResponse::Error { fault } = refused else {
+        panic!("a write without room for its full reservation must refuse before any effect, got {refused:?}");
+    };
+    assert_eq!(crate::db_handler::db_fault_label(&fault), "server_busy");
+    assert!(waited >= RESPONSE_BUDGET_WAIT, "refused after {waited:?}");
+    assert_eq!(budget.used(), 1, "the refusal charged nothing new");
+
+    // The seed row is untouched.
+    assert_eq!(select_record_count(&handler, &alice).await, 1);
+
+    // Release the held byte: the same write now succeeds and lands.
+    drop(held);
+    let written = run_with_guard_slot(async {
+        let conn = ConnectionServices::without_push(0);
+        handler
+            .execute_with_rid(
+                &ExecuteCtx::new(&alice, &conn, None),
+                CURRENT_QUERY_LANG_VERSION,
+                "app",
+                write_batch(&handler, nested).await,
+            )
+            .await
+    })
+    .await;
+    assert!(matches!(written, DbResponse::Batch { .. }));
+    assert_eq!(select_record_count(&handler, &alice).await, 2);
+}
+
+/// Small one-row insert over the live scope, built fresh per attempt. With
+/// `nested`, the SAME insert is wrapped in a one-iteration ForEach body
+/// (scopes declared on the child; `Batch::for_each` lifts them to the
+/// outer root per §B.6).
+async fn write_batch(
+    handler: &ShamirDbHandler,
+    nested: bool,
+) -> shamir_query_builder::BatchRequest {
+    let (dict, scope) = seed_dict_and_scope(handler.db(), &["id", "pad"]).await;
+    let insert_row = || insert("items").row(doc! { "id" => "w1", "pad" => "p" });
+    if !nested {
+        let mut b = Batch::new();
+        b.scopes([scope.clone()]);
+        b.try_insert("w1", insert_row(), &dict)
+            .expect("insert registers");
+        return b.build();
+    }
+    let mut body = Batch::new();
+    body.scopes([scope.clone()]);
+    body.try_insert("w1", insert_row(), &dict)
+        .expect("insert registers");
+    let mut outer = Batch::new();
+    outer.for_each(
+        "loop",
+        FilterValue::Array(vec![FilterValue::Int(1)]),
+        0,
+        body.build(),
+    );
+    outer.build()
+}
+
+/// Number of records the SELECT-all batch returns at its first result slot.
+async fn select_record_count(handler: &ShamirDbHandler, session: &Session) -> usize {
+    let (response, _) = execute_select_as(handler, session).await;
+    let DbResponse::Batch { response } = response else {
+        panic!("expected a batch reply");
+    };
+    response
+        .results
+        .get(&OpSlot(0))
+        .expect("the read has one result slot")
+        .records
+        .len()
 }
 
 /// Touch the fixture fields in the live repo interner (public fixture path,

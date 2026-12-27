@@ -171,6 +171,7 @@ async fn resume_refusal_does_not_mutate_and_recreate_still_checks_repository_rec
         .handle_drop_subscription(&shamir_query_types::admin::DropSubscriptionOp {
             drop_subscription: "sub".into(),
             hmac: None,
+            confirm_quarantine: false,
         })
         .await
         .unwrap();

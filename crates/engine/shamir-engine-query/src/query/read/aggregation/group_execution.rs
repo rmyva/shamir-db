@@ -119,6 +119,19 @@ impl<'a, 'c> AggregateScan<'a, 'c> {
                 prescan_field_path_cache(input, interner, &mut field_path_cache);
                 prescan_query_ref_cache(input, &mut query_ref_cache);
             }
+            // Scalar projections (`SelectItem::Function`) are evaluated on
+            // each group's first row; prescanning their arguments here — at
+            // query scope, into the same caches every group shares — keeps
+            // `$cond` compilation once per query, not once per group
+            // (#2599). The args live in the query's `Select`, so their
+            // addresses stay valid for the cache's whole lifetime.
+            if let SelectItem::Function { args, .. } = item {
+                for arg in args {
+                    prescan_cond_cache(arg, interner, &mut cond_cache);
+                    prescan_field_path_cache(arg, interner, &mut field_path_cache);
+                    prescan_query_ref_cache(arg, &mut query_ref_cache);
+                }
+            }
         }
         Ok(Self {
             select,
@@ -291,6 +304,13 @@ fn having_predicate<'a>(
         return Ok(None);
     };
     let having_cb = compile_filter_with_context(having_filter, ctx);
+    // #2599: prescan the HAVING filter's nested `$cond`s ONCE at query
+    // scope. `row_context` resets the per-row local cache for every group,
+    // so without this each group recompiled the conditions. The prepared
+    // cache is consulted before the local one (`resolve.rs`), so one
+    // compilation serves every group.
+    let mut having_cond_cache = CondCache::new();
+    having_cond_cache.prescan_having(having_filter, interner);
     // Slot-keyed HAVING: resolve each projected row's visible output
     // slots once (slot → derived label → row value), then evaluate the
     // compiled predicate with a per-row context carrying those values.
@@ -333,7 +353,9 @@ fn having_predicate<'a>(
                 slot_values.insert(*slot, value.clone());
             }
         }
-        let row_ctx = ctx.row_context(&slot_values);
+        let row_ctx = ctx
+            .row_context(&slot_values)
+            .with_cond_cache(&having_cond_cache);
         let view = if ctx.interner_overlay_ids.is_some() {
             HavingView::new_with_resolver(qv, &|name| ctx.resolve_interner_id(name))
         } else {

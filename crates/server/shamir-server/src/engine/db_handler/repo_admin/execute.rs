@@ -438,27 +438,29 @@ impl ShamirDbHandler {
                 && single_reset_shapes.is_none()
                 && self.byte_budget.cap().is_some();
             if needs_budget {
-                // Reserve little and let the reply grow. A batch that reads
-                // and writes keeps the full reservation: it must not fail
-                // for the budget after its effects.
-                let writes = batch.queries.values().any(|entry| entry.op.is_write());
-                let full = !self.execution_policy().enforce_result_size
-                    || (writes
-                        && BatchTreeVisitor::new(&batch.queries)
-                            .any(|visit| matches!(visit.entry.op, BatchOp::Read(_))));
-                let upfront = if full {
+                // Reserve little and let the reply grow. Any write — at any
+                // nesting depth — keeps the full reservation from the start:
+                // it must not fail for the budget after its effects. A pure
+                // read starts small; its growth can still be refused.
+                let any_write = !self.execution_policy().enforce_result_size
+                    || BatchTreeVisitor::new(&batch.queries).any(|visit| visit.entry.op.is_write());
+                let upfront = if any_write {
                     reservation_bytes
                 } else {
                     reservation_bytes.min(RESULT_BUDGET_FLOOR)
                 };
-                let reservation = self.byte_budget.acquire_cancellable(upfront, &cancel);
+                let reservation = self.byte_budget.acquire_for_session_cancellable(
+                    session.session_id,
+                    upfront,
+                    &cancel,
+                );
                 budget_guard = match tokio::time::timeout(RESPONSE_BUDGET_WAIT, reservation).await {
                     Ok(guard) => guard,
                     Err(_) => return server_busy_response(),
                 };
                 if let Some(guard) = budget_guard.as_ref() {
                     if upfront < reservation_bytes {
-                        budget_growth = self.byte_budget.growth(guard, reservation_bytes, !writes);
+                        budget_growth = self.byte_budget.growth(guard, reservation_bytes, true);
                     }
                 }
                 if let Some(growth) = budget_growth.clone() {

@@ -445,6 +445,7 @@ impl TxError {
                 DbError::DuplicateKey(_)
                 | DbError::KeyExists(_)
                 | DbError::UniqueIndexCreationFailed(..) => WireFaultCode::UniqueViolation,
+                DbError::ServerBusy(_) => WireFaultCode::ServerBusy,
                 DbError::Conflict(_) | DbError::ImplicitSetSnapshotRace => {
                     WireFaultCode::TxConflict
                 }
@@ -457,6 +458,7 @@ impl TxError {
                 }
                 DbError::InternerQuotaExceeded { .. } => WireFaultCode::InternerQuotaExceeded,
                 DbError::AsOfFutureVersion { .. } => WireFaultCode::AsOfFutureVersion,
+                DbError::AsOfBelowHistoryFloor { .. } => WireFaultCode::AsOfBelowHistoryFloor,
                 DbError::AsOfReopenRequired { .. } => WireFaultCode::AsOfReopenRequired,
                 DbError::VisibilityFutureVersion { .. } => WireFaultCode::VisibilityFutureVersion,
                 DbError::VisibilityWaitInvalid { .. } => WireFaultCode::VisibilityWaitInvalid,

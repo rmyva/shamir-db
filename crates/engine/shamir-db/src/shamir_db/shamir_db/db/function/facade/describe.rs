@@ -18,27 +18,47 @@ impl ShamirDb {
         name: &str,
         actor: Actor,
     ) -> DbResult<FunctionDescription> {
-        self.authorize_access(
-            &actor,
-            &ResourcePath::Function {
-                name: name.to_string(),
-            },
-            Action::Read,
-        )
-        .await
-        .map_err(|e| DbError::Function(e.to_string()))?;
-        let function = self
-            .functions
-            .get(name)
-            .ok_or_else(|| DbError::NotFound(format!("function '{name}' not found")))?;
+        let path = ResourcePath::Function {
+            name: name.to_string(),
+        };
+        self.authorize_access(&actor, &path, Action::Read)
+            .await
+            .map_err(|e| DbError::Function(e.to_string()))?;
+        let missing = || DbError::NotFound(format!("function '{name}' not found"));
+        let binding = self.functions.capture(name).ok_or_else(missing)?;
         let row = self.system_store.load_function(name).await?;
-        let state = self
-            .function_state
-            .get(name)
-            .map(|s| s.value().clone())
-            .unwrap_or(FunctionState::Loaded);
+        if let Some(record) = &row {
+            self.authorize_function_row(&actor, &path, Action::Read, record)
+                .await?;
+        } else if binding.artifact_id().is_some()
+            || self.function_meta.contains_key(name)
+            || self.function_state.contains_key(name)
+            || self.function_ddl_locks.is_active(name)
+        {
+            // Legacy boot entries have maps but no id. Manually persisted
+            // natives have neither, but rename/drop still owns the name.
+            return Err(missing());
+        }
+        let row = row.filter(|r| ArtifactKind::from_record(r) != ArtifactKind::Native);
+        let state = if row.is_some() {
+            self.function_state
+                .get(name)
+                .map(|s| s.value().clone())
+                .unwrap_or(FunctionState::Loaded)
+        } else {
+            FunctionState::Loaded
+        };
 
-        let Some(row) = row.filter(|r| ArtifactKind::from_record(r) != ArtifactKind::Native) else {
+        // Discard the name-keyed state if the binding moved during the read.
+        if !self
+            .functions
+            .capture(name)
+            .is_some_and(|live| live.same_as(&binding))
+        {
+            return Err(missing());
+        }
+
+        let Some(row) = row else {
             return Ok(FunctionDescription {
                 name: name.to_string(),
                 lang: "native".to_string(),
@@ -47,7 +67,7 @@ impl ShamirDb {
                 hash: None,
                 byte_size: None,
                 optimize: TierMode::Auto,
-                tier_report: function.tier_report(),
+                tier_report: binding.tier_report(),
                 state,
             });
         };
@@ -70,7 +90,7 @@ impl ShamirDb {
             hash,
             byte_size: bytes.as_ref().map(Vec::len),
             optimize: stored_optimize(&row),
-            tier_report: function.tier_report(),
+            tier_report: binding.tier_report(),
             state,
         })
     }

@@ -300,6 +300,7 @@ fn batch_op(v: &Vector) -> BatchOp {
         "drop_subscription" => BatchOp::DropSubscription(crate::admin::DropSubscriptionOp {
             drop_subscription: string(f, "name"),
             hmac: None,
+            confirm_quarantine: false,
         }),
         other => panic!("unknown vector op {other}"),
     }

@@ -10,5 +10,8 @@ pub use shamir_engine_tx::apply_replicated::{
 pub mod follower_durability {
     pub use shamir_engine_tx::follower_durability::in_flight_range;
 
+    #[cfg(feature = "test-util")]
+    pub use shamir_engine_tx::follower_durability::test_seam;
+
     pub(crate) use shamir_engine_tx::follower_durability::*;
 }

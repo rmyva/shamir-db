@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
+
 use crate::engine::db_instance::db_instance::DbInstance;
 use crate::engine::function::{EnvPolicy, FunctionRegistry, GlobalVars, WasmEngine};
 use crate::engine::repo::{BoxRepoFactory, DurabilityPolicy, RepoConfig, RepoFactory};
@@ -216,4 +218,118 @@ async fn boot_cost2_system_store_open_phases() {
     drop(dir_b);
     drop(dir_a);
     report("G_tempdir_removal_all", started, "");
+}
+
+/// A fresh data directory leaves the three lazy catalogues (roles,
+/// replication profiles, publications) with no durable store until first
+/// access, while the eagerly opened catalogues (function folders, the schema
+/// migration journal) have all of their stores from the initial open. Timing
+/// is asserted nowhere.
+#[tokio::test]
+async fn fresh_directory_defers_empty_lazy_catalogues() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SystemStore::init(SystemStoreConfig::Fjall(dir.path().join("meta")))
+        .await
+        .unwrap();
+    let repo = store.system_repo().unwrap();
+    let backing = repo.seed_backing_repo();
+
+    const LAZY: [&str; 3] = ["roles", "replication_profiles", "publications"];
+    let existing = backing.stores_list().await.unwrap();
+    for name in LAZY {
+        let stores = repo.table_stores(name);
+        assert_eq!(stores.len(), 3, "table '{name}' maps to three stores");
+        for store_name in &stores {
+            assert!(
+                !existing.contains(store_name),
+                "fresh directory already has store '{store_name}' of '{name}'"
+            );
+        }
+    }
+    const EAGER: [&str; 2] = ["function_folders", "schema_migration_events"];
+    for name in EAGER {
+        let stores = repo.table_stores(name);
+        assert_eq!(stores.len(), 3, "table '{name}' maps to three stores");
+        for store_name in &stores {
+            assert!(
+                existing.contains(store_name),
+                "eagerly opened '{name}' is missing store '{store_name}'"
+            );
+        }
+    }
+
+    // First access opens each deferred table and creates its stores.
+    for name in LAZY {
+        let table = repo.get_table(name).await.unwrap();
+        let existing = backing.stores_list().await.unwrap();
+        for store_name in repo.table_stores(name) {
+            assert!(
+                existing.contains(&store_name),
+                "after access '{store_name}' of '{name}' is still missing"
+            );
+        }
+        assert!(
+            table
+                .info_store_read_view()
+                .interned_field_id("name")
+                .await
+                .unwrap()
+                .is_some(),
+            "fixed field spelling 'name' is not interned for '{name}'"
+        );
+    }
+
+    let interner_store = backing.store_get("__interner__").await.unwrap();
+    let mut chunks = 0usize;
+    let mut stream =
+        interner_store.scan_prefix_stream(bytes::Bytes::from_static(b"\0\0\0\0i.d"), 16);
+    while let Some(batch) = stream.next().await {
+        chunks += batch.unwrap().len();
+    }
+    assert_eq!(
+        chunks, 2,
+        "expected one journal-index chunk plus one fixed-names batch"
+    );
+    let reopened = shamir_engine::table::InternerManager::new(interner_store);
+    let interner = reopened.get().await.unwrap();
+    for spelling in ["db_name", "generation", "path"] {
+        assert!(
+            interner.get_ind(spelling).is_some(),
+            "spelling '{spelling}' missing after rehydration"
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_existing_store_opens_roles_and_keeps_publications_deferred() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("meta");
+    {
+        let repo = BoxRepoFactory::fjall(path.clone()).create().await.unwrap();
+        let info_roles = repo.store_get("__info__roles").await.unwrap();
+        info_roles.flush().await.unwrap();
+        drop(info_roles);
+    }
+    crate::wait_released::wait_released(&path).await;
+
+    let store = SystemStore::init(SystemStoreConfig::Fjall(path.clone()))
+        .await
+        .unwrap();
+    let repo = store.system_repo().unwrap();
+    let backing = repo.seed_backing_repo();
+    let existing = backing.stores_list().await.unwrap();
+    let roles_stores = repo.table_stores("roles");
+    assert_eq!(roles_stores.len(), 3, "roles maps to three stores");
+    for store_name in &roles_stores {
+        assert!(
+            existing.contains(store_name),
+            "recovery open of 'roles' is missing store '{store_name}'"
+        );
+    }
+    for store_name in repo.table_stores("publications") {
+        assert!(
+            !existing.contains(&store_name),
+            "untouched 'publications' should have no store, found '{store_name}'"
+        );
+    }
 }

@@ -274,7 +274,7 @@ fn parallel_insert_surfaces_all_ids_and_matches_bruteforce_top1() {
             .iter()
             .enumerate()
             .map(|(i, v)| (i, dist.eval(&q, v)))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
             .expect("non-empty vecs");
         // HNSW top-1 id

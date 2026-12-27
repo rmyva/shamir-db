@@ -530,6 +530,47 @@ impl SubscriptionSupervisor {
                                 "source table replaced; subscription stopped"
                             );
                         }
+                        Err(ReplError::ApplyRejected {
+                            leader_version,
+                            ref reason,
+                        }) if reason.follower_schema_refusal().is_some() => {
+                            // The data here is intact up to the bookmark: no
+                            // quarantine, a Resume continues after the repair.
+                            let message = format!(
+                                "replication stopped at leader version {leader_version}: {}",
+                                reason.follower_schema_refusal().unwrap_or_default()
+                            );
+                            let (local_m, name_m, message_m) =
+                                (Arc::clone(&local), sub_name.clone(), message.clone());
+                            terminal::mark_with_retry(
+                                &local,
+                                &sub_name,
+                                "schema_refused",
+                                &tok_exit,
+                                generation,
+                                || {
+                                    let local = Arc::clone(&local_m);
+                                    let name = name_m.clone();
+                                    let message = message_m.clone();
+                                    async move {
+                                        local
+                                            .mark_subscription_terminal_generation(
+                                                &name,
+                                                "schema_refused",
+                                                &message,
+                                                Some(generation),
+                                            )
+                                            .await
+                                    }
+                                },
+                            )
+                            .await;
+                            warn!(
+                                subscription = %sub_name,
+                                reason = %message,
+                                "follower schema refused an event; subscription stopped"
+                            );
+                        }
                         Err(e @ ReplError::JournalGap { gap_at, .. })
                         | Err(
                             e @ ReplError::ApplyRejected {

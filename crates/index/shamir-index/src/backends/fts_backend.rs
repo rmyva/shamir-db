@@ -6,6 +6,7 @@
 
 use crate::backend::{FtsMode, IndexBackend, IndexError, IndexQuery, IndexResult};
 use crate::descriptor::IndexDescriptor;
+use crate::fts::query_words::join_query_words;
 use crate::persistence::sweep_index2_postings_by_id;
 use crate::posting_layout::{build_posting_key, type_tag, PostingKeyRef};
 use crate::tokenizer::{self, token_identity, TokenizerEnum, WhitespaceTokenizer};
@@ -249,9 +250,9 @@ impl IndexBackend for FtsBackend {
                 if tokens.is_empty() {
                     return Ok(IndexResult::Set(BTreeSet::new()));
                 }
-                let mut sets: Vec<BTreeSet<RecordId>> = Vec::with_capacity(tokens.len());
-                for th in &tokens {
-                    sets.push(self.scan_token_postings(th).await?);
+                let mut sets: Vec<BTreeSet<RecordId>> = Vec::new();
+                for (word, _) in join_query_words(&tokens)? {
+                    sets.push(self.scan_token_postings(word).await?);
                 }
                 let result = match mode {
                     FtsMode::AndAll => {

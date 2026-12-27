@@ -498,6 +498,7 @@ pub fn all_variants() -> Vec<BatchOp> {
         BatchOp::DropSubscription(DropSubscriptionOp {
             drop_subscription: "s".into(),
             hmac: None,
+            confirm_quarantine: false,
         }),
         BatchOp::AlterSubscription(AlterSubscriptionOp {
             alter_subscription: "s".into(),

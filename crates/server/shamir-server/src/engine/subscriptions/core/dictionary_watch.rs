@@ -65,6 +65,9 @@ struct OpenedTable {
     interner: Option<Arc<InternerReadView>>,
     /// Journal versions through here were written before the stream attached.
     history_through: AtomicU64,
+    /// The table's MVCC store, for the persisted purge-through marker
+    /// (#2628). Absent for a table that resolved no store at open.
+    mvcc: Option<Arc<shamir_tx::MvccStore>>,
 }
 
 impl OpenedTable {
@@ -151,15 +154,27 @@ impl DictionaryWatch {
                 .as_ref()
                 .is_some_and(|instance| instance.has_table(table));
             let incarnation = instance
+                .as_ref()
                 .and_then(|instance| instance.core().table_incarnation(table))
                 .map(|id| id.0);
+            // `get_table_interner_read_view` instantiates the table and so
+            // populates `per_table_mvcc`; resolve the store after it.
+            let interner = db.get_table_interner_read_view(db_name, repo, table).await;
+            let mvcc = instance.as_ref().and_then(|instance| {
+                let token = shamir_db::engine::table::table_token_for(table);
+                instance
+                    .per_table_mvcc()
+                    .get_sync(&token)
+                    .map(|entry| Arc::clone(&entry))
+            });
             tables.push(OpenedTable {
                 repo: repo.clone(),
                 table: table.clone(),
                 found,
                 incarnation,
-                interner: db.get_table_interner_read_view(db_name, repo, table).await,
+                interner,
                 history_through: AtomicU64::new(0),
+                mvcc,
             });
         }
         Self {
@@ -192,6 +207,22 @@ impl DictionaryWatch {
             .iter()
             .filter(|table| table.repo == repo)
             .find_map(|table| table.interner.clone())
+    }
+
+    /// The persisted purge-through marker (#2628) of source `ordinal`'s
+    /// table, read while the name still holds the opened table. `None`
+    /// fails closed: the caller must not deliver the event.
+    pub(crate) async fn purge_watermark_of(
+        &self,
+        db: &ShamirDb,
+        db_name: &str,
+        ordinal: usize,
+    ) -> Option<u64> {
+        let table = self.tables.get(ordinal)?;
+        if !table.is_held(db, db_name) {
+            return None;
+        }
+        table.mvcc.as_ref()?.purge_through().await.ok()
     }
 
     /// Whether the name of source `ordinal` still holds the table the stream

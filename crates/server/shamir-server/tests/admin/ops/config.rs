@@ -238,7 +238,7 @@ tls: {
     let cfg: Config = ktav::from_str(src).expect("parse ok");
     assert_eq!(cfg.logging.level, "info");
     // argon2_concurrent_max also defaulted.
-    assert_eq!(cfg.argon2_concurrent_max, 64);
+    assert_eq!(cfg.argon2_concurrent_max, 6);
     cfg.validate().expect("validate ok");
 }
 

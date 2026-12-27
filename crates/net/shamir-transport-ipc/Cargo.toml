@@ -13,6 +13,9 @@ repository = "https://github.com/shamir-db/shamir-db"
 # already used by `shamir-transport-tcp`.
 tokio = { version = "1", features = ["full"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 # Shared owner-only security-descriptor primitive (DEC-3 Q5-c): the
 # `unsafe` Win32 SDDL/SID code lives in `shamir-private-dir`; this crate

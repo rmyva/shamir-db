@@ -538,3 +538,174 @@ fn group_by_wrapper_returns_aggregate_error() {
     .unwrap_err();
     assert!(matches!(error, DbError::Validation(_)));
 }
+
+/// #2599: with a transaction-local interner overlay the `$cond` condition
+/// of an aggregate input was recompiled on EVERY row (overlay mode
+/// bypassed every `$cond` cache). Compilation is ID-native, so the
+/// prepared plan-local cache serves overlay mode too: one query over any
+/// number of rows compiles the condition exactly once.
+#[test]
+fn overlay_cond_input_compiles_once_per_query() {
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let overlay = scc::HashMap::with_hasher(shamir_collections::THasher::default());
+    overlay
+        .insert_sync("v".to_string(), fid(&interner, "v"))
+        .unwrap();
+    let ctx = FilterContext::new(&interner, &refs).with_read_overlay(&overlay);
+    let select = selection([agg_over(
+        AggFunc::Sum,
+        cond(eq_v(&interner, 2), lit_int(10), lit_int(100)),
+        &interner,
+        None,
+        0,
+    )]);
+    let mut values = Vec::new();
+    for index in 0..100 {
+        values.push(QueryValue::Int(if index % 2 == 0 { 2 } else { 1 }));
+    }
+    let records = rows(&interner, &values);
+    let result = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
+    // 50 rows take the `then` branch (10), 50 the `or_else` branch (100).
+    assert_eq!(result[0].get("sum"), Some(&QueryValue::Int(5500)));
+    assert_eq!(
+        crate::query::filter::compile::test_cond_compiles(),
+        1,
+        "overlay $cond must compile once per query, not once per row",
+    );
+}
+
+/// #2599 (grouped scalar projections): a `$cond` nested in a
+/// `SelectItem::Function` argument was recompiled for EVERY DISTINCT group —
+/// each group's first-row evaluation built its own `$cond` caches. The
+/// projection arguments are now prescanned once at query scope
+/// (`AggregateScan::new`), so one grouped query over any number of groups
+/// compiles the condition exactly once, and every group still gets its own
+/// projection result.
+#[test]
+fn grouped_function_projection_cond_compiles_once_per_query() {
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let ctx = FilterContext::new(&interner, &refs).with_scalars(ScalarResolver::builtins_only());
+    let group_by = GroupBy {
+        fields: vec![IdPath::new(vec![FieldId::new(fid(&interner, "v")).unwrap()]).unwrap()],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    };
+    // One row per DISTINCT group; the projection takes the `then` branch
+    // only in the v == 2 group.
+    let mut values = Vec::new();
+    for index in 0..8 {
+        values.push(QueryValue::Int(index));
+    }
+    let records = rows(&interner, &values);
+    let select = selection(vec![SelectItem::Function {
+        name: "strings/upper".to_string(),
+        args: vec![cond(eq_v(&interner, 2), lit_str("then"), lit_str("else"))],
+        alias: OutputSlot(1),
+    }]);
+    let result = try_apply_group_by(&records, &group_by, &select, &interner, &ctx).unwrap();
+    assert_eq!(result.len(), 8, "eight DISTINCT groups");
+    // Groups arrive in key order, but match them by their group key value
+    // (`v`) instead of relying on that order.
+    let expected = |v: i64| {
+        if v == 2 {
+            QueryValue::Str("THEN".to_string())
+        } else {
+            QueryValue::Str("ELSE".to_string())
+        }
+    };
+    for group in &result {
+        let v = match group.get("v") {
+            Some(QueryValue::Int(v)) => *v,
+            other => panic!("group key 'v' missing or not an int: {other:?}"),
+        };
+        assert_eq!(
+            group.get("strings/upper"),
+            Some(&expected(v)),
+            "group v={v} projection output",
+        );
+    }
+    assert_eq!(
+        crate::query::filter::compile::test_cond_compiles(),
+        1,
+        "grouped $cond projection must compile once per query, not once per group",
+    );
+}
+
+/// #2599 (HAVING): a `$cond` nested in a HAVING comparison value was
+/// recompiled for EVERY group — `row_context` resets the per-row local
+/// `$cond` cache, and nothing prescanned the HAVING filter. The HAVING
+/// filter is now prescanned once at query scope, so one grouped query over
+/// any number of groups compiles it exactly once. The HAVING predicate
+/// itself compiles once at query scope, hence the expected total of two.
+#[test]
+fn having_cond_compiles_once_per_query() {
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let ctx = FilterContext::new(&interner, &refs);
+    let group_by = GroupBy {
+        fields: vec![IdPath::new(vec![FieldId::new(fid(&interner, "v")).unwrap()]).unwrap()],
+        // Keep only the group whose KEY SLOT reads 2, decided by a `$cond`
+        // VALUE (1 keeps the group, 0 drops it). Both the `$cond` condition
+        // and the outer comparison are SLOT-NATIVE (`FieldTarget::Output`):
+        // the group-key slot is 1, deliberately distinct from the CountAll
+        // alias slot 0.
+        having: Some(Filter::Eq {
+            field: FieldTarget::Output(OutputSlot(0)),
+            value: cond(
+                Filter::Eq {
+                    field: FieldTarget::Output(OutputSlot(1)),
+                    value: lit_int(2),
+                },
+                lit_int(1),
+                lit_int(0),
+            ),
+        }),
+        output_slots: vec![OutputSlot(1)],
+    };
+    let select = selection([SelectItem::CountAll {
+        alias: OutputSlot(0),
+    }]);
+    let mut values = Vec::new();
+    for index in 0..6 {
+        values.push(QueryValue::Int(index));
+    }
+    let records = rows(&interner, &values);
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let result = try_apply_group_by(&records, &group_by, &select, &interner, &ctx).unwrap();
+    assert_eq!(result.len(), 1, "only the v == 2 group survives HAVING");
+    assert_eq!(result[0].get("count"), Some(&QueryValue::Int(1)));
+    assert_eq!(result[0].get("v"), Some(&QueryValue::Int(2)));
+    // 1 = the HAVING predicate itself (query scope), 1 = its nested `$cond`
+    // (prescanned once). Without the prescan the nested condition recompiled
+    // once per group (5 extra compiles here).
+    assert_eq!(
+        crate::query::filter::compile::test_cond_compiles(),
+        2,
+        "HAVING $cond must compile once per query, not once per group",
+    );
+
+    // EMPTY: the grouped finish returns before the HAVING predicate is
+    // built, so nothing compiles at all.
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let empty = try_apply_group_by(&[], &group_by, &select, &interner, &ctx).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(crate::query::filter::compile::test_cond_compiles(), 0);
+
+    // ONE group: still exactly the two query-scope compiles.
+    crate::query::filter::compile::reset_test_cond_compiles();
+    let single = try_apply_group_by(
+        &rows(&interner, &[QueryValue::Int(2)]),
+        &group_by,
+        &select,
+        &interner,
+        &ctx,
+    )
+    .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].get("count"), Some(&QueryValue::Int(1)));
+    assert_eq!(crate::query::filter::compile::test_cond_compiles(), 2);
+}

@@ -123,11 +123,12 @@ pub enum WireFaultCode {
     UnsupportedQueryVersion = 109,
     TransactionAborted = 110,
     TxRollbackOnly = 111,
+    AsOfBelowHistoryFloor = 112,
 }
 
 impl WireFaultCode {
     /// Highest registered number.
-    pub const MAX_NUMBER: u64 = 111;
+    pub const MAX_NUMBER: u64 = 112;
 
     /// Whether member 4 (`op_trace`) may name the refused operation: the
     /// ambiguous output, and the operation whose repository has no scope.
@@ -260,6 +261,7 @@ impl WireFaultCode {
             109 => Some(Self::UnsupportedQueryVersion),
             110 => Some(Self::TransactionAborted),
             111 => Some(Self::TxRollbackOnly),
+            112 => Some(Self::AsOfBelowHistoryFloor),
             _ => None,
         }
     }
@@ -379,6 +381,7 @@ impl WireFaultCode {
             Self::UnsupportedQueryVersion => "unsupported_query_version",
             Self::TransactionAborted => "transaction_aborted",
             Self::TxRollbackOnly => "tx_rollback_only",
+            Self::AsOfBelowHistoryFloor => "as_of_below_history_floor",
         }
     }
 }

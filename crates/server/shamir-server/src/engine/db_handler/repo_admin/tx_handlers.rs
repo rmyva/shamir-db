@@ -527,6 +527,8 @@ impl ShamirDbHandler {
                 let mut guard = it.ctx().lock().await;
                 match guard.as_mut() {
                     Some(tx) => {
+                        // Writes by condition stop collecting rows at this size.
+                        tx.set_staged_limit(max_tx_bytes);
                         let r = on_heap(|| {
                             db.tx_execute_with_options(
                                 actor,

@@ -12,6 +12,7 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::preflight::raw_cursor::MAX_REQUEST_VALUES;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFault, WireFaultCode};
 use std::sync::Arc;
 
@@ -663,4 +664,24 @@ fn a_newer_language_is_named_before_the_strict_decode() {
         (fault.grammar_member, fault.numeric_limit),
         (Some(5), Some(5))
     );
+}
+
+/// A small frame that decodes into millions of values is a limit refusal.
+#[test]
+fn a_request_with_too_many_values_is_a_limit_refusal() {
+    use crate::db_handler::db_error_response;
+    use crate::db_handler::native_handler::decode_request_gated;
+    // `{Execute: [nil, ...]}`
+    let count = MAX_REQUEST_VALUES as u32;
+    let mut body = vec![0x81, 0x02, 0xdd];
+    body.extend_from_slice(&count.to_be_bytes());
+    body.resize(body.len() + count as usize, 0xc0);
+    let Err(refused) = decode_request_gated(&body) else {
+        panic!("the body must not decode");
+    };
+    assert_eq!(refused.label, "limits");
+    let DbResponse::Error { fault } = db_error_response(refused.label, refused.message) else {
+        panic!("expected an Error response");
+    };
+    assert_eq!(fault.code, WireFaultCode::Validation);
 }

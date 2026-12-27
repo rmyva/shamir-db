@@ -3,8 +3,8 @@ use crate::shamir_db::shamir_db::access::AclMemo;
 use crate::shamir_db::shamir_db::{ArtifactKind, FunctionSource, ShamirDb};
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
-    compile_rust_source_blocking, create_shamir_source, CompileOptions, FunctionError, ModuleHash,
-    ModuleReport, ShamirStage, TierMode, WasmFunction, WasmLimits,
+    compile_rust_source_blocking, CompileOptions, FunctionError, ModuleHash, ModuleReport,
+    ShamirStage, TierMode, WasmFunction, WasmLimits,
 };
 use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::value::QueryValue;
@@ -50,7 +50,7 @@ impl ShamirDb {
         if !source.contains("call") {
             return Ok(BTreeMap::new());
         }
-        let records = self.system_store.load_functions().await?;
+        let records = self.system_store.load_function_services().await?;
         let settings = if matches!(actor, Actor::System | Actor::Admin(_)) {
             None
         } else {
@@ -153,11 +153,17 @@ impl ShamirDb {
                     stage: ShamirStage::Procedures,
                     ..CompileOptions::default()
                 };
+                // Same discipline as check: the snapshot is taken under the
+                // already-held gate permit, sharing one permit slot with the
+                // compile that uses it. The gate bounds concurrency; it does
+                // not make the snapshot exclusive over catalogue writes.
+                let permit = on_heap(|| self.wasm_engine.clone().acquire_compile_permit())
+                    .await
+                    .map_err(|e| DbError::Function(e.to_string()))?;
                 options.callable_catalog =
                     on_heap(|| self.callable_catalog_snapshot(actor, src)).await?;
                 let (wf, wasm, report, signature) = on_heap(|| {
-                    create_shamir_source(
-                        self.wasm_engine.clone(),
+                    permit.create_shamir_source(
                         src.to_string(),
                         options,
                         WasmLimits::default(),

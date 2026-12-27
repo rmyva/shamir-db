@@ -414,22 +414,120 @@ async fn snapshot_vector_empty_residual_still_validates_dimension() {
         let ctx = FilterContext::new(interner, &refs);
         let scope = scope(&table, &["embedding", "score"]).await;
         for k in [0, 1] {
-            let q = Query::from("t")
-                .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
-                .build()
-                .expect("fixture query lowers through scope")
-                .filter(filter::and([
-                    filter::vector_similarity(&*scope, "embedding", vec![1.0], k).unwrap(),
-                    filter::eq(&*scope, "score", -1).unwrap(),
-                ]));
-            let result = table.read_tx(&q, &ctx, Some(&tx)).await;
-            assert!(
-                matches!(&result, Err(DbError::Internal(message))
-                    if message.contains("dimension mismatch: expected 2, got 1")),
-                "empty residual must not hide invalid dimensions: {result:?}",
-            );
+            for bad in [
+                vec![1.0],
+                Vec::new(),
+                vec![1.0, 0.0, 1.0],
+                vec![f32::NAN, 0.0],
+                vec![f32::INFINITY, 0.0],
+                vec![f32::NEG_INFINITY, 0.0],
+            ] {
+                // Filtered shape with an empty residual.
+                let q = Query::from("t")
+                    .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                    .build()
+                    .expect("fixture query lowers through scope")
+                    .filter(filter::and([
+                        filter::vector_similarity(&*scope, "embedding", bad.clone(), k).unwrap(),
+                        filter::eq(&*scope, "score", -1).unwrap(),
+                    ]));
+                let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "empty residual must not hide an invalid query: {result:?}",
+                );
+
+                // The same query outside a transaction (committed data).
+                let result = table.read_tx(&q, &ctx, None).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "committed read must refuse an invalid query: {result:?}",
+                );
+
+                // Bare shape, no residual predicate at all.
+                let q = Query::from("t")
+                    .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+                    .build()
+                    .expect("fixture query lowers through scope")
+                    .filter(
+                        filter::vector_similarity(&*scope, "embedding", bad.clone(), k).unwrap(),
+                    );
+                let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "bare read must refuse an invalid query: {result:?}",
+                );
+                let result = table.read_tx(&q, &ctx, None).await;
+                assert!(
+                    matches!(&result, Err(DbError::Validation(_))),
+                    "bare committed read must refuse an invalid query: {result:?}",
+                );
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn snapshot_vector_pessimistic_validates_before_locking() {
+    let (repo, table, _) = fixture("cosine").await;
+    let (tx, _guard) = repo.begin_tx(IsolationLevel::Pessimistic).await.unwrap();
+    let interner = table.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    let scope = scope(&table, &["embedding", "keep", "score"]).await;
+    for bad in [
+        Vec::new(),
+        vec![1.0],
+        vec![1.0, 0.0, 1.0],
+        vec![f32::NAN, 0.0],
+        vec![f32::INFINITY, 0.0],
+        vec![f32::NEG_INFINITY, 0.0],
+    ] {
+        // Bare shape: must fail before any pessimistic lock.
+        let q = Query::from("t")
+            .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+            .build()
+            .expect("fixture query lowers through scope")
+            .filter(filter::vector_similarity(&*scope, "embedding", bad.clone(), 2).unwrap());
+        let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+        assert!(
+            matches!(&result, Err(DbError::Validation(_))),
+            "bare invalid pessimistic query must be a validation error: {result:?}",
+        );
+        assert!(
+            tx.locked_keys.is_empty(),
+            "bare invalid query must not lock any row",
+        );
+
+        // Filtered shape matching keep = true: same contract.
+        let q = Query::from("t")
+            .with_scope(Rc::clone(&scope) as Rc<dyn FieldResolver>)
+            .build()
+            .expect("fixture query lowers through scope")
+            .filter(filter::and([
+                filter::vector_similarity(&*scope, "embedding", bad, 2).unwrap(),
+                filter::eq(&*scope, "keep", true).unwrap(),
+            ]));
+        let result = table.read_tx(&q, &ctx, Some(&tx)).await;
+        assert!(
+            matches!(&result, Err(DbError::Validation(_))),
+            "filtered invalid pessimistic query must be a validation error: {result:?}",
+        );
+        assert!(
+            tx.locked_keys.is_empty(),
+            "filtered invalid query must not lock any row",
+        );
+    }
+
+    // A neighbouring VALID query on the same tx still scans, locks and
+    // succeeds — validation did not poison the transaction.
+    let q = query(&table, true, 2).await;
+    let result = read(&table, &q, Some(&tx)).await;
+    assert_eq!(scores(&result), vec![1, 2]);
+    assert!(
+        !tx.locked_keys.is_empty(),
+        "a valid pessimistic vector read locks its candidate rows",
+    );
 }
 
 #[tokio::test]
@@ -442,14 +540,9 @@ async fn snapshot_vector_nonfinite_batch_uses_total_order_before_topk() {
             .await
             .unwrap();
         ids.sort_unstable();
-        // Place NaN between infinity and finite candidates in RecordId order.
-        // partial_cmp treating NaN as equal can truncate away the best row.
-        let vectors = [
-            [f32::INFINITY, 0.0],
-            [f32::NAN, 0.0],
-            [1.0, 0.0],
-            [0.0, 1.0],
-        ];
+        // Two finite vectors whose L2 distance overflows stand before the
+        // finite ones in RecordId order: they tie at infinity.
+        let vectors = [[f32::MAX, 0.0], [-f32::MAX, 0.0], [1.0, 0.0], [0.0, 1.0]];
         for (position, (id, vector)) in ids.iter().zip(&vectors).enumerate() {
             table
                 .update_tx(
@@ -572,6 +665,62 @@ async fn snapshot_id_order_and_keyset_matrix() {
                     };
                     assert_eq!(actual, expected);
                 }
+            }
+        }
+    }
+}
+
+/// A pessimistic transaction answers a bare and a filtered vector search
+/// with the ordered scores a snapshot transaction answers: the mutation of
+/// the transaction, and only it, moves the rows between two hand-counted
+/// orderings. Similarities to the query vector `[1, 0]` under cosine fix
+/// the order: 1.0, 0.8, 0.6, 0.0, -1.0.
+#[tokio::test]
+async fn snapshot_vector_pessimistic_parity_of_ordered_scores() {
+    for isolation in [IsolationLevel::Snapshot, IsolationLevel::Pessimistic] {
+        for residual in [false, true] {
+            for mutation in ["insert", "update", "delete"] {
+                let (repo, table, ids) = fixture("cosine").await;
+                let (mut tx, _guard) = repo.begin_tx(isolation).await.unwrap();
+                match mutation {
+                    "insert" => {
+                        table
+                            .insert_tx(&row(&table, 9, &[0.6, 0.8], true).await, Some(&mut tx))
+                            .await
+                            .unwrap();
+                    }
+                    "update" => {
+                        assert!(table
+                            .update_tx(
+                                ids[1],
+                                &row(&table, 8, &[0.6, 0.8], false).await,
+                                Some(&mut tx),
+                            )
+                            .await
+                            .unwrap());
+                    }
+                    "delete" => {
+                        assert!(table.delete_tx(ids[1], Some(&mut tx)).await.unwrap());
+                    }
+                    _ => unreachable!(),
+                }
+                let expected: Vec<i64> = match (mutation, residual) {
+                    ("insert", false) => vec![0, 1, 9],
+                    ("insert", true) => vec![1, 9, 2],
+                    ("update", false) => vec![0, 8, 2],
+                    ("update", true) => vec![2, 3],
+                    ("delete", false) => vec![0, 2, 3],
+                    ("delete", true) => vec![2, 3],
+                    _ => unreachable!(),
+                };
+                let q = query(&table, residual, 3).await;
+                let result = read(&table, &q, Some(&tx)).await;
+                assert_eq!(
+                    scores(&result),
+                    expected,
+                    "{isolation:?} {mutation} residual={residual}: {:?}",
+                    result.records
+                );
             }
         }
     }

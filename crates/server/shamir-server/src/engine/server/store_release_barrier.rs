@@ -27,6 +27,9 @@ const VERSION_MARKER: &str = "version";
 const MAX_DEPTH: usize = 4;
 const POLL_START: Duration = Duration::from_millis(1);
 const POLL_MAX: Duration = Duration::from_millis(25);
+/// Release budget of the offline commands: no shutdown deadline applies to
+/// them, and giving up early throws the whole import away (#2653).
+const OFFLINE_RELEASE_BUDGET: Duration = Duration::from_secs(300);
 
 /// A discovered store root: the name to REPORT plus the directory to PROBE.
 ///
@@ -523,6 +526,12 @@ async fn wait_at_re_probe_gate() {
 #[cfg(all(test, unix))]
 pub(crate) fn open_lock_is_discovery_gap(dir: &Path) -> bool {
     matches!(open_lock(dir), Err(LockState::DiscoveryGap))
+}
+
+/// [`wait_stores_released`] for an offline command. Closing a store can stall
+/// the runtime thread for longer than the server's shutdown bound.
+pub(crate) async fn wait_offline_stores_released(root: &Path) -> Result<(), Vec<PathBuf>> {
+    wait_stores_released(root, OFFLINE_RELEASE_BUDGET).await
 }
 
 /// Fail-closed wrapper for the callers that must not publish while the lock

@@ -88,6 +88,307 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   memory and after a restart. The cleanup now never removes the newest
   version the log actually holds for the row.
 
+### Added
+- Optional top-level server-config key `backup_allowed_roots`: an allowlist
+  of existing absolute root directories that operator-started online backup
+  destinations must resolve under (fail closed: an empty list denies every
+  manual backup, a destination outside every root is refused before any
+  write). Nothing changes without the key — absent `backup_allowed_roots`
+  keeps the previous manual-destination behaviour exactly; scheduled runs
+  from the `backup` block are unaffected (#2630).
+
+### Fixed
+- Age-based background vacuum (`max_age_secs`) no longer leaves interior
+  gaps in a row's kept history: it reclaims only a contiguous oldest
+  prefix of each row's versions, stopping at the first version that any
+  retention cap or MVCC invariant keeps, and may keep more than the caps
+  strictly require rather than open a gap. Previously each version was
+  dropped independently by its own successor's commit time, which could
+  remove a version between two retained ones and make an `AS OF` read at
+  a kept moment return a wrong row. Because a hole also hid a version's
+  true replacement from the explicit `PurgeHistory` scan, the fix also
+  stops the purge from over-removing the predecessor of an already-dropped
+  version. Count-only retention behaviour is unchanged (#2652).
+- The offline logical import no longer throws away a finished load with
+  `staged stores still locked` when closing its stores takes longer than
+  10 seconds, as it can on a slow or busy disk.
+
+- Subscription pushes waiting to be written now count in the reply byte
+  budget, under the same per-session share as replies. Before, the queued
+  frames of a connection were limited only by their number (#2638).
+
+- Pull replication page encoding now reserves the exact MessagePack array
+  header for the truncated prefix length (1/3/5 bytes instead of a fixed
+  5-byte worst case) (#2625), so a single journal event that fits its real
+  header is no longer refused as an empty page, and a full page that fits
+  the budget is still returned as one whole encoding.
+- `shamir-server service install` on Windows now refuses to install, with a
+  clear error and no change to the system, when the log file would be named
+  like the server program or the configuration file, including the default
+  log name next to the configuration (#2594).
+- `shamir-server service install` on Windows no longer confuses folders that
+  differ only in capitalization or separator spelling: a data directory is
+  still refused when it really holds the program or configuration under
+  another spelling, while folders that merely look similar (a longer sibling
+  name or a deeper folder) are correctly treated as separate and stay
+  usable (#2594).
+- `SELECT count(*) WHERE indexed_field = value` no longer counts postings
+  whose row was deleted or whose stored bytes no longer decode between the
+  index lookup and the count's row read (#2616): every candidate row is read,
+  validated and rechecked against the condition, undecodable rows are skipped
+  and reported in `corrupt_records` like on every other read path, and the
+  rows actually examined (rejects included) are recorded in the row metrics
+  instead of a hardcoded zero.
+- Aborting (cancelling) a `CREATE FUNCTION`, `CREATE OR REPLACE` or function
+  rename caller mid-step no longer splits the operation (#2639): the per-name
+  DDL guards now move into the awaited catalogue-writer task, so the detached
+  writer finishes the catalogue writes, compensation, registry swap and
+  metadata moves as one unit while still holding the locks. Deterministic
+  facade tests abort the caller at each hook point (including a new rename
+  hook between the two catalogue writes), verify fail-closed reads in the
+  window plus catalogue/registry names, artifact identity and invocation
+  before and after a real restart.
+
+### Vector search during a quantization transition no longer stalls the runtime
+- Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered
+  vector searches scored the candidate rows inline on an async worker. On
+  runtimes with a single worker thread this stalled every other task until
+  the scan finished. The exact transition scoring now runs on the blocking
+  pool like the graph paths, with the same results.
+
+### Vector search after a quantization flip on small indexes
+- Fixed: a vector search on a small index (at most 256 live rows) could
+  return almost no committed rows if an SQ8 quantization fit completed
+  while the search was reading the pre-quantization buffer — the fit
+  drains that buffer after publication, so the search scored an emptied
+  set and only the transaction's own staged rows came back. The search now
+  re-checks the quantization flag after its scan and, when the flip has
+  happened, scores the live rows through the quantized route; staged rows
+  still merge on every route.
+
+### Vector index: replacements survive a restart
+- Fixed: when one transaction replaced a vector (deleted and re-added the
+  same row id), the durable delta log recorded the upsert before the
+  delete — the opposite of the order the live index applies. After a
+  restart that replayed the log, the row's replacement vector was deleted
+  and the row disappeared from vector search results. The delta log now
+  records explicit deletes first and admitted upserts last, matching the
+  live promotion order; a replay restores the replacement exactly.
+
+### Vector search during the SQ8 quantization transition
+- Fixed: the plain post-filter vector search over a quantized index
+  silently dropped rows with codes not yet transferred while a fit was
+  settling (on small indexes); the graph path additionally dropped rows
+  whose graph node was not built yet, at any `k`, and a mid-request retry
+  lost the transaction's staged vectors. Rows in the transition window are
+  now scored exactly, and staged rows merge on every route.
+
+### Server resource limits
+- Repository and process dictionary alerts now fire on the first evaluation
+  showing at least 80% of either the name or byte quota. New repository gauges
+  expose usage and limits. Rapid growth can exhaust a quota before notification.
+- The pre-auth limiter now tracks at most 8,192 subnets overall and 512 IPv6
+  /64s per /48, both live and on snapshot restore. An IPv4 /16 contains at most
+  256 /24s. New subnets exceeding either limit are rate-limited without evicting
+  active ones.
+- Omitting `argon2_concurrent_max` now allows 6 concurrent user-creation KDFs
+  instead of 64. At 128 MiB each, the old default alone could exceed the
+  shipped service's 4 GiB limit. Explicit settings are unchanged.
+
+### The first start of the server is cheaper on a slow disk
+- Fixed: a first start no longer flushes the freshly created repository identity
+  twice, persists the shared field-name dictionary once instead of per system
+  table, and leaves the roles, replication-profiles and publications catalogues
+  unopened until first access on a fresh directory. Recovery, bumps, retries
+  and the power-loss durability of identity and dictionary writes are
+  unchanged, and interrupted startups re-run the idempotent mint on next boot.
+- Added: startup logs, at info level, the start and elapsed time of each phase
+  (storage open, bootstrap, system tables, migrations and recovery, default
+  database, listeners including observability), so a slow or failed start
+  names where the time went. The lines contain no secrets.
+
+### A fresh data directory does not pay for an index migration it does not need
+- Fixed: first start now initializes the index identity version directly for
+  tables with empty metadata. Previously it entered the blocking migration
+  even when there were no indexes. Existing and interrupted migrations still
+  rebuild on open.
+
+### Unix IPC socket permissions
+- Fixed: some valid Unix socket names could fail to bind. The staging
+  directory now skips the requested endpoint.
+- Fixed: a newly bound Unix IPC socket could be visible at its public path
+  before its permissions were restricted. The socket now starts owner-only
+  in a private directory and is published only after verifying mode 0600
+  and starting to listen. Staging no longer shortens the supported path.
+
+### Function catalogue reads and compile deadlines
+- Fixed: describing a private function during rename or removal could reveal
+  runtime details. Describe now withholds those details while the name is changing.
+- Fixed: concurrent catalogue changes could expose private function details
+  or exports. Describe and export now check read and write permissions,
+  respectively, on the exact record returned by the catalogue.
+- Fixed: stored function calls and checked nested calls now use service
+  metadata only. Even after a failed or cancelled catalogue write, service
+  lookups never reload modules or source code. If metadata is unavailable,
+  calls fail closed rather than relying on stale permissions.
+- Fixed: Shamir create/check now holds one permit from callable signature
+  collection through host-side admission and Wasmtime compilation. A timed-out
+  worker keeps its permit until it exits. Waiting for a permit and waiting for
+  compilation to finish each have an independent `max_compile_time` limit.
+
+### Temporal reads answer whole or refuse
+- A historical read keeps its chosen version from the moment it is resolved
+  until the read ends: the version is pinned, so a version removed by
+  retention in between cannot be mistaken for "the row did not exist yet" —
+  the indexed keyset seek included. Below the kept history it is refused,
+  never silently incomplete.
+- A table that keeps only the current version records its history floor in
+  blocks of 1024 versions, and writes nothing extra while the floor advances
+  inside one block. After a restart the persisted block ceiling is used
+  directly as the floor: it can stand above the exact removal point, so
+  until the version count catches up an explicit `AsOf` read of a point
+  inside the last partially-used block — even one the previous run
+  answered — may be refused. `Latest` reads are unaffected.
+
+### Purged and deleted rows stay gone
+- Fixed: the `history()` documentation claimed deleted rows appear with
+  their past versions. `history()` covers live rows only; a deleted row's
+  past versions are visible only through `AsOf` reads.
+- Fixed: `asOfTimestamp` resolves to the newest version stamped not after
+  the given time, so with a server clock set back (NTP correction) changes
+  written in between, with later timestamps, can appear in the answer.
+  Documented in the OQL guide; prefer `asOfVersion`.
+- Fixed: `PurgeHistory` reported `purged: N` even when the log transfer of
+  the purge had failed, so the operator believed erased data was done.
+  It now returns an error when the transfer fails, and the purged version
+  is remembered as a durable per-table watermark so an ordinary
+  subscriber with `from_version` receives a required `Gap` frame at that
+  watermark — retried like an event frame, ending in `Closed` once
+  accepted — instead of events for rows that were deleted and purged (debug-level
+  logs for subscribe and unsubscribe). The same watermark limits
+  reclamation: writes above it remain for a later purge.
+- Fixed: a cancelled purge or replay could leave stale history-floor or
+  subscription-cutoff values that overwrote newer ones. Purges now judge
+  supersession by same-row replacement timestamps.
+- Fixed: on a storage backend that applies a transaction operation by
+  operation, a reclaimed version could land while its history-floor update
+  did not. After a restart, reads inside the lost floor were answered
+  incompletely instead of refused; the durable order now holds there too.
+- Fixed: the purge watermark could sit in a write-back buffer and be lost
+  when the server was killed, letting a restarted server replay purged
+  rows' events to subscribers. It now reaches the backing store before any
+  version is removed.
+- Fixed: cancelling an in-flight reclamation could leave the reclaimed
+  row's stale copy visible in the overlay or its record cell behind, so a
+  later sweep could resurrect a deleted row on a current read. The whole
+  removal — storage batch, timestamp index, overlay and cell cleanup —
+  now runs as one owned task that survives cancellation, and a tombstone
+  is only reclaimed once no older undrained copy of its row remains.
+- Fixed: `PurgeHistory` judged a version's age by the newest timestamp
+  anywhere in its row's history, so a clock set back could reclaim a
+  version whose own replacement was newer than the cutoff. A version is
+  now removed only when its IMMEDIATE successor among the versions the
+  log still holds proves the cutoff, and a purge removes one unbroken run
+  from the oldest version, stopping at the first version that has to stay
+  — including when a fresh historical read makes an in-flight batch come
+  back short; while the history, the
+  cutoff and the protections are unchanged, repeating the same purge
+  cannot cut deeper through the gap an earlier purge left.
+- Fixed: a subscription `Gap` frame could be dropped when the client's
+  queue was momentarily full and did not advance the stream. Gaps are now
+  required frames: retried with backpressure and delivered once, in
+  sequence.
+
+- Fixed: a low-level dropped table could be recreated without a store ID
+  and attach to the old registration's retained history. When that legacy
+  history exists, recreation now gets a fresh store identity; the old
+  physical history remains retained but is not reattached.
+
+### Memory budgets are shared, not first-come
+- Fixed: one account with 16 signed-in connections could hold the whole
+  256 MiB request-body budget, so large requests of other accounts were
+  refused. Charged request bodies now also count against the account's share
+  of the budget (1/16 of the cap): one account can no longer take the whole
+  ingress budget, and HTTPS REST requests are charged before their body is
+  read, the same as the stream transports.
+- Fixed: one session that stopped reading its replies could hold the whole
+  reply byte budget, so other sessions waited behind it. A session now gets a
+  bounded share of the reply budget (half of the cap) and a second session
+  still gets its reply in time. This is a per-session share, not a per-user
+  quota: one account spread over many sessions still holds a proportional
+  part of the budget.
+- Fixed: subscription pushes left their exact framed bytes uncharged while a
+  sink refused them, so a frame could be re-serialized and re-reserved on
+  every retry attempt. The reservation is now made once, up front, under the
+  session's reply share and counts continuously from the first enqueue
+  attempt through queue retries until the write completes or the queued
+  message is discarded; a retry keeps the same prepared frame and charge. If
+  the reservation cannot be made, the frame is dropped immediately and the
+  existing slow-consumer shutdown path runs (terminal notifications remain
+  best-effort). The queue-full retry bound is unchanged: at most 100 attempts
+  with 5 ms between attempts — 495 ms of retry sleep per frame, plus
+  executor scheduling latency. Temporary framing/encoding allocations stay
+  outside the ledger, as before.
+- Breaking: a configured `security.query_limits.max_inflight_response_bytes`
+  smaller than twice `max_result_size_bytes` is refused at boot with a
+  validation error. The old rule (at least one max-size response) let the
+  first session's reply occupy the whole budget for its lifetime; the new
+  rule keeps the other half available to competing sessions. Shipped
+  profiles (at least 4×) are unaffected, and an explicit `null` (unbounded)
+  stays accepted.
+- Fixed: a parked point read (`GetRecord`) and a cursor page fetch waited
+  without a deadline, so a stuck reader could hold them indefinitely. Both now
+  give up after a bounded wait instead of blocking the connection.
+- Fixed: when a finalized reply (a subscription acknowledgement in
+  particular) encoded larger than its upfront estimate, the difference was
+  added to the reply budget unconditionally — past the cap and past the
+  session's share. It is now charged only when both have room; a reply that
+  cannot fit is refused `server_busy`, removes this request's subscription
+  reservations (no grant is emitted for a subscription that no longer
+  exists), and stashes nothing. A batch with writes keeps its full
+  reservation from the start, so a committed write is never refused here.
+- Fixed: `$cond` filters in aggregate inputs, grouped projections and HAVING
+  could compile repeatedly. They now compile once per query. Converting
+  grouped results to numeric output slots no longer recompiles projection
+  filters.
+
+### Follower receipt: proof-commit failure now fails the repo closed
+- Fixed: when the durable proof that a failed follower batch's allocated
+  versions were never written could itself not be persisted (plain commit
+  failure, or an uncertain commit whose read-back cannot prove the
+  versions), the pipeline previously returned the ambiguous original
+  storage error while keeping the repo writable. It now parks the armed
+  guards, fences the repo's direct MVCC writes, and fails with the typed
+  `RepoRequiresReopen` error naming the repo and the proof failure — no
+  recovery runs against the unproven state; a reopen resumes cleanly.
+
+### Replication detach (confirmed/unconfirmed drop) durability
+- Fixed: the UNCONFIRMED drop no longer silently skips detachment of a
+  destination it is the last owner of: confirmed and unconfirmed drops now
+  route the detachment through the SAME serialized receipt-worker abandon
+  job. The unconfirmed form refuses ambiguous follower state (unresolved
+  parked versions, a write reservation, an outstanding receipt) with the
+  typed `replication_destination_quarantined` error and keeps the binding;
+  a healthy destination keeps its old no-detach behavior.
+- Fixed: allocations proven never written (a follower batch that fails
+  before its Prepared commit) now record durable exact per-version proof
+  (with a non-regressing version floor, so the ids are never reused), and
+  the abandonment certifies such holes only from that proof — an
+  unexplained journal hole fails the drop closed instead of being silently
+  skipped.
+
+### The history of a table tells what it no longer has
+- Fixed: `max_count` and `min_count` counted the current version, so one old
+  version fewer than asked for was kept. They count old versions only.
+- Fixed: the age of a version (`max_age_secs`, a purge older than a point) was
+  counted from the time it was written, so a value that had just been replaced
+  could go at once. It is counted from the time it was replaced.
+- Breaking: a read as of a version or a time whose history has been removed
+  answered without the rows, as if they had not existed. It is now refused with
+  `as_of_below_history_floor`, unless a snapshot holds that version. Each table
+  keeps this floor. A data directory written earlier opens with no floor: what
+  was removed before is not known, and the floor starts with the next removal.
+
 ### Long reads keep the rows updated under them
 - Fixed: a read outside a transaction that ran longer than about half a minute
   could silently leave out rows updated after it began: missing from the answer,
@@ -98,6 +399,250 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   until a restart.
 - Fixed: `shamir_gc_runs_total` and `shamir_gc_entries_deleted_total` stayed at
   zero.
+
+### A quarantined subscription can be dropped on purpose
+- Fixed: a quarantined (`resync_required`) subscription could never be
+  dropped, so its stale replica data was locked away forever in the old data
+  directory. `DROP SUBSCRIPTION` now accepts an explicit confirmation: the
+  wire field `confirm_quarantine` (default `false`), the Rust builder
+  `.confirm_quarantine()`, `{ confirmQuarantine: true }` in the TypeScript
+  and Node clients, `--confirm-quarantine` in the shell. Without the
+  confirmation the drop stays refused with
+  `replication_destination_quarantined`.
+- Breaking: Rust code that constructs `DropSubscriptionOp` as a struct
+  literal must now name the new `confirm_quarantine: false` field. The wire
+  format is unchanged for existing senders: the field is optional and
+  defaults to `false`, so an unconfirmed drop from an older client is
+  refused as before.
+- With the confirmation the drop releases every destination the
+  subscription covered (each repository becomes an ordinary one, unless
+  independently quarantined by another subscription). Its data stays on
+  disk and reads as ordinary data, but nothing proves it current: verify
+  it against the source before promoting it. The follower's seed
+  provenance (receipt, bookmark) is detached, so the repository cannot
+  `Resume` again. The replacement seed is still installed into a NEW
+  follower data directory.
+- Documented: publications do not filter what a leader serves (a pull needs
+  only the `replicator` role and read rights on the repository), and
+  deleting a publication stops no replica at once.
+- Documented: `leader_epoch` is always `1` from a production leader; the
+  lineage/history-epoch identity fence is what stops a stale source. The
+  replication lag metric is the value observed at the last successful pull
+  and does not grow during an outage; the stream state is covered by the
+  `ShamirReplicationStreamDown` alert and
+  `shamir_replication_lag_versions`.
+- Documented: a follower without a seed cannot take tables whose `unique`
+  or foreign-key rules need an index; the seed export refuses foreign-key
+  (and `references`) rules outright and excludes the indexes such rules
+  need; the leader tracks a nominal 1024 live-replica slots per repository
+  (600 s each, concurrent starts may overshoot)
+  with no per-account quota.
+- Fixed: a confirmed DROP finishes outstanding apply before detaching.
+  Unconfirmed DROP refuses even when only a pending quarantine claim
+  survives a lost catalogue row.
+- Fixed: when SEVERAL subscriptions bind the same repository, dropping one
+  of them removes only its own binding: no detach, no receipt release. While
+  a remaining binding's interrupted apply leaves an unresolved reservation,
+  ordinary writes of the repository stay blocked and its unconfirmed DROP is
+  refused. The LAST confirmed DROP finishes the interrupted receipt first —
+  applied versions and a verified journal suffix survive, allocations proven
+  never written settle as aborted — then retires the repository's seed
+  provenance, and ordinary writes work again.
+- Changed: a leader now distinguishes missing identity-fence support
+  (`unsupported_operation`) from a quarantined source (`resync_required`
+  or, at the final Pull check, `replication_destination_quarantined`).
+  Diagnostics can tell the three refusals apart.
+
+### Replication: a schema mismatch on a follower no longer quarantines it
+- Fixed: a change for a table that the follower lacks, has indexed or keeps no
+  versions of put the whole subscription into quarantine (`resync_required`,
+  reads refused, new seed needed), with "journal gap" as the reason. The
+  subscription now stops in the state `schema_refused`; reads go on, the status
+  names the table and the index, and `Resume` continues after the repair.
+- Breaking: `CREATE INDEX` on a repository that is the destination of a
+  subscription is refused (`replication_destination_bound`).
+- Fixed: the guide told to `DROP` a quarantined subscription, which the server
+  refuses; it now describes the recovery that works.
+
+### Replication: a read failure is not a journal gap
+- Fixed: a follower could mark its subscription `resync_required` and refuse
+  reads, although the leader's journal was intact: after a large transaction, or
+  after one failed read of the journal on the leader. The leader now answers
+  with an error, the follower retries, and it stops only at a gap the leader
+  confirms.
+- Fixed: a page of changes is now measured as sent, so it fits one reply; after a
+  failed pull the follower asks for fewer events.
+- Fixed: `changes_since` answers a failed journal read with an error instead of
+  `gap_at`.
+- Limit: one transaction whose journal event is larger than a reply (16 MiB)
+  still cannot be replicated; the subscription says so in its status
+  (`KNOWN_LIMITATIONS.md`, section 5).
+
+### Reads through indexes check the row
+- Fixed: `min` and `max` over a sorted index could fail with "not found" or
+  answer the new value of a row changed at that moment.
+- Fixed: a functional or full-text search without other conditions could return
+  a row that no longer matched it.
+- Fixed: a covering index could return outdated or deleted rows, above all after
+  a restart. Such reads now fetch the row when its version is not known.
+- Fixed: in a `pessimistic` transaction, vector, full-text and functional search
+  did not see the transaction's own inserts, changes and deletions. It now
+  answers as in a `snapshot` transaction, by scanning the table.
+- Fixed: `count(*)` answered by an equality index counted its entries, so a
+  row deleted at that moment still raised the count, and a count of zero could
+  stay above zero. Each counted row is now read and checked against the
+  condition; a count through the index stays a count through the index.
+
+### Multi-line text in `like`, and waiting for one's own write
+- Fixed: `%` and `_` of `like` and `ilike` did not match a line break, so rows
+  with multi-line text were silently missing from reads and left out of updates
+  and deletes. They now match it, as in SQL. A condition under `not` matches
+  correspondingly fewer rows. `regex` is unchanged.
+- Fixed: `WaitForVisibility` was refused to a user who has rights on a table but
+  not `r` on its repository. It now needs `r` on the repository, or `r` or `w`
+  on one of its tables.
+
+### Vector indexes and rows they cannot take
+- Fixed: one row with an empty list, a list of another length or a number
+  outside `f32` could leave the vector index failed after a restart, with every
+  similarity query refused. Rows already stored this way are now left out of
+  the index, counted in the log, and the index opens.
+- Breaking: an insert, or an update of the indexed field, with a value that is
+  not a list of exactly `vector_dim` finite numbers is refused. A row without
+  the field, or with null, is accepted as before.
+- Fixed: every update of a row indexed its unchanged vector again.
+- Fixed: with `sq8`, a very large coordinate could make searches return
+  arbitrary rows. Such an index now stays on `f32`.
+- Fixed: `f32` compaction of production indexes now fires when the deleted
+  ratio reaches the threshold and either the minimum live rows or the minimum
+  tombstones are present — the old live-count veto let deletion churn pile up
+  in the graph and in memory indefinitely.
+- Fixed: the commit-path trigger runs compaction and the background snapshot
+  under one shared reservation, so a racing trigger can no longer silently
+  drop the post-compaction snapshot. The reservation is not a success
+  guarantee: a snapshot that fails is left to the ordinary snapshot path.
+- Fixed: indexes configured for `sq8` quantization are skipped by the
+  background compaction trigger. The quantizer refits from the source while
+  the live set is scanned into the compaction target, and that fitting race
+  could lose vectors; such indexes keep their tombstones until a safe
+  compaction path exists.
+- Fixed: a filtered vector search over an `sq8` index missed rows whose
+  quantized code was missing; such rows now fall back to their `f32` vector.
+- Fixed: while an `sq8` index is still completing its fit (rows are being
+  migrated to quantized codes), a filtered search answered from the
+  partially built quantized graph and could miss rows that had no code or
+  no graph entry yet. During that window co-filter scores the allowed rows
+  directly instead of walking the incomplete graph.
+
+### `update` and `delete` by condition are bounded
+- Fixed: one `update` or `delete` over a large table loaded every matching row
+  into server memory before any size limit applied.
+- Breaking: a statement whose matching rows (with the child rows of foreign-key
+  actions and the rows already staged) exceed `max_tx_bytes`, or 64 MiB, is now
+  refused with `tx_too_large`, also a `delete` that used to succeed. Split it by
+  a narrower condition.
+- Fixed: the scan of such a statement now stops at the execution deadline and
+  on cancellation.
+
+### Memory of requests is bounded
+- Breaking: a request holding more than 2,097,152 values (every number, string,
+  key, list and map counts as one) is refused with a validation error before it
+  is decoded. Split a larger bulk insert into several requests.
+- Fixed: the memory of request bodies had no server-wide bound. Bodies above
+  64 KiB now share 256 MiB; a request that gets no room within 30 s, or whose
+  body does not arrive within 30 s after it got room, loses its connection.
+  Over WebSocket the message is received before it is counted.
+- Bodies above 1 MiB are decoded without holding up other work of the same
+  runtime thread.
+
+### Limits of subscriptions, cursors and patterns
+- Breaking: one subscription may name at most 64 sources and take at most
+  256 KiB encoded; the query of a cursor at most 256 KiB. Larger ones are
+  refused with `validation`. Before, the server kept them without a limit.
+- Breaking: a cursor now ends 10 minutes after it was opened, however often it
+  is fetched (`cursor_expired`); `security.cursors.max_lifetime_secs` sets it.
+- Breaking: one request may use at most 64 different `regex`/`like`/`ilike`
+  patterns of 128 KiB in total; equal ones count once.
+
+### Full-text search: punctuation and long queries
+- Breaking: `stemmed_*` indexes now cut words at punctuation, not only at
+  spaces, so `cats,` is found by `cat` and `the,` is a stop word. Existing
+  `stemmed_*` indexes must be dropped and created again: their old entries are
+  not converted, and nothing marks an old index as such.
+- Breaking: a full-text query may hold at most 1024 different words; more is a
+  `validation` error.
+- Fixed: a word repeated in a query was read from the index once per repeat.
+  A ranked search now holds one word's entries at a time.
+- Fixed: the BM25 inverse document frequency could go below zero when a stale
+  document counter disagreed with the postings, making a term lower a
+  document's score. It is clamped at zero now.
+- Breaking: The `unicode` tokenizer now retains an attached U+0301 instead of
+  splitting a word there. Drop and recreate affected `unicode` indexes.
+- Fixed: a vector search with a query of the wrong length or containing NaN
+  or infinite coordinates now fails with a clear validation error instead of
+  returning arbitrary or empty results.
+  Pessimistic reads validate before locking candidate rows.
+- Fixed: vector search results are ordered by a total order over distances,
+  so NaN or equal distances can no longer break the ranking.
+
+### Catalogue and access rules
+- Fixed: a disk repository whose store or journal directory was gone was created
+  empty at start and served as if it held no rows. It now stays closed, with the
+  reason in the log, and the others open. `doctor --apply --accept-loss` accepts
+  the loss. Repositories created earlier open as before.
+- Breaking: `List Indexes` answers `unknown_table` for a table closed to the
+  caller, as for a missing one (it answered `access_denied`).
+- Fixed: beginning a transaction told of a repository's quarantine to a caller
+  without rights on the repository.
+- Breaking: a user who owns objects is not dropped until they are handed over.
+
+### Function calls under load
+- Fixed: when too many functions ran at once, further calls failed with an
+  instantiation error and writes to tables with a WASM validator were refused as
+  if the validator were broken. A call now waits for a free place within its own
+  deadline, and a refusal carries the code `server_busy`, which may be retried.
+- Breaking: at most 64 root calls, 32 nested calls and 32 validators run at
+  once per engine, and all their instances share 2 GiB of memory. A nested call
+  that finds no free place is refused at once.
+- Breaking: the per-batch scratchpad written by a function is bounded (16384
+  keys, 64 MiB, 1 MiB per value), and every value a function hands to the server,
+  including its result, is limited to 1,000,000 elements and 256 levels.
+- The stack on which a function's database operations run is 4 MiB (was 2 MiB).
+
+### Service installation
+- Breaking: `service install` refuses when the program, the configuration or a
+  folder above them can be changed by someone who is not an administrator. It
+  names each path and the reason. The configuration file must exist.
+- Breaking: the Windows service runs as `NT SERVICE\shamir-server`, not as
+  `LocalSystem`. `data_dir` (and `logging.file`, if set) must be absolute; other
+  folders the server writes to need a grant for that account. Reinstall an
+  existing service to move it.
+- Fixed: `--user` was silently ignored on macOS, BSD and Windows. It now takes
+  effect on macOS and FreeBSD and is refused where it cannot.
+- Fixed: paths with special characters are escaped in the unit, plist and rc
+  script.
+- Breaking: the Windows service no longer accepts `--bootstrap-password` on its
+  command line.
+
+### Release and CI
+- Fixed: on a platform without its file the Node binding asked for packages the
+  project does not publish. It now loads only its own files and names the
+  unsupported platform in the error.
+- Advisories of the npm lock files are checked (production dependencies block),
+  and `cargo audit` / `cargo deny` also read the lock files of `tools/`.
+- A release is made only in the project repository, never replaces an existing
+  one, and is a pre-release only when the tag has a suffix.
+- The systemd units narrow the privileges of the service further.
+- Breaking: the container image runs as UID 10001 instead of 1000. Change the
+  owner of a mounted data directory before starting the new image.
+- Fixed: a release by tag would have stopped: the check for the version heading
+  of this file could not match, and the release expected signature files that
+  the signing tool does not write. A release carries a `.bundle` per archive, as
+  `deploy/VERIFY.md` describes.
+- A release build restores no shared CI cache.
+- Fixed: the release notes preamble said that there is no online backup.
+- The performance runner guide names the settings that protect a self-hosted
+  runner of a public repository.
 
 ### Search indexes rebuilt at open see the rows
 - Fixed: a vector index without a usable snapshot (never written yet, damaged,
@@ -259,6 +804,13 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   any more, `CancelOutcome` and `SessionAuthError.code` are literal unions, and
   casts written for the old loose types may no longer compile.
 
+### A failed write no longer costs the row's committed value
+- Fixed: when a single write, a batched write or a delete failed inside the
+  storage log, the background cleanup of old versions took the failed
+  version as the newest and destroyed the row's last committed value, in
+  memory and after a restart. The cleanup now never removes the newest
+  version the log actually holds for the row.
+
 ### Long reads and the runtime
 - Fixed: `DISTINCT`, `HAVING`, the ordering of `GROUP BY` keys and the sort of a
   history read held a runtime thread over many rows. They now yield or run on
@@ -325,7 +877,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   repository before it answered. They are now stored once per background pass.
 - Fixed: a batch reserved its whole `max_result_size` out of the shared byte
   budget before it ran, so a few dozen batches shut out all others. A batch that
-  only reads, or only writes, now starts small and grows with its result. A read
+  only reads now starts small and grows with its result; a batch with any write
+  — including one nested in `for_each` — keeps its full reservation from the
+  start, so a committed write is never failed for the budget. A read
   whose result does not fit in the budget is answered `server_busy` at once.
 - Fixed: every idle repository woke 20 times a second; it now backs off to once
   in 10 seconds.

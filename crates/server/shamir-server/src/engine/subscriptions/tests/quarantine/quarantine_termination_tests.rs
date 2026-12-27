@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -120,10 +120,20 @@ async fn journal_drain_read_fails_closed_after_quarantine_flip() {
 struct Sink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for Sink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        self.0
-            .try_send(decode_push(&frame).unwrap())
-            .map_err(|_| PushRejected)
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = decode_push(&frame).unwrap();
+        let tx = &self.0;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            match tx.try_send(envelope) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 

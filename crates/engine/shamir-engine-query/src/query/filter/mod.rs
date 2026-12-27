@@ -22,15 +22,17 @@ pub(crate) use evaluation::semantics::numeric_cmp;
 
 // Re-export DTOs from the shared types crate.
 pub use compile::compile_filter_with_context;
-pub(crate) use compile::try_compile_filter_with_context;
 pub use compile::{compile_filter, try_compile_filter};
+#[cfg(any(test, feature = "test-util"))]
+pub use compile::{cond_compiles, reset_cond_compile_counter};
 pub use cond_cache::{cond_cache_get, prescan_cond_cache, CondCache};
 pub use eval_context::FilterContext;
 pub use field_path_cache::{prescan_field_path_cache, FieldPathCache};
 pub use filter_node::{CompareOp, FilterNode};
 pub use index_range::predicate_to_index_range;
 pub use pattern_guard::{
-    check_filter_patterns, check_filter_value_patterns, check_select_expr_patterns,
+    check_filter_patterns, check_filter_patterns_within, check_filter_value_patterns,
+    check_select_expr_patterns, PatternBudget, MAX_FILTER_PATTERNS, MAX_FILTER_PATTERNS_BYTES,
     MAX_FILTER_PATTERN_LENGTH,
 };
 pub use query_ref_cache::{prescan_query_ref_cache, QueryRefCache};
