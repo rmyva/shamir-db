@@ -181,6 +181,21 @@ class TargetTests(unittest.TestCase):
             self.assertEqual(named, list(ncc.TARGETS))
         self.assertFalse([t for t in ncc.TARGETS if t == "all" or "wasm" in t])
 
+    def test_entry_hidden_by_the_host_is_not_stale(self):
+        # What a Windows host answers for the shipped platforms, while
+        # ``--target all`` still shows the dependent.
+        hidden = FakeRunner(dict(allowed_state(), **{"pkg-config": absent("pkg-config")}))
+        everywhere = FakeRunner(allowed_state())
+
+        def runner(cmd, **kwargs):
+            fake = everywhere if cmd[cmd.index("--target") + 1] == "all" else hidden
+            return fake(cmd, **kwargs)
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ncc.main([], runner=runner)
+        self.assertEqual((code, err.getvalue()), (0, ""))
+
     def test_crate_needed_only_by_another_platform_is_absent(self):
         # cargo exits 0 with "nothing to print" when the lockfile has the
         # crate but none of the named platforms builds it.

@@ -32,7 +32,7 @@ stale entry both fail.
 | --- | --- |
 | `cc` | `aws-lc-sys`, `cmake`, `blake3`, `generator`, `wasmtime`, `wasmtime-internal-fiber` |
 | `cmake` | `aws-lc-sys` |
-| `pkg-config` | none |
+| `pkg-config` | `aws-lc-sys` |
 | `bindgen` | `libproc` |
 
 Platforms asked about: `x86_64` and `aarch64` Linux (gnu), `x86_64` Windows
@@ -40,6 +40,10 @@ Platforms asked about: `x86_64` and `aarch64` Linux (gnu), `x86_64` Windows
 platform is added to `TARGETS` in the gate before its first release. Crates
 needed only elsewhere do not count: `quinn-proto` (QUIC) needs `ring` for
 `wasm32` alone, and no product build has that target.
+
+Cargo resolves some target-specific build dependencies for the machine it runs
+on: `aws-lc-sys` depends on `pkg-config` on Linux and not on Windows. So the
+gate calls an entry stale only when no platform at all shows it.
 
 The graph is an inventory over every feature and supported platform, not a statement
 of what one product build compiles. Entries that appear in it without
