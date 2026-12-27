@@ -69,7 +69,7 @@ impl Drop for ShareLease {
         // The lease owns exactly `bytes` of the entry, so no underflow.
         *entry -= self.bytes;
         if *entry == 0 {
-            entry.remove_entry();
+            let _ = entry.remove_entry();
         }
     }
 }

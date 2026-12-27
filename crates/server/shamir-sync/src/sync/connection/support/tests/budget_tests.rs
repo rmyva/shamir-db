@@ -260,7 +260,7 @@ async fn two_sessions_share_the_budget_and_pushes_arrive_contiguous() {
     let f = push_wire(&push).len() + 4;
     // The cap derives from the exact framing: share 2f = two frames each.
     let budget = ByteBudget::new(Some(4 * f));
-    let (server_a, mut client_a) = io_duplex(8);
+    let (server_a, client_a) = io_duplex(8);
     let (_reader_a, mut writer_a_half) = TcpFramer::new(server_a).split();
     let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(4);
     let sink_a = MpscPushSink::new(tx_a.clone(), budget.clone(), [0x4Au8; 32]);
