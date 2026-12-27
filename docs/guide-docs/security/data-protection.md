@@ -172,7 +172,12 @@ Wire shape and semantics live in
   version itself was written, and only an age strictly beyond the cap
   reclaims), `max_count` (cap on old versions — the current version is not
   counted), `min_count` (always-keep floor over old versions). The floor
-  overrides `max_age`.
+  overrides `max_age`. A version is reclaimed only when the applicable
+  caps BOTH agree (count and age), and age-based background vacuum
+  reclaims only a contiguous oldest prefix of each row's versions: it
+  stops at the first version any cap or MVCC invariant keeps and would
+  rather keep more than the caps strictly require than open an interior
+  gap in a row's history (#2652).
 
 #### `PurgeHistory` — imperative one-shot history purge by *time*
 
@@ -312,8 +317,12 @@ Compose the primitives:
 
 For **time-based retention** (e.g. "drop all data older than 90 days"),
 `SetRetention` is the right tool: set `max_age_secs: 86400 * 90` once and
-the server removes over-age versions in the background. Add a periodic
-`PurgeHistory` to cover versions that were waiting when the server stopped.
+the server removes over-age versions in the background. The removal is
+oldest first and stops at the first version that is still retained: it
+may keep more than the caps strictly require rather than open a gap in a
+row's kept history (#2652). Add a periodic
+`PurgeHistory` to cover versions that were waiting when the server
+stopped.
 
 ### 2.3 Latency: "purge issued" → "physically gone from disk"
 

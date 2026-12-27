@@ -301,3 +301,242 @@ async fn delete_versioned_currentonly_reclaims_old() {
     let result = mvcc.get_current(RecordKey::from(key)).await.unwrap();
     assert!(result.is_none(), "deleted key must return None");
 }
+
+// ================================================================
+// #2652 — age-enabled vacuum drops only a contiguous oldest prefix.
+// ================================================================
+//
+// Commit times are not monotone in version order (versions commit out of
+// order), so an independent per-version age decision — drop by the
+// version's OWN successor time — can remove a version BETWEEN two retained
+// ones. Exact purge counts and pinned AS OF reads at kept moments pin the
+// retention set: on the unfixed code the interior hole surfaces as an
+// over-purge (the explicit purge proves a hole's predecessor with a
+// too-old replacement ts) and as a wrong row or wrong absence.
+
+/// Monotonic commit times, strict age threshold: a version whose successor
+/// was replaced exactly at the cutoff stays; one write later (one past) it
+/// goes.
+#[tokio::test]
+async fn age_vacuum_monotonic_strict_threshold() {
+    let mvcc = make_mvcc_with_gate(make_gate());
+    mvcc.set_retention(Retention {
+        max_age_secs: Some(60),
+        max_count: None,
+        min_count: None,
+    })
+    .unwrap();
+
+    let key = Bytes::from("prefix_age_mono");
+    let mut v = Vec::new();
+    for (t, i) in [(1_000u64, 1u8), (1_001, 2), (1_002, 3), (1_003, 4)] {
+        mvcc.set_test_now(t);
+        mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+        v.push(mvcc.version_of(&key));
+    }
+    // The seed writes vacuum eagerly at cutoff 0 (nothing over age yet):
+    // the empty-removal edge leaves all four entries in place.
+    assert_eq!(count_history_entries(&mvcc).await, 4);
+
+    // cutoff = 1_003: v1, v2 go (successors 1_001, 1_002); v3's successor
+    // was replaced EXACTLY at the cutoff — strict threshold keeps it, and
+    // the prefix run stops there: v4 stays too.
+    mvcc.set_test_now(61_003);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v5"))
+        .await
+        .unwrap();
+    assert_eq!(count_history_entries(&mvcc).await, 3);
+    assert_eq!(
+        mvcc.get_at(&key, v[2]).await.unwrap(),
+        Some(Bytes::from("v3"))
+    );
+    assert_eq!(mvcc.get_at(&key, v[1]).await.unwrap(), None);
+    assert_eq!(mvcc.get_at(&key, v[0]).await.unwrap(), None);
+
+    // One past the threshold (cutoff = 1_004): v3 goes; v4's successor is
+    // young (ts 61_003) — the run stops, the prefix stays whole.
+    mvcc.set_test_now(61_004);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v6"))
+        .await
+        .unwrap();
+    assert_eq!(count_history_entries(&mvcc).await, 3);
+    assert_eq!(
+        mvcc.get_at(&key, v[3]).await.unwrap(),
+        Some(Bytes::from("v4"))
+    );
+    assert_eq!(mvcc.get_at(&key, v[2]).await.unwrap(), None);
+}
+
+/// THE #2652 reproducer: non-monotone successor commit times. v2 was
+/// replaced by a version committed BEFORE v1's replacement, so v1 is young
+/// and v2 old by the successor-time rule. The fixed vacuum keeps the
+/// whole run; the explicit purge that follows proves it — on the unfixed
+/// code v2 is gone, so the purge discharges v1 against v3's too-old
+/// ts (2_000) and wrongly removes it too.
+#[tokio::test]
+async fn age_vacuum_no_interior_hole_with_nonmonotone_commit_times() {
+    let mvcc = make_mvcc_with_gate(make_gate());
+    mvcc.set_retention(Retention {
+        max_age_secs: Some(60),
+        max_count: None,
+        min_count: None,
+    })
+    .unwrap();
+
+    let key = Bytes::from("prefix_age_hole");
+    // Successor commit times: v1's successor (v2) committed at 5_000,
+    // v2's successor (v3) at 2_000, v3's successor (v4) at 6_000.
+    for (t, val) in [
+        (1_000u64, "v1"),
+        (5_000, "v2"),
+        (2_000, "v3"),
+        (6_000, "v4"),
+    ] {
+        mvcc.set_test_now(t);
+        mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from(val))
+            .await
+            .unwrap();
+    }
+    let v1 = mvcc.version_of(&key) - 3;
+    let v2 = v1 + 1;
+    let v3 = v1 + 2;
+
+    // cutoff = 4_000: v1's successor ts 5_000 is young -> keep; the prefix
+    // run stops there and v2 (successor ts 2_000, "old" by its own
+    // successor) must NOT be dropped under the kept v1.
+    mvcc.set_test_now(64_000);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v5"))
+        .await
+        .unwrap();
+
+    // The explicit purge at the same cutoff must refuse to remove
+    // anything: v1's true successor v2 is still present and young.
+    // Before the fix this over-purges v1 through the hole.
+    assert_eq!(mvcc.purge_below_ts(4_000).await.unwrap(), 0);
+    assert_eq!(count_history_entries(&mvcc).await, 5);
+
+    // Exact reads at the kept moments; pinning AS OF v2 must succeed
+    // outright (stronger than the permitted floor refusal).
+    assert_eq!(
+        mvcc.get_at(&key, v1).await.unwrap(),
+        Some(Bytes::from("v1"))
+    );
+    let _pin = mvcc.pin_as_of(v2).await.unwrap();
+    assert_eq!(
+        mvcc.get_at(&key, v2).await.unwrap(),
+        Some(Bytes::from("v2")),
+        "AS OF v2 must return v2, not fall through to v1"
+    );
+    assert_eq!(
+        mvcc.get_at(&key, v3).await.unwrap(),
+        Some(Bytes::from("v3"))
+    );
+}
+
+/// Combined `max_count` + `max_age`: both caps must allow a drop. Versions
+/// beyond the count window go together with the older prefix; a version
+/// over age but inside the count window still stops the run.
+#[tokio::test]
+async fn age_vacuum_with_max_count_requires_both_caps() {
+    let mvcc = make_mvcc_with_gate(make_gate());
+    mvcc.set_retention(Retention {
+        max_age_secs: Some(60),
+        max_count: Some(2),
+        min_count: None,
+    })
+    .unwrap();
+
+    let key = Bytes::from("prefix_age_count");
+    let mut v = Vec::new();
+    for (t, i) in [
+        (1_000u64, 1u8),
+        (1_001, 2),
+        (1_002, 3),
+        (1_003, 4),
+        (1_004, 5),
+    ] {
+        mvcc.set_test_now(t);
+        mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from(format!("v{i}")))
+            .await
+            .unwrap();
+        v.push(mvcc.version_of(&key));
+    }
+
+    // cutoff = 1_005: v1..v3 are over age AND beyond the count window
+    // (newest two old versions kept) — one contiguous prefix. v4 is
+    // strictly over age too (successor v5 committed at 1_004 < 1_005) but
+    // within the count window: the count cap protects it and stops the run.
+    mvcc.set_test_now(61_005);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v6"))
+        .await
+        .unwrap();
+    assert_eq!(count_history_entries(&mvcc).await, 3);
+    assert_eq!(
+        mvcc.get_at(&key, v[3]).await.unwrap(),
+        Some(Bytes::from("v4"))
+    );
+    assert_eq!(mvcc.get_at(&key, v[2]).await.unwrap(), None);
+    assert_eq!(mvcc.get_at(&key, v[0]).await.unwrap(), None);
+}
+
+/// Middle tombstone: the deletion marker sits between retained versions.
+/// With non-monotone times the unfixed code drops the tombstone (successor
+/// ts 2_000) UNDER the kept v1 and then over-purges v1 through the hole;
+/// the fixed code keeps the run intact, so a pre-deletion read returns the
+/// old row and the deleted moment returns absence — never a resurrection.
+#[tokio::test]
+async fn age_vacuum_middle_tombstone_as_of_reads_exact() {
+    let mvcc = make_mvcc_with_gate(make_gate());
+    mvcc.set_retention(Retention {
+        max_age_secs: Some(60),
+        max_count: None,
+        min_count: None,
+    })
+    .unwrap();
+
+    let key = Bytes::from("prefix_age_tomb");
+    mvcc.set_test_now(1_000);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v1"))
+        .await
+        .unwrap();
+    let v1 = mvcc.version_of(&key);
+    // Tombstone committed late; the next version commits EARLIER, so the
+    // tombstone's successor time (2_000) is "older" than v1's (5_000).
+    mvcc.set_test_now(5_000);
+    mvcc.delete_versioned(RecordKey::from(key.clone()))
+        .await
+        .unwrap();
+    let tomb = mvcc.version_of(&key);
+    mvcc.set_test_now(2_000);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v3"))
+        .await
+        .unwrap();
+    mvcc.set_test_now(6_000);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v4"))
+        .await
+        .unwrap();
+
+    // cutoff = 4_000: v1's successor (the tombstone) ts 5_000 is young ->
+    // keep, the prefix run stops there, tombstone included.
+    mvcc.set_test_now(64_000);
+    mvcc.set_versioned(RecordKey::from(key.clone()), Bytes::from("v5"))
+        .await
+        .unwrap();
+
+    // The purge at the same cutoff must remove nothing: on the unfixed
+    // code the hole lets it discharge v1 against v3's ts 2_000.
+    assert_eq!(mvcc.purge_below_ts(4_000).await.unwrap(), 0);
+    assert_eq!(count_history_entries(&mvcc).await, 5);
+
+    assert_eq!(
+        mvcc.get_at(&key, v1).await.unwrap(),
+        Some(Bytes::from("v1"))
+    );
+    assert_eq!(
+        mvcc.get_at(&key, tomb).await.unwrap(),
+        None,
+        "the deleted moment must return absence, not a resurrected row"
+    );
+}

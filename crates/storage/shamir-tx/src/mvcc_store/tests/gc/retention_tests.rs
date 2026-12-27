@@ -902,9 +902,14 @@ async fn unknown_ts_not_reclaimed_by_age() {
         .await
         .unwrap();
 
-    // Kept: v4 (current), v3 (just replaced), v1 (unknown age). v2 goes.
+    // All four stay: the oldest has an unknown age, and cleanup by age takes
+    // only an oldest run of versions (#2652).
     let hist = count_history_entries(&mvcc).await;
-    assert_eq!(hist, 3);
+    assert_eq!(hist, 4);
+    assert!(
+        mvcc.get_at(&key, v2).await.unwrap().is_some(),
+        "v2 stays behind the kept v1"
+    );
     // v1 is still reachable (its version entry survived).
     assert!(
         mvcc.get_at(&key, v1).await.unwrap().is_some(),
