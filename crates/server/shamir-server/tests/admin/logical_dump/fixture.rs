@@ -62,6 +62,11 @@ pub const DB_NAME: &str = "app";
 /// 1 GiB build at the edge of its budget on a slow runner.
 const STREAM_ROWS_PER_INSERT: usize = 25;
 
+/// Inserts between two flushes of the streaming builder. A flush after every
+/// insert was 80% of the build time; 16 still keeps the buffered part far
+/// below the dataset.
+const STREAM_INSERTS_PER_FLUSH: usize = 16;
+
 /// Fixed seed of the streaming dataset's deterministic generator.
 pub const STREAM_SEED: u64 = 0x5EED_D00D_C0FF_EE01;
 
@@ -441,6 +446,7 @@ pub async fn build_streaming_fixture_scaled(
         scope_of(&home, DB_NAME, "bulk", &["id", "seed", "pad", "tag"]).await;
     let (large_resolver, large_scope) = scope_of(&home, DB_NAME, "bulk", &["id", "blob"]).await;
     let mut rng = Rng::new(STREAM_SEED);
+    let mut inserts = 0;
     for start in (0..small_records).step_by(STREAM_ROWS_PER_INSERT) {
         let mut insert = write::Insert::with_repo("bulk", "many");
         for i in start..small_records.min(start + STREAM_ROWS_PER_INSERT) {
@@ -457,9 +463,7 @@ pub async fn build_streaming_fixture_scaled(
             format!("put_many_{start:06}"),
             insert.build(many_resolver.as_ref()).expect("rows lower"),
         );
-        home.execute(DB_NAME, &batch.build()).await.unwrap();
-        // Keep the buffer from accumulating the dataset in memory.
-        home.flush_all_waiting().await.unwrap();
+        execute_insert(&home, &batch, &mut inserts).await;
     }
     for start in (0..large_records).step_by(STREAM_ROWS_PER_INSERT) {
         let mut insert = write::Insert::with_repo("bulk", "large");
@@ -475,9 +479,9 @@ pub async fn build_streaming_fixture_scaled(
             format!("put_large_{start:04}"),
             insert.build(large_resolver.as_ref()).expect("rows lower"),
         );
-        home.execute(DB_NAME, &batch.build()).await.unwrap();
-        home.flush_all_waiting().await.unwrap();
+        execute_insert(&home, &batch, &mut inserts).await;
     }
+    home.flush_all_waiting().await.unwrap();
 
     StreamingFixture {
         home,
@@ -488,6 +492,16 @@ pub async fn build_streaming_fixture_scaled(
         ],
         payload_bytes: (small_records * (STREAM_PAD_CHARS + STREAM_TAG_BYTES)
             + large_records * STREAM_BLOB_BYTES) as u64,
+    }
+}
+
+/// Executes one insert of the streaming builder and flushes after every
+/// [`STREAM_INSERTS_PER_FLUSH`]th, so the buffer never holds the dataset.
+async fn execute_insert(home: &ShamirDb, batch: &Batch, inserts: &mut usize) {
+    home.execute(DB_NAME, &batch.build()).await.unwrap();
+    *inserts += 1;
+    if inserts.is_multiple_of(STREAM_INSERTS_PER_FLUSH) {
+        home.flush_all_waiting().await.unwrap();
     }
 }
 
