@@ -1,5 +1,5 @@
 use shamir_connect::common::envelope::ROLE_PUSH;
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use tokio::sync::mpsc;
 
 use crate::byte_budget::ByteBudget;
@@ -12,9 +12,11 @@ use crate::connection::request_loop::{prereserve_frame, WriterMsg};
 /// SAME session key and reply-budget share as replies (RI-15). A refusal —
 /// the cap or the session's share is spent — is the existing bridge
 /// back-pressure ([`PushRejected`]); it never waits, and the frame is
-/// never queued. The reservation rides inside the queued
-/// [`WriterMsg::Push`] and is released by the writer after the awaited
-/// write; teardown drops queued messages whole, releasing their bytes.
+/// never queued. A prepared push that hits a FULL queue keeps its buffer
+/// and reservation across retries until a slot frees. The reservation rides
+/// inside the queued [`WriterMsg::Push`] and is released by the writer
+/// after the awaited write; teardown drops queued messages whole, releasing
+/// their bytes.
 pub(crate) struct MpscPushSink {
     tx: mpsc::Sender<WriterMsg>,
     budget: ByteBudget,
@@ -32,10 +34,11 @@ impl MpscPushSink {
 }
 
 impl PushSink for MpscPushSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         // §3.4: prereserve the frame ([4-byte len][payload]) so the writer
         // can call `write_frame_prereserved` directly without a memcpy.
         let value: rmpv::Value = rmp_serde::from_slice(&frame).map_err(|_| PushRejected)?;
+        drop(frame);
         let wrapped = rmp_serde::to_vec(&(ROLE_PUSH, value)).map_err(|_| PushRejected)?;
         // Strict, nonwaiting reservation of the exact framed size, taken
         // BEFORE the length-prefixed allocation so a refusal leaves no
@@ -49,10 +52,23 @@ impl PushSink for MpscPushSink {
         let Some(buf) = prereserve_frame(&wrapped) else {
             return Err(PushRejected); // guard drops: the bytes return
         };
-        // Full or closed: dropping the message drops its guard, giving the
-        // reserved bytes back.
-        self.tx
-            .try_send(WriterMsg::Push(buf, guard))
-            .map_err(|_| PushRejected)
+        drop(wrapped);
+        // The reservation and buffer live in `msg` until the closure
+        // reserves a queue slot, so a full queue keeps the SAME charge and
+        // bytes across retries; success hands both to the writer, and
+        // dropping the closure (or teardown dropping a queued message)
+        // releases them.
+        let mut msg = Some(WriterMsg::Push(buf, guard));
+        let tx = &self.tx;
+        Ok(Box::new(move || {
+            let permit = tx.try_reserve().map_err(|_| PushRejected)?;
+            match msg.take() {
+                Some(m) => {
+                    permit.send(m);
+                    Ok(())
+                }
+                None => Err(PushRejected),
+            }
+        }))
     }
 }

@@ -389,7 +389,7 @@ as `{push, sub, seq, data?, gap_at?}`.
 | `event`         | A change has been delivered. `data` carries the payload per the negotiated `DeliverMode`.                             |
 | `ready`         | The initial snapshot is complete. Emitted **only** when the grant was issued with `initial: true`. Live events follow. |
 | `gap`           | Events at or before `gap_at` (or an unknown range if absent) were missed. Consumer SHOULD reconcile out-of-band. |
-| `slow_consumer` | A required Event, Ready, or Gap frame could not be accepted after `SLOW_CONSUMER_THRESHOLD` attempts (default `100`), separated by 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are best-effort. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
+| `slow_consumer` | A required Event, Ready, or Gap frame could not be delivered. Either the reply byte budget had no room for it under the session's share, which is final at once, or the writer queue refused it `SLOW_CONSUMER_THRESHOLD` times (default `100`), with 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are best-effort. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
 | `closed`        | Terminal. The subscription is gone server-side; no further pushes will arrive. Consumer SHOULD release local state.   |
 
 `gap` is emitted in two situations:

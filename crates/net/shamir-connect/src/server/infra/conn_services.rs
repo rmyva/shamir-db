@@ -4,10 +4,25 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct PushRejected;
 
+/// A push whose wire bytes are already prepared. Calling it tries the
+/// enqueue once. On a retryable failure it keeps the SAME prepared frame
+/// and reservation, so a retry charges nothing new and re-serializes
+/// nothing; on success it transfers both to the sink (so it must not be
+/// called again). Dropping it un-enqueued releases the reservation.
+pub type PreparedPush<'a> = Box<dyn FnMut() -> Result<(), PushRejected> + Send + 'a>;
+
 /// Trait for sending unsolicited (push) frames to the client.
 pub trait PushSink: Send + Sync {
-    /// Attempt to enqueue a push frame; fails if the channel is full or closed.
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected>;
+    /// Serializes and (where budgeted) reserves for a push frame once,
+    /// returning the enqueue step. It returns the refusal synchronously
+    /// without retaining the input frame; not all implementations have
+    /// budgets, but a budgeted one must not charge for the refusal.
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected>;
+
+    /// One-shot enqueue: prepare, then attempt the enqueue once.
+    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+        self.prepare_push(frame)?()
+    }
 }
 
 /// Per-connection services visible to the request handler.

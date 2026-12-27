@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::Actor;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -308,14 +308,21 @@ struct Sink {
 }
 
 impl PushSink for Sink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let envelope = decode_push(&frame).unwrap();
-        if envelope.kind == PushKind::Event && envelope.seq == 1 {
-            self.rejected.notify_one();
-            return Err(PushRejected);
-        }
-        self.frames.try_send(envelope).unwrap();
-        Ok(())
+        let rejected = &self.rejected;
+        let frames = &self.frames;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            if envelope.kind == PushKind::Event && envelope.seq == 1 {
+                rejected.notify_one();
+                retained = Some(envelope);
+                return Err(PushRejected);
+            }
+            frames.try_send(envelope).unwrap();
+            Ok(())
+        }))
     }
 }
 
@@ -459,14 +466,22 @@ struct SnapshotSink {
 }
 
 impl PushSink for SnapshotSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let envelope = decode_push(&frame).unwrap();
-        if !self.released.load(Ordering::Acquire) {
-            self.entered.notify_one();
-            return Err(PushRejected);
-        }
-        self.frames.try_send(envelope).unwrap();
-        Ok(())
+        let released = &self.released;
+        let entered = &self.entered;
+        let frames = &self.frames;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            if !released.load(Ordering::Acquire) {
+                entered.notify_one();
+                retained = Some(envelope);
+                return Err(PushRejected);
+            }
+            frames.try_send(envelope).unwrap();
+            Ok(())
+        }))
     }
 }
 

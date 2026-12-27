@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::Actor;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -60,10 +60,20 @@ fn decode_snapshot(bytes: &[u8]) -> SnapshotRow {
 struct AcceptingSink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for AcceptingSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        self.0
-            .try_send(shamir_query_types::subscription_wire::decode_push(&frame).unwrap())
-            .map_err(|_| PushRejected)
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = shamir_query_types::subscription_wire::decode_push(&frame).unwrap();
+        let tx = &self.0;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            match tx.try_send(envelope) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 
@@ -76,14 +86,27 @@ struct DenyingSink {
 }
 
 impl PushSink for DenyingSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let envelope = shamir_query_types::subscription_wire::decode_push(&frame).unwrap();
-        if envelope.kind == PushKind::Event
-            && (!self.oversize_only || envelope.data.as_deref().is_some_and(|d| d.len() > 4))
-        {
-            return Err(PushRejected);
-        }
-        self.frames.try_send(envelope).map_err(|_| PushRejected)
+        let oversize_only = &self.oversize_only;
+        let frames = &self.frames;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            if envelope.kind == PushKind::Event
+                && (!oversize_only || envelope.data.as_deref().is_some_and(|d| d.len() > 4))
+            {
+                retained = Some(envelope);
+                return Err(PushRejected);
+            }
+            match frames.try_send(envelope) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 

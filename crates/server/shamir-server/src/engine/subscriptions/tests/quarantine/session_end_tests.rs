@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 use shamir_db::access::Actor;
 use shamir_query_builder::batch::subscribe::SourceBuilder;
@@ -43,10 +43,20 @@ fn fresh_session(user_id: [u8; 16], sid: [u8; 32]) -> Session {
 struct Sink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for Sink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        self.0
-            .try_send(decode_push(&frame).unwrap())
-            .map_err(|_| PushRejected)
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = decode_push(&frame).unwrap();
+        let tx = &self.0;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            match tx.try_send(envelope) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 

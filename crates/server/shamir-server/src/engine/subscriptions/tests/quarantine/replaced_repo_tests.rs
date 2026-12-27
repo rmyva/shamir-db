@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
@@ -42,10 +42,20 @@ const WAIT: Duration = Duration::from_secs(5);
 struct Frames(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for Frames {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        self.0
-            .try_send(decode_push(&frame).unwrap())
-            .map_err(|_| PushRejected)
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = decode_push(&frame).unwrap();
+        let tx = &self.0;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let envelope = retained.take().ok_or(PushRejected)?;
+            match tx.try_send(envelope) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 
@@ -57,14 +67,27 @@ struct RejectFirstGap(
 );
 
 impl PushSink for RejectFirstGap {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let decoded = decode_push(&frame).unwrap();
-        let first_gap = decoded.kind == PushKind::Gap
-            && !self.1.swap(true, std::sync::atomic::Ordering::SeqCst);
-        if first_gap {
-            return Err(PushRejected);
-        }
-        self.0.try_send(decoded).map_err(|_| PushRejected)
+        let tx = &self.0;
+        let first_gap_seen = &self.1;
+        let mut retained = Some(decoded);
+        Ok(Box::new(move || {
+            let decoded = retained.take().ok_or(PushRejected)?;
+            let first_gap = decoded.kind == PushKind::Gap
+                && !first_gap_seen.swap(true, std::sync::atomic::Ordering::SeqCst);
+            if first_gap {
+                retained = Some(decoded);
+                return Err(PushRejected);
+            }
+            match tx.try_send(decoded) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 
