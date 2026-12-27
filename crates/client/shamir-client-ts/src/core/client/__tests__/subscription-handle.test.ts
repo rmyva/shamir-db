@@ -169,6 +169,63 @@ describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)'
   });
 });
 
+describe('SubscriptionHandle — replacement must keep the new route', () => {
+  it('a replaced handle wakes its waiter done and the replacement receives events', async () => {
+    const router = new SubscriptionRouter();
+    const first = new SubscriptionHandle(9, router);
+    const waiting = first.next(); // waiter registered on the first handle
+
+    // A second handle replaces the first's registration. The raw BigInt
+    // alias `9n` normalizes to the same route as `9`.
+    const second = new SubscriptionHandle(9n, router);
+    // The replacement took the route right away, before any delivery.
+    expect(router.has(9)).toBe(true);
+
+    // The first waiter wakes with done (no hang), and the first handle's
+    // onDetached did NOT unregister the replacement's route.
+    await expect(waiting).resolves.toMatchObject({ done: true });
+    expect(router.has(9)).toBe(true);
+
+    router.route({ push: 'event', sub: 9, seq: 1 });
+    const got = await second.next();
+    expect(got.done).toBe(false);
+    expect(got.value.seq).toBe(1);
+    // The stale first handle receives nothing further.
+    await expect(first.next()).resolves.toMatchObject({ done: true });
+
+    // A stale `return()` on the replaced handle is inert: it closes the
+    // stale handle but leaves the replacement's route intact.
+    await expect(first.return()).resolves.toMatchObject({ done: true });
+    expect(router.has(9)).toBe(true);
+
+    // The replacement still closes normally and unregisters the route.
+    await expect(second.return()).resolves.toMatchObject({ done: true });
+    expect(router.has(9)).toBe(false);
+  });
+
+  it('a normal close still unregisters: the id is marked closed', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(10, router);
+    router.route({ push: 'closed', sub: 10, seq: 1 });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
+    // Owner-driven close unregisters, so the router no longer resolves the id.
+    expect(router.has(10)).toBe(false);
+  });
+
+  it('an unrelated id is untouched by another handle\'s lifecycle', async () => {
+    const router = new SubscriptionRouter();
+    const a = new SubscriptionHandle(11, router);
+    const b = new SubscriptionHandle(12, router);
+    await a.return();
+    expect(router.has(11)).toBe(false);
+    expect(router.has(12)).toBe(true);
+    router.route({ push: 'event', sub: 12, seq: 1 });
+    const got = await b.next();
+    expect(got.done).toBe(false);
+    expect(got.value.seq).toBe(1);
+  });
+});
+
 describe('on(): the callback form', () => {
   it('leaves what the handler throws unhandled', async () => {
     const router = new SubscriptionRouter();
