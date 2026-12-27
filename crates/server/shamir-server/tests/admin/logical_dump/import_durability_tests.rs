@@ -338,7 +338,7 @@ const NAME_BYTES: usize = 256;
 const BODY_FIELD: &str = "body";
 const BODY_BYTES: usize = 600_000;
 
-/// Ops per Batch (mirrors fixture.rs `STREAM_BATCH_OPS` ≤ the 50-query cap).
+/// Ops per Batch (within the 50-query cap).
 const CUSTOM_BATCH_OPS: usize = 25;
 
 /// Absolute deadline for the commit-boundary handshake waits (no sleeps).
