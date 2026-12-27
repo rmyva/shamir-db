@@ -15,7 +15,7 @@ Why
 How
     For every build tool T the script runs::
 
-        cargo tree --locked --workspace --all-features --target all \
+        cargo tree --locked --workspace --all-features --target <each of TARGETS> \
             -e normal,build,dev -i T --depth 1 --prefix none --format "{p}"
 
     ``-i`` inverts the graph, so the lines at depth 1 are the DIRECT
@@ -26,6 +26,10 @@ How
     ``wasmtime-internal-jit-debug``, ``openssl-sys``) is asserted with the
     same ``cargo tree -i``: the crate being PRESENT in the built graph is
     a failure, even though it may still sit in ``Cargo.lock`` unused.
+
+    Only the platforms we ship or support are asked about (owner decision
+    2026-12-27): ``quinn-proto`` needs ``ring`` for wasm32 alone, a target no
+    product build has.
 
 Exit codes: 0 clean, 1 policy violation (unknown dependent, stale
 allowlist entry, or a deny-listed crate in the graph), 2 tooling error
@@ -58,7 +62,7 @@ ALLOWLIST: dict[str, frozenset[str]] = {
         }
     ),
     "cmake": frozenset({"aws-lc-sys"}),
-    "pkg-config": frozenset({"aws-lc-sys"}),
+    "pkg-config": frozenset(),
     "bindgen": frozenset({"libproc"}),
 }
 
@@ -70,6 +74,16 @@ DENY_LIST = (
     "zstd-sys",
     "wasmtime-internal-jit-debug",
     "openssl-sys",
+)
+
+# The platforms we ship or support. A new one is added here and in
+# docs/native-code.md before its first release.
+TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
 )
 
 TREE_TIMEOUT_SECONDS = 300
@@ -96,8 +110,7 @@ def run_cargo_tree(package: str, runner=DEFAULT_RUNNER) -> tuple[int, str, str]:
         "--locked",
         "--workspace",
         "--all-features",
-        "--target",
-        "all",
+        *(arg for target in TARGETS for arg in ("--target", target)),
         "-e",
         "normal,build,dev",
         "-i",
