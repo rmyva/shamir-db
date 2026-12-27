@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
+use shamir_connect::server::conn_services::{
+    ConnectionServices, PreparedPush, PushRejected, PushSink,
+};
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
@@ -180,9 +182,20 @@ async fn a_read_only_node_refuses_a_delivery_that_writes() {
 struct FrameSink(mpsc::Sender<SubscriptionPush>);
 
 impl PushSink for FrameSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let frame = decode_push(&frame).map_err(|_| PushRejected)?;
-        self.0.try_send(frame).map_err(|_| PushRejected)
+        let tx = &self.0;
+        let mut retained = Some(frame);
+        Ok(Box::new(move || {
+            let frame = retained.take().ok_or(PushRejected)?;
+            match tx.try_send(frame) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.into_inner());
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 

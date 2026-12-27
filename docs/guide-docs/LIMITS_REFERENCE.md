@@ -77,11 +77,16 @@ This reference separates fixed implementation ceilings from configurable default
   names into the receipt before full reply accounting. The reply limit is not
   a bound on peak memory during that work.
 - **Subscription pushes:** a queued push holds its exact framed bytes in the
-  in-flight reply byte budget, under the session's reply share, until its
-  write ends; a refusal is the existing back-pressure. Not charged: a frame
-  being retried after a refusal (at most one per subscription, for at most
-  495 ms of retry sleep) and the temporary copy made while framing it.
-  A push larger than the share is never admitted and closes the subscription.
+  in-flight reply byte budget, under the session's reply share, continuously
+  from the first enqueue attempt through queue retries until its write
+  completes or the queued message is discarded. If the reservation cannot be
+  made, the frame is dropped immediately and the existing slow-consumer
+  shutdown path runs (terminal notifications remain best-effort). Queue-full
+  retries are unchanged: at most 100 attempts with 5 ms between attempts —
+  495 ms of retry sleep per frame, plus executor scheduling latency. Not
+  charged: the temporary framing/encoding allocations made while wrapping a
+  frame, which stay outside the ledger. A push larger than the share is
+  never admitted and closes the subscription.
 
 ## Format and export-specific limits
 

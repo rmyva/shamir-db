@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
@@ -132,11 +133,11 @@ async fn push_sink_reserves_and_the_writer_holds_the_charge_while_parked() {
     // A pipe smaller than one frame: the writer must park mid-write.
     let (server, mut client) = io_duplex(8);
     let (_reader, mut writer_half) = TcpFramer::new(server).split();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sink = MpscPushSink::new(tx.clone(), budget.clone(), session);
 
     // Edge first: from an EMPTY ledger, f+1 (one data byte, same seq)
-    // is refused while slots stay free.
+    // is refused while the slot stays free.
     let bigger = SubscriptionPush::event(7, 1, vec![0x61, 0x62]);
     assert_eq!(
         push_wire(&bigger).len() + 4,
@@ -147,11 +148,26 @@ async fn push_sink_reserves_and_the_writer_holds_the_charge_while_parked() {
         .try_push(encode_push(&bigger).expect("encode"))
         .is_err());
     assert_eq!(budget.used(), 0, "the refusal charged nothing");
-    assert_eq!(tx.capacity(), 4, "slots were free");
-    // The exact share is admitted.
-    sink.try_push(encode_push(&push).expect("encode"))
-        .expect("the exact framed share is admitted");
-    assert_eq!(budget.used(), f);
+    assert_eq!(tx.capacity(), 1, "the slot was free");
+    // Hold the ONLY slot with an uncharged permit: the queue is full while
+    // the ledger stays empty.
+    let slot = tx.try_reserve().expect("hold the only slot");
+    assert_eq!(tx.capacity(), 0, "the held permit fills the queue");
+    assert_eq!(budget.used(), 0, "a slot permit charges no bytes");
+    // Prepare the exact share: the reservation happens at prepare time.
+    let mut prepared = sink
+        .prepare_push(encode_push(&push).expect("encode"))
+        .expect("the exact framed share prepares");
+    assert_eq!(budget.used(), f, "prepare charged once");
+    // The held slot refuses the invocation, keeping the SAME charge.
+    assert!(prepared().is_err(), "a full queue refuses");
+    assert_eq!(budget.used(), f, "the refused retry kept its reservation");
+    // Free the slot; the SAME prepared closure now enqueues, moving the
+    // charge into the queued message.
+    drop(slot);
+    prepared().expect("the retained push enqueues on the freed slot");
+    assert_eq!(budget.used(), f, "the charge moved into the queue");
+    assert_eq!(tx.capacity(), 0, "the queued push fills the slot again");
 
     // One poll: the writer takes the queued frame and parks on the pipe.
     let mut writer = pin!(run_writer_task(
@@ -165,7 +181,7 @@ async fn push_sink_reserves_and_the_writer_holds_the_charge_while_parked() {
     let mut cx = Context::from_waker(Waker::noop());
     assert!(writer.as_mut().poll(&mut cx).is_pending());
     assert_eq!(budget.used(), f, "the guard stays charged while parked");
-    assert_eq!(tx.capacity(), 4, "the writer has taken the queued frame");
+    assert_eq!(tx.capacity(), 1, "the writer has taken the queued frame");
     // While parked, a push that would overshoot the share is refused.
     assert!(sink
         .try_push(encode_push(&bigger).expect("encode"))
@@ -326,5 +342,99 @@ async fn two_sessions_share_the_budget_and_pushes_arrive_contiguous() {
         .await
         .expect("A's writer joins after its write fails")
         .expect("A's writer task");
+    assert_eq!(budget.used(), 0);
+}
+
+/// The prepared-push API: prepare reserves ONCE at prepare time, a full
+/// queue retains the SAME buffer and charge across retries (only the slot
+/// is re-contended), another session still admits on the shared queue, and
+/// the successful retry hands the charge to the queued message. Through the
+/// trait object, proving the API stays object-safe. Entirely synchronous.
+#[test]
+fn prepared_push_reserves_once_and_retries_only_the_slot() {
+    let push = SubscriptionPush::event(3, 1, vec![0x61]);
+    let f = push_wire(&push).len() + 4;
+    // cap = 4f, each session's share 2f.
+    let budget = ByteBudget::new(Some(4 * f));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let sink = Arc::new(MpscPushSink::new(tx.clone(), budget.clone(), [0x5Au8; 32]));
+    let dyn_sink: Arc<dyn PushSink> = sink;
+    let other = MpscPushSink::new(tx.clone(), budget.clone(), [0x5Bu8; 32]);
+
+    // Fill the single slot with an independently accounted message first.
+    other
+        .try_push(encode_push(&push).expect("encode"))
+        .expect("the other session fills the slot");
+    assert_eq!(budget.used(), f);
+
+    let mut prepared = dyn_sink
+        .prepare_push(encode_push(&push).expect("encode"))
+        .expect("prepare reserves under its own session's share");
+    assert_eq!(budget.used(), 2 * f, "both charges are live");
+
+    // The queue is full: the closure refuses but keeps its buffer and
+    // charge — the retry re-contends ONLY the slot.
+    assert!(prepared().is_err(), "a full queue refuses");
+    assert_eq!(budget.used(), 2 * f, "the refusal retained the reservation");
+    assert!(
+        budget
+            .try_acquire_for_session([0x5Au8; 32], f + 1)
+            .is_none(),
+        "the prepared charge still occupies the session's share"
+    );
+    // The other session still has room under its OWN share.
+    let spare = budget
+        .try_acquire_for_session([0x5Bu8; 32], f)
+        .expect("the other session's spare share admits more");
+    drop(spare);
+    assert_eq!(budget.used(), 2 * f);
+
+    // Draining the other session's message frees the slot AND its charge.
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(budget.used(), f, "only the prepared charge remains");
+    // The freed slot admits the SAME prepared push — no re-serialization,
+    // no second reservation.
+    prepared().expect("the retained push enqueues on the freed slot");
+    assert_eq!(budget.used(), f, "the charge moved into the queue");
+    let queued = rx.try_recv().expect("the retried push is queued");
+    drop(queued);
+    assert_eq!(budget.used(), 0, "teardown released the retried push");
+
+    // Dropping a never-enqueued prepared push releases its reservation.
+    let unused = dyn_sink
+        .prepare_push(encode_push(&push).expect("encode"))
+        .expect("prepare");
+    drop(unused);
+    assert_eq!(budget.used(), 0);
+}
+
+/// Prepare-time refusal (budget or decode) drops the input frame and
+/// charges nothing. Synchronous.
+#[test]
+fn refused_prepare_charges_nothing_and_drops_the_frame() {
+    let push = SubscriptionPush::event(3, 1, vec![0x61]);
+    let f = push_wire(&push).len() + 4;
+    let budget = ByteBudget::new(Some(2 * f));
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    let sink = MpscPushSink::new(tx, budget.clone(), [0x6Au8; 32]);
+
+    // One byte over the session share: refused at prepare time.
+    let bigger = SubscriptionPush::event(3, 1, vec![0x61, 0x62]);
+    assert_eq!(push_wire(&bigger).len() + 4, f + 1);
+    assert!(sink
+        .prepare_push(encode_push(&bigger).expect("encode"))
+        .is_err());
+    assert_eq!(budget.used(), 0, "a refused prepare charged nothing");
+
+    // The exact share prepares (the closure stays uninvoked); a malformed
+    // inner frame is refused before any reservation.
+    let prepared = sink
+        .prepare_push(encode_push(&push).expect("encode"))
+        .expect("prepare");
+    assert_eq!(budget.used(), f);
+    // 0xc1 is never valid msgpack: decode fails before any reservation.
+    assert!(sink.prepare_push(vec![0xc1]).is_err());
+    assert_eq!(budget.used(), f, "the earlier charge is untouched");
+    drop(prepared);
     assert_eq!(budget.used(), 0);
 }

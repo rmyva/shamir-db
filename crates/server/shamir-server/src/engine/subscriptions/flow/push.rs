@@ -21,7 +21,7 @@ use crate::subscriptions::payload::{make_event_data, make_keys_data};
 
 /// Serialize ONE outer push frame (all five kinds) as the numeric
 /// `SubscriptionPush` struct root. The retry path re-pushes the SAME returned
-/// `Vec<u8>` (cloned per attempt by the sink).
+/// `Vec<u8>` (retrying the retained prepared push, never re-serializing).
 pub(crate) fn encode_outer_frame(
     kind: PushKind,
     sub: u64,
@@ -112,8 +112,47 @@ pub(crate) async fn make_deliver_data(
 // required frame (executor scheduling can add latency). No commit-path wait.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(5);
 
-/// Retry only while the delivery lease is open; sink acceptance and sequence
-/// advancement are one synchronous lease operation, linearized with closure.
+/// Best-effort terminal SlowConsumer frame: one prepare/try_push shot under
+/// the delivery lease, with the sequence advanced inside the acceptance
+/// closure iff a lease is open AND the sink accepts. Returns false
+/// unconditionally: the subscription is closing either way.
+fn slow_consumer_terminal(
+    gate: &ChangelogDeliveryGate,
+    push: &Arc<dyn PushSink>,
+    sub_id: u64,
+    seq: &AtomicU64,
+) -> bool {
+    let slow_consumer_frame = encode_outer_frame(
+        PushKind::SlowConsumer,
+        sub_id,
+        seq.load(Ordering::Relaxed),
+        None,
+        None,
+    );
+    if let Ok(frame) = slow_consumer_frame {
+        let _accepted = gate.try_with_delivery(|| {
+            if push.try_push(frame).is_ok() {
+                seq.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    tracing::warn!(sub_id, "slow consumer - closing subscription");
+    false
+}
+
+/// Serialize-and-reserve ONCE, then retry only the sink's queue slot while
+/// the delivery lease is open: sink acceptance and sequence advancement are
+/// one synchronous lease operation, linearized with closure. A prepare
+/// refusal (budget/cap/share, decode) drops the frame immediately and goes
+/// straight to the slow-consumer path — the budgeted sink retains nothing
+/// and no uncharged retry runs. A retry that exhausts the attempt budget
+/// releases the retained reservation BEFORE the terminal SlowConsumer frame
+/// reserves under the same share. A gate that closes at any point returns
+/// false with the reservation dropped; the lease is never held across an
+/// await.
 pub(crate) async fn push_required_gated(
     gate: &ChangelogDeliveryGate,
     push: &Arc<dyn PushSink>,
@@ -121,10 +160,29 @@ pub(crate) async fn push_required_gated(
     seq: &AtomicU64,
     frame: Vec<u8>,
 ) -> bool {
+    // Prepare under a lease: reservation and wire bytes exist only while
+    // this subscription may still deliver.
+    let mut prepared = match gate.try_with_delivery(|| push.prepare_push(frame)) {
+        None => {
+            tracing::debug!(sub_id, "delivery gate closed; frame not prepared");
+            return false;
+        }
+        Some(Ok(prepared)) => prepared,
+        Some(Err(_)) => {
+            tracing::debug!(sub_id, "push prepare rejected; frame dropped");
+            return slow_consumer_terminal(gate, push, sub_id, seq);
+        }
+    };
     for attempt in 0..SLOW_CONSUMER_THRESHOLD {
-        if let Some(accepted) = gate.try_with_delivery(|| push.try_push(frame.clone()).is_ok()) {
-            if accepted {
+        if let Some(accepted) = gate.try_with_delivery(|| {
+            if prepared().is_ok() {
                 seq.fetch_add(1, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        }) {
+            if accepted {
                 return true;
             }
             if attempt == 0 {
@@ -145,22 +203,10 @@ pub(crate) async fn push_required_gated(
         }
     }
 
-    let slow_consumer_frame = encode_outer_frame(
-        PushKind::SlowConsumer,
-        sub_id,
-        seq.load(Ordering::Relaxed),
-        None,
-        None,
-    );
-    if let Ok(frame) = slow_consumer_frame {
-        if let Some(accepted) = gate.try_with_delivery(|| push.try_push(frame).is_ok()) {
-            if accepted {
-                seq.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-    tracing::warn!(sub_id, "slow consumer - closing subscription");
-    false
+    // Exhaustion: release the retained reservation FIRST — the terminal
+    // frame reserves under the same session share.
+    drop(prepared);
+    slow_consumer_terminal(gate, push, sub_id, seq)
 }
 
 /// Serialize an Event and retry each sink acceptance under a delivery lease.
@@ -187,29 +233,10 @@ pub(crate) async fn try_push_event_gated(
     push_required_gated(gate, push, sub_id, seq, frame).await
 }
 
-/// Retain a serialized required frame until accepted, or close on exhaustion.
-/// The caller must stop delivery on `false`; terminal notifications are best-effort.
-/// cancel-safe: NO - cancellation discards the retained frame; only cancel when
-/// terminating the subscription, never cancel and resume ordinary delivery.
+/// Test-only shared slow-consumer exit for the ungated retry loop: one
+/// default try_push shot, no gate.
 #[cfg(test)]
-pub(crate) async fn push_required(
-    push: &Arc<dyn PushSink>,
-    sub_id: u64,
-    seq: &AtomicU64,
-    frame: Vec<u8>,
-) -> bool {
-    for attempt in 0..SLOW_CONSUMER_THRESHOLD {
-        // PushSink consumes the Vec even on rejection and returns no payload.
-        // Keep the original serialized bytes; do not rebuild reactive delivery.
-        if push.try_push(frame.clone()).is_ok() {
-            seq.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        if attempt + 1 < SLOW_CONSUMER_THRESHOLD {
-            tokio::time::sleep(PUSH_RETRY_DELAY).await;
-        }
-    }
-
+fn slow_consumer_terminal_ungated(push: &Arc<dyn PushSink>, sub_id: u64, seq: &AtomicU64) {
     let slow_consumer_frame = encode_outer_frame(
         PushKind::SlowConsumer,
         sub_id,
@@ -224,6 +251,42 @@ pub(crate) async fn push_required(
         }
     }
     tracing::warn!(sub_id, "slow consumer - closing subscription");
+}
+
+/// Retain a serialized required frame until accepted, or close on exhaustion.
+/// The caller must stop delivery on `false`; terminal notifications are best-effort.
+/// cancel-safe: NO - cancellation discards the retained frame; only cancel when
+/// terminating the subscription, never cancel and resume ordinary delivery.
+#[cfg(test)]
+pub(crate) async fn push_required(
+    push: &Arc<dyn PushSink>,
+    sub_id: u64,
+    seq: &AtomicU64,
+    frame: Vec<u8>,
+) -> bool {
+    let mut prepared = match push.prepare_push(frame) {
+        Ok(prepared) => prepared,
+        Err(_) => {
+            tracing::debug!(sub_id, "push prepare rejected; frame dropped");
+            slow_consumer_terminal_ungated(push, sub_id, seq);
+            return false;
+        }
+    };
+    for attempt in 0..SLOW_CONSUMER_THRESHOLD {
+        if prepared().is_ok() {
+            seq.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if attempt == 0 {
+            tracing::debug!(sub_id, "push sink rejected the frame; retrying");
+        }
+        if attempt + 1 < SLOW_CONSUMER_THRESHOLD {
+            tokio::time::sleep(PUSH_RETRY_DELAY).await;
+        }
+    }
+
+    drop(prepared);
+    slow_consumer_terminal_ungated(push, sub_id, seq);
     false
 }
 

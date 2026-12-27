@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
 use shamir_db::engine::BoundedJournalRead;
@@ -50,16 +50,19 @@ async fn maximum_cursor_never_wraps_to_zero() {
 struct RetryGap(AtomicUsize);
 
 impl PushSink for RetryGap {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let gap = decode_push(&frame).unwrap();
         assert_eq!(gap.kind, PushKind::Gap);
         assert_eq!(gap.gap_at, Some(10));
         assert_eq!(gap.seq, 0);
-        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-            Err(PushRejected)
-        } else {
-            Ok(())
-        }
+        let attempts = &self.0;
+        Ok(Box::new(move || {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(PushRejected)
+            } else {
+                Ok(())
+            }
+        }))
     }
 }
 

@@ -510,15 +510,19 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   best-effort `gap` push (§9 of the same doc); there is no
   client-presentable resume token that guarantees exactly-once replay.
 - **Chronic push backpressure closes the subscription.** Required Event,
-  Ready, and Gap frames retain their serialized bytes for up to
-  `SLOW_CONSUMER_THRESHOLD` attempts (100), with 5 ms between attempts:
-  495 ms of retry sleep per frame, plus executor scheduling latency.
-  A frame under retry is outside the reply byte budget: at most one per
-  subscription, for that time.
-  No event is silently dropped while the subscription stays open. On
-  exhaustion the bridge attempts `slow_consumer`, then `closed` (both
-  best-effort), and tears the subscription down; the client must reconcile
-  out-of-band and re-subscribe. See
+  Ready, and Gap frames hold their exact framed bytes in the reply byte
+  budget, under the session's share, from the first enqueue attempt through
+  queue retries until the write completes or the queued message is
+  discarded. Retry timing is unchanged: up to `SLOW_CONSUMER_THRESHOLD`
+  attempts (100), with 5 ms between attempts — 495 ms of retry sleep per
+  frame, plus executor scheduling latency. If the reservation cannot be
+  made, the frame is dropped immediately and the existing slow-consumer
+  shutdown path runs; on retry exhaustion the bridge attempts
+  `slow_consumer`, then `closed` (both best-effort), and tears the
+  subscription down. The temporary framing/encoding copies made while
+  wrapping a frame stay outside the ledger. No event is silently dropped
+  while the subscription stays open; the client must reconcile out-of-band
+  and re-subscribe. See
   `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` (bounded retry)
   and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`
   (best-effort terminal notification).

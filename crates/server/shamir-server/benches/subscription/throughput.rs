@@ -21,7 +21,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::timeout;
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
+use shamir_connect::server::conn_services::{
+    ConnectionServices, PreparedPush, PushRejected, PushSink,
+};
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 
@@ -56,9 +58,19 @@ struct CapturePush {
 }
 
 impl PushSink for CapturePush {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        let _ = self.tx.send(frame);
-        Ok(())
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let tx = &self.tx;
+        let mut retained = Some(frame);
+        Ok(Box::new(move || {
+            let frame = retained.take().ok_or(PushRejected)?;
+            match tx.send(frame) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.0);
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 

@@ -46,7 +46,9 @@ use tokio::time::timeout;
 
 use shamir_collections::new_map;
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::{ConnectionServices, PushRejected, PushSink};
+use shamir_connect::server::conn_services::{
+    ConnectionServices, PreparedPush, PushRejected, PushSink,
+};
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 
@@ -87,9 +89,19 @@ struct CapturePush {
 }
 
 impl PushSink for CapturePush {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
-        let _ = self.tx.send(frame);
-        Ok(())
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let tx = &self.tx;
+        let mut retained = Some(frame);
+        Ok(Box::new(move || {
+            let frame = retained.take().ok_or(PushRejected)?;
+            match tx.send(frame) {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    retained = Some(err.0);
+                    Err(PushRejected)
+                }
+            }
+        }))
     }
 }
 
@@ -111,23 +123,33 @@ struct BoundedRejectPush {
 }
 
 impl PushSink for BoundedRejectPush {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let env = decode_push(&frame).expect("valid push envelope");
         let seq = usize::try_from(env.seq).expect("small snapshot sequence");
         assert!(seq < RETRY_FRAMES, "unexpected frame: {env:?}");
-        let attempt = self.attempts[seq].fetch_add(1, Ordering::Relaxed);
-        assert!(attempt <= REJECT_FIRST, "duplicate accepted frame: {env:?}");
-        let accepted = attempt == REJECT_FIRST;
-        // Full/closed is a fixture failure, never silent success. This
-        // recorder also retains rejected bytes to prove retry identity.
-        self.tx
-            .try_send((frame, accepted))
-            .expect("bounded retry recorder");
-        if accepted {
-            Ok(())
-        } else {
-            Err(PushRejected)
-        }
+        let attempt = &self.attempts[seq];
+        let tx = &self.tx;
+        let mut retained = Some(frame);
+        Ok(Box::new(move || {
+            let n = attempt.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                n <= REJECT_FIRST,
+                "duplicate accepted frame after {n} attempts"
+            );
+            let accepted = n == REJECT_FIRST;
+            if accepted {
+                // The actual bytes move into the recorder on acceptance.
+                let frame = retained.take().ok_or(PushRejected)?;
+                tx.try_send((frame, true)).expect("bounded retry recorder");
+                Ok(())
+            } else {
+                // Rejected OBSERVATION is a raw-byte clone by design; the
+                // retained Vec stays for the retry.
+                let frame = retained.as_ref().ok_or(PushRejected)?.clone();
+                tx.try_send((frame, false)).expect("bounded retry recorder");
+                Err(PushRejected)
+            }
+        }))
     }
 }
 

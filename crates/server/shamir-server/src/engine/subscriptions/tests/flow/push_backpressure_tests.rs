@@ -1,8 +1,13 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shamir_connect::server::conn_services::{PushRejected, PushSink};
+use shamir_connect::common::push_envelope::PushKind as CommonPushKind;
+use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::engine::table::TableConfig;
+use shamir_db::shamir_db::{ChangelogDeliveryGate, ChangelogReceiver};
+use shamir_db::ShamirDb;
 use shamir_query_types::subscription_wire::{
     decode_push, encode_push, PushKind as ConnectPushKind, SubscriptionPush,
 };
@@ -10,7 +15,10 @@ use shamir_tunables::instance_defaults::SLOW_CONSUMER_THRESHOLD;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crate::subscriptions::push::{push_required, try_push_event};
+use crate::byte_budget::ByteBudget;
+use crate::subscriptions::push::{
+    encode_outer_frame, push_required, push_required_gated, try_push_event,
+};
 
 struct RejectingSink {
     reject_first: usize,
@@ -21,21 +29,30 @@ struct RejectingSink {
 }
 
 impl PushSink for RejectingSink {
-    fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let envelope = decode_push(&frame).expect("valid numeric push envelope");
-        let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        let rejected = self.always_reject
-            || call < self.reject_first
-            || (envelope.kind != ConnectPushKind::SlowConsumer
-                && self.reject_seq == Some(envelope.seq));
-        self.attempts
-            .try_send((envelope, !rejected))
-            .expect("bounded attempt recorder has room for the retry budget");
-        if rejected {
-            Err(PushRejected)
-        } else {
-            Ok(())
-        }
+        let calls = &self.calls;
+        let attempts = &self.attempts;
+        let mut retained = Some(envelope);
+        Ok(Box::new(move || {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            let envelope = retained.as_ref().ok_or(PushRejected)?.clone();
+            let rejected = self.always_reject
+                || call < self.reject_first
+                || (envelope.kind != ConnectPushKind::SlowConsumer
+                    && self.reject_seq == Some(envelope.seq));
+            attempts
+                .try_send((envelope, !rejected))
+                .expect("bounded attempt recorder has room for the retry budget");
+            if rejected {
+                // The clone above was only the rejected OBSERVATION; the
+                // retained envelope stays for the retry.
+                Err(PushRejected)
+            } else {
+                retained.take().ok_or(PushRejected)?;
+                Ok(())
+            }
+        }))
     }
 }
 
@@ -214,4 +231,196 @@ async fn second_change_rejection_stops_before_third_change() {
     assert!(attempts
         .iter()
         .all(|(frame, _)| frame.data.as_deref() != Some(b"third".as_slice())));
+}
+
+/// A budget-backed sink shaped like the real one: prepare reserves
+/// `4 + frame.len()` under a session key, a rejected attempt keeps the
+/// SAME reservation, and acceptance drops it. Accepting SlowConsumer
+/// frames records the ledger observed at the moment of acceptance. When
+/// `reject_all` is set only EVENT frames are refused; terminal control
+/// frames stay accepted so the slow-consumer path is observable.
+struct BudgetSink {
+    budget: ByteBudget,
+    session: [u8; 32],
+    reject_all: bool,
+    calls: AtomicUsize,
+    terminal_ledger: Mutex<Vec<usize>>,
+    /// Every kind offered to `prepare_push`, refused ones included.
+    prepared: Mutex<Vec<ConnectPushKind>>,
+}
+
+impl BudgetSink {
+    fn sink(self) -> (Arc<dyn PushSink>, Arc<Self>) {
+        let arc = Arc::new(self);
+        (arc.clone(), arc)
+    }
+}
+
+impl PushSink for BudgetSink {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = decode_push(&frame).expect("valid numeric push envelope");
+        self.prepared
+            .lock()
+            .expect("prepared kinds")
+            .push(envelope.kind);
+        let charge = 4 + frame.len();
+        let guard = self
+            .budget
+            .try_acquire_for_session(self.session, charge)
+            .ok_or(PushRejected)?;
+        let kind = envelope.kind;
+        let calls = &self.calls;
+        let terminal_ledger = &self.terminal_ledger;
+        let mut retained = Some((frame, guard));
+        Ok(Box::new(move || {
+            let (_frame, guard) = retained.take().ok_or(PushRejected)?;
+            calls.fetch_add(1, Ordering::Relaxed);
+            if self.reject_all && kind == ConnectPushKind::Event {
+                retained = Some((_frame, guard));
+                return Err(PushRejected);
+            }
+            if kind == ConnectPushKind::SlowConsumer {
+                let observed = self.budget.used();
+                terminal_ledger
+                    .lock()
+                    .expect("terminal ledger")
+                    .push(observed);
+            }
+            drop(guard);
+            Ok(())
+        }))
+    }
+}
+
+async fn gated_fixture(
+    budget: ByteBudget,
+    session: [u8; 32],
+    reject_all: bool,
+) -> (
+    ChangelogDeliveryGate,
+    ChangelogReceiver,
+    (Arc<dyn PushSink>, Arc<BudgetSink>),
+    ByteBudget,
+) {
+    let db = ShamirDb::init_memory().await.expect("init db");
+    db.create_db("test_db").await.expect("create_db");
+    db.add_repo(
+        "test_db",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users")),
+    )
+    .await
+    .expect("add_repo");
+    // The receiver MUST stay alive: dropping it closes the delivery gate.
+    let rx = db
+        .subscribe_changelog("test_db", "main")
+        .await
+        .expect("subscribe")
+        .expect("changelog receiver");
+    let gate = rx.delivery_gate();
+    let sink = BudgetSink {
+        budget: budget.clone(),
+        session,
+        reject_all,
+        calls: AtomicUsize::new(0),
+        terminal_ledger: Mutex::new(Vec::new()),
+        prepared: Mutex::new(Vec::new()),
+    }
+    .sink();
+    (gate, rx, sink, budget)
+}
+
+// A prepare-time refusal (the session's share is spent) is terminal on its
+// own: no queue attempt runs, the terminal frame cannot reserve either, and
+// nothing but the independent control guard stays charged. The paused clock
+// proves immediacy: a single failed-prepare retry loop would burn 495 ms.
+#[tokio::test(start_paused = true)]
+async fn full_share_prepare_refusal_terminates_without_retries_or_charges() {
+    let frame = encode_outer_frame(CommonPushKind::Event, 1, 0, Some(b"payload"), None)
+        .expect("encode event");
+    let f = 4 + frame.len();
+    let session = [0x8Du8; 32];
+    // The strict share is half the cap even from an empty ledger.
+    let budget = ByteBudget::new(Some(2 * f));
+    let (gate, _rx, (push, sink), budget) = gated_fixture(budget, session, false).await;
+
+    // Positive control: from an empty ledger exactly one frame fits the share.
+    let control = budget
+        .try_acquire_for_session(session, f)
+        .expect("the empty ledger admits one frame of share");
+    assert_eq!(budget.used(), f);
+
+    let seq = AtomicU64::new(0);
+    let start = Instant::now();
+    assert!(!push_required_gated(&gate, &push, 1, &seq, frame).await);
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_millis(0),
+        "a refused prepare must not retry: no attempt loop may run"
+    );
+    assert_eq!(seq.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        sink.calls.load(Ordering::Relaxed),
+        0,
+        "no queue attempt runs after a refused prepare"
+    );
+    assert_eq!(
+        *sink.prepared.lock().expect("prepared kinds"),
+        [ConnectPushKind::Event, ConnectPushKind::SlowConsumer],
+        "the refusal takes the slow-consumer path, once"
+    );
+    assert!(
+        sink.terminal_ledger
+            .lock()
+            .expect("terminal ledger")
+            .is_empty(),
+        "the terminal frame cannot reserve either: no slow-consumer send"
+    );
+    assert_eq!(
+        budget.used(),
+        f,
+        "the held control guard is unchanged; the refusal left nothing"
+    );
+    drop(control);
+    assert_eq!(budget.used(), 0);
+}
+
+// Every retry hits the sink with the SAME retained reservation; on give-up
+// the reservation is released BEFORE the terminal frame reserves, so the
+// accepted SlowConsumer frame observes only its own charge in the ledger.
+#[tokio::test(start_paused = true)]
+async fn exhausted_retries_release_the_share_before_the_slow_consumer_frame() {
+    let frame = encode_outer_frame(CommonPushKind::Event, 1, 0, Some(b"payload"), None)
+        .expect("encode event");
+    let f = 4 + frame.len();
+    let session = [0x8Eu8; 32];
+    let budget = ByteBudget::new(Some(4 * f));
+    let (gate, _rx, (push, sink), budget) = gated_fixture(budget, session, true).await;
+
+    let seq = AtomicU64::new(0);
+    assert!(!push_required_gated(&gate, &push, 1, &seq, frame).await);
+    assert_eq!(
+        sink.calls.load(Ordering::Relaxed),
+        SLOW_CONSUMER_THRESHOLD as usize + 1,
+        "every retry plus the terminal attempt hit the sink"
+    );
+    // Independently encode the terminal frame the helper will build: its
+    // charge is the terminal framing's own size, not the event's.
+    let terminal = encode_outer_frame(CommonPushKind::SlowConsumer, 1, 0, None, None)
+        .expect("encode slow consumer");
+    let terminal_charge = 4 + terminal.len();
+    assert_eq!(
+        sink.terminal_ledger
+            .lock()
+            .expect("terminal ledger")
+            .as_slice(),
+        &[terminal_charge],
+        "the accepted terminal frame saw only its own charge: the \
+         exhausted reservation was released before the terminal send",
+    );
+    assert_eq!(
+        budget.used(),
+        0,
+        "the terminal acceptance released its guard"
+    );
+    assert_eq!(seq.load(Ordering::Relaxed), 1, "only the terminal advanced");
 }
