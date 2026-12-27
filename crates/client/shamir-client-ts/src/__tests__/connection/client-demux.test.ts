@@ -229,6 +229,43 @@ describe('ShamirClient rid-demux (unit)', () => {
     await client.close();
   });
 
+  /**
+   * Boundaries of the envelope error-word cut (`printableServerCode`, cap 64):
+   * exactly the cap passes whole, one byte above is cut, the empty word stays
+   * empty, and a known envelope code keeps its retryable classification.
+   */
+  it('envelope error word at the cap, above it, empty, and a known code', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    const pCap = client.ping(); // rid=1
+    await awaitRequests(socket, 1);
+    socket.pushFrame(numericErrorEnvelope(1, 'y'.repeat(64)));
+    const cap = await pCap.catch((e: Error) => e) as Error & { retryable?: boolean };
+    expect(cap.message).toBe(`protocol error: ${'y'.repeat(64)}`);
+    expect(cap.retryable).toBe(false);
+
+    const pOver = client.ping(); // rid=2
+    await awaitRequests(socket, 2);
+    socket.pushFrame(numericErrorEnvelope(2, 'z'.repeat(65)));
+    const over = await pOver.catch((e: Error) => e) as Error & { code?: string };
+    expect((over as { code?: string }).code).toBe('z'.repeat(64));
+
+    const pEmpty = client.ping(); // rid=3
+    await awaitRequests(socket, 3);
+    socket.pushFrame(numericErrorEnvelope(3, ''));
+    const empty = await pEmpty.catch((e: Error) => e) as Error & { code?: string };
+    expect(empty.message).toBe('protocol error: ');
+    expect((empty as { code?: string }).code).toBe('');
+
+    const pKnown = client.ping(); // rid=4
+    await awaitRequests(socket, 4);
+    socket.pushFrame(numericErrorEnvelope(4, 'rate_limited'));
+    const known = await pKnown.catch((e: Error) => e) as Error & { retryable?: boolean };
+    expect(known.message).toBe('protocol error: rate_limited');
+    expect(known.retryable).toBe(true);
+    await client.close();
+  });
+
   // Old code let a throwing observer escape the reader loop; the loop runs
   // `void`-ed, so its rejection would crash the Node process.
   it('a throwing onUnroutedFrame does not end the reader', async () => {
@@ -248,6 +285,32 @@ describe('ShamirClient rid-demux (unit)', () => {
 
     await expect(p1).resolves.toEqual({ kind: 'pong' });
     expect(observerCalled).toBe(1);
+    await client.close();
+  });
+
+  /**
+   * A response frame whose `res` body cannot be decoded (not a numeric
+   * msgpack map) rejects only its own request (`settle` catches the decode
+   * throw and rejects the waiter); the reader loop must survive, so the next
+   * request still resolves.
+   */
+  it('an undecodable reply body rejects only its request and the reader survives', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    const p1 = client.ping(); // rid=1
+    await awaitRequests(socket, 1);
+
+    // Valid envelope, `res` is a msgpack string: not keyed by numeric field
+    // ids, so `decodeDbReply` throws before any shape classification.
+    socket.pushFrame(numericResponseEnvelope(1, new Uint8Array([0xa1, 0x61])));
+
+    const error = await p1.catch((e: Error) => e) as Error;
+    expect(error.message).toMatch(/not keyed by numeric field ids/);
+
+    const p2 = client.ping(); // rid=2
+    await awaitRequests(socket, 2);
+    socket.pushFrame(numericResponseEnvelope(2, encodeDbResponse({ kind: 'pong' })));
+    await expect(p2).resolves.toEqual({ kind: 'pong' });
     await client.close();
   });
 

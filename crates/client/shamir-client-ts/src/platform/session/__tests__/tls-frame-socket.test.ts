@@ -52,6 +52,20 @@ describe('TlsFrameSocket', () => {
     expect(messages.map((m) => Array.from(m))).toEqual([Array.from(a), Array.from(b)]);
   });
 
+  // The ceiling is exclusive: a frame of exactly MAX_FRAME_SIZE_DEFAULT is
+  // accepted, so the head alone must not destroy the socket and the body
+  // must still be awaited. A minimal body chunk proves the wait; no message
+  // is delivered until the whole body arrives.
+  it('accepts a declared length of exactly MAX_FRAME_SIZE_DEFAULT', () => {
+    const { fake, messages, closes } = setup();
+    const head = Buffer.alloc(4);
+    head.writeUInt32BE(MAX_FRAME_SIZE_DEFAULT, 0);
+    fake.emit('data', Buffer.concat([head, Buffer.from([1])]));
+    expect(fake.destroy).not.toHaveBeenCalled();
+    expect(closes.length).toBe(0);
+    expect(messages.length).toBe(0);
+  });
+
   it('destroys the socket when the declared length exceeds the ceiling', () => {
     const { fake, messages, closes } = setup();
     const head = Buffer.alloc(4);

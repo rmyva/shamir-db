@@ -407,6 +407,135 @@ async fn numeric_public_client_subscription_lifecycle_and_lookalike_alias() {
     shutdown(matrix, &guard).await;
 }
 
+/// Leg 3 (local drop, then re-subscribe): eight subscriptions are closed
+/// LOCALLY - their handles are dropped and NO Unsubscribe op is sent, so
+/// the server keeps streaming their events - then a FRESH subscription on
+/// the SAME connection must still receive its snapshot, Ready and a live
+/// event. The deterministic red on the old code lives in the client
+/// registry unit tests (`late_events_of_dropped_handles_do_not_use_the_
+/// early_budget` in shamir-client): old code buffered the late events of a
+/// dropped handle. Here the 128 mutations reach all eight live bridges,
+/// 1,024 events in all, the size of the aggregate early budget; how many of
+/// them arrive before the fresh handle is registered depends on timing, so
+/// this leg is the integration control over a real server. It assumes no
+/// push ordering beyond the contract the legs above already assert (one
+/// snapshot Event per row, then Ready) and no sleeps. The fresh snapshot
+/// (129 rows and Ready) stays below the 256-push cap of one subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn numeric_dropped_handles_then_fresh_subscription_keeps_its_events() {
+    const DROPPED_HANDLES: u32 = 8;
+    const BULK_ROWS: u32 = 128;
+
+    let guard = FlakeGuard::new("numeric drop-then-resubscribe leg");
+    let matrix = boot().await;
+    guard.mark("boot done");
+    let plain = matrix.plain;
+
+    let client = tokio::time::timeout(AWAIT, Client::connect_plain(options(plain)))
+        .await
+        .expect("connect timeout")
+        .expect("numeric client");
+    tokio::time::timeout(AWAIT, create_db_and_items(&client, "sub_redrop"))
+        .await
+        .expect("ddl timeout");
+    let dict = tokio::time::timeout(
+        AWAIT,
+        repo_field_dict(&client, "sub_redrop", "main", &["k", "marker"]),
+    )
+    .await
+    .expect("dict timeout");
+    tokio::time::timeout(
+        AWAIT,
+        client.execute("sub_redrop", insert_batch("snap", &dict)),
+    )
+    .await
+    .expect("seed timeout")
+    .expect("seed row");
+    guard.mark("db and seed row ready");
+
+    // (i) Eight subscriptions closed locally: each handle is dropped at
+    // once; no unsubscribe op is executed, so every bridge stays live.
+    for _ in 0..DROPPED_HANDLES {
+        let resp = tokio::time::timeout(
+            AWAIT,
+            client.execute("sub_redrop", subscribe_batch("sub", false, &dict)),
+        )
+        .await
+        .expect("subscribe timeout")
+        .expect("subscribe batch");
+        let sub = grant_sub_from_value(&resp);
+        drop(client.subscribe_push(sub));
+    }
+    guard.mark("eight subscriptions closed locally");
+
+    // (ii) Pump the mutations: one mutation reaches every live bridge.
+    let writer = tokio::time::timeout(AWAIT, Client::connect_plain(options(plain)))
+        .await
+        .expect("writer connect timeout")
+        .expect("writer client");
+    for step in 0..BULK_ROWS {
+        tokio::time::timeout(
+            AWAIT,
+            writer.execute("sub_redrop", insert_batch(&format!("bulk-{step}"), &dict)),
+        )
+        .await
+        .expect("bulk mutation timeout")
+        .expect("bulk mutation ack");
+    }
+    guard.mark("bulk mutations pumped");
+
+    // (iii) A fresh subscription keeps its events: one snapshot Event per
+    // row, Ready, then one live mutation Event.
+    let resp = tokio::time::timeout(
+        AWAIT,
+        client.execute("sub_redrop", subscribe_batch("fresh", true, &dict)),
+    )
+    .await
+    .expect("fresh subscribe timeout")
+    .expect("fresh subscribe batch");
+    let fresh = grant_sub_from_value(&resp);
+    let mut handle = client.subscribe_push(fresh);
+    // The seed row and every bulk row.
+    let snapshot_rows = u64::from(BULK_ROWS) + 1;
+    for seq in 0..=snapshot_rows {
+        let push = tokio::time::timeout(AWAIT, handle.next())
+            .await
+            .expect("snapshot push timeout: the fresh subscription lost its first events")
+            .expect("snapshot push");
+        let kind = if seq == snapshot_rows {
+            ConnectPushKind::Ready
+        } else {
+            ConnectPushKind::Event
+        };
+        assert_eq!(push.push, kind);
+        assert_eq!(push.sub, fresh);
+        assert_eq!(push.seq, seq);
+    }
+    tokio::time::timeout(
+        AWAIT,
+        writer.execute("sub_redrop", insert_batch("after-redrop", &dict)),
+    )
+    .await
+    .expect("live mutation timeout")
+    .expect("live mutation ack");
+    let live = tokio::time::timeout(AWAIT, handle.next())
+        .await
+        .expect("live push timeout")
+        .expect("live push");
+    assert_eq!(live.push, ConnectPushKind::Event);
+    assert_eq!(live.sub, fresh);
+    assert_eq!(live.seq, snapshot_rows + 1);
+    guard.mark("fresh subscription received snapshot, ready and live event");
+
+    tokio::time::timeout(AWAIT, client.close())
+        .await
+        .expect("close timeout");
+    tokio::time::timeout(AWAIT, writer.close())
+        .await
+        .expect("writer close timeout");
+    shutdown(matrix, &guard).await;
+}
+
 /// Read the public projection of a checked typed grant from a successful numeric reply.
 fn grant_sub_from_value(resp: &BatchResponse) -> u64 {
     projected_grant_sub(resp)

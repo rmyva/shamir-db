@@ -125,6 +125,17 @@ module.exports = async function ({ test, assert, assertEq, assertDeepEq, assertT
     );
   });
 
+  test('a subscription id outside u64 is refused by the native binding itself', async () => {
+    const { admin } = await fixture();
+    // `openSubscription` is inherited from the native class: no wrapper check runs.
+    for (const bad of [-1n, 1n << 64n]) {
+      await assertThrows(
+        async () => admin.openSubscription(bad),
+        (e) => /subId must be an unsigned 64-bit integer/.test(e.message)
+      );
+    }
+  });
+
   test('subscription: named pushes, then unsubscribe', async () => {
     const { admin, db } = await fixture();
     const subscription = await admin.subscribe(db, subscribe({ store: 'main', table: 'items' }));

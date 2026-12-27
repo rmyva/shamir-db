@@ -35,6 +35,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - A synchronous exception from `onUnroutedFrame` or a subscription push
   handler no longer stops the TypeScript client from reading subsequent
   replies; before, it ended the read loop and could end the Node process.
+- In the TypeScript client, replacing a subscription id's handle no longer
+  tears down the handle that now owns the route: a detached handle whose
+  id was already taken over finishes its own stream only, and the
+  replacement keeps receiving events (#2588).
 
 ### TypeScript client: certificate check and WebSocket limits
 - Breaking (Node): on the default transport `ws-browser`,
