@@ -748,9 +748,9 @@ impl TableManager {
                             // §6: slot-keyed aggregate row (label is client-side
                             // display only).
                             let row = aggregate_slot_row_qv(*alias, &qv_val, ctx)?;
-                            return Ok(QueryResult {
-                                records: vec![row],
-                                stats: Some(QueryStats {
+                            return Ok(QueryResult::default()
+                                .with_records(vec![row])
+                                .set_stats(Some(QueryStats {
                                     index_used: Some(format!(
                                         "sorted_idx_{}_max",
                                         def.name_interned
@@ -758,19 +758,17 @@ impl TableManager {
                                     records_scanned: 1,
                                     records_returned: 1,
                                     execution_time_us: start.elapsed().as_micros() as u64,
-                                }),
-                                pagination: None,
-                                value: None,
-                                explain: None,
-                                skipped: false,
-                                versions: collect_versions(
+                                }))
+                                .with_pagination(None)
+                                .set_value(None)
+                                .set_explain(None)
+                                .with_skipped(false)
+                                .with_versions(collect_versions(
                                     query.with_version,
                                     self.mvcc_store_ref(),
                                     std::slice::from_ref(&id),
-                                ),
-                                corrupt_records: Vec::new(),
-                                ..Default::default()
-                            });
+                                ))
+                                .with_corrupt_records(Vec::new()));
                         }
                         Ok(_) => {
                             // No entries, no answer a scan would share, or

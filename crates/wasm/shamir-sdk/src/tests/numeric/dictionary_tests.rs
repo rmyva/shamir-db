@@ -448,15 +448,14 @@ fn named_rows_decode_kf_keys_through_the_reverse_dictionary() {
     let record = QueryRecord::Full(DVal::Map(fields), None);
     let mut results: TMap<OpSlot, QueryResult> = new_map();
     results.insert(OpSlot(0), QueryResult::records_only(vec![record]));
-    let resp = shamir_query_builder::BatchResponse {
-        id: 7,
-        results,
-        execution_plan: vec![vec![OpSlot(0)]],
-        edge_provenance: new_map(),
-        execution_time_us: 7,
-        transaction: None,
-        interner_delta: new_map(),
-    };
+    let resp = shamir_query_builder::BatchResponse::default()
+        .with_id(7)
+        .with_results(results)
+        .with_execution_plan(vec![vec![OpSlot(0)]])
+        .with_edge_provenance(new_map())
+        .with_execution_time_us(7)
+        .with_transaction(None)
+        .with_interner_delta(new_map());
     let labels: SlotLabels = new_map();
     let rows = scope
         .named_rows(&resp, OpSlot(0), &labels)
@@ -480,15 +479,14 @@ fn unknown_result_slot_is_a_codec_error() {
             incarnation: Vec::new(),
         },
     };
-    let resp = shamir_query_builder::BatchResponse {
-        id: 7,
-        results: new_map(),
-        execution_plan: Vec::new(),
-        edge_provenance: new_map(),
-        execution_time_us: 7,
-        transaction: None,
-        interner_delta: new_map(),
-    };
+    let resp = shamir_query_builder::BatchResponse::default()
+        .with_id(7)
+        .with_results(new_map())
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(new_map())
+        .with_execution_time_us(7)
+        .with_transaction(None)
+        .with_interner_delta(new_map());
     let labels: SlotLabels = new_map();
     assert_eq!(
         scope

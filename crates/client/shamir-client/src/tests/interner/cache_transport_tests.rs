@@ -148,15 +148,14 @@ async fn rv_client_4beb304c_real_dump_retry_after_protocol_error() {
             }
             let mut results = new_map();
             results.insert(alias, result);
-            let response = BatchResponse {
-                id: 0,
-                results,
-                execution_plan: Vec::new(),
-                edge_provenance: new_map(),
-                execution_time_us: 0,
-                transaction: None,
-                interner_delta: new_map(),
-            };
+            let response = BatchResponse::default()
+                .with_id(0)
+                .with_results(results)
+                .with_execution_plan(Vec::new())
+                .with_edge_provenance(new_map())
+                .with_execution_time_us(0)
+                .with_transaction(None)
+                .with_interner_delta(new_map());
             let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
             let bytes = ResponseEnvelope::ok(env.request_id, payload)
                 .to_msgpack()
@@ -198,15 +197,14 @@ async fn rv_client_2b10814d_real_touch_count_mismatch_caches_nothing() {
         result.records.push(touch_record(INC, 9, &[9, 7]));
         let mut results = new_map();
         results.insert(OpSlot(0), result);
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -308,15 +306,14 @@ async fn rv_client_3594376f_real_sparse_touch_does_not_advance_refresh_cursor() 
             }
             let mut results = new_map();
             results.insert(alias, result);
-            let response = BatchResponse {
-                id: 0,
-                results,
-                execution_plan: Vec::new(),
-                edge_provenance: new_map(),
-                execution_time_us: 0,
-                transaction: None,
-                interner_delta: new_map(),
-            };
+            let response = BatchResponse::default()
+                .with_id(0)
+                .with_results(results)
+                .with_execution_plan(Vec::new())
+                .with_edge_provenance(new_map())
+                .with_execution_time_us(0)
+                .with_transaction(None)
+                .with_interner_delta(new_map());
             let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
             let bytes = ResponseEnvelope::ok(env.request_id, payload)
                 .to_msgpack()
@@ -391,15 +388,14 @@ async fn rv_client_f2bd01c0_real_execute_with_touch_deinterns_by_repo() {
                 .push(QueryRecord::dml_output(DVal::Map(keyed), None).expect("id-keyed row"));
             results.insert(OpSlot(slot), result);
         }
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -493,15 +489,14 @@ async fn rv_client_2f6c51ab_real_execute_with_touch_onconflict_no_touch_no_id_en
                 ]));
                 let mut results = new_map();
                 results.insert(OpSlot(0), result);
-                let response = BatchResponse {
-                    id: 0,
-                    results,
-                    execution_plan: Vec::new(),
-                    edge_provenance: new_map(),
-                    execution_time_us: 0,
-                    transaction: None,
-                    interner_delta: new_map(),
-                };
+                let response = BatchResponse::default()
+                    .with_id(0)
+                    .with_results(results)
+                    .with_execution_plan(Vec::new())
+                    .with_edge_provenance(new_map())
+                    .with_execution_time_us(0)
+                    .with_transaction(None)
+                    .with_interner_delta(new_map());
                 let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
                 let bytes = ResponseEnvelope::ok(env.request_id, payload)
                     .to_msgpack()
@@ -571,15 +566,14 @@ async fn rv_client_caller_id_onconflict_preserves_encoding_without_touch() {
         assert!(op.on_conflict.is_some());
         assert_eq!(op.records_idmsgpack.len(), 1);
 
-        let response = BatchResponse {
-            id: 0,
-            results: new_map(),
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(new_map())
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -669,15 +663,14 @@ async fn rv_client_47644b74_concurrent_cold_dump_single_fetch() {
                 .push(dump_record(INC, 2, &[(1, "sku"), (2, "qty")]));
             let mut results = new_map();
             results.insert(alias, result);
-            let response = BatchResponse {
-                id: 0,
-                results,
-                execution_plan: Vec::new(),
-                edge_provenance: new_map(),
-                execution_time_us: 0,
-                transaction: None,
-                interner_delta: new_map(),
-            };
+            let response = BatchResponse::default()
+                .with_id(0)
+                .with_results(results)
+                .with_execution_plan(Vec::new())
+                .with_edge_provenance(new_map())
+                .with_execution_time_us(0)
+                .with_transaction(None)
+                .with_interner_delta(new_map());
             let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
             let bytes = ResponseEnvelope::ok(env.request_id, payload)
                 .to_msgpack()
@@ -763,15 +756,14 @@ async fn refresh_with_wrong_reply_incarnation_is_typed_protocol_error() {
             .push(dump_record(WRONG_INC, 1, &[(1, "stolen")]));
         let mut results = new_map();
         results.insert(alias, result);
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -843,15 +835,14 @@ async fn touch_with_wrong_reply_incarnation_is_typed_protocol_error() {
         result.records.push(touch_record(WRONG_INC, 9, &[9]));
         let mut results = new_map();
         results.insert(alias, result);
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()

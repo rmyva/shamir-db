@@ -75,6 +75,7 @@ fn default_query_version() -> u32 {
 #[serde(deny_unknown_fields)]
 #[wire_codec(crate = "crate", explicit_ids, reserved(13, 14, 15, 16))]
 #[allow(clippy::large_enum_variant)] // dispatch enum: rarely on the stack; mirrors BatchOp::Read(ReadQuery)
+#[non_exhaustive]
 pub enum DbRequest {
     /// Health check — no DB lookup, no version negotiation.
     #[wire_codec(id = 0)] Ping,
@@ -657,7 +658,12 @@ mod scope_table_wire {
 /// flat external form `{14: <WireFault>}` (e.g. internal Fault code 10 =
 /// `81 0e 81 00 0a`). Every non-`Error` arm below is byte-for-byte the
 /// shape the derive generated.
+///
+/// `#[non_exhaustive]`: new reply operations are added over releases, so
+/// downstream `match`es must carry a wildcard arm that refuses an unknown
+/// reply (e.g. map it to a protocol error), never silently accept it.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum DbResponse {
     /// Reply to [`DbRequest::Ping`].
     Pong,

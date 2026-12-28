@@ -121,30 +121,22 @@ impl TableManager {
             ctx,
         )?;
 
-        Ok(Some(QueryResult {
-            records: result,
-            stats: Some(QueryStats {
-                index_used: Some(label),
-                records_scanned,
-                records_returned,
-                execution_time_us: start.elapsed().as_micros() as u64,
-            }),
-            // #128 sibling regression: this sorted-index LIMIT fast path
-            // dropped pagination the same way the top-K heap did. Route it
-            // through the shared helper so the wire contract holds.
-            pagination: exec::fast_path_pagination(&query.pagination),
-            value: None,
-            explain: None,
-            skipped: false,
-            // FG-2: order_limit_fast preserves sorted-index order (no
-            // in-memory ORDER BY reorder) — thread versions directly.
-            versions: {
-                let ids: Vec<RecordId> = matched.iter().map(|(id, _)| *id).collect();
-                collect_versions(query.with_version, self.mvcc_store_ref(), &ids)
-            },
-            corrupt_records: corrupt,
-            ..Default::default()
-        }))
+        Ok(Some(
+            QueryResult::default()
+                .with_records(result)
+                .set_stats(Some(QueryStats {
+                    index_used: Some(label),
+                    records_scanned,
+                    records_returned,
+                    execution_time_us: start.elapsed().as_micros() as u64,
+                }))
+                .with_pagination(exec::fast_path_pagination(&query.pagination))
+                .with_versions({
+                    let ids: Vec<RecordId> = matched.iter().map(|(id, _)| *id).collect();
+                    collect_versions(query.with_version, self.mvcc_store_ref(), &ids)
+                })
+                .with_corrupt_records(corrupt),
+        ))
     }
 
     /// Execute the keyset-seek (Pagination::After) fast path.

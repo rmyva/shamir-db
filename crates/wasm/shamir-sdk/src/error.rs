@@ -1,7 +1,12 @@
 //! Guest-side error type for user-defined functions.
 
 /// Category of guest SDK error.
+///
+/// `#[non_exhaustive]`: new categories are added over releases, so downstream
+/// `match`es must carry a wildcard arm that treats an unknown category as a
+/// host/infrastructure error, never silently accept it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ErrorKind {
     User,
     InvalidArgument,

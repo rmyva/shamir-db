@@ -37,7 +37,12 @@ const MAX_NESTING: usize = 32;
 /// supported variants (Null, Bool, Int, F64, Str, Bin, List, Map).
 /// Deserialization accepts at most 32 nested list/map containers. This is a
 /// codec nesting limit; it is not a proof about guest stack usage.
+///
+/// `#[non_exhaustive]`: guest value kinds grow with the host `QueryValue`,
+/// so downstream `match`es must carry a wildcard arm that refuses an unknown
+/// value instead of silently accepting it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     Null,
     Bool(bool),

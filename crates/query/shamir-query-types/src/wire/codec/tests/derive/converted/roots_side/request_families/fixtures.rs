@@ -45,21 +45,20 @@ pub(crate) fn batch_request() -> BatchRequest {
             abort_on_skip: false,
         },
     );
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        durability: None,
-        index_visibility: None,
-        visibility_wait: None,
-        queries,
-        return_all: false,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: scope_table(),
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_visibility_wait(None)
+        .with_queries(queries)
+        .with_return_all(false)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(scope_table())
 }
 
 /// The canonical §B.6 scope table: exactly one `[repo, Inc16]` entry

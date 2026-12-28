@@ -167,39 +167,32 @@ async fn end_to_end_receipts_feed_reconcile() {
     // really produced: w1 (main, pending 43) and w2 (hot, pending 44).
     results.insert(
         shamir_query_types::read::OpSlot(0),
-        shamir_query_types::read::QueryResult {
-            receipt: Some(TransactionInfo::committed(7, 40, 43, true).with_visibility(
-                VisibilityState::Pending {
-                    visible_through: 42,
-                    blocking_version: 43,
-                    reason: VisibilityPendingReason::Timeout,
-                },
-            )),
-            ..Default::default()
-        },
+        shamir_query_types::read::QueryResult::default().with_receipt(Some(
+            TransactionInfo::committed(7, 40, 43, true).with_visibility(VisibilityState::Pending {
+                visible_through: 42,
+                blocking_version: 43,
+                reason: VisibilityPendingReason::Timeout,
+            }),
+        )),
     );
     results.insert(
         shamir_query_types::read::OpSlot(1),
-        shamir_query_types::read::QueryResult {
-            receipt: Some(TransactionInfo::committed(8, 40, 44, true).with_visibility(
-                VisibilityState::Pending {
-                    visible_through: 43,
-                    blocking_version: 44,
-                    reason: VisibilityPendingReason::Timeout,
-                },
-            )),
-            ..Default::default()
-        },
+        shamir_query_types::read::QueryResult::default().with_receipt(Some(
+            TransactionInfo::committed(8, 40, 44, true).with_visibility(VisibilityState::Pending {
+                visible_through: 43,
+                blocking_version: 44,
+                reason: VisibilityPendingReason::Timeout,
+            }),
+        )),
     );
-    let response = shamir_query_types::batch::BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: shamir_collections::TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: shamir_collections::TMap::default(),
-    };
+    let response = shamir_query_types::batch::BatchResponse::default()
+        .with_id(0)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(shamir_collections::TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(shamir_collections::TMap::default());
     let receipts = extract_receipts(&request, &response).unwrap();
     let log: CallLog = Arc::new(Mutex::new(Vec::new()));
     let calls = log.clone();

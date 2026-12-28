@@ -152,23 +152,18 @@ fn fixture_names_from_blob(blob: &[u8]) -> Result<Vec<String>, DbGatewayError> {
 fn response_with_slots(entries: &[(u64, bool)]) -> Vec<u8> {
     let mut results: TMap<OpSlot, QueryResult> = TMap::default();
     for &(slot, skipped) in entries {
-        results.insert(
-            OpSlot(slot),
-            QueryResult {
-                skipped,
-                ..Default::default()
-            },
-        );
+        results.insert(OpSlot(slot), QueryResult::default().with_skipped(skipped));
     }
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("canned response encodes");
     wire_decode::<BatchResponse>(&bytes).expect("canned response decodes strictly");
     bytes

@@ -26,23 +26,16 @@ const SLOT_OTHER: OpSlot = OpSlot(1);
 /// producer convention).
 fn batch_with(slot: shamir_query_types::read::OpSlot, record: QueryRecord) -> DbResponse {
     let mut results = shamir_collections::new_map();
-    results.insert(
-        slot,
-        QueryResult {
-            records: vec![record],
-            ..QueryResult::default()
-        },
-    );
+    results.insert(slot, QueryResult::default().with_records(vec![record]));
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map()),
     }
 }
 
@@ -50,21 +43,17 @@ fn typed_batch_with(slot: shamir_query_types::read::OpSlot, reply: TypedReplyDto
     let mut results = shamir_collections::new_map();
     results.insert(
         slot,
-        QueryResult {
-            records: vec![QueryRecord::TypedReply(Box::new(reply))],
-            ..QueryResult::default()
-        },
+        QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(reply))]),
     );
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map()),
     }
 }
 

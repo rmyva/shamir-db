@@ -64,21 +64,20 @@ fn read_batch(where_value: FilterValue) -> BatchRequest {
             abort_on_skip: false,
         },
     );
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new())
 }
 
 /// Build a `Client` over duplex halves; returns the client plus the
@@ -101,15 +100,14 @@ fn client_over_duplex() -> (
 fn empty_batch_response(slot: OpSlot) -> BatchResponse {
     let mut results = new_map();
     results.insert(slot, QueryResult::default());
-    BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: new_map(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: new_map(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(new_map())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(new_map())
 }
 
 /// A ref-bearing READ-only batch is SENT unchanged (the removed guard used
@@ -281,15 +279,14 @@ async fn rv_client_5212ed16_refbearing_write_batch_is_sent_unchanged() {
         let mut results = new_map();
         results.insert(OpSlot(0), QueryResult::default());
         results.insert(OpSlot(1), QueryResult::default());
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -331,21 +328,20 @@ async fn rv_client_5212ed16_refbearing_write_batch_is_sent_unchanged() {
             abort_on_skip: false,
         },
     );
-    let batch = BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    };
+    let batch = BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new());
 
     tokio::time::timeout(SEND_BUDGET, client.execute_with_touch("db", batch))
         .await

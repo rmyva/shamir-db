@@ -373,15 +373,16 @@ fn native_delete() -> Batch {
 }
 
 fn empty_numeric_response() -> Vec<u8> {
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results: new_map(),
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(new_map())
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("empty response encodes as numeric wire bytes");
     wire_decode::<BatchResponse>(&bytes).expect("empty response decodes strictly");
     bytes

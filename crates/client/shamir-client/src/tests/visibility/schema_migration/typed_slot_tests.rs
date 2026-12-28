@@ -58,23 +58,16 @@ async fn respond_numeric<W: tokio::io::AsyncWriteExt + Unpin>(
 
 fn typed_status_batch(slot: OpSlot, record: QueryRecord) -> shamir_query_types::wire::DbResponse {
     let mut results = shamir_collections::new_map();
-    results.insert(
-        slot,
-        QueryResult {
-            records: vec![record],
-            ..QueryResult::default()
-        },
-    );
+    results.insert(slot, QueryResult::default().with_records(vec![record]));
     shamir_query_types::wire::DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map()),
     }
 }
 

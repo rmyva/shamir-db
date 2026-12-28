@@ -169,15 +169,14 @@ async fn write_pong(writer: &mut (impl AsyncWrite + Unpin), rid: u32) {
 }
 
 fn empty_batch_response() -> BatchResponse {
-    BatchResponse {
-        id: 0,
-        results: TMap::default(),
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(TMap::default())
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 /// A valid framed `DbResponse::Batch` answer for `execute_with_receipts`.

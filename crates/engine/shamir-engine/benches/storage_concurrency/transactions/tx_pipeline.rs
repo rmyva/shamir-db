@@ -202,21 +202,20 @@ fn main() {
                             when: None,
                         },
                     );
-                    let request = BatchRequest {
-                        id: 1,
-                        name: None,
-                        transactional,
-                        isolation: None,
-                        visibility_wait: None,
-                        durability: None,
-                        index_visibility: None,
-                        queries,
-                        return_all: false,
-                        return_only: None,
-                        limits: Default::default(),
-                        interner_epochs: Default::default(),
-                        scopes: Vec::new(),
-                    };
+                    let request = BatchRequest::default()
+                        .with_id(1)
+                        .with_name(None)
+                        .with_transactional(transactional)
+                        .with_isolation(None)
+                        .with_visibility_wait(None)
+                        .with_durability(None)
+                        .with_index_visibility(None)
+                        .with_queries(queries)
+                        .with_return_all(false)
+                        .with_return_only(None)
+                        .with_limits(Default::default())
+                        .with_interner_epochs(Default::default())
+                        .with_scopes(Vec::new());
                     async move {
                         let _ =
                             execute_batch(&request, &resolver, None, None, Actor::System, "bench")
@@ -268,21 +267,20 @@ fn main() {
                             when: None,
                         },
                     );
-                    let request = BatchRequest {
-                        id: 1,
-                        name: None,
-                        transactional,
-                        isolation: None,
-                        visibility_wait: None,
-                        durability: None,
-                        index_visibility: None,
-                        queries,
-                        return_all: false,
-                        return_only: None,
-                        limits: Default::default(),
-                        interner_epochs: Default::default(),
-                        scopes: Vec::new(),
-                    };
+                    let request = BatchRequest::default()
+                        .with_id(1)
+                        .with_name(None)
+                        .with_transactional(transactional)
+                        .with_isolation(None)
+                        .with_visibility_wait(None)
+                        .with_durability(None)
+                        .with_index_visibility(None)
+                        .with_queries(queries)
+                        .with_return_all(false)
+                        .with_return_only(None)
+                        .with_limits(Default::default())
+                        .with_interner_epochs(Default::default())
+                        .with_scopes(Vec::new());
                     async move {
                         let _ =
                             execute_batch(&request, &resolver, None, None, Actor::System, "bench")
@@ -374,21 +372,20 @@ fn main() {
                             when: None,
                         },
                     );
-                    let request = BatchRequest {
-                        id: 1,
-                        name: None,
-                        transactional,
-                        isolation: None,
-                        visibility_wait: None,
-                        durability: None,
-                        index_visibility: None,
-                        queries,
-                        return_all: false,
-                        return_only: None,
-                        limits: Default::default(),
-                        interner_epochs: Default::default(),
-                        scopes: Vec::new(),
-                    };
+                    let request = BatchRequest::default()
+                        .with_id(1)
+                        .with_name(None)
+                        .with_transactional(transactional)
+                        .with_isolation(None)
+                        .with_visibility_wait(None)
+                        .with_durability(None)
+                        .with_index_visibility(None)
+                        .with_queries(queries)
+                        .with_return_all(false)
+                        .with_return_only(None)
+                        .with_limits(Default::default())
+                        .with_interner_epochs(Default::default())
+                        .with_scopes(Vec::new());
                     async move {
                         execute_batch(&request, &resolver, None, None, Actor::System, "bench")
                             .await
@@ -636,21 +633,20 @@ fn main() {
                         when: None,
                     },
                 );
-                let request = BatchRequest {
-                    id: 1,
-                    name: None,
-                    transactional: true,
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries,
-                    return_all: false,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                };
+                let request = BatchRequest::default()
+                    .with_id(1)
+                    .with_name(None)
+                    .with_transactional(true)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(queries)
+                    .with_return_all(false)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new());
                 (resolver, request, tempdir, repo)
             },
             move |(resolver, request, tempdir, repo)| async move {
@@ -826,21 +822,20 @@ fn main() {
                         when: None,
                     },
                 );
-                let request = BatchRequest {
-                    id: 1,
-                    name: None,
-                    transactional: false,
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries,
-                    return_all: false,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                };
+                let request = BatchRequest::default()
+                    .with_id(1)
+                    .with_name(None)
+                    .with_transactional(false)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(queries)
+                    .with_return_all(false)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new());
                 execute_batch(&request, &resolver, None, None, Actor::System, "bench")
                     .await
                     .unwrap();
@@ -867,21 +862,20 @@ fn main() {
                         when: None,
                     },
                 );
-                BatchRequest {
-                    id: 2,
-                    name: None,
-                    transactional: false,
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries,
-                    return_all: true,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                }
+                BatchRequest::default()
+                    .with_id(2)
+                    .with_name(None)
+                    .with_transactional(false)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(queries)
+                    .with_return_all(true)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new())
             };
             h.bench_async("read_scan/scan_all_1000", move || {
                 let resolver = Resolver {
@@ -916,21 +910,20 @@ fn main() {
                         when: None,
                     },
                 );
-                BatchRequest {
-                    id: 3,
-                    name: None,
-                    transactional: false,
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries,
-                    return_all: true,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                }
+                BatchRequest::default()
+                    .with_id(3)
+                    .with_name(None)
+                    .with_transactional(false)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(queries)
+                    .with_return_all(true)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new())
             };
             h.bench_async("read_scan/scan_filtered_10pct", move || {
                 let resolver = Resolver {
@@ -965,21 +958,20 @@ fn main() {
                         when: None,
                     },
                 );
-                BatchRequest {
-                    id: 4,
-                    name: None,
-                    transactional: false,
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries,
-                    return_all: true,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                }
+                BatchRequest::default()
+                    .with_id(4)
+                    .with_name(None)
+                    .with_transactional(false)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(queries)
+                    .with_return_all(true)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new())
             };
             h.bench_async("read_scan/scan_filtered_1pct", move || {
                 let resolver = Resolver {

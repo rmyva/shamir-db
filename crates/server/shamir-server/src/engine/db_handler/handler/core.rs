@@ -1,5 +1,4 @@
-//! `RequestHandler` bridge — exposes the **full ShamirDb Batch API** over the
-//! authenticated wire.
+//! `RequestHandler` exposes the full ShamirDb Batch API over the authenticated wire.
 //!
 //! After SCRAM auth, every request comes in as `RequestEnvelope { session_id,
 //! request_id, req: Vec<u8> }`. The transport calls
@@ -906,6 +905,7 @@ impl ShamirDbHandler {
             // one catalogue read may touch disk), exported replication
             // snapshot.
             DbRequest::Status => on_heap(|| self.operator_status(session)).await,
+            _ => crate::db_handler::db_error_response("internal", "unknown request kind"),
         };
 
         // CR-B2: reuse the bytes `execute` already serialized and stashed. Lane 4: the measured

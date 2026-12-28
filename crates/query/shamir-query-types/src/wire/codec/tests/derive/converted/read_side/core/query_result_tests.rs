@@ -13,8 +13,8 @@ fn id16() -> RecordId {
 
 fn populated() -> QueryResult {
     let id = id16();
-    QueryResult {
-        receipt: Some(TransactionInfo {
+    QueryResult::default()
+        .with_receipt(Some(TransactionInfo {
             tx_id: 9,
             status: TransactionStatus::Committed,
             reason: None,
@@ -24,40 +24,39 @@ fn populated() -> QueryResult {
             commit_version: Some(5),
             materialized: true,
             visibility: Some(VisibilityState::Visible),
-        }),
-        records: vec![
+        }))
+        .with_records(vec![
             QueryRecord::Result(DVal::Int(7), None),
             QueryRecord::Result(DVal::String("x".into()), None),
-        ],
-        stats: Some(QueryStats {
+        ])
+        .set_stats(Some(QueryStats {
             index_used: Some("idx".into()),
             records_scanned: 10,
             records_returned: 2,
             execution_time_us: 3,
-        }),
-        pagination: Some(PaginationInfo {
+        }))
+        .with_pagination(Some(PaginationInfo {
             total_count: Some(4),
             total_pages: Some(1),
             current_page: Some(1),
             page_size: Some(2),
             has_next: true,
             has_prev: false,
-        }),
-        value: Some(QueryResultValue::Call(DVal::String("answer".into()))),
-        explain: Some(ExplainPlan {
+        }))
+        .set_value(Some(QueryResultValue::Call(DVal::String("answer".into()))))
+        .set_explain(Some(ExplainPlan {
             plan_type: PlanType::IndexScan,
             index_used: Some("i3".into()),
             estimated_rows: Some(11),
-        }),
-        skipped: true,
-        versions: Some(vec![3, 4]),
-        corrupt_records: vec![CorruptRecordRef {
+        }))
+        .with_skipped(true)
+        .with_versions(Some(vec![3, 4]))
+        .with_corrupt_records(vec![CorruptRecordRef {
             table: "t".into(),
             id,
-        }],
-        op_id: Some(id),
-        ddl_status: Some(crate::read::DdlOpState::Succeeded { completed_at: 7 }),
-    }
+        }])
+        .with_op_id(Some(id))
+        .with_ddl_status(Some(crate::read::DdlOpState::Succeeded { completed_at: 7 }))
 }
 
 #[test]
@@ -69,13 +68,10 @@ fn query_result_empty_and_rows_have_exact_numeric_and_named_bytes() {
     assert_eq!(wire_decode::<QueryResult>(EMPTY_NUMERIC).unwrap(), empty);
     assert!(wire_decode::<QueryResult>(EMPTY_NAMED).is_err());
 
-    let rows = QueryResult {
-        records: vec![
-            QueryRecord::Result(DVal::Int(7), None),
-            QueryRecord::Result(DVal::String("x".into()), None),
-        ],
-        ..QueryResult::default()
-    };
+    let rows = QueryResult::default().with_records(vec![
+        QueryRecord::Result(DVal::Int(7), None),
+        QueryRecord::Result(DVal::String("x".into()), None),
+    ]);
     // §14 row-tag encoding: each legal non-map data row travels as
     // `{24: {0: resultValue}}` (member 1 `record_id` absent when None), so
     // scalars 7 and "x" are wrapped, never bare.
@@ -130,14 +126,12 @@ fn reflective_key_call_value_matches_ext_plus2_wire_shape() {
     // Built with explicit `records: Vec::new()` (not `with_value`) so the
     // always-present `records` member is preserved and the outer numeric map
     // is exactly the two-member `{1: [], 4: EXT}` shape.
-    let value = QueryResult {
-        value: Some(QueryResultValue::Call(DVal::ReflectiveKey {
+    let value = QueryResult::default()
+        .set_value(Some(QueryResultValue::Call(DVal::ReflectiveKey {
             scope: 300,
             field: f7,
-        })),
-        records: Vec::new(),
-        ..QueryResult::default()
-    };
+        })))
+        .with_records(Vec::new());
     let bytes = wire_encode(&value).unwrap();
     assert_eq!(
         bytes,

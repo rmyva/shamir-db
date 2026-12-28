@@ -142,39 +142,37 @@ fn estimator_exact_scalars_containers_and_binary_records() {
 
 #[test]
 fn estimator_metadata_and_serialized_envelope_presence_are_exact() {
-    let result = QueryResult {
-        stats: Some(QueryStats {
+    let result = QueryResult::default()
+        .set_stats(Some(QueryStats {
             index_used: Some("idx".into()),
             ..QueryStats::default()
-        }),
-        pagination: Some(PaginationInfo {
+        }))
+        .with_pagination(Some(PaginationInfo {
             total_count: Some(1),
             total_pages: None,
             current_page: None,
             page_size: None,
             has_next: false,
             has_prev: false,
-        }),
+        }))
         // The value slot carries a resolved typed value (scalar-charged at 16);
         // an `Unresolved` slot refuses wire serialization outright.
-        value: Some(QueryResultValue::Call(DVal::Null)),
-        explain: Some(ExplainPlan {
+        .set_value(Some(QueryResultValue::Call(DVal::Null)))
+        .set_explain(Some(ExplainPlan {
             plan_type: PlanType::IndexScan,
             index_used: Some("index".into()),
             estimated_rows: None,
-        }),
-        skipped: true,
-        versions: Some(vec![1, 2]),
-        corrupt_records: vec![CorruptRecordRef {
+        }))
+        .with_skipped(true)
+        .with_versions(Some(vec![1, 2]))
+        .with_corrupt_records(vec![CorruptRecordRef {
             table: "sink".into(),
             id: RecordId([0; 16]),
-        }],
-        op_id: Some(RecordId([0; 16])),
-        ddl_status: Some(DdlOpState::Failed {
+        }])
+        .with_op_id(Some(RecordId([0; 16])))
+        .with_ddl_status(Some(DdlOpState::Failed {
             fault: WireFault::code(WireFaultCode::Internal),
-        }),
-        ..QueryResult::default()
-    };
+        }));
     // 56 base (32 shell + empty records list 24) + 259 stats + 320 pagination
     // + 9 value (Call(DVal::Null)) + 261 explain + 88 versions
     // + (40 corrupt list shell + 128 + 4 table) + 40 id

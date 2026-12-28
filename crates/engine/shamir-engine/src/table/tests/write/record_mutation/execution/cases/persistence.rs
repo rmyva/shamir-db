@@ -386,10 +386,7 @@ async fn rv_types_2eb39dfd_insert_quota_failure_no_row_no_wal() {
         "default".to_string(),
         BoxRepoFactory::in_memory(),
         Vec::new(),
-        InternerQuota {
-            max_names: 1,
-            max_bytes: 1_048_576,
-        },
+        InternerQuota::new(1, 1_048_576),
     )
     .await
     .unwrap();

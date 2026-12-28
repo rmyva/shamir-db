@@ -304,15 +304,14 @@ fn populated_batch_response() -> shamir_query_builder::BatchResponse {
     let record = QueryRecord::Full(DVal::Map(fields), None);
     let mut results: TMap<OpSlot, QueryResult> = new_map();
     results.insert(OpSlot(0), QueryResult::records_only(vec![record]));
-    shamir_query_builder::BatchResponse {
-        id: 7,
-        results,
-        execution_plan: vec![vec![OpSlot(0)]],
-        edge_provenance: new_map(),
-        execution_time_us: 7,
-        transaction: None,
-        interner_delta: new_map(),
-    }
+    shamir_query_builder::BatchResponse::default()
+        .with_id(7)
+        .with_results(results)
+        .with_execution_plan(vec![vec![OpSlot(0)]])
+        .with_edge_provenance(new_map())
+        .with_execution_time_us(7)
+        .with_transaction(None)
+        .with_interner_delta(new_map())
 }
 
 #[cfg(feature = "query-builder")]

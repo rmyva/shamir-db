@@ -75,15 +75,14 @@ fn batch_response(slot: OpSlot, records: Vec<QueryRecord>) -> DbResponse {
     let mut results = new_map();
     results.insert(slot, QueryResult::records_only(records));
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map()),
     }
 }
 

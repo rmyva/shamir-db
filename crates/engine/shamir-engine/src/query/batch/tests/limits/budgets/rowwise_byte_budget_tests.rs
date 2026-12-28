@@ -489,10 +489,7 @@ fn local_credit_does_not_consume_another_reads_charge() {
     meter.charge_record(&row).unwrap(); // 48 + 24 + 1 = 73
     scope.charge_bytes(80).unwrap();
     meter
-        .finish(&QueryResult {
-            records: vec![row],
-            ..QueryResult::default()
-        })
+        .finish(&QueryResult::default().with_records(vec![row]))
         .unwrap();
     // 73 + unrelated 80 + own envelope 80 (153 result − 73 credit:
     // 32 + sequence 40 + record 32 + value 25 + empty corrupt shell 24)

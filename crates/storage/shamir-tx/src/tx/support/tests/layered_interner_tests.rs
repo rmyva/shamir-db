@@ -240,14 +240,7 @@ async fn commit_overlay_empty_is_noop() {
 async fn rv_types_2eb39dfd_overlay_commit_over_cap_typed_code() {
     // Base admits exactly the one pre-interned name; the overlay's new
     // key must fail the commit with the typed quota error.
-    let base = Interner::with_quota(
-        Vec::new(),
-        InternerQuota {
-            max_names: 1,
-            max_bytes: 64,
-        },
-    )
-    .unwrap();
+    let base = Interner::with_quota(Vec::new(), InternerQuota::new(1, 64)).unwrap();
     base.touch_ind("base").unwrap();
     let overlay = SccHashMap::with_hasher(THasher::default());
     let _ = overlay.insert_sync("new_key".to_string(), OVERLAY_ID_BASE + 1);

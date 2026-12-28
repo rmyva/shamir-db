@@ -407,21 +407,20 @@ fn batch_request_rejects_out_of_range_integer_key_numeric_to_numeric() {
     // Positive numeric control: key value 0 (`id`) decodes to the complete
     // expected DTO. The probe differs only in this numeric key value; `queries` and its empty-map value match.
     let control = build_frame(false);
-    let expected = BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        durability: None,
-        index_visibility: None,
-        visibility_wait: None,
-        queries: TMap::default(),
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    };
+    let expected = BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_visibility_wait(None)
+        .with_queries(TMap::default())
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new());
     assert_eq!(wire_decode::<BatchRequest>(&control).unwrap(), expected);
 }
 

@@ -35,10 +35,7 @@ fn big_row(chars: usize) -> QueryRecord {
 }
 
 fn result_with(records: Vec<QueryRecord>) -> QueryResult {
-    QueryResult {
-        records,
-        ..QueryResult::default()
-    }
+    QueryResult::default().with_records(records)
 }
 
 fn pagination(has_next: bool) -> PaginationInfo {
@@ -246,9 +243,10 @@ fn head_row_markers_follow_request_cap_and_pagination() {
     assert!(out.get("rows_capped").is_none());
 
     // Above the hard cap with a `has_next` page: both markers fire.
-    let capped = QueryResult {
-        pagination: Some(pagination(true)),
-        ..result_with((0..100).map(|_| big_row(4)).collect())
+    let capped = {
+        let mut capped = result_with((0..100).map(|_| big_row(4)).collect());
+        capped.pagination = Some(pagination(true));
+        capped
     };
     let capped_out = project_head(&capped, 150, 100, deadline).expect("projection succeeds");
     assert_eq!(capped_out["rows_truncated"].as_bool(), Some(true));
@@ -256,9 +254,10 @@ fn head_row_markers_follow_request_cap_and_pagination() {
 
     // Above the hard cap but a FINAL page (`has_next == false`): the
     // clamp is visible, row truncation is not claimed.
-    let final_page = QueryResult {
-        pagination: Some(pagination(false)),
-        ..result_with((0..100).map(|_| big_row(4)).collect())
+    let final_page = {
+        let mut final_page = result_with((0..100).map(|_| big_row(4)).collect());
+        final_page.pagination = Some(pagination(false));
+        final_page
     };
     let final_out = project_head(&final_page, 150, 100, deadline).expect("projection succeeds");
     assert_eq!(final_out["rows_truncated"].as_bool(), Some(false));

@@ -77,15 +77,14 @@ fn response_with(
     for (slot, receipt) in results {
         map.insert(OpSlot(slot), QueryResultShell { receipt }.into_result());
     }
-    BatchResponse {
-        id: 0,
-        results: map,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(map)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 /// Row-less shell: suppressed aliases carry only their receipt.
@@ -95,10 +94,7 @@ struct QueryResultShell {
 
 impl QueryResultShell {
     fn into_result(self) -> shamir_query_types::read::QueryResult {
-        shamir_query_types::read::QueryResult {
-            receipt: self.receipt,
-            ..Default::default()
-        }
+        shamir_query_types::read::QueryResult::default().with_receipt(self.receipt)
     }
 }
 
@@ -199,10 +195,7 @@ fn nested_shell(
 ) -> (OpSlot, shamir_query_types::read::QueryResult) {
     (
         OpSlot(slot),
-        shamir_query_types::read::QueryResult {
-            receipt: Some(receipt),
-            ..Default::default()
-        },
+        shamir_query_types::read::QueryResult::default().with_receipt(Some(receipt)),
     )
 }
 
@@ -219,21 +212,20 @@ fn inner_batch_with(alias: &str) -> shamir_query_types::batch::BatchRequest {
 }
 
 fn request_with(queries: TMap<OpSlot, QueryEntry>) -> BatchRequest {
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new())
 }
 
 fn entry(op: BatchOp) -> QueryEntry {
@@ -247,25 +239,22 @@ fn entry(op: BatchOp) -> QueryEntry {
 }
 
 fn container_result(value: QueryResultValue) -> shamir_query_types::read::QueryResult {
-    shamir_query_types::read::QueryResult {
-        records: Vec::new(),
-        value: Some(value),
-        ..Default::default()
-    }
+    shamir_query_types::read::QueryResult::default()
+        .with_records(Vec::new())
+        .set_value(Some(value))
 }
 
 fn single_response(slot: OpSlot, result: shamir_query_types::read::QueryResult) -> BatchResponse {
     let mut map = TMap::default();
     map.insert(slot, result);
-    BatchResponse {
-        id: 0,
-        results: map,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(map)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 #[test]
@@ -429,21 +418,18 @@ fn application_value_maps_are_never_treated_as_receipts() {
     let mut map = TMap::default();
     map.insert(
         OpSlot(0),
-        shamir_query_types::read::QueryResult {
-            records: Vec::new(),
-            value: Some(QueryResultValue::Unresolved(app_value)),
-            ..Default::default()
-        },
+        shamir_query_types::read::QueryResult::default()
+            .with_records(Vec::new())
+            .set_value(Some(QueryResultValue::Unresolved(app_value))),
     );
-    let response = BatchResponse {
-        id: 0,
-        results: map,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    };
+    let response = BatchResponse::default()
+        .with_id(0)
+        .with_results(map)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default());
     let receipts = extract_receipts(&request, &response).unwrap();
     assert!(
         receipts.is_empty(),

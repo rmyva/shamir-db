@@ -22,21 +22,20 @@ fn string_frame(value: &str) -> Vec<u8> {
 /// isolation Serializable round-trip equal through the numeric codec.
 #[test]
 fn v5_typed_options_roundtrip() {
-    let req = BatchRequest {
-        id: 7,
-        name: None,
-        transactional: true,
-        isolation: Some(IsolationLevel::Serializable),
-        durability: Some(RequestDurability::Synced),
-        index_visibility: Some(IndexVisibility::Async),
-        visibility_wait: None,
-        queries: new_map(),
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    };
+    let req = BatchRequest::default()
+        .with_id(7)
+        .with_name(None)
+        .with_transactional(true)
+        .with_isolation(Some(IsolationLevel::Serializable))
+        .with_durability(Some(RequestDurability::Synced))
+        .with_index_visibility(Some(IndexVisibility::Async))
+        .with_visibility_wait(None)
+        .with_queries(new_map())
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new());
     let bytes = wire_encode(&req).expect("numeric encode");
     let back: BatchRequest = wire_decode(&bytes).expect("numeric decode");
     assert_eq!(req, back);

@@ -178,11 +178,7 @@ async fn registration_rejects_aggregate_bytes_before_allocation() {
 
 #[tokio::test]
 async fn repo_registration_limits_are_load_bearing() {
-    let shamir = setup_shamir_with_quota(InternerQuota {
-        max_names: u64::MAX,
-        max_bytes: 60 * 1024,
-    })
-    .await;
+    let shamir = setup_shamir_with_quota(InternerQuota::new(u64::MAX, 60 * 1024)).await;
     let byte_names: Vec<String> = (0..256)
         .map(|n| format!("{n:03}{}", "x".repeat(253)))
         .collect();
@@ -217,11 +213,7 @@ async fn repo_registration_limits_are_load_bearing() {
     // The interner itself clamps `max_names` to 1_000_000, so the count
     // clamp must be driven by an explicit repo quota.
     let names: Vec<String> = (0..1_025).map(|n| format!("n{n}")).collect();
-    let count_shamir = setup_shamir_with_quota(InternerQuota {
-        max_names: 1_024,
-        max_bytes: u64::MAX,
-    })
-    .await;
+    let count_shamir = setup_shamir_with_quota(InternerQuota::new(1_024, u64::MAX)).await;
     let repo = count_shamir
         .get_db("testdb")
         .and_then(|db| db.get_repo("main"))
@@ -299,11 +291,7 @@ async fn ordinary_response_stays_dictionary_free_with_store_read() {
 
 #[tokio::test]
 async fn rv_types_2eb39dfd_touch_quota_persists_prefix_without_rejected_id() {
-    let shamir = setup_shamir_with_quota(InternerQuota {
-        max_names: 1,
-        max_bytes: 1024,
-    })
-    .await;
+    let shamir = setup_shamir_with_quota(InternerQuota::new(1, 1024)).await;
     let repo = shamir
         .get_db("testdb")
         .and_then(|db| db.get_repo("main"))

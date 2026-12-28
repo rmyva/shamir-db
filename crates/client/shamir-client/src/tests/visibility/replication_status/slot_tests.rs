@@ -57,27 +57,20 @@ fn envelope(rows: Vec<SeedStatusRow>) -> SeedSubscriptionLiveStatus {
 fn results(entries: Vec<(OpSlot, Vec<QueryRecord>)>) -> TMap<OpSlot, QueryResult> {
     let mut results = TMap::default();
     for (slot, records) in entries {
-        results.insert(
-            slot,
-            QueryResult {
-                records,
-                ..QueryResult::default()
-            },
-        );
+        results.insert(slot, QueryResult::default().with_records(records));
     }
     results
 }
 
 fn batch_response(entries: Vec<(OpSlot, Vec<QueryRecord>)>) -> BatchResponse {
-    BatchResponse {
-        id: 0,
-        results: results(entries),
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(results(entries))
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 fn direct_payload(value: shamir_types::types::value::QueryValue) -> QueryRecord {

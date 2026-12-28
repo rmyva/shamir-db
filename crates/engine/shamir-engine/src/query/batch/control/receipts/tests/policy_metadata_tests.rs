@@ -6,21 +6,11 @@ use shamir_query_types::batch::{distinct_repos, BatchRequest as Request, SubBatc
 use shamir_query_types::read::OpSlot;
 
 fn request(queries: TMap<OpSlot, QueryEntry>) -> BatchRequest {
-    Request {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    Request::default()
+        .with_id(1)
+        .with_queries(queries)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(TMap::default())
 }
 
 fn entry(op: BatchOp) -> QueryEntry {

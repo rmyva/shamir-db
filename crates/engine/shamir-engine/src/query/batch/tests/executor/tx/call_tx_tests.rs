@@ -105,21 +105,20 @@ fn call_entry() -> QueryEntry {
 fn call_batch() -> BatchRequest {
     let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     queries.insert(OpSlot(0), call_entry());
-    BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new())
 }
 
 /// The live dictionary scope for the batch's operations: every request here
@@ -227,21 +226,14 @@ async fn call_in_transactional_batch_rejected() {
     let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     queries.insert(OpSlot(0), insert_entry);
     queries.insert(OpSlot(1), call_ent);
-    let req = BatchRequest {
-        id: 2,
-        name: None,
-        transactional: true, // ← this opens a TxContext
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: vec![test_repo_scope(&repo).await],
-    };
+    let req = BatchRequest::default()
+        .with_id(2)
+        // `transactional: true` ← this opens a TxContext
+        .with_transactional(true)
+        .with_queries(queries)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(vec![test_repo_scope(&repo).await]);
 
     // Execute through the batch entry point (execute_batch).
     let result = crate::query::batch::execute_batch_unchecked(
@@ -307,21 +299,20 @@ async fn transactional_abort_carries_the_failing_op_stable_code() {
     let mut queries: TMap<OpSlot, QueryEntry> = TMap::default();
     queries.insert(OpSlot(0), insert_entry);
     queries.insert(OpSlot(1), call_ent);
-    let req = BatchRequest {
-        id: 20,
-        name: None,
-        transactional: true,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: vec![test_repo_scope(&repo).await],
-    };
+    let req = BatchRequest::default()
+        .with_id(20)
+        .with_name(None)
+        .with_transactional(true)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(vec![test_repo_scope(&repo).await]);
 
     let resp = crate::query::batch::execute_batch_unchecked(
         &req,

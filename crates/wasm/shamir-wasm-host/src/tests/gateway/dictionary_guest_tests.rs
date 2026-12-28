@@ -90,20 +90,18 @@ impl DbGateway for GrowingDb {
         let mut results = new_map();
         results.insert(
             OpSlot(0),
-            QueryResult {
-                records: vec![QueryRecord::Full(DVal::Map(row), None)],
-                ..Default::default()
-            },
+            QueryResult::default().with_records(vec![QueryRecord::Full(DVal::Map(row), None)]),
         );
-        wire_encode(&BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            execution_time_us: 0,
-            edge_provenance: Default::default(),
-            transaction: None,
-            interner_delta: Default::default(),
-        })
+        wire_encode(
+            &BatchResponse::default()
+                .with_id(0)
+                .with_results(results)
+                .with_execution_plan(Vec::new())
+                .with_execution_time_us(0)
+                .with_edge_provenance(Default::default())
+                .with_transaction(None)
+                .with_interner_delta(Default::default()),
+        )
         .map_err(|e| DbGatewayError::Execution(e.to_string()))
     }
 

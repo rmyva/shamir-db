@@ -394,41 +394,32 @@ fn valid_wrapper() -> (BatchResponse, BTreeMap<OpSlot, QueryResult>) {
     let mut children: BTreeMap<OpSlot, QueryResult> = BTreeMap::new();
     children.insert(
         OpSlot(1),
-        QueryResult {
-            value: Some(QueryResultValue::Call(DVal::Int(11))),
-            ..QueryResult::default()
-        },
+        QueryResult::default().set_value(Some(QueryResultValue::Call(DVal::Int(11)))),
     );
     children.insert(
         OpSlot(2),
-        QueryResult {
-            value: Some(QueryResultValue::Call(DVal::Int(22))),
-            ..QueryResult::default()
-        },
+        QueryResult::default().set_value(Some(QueryResultValue::Call(DVal::Int(22)))),
     );
-    let wrapper = BatchResponse {
-        id: 9,
-        results: {
+    let wrapper = BatchResponse::default()
+        .with_id(9)
+        .with_results({
             let mut results = new_map();
             results.insert(
                 OpSlot(0),
-                QueryResult {
-                    value: Some(QueryResultValue::SubBatch(children.clone())),
-                    ..QueryResult::default()
-                },
+                QueryResult::default()
+                    .set_value(Some(QueryResultValue::SubBatch(children.clone()))),
             );
             results
-        },
-        execution_plan: vec![vec![OpSlot(7)]],
-        edge_provenance: {
+        })
+        .with_execution_plan(vec![vec![OpSlot(7)]])
+        .with_edge_provenance({
             let mut provenance = new_map();
             provenance.insert(OpSlot(1), new_map());
             provenance
-        },
-        execution_time_us: 1234,
-        transaction: Some(TransactionInfo::committed(1, 41, 42, true)),
-        interner_delta: Default::default(),
-    };
+        })
+        .with_execution_time_us(1234)
+        .with_transaction(Some(TransactionInfo::committed(1, 41, 42, true)))
+        .with_interner_delta(Default::default());
     (wrapper, children)
 }
 
@@ -469,67 +460,68 @@ fn unexpected_reactive_wrapper_shapes_are_refused() {
     let (valid, _) = valid_wrapper();
 
     // (a) empty results.
-    assert_refused(BatchResponse {
-        results: new_map(),
-        ..valid.clone()
+    assert_refused({
+        let mut wrapper = valid.clone();
+        wrapper.results = new_map();
+        wrapper
     });
     // (b) two results.
-    assert_refused(BatchResponse {
-        results: {
+    assert_refused({
+        let mut wrapper = valid.clone();
+        wrapper.results = {
             let mut results = valid.results.clone();
             results.insert(OpSlot(1), QueryResult::default());
             results
-        },
-        ..valid.clone()
+        };
+        wrapper
     });
     // (c) result only at slot 1.
-    assert_refused(BatchResponse {
-        results: {
+    assert_refused({
+        let mut wrapper = valid.clone();
+        wrapper.results = {
             let mut results = new_map();
             results.insert(OpSlot(1), QueryResult::default());
             results
-        },
-        ..valid.clone()
+        };
+        wrapper
     });
     // (d) slot 0 skipped.
-    assert_refused(BatchResponse {
-        results: {
+    assert_refused({
+        let mut wrapper = valid.clone();
+        wrapper.results = {
             let mut results = new_map();
             results.insert(
                 OpSlot(0),
-                QueryResult {
-                    skipped: true,
-                    value: valid.results.get(&OpSlot(0)).and_then(|r| r.value.clone()),
-                    ..QueryResult::default()
-                },
+                QueryResult::default()
+                    .with_skipped(true)
+                    .set_value(valid.results.get(&OpSlot(0)).and_then(|r| r.value.clone())),
             );
             results
-        },
-        ..valid.clone()
+        };
+        wrapper
     });
     // (e) slot 0 value None.
-    assert_refused(BatchResponse {
-        results: {
+    assert_refused({
+        let mut wrapper = valid.clone();
+        wrapper.results = {
             let mut results = new_map();
             results.insert(OpSlot(0), QueryResult::default());
             results
-        },
-        ..valid.clone()
+        };
+        wrapper
     });
     // (f) slot 0 value is a Call, not a SubBatch.
-    assert_refused(BatchResponse {
-        results: {
+    assert_refused({
+        let mut wrapper = valid;
+        wrapper.results = {
             let mut results = new_map();
             results.insert(
                 OpSlot(0),
-                QueryResult {
-                    value: Some(QueryResultValue::Call(DVal::Int(1))),
-                    ..QueryResult::default()
-                },
+                QueryResult::default().set_value(Some(QueryResultValue::Call(DVal::Int(1)))),
             );
             results
-        },
-        ..valid
+        };
+        wrapper
     });
 
     // The refusal bytes `execute_reactive_batch` returns on an unwrap Err

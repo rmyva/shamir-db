@@ -888,26 +888,25 @@ impl ShamirAdminExecutor {
         let envelope = SeedSubscriptionLiveStatus {
             subscriptions: rows,
         };
-        Ok(QueryResult {
-            receipt: None,
-            records: vec![QueryRecord::TypedReply(Box::new(
+        Ok(QueryResult::default()
+            .with_receipt(None)
+            .with_records(vec![QueryRecord::TypedReply(Box::new(
                 TypedReplyDto::SeedRepositoryStatusLive(envelope),
-            ))],
-            stats: Some(QueryStats {
+            ))])
+            .set_stats(Some(QueryStats {
                 index_used: None,
                 records_scanned: 0,
                 records_returned: 1,
                 execution_time_us: 0,
-            }),
-            pagination: None,
-            value: None,
-            explain: None,
-            skipped: false,
-            versions: None,
-            corrupt_records: Vec::new(),
-            op_id: None,
-            ddl_status: None,
-        })
+            }))
+            .with_pagination(None)
+            .set_value(None)
+            .set_explain(None)
+            .with_skipped(false)
+            .with_versions(None)
+            .with_corrupt_records(Vec::new())
+            .with_op_id(None)
+            .with_ddl_status(None))
     }
 
     // -------------------- internal storage helpers --------------------

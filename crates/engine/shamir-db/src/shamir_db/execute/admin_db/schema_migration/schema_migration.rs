@@ -167,27 +167,24 @@ fn typed_status(outcome: StatusOutcome<'_>) -> QueryResult {
         Some(history) => (durable_fence_generation(history), applied_entries(history)),
         None => (0, Vec::new()),
     };
-    QueryResult {
-        records: vec![QueryRecord::TypedReply(Box::new(
-            shamir_query_types::read::TypedReplyDto::SchemaMigrationStatusResult(
-                SchemaMigrationStatusResult {
-                    protocol_version: outcome.protocol_version,
-                    target: SchemaMigrationTarget {
-                        database_identity: outcome.identity.0,
-                    },
-                    last_applied_id,
-                    last_applied_ordinal,
-                    last_applied_checksum,
-                    checksum_validation: outcome.checksum_validation,
-                    in_flight,
-                    error: outcome.error,
-                    fence_generation,
-                    applied,
+    QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
+        shamir_query_types::read::TypedReplyDto::SchemaMigrationStatusResult(
+            SchemaMigrationStatusResult {
+                protocol_version: outcome.protocol_version,
+                target: SchemaMigrationTarget {
+                    database_identity: outcome.identity.0,
                 },
-            ),
-        ))],
-        ..QueryResult::default()
-    }
+                last_applied_id,
+                last_applied_ordinal,
+                last_applied_checksum,
+                checksum_validation: outcome.checksum_validation,
+                in_flight,
+                error: outcome.error,
+                fence_generation,
+                applied,
+            },
+        ),
+    ))])
 }
 
 /// The assembled status outcome before wire encoding; tests-free internal

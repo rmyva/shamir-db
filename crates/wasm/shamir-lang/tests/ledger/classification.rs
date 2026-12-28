@@ -25,10 +25,11 @@ pub enum Classification {
     NotExposedGatewayAccepts(&'static str),
 }
 
-/// The coverage ledger itself: ONE exhaustive match, no wildcard arm.
+/// The coverage ledger itself.
 ///
-/// A new `BatchOp` variant is a compile error here until it is classified;
-/// a removed variant is a compile error at its stale arm.
+/// `BatchOp` is `#[non_exhaustive]`, so a wildcard arm is mandatory: an
+/// unknown variant is classified as `NotExposed` (refused, never silently
+/// exposed) until the ledger gains an explicit arm.
 pub fn classify(op: &BatchOp) -> Classification {
     match op {
         BatchOp::Read(_) => Classification::Exposed {
@@ -163,6 +164,11 @@ pub fn classify(op: &BatchOp) -> Classification {
         // Journal holds.
         BatchOp::ListJournalHolds(_) => Classification::NotExposedGatewayAccepts(JOURNAL_HOLDS),
         BatchOp::CancelJournalHold(_) => Classification::NotExposedGatewayAccepts(JOURNAL_HOLDS),
+        // `BatchOp` is `#[non_exhaustive]`: an unknown variant is refused as
+        // not exposed until the ledger gains an explicit arm.
+        _ => Classification::NotExposed(
+            "unknown BatchOp variant: the coverage ledger has no classification for it yet",
+        ),
     }
 }
 

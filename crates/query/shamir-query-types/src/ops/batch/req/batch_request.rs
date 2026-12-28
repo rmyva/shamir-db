@@ -48,7 +48,13 @@ use crate::batch::query_entry::QueryEntry;
 /// - `isolation`: `snapshot|serializable|pessimistic` (typed enum, v4)
 /// - `durability`: `buffered|synced` (typed enum, v4); the old
 ///   `"async_index"` string moved to `index_visibility: sync|async`
+///
+/// `#[non_exhaustive]`: request options grow with new batch features, so
+/// downstream code must construct via [`BatchRequest::default`] plus the
+/// `with_*` builders instead of struct literals, and a future field can be
+/// added without breaking them.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct BatchRequest {
     /// Client-provided request ID, echoed back in the response.
     /// Used for correlating async requests with responses.
@@ -142,6 +148,104 @@ pub struct BatchRequest {
     /// unique; malformed tuple shapes, non-BIN or wrong-length incarnations
     /// and duplicate repos are refused with static diagnostics.
     pub scopes: Vec<ScopeTable>,
+}
+
+impl Default for BatchRequest {
+    /// Wire-shaped defaults: `return_all` is `true` (matching the on-the-wire
+    /// default, unlike a derived `Default`), limits are the security ceiling.
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: None,
+            transactional: false,
+            isolation: None,
+            durability: None,
+            index_visibility: None,
+            visibility_wait: None,
+            queries: TMap::default(),
+            return_all: true,
+            return_only: None,
+            limits: BatchLimits::default(),
+            interner_epochs: TMap::default(),
+            scopes: Vec::new(),
+        }
+    }
+}
+
+impl BatchRequest {
+    /// Sets `id` — the client-provided request ID echoed back in the response.
+    pub fn with_id(mut self, id: u64) -> Self {
+        self.id = id;
+        self
+    }
+    /// Sets `name` — optional debug name (not part of the wire format).
+    pub fn with_name(mut self, name: Option<String>) -> Self {
+        self.name = name;
+        self
+    }
+    /// Sets `transactional` — enable MVCC transaction semantics.
+    pub fn with_transactional(mut self, transactional: bool) -> Self {
+        self.transactional = transactional;
+        self
+    }
+    /// Sets `isolation` — requested isolation level for transactional batches.
+    pub fn with_isolation(mut self, isolation: Option<IsolationLevel>) -> Self {
+        self.isolation = isolation;
+        self
+    }
+    /// Sets `durability` — per-request durability level (typed enum, v4).
+    pub fn with_durability(mut self, durability: Option<RequestDurability>) -> Self {
+        self.durability = durability;
+        self
+    }
+    /// Sets `index_visibility` — index-apply visibility for transactional commits.
+    pub fn with_index_visibility(mut self, index_visibility: Option<IndexVisibility>) -> Self {
+        self.index_visibility = index_visibility;
+        self
+    }
+    /// Sets `visibility_wait` — commit-only override; VIS-1 carries it without bounded waits.
+    pub fn with_visibility_wait(
+        mut self,
+        visibility_wait: Option<super::super::VisibilityWait>,
+    ) -> Self {
+        self.visibility_wait = visibility_wait;
+        self
+    }
+    /// Sets `queries` — request-local operation slots, in declaration order.
+    pub fn with_queries(mut self, queries: TMap<OpSlot, QueryEntry>) -> Self {
+        self.queries = queries;
+        self
+    }
+    /// Adds one operation slot entry, preserving declaration order.
+    pub fn with_query(mut self, slot: OpSlot, entry: QueryEntry) -> Self {
+        self.queries.insert(slot, entry);
+        self
+    }
+    /// Sets `return_all` — return all results (default: `true`).
+    pub fn with_return_all(mut self, return_all: bool) -> Self {
+        self.return_all = return_all;
+        self
+    }
+    /// Sets `return_only` — specific aliases to return (overrides `return_all`).
+    pub fn with_return_only(mut self, return_only: Option<Vec<OpSlot>>) -> Self {
+        self.return_only = return_only;
+        self
+    }
+    /// Sets `limits` — execution limits (security).
+    pub fn with_limits(mut self, limits: BatchLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+    /// Sets `interner_epochs` — per-repo interner epochs the client has cached.
+    pub fn with_interner_epochs(mut self, interner_epochs: TMap<String, u64>) -> Self {
+        self.interner_epochs = interner_epochs;
+        self
+    }
+    /// Sets `scopes` — request repo scope table (§B.6, batch member 13).
+    pub fn with_scopes(mut self, scopes: Vec<ScopeTable>) -> Self {
+        self.scopes = scopes;
+        self
+    }
 }
 
 impl<'de> Deserialize<'de> for BatchRequest {

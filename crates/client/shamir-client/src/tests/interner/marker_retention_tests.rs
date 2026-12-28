@@ -139,15 +139,14 @@ async fn harness(warm: &[(&str, u64)]) -> Harness {
         op_tx
             .send(batch)
             .expect("request capture channel still open");
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).unwrap();
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()
@@ -692,15 +691,14 @@ async fn rv_client_5212ed16_read_refbearing_batch_is_sent_unchanged() {
         let mut results = new_map();
         results.insert(OpSlot(0), QueryResult::default());
         results.insert(OpSlot(1), QueryResult::default());
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map());
         let payload = wire_encode(&DbResponse::Batch { response }).expect("encode response");
         let bytes = ResponseEnvelope::ok(env.request_id, payload)
             .to_msgpack()

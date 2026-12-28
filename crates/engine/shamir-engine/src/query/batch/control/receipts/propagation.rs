@@ -78,9 +78,10 @@ pub(in crate::query::batch) fn attach(
     interner: &Interner,
     receipt: TransactionInfo,
 ) -> Result<QueryResult, BatchError> {
-    Ok(QueryResult {
-        receipt: Some(receipt),
-        ..write_result_to_query_result_with_encoding(value, interner)?
+    Ok({
+        let mut result = write_result_to_query_result_with_encoding(value, interner)?;
+        result.receipt = Some(receipt);
+        result
     })
 }
 

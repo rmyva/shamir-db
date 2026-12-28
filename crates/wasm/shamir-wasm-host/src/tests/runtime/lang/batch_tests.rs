@@ -225,8 +225,8 @@ fn users_query() -> Query {
 /// row is a tag-22 full-record `{22:{0:BIN(DVal map)}}` envelope whose map is
 /// keyed by the fixture field IDs (`id` = 1, `name` = 2).
 fn canned_response() -> Vec<u8> {
-    let result = |id: i64, name: &str| QueryResult {
-        records: vec![QueryRecord::Full(
+    let result = |id: i64, name: &str| {
+        QueryResult::default().with_records(vec![QueryRecord::Full(
             DVal::Map({
                 let mut row: TMap<FieldId, DVal> = new_map();
                 row.insert(
@@ -240,21 +240,21 @@ fn canned_response() -> Vec<u8> {
                 row
             }),
             None,
-        )],
-        ..Default::default()
+        )])
     };
     let mut results = new_map();
     results.insert(OpSlot(0), result(1, "Ada"));
     results.insert(OpSlot(1), result(2, "Zed"));
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("response encodes as numeric wire bytes");
     wire_decode::<BatchResponse>(&bytes).expect("canned response decodes strictly");
     bytes
@@ -263,22 +263,17 @@ fn canned_response() -> Vec<u8> {
 /// A valid numeric reply whose slot-`slot` result carries `stats`.
 fn numeric_stats_response(slot: u64, stats: QueryStats) -> Vec<u8> {
     let mut results = new_map();
-    results.insert(
-        OpSlot(slot),
-        QueryResult {
-            stats: Some(stats),
-            ..Default::default()
-        },
-    );
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    results.insert(OpSlot(slot), QueryResult::default().set_stats(Some(stats)));
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("stats response encodes as numeric wire bytes");
     wire_decode::<BatchResponse>(&bytes).expect("stats response decodes strictly");
     bytes
@@ -760,15 +755,16 @@ async fn response_affected_missing_alias_is_null_only_with_results_map() {
 }
 
 fn numeric_empty_results_response() -> Vec<u8> {
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results: new_map(),
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(new_map())
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("empty results response encodes as numeric wire bytes");
     wire_decode::<BatchResponse>(&bytes).expect("empty results response decodes strictly");
     bytes
@@ -834,15 +830,16 @@ async fn response_affected_refuses_malformed_replies_and_over_range_stats() {
 
     let mut results = new_map();
     results.insert(OpSlot(0), QueryResult::default());
-    let over_range_time = wire_encode(&BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        execution_time_us: u64::MAX,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let over_range_time = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(u64::MAX)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("over-range execution_time_us response encodes");
     wire_decode::<BatchResponse>(&over_range_time).expect("response decodes strictly");
     let error = call_with(&function, gateway(over_range_time))

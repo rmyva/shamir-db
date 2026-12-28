@@ -390,7 +390,12 @@ mod id_as_base58_string {
 /// `value` requires request-directed interpretation. Consequently the derived
 /// deserializer cannot decode a result-bearing `QueryResult`; callers must
 /// decode the value payload separately with `QueryResultValue::decode`.
+///
+/// `#[non_exhaustive]`: result metadata grows (new optional sections), so
+/// downstream code must construct via [`QueryResult::default`] plus the
+/// `with_*` builders instead of struct literals; field reads stay direct.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct QueryResult {
     /// Known implicit commit outcome, retained even when row data is suppressed.
     /// The position is scoped to the write alias's repository, never a retry signal.
@@ -485,6 +490,54 @@ pub struct QueryResult {
     /// → old peers never see this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ddl_status: Option<DdlOpState>,
+}
+
+impl QueryResult {
+    /// Sets `receipt` — known implicit commit outcome.
+    pub fn with_receipt(mut self, receipt: Option<crate::batch::TransactionInfo>) -> Self {
+        self.receipt = receipt;
+        self
+    }
+    /// Sets `records` — the result records.
+    pub fn with_records(mut self, records: Vec<QueryRecord>) -> Self {
+        self.records = records;
+        self
+    }
+    /// Pushes one result record, preserving order.
+    pub fn with_record(mut self, record: QueryRecord) -> Self {
+        self.records.push(record);
+        self
+    }
+    /// Sets `stats` — execution statistics.
+    pub fn set_stats(mut self, stats: Option<QueryStats>) -> Self {
+        self.stats = stats;
+        self
+    }
+    /// Sets `value` — the typed result value.
+    pub fn set_value(mut self, value: Option<QueryResultValue>) -> Self {
+        self.value = value;
+        self
+    }
+    /// Sets `explain` — EXPLAIN plan preview.
+    pub fn set_explain(mut self, explain: Option<ExplainPlan>) -> Self {
+        self.explain = explain;
+        self
+    }
+    /// Sets `skipped` — conditional-execution status (Epic03/B, #645).
+    pub fn with_skipped(mut self, skipped: bool) -> Self {
+        self.skipped = skipped;
+        self
+    }
+    /// Sets `op_id` — DDL operation ID for recoverable DDL operations.
+    pub fn with_op_id(mut self, op_id: Option<RecordId>) -> Self {
+        self.op_id = op_id;
+        self
+    }
+    /// Sets `ddl_status` — DDL operation status for the synchronous succeeded case.
+    pub fn with_ddl_status(mut self, ddl_status: Option<DdlOpState>) -> Self {
+        self.ddl_status = ddl_status;
+        self
+    }
 }
 
 impl QueryResult {

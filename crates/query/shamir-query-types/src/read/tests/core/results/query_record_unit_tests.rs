@@ -384,9 +384,9 @@ fn numeric_row_maps_travel_beside_typed_records() {
         payloads.push(QueryRecord::TypedReply(Box::new(value)));
         payloads.push(QueryRecord::Full(crate::ops::write::DVal::Map(row), None));
     }
-    let response = crate::batch::BatchResponse {
-        id: 0,
-        results: {
+    let response = crate::batch::BatchResponse::default()
+        .with_id(0)
+        .with_results({
             let mut results = shamir_collections::TMap::default();
             results.insert(
                 crate::read::OpSlot(0),
@@ -410,17 +410,16 @@ fn numeric_row_maps_travel_beside_typed_records() {
                 ]),
             );
             results
-        },
-        execution_plan: vec![vec![
+        })
+        .with_execution_plan(vec![vec![
             crate::read::OpSlot(0),
             crate::read::OpSlot(1),
             crate::read::OpSlot(2),
-        ]],
-        edge_provenance: shamir_collections::TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: shamir_collections::TMap::default(),
-    };
+        ]])
+        .with_edge_provenance(shamir_collections::TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(shamir_collections::TMap::default());
     let bytes = wire_encode(&response).unwrap();
     let decoded: crate::batch::BatchResponse = wire_decode(&bytes).unwrap();
     assert_eq!(decoded, response);

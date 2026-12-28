@@ -191,14 +191,7 @@ fn rv_types_2eb39dfd_label_derivation_keys_registered_field_by_slot() {
 /// replaced by this paired typed assertion, not silently dropped.
 #[test]
 fn rv_types_2eb39dfd_having_at_cap_interns_nothing_new() {
-    let interner = Interner::with_quota(
-        Vec::new(),
-        InternerQuota {
-            max_names: 3,
-            max_bytes: 1_048_576,
-        },
-    )
-    .unwrap();
+    let interner = Interner::with_quota(Vec::new(), InternerQuota::new(3, 1_048_576)).unwrap();
     let records = make_records(&interner);
     assert_eq!(interner.quota_usage().0, 3);
     let refs = new_map();

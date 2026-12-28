@@ -147,6 +147,14 @@ fn production_match_variants(relative: &str) -> Result<Vec<String>, String> {
     Ok(collector.names)
 }
 
+/// `BatchOp` is `#[non_exhaustive]`, so a table outside its crate needs one
+/// wildcard. Only the one that answers the sentinel is allowed: it can never
+/// pass for a variant's index.
+fn is_sentinel_arm(arm: &syn::Arm) -> bool {
+    matches!(arm.pat, syn::Pat::Wild(_))
+        && matches!(&*arm.body, syn::Expr::Path(body) if body.path.is_ident("UNKNOWN_VARIANT_INDEX"))
+}
+
 fn variant_index_rows(block: &syn::Block, path: &Path) -> Result<Vec<(String, usize)>, String> {
     let mut rows = Vec::new();
     for statement in &block.stmts {
@@ -154,6 +162,9 @@ fn variant_index_rows(block: &syn::Block, path: &Path) -> Result<Vec<(String, us
             continue;
         };
         for arm in &expr_match.arms {
+            if is_sentinel_arm(arm) {
+                continue;
+            }
             let syn::Pat::TupleStruct(pattern) = &arm.pat else {
                 return Err(format!(
                     "{}: variant_index arm is not a BatchOp newtype pattern",
@@ -842,4 +853,18 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         error.contains("protocol version change required"),
         "{error}"
     );
+}
+
+#[test]
+fn only_the_sentinel_wildcard_is_skipped_in_the_index_table() {
+    let rows = |fallback: &str| {
+        let source = format!("{{ match op {{ BatchOp::Read(_) => 0, _ => {fallback}, }} }}");
+        let block: syn::Block = syn::parse_str(&source).expect("synthetic table parses");
+        variant_index_rows(&block, Path::new("synthetic"))
+    };
+    assert_eq!(
+        rows("UNKNOWN_VARIANT_INDEX").expect("the sentinel arm is skipped"),
+        vec![("Read".to_string(), 0)]
+    );
+    assert!(rows("0").is_err(), "a wildcard naming an index must fail");
 }

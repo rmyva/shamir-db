@@ -61,12 +61,28 @@ impl IntoFieldPath for Vec<String> {
 /// `field` is a path into the record (e.g. `["address", "zip"]`), or
 /// `None` for a record-level error. `code` is a stable, machine-readable
 /// key — human-readable messages live on the frontend (i18n by code).
+///
+/// `#[non_exhaustive]`: validation details grow (severity, path segments),
+/// so downstream code must construct via [`ValidationError::new`] instead of
+/// a struct literal and read the public fields directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ValidationError {
     /// Path into the record, or `None` for record-level.
     pub field: Option<Vec<String>>,
     /// Stable machine-readable error code.
     pub code: String,
+}
+
+impl ValidationError {
+    /// Creates a validation error at `field` (or record-level when `None`)
+    /// with the stable machine-readable `code`.
+    pub fn new(field: Option<Vec<String>>, code: impl Into<String>) -> Self {
+        Self {
+            field,
+            code: code.into(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -77,7 +93,11 @@ pub struct ValidationError {
 ///
 /// An empty `Validation` means **accept**; a non-empty one means
 /// **reject** with the accumulated errors.
+///
+/// `#[non_exhaustive]`: the accumulating result grows (stop-flags, hints);
+/// construct via [`Validation::accept`]/[`Validation::reject`]/[`Validation::error`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Validation {
     errors: Vec<ValidationError>,
     stop: bool,

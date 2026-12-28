@@ -157,10 +157,7 @@ pub(in crate::query::batch) fn failure_result(
                 .collect(),
         ),
     ]));
-    Ok(QueryResult {
-        skipped: true,
-        ..QueryResult::with_value(value)
-    })
+    Ok(QueryResult::with_value(value).with_skipped(true))
 }
 
 pub(in crate::query::batch) fn has_receipt(result: &QueryResult) -> bool {

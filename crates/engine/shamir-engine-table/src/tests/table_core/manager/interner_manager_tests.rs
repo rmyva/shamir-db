@@ -489,10 +489,7 @@ async fn hydration_gap_then_fill_persists_across_reopen() {
 
 fn manager_with_test_quota(store: Arc<dyn Store>) -> InternerManager {
     let mut manager = InternerManager::new(store);
-    manager.set_quota_for_test(InternerQuota {
-        max_names: 2,
-        max_bytes: 1_048_576,
-    });
+    manager.set_quota_for_test(InternerQuota::new(2, 1_048_576));
     manager
 }
 
@@ -678,27 +675,13 @@ async fn process_budget_charges_persisted_dictionary_at_boot_and_releases_on_dro
         let interner = manager.get().await.unwrap();
         assert_eq!(
             budget.usage(),
-            ProcessBudgetUsage {
-                names: 3,
-                logical_bytes: 14,
-                resident_bytes: process_resident_bytes(3, 14),
-                max_names: 4,
-                max_bytes: 16,
-                rejections: 0,
-            }
+            ProcessBudgetUsage::new(3, 14, process_resident_bytes(3, 14), 4, 16, 0)
         );
 
         assert!(interner.touch_ind("dd").unwrap().is_new());
         assert_eq!(
             budget.usage(),
-            ProcessBudgetUsage {
-                names: 4,
-                logical_bytes: 16,
-                resident_bytes: process_resident_bytes(4, 16),
-                max_names: 4,
-                max_bytes: 16,
-                rejections: 0,
-            }
+            ProcessBudgetUsage::new(4, 16, process_resident_bytes(4, 16), 4, 16, 0)
         );
 
         assert!(matches!(
@@ -713,27 +696,10 @@ async fn process_budget_charges_persisted_dictionary_at_boot_and_releases_on_dro
         assert!(interner.get_ind("ee").is_none());
         assert_eq!(
             budget.usage(),
-            ProcessBudgetUsage {
-                names: 4,
-                logical_bytes: 16,
-                resident_bytes: process_resident_bytes(4, 16),
-                max_names: 4,
-                max_bytes: 16,
-                rejections: 1,
-            }
+            ProcessBudgetUsage::new(4, 16, process_resident_bytes(4, 16), 4, 16, 1)
         );
     }
-    assert_eq!(
-        budget.usage(),
-        ProcessBudgetUsage {
-            names: 0,
-            logical_bytes: 0,
-            resident_bytes: 0,
-            max_names: 4,
-            max_bytes: 16,
-            rejections: 1,
-        }
-    );
+    assert_eq!(budget.usage(), ProcessBudgetUsage::new(0, 0, 0, 4, 16, 1));
 
     // Boot recovery re-derives counters after the "restart".
     {
@@ -743,27 +709,10 @@ async fn process_budget_charges_persisted_dictionary_at_boot_and_releases_on_dro
         assert_eq!(reopened.len(), 3);
         assert_eq!(
             budget.usage(),
-            ProcessBudgetUsage {
-                names: 3,
-                logical_bytes: 14,
-                resident_bytes: process_resident_bytes(3, 14),
-                max_names: 4,
-                max_bytes: 16,
-                rejections: 1,
-            }
+            ProcessBudgetUsage::new(3, 14, process_resident_bytes(3, 14), 4, 16, 1)
         );
     }
-    assert_eq!(
-        budget.usage(),
-        ProcessBudgetUsage {
-            names: 0,
-            logical_bytes: 0,
-            resident_bytes: 0,
-            max_names: 4,
-            max_bytes: 16,
-            rejections: 1,
-        }
-    );
+    assert_eq!(budget.usage(), ProcessBudgetUsage::new(0, 0, 0, 4, 16, 1));
 }
 
 #[tokio::test]
@@ -794,17 +743,7 @@ async fn process_budget_refusal_at_boot_is_quota_error_and_leaves_cell_empty() {
         ),
     }
     assert!(manager.interner_cell().get().is_none());
-    assert_eq!(
-        budget.usage(),
-        ProcessBudgetUsage {
-            names: 0,
-            logical_bytes: 0,
-            resident_bytes: 0,
-            max_names: 1,
-            max_bytes: 9,
-            rejections: 1,
-        }
-    );
+    assert_eq!(budget.usage(), ProcessBudgetUsage::new(0, 0, 0, 1, 9, 1));
 
     // Case B: byte limit refuses hydration (9 logical > 8).
     let budget = Arc::new(ProcessInternerBudget::new(ProcessInternerQuota::new(10, 8)));
@@ -822,15 +761,5 @@ async fn process_budget_refusal_at_boot_is_quota_error_and_leaves_cell_empty() {
         ),
     }
     assert!(manager.interner_cell().get().is_none());
-    assert_eq!(
-        budget.usage(),
-        ProcessBudgetUsage {
-            names: 0,
-            logical_bytes: 0,
-            resident_bytes: 0,
-            max_names: 10,
-            max_bytes: 8,
-            rejections: 1,
-        }
-    );
+    assert_eq!(budget.usage(), ProcessBudgetUsage::new(0, 0, 0, 10, 8, 1));
 }

@@ -52,18 +52,14 @@ impl<'a> ScopeRowMeter<'a> {
         match record {
             QueryRecord::Direct(value) => ValueBytes::row_bytes(value),
             QueryRecord::IdBytes(bytes) => 72u64.saturating_add(bytes.len() as u64),
-            QueryRecord::Inserted(_) => ResultSize::result(&QueryResult {
-                records: vec![record.clone()],
-                ..QueryResult::default()
-            })
-            .saturating_sub(80),
+            QueryRecord::Inserted(_) => {
+                ResultSize::result(&QueryResult::default().with_records(vec![record.clone()]))
+                    .saturating_sub(80)
+            }
             QueryRecord::TypedReply(reply) => ResultSize::typed_reply(reply),
             QueryRecord::Full(_, _) | QueryRecord::Projection(_, _) | QueryRecord::Result(_, _) => {
-                ResultSize::result(&QueryResult {
-                    records: vec![record.clone()],
-                    ..QueryResult::default()
-                })
-                .saturating_sub(80)
+                ResultSize::result(&QueryResult::default().with_records(vec![record.clone()]))
+                    .saturating_sub(80)
             }
         }
     }

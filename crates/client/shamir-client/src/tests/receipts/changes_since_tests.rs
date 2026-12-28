@@ -83,42 +83,37 @@ fn typed_batch_response(typed: &ChangesSinceResponse) -> shamir_query_types::bat
     let mut results = TMap::default();
     results.insert(
         OpSlot(0),
-        shamir_query_types::read::QueryResult {
-            records: vec![shamir_query_types::read::QueryRecord::TypedReply(Box::new(
+        shamir_query_types::read::QueryResult::default().with_records(vec![
+            shamir_query_types::read::QueryRecord::TypedReply(Box::new(
                 TypedReplyDto::ChangesSinceResponse(typed.clone()),
-            ))],
-            ..Default::default()
-        },
+            )),
+        ]),
     );
-    shamir_query_types::batch::BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    shamir_query_types::batch::BatchResponse::default()
+        .with_id(0)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 fn batch_response(payload: QueryValue) -> shamir_query_types::batch::BatchResponse {
     let mut results = shamir_collections::TMap::default();
     results.insert(
         OpSlot(0),
-        shamir_query_types::read::QueryResult {
-            records: vec![shamir_query_types::read::QueryRecord::Direct(payload)],
-            ..Default::default()
-        },
+        shamir_query_types::read::QueryResult::default()
+            .with_records(vec![shamir_query_types::read::QueryRecord::Direct(payload)]),
     );
-    shamir_query_types::batch::BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: shamir_collections::TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: shamir_collections::TMap::default(),
-    }
+    shamir_query_types::batch::BatchResponse::default()
+        .with_id(0)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(shamir_collections::TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(shamir_collections::TMap::default())
 }
 
 #[test]

@@ -52,21 +52,20 @@ fn field_path() -> IdPath {
 
 /// Minimal typed nested `BatchRequest` (empty queries, no scopes).
 fn sample_request() -> BatchRequest {
-    BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        durability: None,
-        index_visibility: None,
-        visibility_wait: None,
-        queries: Default::default(),
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_visibility_wait(None)
+        .with_queries(Default::default())
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new())
 }
 
 /// Every `BatchOp` variant exactly once, via real builders.

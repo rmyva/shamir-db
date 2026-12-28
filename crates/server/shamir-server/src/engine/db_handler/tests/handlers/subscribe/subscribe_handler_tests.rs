@@ -118,31 +118,29 @@ async fn activate_subscriptions_injects_sub_id_into_response() {
         },
     );
 
-    let batch = BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    };
+    let batch = BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new());
 
-    let mut response = BatchResponse {
-        id: 1,
-        results: Default::default(),
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: Default::default(),
-    };
+    let mut response = BatchResponse::default()
+        .with_id(1)
+        .with_results(Default::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(Default::default());
     response.results.insert(
         OpSlot(0),
         QueryResult::with_value(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
@@ -226,31 +224,29 @@ async fn activate_subscriptions_enforces_per_connection_cap() {
         );
     }
 
-    let batch = BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    };
+    let batch = BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new());
 
-    let mut response = BatchResponse {
-        id: 1,
-        results: Default::default(),
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: Default::default(),
-    };
+    let mut response = BatchResponse::default()
+        .with_id(1)
+        .with_results(Default::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(Default::default());
     for index in 0..3u64 {
         response.results.insert(
             OpSlot(index),
@@ -329,31 +325,29 @@ async fn bridge_self_exit_releases_registry_slot() {
         },
     );
 
-    let batch = BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    };
+    let batch = BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new());
 
-    let mut response = BatchResponse {
-        id: 1,
-        results: Default::default(),
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: Default::default(),
-    };
+    let mut response = BatchResponse::default()
+        .with_id(1)
+        .with_results(Default::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(Default::default());
     response.results.insert(
         OpSlot(0),
         QueryResult::with_value(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
@@ -624,21 +618,20 @@ fn batch_with_ops(ops: Vec<(&str, BatchOp)>) -> BatchRequest {
             },
         );
     }
-    BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new())
 }
 
 fn response_with_results(entries: Vec<(&str, Option<QueryResultValue>, bool)>) -> BatchResponse {
@@ -646,22 +639,19 @@ fn response_with_results(entries: Vec<(&str, Option<QueryResultValue>, bool)>) -
     for (index, (_alias, value, skipped)) in entries.into_iter().enumerate() {
         results.insert(
             OpSlot(index as u64),
-            QueryResult {
-                value,
-                skipped,
-                ..Default::default()
-            },
+            QueryResult::default()
+                .set_value(value)
+                .with_skipped(skipped),
         );
     }
-    BatchResponse {
-        id: 1,
-        results,
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 5,
-        transaction: None,
-        interner_delta: Default::default(),
-    }
+    BatchResponse::default()
+        .with_id(1)
+        .with_results(results)
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(5)
+        .with_transaction(None)
+        .with_interner_delta(Default::default())
 }
 
 /// The live wire scope fence for `test_db`/`repo` (subscribe sources are

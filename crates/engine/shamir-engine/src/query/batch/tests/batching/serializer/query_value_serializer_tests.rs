@@ -229,33 +229,31 @@ fn optional_fields_present() {
     // exercised here — since the field-id wire cutover it is
     // `Option<QueryResultValue>`, whose serialization is wire-mode-only
     // (`Unresolved` never serializes); the field is left `None`.
-    let res = QueryResult {
-        records: vec![QueryRecord::Result(DVal::Int(1), None)],
-        stats: Some(QueryStats {
+    let res = QueryResult::default()
+        .with_records(vec![QueryRecord::Result(DVal::Int(1), None)])
+        .set_stats(Some(QueryStats {
             index_used: Some("idx_users".to_string()),
             records_scanned: 100,
             records_returned: 10,
             execution_time_us: 500,
-        }),
-        pagination: Some(PaginationInfo {
+        }))
+        .with_pagination(Some(PaginationInfo {
             total_count: Some(100),
             total_pages: Some(10),
             current_page: Some(1),
             page_size: Some(10),
             has_next: true,
             has_prev: false,
-        }),
-        value: None,
-        explain: Some(ExplainPlan {
+        }))
+        .set_value(None)
+        .set_explain(Some(ExplainPlan {
             plan_type: PlanType::IndexScan,
             index_used: Some("idx_users".to_string()),
             estimated_rows: Some(100),
-        }),
-        skipped: false,
-        versions: None,
-        corrupt_records: vec![],
-        ..Default::default()
-    };
+        }))
+        .with_skipped(false)
+        .with_versions(None)
+        .with_corrupt_records(vec![]);
     let m = results_map([("full", res)]);
     let new = to_query_value(&m).expect("numeric rows convert");
     assert_eq!(
@@ -326,18 +324,16 @@ fn skipped_true_emitted() {
     // skipped=true is EMITTED. Confirms the serializer matches, not just
     // "represents bool correctly".
     let res_false = QueryResult::records_only(Vec::new());
-    let res_true = QueryResult {
-        records: Vec::new(),
-        stats: None,
-        pagination: None,
-        value: None,
-        explain: None,
-        skipped: true,
-        versions: None,
-        corrupt_records: Vec::new(),
-        op_id: None,
-        ..QueryResult::default()
-    };
+    let res_true = QueryResult::default()
+        .with_records(Vec::new())
+        .set_stats(None)
+        .with_pagination(None)
+        .set_value(None)
+        .set_explain(None)
+        .with_skipped(true)
+        .with_versions(None)
+        .with_corrupt_records(Vec::new())
+        .with_op_id(None);
     let m = results_map([("a", res_false), ("b", res_true)]);
     let new = to_query_value(&m).expect("new ok");
     assert!(
@@ -356,37 +352,35 @@ fn skipped_true_emitted() {
 fn kitchen_sink() {
     // One alias with a mix of numeric record variants + all optional fields,
     // plus a second alias — a single input exercising every branch at once.
-    let rich = QueryResult {
-        records: vec![
+    let rich = QueryResult::default()
+        .with_records(vec![
             QueryRecord::Result(DVal::Int(1), None),
             QueryRecord::Result(DVal::Int(2), None),
             QueryRecord::Full(map_dval(), None),
-        ],
-        stats: Some(QueryStats {
+        ])
+        .set_stats(Some(QueryStats {
             index_used: None,
             records_scanned: 5,
             records_returned: 5,
             execution_time_us: 1234,
-        }),
-        pagination: Some(PaginationInfo {
+        }))
+        .with_pagination(Some(PaginationInfo {
             total_count: None,
             total_pages: None,
             current_page: None,
             page_size: Some(5),
             has_next: false,
             has_prev: true,
-        }),
-        value: None,
-        explain: Some(ExplainPlan {
+        }))
+        .set_value(None)
+        .set_explain(Some(ExplainPlan {
             plan_type: PlanType::FullScan,
             index_used: None,
             estimated_rows: None,
-        }),
-        skipped: false,
-        versions: None,
-        corrupt_records: vec![],
-        ..Default::default()
-    };
+        }))
+        .with_skipped(false)
+        .with_versions(None)
+        .with_corrupt_records(vec![]);
     let simple = qr(vec![QueryRecord::Result(DVal::Int(7), None)]);
     let m = results_map([("rich", rich), ("simple", simple)]);
     let new = to_query_value(&m).expect("numeric rows convert");
@@ -485,16 +479,16 @@ fn u64_overflow_field_promotes_in_real_stats_and_pagination() {
     // fields that flow through `serialize_u64`. With values > `i64::MAX` they
     // must promote to `Big` in the real `to_query_value` path — proving the
     // F-8 fix reaches the real call sites this serializer exists to serve.
-    let res = QueryResult {
-        records: vec![QueryRecord::Result(DVal::Int(1), None)],
-        stats: Some(QueryStats {
+    let res = QueryResult::default()
+        .with_records(vec![QueryRecord::Result(DVal::Int(1), None)])
+        .set_stats(Some(QueryStats {
             index_used: None,
             records_scanned: u64::MAX,
             records_returned: (i64::MAX as u64) + 1,
             // A u64 that still fits stays Int end-to-end.
             execution_time_us: 42,
-        }),
-        pagination: Some(PaginationInfo {
+        }))
+        .with_pagination(Some(PaginationInfo {
             // `Option<u64>` field — `Some(u64::MAX)` must also promote.
             total_count: Some(u64::MAX),
             total_pages: None,
@@ -502,14 +496,12 @@ fn u64_overflow_field_promotes_in_real_stats_and_pagination() {
             page_size: Some(7),
             has_next: false,
             has_prev: false,
-        }),
-        value: None,
-        explain: None,
-        skipped: false,
-        versions: None,
-        corrupt_records: vec![],
-        ..Default::default()
-    };
+        }))
+        .set_value(None)
+        .set_explain(None)
+        .with_skipped(false)
+        .with_versions(None)
+        .with_corrupt_records(vec![]);
     let m = results_map([("huge", res)]);
 
     // Directly confirm the promoted Big values land with exact magnitude in

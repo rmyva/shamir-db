@@ -58,6 +58,11 @@ pub enum RestUnsupportedOperation {
     /// Credential, user and session administration is TCP-only.
     #[error("credential administration is not available over REST")]
     CredentialAdministration,
+    /// An operation kind this build does not know (`DbRequest` is
+    ///
+    /// `#[non_exhaustive]`); refused rather than silently admitted.
+    #[error("operation is not available over REST")]
+    Unknown,
 }
 
 /// Dispatch failure reasons.

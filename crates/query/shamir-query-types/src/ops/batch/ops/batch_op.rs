@@ -46,8 +46,13 @@ use crate::batch::sub_batch_op::SubBatchOp;
 /// Untrusted request bytes are accepted only through the numeric wire
 /// grammar (field-id-wire §§3/§14): each variant is a one-entry map
 /// `{unsigned id: payload}` and named keys are refused statically.
+///
+/// `#[non_exhaustive]`: batch operations grow with new features, so
+/// downstream `match`es must carry a wildcard arm that refuses an unknown
+/// operation (e.g. return a planner/handler error), never silently accept it.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // dispatch enum: rarely on the stack; boxing cascades through the engine
+#[non_exhaustive]
 pub enum BatchOp {
     /// Read query (SELECT).
     Read(ReadQuery),

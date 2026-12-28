@@ -222,21 +222,20 @@ fn tx_execute_request_roundtrip() {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: "app".into(),
         tx_handle: 42,
-        batch: crate::batch::BatchRequest {
-            id: 1,
-            name: None,
-            transactional: true,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries: shamir_collections::new_map(),
-            return_all: true,
-            return_only: None,
-            limits: Default::default(),
-            interner_epochs: Default::default(),
-            scopes: Vec::new(),
-        },
+        batch: crate::batch::BatchRequest::default()
+            .with_id(1)
+            .with_name(None)
+            .with_transactional(true)
+            .with_isolation(None)
+            .with_durability(None)
+            .with_index_visibility(None)
+            .with_visibility_wait(None)
+            .with_queries(shamir_collections::new_map())
+            .with_return_all(true)
+            .with_return_only(None)
+            .with_limits(Default::default())
+            .with_interner_epochs(Default::default())
+            .with_scopes(Vec::new()),
     };
     let bytes = wire_encode(&req).expect("numeric encode");
     let back: DbRequest = wire_decode(&bytes).expect("numeric decode");

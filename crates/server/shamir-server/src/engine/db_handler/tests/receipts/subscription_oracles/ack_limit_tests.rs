@@ -112,23 +112,16 @@ fn granted_placeholder() -> QueryResultValue {
 fn response_with_grant(entries: Vec<(&str, Option<QueryResultValue>)>) -> BatchResponse {
     let mut results: TMap<String, QueryResult> = Default::default();
     for (alias, value) in entries {
-        results.insert(
-            alias.to_string(),
-            QueryResult {
-                value,
-                ..Default::default()
-            },
-        );
+        results.insert(alias.to_string(), QueryResult::default().set_value(value));
     }
-    BatchResponse {
-        id: 1,
-        results: remap_slots(results),
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 5,
-        transaction: None,
-        interner_delta: Default::default(),
-    }
+    BatchResponse::default()
+        .with_id(1)
+        .with_results(remap_slots(results))
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(5)
+        .with_transaction(None)
+        .with_interner_delta(Default::default())
 }
 
 /// Activation with the reply fully determined before `finalize_reply` runs:
@@ -350,24 +343,20 @@ fn plain_reply(pad_len: usize) -> DbResponse {
     let mut results: TMap<String, QueryResult> = Default::default();
     results.insert(
         "s".to_string(),
-        QueryResult {
-            value: Some(QueryResultValue::Call(dval_from_query_value(
-                &QueryValue::Str("p".repeat(pad_len)),
-                None,
-            ))),
-            ..Default::default()
-        },
+        QueryResult::default().set_value(Some(QueryResultValue::Call(dval_from_query_value(
+            &QueryValue::Str("p".repeat(pad_len)),
+            None,
+        )))),
     );
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 1,
-            results: remap_slots(results),
-            execution_plan: vec![],
-            edge_provenance: Default::default(),
-            execution_time_us: 5,
-            transaction: None,
-            interner_delta: Default::default(),
-        },
+        response: BatchResponse::default()
+            .with_id(1)
+            .with_results(remap_slots(results))
+            .with_execution_plan(vec![])
+            .with_edge_provenance(Default::default())
+            .with_execution_time_us(5)
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
     }
 }
 

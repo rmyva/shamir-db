@@ -51,21 +51,20 @@ fn roundtrip_op_typed(op: BatchOp) -> BatchOp {
 /// A default-shaped `BatchRequest` shell; tests patch the fields they care
 /// about. Keeps the per-test literals to one line (layout: 1000-line cap).
 fn base_batch_request(id: u64) -> BatchRequest {
-    BatchRequest {
-        id,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: TMap::default(),
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(id)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(TMap::default())
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new())
 }
 
 #[test]
@@ -732,15 +731,14 @@ fn batch_request_backward_compat_old_peer_no_field() {
 
 #[test]
 fn batch_response_interner_delta_omitted_when_empty() {
-    let resp = BatchResponse {
-        id: 1,
-        results: TMap::default(),
-        execution_plan: vec![],
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    };
+    let resp = BatchResponse::default()
+        .with_id(1)
+        .with_results(TMap::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default());
     let qv = numeric_qv(&resp);
     assert!(
         numeric_member(&qv, 6).is_none(),
@@ -764,15 +762,14 @@ fn batch_response_interner_delta_tombstone_refused() {
             entries: vec![(7, "alpha".to_string()), (8, "beta".to_string())],
         },
     );
-    let resp = BatchResponse {
-        id: 1,
-        results: TMap::default(),
-        execution_plan: vec![],
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: delta,
-    };
+    let resp = BatchResponse::default()
+        .with_id(1)
+        .with_results(TMap::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(delta);
     let qv = numeric_qv(&resp);
     assert!(
         numeric_member(&qv, 6).is_none(),
@@ -825,15 +822,14 @@ fn batch_response_backward_compat_old_peer_no_field() {
 
 #[test]
 fn batch_response_edge_provenance_omitted_when_empty() {
-    let resp = BatchResponse {
-        id: 1,
-        results: TMap::default(),
-        execution_plan: vec![],
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    };
+    let resp = BatchResponse::default()
+        .with_id(1)
+        .with_results(TMap::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default());
     let bytes = wire_encode(&resp).unwrap();
     let back: BatchResponse = wire_decode(&bytes).unwrap();
     assert_eq!(back, resp);
@@ -850,18 +846,17 @@ fn batch_response_edge_provenance_roundtrip() {
         TMap::default();
     edge_provenance.insert(crate::read::OpSlot(2), orders_provenance);
 
-    let resp = BatchResponse {
-        id: 1,
-        results: TMap::default(),
-        execution_plan: vec![
+    let resp = BatchResponse::default()
+        .with_id(1)
+        .with_results(TMap::default())
+        .with_execution_plan(vec![
             vec![crate::read::OpSlot(0), crate::read::OpSlot(1)],
             vec![crate::read::OpSlot(2)],
-        ],
-        edge_provenance,
-        execution_time_us: 42,
-        transaction: None,
-        interner_delta: TMap::default(),
-    };
+        ])
+        .with_edge_provenance(edge_provenance)
+        .with_execution_time_us(42)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default());
 
     let bytes = wire_encode(&resp).unwrap();
     let back: BatchResponse = wire_decode(&bytes).unwrap();

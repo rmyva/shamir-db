@@ -47,21 +47,10 @@ fn make_batch(n: usize, chain: bool) -> BatchRequest {
             },
         );
     }
-    BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(1)
+        .with_queries(queries)
+        .with_limits(BatchLimits::default())
 }
 
 fn main() {

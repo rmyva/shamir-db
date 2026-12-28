@@ -51,21 +51,20 @@ fn batch_with(op: BatchOp) -> BatchRequest {
             when: None,
         },
     );
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new())
 }
 
 #[test]
@@ -235,21 +234,20 @@ fn rv_client_5212ed16_when_guard_and_foreach_are_scanned() {
             }),
         },
     );
-    let guarded = BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    };
+    let guarded = BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new());
     assert!(
         batch_has_refs(&guarded),
         "a $query ref inside a QueryEntry.when guard must be detected — \

@@ -110,15 +110,14 @@ async fn bridge_codec_pair(_fill_numeric_first: bool, deliver: DeliverMode, db_n
         extensions: Some(registry.clone() as Arc<dyn std::any::Any + Send + Sync>),
     };
     let batch = make_subscribe_batch(deliver.clone(), false);
-    let mut response = BatchResponse {
-        id: 1,
-        results: Default::default(),
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: Default::default(),
-    };
+    let mut response = BatchResponse::default()
+        .with_id(1)
+        .with_results(Default::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(Default::default());
     response.results.insert(
         OpSlot(0),
         shamir_query_types::read::QueryResult::with_value(QueryResultValue::Grant(

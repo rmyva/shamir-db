@@ -167,6 +167,9 @@ fn a_store_that_outlives_the_teardown_reaches_the_shutdown_report() {
 /// Hold one fjall-shaped store root's `lock` and observe the barrier from both
 /// sides of the release.
 async fn run_held_store_lock() {
+    // The clock stands while a blocking job runs, so a loaded machine cannot
+    // spend the short budget before the first probe has answered.
+    tokio::time::pause();
     let temp = tempfile::tempdir().expect("test root");
     let store = temp.path().join("counters");
     std::fs::create_dir_all(&store).expect("store dir");

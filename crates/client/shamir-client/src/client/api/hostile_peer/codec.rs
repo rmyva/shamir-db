@@ -29,23 +29,16 @@ fn projection_batch() -> BatchRequest {
 
 fn reply_body(records: Vec<QueryRecord>) -> Vec<u8> {
     let mut results = new_map();
-    results.insert(
-        OpSlot(0),
-        QueryResult {
-            records,
-            ..QueryResult::default()
-        },
-    );
+    results.insert(OpSlot(0), QueryResult::default().with_records(records));
     wire_encode(&DbResponse::Batch {
-        response: BatchResponse {
-            id: 1,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(1)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map()),
     })
     .expect("test reply encodes")
 }

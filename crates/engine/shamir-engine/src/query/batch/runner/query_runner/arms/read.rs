@@ -186,10 +186,7 @@ impl<'a> QueryRunner<'a> {
         // here (the `ResultSize::assembled` borrow above has ended), so the
         // `BTreeMap<OpSlot, QueryResult>` slot carrier is built by value.
         let sub_batch: BTreeMap<OpSlot, QueryResult> = inner_results.into_iter().collect();
-        Ok(QueryResult {
-            value: Some(QueryResultValue::SubBatch(sub_batch)),
-            ..QueryResult::default()
-        })
+        Ok(QueryResult::default().set_value(Some(QueryResultValue::SubBatch(sub_batch))))
     }
 
     pub(in crate::query::batch::runner::query_runner) async fn run_for_each_arm(

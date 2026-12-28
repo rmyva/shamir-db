@@ -98,6 +98,9 @@ fn guest_op_kind(op: &BatchOp) -> Option<&'static str> {
         BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
         BatchOp::ListJournalHolds(_) => Some("ListJournalHolds"),
         BatchOp::CancelJournalHold(_) => Some("CancelJournalHold"),
+        // `BatchOp` is `#[non_exhaustive]`: unknown variants are refused by
+        // name-less classification instead of silently allowed.
+        _ => Some("Unknown"),
     }
 }
 

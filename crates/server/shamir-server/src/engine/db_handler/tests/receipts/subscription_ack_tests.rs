@@ -95,21 +95,20 @@ fn batch_with_ops(ops: Vec<(&str, BatchOp)>) -> BatchRequest {
             },
         );
     }
-    BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: remap_slots(queries),
-        return_all: true,
-        return_only: None,
-        limits: shamir_query_types::batch::BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(remap_slots(queries))
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(shamir_query_types::batch::BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(Vec::new())
 }
 
 fn legacy_granted_value(sub_id: i64) -> QueryValue {
@@ -125,21 +124,18 @@ fn response_with_results(entries: Vec<(&str, Option<QueryValue>)>) -> BatchRespo
     for (alias, value) in entries {
         results.insert(
             alias.to_string(),
-            QueryResult {
-                value: value.map(|v| QueryResultValue::Call(dval_from_query_value(&v, None))),
-                ..Default::default()
-            },
+            QueryResult::default()
+                .set_value(value.map(|v| QueryResultValue::Call(dval_from_query_value(&v, None)))),
         );
     }
-    BatchResponse {
-        id: 1,
-        results: remap_slots(results),
-        execution_plan: vec![],
-        edge_provenance: Default::default(),
-        execution_time_us: 5,
-        transaction: None,
-        interner_delta: Default::default(),
-    }
+    BatchResponse::default()
+        .with_id(1)
+        .with_results(remap_slots(results))
+        .with_execution_plan(vec![])
+        .with_edge_provenance(Default::default())
+        .with_execution_time_us(5)
+        .with_transaction(None)
+        .with_interner_delta(Default::default())
 }
 
 /// Grant one live subscription through the numeric path and keep it active.

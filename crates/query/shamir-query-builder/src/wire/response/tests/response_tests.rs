@@ -73,15 +73,14 @@ fn batch_resp(
     execution_plan: Vec<Vec<OpSlot>>,
     transaction: Option<TransactionInfo>,
 ) -> BatchResponse {
-    BatchResponse {
-        id: 1,
-        results,
-        execution_plan,
-        execution_time_us: 0,
-        transaction,
-        interner_delta: TMap::default(),
-        edge_provenance: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(1)
+        .with_results(results)
+        .with_execution_plan(execution_plan)
+        .with_execution_time_us(0)
+        .with_transaction(transaction)
+        .with_interner_delta(TMap::default())
+        .with_edge_provenance(TMap::default())
 }
 
 /// Build a `TMap<OpSlot, QueryResult>` from `(slot, records)` pairs.

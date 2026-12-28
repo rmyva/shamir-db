@@ -13,21 +13,20 @@ use crate::write::InsertOp;
 use crate::TableRef;
 
 fn empty_batch() -> BatchRequest {
-    BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: TMap::default(),
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(TMap::default())
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new())
 }
 
 fn entry(op: BatchOp) -> QueryEntry {

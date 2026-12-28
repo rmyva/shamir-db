@@ -84,6 +84,10 @@ fn typed_reply_tag(reply: &TypedReplyDto) -> &'static str {
         TypedReplyDto::ListDirectory(_) => "ListDirectory",
         TypedReplyDto::DictionaryReceipt(_) => "DictionaryReceipt",
         TypedReplyDto::BackupReceipt(_) => "BackupReceipt",
+
+        // `TypedReplyDto` is `#[non_exhaustive]`: unknown payloads are named
+        // "Unknown" instead of silently reporting a known family.
+        _ => "Unknown",
     }
 }
 

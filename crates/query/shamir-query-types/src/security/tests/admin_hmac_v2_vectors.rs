@@ -511,21 +511,20 @@ fn single_op_request(db: &str, op: BatchOp) -> DbRequest {
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: db.to_owned(),
-        batch: BatchRequest {
-            id: 0,
-            name: None,
-            transactional: false,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries,
-            return_all: true,
-            return_only: None,
-            limits: BatchLimits::default(),
-            interner_epochs: TMap::default(),
-            scopes: Vec::new(),
-        },
+        batch: BatchRequest::default()
+            .with_id(0)
+            .with_name(None)
+            .with_transactional(false)
+            .with_isolation(None)
+            .with_durability(None)
+            .with_index_visibility(None)
+            .with_visibility_wait(None)
+            .with_queries(queries)
+            .with_return_all(true)
+            .with_return_only(None)
+            .with_limits(BatchLimits::default())
+            .with_interner_epochs(TMap::default())
+            .with_scopes(Vec::new()),
     }
 }
 

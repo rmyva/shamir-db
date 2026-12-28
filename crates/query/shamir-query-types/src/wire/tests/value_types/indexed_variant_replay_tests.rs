@@ -136,15 +136,14 @@ fn execute_and_batch_production_dtos_match_ci_fixture_bytes() {
     );
     assert_eq!(wire_encode(&DbRequest::Ping).unwrap(), [0x00]);
     let batch = DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results: TMap::default(),
-            execution_plan: Vec::new(),
-            edge_provenance: TMap::default(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: TMap::default(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(TMap::default())
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(TMap::default())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(TMap::default()),
     };
     let batch_bytes = wire_encode(&batch).expect("numeric batch response encodes");
     assert!(

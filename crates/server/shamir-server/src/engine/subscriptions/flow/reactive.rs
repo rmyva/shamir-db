@@ -84,15 +84,14 @@ pub(crate) fn unwrap_reactive_wrapper(
     for (slot, child) in children {
         results.insert(*slot, child.clone());
     }
-    Ok(BatchResponse {
-        id: wrapper.id,
-        results,
-        execution_plan: wrapper.execution_plan,
-        edge_provenance: wrapper.edge_provenance,
-        execution_time_us: wrapper.execution_time_us,
-        transaction: wrapper.transaction,
-        interner_delta: Default::default(),
-    })
+    Ok(BatchResponse::default()
+        .with_id(wrapper.id)
+        .with_results(results)
+        .with_execution_plan(wrapper.execution_plan)
+        .with_edge_provenance(wrapper.edge_provenance)
+        .with_execution_time_us(wrapper.execution_time_us)
+        .with_transaction(wrapper.transaction)
+        .with_interner_delta(Default::default()))
 }
 
 /// Execute a reactive sub-batch under the subscribing actor and return its
@@ -150,21 +149,20 @@ pub(crate) async fn execute_reactive_batch(
             abort_on_skip: false,
         },
     );
-    let wrapper = BatchRequest {
-        id,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: policy.caps.clone(),
-        interner_epochs: Default::default(),
-        scopes: scope_fence,
-    };
+    let wrapper = BatchRequest::default()
+        .with_id(id)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(policy.caps.clone())
+        .with_interner_epochs(Default::default())
+        .with_scopes(scope_fence);
     match db
         .execute_with_policy(actor.clone(), db_name, &wrapper, policy.clone())
         .await
@@ -204,24 +202,25 @@ pub(crate) async fn execute_reactive_call(
             abort_on_skip: false,
         },
     );
-    let batch = BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: policy.caps.clone(),
-        interner_epochs: Default::default(),
-        scopes: live_scope_fence(db, db_name, repo)
-            .await
-            .map(|scope| vec![scope])
-            .unwrap_or_default(),
-    };
+    let batch = BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(policy.caps.clone())
+        .with_interner_epochs(Default::default())
+        .with_scopes(
+            live_scope_fence(db, db_name, repo)
+                .await
+                .map(|scope| vec![scope])
+                .unwrap_or_default(),
+        );
     match db
         .execute_with_policy(actor.clone(), db_name, &batch, policy.clone())
         .await

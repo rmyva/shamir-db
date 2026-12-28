@@ -120,6 +120,7 @@ impl ResultSize {
             corrupt_records,
             op_id,
             ddl_status,
+            ..
         } = result;
         let mut size = 32u64.saturating_add(Self::sequence(records.len()));
         if let Some(receipt) = receipt {

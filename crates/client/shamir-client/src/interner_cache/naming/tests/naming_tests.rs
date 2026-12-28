@@ -75,10 +75,7 @@ fn columns(values: Vec<DVal>, record_id: Option<RecordId>) -> QueryRecord {
 }
 
 fn with_value(value: QueryResultValue) -> QueryResult {
-    QueryResult {
-        value: Some(value),
-        ..QueryResult::default()
-    }
+    QueryResult::default().set_value(Some(value))
 }
 
 fn name(
@@ -157,15 +154,14 @@ async fn nested_batch_and_loop_rows_are_named() {
     let iterations = vec![child("Bob"), child("Cid")];
     results.insert(OpSlot(1), with_value(QueryResultValue::Loop(iterations)));
     // The client sees these values as they come off the wire: unresolved.
-    let response = BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: new_map(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: new_map(),
-    };
+    let response = BatchResponse::default()
+        .with_id(0)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(new_map())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(new_map());
     let bytes = wire_encode(&response).expect("encode");
     let response: BatchResponse = wire_decode(&bytes).expect("decode");
 

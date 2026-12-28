@@ -114,22 +114,15 @@ async fn respond_typed_admin_payload<W: tokio::io::AsyncWriteExt + Unpin>(
     }
     .expect("every export op carries a typed reply");
     let mut results = shamir_collections::new_map();
-    results.insert(
-        slot,
-        QueryResult {
-            records: vec![record],
-            ..QueryResult::default()
-        },
-    );
-    let response = BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: shamir_collections::new_map(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: shamir_collections::new_map(),
-    };
+    results.insert(slot, QueryResult::default().with_records(vec![record]));
+    let response = BatchResponse::default()
+        .with_id(0)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(shamir_collections::new_map())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(shamir_collections::new_map());
     respond(writer, rid, DbResponse::Batch { response }).await;
 }
 
@@ -387,20 +380,16 @@ async fn two_record_result_fails_closed() {
         let mut results = shamir_collections::new_map();
         results.insert(
             slot,
-            QueryResult {
-                records: vec![record.clone(), record],
-                ..QueryResult::default()
-            },
+            QueryResult::default().with_records(vec![record.clone(), record]),
         );
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map());
         respond(&mut writer, rid, DbResponse::Batch { response }).await;
     });
     let error = bound(client.export_status(ENVELOPE_DB))
@@ -434,20 +423,16 @@ async fn non_direct_record_fails_closed() {
         let mut results = shamir_collections::new_map();
         results.insert(
             slot,
-            QueryResult {
-                records: vec![numeric_row_record()],
-                ..QueryResult::default()
-            },
+            QueryResult::default().with_records(vec![numeric_row_record()]),
         );
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map());
         respond(&mut writer, rid, DbResponse::Batch { response }).await;
     });
     let error = bound(client.export_status(ENVELOPE_DB))
@@ -530,22 +515,15 @@ async fn missing_result_fails_closed() {
             },
         )));
         let mut results = shamir_collections::new_map();
-        results.insert(
-            OpSlot(1),
-            QueryResult {
-                records: vec![record],
-                ..QueryResult::default()
-            },
-        );
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        };
+        results.insert(OpSlot(1), QueryResult::default().with_records(vec![record]));
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map());
         respond(&mut writer, rid, DbResponse::Batch { response }).await;
     });
     let error = bound(client.export_status(ENVELOPE_DB))
@@ -705,20 +683,16 @@ async fn numeric_export_refuses_a_numeric_row_record() {
         let mut results = shamir_collections::new_map();
         results.insert(
             slot,
-            QueryResult {
-                records: vec![numeric_row_record()],
-                ..QueryResult::default()
-            },
+            QueryResult::default().with_records(vec![numeric_row_record()]),
         );
-        let response = BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        };
+        let response = BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map());
         respond(&mut writer, rid, DbResponse::Batch { response }).await;
     });
     let error = bound(client.export_status(ENVELOPE_DB))

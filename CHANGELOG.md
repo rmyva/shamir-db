@@ -16,6 +16,28 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Breaking
+- Public growth surface fenced with `#[non_exhaustive]` ahead of 0.1.0:
+  `shamir-query-types` (`BatchRequest`, `BatchResponse`, `QueryResult`,
+  `DbRequest`, `DbResponse`, `BatchOp`, `TypedReplyDto`), `shamir-types`
+  (`InternerError`, `InternerQuotaKind`, `InternerQuota`, `ProcessBudgetUsage`) and
+  `shamir-sdk` (`ErrorKind`, `Value`, `ValidationError`, `Validation`).
+  Struct literals on the non-exhaustive structs no longer compile outside
+  their defining crate — use `Default` plus the new builders
+  (`BatchRequest::default()…`, `BatchResponse::default()…`,
+  `QueryResult::default()…`), `InternerQuota::new` or
+  `ProcessBudgetUsage::new`. Exhaustive `match`es on the non-exhaustive
+  enums no longer compile outside their defining crates. Downstream matches
+  must handle unknown variants explicitly. `QueryResult::with_value`,
+  `with_explain` and `with_stats` retain their original signatures; the
+  fluent setters are `set_value`, `set_explain` and `set_stats`.
+  Foundation `shamir_types::Value` (including `InnerValue` and `QueryValue`)
+  stays exhaustive so new variants require explicit handling in infallible
+  paths such as hashing, ordering and byte accounting.
+  `RestUnsupportedOperation` gained an `Unknown` variant so REST dispatch
+  can refuse unknown `DbRequest` kinds. `ResourceMeta` is deliberately left
+  exhaustively constructible (≈190 in-tree literals).
+
 ### Fixed
 - HTTP server: after an early response the linger phase could discard up to
   1 023 bytes more than the promised 64 KiB limit, because the last read

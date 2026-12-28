@@ -15,6 +15,8 @@ use crate::server::{
     bounded_probe_for_test, install_re_probe_gate, release_stores, wait_offline_stores_released,
     wait_stores_released, ReleaseOutcome, UnverifiedReason, RE_PROBE_SUBMITS,
 };
+#[cfg(unix)]
+use shamir_test_diag::FlakeGuard;
 use tokio::time::Instant;
 
 /// A fake fjall store root: `lock` + `version` marker files.
@@ -79,7 +81,11 @@ async fn waits_until_the_last_holder_drops_the_lock() {
     );
 }
 
-#[tokio::test]
+// The tests that run with a short budget pause the clock: tokio does not advance
+// it while a blocking job is in flight, so a loaded machine cannot spend the
+// budget before the walk and the first probe have answered.
+
+#[tokio::test(start_paused = true)]
 async fn reports_the_stores_still_locked_after_the_timeout() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = make_store(temp.path(), "held.redb");
@@ -111,7 +117,7 @@ async fn an_offline_wait_outlasts_a_close_that_stalls_the_runtime() {
     assert_eq!(res, Ok(()));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn directories_without_both_markers_are_not_stores() {
     let temp = tempfile::tempdir().expect("tempdir");
     let dir = temp.path().join("not-a-store");
@@ -139,7 +145,7 @@ async fn directories_without_both_markers_are_not_stores() {
 /// instead of `Err(vec![data_dir/users])`; a barrier that cannot probe through
 /// the link at all fails the second half.
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_store_reached_through_a_directory_symlink_is_probed() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
@@ -153,11 +159,16 @@ async fn a_store_reached_through_a_directory_symlink_is_probed() {
     std::os::unix::fs::symlink(&target, &logical).expect("directory symlink");
 
     let holder = hold_lock(&target);
+    // The outcome, not the wrapper's `Err`: a failure then names why the state
+    // was unknown.
+    let guard = FlakeGuard::new("a_store_reached_through_a_directory_symlink_is_probed");
+    guard.mark("store-held");
     assert_eq!(
-        wait_stores_released(&data_dir, Duration::from_millis(100)).await,
-        Err(vec![logical.clone()]),
+        release_stores(&data_dir, Duration::from_millis(100)).await,
+        ReleaseOutcome::StillLocked(vec![logical.clone()]),
         "a store held through a directory symlink must be reported under its logical name"
     );
+    guard.mark("held-reported");
 
     holder.unlock().expect("release the store lock");
     assert!(
@@ -175,7 +186,7 @@ async fn a_store_reached_through_a_directory_symlink_is_probed() {
 /// Mutant: marker metadata errors collapsed into `false` allow the complete
 /// walk to finish empty and incorrectly return `Released`.
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dangling_version_marker_is_a_discovery_gap() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("users");
@@ -199,7 +210,7 @@ async fn a_dangling_version_marker_is_a_discovery_gap() {
 /// the probe follows the dangling link and treats `NotFound` as Unlocked; the
 /// barrier incorrectly reports `Released`.
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dangling_lock_marker_is_a_discovery_gap() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("users");
@@ -363,7 +374,7 @@ fn a_probe_finishing_before_the_deadline_is_an_observation_even_when_polled_late
 /// error, and the former discovery predicate (`lock.is_file()`) did not even
 /// classify this directory as a store — both report `Released` for a store
 /// whose lock was never observed, and the assertion then sees `Released`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unopenable_lock_file_is_unverified_never_released() {
     let temp = tempfile::tempdir().expect("tempdir");
     let store = temp.path().join("users");
@@ -384,7 +395,7 @@ async fn an_unopenable_lock_file_is_unverified_never_released() {
 /// the directory, the walk "completed" with an EMPTY set, and the barrier
 /// reported `Released` although a store held inside was never seen.
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreadable_directory_is_a_gap_not_a_release() {
     let temp = tempfile::tempdir().expect("tempdir");
     let unreadable = temp.path().join("unreadable");

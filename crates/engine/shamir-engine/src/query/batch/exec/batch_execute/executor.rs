@@ -390,17 +390,16 @@ pub(in crate::query::batch) fn execute_batch_impl<'a>(
 
         let elapsed = start.elapsed();
 
-        Ok(BatchResponse {
-            id: request.id,
-            results,
-            execution_plan: std::mem::take(&mut plan.stages),
-            edge_provenance: std::mem::take(&mut plan.edge_provenance),
-            execution_time_us: elapsed.as_micros() as u64,
-            transaction: tx_info,
+        Ok(BatchResponse::default()
+            .with_id(request.id)
+            .with_results(results)
+            .with_execution_plan(std::mem::take(&mut plan.stages))
+            .with_edge_provenance(std::mem::take(&mut plan.edge_provenance))
+            .with_execution_time_us(elapsed.as_micros() as u64)
+            .with_transaction(tx_info)
             // Ambient interner deltas are attached server-side (shamir-db's
             // execute_as post-processing); the engine layer leaves this empty.
-            interner_delta: Default::default(),
-        })
+            .with_interner_delta(Default::default()))
     }) // end Box::pin
 }
 

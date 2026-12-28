@@ -422,10 +422,10 @@ async fn max_length_names_at_repo_limits_snapshot_decodes_and_fits_frame_cap() {
     let max_name_len = shamir_connect::common::wire::dictionary_caps::MAX_NAME_BYTES;
     assert_eq!(max_name_len, MAX_REGISTRATION_NAME_BYTES);
     const COUNT: usize = 32;
-    let shamir = fixture_with_quota(InternerQuota {
-        max_names: COUNT as u64,
-        max_bytes: (COUNT * max_name_len) as u64,
-    })
+    let shamir = fixture_with_quota(InternerQuota::new(
+        COUNT as u64,
+        (COUNT * max_name_len) as u64,
+    ))
     .await;
     let repo = shamir
         .get_db("app")

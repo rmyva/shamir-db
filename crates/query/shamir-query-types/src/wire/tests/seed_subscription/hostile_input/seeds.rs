@@ -169,15 +169,16 @@ fn wait_for_visibility() -> DbRequest {
 /// byte payloads serde_json cannot capture) enters the JSON oracle.
 fn nested_batch_response() -> DbResponse {
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results: new_map(),
-            execution_plan: vec![vec![OpSlot(0), OpSlot(1)], vec![OpSlot(2)]],
-            edge_provenance: new_map(),
-            execution_time_us: 1_234,
-            transaction: Some(crate::batch::TransactionInfo::committed(7, 100, 101, true)),
-            interner_delta: new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(new_map())
+            .with_execution_plan(vec![vec![OpSlot(0), OpSlot(1)], vec![OpSlot(2)]])
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(1_234)
+            .with_transaction(Some(crate::batch::TransactionInfo::committed(
+                7, 100, 101, true,
+            )))
+            .with_interner_delta(new_map()),
     }
 }
 
@@ -366,12 +367,9 @@ pub(crate) fn deep_response_frames(codec: Codec, depth: usize) -> Vec<Vec<u8>> {
     };
     response.results.insert(
         OpSlot(0),
-        crate::read::QueryResult {
-            value: Some(crate::read::query_result::QueryResultValue::Call(
-                DVal::Null,
-            )),
-            ..Default::default()
-        },
+        crate::read::QueryResult::default().set_value(Some(
+            crate::read::query_result::QueryResultValue::Call(DVal::Null),
+        )),
     );
     let frame = wire_encode(&root_response).expect("numeric encode");
     let key: &[u8] = &[0x04];

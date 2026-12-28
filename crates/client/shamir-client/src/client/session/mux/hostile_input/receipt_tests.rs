@@ -67,10 +67,7 @@ fn expected() -> TransactionInfo {
 /// Typed `QueryResult` shell (row-less, receipt only) as the server stores
 /// it inside a container's `value` map.
 fn nested_shell(receipt: TransactionInfo) -> shamir_query_types::read::QueryResult {
-    shamir_query_types::read::QueryResult {
-        receipt: Some(receipt),
-        ..Default::default()
-    }
+    shamir_query_types::read::QueryResult::default().with_receipt(Some(receipt))
 }
 
 /// Always-resolving dictionary scope (FNV-1a of the spelling, mirroring the
@@ -112,42 +109,38 @@ fn sub_batch_request() -> BatchRequest {
             abort_on_skip: false,
         },
     );
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: Default::default(),
-        interner_epochs: TMap::default(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(Default::default())
+        .with_interner_epochs(TMap::default())
+        .with_scopes(Vec::new())
 }
 
 fn sub_batch_response(value: QueryResultValue) -> BatchResponse {
     let mut map = TMap::default();
     map.insert(
         OpSlot(0),
-        shamir_query_types::read::QueryResult {
-            records: Vec::new(),
-            value: Some(value),
-            ..Default::default()
-        },
+        shamir_query_types::read::QueryResult::default()
+            .with_records(Vec::new())
+            .set_value(Some(value)),
     );
-    BatchResponse {
-        id: 0,
-        results: map,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(map)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 fn nested_container(receipt: TransactionInfo) -> QueryResultValue {

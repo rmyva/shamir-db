@@ -13,7 +13,12 @@ use crate::admin::types::schema_migration::protocol::{
 use super::typed_reply_id::ReplyTypeId;
 
 /// Typed payloads supported at the reply-record slot.
+///
+/// `#[non_exhaustive]`: new typed receipts are added over releases, so
+/// downstream `match`es must carry a wildcard arm that refuses an unknown
+/// payload, never silently accept it.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum TypedReplyDto {
     ExportStartReceipt(ExportStartReceipt),
     ExportStatusReceipt(ExportStatusReceipt),

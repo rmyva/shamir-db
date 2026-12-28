@@ -39,7 +39,12 @@ use crate::batch::transaction_info::TransactionInfo;
 /// Member `6` is the tombstoned `interner_delta`; the local field below is
 /// retained for API compatibility but is never emitted and refused on
 /// decode.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `#[non_exhaustive]`: reply metadata grows (new plan/visibility fields),
+/// so downstream code must construct via [`BatchResponse::default`] plus the
+/// `with_*` builders instead of struct literals.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct BatchResponse {
     /// Echoed request ID from BatchRequest.
     pub id: u64,
@@ -68,6 +73,52 @@ pub struct BatchResponse {
     /// compatibility field only; never emitted on the wire and refused on
     /// decode.
     pub interner_delta: TMap<String, InternerDelta>,
+}
+
+impl BatchResponse {
+    /// Sets `id` — the echoed request ID.
+    pub fn with_id(mut self, id: u64) -> Self {
+        self.id = id;
+        self
+    }
+    /// Sets `results` — results by operation slot.
+    pub fn with_results(mut self, results: TMap<OpSlot, QueryResult>) -> Self {
+        self.results = results;
+        self
+    }
+    /// Adds one slot's result, preserving insertion order.
+    pub fn with_result(mut self, slot: OpSlot, result: QueryResult) -> Self {
+        self.results.insert(slot, result);
+        self
+    }
+    /// Sets `execution_plan` — stages of operation slots (for debugging).
+    pub fn with_execution_plan(mut self, execution_plan: Vec<Vec<OpSlot>>) -> Self {
+        self.execution_plan = execution_plan;
+        self
+    }
+    /// Sets `edge_provenance` — dependency-edge provenance (for debugging).
+    pub fn with_edge_provenance(
+        mut self,
+        edge_provenance: TMap<OpSlot, TMap<OpSlot, EdgeKind>>,
+    ) -> Self {
+        self.edge_provenance = edge_provenance;
+        self
+    }
+    /// Sets `execution_time_us` — total execution time in microseconds.
+    pub fn with_execution_time_us(mut self, execution_time_us: u64) -> Self {
+        self.execution_time_us = execution_time_us;
+        self
+    }
+    /// Sets `transaction` — transaction info (if transactional).
+    pub fn with_transaction(mut self, transaction: Option<TransactionInfo>) -> Self {
+        self.transaction = transaction;
+        self
+    }
+    /// Sets `interner_delta` — tombstoned compatibility field; never emitted.
+    pub fn with_interner_delta(mut self, interner_delta: TMap<String, InternerDelta>) -> Self {
+        self.interner_delta = interner_delta;
+        self
+    }
 }
 
 impl Serialize for BatchResponse {
@@ -270,16 +321,17 @@ impl<'de> Visitor<'de> for ResponseVisitor {
                 }
             }
         }
-        Ok(BatchResponse {
-            id: id.ok_or_else(|| de::Error::missing_field("id"))?,
-            results: results.unwrap_or_default(),
-            execution_plan: execution_plan
-                .ok_or_else(|| de::Error::missing_field("execution_plan"))?,
-            edge_provenance: edge_provenance.unwrap_or_default(),
-            execution_time_us: execution_time_us
-                .ok_or_else(|| de::Error::missing_field("execution_time_us"))?,
-            transaction: transaction.flatten(),
-            interner_delta: TMap::default(),
-        })
+        Ok(BatchResponse::default()
+            .with_id(id.ok_or_else(|| de::Error::missing_field("id"))?)
+            .with_results(results.unwrap_or_default())
+            .with_execution_plan(
+                execution_plan.ok_or_else(|| de::Error::missing_field("execution_plan"))?,
+            )
+            .with_edge_provenance(edge_provenance.unwrap_or_default())
+            .with_execution_time_us(
+                execution_time_us.ok_or_else(|| de::Error::missing_field("execution_time_us"))?,
+            )
+            .with_transaction(transaction.flatten())
+            .with_interner_delta(TMap::default()))
     }
 }

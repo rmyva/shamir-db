@@ -19,15 +19,14 @@ fn every_reply_sample_is_encoded_as_the_numeric_bytes() {
     };
     let pong = DbResponse::Pong;
     let batch = DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results: TMap::default(),
-            execution_plan: Vec::new(),
-            edge_provenance: TMap::default(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: TMap::default(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(TMap::default())
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(TMap::default())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(TMap::default()),
     };
 
     for (name, value) in [("Error", &error), ("Pong", &pong), ("Batch", &batch)] {

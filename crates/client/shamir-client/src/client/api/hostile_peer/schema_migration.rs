@@ -153,15 +153,14 @@ async fn missing_alias_is_typed_refusal_carrying_the_alias() {
     let err = scripted_status(
         &set,
         DbResponse::Batch {
-            response: BatchResponse {
-                id: 0,
-                results: shamir_collections::new_map(),
-                execution_plan: Vec::new(),
-                edge_provenance: shamir_collections::new_map(),
-                execution_time_us: 0,
-                transaction: None,
-                interner_delta: shamir_collections::new_map(),
-            },
+            response: BatchResponse::default()
+                .with_id(0)
+                .with_results(shamir_collections::new_map())
+                .with_execution_plan(Vec::new())
+                .with_edge_provenance(shamir_collections::new_map())
+                .with_execution_time_us(0)
+                .with_transaction(None)
+                .with_interner_delta(shamir_collections::new_map()),
         },
     )
     .await

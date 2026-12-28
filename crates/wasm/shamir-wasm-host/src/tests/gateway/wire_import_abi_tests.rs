@@ -306,20 +306,18 @@ fn unknown_field_reply() -> Vec<u8> {
     let mut results = new_map();
     results.insert(
         OpSlot(0),
-        QueryResult {
-            records: vec![QueryRecord::Full(DVal::Map(row), None)],
-            ..Default::default()
-        },
+        QueryResult::default().with_records(vec![QueryRecord::Full(DVal::Map(row), None)]),
     );
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results,
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("reply encodes as numeric wire bytes");
     wire_decode::<BatchResponse>(&bytes).expect("reply decodes strictly");
     bytes
@@ -348,15 +346,16 @@ async fn numeric_db_execute_round_trips_through_host_and_gateway() {
     batch.query("rows", ReadQuery::new("items"));
     let request = batch.to_msgpack().expect("numeric request");
     wire_decode::<BatchRequest>(&request).expect("numeric request decodes strictly");
-    let response = wire_encode(&BatchResponse {
-        id: 7,
-        results: new_map(),
-        execution_plan: Vec::new(),
-        execution_time_us: 5,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let response = wire_encode(
+        &BatchResponse::default()
+            .with_id(7)
+            .with_results(new_map())
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(5)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("numeric response encodes");
     wire_decode::<BatchResponse>(&response).expect("numeric response decodes strictly");
     let db = Arc::new(ExecuteEchoDb {

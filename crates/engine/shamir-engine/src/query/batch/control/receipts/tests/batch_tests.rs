@@ -582,9 +582,10 @@ fn receipt_accounting_includes_metadata_and_nested_envelope_key() {
             blocking_version: 1,
             reason: VisibilityPendingReason::Timeout,
         });
-    let result = crate::query::read::QueryResult {
-        receipt: Some(receipt.clone()),
-        ..plain.clone()
+    let result = {
+        let mut result = plain.clone();
+        result.receipt = Some(receipt.clone());
+        result
     };
     let size = ResultSize::result(&result);
     assert_eq!(

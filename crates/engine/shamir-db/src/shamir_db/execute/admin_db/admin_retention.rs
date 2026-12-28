@@ -361,12 +361,11 @@ impl ShamirAdminExecutor {
             gap_at: jr.gap_at,
             visible_through,
         };
-        Ok(QueryResult {
-            records: vec![QueryRecord::TypedReply(Box::new(
+        Ok(
+            QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
                 shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(response),
-            ))],
-            ..QueryResult::default()
-        })
+            ))]),
+        )
     }
 }
 

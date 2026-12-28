@@ -196,21 +196,20 @@ fn main() {
                         when: None,
                     },
                 );
-                let insert_request = BatchRequest {
-                    id: 1,
-                    name: None,
-                    transactional: false, // non-tx insert for fast setup
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries: insert_queries,
-                    return_all: false,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                };
+                let insert_request = BatchRequest::default()
+                    .with_id(1)
+                    .with_name(None)
+                    .with_transactional(false)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(insert_queries)
+                    .with_return_all(false)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new());
 
                 // Build the update request (timed)
                 // CRITICAL: Update "email" (INDEXED by idx_email), NOT "score" (unindexed)
@@ -244,21 +243,20 @@ fn main() {
                         when: None,
                     },
                 );
-                let update_request = BatchRequest {
-                    id: 2,
-                    name: None,
-                    transactional: true, // TRANSACTIONAL UPDATE (the measured path)
-                    isolation: None,
-                    visibility_wait: None,
-                    durability: None,
-                    index_visibility: None,
-                    queries: update_queries,
-                    return_all: false,
-                    return_only: None,
-                    limits: Default::default(),
-                    interner_epochs: Default::default(),
-                    scopes: Vec::new(),
-                };
+                let update_request = BatchRequest::default()
+                    .with_id(2)
+                    .with_name(None)
+                    .with_transactional(true)
+                    .with_isolation(None)
+                    .with_visibility_wait(None)
+                    .with_durability(None)
+                    .with_index_visibility(None)
+                    .with_queries(update_queries)
+                    .with_return_all(false)
+                    .with_return_only(None)
+                    .with_limits(Default::default())
+                    .with_interner_epochs(Default::default())
+                    .with_scopes(Vec::new());
 
                 // Insert rows (setup, not timed)
                 execute_batch(

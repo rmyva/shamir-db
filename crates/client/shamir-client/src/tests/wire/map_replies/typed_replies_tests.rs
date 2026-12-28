@@ -71,21 +71,17 @@ fn typed_batch_response(slot: OpSlot, reply: TypedReplyDto) -> DbResponse {
     let mut results = shamir_collections::new_map();
     results.insert(
         slot,
-        QueryResult {
-            records: vec![QueryRecord::TypedReply(Box::new(reply))],
-            ..QueryResult::default()
-        },
+        QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(reply))]),
     );
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map()),
     }
 }
 
@@ -595,21 +591,17 @@ async fn typed_slot_refuses_wrong_family_and_non_typed_records() {
     let mut results = shamir_collections::new_map();
     results.insert(
         OpSlot(0),
-        QueryResult {
-            records: vec![QueryRecord::Result(DVal::Null, None)],
-            ..QueryResult::default()
-        },
+        QueryResult::default().with_records(vec![QueryRecord::Result(DVal::Null, None)]),
     );
     let non_typed = DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map()),
     };
     let error = exchange(
         |op| assert!(matches!(op, BatchOp::ListSubscriptions(_))),
@@ -625,15 +617,14 @@ async fn typed_slot_refuses_wrong_family_and_non_typed_records() {
     let mut empty_results = shamir_collections::new_map();
     empty_results.insert(OpSlot(0), QueryResult::default());
     let no_record = DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results: empty_results,
-            execution_plan: Vec::new(),
-            edge_provenance: shamir_collections::new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(empty_results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(shamir_collections::new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::new_map()),
     };
     let error = exchange(
         |op| assert!(matches!(op, BatchOp::ListSubscriptions(_))),

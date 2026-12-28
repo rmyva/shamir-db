@@ -249,27 +249,19 @@ pub(super) fn batch_req(
     for (slot, entry) in queries {
         map.insert(OpSlot(slot), entry);
     }
-    BatchRequest {
-        id,
-        name: None,
-        transactional,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries: map,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
+    BatchRequest::default()
+        .with_id(id)
+        .with_transactional(transactional)
+        .with_queries(map)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
         // Engine-side scope lookup matches the request scope table by repo
         // name only (FK1 §A slot); the incarnation fence is validated at the
         // shamir-db admission boundary, not here.
-        scopes: vec![ScopeTable {
+        .with_scopes(vec![ScopeTable {
             repo: "main".to_string(),
             incarnation: Vec::new(),
-        }],
-    }
+        }])
 }
 
 /// Response lookup by op slot.

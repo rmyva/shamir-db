@@ -56,21 +56,20 @@ fn numeric_request(
             when: None,
         },
     );
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: false,
-        return_only: Some(vec![OpSlot(0)]),
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes,
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(false)
+        .with_return_only(Some(vec![OpSlot(0)]))
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(scopes)
 }
 
 fn legacy_read(repo: &str, name: &str, filter: Option<Filter>) -> ReadQuery {
@@ -576,6 +575,9 @@ fn guest_surface(op: &BatchOp) -> GuestSurface {
         | BatchOp::ResetShapeStats(_)
         | BatchOp::ListJournalHolds(_)
         | BatchOp::CancelJournalHold(_) => GuestSurface::Refused,
+        // `BatchOp` is `#[non_exhaustive]`: unknown variants are refused
+        // instead of silently treated as allowed guest surface.
+        _ => GuestSurface::Refused,
     }
 }
 

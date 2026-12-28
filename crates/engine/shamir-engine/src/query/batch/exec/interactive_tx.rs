@@ -170,17 +170,16 @@ pub(in crate::query::batch) async fn execute_in_open_tx_with_scope(
     let results = filter_results(all_results, request);
     let elapsed = start.elapsed();
 
-    Ok(BatchResponse {
-        id: request.id,
-        results,
-        execution_plan: std::mem::take(&mut plan.stages),
-        edge_provenance: std::mem::take(&mut plan.edge_provenance),
-        execution_time_us: elapsed.as_micros() as u64,
+    Ok(BatchResponse::default()
+        .with_id(request.id)
+        .with_results(results)
+        .with_execution_plan(std::mem::take(&mut plan.stages))
+        .with_edge_provenance(std::mem::take(&mut plan.edge_provenance))
+        .with_execution_time_us(elapsed.as_micros() as u64)
         // The tx is still open — there is no commit outcome yet.
-        transaction: None,
+        .with_transaction(None)
         // Ambient interner deltas are attached server-side (shamir-db); empty here.
-        interner_delta: Default::default(),
-    })
+        .with_interner_delta(Default::default()))
 }
 
 /// Test-only convenience: calls [`execute_in_open_tx`] via

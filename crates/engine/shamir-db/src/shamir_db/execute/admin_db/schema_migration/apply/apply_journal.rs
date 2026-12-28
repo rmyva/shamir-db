@@ -189,21 +189,18 @@ pub(super) fn applied_value(
     applied_at_unix_micros: u64,
     fence_generation: u64,
 ) -> QueryResult {
-    QueryResult {
-        records: vec![QueryRecord::TypedReply(Box::new(
-            shamir_query_types::read::TypedReplyDto::SchemaMigrationApplyResult(
-                SchemaMigrationApplyResult {
-                    protocol_version,
-                    migration_id,
-                    ordinal,
-                    checksum,
-                    status: String::from("applied"),
-                    applied_at_unix_micros: Some(applied_at_unix_micros),
-                    fence_generation: Some(fence_generation),
-                    error: None,
-                },
-            ),
-        ))],
-        ..QueryResult::default()
-    }
+    QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
+        shamir_query_types::read::TypedReplyDto::SchemaMigrationApplyResult(
+            SchemaMigrationApplyResult {
+                protocol_version,
+                migration_id,
+                ordinal,
+                checksum,
+                status: String::from("applied"),
+                applied_at_unix_micros: Some(applied_at_unix_micros),
+                fence_generation: Some(fence_generation),
+                error: None,
+            },
+        ),
+    ))])
 }

@@ -78,24 +78,23 @@ fn admin_payload_record(data: QueryValue) -> Result<QueryRecord, BatchError> {
 /// rather than embedded in the result.
 pub(super) fn admin_result(data: QueryValue) -> Result<QueryResult, BatchError> {
     let record = admin_payload_record(data)?;
-    Ok(QueryResult {
-        receipt: None,
-        records: vec![record],
-        stats: Some(QueryStats {
+    Ok(QueryResult::default()
+        .with_receipt(None)
+        .with_records(vec![record])
+        .set_stats(Some(QueryStats {
             index_used: None,
             records_scanned: 0,
             records_returned: 1,
             execution_time_us: 0,
-        }),
-        pagination: None,
-        value: None,
-        explain: None,
-        skipped: false,
-        versions: None,
-        corrupt_records: Vec::new(),
-        op_id: None,
-        ddl_status: None,
-    })
+        }))
+        .with_pagination(None)
+        .set_value(None)
+        .set_explain(None)
+        .with_skipped(false)
+        .with_versions(None)
+        .with_corrupt_records(Vec::new())
+        .with_op_id(None)
+        .with_ddl_status(None))
 }
 
 /// Construct a `QueryResult` for a successful DDL operation with an operation ID.
@@ -125,48 +124,46 @@ pub(super) fn admin_result_with_op_id_at(
 ) -> Result<QueryResult, BatchError> {
     let completed_at = system_time_to_unix_millis(now).ok();
     let record = admin_payload_record(data)?;
-    Ok(QueryResult {
-        receipt: None,
-        records: vec![record],
-        stats: Some(QueryStats {
+    Ok(QueryResult::default()
+        .with_receipt(None)
+        .with_records(vec![record])
+        .set_stats(Some(QueryStats {
             index_used: None,
             records_scanned: 0,
             records_returned: 1,
             execution_time_us: 0,
-        }),
-        pagination: None,
-        value: None,
-        explain: None,
-        skipped: false,
-        versions: None,
-        corrupt_records: Vec::new(),
-        op_id: Some(op_id),
-        ddl_status: completed_at.map(|completed_at| DdlOpState::Succeeded { completed_at }),
-    })
+        }))
+        .with_pagination(None)
+        .set_value(None)
+        .set_explain(None)
+        .with_skipped(false)
+        .with_versions(None)
+        .with_corrupt_records(Vec::new())
+        .with_op_id(Some(op_id))
+        .with_ddl_status(completed_at.map(|completed_at| DdlOpState::Succeeded { completed_at })))
 }
 
 /// Construct a `QueryResult` for a successful admin operation whose reply
 /// is an existing typed reply DTO (numeric reply-record slot). Mirrors
 /// [`admin_result`]'s skeleton with the single record being the typed DTO.
 pub(super) fn admin_typed_result(dto: TypedReplyDto) -> Result<QueryResult, BatchError> {
-    Ok(QueryResult {
-        receipt: None,
-        records: vec![QueryRecord::TypedReply(Box::new(dto))],
-        stats: Some(QueryStats {
+    Ok(QueryResult::default()
+        .with_receipt(None)
+        .with_records(vec![QueryRecord::TypedReply(Box::new(dto))])
+        .set_stats(Some(QueryStats {
             index_used: None,
             records_scanned: 0,
             records_returned: 1,
             execution_time_us: 0,
-        }),
-        pagination: None,
-        value: None,
-        explain: None,
-        skipped: false,
-        versions: None,
-        corrupt_records: Vec::new(),
-        op_id: None,
-        ddl_status: None,
-    })
+        }))
+        .with_pagination(None)
+        .set_value(None)
+        .set_explain(None)
+        .with_skipped(false)
+        .with_versions(None)
+        .with_corrupt_records(Vec::new())
+        .with_op_id(None)
+        .with_ddl_status(None))
 }
 
 /// Convert a clock reading to the DDL status timestamp, rejecting pre-epoch values.

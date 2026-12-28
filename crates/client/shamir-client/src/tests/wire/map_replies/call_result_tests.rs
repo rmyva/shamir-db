@@ -86,44 +86,37 @@ fn batch_response(slot: OpSlot, result: QueryResult) -> DbResponse {
     let mut results = new_map();
     results.insert(slot, result);
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(results)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map()),
     }
 }
 
 fn call_response(slot: OpSlot, value: DVal) -> DbResponse {
     batch_response(
         slot,
-        QueryResult {
-            value: Some(QueryResultValue::Call(value)),
-            ..QueryResult::default()
-        },
+        QueryResult::default().set_value(Some(QueryResultValue::Call(value))),
     )
 }
 
 fn dump_response(slot: OpSlot, watermark: u64, entries: &[(u64, &str)]) -> DbResponse {
     batch_response(
         slot,
-        QueryResult {
-            records: vec![QueryRecord::TypedReply(Box::new(
-                TypedReplyDto::DictionaryReceipt(DictionaryReceipt::Dump(DictionaryDumpReceipt {
-                    incarnation: INC,
-                    watermark,
-                    entries: entries
-                        .iter()
-                        .map(|(id, name)| (*id, (*name).to_owned()))
-                        .collect(),
-                })),
-            ))],
-            ..QueryResult::default()
-        },
+        QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
+            TypedReplyDto::DictionaryReceipt(DictionaryReceipt::Dump(DictionaryDumpReceipt {
+                incarnation: INC,
+                watermark,
+                entries: entries
+                    .iter()
+                    .map(|(id, name)| (*id, (*name).to_owned()))
+                    .collect(),
+            })),
+        ))]),
     )
 }
 
@@ -268,19 +261,13 @@ async fn call_result_keeps_absent_versus_present_nil() {
         .expect("absent value is not an error");
     assert_eq!(absent, None, "an absent value stays absent");
 
-    let present_nil = QueryResult {
-        value: Some(QueryResultValue::Call(DVal::Null)),
-        ..QueryResult::default()
-    };
+    let present_nil = QueryResult::default().set_value(Some(QueryResultValue::Call(DVal::Null)));
     let decoded = await_bounded(client.decode_call_result(DB, REPO, &present_nil))
         .await
         .expect("present nil decodes");
     assert_eq!(decoded, Some(QueryValue::Null));
 
-    let scalar = QueryResult {
-        value: Some(QueryResultValue::Call(DVal::Int(9))),
-        ..QueryResult::default()
-    };
+    let scalar = QueryResult::default().set_value(Some(QueryResultValue::Call(DVal::Int(9))));
     let decoded = await_bounded(client.decode_call_result(DB, REPO, &scalar))
         .await
         .expect("scalar decodes");
@@ -291,10 +278,7 @@ async fn call_result_keeps_absent_versus_present_nil() {
 async fn call_result_refuses_non_call_and_unsupported_nodes() {
     let (client, _reader, _writer) = client_for_test();
 
-    let wrong_kind = QueryResult {
-        value: Some(QueryResultValue::Loop(Vec::new())),
-        ..QueryResult::default()
-    };
+    let wrong_kind = QueryResult::default().set_value(Some(QueryResultValue::Loop(Vec::new())));
     let error = await_bounded(client.decode_call_result(DB, REPO, &wrong_kind))
         .await
         .expect_err("a loop value is not a Call result");

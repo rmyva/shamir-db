@@ -374,10 +374,10 @@ impl InternerManager {
                 // overridable via SHAMIR_INTERNER_MAX_NAMES / _BYTES).
                 // Tests inject a quota directly so they never mutate env.
                 #[allow(unused_mut)]
-                let mut quota = InternerQuota {
-                    max_names: instance_defaults::interner_max_names(),
-                    max_bytes: instance_defaults::interner_max_name_bytes(),
-                };
+                let mut quota = InternerQuota::new(
+                    instance_defaults::interner_max_names(),
+                    instance_defaults::interner_max_name_bytes(),
+                );
                 #[cfg(any(test, feature = "test-util"))]
                 if let Some(q) = test_quota {
                     quota = q;

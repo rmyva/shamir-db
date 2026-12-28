@@ -34,10 +34,7 @@ fn pending(visible_through: u64, reason: VisibilityPendingReason) -> VisibilityS
 }
 
 fn shell(receipt: TransactionInfo) -> shamir_query_types::read::QueryResult {
-    shamir_query_types::read::QueryResult {
-        receipt: Some(receipt),
-        ..Default::default()
-    }
+    shamir_query_types::read::QueryResult::default().with_receipt(Some(receipt))
 }
 
 /// Always-resolving dictionary scope (FNV-1a of the spelling, mirroring the
@@ -85,15 +82,14 @@ fn response_with(results: impl IntoIterator<Item = (u64, TransactionInfo)>) -> B
     for (slot, receipt) in results {
         map.insert(shamir_query_types::read::OpSlot(slot), shell(receipt));
     }
-    BatchResponse {
-        id: 0,
-        results: map,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(map)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 fn db_response_bytes(response: &DbResponse) -> Vec<u8> {
@@ -264,14 +260,14 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
     let log: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let capture = log.clone();
     let response = DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results: {
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results({
                 let mut results = TMap::default();
                 results.insert(
                     shamir_query_types::read::OpSlot(0),
-                    shamir_query_types::read::QueryResult {
-                        records: vec![shamir_query_types::read::QueryRecord::TypedReply(Box::new(
+                    shamir_query_types::read::QueryResult::default().with_records(vec![
+                        shamir_query_types::read::QueryRecord::TypedReply(Box::new(
                             shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(
                                 crate::ChangesSinceResponse {
                                     changes_since: 41,
@@ -280,18 +276,16 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
                                     visible_through: Some(40),
                                 },
                             ),
-                        ))],
-                        ..Default::default()
-                    },
+                        )),
+                    ]),
                 );
                 results
-            },
-            execution_plan: Vec::new(),
-            edge_provenance: TMap::default(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: TMap::default(),
-        },
+            })
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(TMap::default())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(TMap::default()),
     };
     let decoded = changes_since_via(
         logging_send(capture, response),

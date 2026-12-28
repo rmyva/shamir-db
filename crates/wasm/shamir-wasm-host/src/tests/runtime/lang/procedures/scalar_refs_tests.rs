@@ -31,18 +31,21 @@ struct MintState {
 }
 
 fn canned_response() -> Vec<u8> {
-    let bytes = wire_encode(&BatchResponse {
-        id: 0,
-        results: [0u64, 1, 2]
-            .into_iter()
-            .map(|slot| (OpSlot(slot), QueryResult::default()))
-            .collect(),
-        execution_plan: Vec::new(),
-        execution_time_us: 0,
-        edge_provenance: Default::default(),
-        transaction: None,
-        interner_delta: Default::default(),
-    })
+    let bytes = wire_encode(
+        &BatchResponse::default()
+            .with_id(0)
+            .with_results(
+                [0u64, 1, 2]
+                    .into_iter()
+                    .map(|slot| (OpSlot(slot), QueryResult::default()))
+                    .collect(),
+            )
+            .with_execution_plan(Vec::new())
+            .with_execution_time_us(0)
+            .with_edge_provenance(Default::default())
+            .with_transaction(None)
+            .with_interner_delta(Default::default()),
+    )
     .expect("reference response encodes as numeric wire bytes");
     wire_decode::<BatchResponse>(&bytes).expect("reference response decodes strictly");
     bytes

@@ -936,22 +936,15 @@ fn receipt_response(
 ) -> DbResponse {
     let slot = slot.unwrap_or(shamir_query_types::read::OpSlot(0));
     let mut results = shamir_collections::TMap::default();
-    results.insert(
-        slot,
-        QueryResult {
-            records: vec![record],
-            ..QueryResult::default()
-        },
-    );
+    results.insert(slot, QueryResult::default().with_records(vec![record]));
     DbResponse::Batch {
-        response: shamir_query_types::batch::BatchResponse {
-            id: batch.id,
-            results,
-            execution_plan: vec![vec![slot]],
-            edge_provenance: shamir_collections::TMap::default(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: shamir_collections::TMap::default(),
-        },
+        response: shamir_query_types::batch::BatchResponse::default()
+            .with_id(batch.id)
+            .with_results(results)
+            .with_execution_plan(vec![vec![slot]])
+            .with_edge_provenance(shamir_collections::TMap::default())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(shamir_collections::TMap::default()),
     }
 }

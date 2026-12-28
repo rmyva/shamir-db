@@ -126,22 +126,18 @@ fn response(results: Vec<QueryResult>) -> BatchResponse {
     for (slot, result) in results.into_iter().enumerate() {
         slots.insert(OpSlot(slot as u64), result);
     }
-    BatchResponse {
-        id: 0,
-        results: slots,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(slots)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 fn rows(records: Vec<QueryRecord>) -> QueryResult {
-    QueryResult {
-        records,
-        ..Default::default()
-    }
+    QueryResult::default().with_records(records)
 }
 
 fn receipt(receipt: DictionaryReceipt) -> QueryResult {
@@ -328,12 +324,9 @@ fn replayed_replies_are_what_this_side_encodes() {
     projected.insert(OutputSlot(0), text("a"));
     projected.insert(OutputSlot(1), DVal::Uint(u64::MAX));
     let projection = QueryRecord::Projection(projected, Some(ID2.parse().expect("record id")));
-    let grant = QueryResult {
-        value: Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
-            SubscribeGrant::granted(1, 7),
-        ))),
-        ..Default::default()
-    };
+    let grant = QueryResult::default().set_value(Some(QueryResultValue::Grant(
+        SubscriptionResultValue::Subscribe(SubscribeGrant::granted(1, 7)),
+    )));
     let mut read = response(vec![rows(vec![full]), rows(vec![projection]), grant]);
     read.execution_plan = vec![vec![OpSlot(0), OpSlot(1), OpSlot(2)]];
     read.execution_time_us = 5;

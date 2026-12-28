@@ -173,51 +173,45 @@ fn id_slot_batch_response_is_the_local_ffi_buffer_twin() {
     let mut results = TMap::default();
     results.insert(
         OpSlot(0),
-        QueryResult {
-            records: Vec::new(),
-            value: Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
-                SubscribeGrant::granted(1, 7),
+        QueryResult::default()
+            .with_records(Vec::new())
+            .set_value(Some(QueryResultValue::Grant(
+                SubscriptionResultValue::Subscribe(SubscribeGrant::granted(1, 7)),
             ))),
-            ..Default::default()
-        },
     );
     results.insert(
         OpSlot(1),
-        QueryResult {
-            records: Vec::new(),
-            value: Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
-                SubscribeGrant::refused(1, WireFault::code(WireFaultCode::UnsupportedOperation)),
+        QueryResult::default()
+            .with_records(Vec::new())
+            .set_value(Some(QueryResultValue::Grant(
+                SubscriptionResultValue::Subscribe(SubscribeGrant::refused(
+                    1,
+                    WireFault::code(WireFaultCode::UnsupportedOperation),
+                )),
             ))),
-            ..Default::default()
-        },
     );
     results.insert(
         OpSlot(2),
-        QueryResult {
-            records: Vec::new(),
-            value: Some(QueryResultValue::Grant(
+        QueryResult::default()
+            .with_records(Vec::new())
+            .set_value(Some(QueryResultValue::Grant(
                 SubscriptionResultValue::Unsubscribe(UnsubscribeGrant::new(u64::MAX)),
-            )),
-            ..Default::default()
-        },
+            ))),
     );
     results.insert(
         OpSlot(3),
-        QueryResult {
-            records: vec![ordinary_row],
-            value: None,
-            ..Default::default()
-        },
+        QueryResult::default()
+            .with_records(vec![ordinary_row])
+            .set_value(None),
     );
-    let built = core::BatchResponse {
-        id: 7,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: TMap::default(),
-        execution_time_us: 0,
-        transaction: None,
-        interner_delta: TMap::default(),
-    };
+    let built = core::BatchResponse::default()
+        .with_id(7)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(0)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default());
 
     // Result values no longer consult a wire-mode flag: outside the numeric
     // wire encoder `to_vec_named` succeeds (nested QueryResult fields are

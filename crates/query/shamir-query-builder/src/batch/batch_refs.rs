@@ -49,22 +49,21 @@ impl Batch {
     /// sent/executed request MUST use [`Batch::try_build`]
     /// (or [`Batch::to_msgpack`]) instead.
     pub fn build(&self) -> BatchRequest {
-        BatchRequest {
-            id: self.id,
-            name: self.name.clone(),
-            transactional: self.transactional,
-            isolation: self.isolation,
-            visibility_wait: self.visibility_wait,
-            durability: self.durability,
-            index_visibility: self.index_visibility,
-            queries: self.slot_queries(),
-            return_all: self.return_all,
-            return_only: self.slot_return_only(),
-            limits: self.limits.clone(),
+        BatchRequest::default()
+            .with_id(self.id)
+            .with_name(self.name.clone())
+            .with_transactional(self.transactional)
+            .with_isolation(self.isolation)
+            .with_visibility_wait(self.visibility_wait)
+            .with_durability(self.durability)
+            .with_index_visibility(self.index_visibility)
+            .with_queries(self.slot_queries())
+            .with_return_all(self.return_all)
+            .with_return_only(self.slot_return_only())
+            .with_limits(self.limits.clone())
             // Retired ambient delta channel (FK1 §B): always empty.
-            interner_epochs: new_map(),
-            scopes: self.scopes.clone(),
-        }
+            .with_interner_epochs(new_map())
+            .with_scopes(self.scopes.clone())
     }
 
     /// Assigned op slots in declaration order.

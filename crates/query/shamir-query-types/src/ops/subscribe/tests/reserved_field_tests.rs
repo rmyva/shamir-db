@@ -64,21 +64,20 @@ fn a_delivered_batch_body_is_searched() {
             abort_on_skip: false,
         },
     );
-    let batch = BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: new_map(),
-        scopes: Vec::new(),
-    };
+    let batch = BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(new_map())
+        .with_scopes(Vec::new());
     let deliver = DeliverMode::Batch(SubBatchOp {
         batch,
         bind: new_map(),

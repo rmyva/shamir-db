@@ -28,15 +28,14 @@ use shamir_types::types::record_id::RecordId;
 // ---------------------------------------------------------------------------
 
 fn batch_response() -> BatchResponse {
-    BatchResponse {
-        id: 0,
-        results: TMap::default(),
-        execution_plan: vec![],
-        edge_provenance: TMap::default(),
-        execution_time_us: 5,
-        transaction: None,
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(0)
+        .with_results(TMap::default())
+        .with_execution_plan(vec![])
+        .with_edge_provenance(TMap::default())
+        .with_execution_time_us(5)
+        .with_transaction(None)
+        .with_interner_delta(TMap::default())
 }
 
 fn operator_status() -> OperatorStatus {
@@ -624,15 +623,14 @@ fn populated_batch_response() -> BatchResponse {
     let mut inner = TMap::default();
     inner.insert(crate::read::OpSlot(0), EdgeKind::DataFlow);
     edge.insert(crate::read::OpSlot(1), inner);
-    BatchResponse {
-        id: 7,
-        results,
-        execution_plan: Vec::new(),
-        edge_provenance: edge,
-        execution_time_us: 5,
-        transaction: Some(TransactionInfo::committed(1, 41, 42, true)),
-        interner_delta: TMap::default(),
-    }
+    BatchResponse::default()
+        .with_id(7)
+        .with_results(results)
+        .with_execution_plan(Vec::new())
+        .with_edge_provenance(edge)
+        .with_execution_time_us(5)
+        .with_transaction(Some(TransactionInfo::committed(1, 41, 42, true)))
+        .with_interner_delta(TMap::default())
 }
 
 fn minimal_batch_response() -> BatchResponse {

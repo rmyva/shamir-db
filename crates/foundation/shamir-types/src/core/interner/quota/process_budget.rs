@@ -49,7 +49,11 @@ pub fn resident_name_cost(name_len: usize) -> u64 {
 /// Process-wide admission usage and limits. `max_bytes` bounds
 /// `logical_bytes` (sum of admitted UTF-8 name lengths); `resident_bytes`
 /// is the estimated resident cost with no limit attached.
+///
+/// `#[non_exhaustive]`: telemetry fields are added over time; construct
+/// with [`ProcessBudgetUsage::new`] and read the public fields directly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct ProcessBudgetUsage {
     pub names: u64,
     pub logical_bytes: u64,
@@ -57,6 +61,27 @@ pub struct ProcessBudgetUsage {
     pub max_names: u64,
     pub max_bytes: u64,
     pub rejections: u64,
+}
+
+impl ProcessBudgetUsage {
+    /// Creates a usage snapshot from the atomic counters.
+    pub const fn new(
+        names: u64,
+        logical_bytes: u64,
+        resident_bytes: u64,
+        max_names: u64,
+        max_bytes: u64,
+        rejections: u64,
+    ) -> Self {
+        Self {
+            names,
+            logical_bytes,
+            resident_bytes,
+            max_names,
+            max_bytes,
+            rejections,
+        }
+    }
 }
 
 /// Atomic process-wide dictionary budget shared by all admitting interners.

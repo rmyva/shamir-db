@@ -152,15 +152,14 @@ pub(super) fn rows(results: Vec<(u64, Vec<QueryRecord>)>) -> DbResponse {
         out.insert(OpSlot(slot), QueryResult::records_only(records));
     }
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 0,
-            results: out,
-            execution_plan: Vec::new(),
-            edge_provenance: new_map(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: new_map(),
-        },
+        response: BatchResponse::default()
+            .with_id(0)
+            .with_results(out)
+            .with_execution_plan(Vec::new())
+            .with_edge_provenance(new_map())
+            .with_execution_time_us(0)
+            .with_transaction(None)
+            .with_interner_delta(new_map()),
     }
 }
 

@@ -93,33 +93,13 @@ fn nested_loop_reply(levels: usize, leaf_arrays: usize) -> DbResponse {
     let mut value = QueryResultValue::Call(nested_dval_array(leaf_arrays));
     for _ in 0..levels {
         let mut slots = BTreeMap::new();
-        slots.insert(
-            OpSlot(0),
-            QueryResult {
-                value: Some(value),
-                ..Default::default()
-            },
-        );
+        slots.insert(OpSlot(0), QueryResult::default().set_value(Some(value)));
         value = QueryResultValue::Loop(vec![slots]);
     }
     let mut results: TMap<OpSlot, QueryResult> = TMap::default();
-    results.insert(
-        OpSlot(0),
-        QueryResult {
-            value: Some(value),
-            ..Default::default()
-        },
-    );
+    results.insert(OpSlot(0), QueryResult::default().set_value(Some(value)));
     DbResponse::Batch {
-        response: BatchResponse {
-            id: 1,
-            results,
-            execution_plan: Vec::new(),
-            edge_provenance: TMap::default(),
-            execution_time_us: 0,
-            transaction: None,
-            interner_delta: TMap::default(),
-        },
+        response: BatchResponse::default().with_id(1).with_results(results),
     }
 }
 

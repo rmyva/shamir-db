@@ -48,21 +48,20 @@ fn queries_map(n: usize) -> TMap<OpSlot, QueryEntry> {
 /// Full `BatchRequest` literal with the given `queries` map. `name` is local
 /// metadata with `skip_serializing` and is never part of the wire bytes.
 fn batch_with(queries: TMap<OpSlot, QueryEntry>) -> BatchRequest {
-    BatchRequest {
-        id: 0,
-        name: None,
-        transactional: false,
-        isolation: None::<IsolationLevel>,
-        durability: None::<RequestDurability>,
-        index_visibility: None::<IndexVisibility>,
-        visibility_wait: None::<VisibilityWait>,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: shamir_collections::new_map(),
-        scopes: Vec::new(),
-    }
+    BatchRequest::default()
+        .with_id(0)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None::<IsolationLevel>)
+        .with_durability(None::<RequestDurability>)
+        .with_index_visibility(None::<IndexVisibility>)
+        .with_visibility_wait(None::<VisibilityWait>)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(shamir_collections::new_map())
+        .with_scopes(Vec::new())
 }
 
 /// Serialize a full numeric request: the real `DbRequest::Execute` envelope

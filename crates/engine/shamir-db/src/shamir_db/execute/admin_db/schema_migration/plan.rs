@@ -321,12 +321,11 @@ pub(in crate::shamir_db::execute) async fn plan_application_schema(
         next,
         dependencies_resolved,
     );
-    Ok(QueryResult {
-        records: vec![QueryRecord::TypedReply(Box::new(
+    Ok(
+        QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
             shamir_query_types::read::TypedReplyDto::SchemaMigrationPlanResult(result),
-        ))],
-        ..QueryResult::default()
-    })
+        ))]),
+    )
 }
 
 /// Server-side validation of every submitted migration: nothing is trusted

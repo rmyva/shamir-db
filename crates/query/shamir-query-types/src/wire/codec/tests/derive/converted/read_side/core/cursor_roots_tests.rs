@@ -8,10 +8,7 @@ fn query() -> ReadQuery {
 }
 
 fn page(records: Vec<QueryRecord>) -> QueryResult {
-    QueryResult {
-        records,
-        ..QueryResult::default()
-    }
+    QueryResult::default().with_records(records)
 }
 
 /// The canonical §B.6 scope table: one `["main", Inc16 of 00..0f]` entry.

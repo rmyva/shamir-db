@@ -63,6 +63,9 @@ fn unsupported_operation(request: &DbRequest) -> Option<RestUnsupportedOperation
         | DbRequest::GetDdlOpStatus { .. }
         | DbRequest::Status
         | DbRequest::GetRecord { .. } => None,
+        // `DbRequest` is `#[non_exhaustive]`: an unknown request is treated
+        // as unsupported (refused) rather than silently admitted.
+        _ => Some(RestUnsupportedOperation::Unknown),
     }
 }
 

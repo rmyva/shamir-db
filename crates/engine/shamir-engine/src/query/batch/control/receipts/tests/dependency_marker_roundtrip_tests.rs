@@ -52,10 +52,7 @@ fn skipped_call_marker_roundtrips_through_numeric_wire_with_exact_tuple() {
         "Call(DVal) marker must roundtrip byte-exact through the numeric codec"
     );
 
-    let reconstructed = QueryResult {
-        skipped: true,
-        ..QueryResult::with_value(decoded_value)
-    };
+    let reconstructed = QueryResult::with_value(decoded_value).with_skipped(true);
     assert_eq!(
         decoded_tuple(&reconstructed),
         Some(position),

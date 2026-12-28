@@ -344,21 +344,20 @@ async fn watchdog_warns_while_slow_op_still_running() {
         },
     );
 
-    let req = BatchRequest {
-        id: 1,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: vec![wire_scope.clone()],
-    };
+    let req = BatchRequest::default()
+        .with_id(1)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(vec![wire_scope.clone()]);
 
     // Spawn a task that will signal when the op completes.
     let (completion_tx, mut completion_rx) = tokio::sync::oneshot::channel();
@@ -453,21 +452,20 @@ async fn watchdog_no_false_positive_for_fast_ops() {
         },
     );
 
-    let req = BatchRequest {
-        id: 2,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: vec![wire_scope.clone()],
-    };
+    let req = BatchRequest::default()
+        .with_id(2)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(vec![wire_scope.clone()]);
 
     // Execute the batch.
     let result = execute_batch(&req, &resolver, None, Some(&invoker), Actor::System, "test").await;
@@ -527,21 +525,20 @@ async fn watchdog_warns_exactly_once_per_stuck_op() {
         },
     );
 
-    let req = BatchRequest {
-        id: 3,
-        name: None,
-        transactional: false,
-        isolation: None,
-        visibility_wait: None,
-        durability: None,
-        index_visibility: None,
-        queries,
-        return_all: true,
-        return_only: None,
-        limits: BatchLimits::default(),
-        interner_epochs: Default::default(),
-        scopes: vec![wire_scope.clone()],
-    };
+    let req = BatchRequest::default()
+        .with_id(3)
+        .with_name(None)
+        .with_transactional(false)
+        .with_isolation(None)
+        .with_visibility_wait(None)
+        .with_durability(None)
+        .with_index_visibility(None)
+        .with_queries(queries)
+        .with_return_all(true)
+        .with_return_only(None)
+        .with_limits(BatchLimits::default())
+        .with_interner_epochs(Default::default())
+        .with_scopes(vec![wire_scope.clone()]);
 
     // Execute the batch.
     let result = execute_batch(&req, &resolver, None, Some(&invoker), Actor::System, "test").await;

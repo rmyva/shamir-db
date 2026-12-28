@@ -6,16 +6,41 @@ pub const MAX_REPO_REGISTRATION_NAMES: u64 = 1_000_000;
 pub const MAX_REPO_REGISTRATION_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InternerQuotaKind {
     Names,
     Bytes,
 }
+/// Interner admission limits for one repository.
+///
+/// `#[non_exhaustive]`: future quota knobs must not break downstream struct
+/// literals. Construct with [`InternerQuota::new`]; read the public fields
+/// directly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct InternerQuota {
     pub max_names: u64,
     pub max_bytes: u64,
 }
+
+impl InternerQuota {
+    /// Creates a quota admitting at most `max_names` names totalling at
+    /// most `max_bytes` estimated bytes.
+    pub const fn new(max_names: u64, max_bytes: u64) -> Self {
+        Self {
+            max_names,
+            max_bytes,
+        }
+    }
+}
+
+/// Interner bookkeeping failures.
+///
+/// `#[non_exhaustive]`: new rejection reasons are added over time, so
+/// downstream `match`es must carry a wildcard arm that treats an unknown
+/// variant as an error, never as success.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InternerError {
     #[error(
         "interner quota exceeded for {label}: {kind:?} limit {limit} — raise SHAMIR_INTERNER_MAX_NAMES / SHAMIR_INTERNER_MAX_NAME_BYTES (per repository) or SHAMIR_INTERNER_PROCESS_MAX_NAMES / SHAMIR_INTERNER_PROCESS_MAX_NAME_BYTES (process-wide)"

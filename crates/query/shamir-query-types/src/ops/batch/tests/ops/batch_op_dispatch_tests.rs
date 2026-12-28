@@ -31,21 +31,20 @@ fn deep_batch_op(depth: usize) -> BatchOp {
                 abort_on_skip: false,
             },
         );
-        let batch = BatchRequest {
-            id: level as u64 + 1,
-            name: None,
-            transactional: false,
-            isolation: None,
-            durability: None,
-            index_visibility: None,
-            visibility_wait: None,
-            queries,
-            return_all: true,
-            return_only: None,
-            limits: BatchLimits::default(),
-            interner_epochs: TMap::default(),
-            scopes: Vec::new(),
-        };
+        let batch = BatchRequest::default()
+            .with_id(level as u64 + 1)
+            .with_name(None)
+            .with_transactional(false)
+            .with_isolation(None)
+            .with_durability(None)
+            .with_index_visibility(None)
+            .with_visibility_wait(None)
+            .with_queries(queries)
+            .with_return_all(true)
+            .with_return_only(None)
+            .with_limits(BatchLimits::default())
+            .with_interner_epochs(TMap::default())
+            .with_scopes(Vec::new());
         current = match level % 3 {
             0 => BatchOp::Batch(SubBatchOp {
                 batch,
