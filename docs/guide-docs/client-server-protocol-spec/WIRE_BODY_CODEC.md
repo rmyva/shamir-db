@@ -13,22 +13,56 @@ A variant or field has the number in its `id` (or `numeric_id`) where the dictio
 ## What may change without a new query version
 
 * Numbers are only appended. A removed member or variant keeps its number in
-  `reserved`; CI compares the dictionary with the merge base.
+  `reserved`; a numbered list that is removed entirely is recorded with all its
+  numbers (live and already-reserved) in the dictionary's top-level `removed`
+  register, whose rows are kept forever. CI compares the dictionary with the
+  merge base: a number that disappears without `reserved` or a `removed` row,
+  a row that does not match the base exactly, and any reuse or freeing of a
+  registered number all fail.
 * A server may add a fault code or a fault member. A client reads an unknown
   member as absent and an unknown code as `unknown_fault(N)`: not retryable,
   and a write may have been applied. The error replies this covers are
   `DbResponse::Error`; a fault nested in another reply is still read strictly.
   [future-replies.txt](future-replies.txt) holds the common vectors.
-* Requests are strict: a request member or variant the server does not know is
-  refused. A change of the request grammar that an older server must name takes
-  a new `query_version`.
+* Within one query-version major, a success reply tolerates additions: an
+  unknown optional member is ignored, with everything nested inside it, and
+  is neither returned to the caller nor written back in any later request.
+  Everything else in a reply stays strict: a duplicate member (known or
+  unknown), a missing required member, a member of the wrong type, an
+  unknown variant, trailing bytes and a body past the depth cap are
+  refused. A server may add an optional reply member at any time, also to
+  replies to existing requests; only a NEW reply variant is sent in
+  response to a new request variant or option. Requests are strict: an
+  unknown request key is refused, and an optional request key is carried
+  only when its feature is used; a change of the request grammar that an
+  older server must name takes a new `query_version`.
 * `unsupported_query_version` carries the lowest supported version in fault
   member 8 and the highest in member 9.
-* Success replies are strict: a new member of one needs a new `query_version`.
+
+## Success replies within one query-version major (compatibility contract)
+
+This is the normative compatibility contract for EVERY success reply of the
+numeric protocol, in every client (Rust, TypeScript, Node), for the whole
+query-version major.
+
+A success reply is read leniently toward additions and strictly toward
+corruption. Leniently: an unknown optional member is skipped — including
+values nested inside a skipped member — and is neither returned to the
+caller nor written back in any later request. Strictly, and refused: a
+duplicate member id (known or unknown), a missing required member, a member
+of the wrong type, an unknown variant, trailing bytes and a body past the
+depth cap.
+
+Requests stay strict: an unknown request member is refused, and an optional
+request member travels only when its feature is used. An optional reply
+member may be added at any time, also to replies to existing requests; only
+a new reply variant is sent in response to a new request variant or option.
+A duplicate member id remains invalid. A schema change an older peer cannot name
+still takes a new `query_version`.
 
 ## Function and validator artifacts
 
-The `source` and `wasm` members of `create_function`, `check_function` and `create_validator`, and the result of `export_function`, are opaque values: Rust or `shamir` source text, and module bytes as base64 text. The protocol does not interpret them and reads no field names from them. They travel alone, in a batch and inside an application schema migration, and are bounded by the 16 MiB frame and by module admission (module at most 8 MiB, source at most 1 MiB).
+The `source` and `wasm` members of `create_function`, `check_function` and `create_validator`, and the result of `export_function`, are opaque values: `shamir` source text, and module bytes as base64 text. The protocol does not interpret them and reads no field names from them. A request carrying `source` must also carry `lang: "shamir"`: a missing `lang` or `lang: "rust"` is refused (`rust` is no longer built by the server; the reply message points at building the module locally and uploading `wasm`). They travel alone, in a batch and inside an application schema migration, and are bounded by the 16 MiB frame and by module admission (module at most 8 MiB, source at most 1 MiB). Functions and validators created earlier from Rust source keep their stored module on the wire unchanged: `export_function` returns the same bytes as before.
 
 A `call` result is different: it is guest output, not an artifact. A map in it crosses the wire only if every key is a registered field of the call's repo; otherwise the call is refused with `unknown_field_id`.
 

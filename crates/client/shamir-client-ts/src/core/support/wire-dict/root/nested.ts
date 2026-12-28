@@ -32,7 +32,7 @@
  *   plain string, shamir-types/src/entries/secret.rs);
  * - a plain struct is the keyed member map of its table (recursed through
  *   `readStructPayload`/`writeStructPayload`), rejecting unknown members for
- *   a `deny_unknown_fields` type.
+ *   a `deny_unknown_fields` type (skipped in the REPLY context, lane #2618).
  *
  * The recursion depth bound is computed ONCE from the generated table graph
  * (`sliceDepthBudget()`), never from input; exceeding it is a `decode` error.
@@ -51,7 +51,7 @@ import {
   writeBaseValue,
   writeStructPayload,
 } from './payload.js';
-import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../ids/generated/nested.gen.js';
+import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_SPARSE_ENUMS, SLICE_STRUCTS } from '../ids/generated/nested.gen.js';
 import { getAdapter } from '../adapters/index.js';
 import { validateInsertOpRecords } from '../adapters/impl/c4e/insert-record.js';
 import { publishSliceCodec } from '../adapters/slice-codec.js';
@@ -90,6 +90,27 @@ interface ExtEnumTable {
 }
 
 const ENUMS: Readonly<Record<string, readonly string[]>> = SLICE_ENUMS;
+// Seeded unit enums whose variants carry EXPLICIT SPARSE numeric ids ([wire, id] pairs).
+const SPARSE_ENUMS = SLICE_SPARSE_ENUMS as unknown as Readonly<Record<string, readonly (readonly [string, number])[]>>;
+interface SparseEnumMaps {
+  readonly idByWire: ReadonlyMap<string, number>;
+  readonly wireById: ReadonlyMap<number, string>;
+}
+const SPARSE_ENUM_TABLES = new Map<string, SparseEnumMaps>();
+function sparseEnumTable(type: string): SparseEnumMaps {
+  const cached = SPARSE_ENUM_TABLES.get(type);
+  if (cached !== undefined) return cached;
+  const rows = SPARSE_ENUMS[type]!;
+  const idByWire = new Map<string, number>();
+  const wireById = new Map<number, string>();
+  for (const [wire, id] of rows) {
+    idByWire.set(wire, id);
+    wireById.set(id, wire);
+  }
+  const built = { idByWire, wireById };
+  SPARSE_ENUM_TABLES.set(type, built);
+  return built;
+}
 const NEWTYPES: Readonly<Record<string, string>> = SLICE_NEWTYPES;
 // The generated literal infers `serde` as `string[][]`, not the pair tuples of
 // `RootStructField`; the double cast is the same one the root tables use.
@@ -124,6 +145,11 @@ export function isSliceAdapter(type: string): boolean {
   // Own keys only: a name inherited from `Object.prototype` (e.g.
   // `constructor`, `toString`) must not count as adapter-owned.
   return Object.hasOwn(ADAPTER_OWNED, type);
+}
+
+/** True when the type names an explicit-sparse-id unit enum of the slice. */
+export function isSliceSparseEnum(type: string): boolean {
+  return Object.hasOwn(SPARSE_ENUMS, type);
 }
 
 /** The slice's unit-enum wire names of one enum type (declaration order). */
@@ -709,9 +735,9 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
     return {
       id: variant.index,
       unit: false as const,
-      readPayload: (payloadReader: StrictReader, depth: number) => {
-        return readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type));
-      },
+      readPayload: (payloadReader: StrictReader, depth: number): Record<string, unknown> =>
+        // Deny gates THIS frame's unknowns; the reply scope inherits.
+        readStructPayload(payloadReader, fields, SLICE_CODEC, depth, extTable.deny, type, structMemberOverrides(type)),
     };
   });
   const rowById = new Map<number, ExtEnumVariantRow>();
@@ -723,13 +749,19 @@ function extEnumDecodeTable(type: string, extTable: ExtEnumTable): CachedExtTabl
   return built;
 }
 
-/** Read one slice-typed value with the remaining `depth` budget. */
-export function readSliceValue(reader: StrictReader, type: string, depth: number): unknown {
+/** Read one slice-typed value; lane #2618: the reader's reply scope
+ * (`StrictReader.tolerant`) decides whether unknown members skip. An
+ * explicit `true` enters the scope for this one value; `false` is never forced. */
+export function readSliceValue(reader: StrictReader, type: string, depth: number, tolerant = reader.tolerant): unknown {
   if (depth <= 0) {
     throw depthError(type);
   }
+  if (tolerant && !reader.tolerant) {
+    return reader.inReplyScope((r) => readSliceValue(r, type, depth));
+  }
   if (isSliceAdapter(type)) {
-    return getAdapter(type).read(reader, depth);
+    // Lane #2618: the EXPLICIT tolerance reaches the adapter (strict frame in a reply still refuses).
+    return getAdapter(type).read(reader, depth, tolerant);
   }
   const enumVariants = Object.hasOwn(ENUMS, type) ? ENUMS[type] : undefined;
   if (enumVariants !== undefined) {
@@ -740,6 +772,19 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
       throw new WireStrictError('decode', `${type} variant index ${index} outside the declaration order`);
     }
     return enumVariants[Number(index)];
+  }
+  if (isSliceSparseEnum(type)) {
+    // The wire carries the EXPLICIT variant id; a retired id is a HOLE (the `decode` class, never a neighbor).
+    const id = reader.readU64();
+    if (id < 0n || id > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new WireStrictError('decode', `${type} variant id ${id} outside the sparse id table`);
+    }
+    const { wireById } = sparseEnumTable(type);
+    const wire = wireById.get(Number(id));
+    if (wire === undefined) {
+      throw new WireStrictError('decode', `${type} variant id ${id} is not in the sparse id table`);
+    }
+    return wire;
   }
   const extTable = Object.hasOwn(EXT_ENUMS, type) ? effectiveExtTable(type, EXT_ENUMS[type]!) : undefined;
   if (extTable !== undefined) {
@@ -797,6 +842,7 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
     // `positional-struct` class, and a child member's `invalid-shape` is
     // preserved.
     const fields = STRUCT_FIELD_OVERLAYS[type] ?? table.fields;
+    // Deny gates this frame's unknowns; the reader's reply scope inherits.
     const value = readStructPayload(reader, fields, SLICE_CODEC, depth - 1, table.deny, type, structMemberOverrides(type));
     // Rust parity: `InsertOp::deserialize` runs `validate_insert_record` on
     // every record BIN (`types.rs` line 295), so a non-literal, non-template
@@ -811,12 +857,6 @@ export function readSliceValue(reader: StrictReader, type: string, depth: number
       validateInsertOpRecords((value as Record<string, unknown>)['records_idmsgpack']);
     }
     return value;
-  }
-  if (isSliceAdapter(type)) {
-    // An adapter-owned member routes through the closed registry; the budget
-    // is this frame's REMAINING depth, passed on unchanged (`adapter.ts`),
-    // and a missing adapter is the registry's fail-closed wiring bug.
-    return getAdapter(type).read(reader, depth);
   }
   throw new TypeError(`${type} is not a slice type of the wire dictionary`);
 }
@@ -836,6 +876,19 @@ export function writeSliceValue(writer: WireWriter, type: string, value: unknown
       throw new TypeError(`${type} requires one of the wire variant names ${JSON.stringify(enumVariants)}`);
     }
     writer.writeUnsigned(enumVariants.indexOf(value));
+    return;
+  }
+  if (isSliceSparseEnum(type)) {
+    // The named form writes the EXPLICIT id; an unknown wire name is refused.
+    if (typeof value !== 'string') {
+      throw new TypeError(`${type} requires a wire variant name of the sparse id table`);
+    }
+    const { idByWire } = sparseEnumTable(type);
+    const id = idByWire.get(value);
+    if (id === undefined) {
+      throw new TypeError(`${type} variant "${value}" is not in the sparse id table`);
+    }
+    writer.writeUnsigned(id);
     return;
   }
   const extTable = Object.hasOwn(EXT_ENUMS, type) ? effectiveExtTable(type, EXT_ENUMS[type]!) : undefined;
@@ -931,7 +984,7 @@ export function writeSliceValue(writer: WireWriter, type: string, value: unknown
 
 export const SLICE_CODEC: SliceCodec = {
   owns: (type: string) =>
-    isSliceEnum(type) || isSliceExtEnum(type) || isSliceNewtype(type) || isSliceStruct(type) || isSliceAdapter(type),
+    isSliceEnum(type) || isSliceSparseEnum(type) || isSliceExtEnum(type) || isSliceNewtype(type) || isSliceStruct(type) || isSliceAdapter(type),
   read: readSliceValue,
   write: writeSliceValue,
 };

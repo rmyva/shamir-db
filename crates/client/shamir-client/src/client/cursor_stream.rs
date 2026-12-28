@@ -44,7 +44,7 @@ use futures::stream::{self, Stream};
 use shamir_query_types::read::{QueryRecord, QueryResult, ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
-use crate::builder::cursor::{cancel_cursor, create_cursor, fetch_next};
+use crate::builder::cursor::{cancel_cursor, create_cursor_with_version, fetch_next};
 use crate::error::ClientError;
 use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
 use crate::Client;
@@ -181,7 +181,15 @@ async fn step<'a>(
                 });
                 let repo = fence.repo.clone();
                 let asked = asked_size(resized, page_size);
-                let req = create_cursor(db.as_str(), *query, asked, &repo, incarnation);
+                // The negotiated major rides on the request, never a constant.
+                let req = create_cursor_with_version(
+                    u32::from(client.server_query_version()),
+                    db.as_str(),
+                    *query,
+                    asked,
+                    &repo,
+                    incarnation,
+                );
                 match client.roundtrip(&req).await {
                     Ok(DbResponse::CursorPage {
                         cursor_id,

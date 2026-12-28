@@ -83,11 +83,6 @@ pub fn classify(op: &BatchOp) -> Classification {
         BatchOp::GetBufferConfig(_) => Classification::NotExposedGatewayAccepts(DB_DDL),
         BatchOp::AlterBufferConfig(_) => Classification::NotExposedGatewayAccepts(DB_DDL),
         BatchOp::List(_) => Classification::NotExposedGatewayAccepts(DB_DDL),
-        // Migration.
-        BatchOp::StartMigration(_) => Classification::NotExposedGatewayAccepts(MIGRATION),
-        BatchOp::CommitMigration(_) => Classification::NotExposedGatewayAccepts(MIGRATION),
-        BatchOp::RollbackMigration(_) => Classification::NotExposedGatewayAccepts(MIGRATION),
-        BatchOp::MigrationStatus(_) => Classification::NotExposedGatewayAccepts(MIGRATION),
         // Auth.
         BatchOp::CreateUser(_) => Classification::NotExposedGatewayAccepts(AUTH),
         BatchOp::DropUser(_) => Classification::NotExposedGatewayAccepts(AUTH),
@@ -173,9 +168,6 @@ pub fn classify(op: &BatchOp) -> Classification {
 
 const DB_DDL: &str =
     "database/repo/table/index/buffer DDL; the gateway accepts it under the actor's rights, shamir has no builtin to build it";
-
-const MIGRATION: &str =
-    "online engine-migration admin; the gateway accepts it under the actor's rights, shamir has no builtin to build it";
 
 const AUTH: &str =
     "user/role auth admin; the gateway accepts it under the actor's rights, shamir has no builtin to build it";

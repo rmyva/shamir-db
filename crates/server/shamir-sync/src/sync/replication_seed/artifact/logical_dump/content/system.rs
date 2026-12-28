@@ -58,14 +58,16 @@ pub enum Durability {
     Relaxed,
 }
 
-/// The buffer configuration beyond the TTL, as stored.
+/// The buffer configuration beyond the TTL, as stored: the sizing and aging
+/// of the read cache. The former write-back `flush_*` members were removed
+/// because no dump needs them (a delayed write does not exist on this path);
+/// an artifact still carrying them is refused with serde's unknown-field
+/// error naming the key, like any member an older importer never knew.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableBufferSettings {
     pub max_bytes: u64,
     pub max_entries: u64,
-    pub flush_interval_ms: u64,
-    pub flush_batch_size: u64,
 }
 
 /// Table configuration includes its buffer configuration and history retention

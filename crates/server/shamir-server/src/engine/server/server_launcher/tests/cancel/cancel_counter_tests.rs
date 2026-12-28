@@ -295,16 +295,31 @@ async fn run() {
     );
     guard.note("observability bound addr", obs_addr.to_string());
 
+    // Mint a REAL directory user through the launcher-installed
+    // UserAdminPort: task #2630's owner-liveness re-validation resolves the
+    // create_db owner through the boot's PrincipalResolver, so a fabricated
+    // user id (never minted by the directory) is correctly refused with
+    // `Validation("owner … no longer exists")`. Both sessions carry this
+    // same directory-minted user id; distinct sid tags keep their activity
+    // handles distinct.
+    let user_id = handle
+        .shamir
+        .user_admin_port()
+        .expect("launcher installed a user admin port")
+        .create_user("alice-owner", "fixture password for owner", vec![], None)
+        .await
+        .expect("mint live fixture principal");
+
     // Two superuser sessions for the same user: the owner opens the
     // transaction, the second cancels it (same user id ⇒ no Manage needed).
-    let owner = stamped_session(0x51, "alice-owner", [0xAA; 16]);
-    let control = stamped_session(0x52, "alice-control", [0xAA; 16]);
+    let owner = stamped_session(0x51, "alice-owner", user_id);
+    let control = stamped_session(0x52, "alice-control", user_id);
     let owner = store.insert(owner.session_id, owner);
     let control = store.insert(control.session_id, control);
     assert_ne!(owner.activity_handle(), control.activity_handle());
 
     let db = handler.db().clone();
-    let owner_actor = Actor::User(principal64([0xAA; 16]));
+    let owner_actor = Actor::User(principal64(user_id));
     db.create_db_as("app", owner_actor.clone())
         .await
         .expect("create_db");

@@ -1,6 +1,6 @@
 //! `Batch` entry-registration methods for the DDL / admin op families
 //! (database, repository, table, index, function, validator, auth/access,
-//! declarative schema, retention, list operations, migration).
+//! declarative schema, retention, list operations).
 //!
 //! Pure seam extraction from `batch.rs` (1000-line layout limit): same
 //! `impl Batch` surface, no behavior change. Wiring lives in `batch.rs`
@@ -507,28 +507,6 @@ impl Batch {
 
     /// Request the access-control tree.
     pub fn access_tree(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    // ── DDL: migration ────────────────────────────────────────────
-
-    /// Start an online table migration.
-    pub fn start_migration(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Commit a running migration.
-    pub fn commit_migration(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Rollback a running migration.
-    pub fn rollback_migration(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
-        self.add_entry(alias, op.into_batch_op(), true)
-    }
-
-    /// Query the status of a migration.
-    pub fn migration_status(&mut self, alias: impl Into<String>, op: impl IntoBatchOp) -> Handle {
         self.add_entry(alias, op.into_batch_op(), true)
     }
 }

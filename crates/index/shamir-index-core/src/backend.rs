@@ -143,7 +143,7 @@ pub fn contextualize_db_error(error: DbError, context: String) -> DbError {
         | DbError::VisibilityFutureVersion { .. }
         | DbError::VisibilityWaitInvalid { .. }
         | DbError::AsOfVisibilityTimeout { .. }
-        | DbError::MigrationFrozen { .. }
+        | DbError::RenameFrozen { .. }
         | DbError::ResyncRequired(_)
         | DbError::FollowerStateRefused { .. }
         | DbError::SubscriptionCatalogue(_)

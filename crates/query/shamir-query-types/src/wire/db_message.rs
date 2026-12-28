@@ -873,6 +873,17 @@ pub enum DbResponse {
         certificate_sha256: Vec<u8>,
         /// Absolute end of the session, ns since the Unix epoch.
         expires_at_ns: u64,
+        /// Smallest query-language major the server supports. The server
+        /// ALWAYS sends both members; `None` means the granting peer did
+        /// not announce a range (the client refuses such a grant with
+        /// the typed version error — the decode itself must not fail).
+        /// Appended after `expires_at_ns` so the earlier member order
+        /// stays stable.
+        query_version_min: Option<u8>,
+        /// Largest query-language major the server supports. The server
+        /// ALWAYS sends both members; `None` means the granting peer did
+        /// not announce a range (see `query_version_min`).
+        query_version_max: Option<u8>,
     },
     /// Reply to [`DbRequest::IssueRestNonces`].
     RestNoncesIssued {

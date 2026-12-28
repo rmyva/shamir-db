@@ -159,15 +159,6 @@ export function writeKtavConfig(
     port: number;
     origin: string;
     cursors?: { maxCursorsPerSession?: number; idleTimeoutSecs?: number };
-    /**
-     * Opt the spawned test server into the experimental online
-     * storage-migration API (`StartMigration`/`CommitMigration`/
-     * `RollbackMigration`/`MigrationStatus`). Defaults to `false`. Only the
-     * e2e-ddl migration-lifecycle blocks set this — the feature has known
-     * gaps (see KNOWN_LIMITATIONS.md §2) and is disabled by default in every
-     * shipped `deploy/*.ktav` profile.
-     */
-    enableExperimentalMigrationApi?: boolean;
     /** Enable the HTTPS REST listener; its authority is `127.0.0.1:<bound port>`. */
     rest?: boolean;
   },
@@ -243,7 +234,7 @@ security: {
         max_result_size_bytes:    10485760
         max_execution_time_secs:  30
         max_queries_per_batch:    32
-    }${cursorsBlock}${opts.enableExperimentalMigrationApi ? '\n    enable_experimental_migration_api: true' : ''}${restBlock}
+    }${cursorsBlock}${restBlock}
 }
 
 audit: {
@@ -286,7 +277,6 @@ export function generateSelfSignedCert(dir: string, key: 'rsa' | 'ecdsa' = 'rsa'
 export async function startServer(opts?: {
   port?: number;
   cursors?: { maxCursorsPerSession?: number; idleTimeoutSecs?: number };
-  enableExperimentalMigrationApi?: boolean;
   rest?: boolean;
   /** The data directory of a killed server, to start over it. */
   dataDir?: string;
@@ -309,7 +299,6 @@ export async function startServer(opts?: {
     port: requestedPort,
     origin: ORIGIN,
     cursors: opts?.cursors,
-    enableExperimentalMigrationApi: opts?.enableExperimentalMigrationApi,
     rest: opts?.rest,
   });
   const child = spawn(

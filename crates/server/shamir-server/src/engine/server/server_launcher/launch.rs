@@ -407,22 +407,6 @@ impl ServerLauncher {
         )
         .map_err(|e| LaunchFailure::after_lock(e, &config.data_dir, &mut data_dir_lock))?;
 
-        // F-15: opt into the experimental online storage-migration API when
-        // the operator explicitly set `security.enable_experimental_migration_api`
-        // in the config file. This single `Arc<ShamirDb>` (via its internal
-        // `Arc<AtomicBool>` toggle) is the SAME instance every wire-level
-        // `StartMigration` handler reads `experimental_migration_enabled()`
-        // from, so this one boot-time toggle suffices for the whole process.
-        // The flag is `false` by default — the feature has known correctness
-        // gaps (see KNOWN_LIMITATIONS.md §2); never enable in production.
-        if config.security.enable_experimental_migration_api {
-            shamir.enable_experimental_migration_api();
-            tracing::warn!(
-                "experimental online storage-migration API is ENABLED — see \
-                 KNOWN_LIMITATIONS.md §2 for known gaps; do not use in production"
-            );
-        }
-
         // Task #559 §8: one-time boot audit (read-only, WARN-log only, no
         // auto-apply). Diffs shamir-db's Store B against the directory and
         // logs WARN lines for usernames/roles/superuser grants that were
@@ -552,12 +536,7 @@ impl ServerLauncher {
         .with_tx_limits(TxLimitsCap {
             max_tx_bytes: config.security.tx.max_tx_bytes,
         })
-        .with_cursor_limits(CursorLimitsCap {
-            max_cursors_per_session: config.security.cursors.max_cursors_per_session,
-            idle_timeout_secs: config.security.cursors.idle_timeout_secs,
-            max_lifetime_secs: config.security.cursors.max_lifetime_secs,
-            max_cursor_page_size: config.security.cursors.max_cursor_page_size,
-        })
+        .with_cursor_limits(CursorLimitsCap::from(&config.security.cursors))
         .with_byte_budget(byte_budget.clone())
         .with_session_store(session_store.clone())
         .with_session_family_store(family_store.clone())

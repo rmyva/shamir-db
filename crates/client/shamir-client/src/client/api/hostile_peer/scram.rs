@@ -49,7 +49,7 @@ const KDF: KdfParams = KdfParams {
     argon2_version: 0x13,
 };
 const SESSION_MAX_AGE_NS: u64 = 60_000_000_000;
-const SERVER_QUERY_VERSION: u8 = 2;
+const SERVER_QUERY_VERSION: u8 = 5;
 const EXPORTER: [u8; 32] = [0x5A; 32];
 const BOUND: Duration = Duration::from_secs(60);
 
@@ -330,6 +330,7 @@ where
                 connection_nonce: ConnectionNonce::try_generate().ok()?,
                 expires_at_ns: now_ns.saturating_add(3_600_000_000_000),
                 server_query_version: SERVER_QUERY_VERSION,
+                server_min_query_version: Some(SERVER_QUERY_VERSION),
                 dictionaries: Vec::new(),
             };
             let Ok(bytes) = ActivationGrantFrame { session: grant }.encode() else {

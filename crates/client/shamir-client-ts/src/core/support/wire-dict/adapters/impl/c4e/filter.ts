@@ -52,7 +52,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { type StrictReader, readExternalEnum, type ExternalEnumVariant } from '../../../primitives/reader.js';
+import { type StrictReader, readExternalEnum, type ExternalEnumVariant, skipUnknownMember } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { readStructPayload, writeStructPayload, type SliceCodec } from '../../../root/payload.js';
 import { NIL, type RootStructField } from '../../../root/common.js';
@@ -266,12 +266,16 @@ function writeTarget(writer: WireWriter, raw: unknown): void {
  * ordinary nested slice types (`Filter`, `FilterValue`) because the `depth`
  * argument is forwarded untouched to the base codec.
  */
-function filterCodec(): SliceCodec {
+function filterCodec(tolerant?: boolean): SliceCodec {
   const base = sliceCodec();
   return {
     owns: (type: string) => type === FIELD_PATH || base.owns(type),
-    read: (reader: StrictReader, type: string, depth: number) =>
-      type === FIELD_PATH ? readTarget(reader, 'Filter Target') : base.read(reader, type, depth),
+    // Lane #2618: the reply scope (or this frame's EXPLICIT tolerance)
+    // recurses into the nested slice types.
+    read: (reader: StrictReader, type: string, depth: number, frameTolerant?: boolean) =>
+      type === FIELD_PATH
+        ? readTarget(reader, 'Filter Target')
+        : base.read(reader, type, depth, frameTolerant ?? tolerant),
     write: (writer: WireWriter, type: string, value: unknown, depth: number) => {
       if (type === FIELD_PATH) {
         writeTarget(writer, value);
@@ -323,11 +327,15 @@ function readOptionF32(reader: StrictReader): number | null {
  * The `VectorSimilarity` payload (`filter_enum.rs` lines 182-191): members
  * `field` (0, string array), `query` (1, `Vec<f32>`), `k` (2, u32),
  * `ef_search` (3, `Option<u32>`) and `oversample` (4, `Option<f32>`); the
- * two options are omitted when `None`; unknown ids are ignored, a repeated
- * member is `decode`, a missing required member is `decode`, and a
- * positional array at the site keeps `positional-struct`.
+ * two options are omitted when `None`; in the STRICT context unknown ids are
+ * refused (`decode`) and a repeated member is `decode`, a missing required
+ * member is `decode`, and a positional array at the site keeps
+ * `positional-struct`. Lane #2618: in the REPLY context an unknown member
+ * (and the enum-level `deny_unknown_fields` over this variant) is SKIPPED
+ * whole with the remaining budget, and a REPEAT of the same unknown id is
+ * still the `decode` class.
  */
-function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
+function readVectorSimilarity(reader: StrictReader, budget: number, tolerant = reader.tolerant): Record<string, unknown> {
   let count: number;
   try {
     count = reader.readStructHeader();
@@ -340,6 +348,7 @@ function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
     throw error;
   }
   const seen = new Map<number, unknown>();
+  const seenUnknown = new Set<number | bigint>();
   const requireNew = (id: number, what: string): void => {
     if (seen.has(id)) {
       throw new WireStrictError('decode', `Filter.vector_similarity repeats member ${what}`);
@@ -379,8 +388,13 @@ function readVectorSimilarity(reader: StrictReader): Record<string, unknown> {
         seen.set(4, readOptionF32(reader));
         break;
       default:
-        // The enum-level `deny_unknown_fields` covers the VectorSimilarity struct variant.
-        throw new WireStrictError('decode', `Filter.vector_similarity denies the unknown member id ${String(rawKey)}`);
+        if (!tolerant) {
+          throw new WireStrictError('decode', `Filter.vector_similarity denies the unknown member id ${String(rawKey)}`);
+        }
+        // Lane #2618: a reply skips the unknown member; its repeat refuses.
+        // The RAW key (bigint kept) distinguishes every unknown id.
+        skipUnknownMember(reader, rawKey, 'Filter.vector_similarity unknown member', seenUnknown);
+        break;
     }
   }
   for (const id of [0, 1, 2]) {
@@ -483,17 +497,20 @@ function writeVectorSimilarity(writer: WireWriter, value: Record<string, unknown
 export const FILTER_ADAPTER: WireDictAdapter = {
   typeName: 'Filter',
 
-  read(reader, budget) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'Filter: nested slice depth budget exceeded');
     }
-    const codec = filterCodec();
+    // Lane #2618: the EXPLICIT `tolerant` wins over the reader's reply scope
+    // (a strict frame inside a reply still refuses; a tolerant frame inside
+    // a request still skips).
+    const codec = filterCodec(tolerant);
     const variants: ExternalEnumVariant<Record<string, unknown>>[] = VARIANT_NAMES.map((wire, id) => ({
       id,
       unit: false as const,
       readPayload: (payloadReader: StrictReader): Record<string, unknown> => {
         if (wire === 'vector_similarity') {
-          return { ...readVectorSimilarity(payloadReader) };
+          return { ...readVectorSimilarity(payloadReader, budget, tolerant) };
         }
         const rows = VARIANT_ROWS[wire];
         if (rows === undefined) {
@@ -502,7 +519,9 @@ export const FILTER_ADAPTER: WireDictAdapter = {
         // The declaration-index keyed member map; nested members recurse at
         // `budget - 1` (one generated-graph level per adapter frame).
         // Rust `Filter` enum carries `#[serde(deny_unknown_fields)]` (filter_type.rs 15).
-        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`);
+        // Lane #2618: the reply context (a `Cond` inside a schema-receipt
+        // `default`) skips an unknown member instead of refusing it.
+        return readStructPayload(payloadReader, rows, codec, budget - 1, true, `Filter.${wire}`, undefined, tolerant);
       },
     }));
     const decoded = readExternalEnum(reader, variants, 'Filter');

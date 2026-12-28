@@ -6,8 +6,7 @@
  *     → records:[{ table, repo, config: {...} | null }]
  *
  *   {set_buffer_config:'<table>', repo?:'<repo>',
- *    config:{max_bytes, max_entries, ttl_ms?, flush_interval_ms,
- *            flush_batch_size}}
+ *    config:{max_bytes, max_entries, ttl_ms?}}
  *     → records:[{ set_buffer_config, repo, config }]
  *
  *   {alter_buffer_config:'<table>', repo?:'<repo>', patch:{...}}
@@ -18,11 +17,10 @@
  *   - explicit `null`      → clear TTL
  *   - numeric value (ms)   → set TTL
  *
- * The other knobs (max_bytes, max_entries, flush_interval_ms,
- * flush_batch_size) are plain optional.
+ * The other knobs (max_bytes, max_entries) are plain optional.
  *
  * A disk repository has a buffer, an `in_memory` one has none. No write is
- * delayed, so the two write-back knobs keep their defaults (500 ms, 256).
+ * delayed; these settings only size and age the read cache.
  */
 
 'use strict';
@@ -43,8 +41,6 @@ module.exports = async function ({
         max_bytes: 1048576,
         max_entries: 500,
         ttl_ms: 7000,
-        flush_interval_ms: 500,
-        flush_batch_size: 256,
       },
       overrides
     );
@@ -114,7 +110,6 @@ module.exports = async function ({
     assertEq(setRow.set_buffer_config, t);
     assertEq(setRow.config.max_bytes, 1048576);
     assertEq(setRow.config.ttl_ms, 7000);
-    assertEq(setRow.config.flush_interval_ms, 500);
 
     const getResp = await client.execute('default', {
       id: 'get',
@@ -125,8 +120,6 @@ module.exports = async function ({
     assertEq(cfg.max_bytes, 1048576);
     assertEq(cfg.max_entries, 500);
     assertEq(cfg.ttl_ms, 7000);
-    assertEq(cfg.flush_interval_ms, 500);
-    assertEq(cfg.flush_batch_size, 256);
   });
 
   test('alter_buffer_config partial update keeps untouched knobs', async () => {
@@ -155,8 +148,6 @@ module.exports = async function ({
     assertEq(altered.max_bytes, 2097152);
     assertEq(altered.max_entries, 9999);
     // Untouched knobs survive.
-    assertEq(altered.flush_interval_ms, 500);
-    assertEq(altered.flush_batch_size, 256);
     // ttl_ms NOT in patch — must keep seeded value (three-state).
     assertEq(altered.ttl_ms, 7000);
 
@@ -193,7 +184,6 @@ module.exports = async function ({
     );
     // Everything else unchanged.
     assertEq(cfg.max_bytes, 1048576);
-    assertEq(cfg.flush_interval_ms, 500);
   });
 
   test('alter from no prior config falls back to engine defaults', async () => {
@@ -208,8 +198,6 @@ module.exports = async function ({
     const cfg = alterResp.results.a.records[0].config;
     assertEq(cfg.max_entries, 42);
     // Engine defaults from MemBufferConfig::default.
-    assertEq(cfg.flush_interval_ms, 500);
-    assertEq(cfg.flush_batch_size, 256);
   });
 
   test('set_buffer_config persists across batches', async () => {

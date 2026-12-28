@@ -9,10 +9,14 @@ import re
 import sys
 from pathlib import Path
 
-PREFIX = "shamir-client-"
+PREFIX = "@shamir/client-node-"
 
+# napi names the optional platform packages after `binaryName`, and emits them
+# bare (`shamir-client-win32-x64-msvc`) or scoped (`@shamir/client-node-win32-x64-msvc`)
+# depending on the generator version: strip both, and never trust one shape alone.
+PACKAGE_NAME = r"(?:@shamir/client-node-|@shamir/shamir-client-|shamir-client-)"
 PACKAGE_TRY = re.compile(
-    r"^( +)try \{\n\1  const binding = require\('shamir-client-[^']+'\)\n"
+    r"^( +)try \{\n\1  const binding = require\('" + PACKAGE_NAME + r"[^']+'\)\n"
     r".*?^\1\} catch \(e\) \{\n\1  loadErrors\.push\(e\)\n\1\}\n",
     re.MULTILINE | re.DOTALL,
 )
@@ -25,12 +29,12 @@ LOAD_MESSAGE = re.compile(
     re.DOTALL,
 )
 CLEAR_MESSAGE = """const error = new Error(
-      `Cannot find native binding of shamir-client for ${process.platform}-${process.arch}. ` +
+      `Cannot find native binding of @shamir/client-node for ${process.platform}-${process.arch}. ` +
         'This package carries no working file for this platform and none is published ' +
         'to the npm registry: build the binding from the sources of the project.',
     )
 """
-FOREIGN = re.compile(r"""['"]shamir-client-""")
+FOREIGN = re.compile(r"""['"]""" + PACKAGE_NAME)
 
 
 def strip_loader(source):

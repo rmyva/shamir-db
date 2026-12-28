@@ -5,7 +5,7 @@
 //! the base interner snapshot, the repo version clock, and the WAL position.
 //!
 //! Negative control: freezing tables alone does NOT stop an overlay-only
-//! leader (it touches no table token, so the migration freeze never sees
+//! leader (it touches no table token, so the rename freeze never sees
 //! it) — the admission gate is what stops it.
 //!
 //! Deterministic handshakes only; no sleeps as correctness evidence. The
@@ -106,14 +106,14 @@ async fn close_refuses_overlay_only_leader() {
     assert!(!admission.is_closed());
 }
 
-/// Negative control: with the gate OPEN but the table frozen for migration,
+/// Negative control: with the gate OPEN but the table frozen for rename,
 /// the SAME overlay-only commit proceeds and its overlay merge lands in the
 /// base interner — freezing tables alone does not stop it; the gate does.
 #[tokio::test]
 async fn table_freeze_alone_does_not_stop_overlay_only_leader() {
     let repo = fixture("admission_freeze").await;
     let tbl = repo.get_table("t").await.unwrap();
-    let freeze = tbl.begin_migration_freeze_impl().await.unwrap();
+    let freeze = tbl.begin_rename_freeze_impl().await.unwrap();
     assert!(tbl.needs_write_barrier());
 
     let outcome = repo.commit_tx(overlay_only_tx()).await;

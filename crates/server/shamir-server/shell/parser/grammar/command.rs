@@ -8,8 +8,8 @@ use super::options::AuthKind;
 use super::security::{KeyCli, PasswordCli, RestCli, RightsCommand};
 use crate::shell::commands::data::{DataCli, TxCli};
 use crate::shell::commands::manage::{
-    DbCli, DdlCli, EngineMigrationCli, FunctionCli, GroupCli, HoldsCli, IndexCli, ReplicationCli,
-    RepoCli, RoleCli, SchemaCli, ShapesCli, TableCli, UserCli, ValidatorCli,
+    DbCli, DdlCli, FunctionCli, GroupCli, HoldsCli, IndexCli, ReplicationCli, RepoCli, RoleCli,
+    SchemaCli, ShapesCli, TableCli, UserCli, ValidatorCli,
 };
 
 /// The command grammar; no free-form tail, so extra argv tokens are usage refusals.
@@ -168,11 +168,6 @@ pub(in crate::shell::parser) enum Command {
     Ddl {
         #[command(subcommand)]
         action: DdlCli,
-    },
-    /// Online change of a table's storage engine.
-    EngineMigration {
-        #[command(subcommand)]
-        action: EngineMigrationCli,
     },
     /// Online copy of the running server (design §4.7); SCRAM only.
     Backup {

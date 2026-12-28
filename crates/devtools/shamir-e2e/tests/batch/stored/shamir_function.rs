@@ -25,8 +25,7 @@ async fn shamir_function_is_checked_created_called_replaced_and_exported() {
     let checked = fixture
         .admin(
             ddl::check_function()
-                .lang("shamir")
-                .source(V1)
+                .source("shamir", V1)
                 .build()
                 .expect("check builder"),
         )
@@ -36,8 +35,7 @@ async fn shamir_function_is_checked_created_called_replaced_and_exported() {
     fixture
         .admin(
             ddl::create_function("answer")
-                .lang("shamir")
-                .source(V1)
+                .source("shamir", V1)
                 .build()
                 .expect("create builder"),
         )
@@ -46,8 +44,7 @@ async fn shamir_function_is_checked_created_called_replaced_and_exported() {
 
     let replace = |tag: String| {
         ddl::create_function("answer")
-            .lang("shamir")
-            .source(V2)
+            .source("shamir", V2)
             .replace()
             .hmac(tag)
             .build()

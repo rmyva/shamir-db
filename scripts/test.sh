@@ -48,6 +48,7 @@
 #   @oracle   — shamir-tx + shamir-engine + shamir-engine-repo + shamir-engine-table + shamir-engine-tx (Version Oracle area)
 #   @types    — shamir-types + shamir-collections
 #   @storage  — shamir-storage + shamir-wal
+#   @wasm     — shamir-wasm-host + shamir-wasm-admission + shamir-lang
 #   @server   — shamir-server + shamir-server-security + shamir-sync + shamir-connect
 #   @e2e      — shamir-db + shamir-server + shamir-server-security + shamir-sync + shamir-e2e (forces --full)
 #   @all      — every workspace crate (explicit; same as no -p)
@@ -121,6 +122,7 @@ scope_args() {
         @oracle)   echo "-p shamir-tx -p shamir-engine -p shamir-engine-repo -p shamir-engine-table -p shamir-engine-tx" ;;
         @types)    echo "-p shamir-types -p shamir-collections" ;;
         @storage)  echo "-p shamir-storage -p shamir-wal" ;;
+        @wasm)     echo "-p shamir-wasm-host -p shamir-wasm-admission -p shamir-lang" ;;
         @server)   echo "-p shamir-server -p shamir-server-security -p shamir-sync -p shamir-connect" ;;
         @vector)   echo "-p shamir-index-core -p shamir-vector -p shamir-index -p shamir-engine" ;;
         @e2e)      echo "-p shamir-db -p shamir-server -p shamir-server-security -p shamir-sync -p shamir-e2e" ;;

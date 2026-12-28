@@ -40,9 +40,13 @@ pub struct CreateFunction {
 }
 
 impl CreateFunction {
-    /// Set the Rust source code to compile.
-    pub fn source(mut self, source: impl Into<String>) -> Self {
+    /// Set the `shamir` source code to compile in-process. The first
+    /// argument is the source language; only `"shamir"` is accepted (other
+    /// values, e.g. `"rust"`, are refused server-side with guidance to
+    /// build the module as wasm and upload it via `.wasm(...)`).
+    pub fn source(mut self, lang: impl Into<String>, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self.lang = Some(lang.into());
         self
     }
 
@@ -88,9 +92,9 @@ impl CreateFunction {
         self
     }
 
-    /// Override the language (`"wasm" | "rust" | "shamir"`). Absent: inferred
-    /// from which of `wasm`/`source` is supplied. `"shamir"` takes `source`
-    /// and is compiled in-process by the server.
+    /// Override the language (`"wasm" | "rust" | "shamir"`). Kept for
+    /// wasm-tagged overrides/tests; `.source(lang, source)` sets `lang`
+    /// itself, and `"wasm"` is legal only alongside `.wasm(...)`.
     ///
     /// ```text
     /// create_function("f").wasm("AQ==").lang("wasm")
@@ -104,7 +108,7 @@ impl CreateFunction {
     /// means `"auto"`.
     ///
     /// ```text
-    /// create_function("f").source("pub fn main() {}").optimize("never")
+    /// create_function("f").source("shamir", "pub fn main() {}").optimize("never")
     /// ```
     pub fn optimize(mut self, optimize: impl Into<String>) -> Self {
         self.optimize = Some(optimize.into());
@@ -123,8 +127,13 @@ impl CreateFunction {
     ///
     /// Fails with [`BuilderError::MissingHmac`] when the op is conditionally
     /// gated (`security == "definer"`, `replace`, or non-empty
-    /// `secret_grants`) and no `.hmac(tag)` was attached.
+    /// `secret_grants`) and no `.hmac(tag)` was attached, and with
+    /// [`BuilderError::InvalidFunctionLang`] when `lang == "wasm"` is set
+    /// without `.wasm(..)`.
     pub fn build(self) -> Result<BatchOp, BuilderError> {
+        if self.lang.as_deref() == Some("wasm") && self.wasm.is_none() {
+            return Err(BuilderError::InvalidFunctionLang);
+        }
         let gated = self.security.as_deref() == Some("definer")
             || self.replace
             || !self.secret_grants.is_empty();
@@ -265,8 +274,8 @@ pub struct CheckFunction {
 }
 
 impl CheckFunction {
-    /// Set the language (`"wasm" | "rust"`). Absent: inferred from which
-    /// of `wasm`/`source` is supplied.
+    /// Override the language (`"wasm" | "shamir"`). Kept for wasm-tagged
+    /// overrides/tests; `.source(lang, source)` sets `lang` itself.
     pub fn lang(mut self, lang: impl Into<String>) -> Self {
         self.lang = Some(lang.into());
         self
@@ -278,9 +287,13 @@ impl CheckFunction {
         self
     }
 
-    /// Set the Rust source code to compile.
-    pub fn source(mut self, source: impl Into<String>) -> Self {
+    /// Set the `shamir` source code to compile in-process. The first
+    /// argument is the source language; only `"shamir"` is accepted (other
+    /// values, e.g. `"rust"`, are refused server-side with guidance to
+    /// build the module as wasm and upload it via `.wasm(...)`).
+    pub fn source(mut self, lang: impl Into<String>, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self.lang = Some(lang.into());
         self
     }
 
@@ -292,8 +305,12 @@ impl CheckFunction {
 
     /// Finalize into a [`BatchOp`]. Fails with
     /// [`BuilderError::ConflictingFunctionPayload`] unless exactly one of
-    /// `wasm`/`source` was set.
+    /// `wasm`/`source` was set, and [`BuilderError::InvalidFunctionLang`]
+    /// when `lang == "wasm"` is set without `.wasm(..)`.
     pub fn build(self) -> Result<BatchOp, BuilderError> {
+        if self.lang.as_deref() == Some("wasm") && self.wasm.is_none() {
+            return Err(BuilderError::InvalidFunctionLang);
+        }
         if self.wasm.is_some() == self.source.is_some() {
             return Err(BuilderError::ConflictingFunctionPayload);
         }

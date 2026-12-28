@@ -435,7 +435,7 @@ impl TableManager {
         // the index2 pipeline had no equivalent, so `create_index_v2` was the
         // divergence — a query using the index would then miss every row that
         // predated it.) We backfill the single new `backend` here rather than
-        // re-running `bulk_populate_index2` over ALL backends: postings are
+        // re-populating ALL backends: postings are
         // idempotent, but re-touching already-populated backends is needless
         // O(N·backends) work on every CREATE INDEX.
         self.backfill_index2_backend(backend.as_ref())

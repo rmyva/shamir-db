@@ -40,7 +40,6 @@ rust-stemmers = "1.2"
 # Concurrency
 scc        = "3.8"
 arc-swap   = "1.7"
-shamir-numa = { path = "../../foundation/shamir-numa" }
 
 [dev-dependencies]
 shamir-storage = { path = "../../storage/shamir-storage" }

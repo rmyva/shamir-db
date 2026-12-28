@@ -51,7 +51,6 @@ pub(super) enum FunctionDdlHookPoint {
 
 pub(in crate::shamir_db) const SYSTEM_DB_NAME: &str = "__system__";
 
-use crate::engine::migration::MigrationCoordinator;
 use crate::engine::repo::{BoxRepoFactory, DurabilityPolicy};
 use crate::shamir_db::execute::admin_db_schema_migration::FenceState;
 use crate::shamir_db::execute::ResyncQuarantineCache;
@@ -62,14 +61,19 @@ use super::super::system_store::{SystemStore, SystemStoreConfig};
 use super::db::{FunctionDdlLocks, FunctionState, Reclaimer};
 
 /// Input source for [`ShamirDb::create_function_with_opts`].
+///
+/// Rust source is no longer an input: the server does not build Rust.
+/// Modules built by the developer are uploaded as [`FunctionSource::Wasm`];
+/// [`FunctionSource::Shamir`] is compiled in-process.
 pub enum FunctionSource<'a> {
     /// Pre-compiled WASM binary bytes.
     Wasm(&'a [u8]),
-    /// Rust source code to compile.
-    Source(&'a str),
     /// `shamir` language source, compiled in-process by the host source
     /// service (`lang = "shamir"`; no external toolchain).
     Shamir(&'a str),
+    /// Legacy input, always rejected: the server does not compile Rust
+    /// source, so callers must build the module and upload [`FunctionSource::Wasm`].
+    Source(&'a str),
 }
 
 /// Caller-holds-proof guard for `replication_control_lock`; its crate-private constructor prevents external fabrication.
@@ -121,7 +125,6 @@ pub struct ShamirDb {
     /// inserted only after authorization at admin/DDL frequency. The public
     /// accessor exposes it; eviction could split locking for a live id.
     pub(super) group_member_locks: Arc<DashMap<u64, Arc<Mutex<()>>, THasher>>,
-    pub(super) active_migrations: Arc<DashMap<String, Arc<MigrationCoordinator>, THasher>>,
     /// Live function registry (builtins + WASM functions loaded on open).
     pub(super) functions: Arc<FunctionRegistry>,
     /// Shared Wasmtime engine used for all WASM function invocations.
@@ -151,6 +154,10 @@ pub struct ShamirDb {
     /// rare, so holding this across the (bounded) await sequence mirrors
     /// `group_id_lock`'s established pattern.
     pub(super) db_create_lock: Arc<Mutex<()>>,
+    pub(in crate::shamir_db) ownership_gate: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    pub(in crate::shamir_db) ownership_gate_probe:
+        Arc<std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>>,
     /// Per-database lock map for repository create/rename admission, keyed by
     /// database name. Entries are retained forever, one per distinct key ever
     /// locked, inserted only after authorization at admin/DDL frequency. The
@@ -169,9 +176,6 @@ pub struct ShamirDb {
     /// embedded deployments; then names resolve to `None` (degraded but
     /// safe).
     pub(super) principal_resolver: Option<Arc<dyn PrincipalResolver>>,
-    /// Experimental-feature gate for the online storage-engine migration
-    /// API (defaults `false`; see `enable_experimental_migration_api`).
-    pub(super) experimental_migration_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Server-default policy, validated at initialization and each repository open.
     pub(super) durability_policy: DurabilityPolicy,
     /// Shared by clones; serializes function-family migration runners server-wide.
@@ -333,7 +337,6 @@ impl ShamirDb {
         let dbs = Arc::new(DashMap::with_hasher(THasher::default()));
         let admin_user_locks = Arc::new(DashMap::with_hasher(THasher::default()));
         let group_member_locks = Arc::new(DashMap::with_hasher(THasher::default()));
-        let active_migrations = Arc::new(DashMap::with_hasher(THasher::default()));
         // DEC-3 Q5: reuse compiled wasm modules from an on-disk cache when
         // a data root exists. The disk tier is private-directory-verified
         // on Unix and Windows alike (DEC-3 Q5-c); any distrust degrades to
@@ -371,7 +374,6 @@ impl ShamirDb {
             system_store,
             admin_user_locks,
             group_member_locks,
-            active_migrations,
             functions,
             wasm_engine,
             globals,
@@ -383,13 +385,15 @@ impl ShamirDb {
             function_ddl_locks: FunctionDdlLocks::new(),
             group_id_lock: Arc::new(Mutex::new(())),
             db_create_lock: Arc::new(Mutex::new(())),
+            ownership_gate: Arc::new(tokio::sync::RwLock::new(())),
+            #[cfg(test)]
+            ownership_gate_probe: Arc::new(std::sync::OnceLock::new()),
             repo_create_locks: Arc::new(DashMap::with_hasher(THasher::default())),
             validators,
             data_root,
             reclaimer,
             user_admin_port: None,
             principal_resolver: None,
-            experimental_migration_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             durability_policy: durability,
             function_family_migration_gate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             validator_rename_migration: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -732,58 +736,6 @@ impl ShamirDb {
             .clone()
     }
 
-    pub fn active_migrations(&self) -> &Arc<DashMap<String, Arc<MigrationCoordinator>, THasher>> {
-        &self.active_migrations
-    }
-
-    /// Opt in to the **experimental** online storage-engine migration API
-    /// (`StartMigration` / `CommitMigration` / `RollbackMigration` /
-    /// `MigrationStatus`).
-    ///
-    /// ⚠️ **This API remains experimental and unsuitable for production.**
-    /// It is disabled by default; the live server enables it only through
-    /// `security.enable_experimental_migration_api` (default `false`).
-    ///
-    /// - **Source frozen for writes.** From snapshot preparation through
-    ///   migration completion, source writes are rejected with
-    ///   `table_migrating`, including transactions staged before Start.
-    ///   Rollback, failed Start and Commit exits release the freeze.
-    ///   No write interception is installed.
-    /// - **`dst_engine: "in_memory"` only.** Destination data does not
-    ///   survive restart; this is not a durability-preserving migration.
-    /// - **Limited restart recovery.** The coordinator uses `persist_state`
-    ///   / `load_state` in the source info store, with durability determined
-    ///   by that store's backend. Commit retries can recover persisted state
-    ///   and finalisation markers, but the active map and freeze guard are
-    ///   process-local, and persisted metadata cannot restore a lost
-    ///   in-memory destination. This is not end-to-end crash-safe resumption.
-    ///   Uncommitted retries without the original freeze are rejected with
-    ///   `migration_restart_required`; committed retries finalise only the
-    ///   fixed destination, not source writes admitted after freeze release.
-    /// - **Replication followers unsupported.** Replicated apply bypasses
-    ///   the freeze; this admin API has no reliable follower-role check.
-    /// - **FK / DDL caveats.** A parent write cascading into a frozen table
-    ///   aborts. DDL on the frozen source is not blocked.
-    /// - **No list-all-migrations API.** Persisted completion receipts used
-    ///   by Commit retries are not a user-facing migration history API.
-    ///
-    /// Calling this flips the gate to "enabled" for the remainder of the
-    /// process lifetime (there is intentionally no `disable` counterpart).
-    pub fn enable_experimental_migration_api(&self) {
-        self.experimental_migration_enabled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Current state of the experimental migration-API gate. `false` by
-    /// default; `true` after [`Self::enable_experimental_migration_api`]
-    /// has been called. `handle_start_migration` consults this before
-    /// doing any other work — see
-    /// `crate::shamir_db::execute::admin_migration`.
-    pub fn experimental_migration_enabled(&self) -> bool {
-        self.experimental_migration_enabled
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Base directory for durable repos. `Some` when the system store
     /// is redb-backed (production), `None` for in-memory (tests).
     pub fn data_root(&self) -> Option<&std::path::Path> {
@@ -941,10 +893,7 @@ impl ShamirDb {
             }
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(_) => "hybrid",
-            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => {
-                Self::storage_type_inner(&f.inner, false)
-            }
-            BoxRepoFactory::Cached(f) => Self::storage_type_inner(&f.inner, false),
+            BoxRepoFactory::ReadCached(f) => Self::storage_type_inner(&f.inner, false),
         }
     }
 
@@ -955,10 +904,7 @@ impl ShamirDb {
             BoxRepoFactory::Fjall(f) => Some(f.path.to_string_lossy().to_string()),
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(f) => Some(f.info_path.to_string_lossy().to_string()),
-            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => {
-                Self::extract_path(&f.inner)
-            }
-            BoxRepoFactory::Cached(f) => Self::extract_path(&f.inner),
+            BoxRepoFactory::ReadCached(f) => Self::extract_path(&f.inner),
         }
     }
 

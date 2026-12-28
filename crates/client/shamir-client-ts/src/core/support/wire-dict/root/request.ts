@@ -96,7 +96,7 @@ function readGetRecord(reader: StrictReader): Record<string, unknown> {
     } else {
       // serde's derived variant struct ignores an unknown member no field
       // owns (its value is still fully parsed).
-      reader.skipValue(undefined, 'get_record member');
+      reader.skipUnknownValue('get_record member');
     }
   }
   const out: Record<string, unknown> = {};
@@ -218,7 +218,7 @@ function readCreateCursor(reader: StrictReader): Record<string, unknown> {
       for (let s = 0; s < length; s += 1) scopes.push(readScopeTable(reader));
       members.set(4, scopes);
     } else {
-      reader.skipValue(undefined, 'create_cursor member');
+      reader.skipUnknownValue('create_cursor member');
     }
   }
   const out: Record<string, unknown> = { query_version: members.has(0) ? members.get(0) : 0 };

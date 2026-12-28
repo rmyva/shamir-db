@@ -58,6 +58,10 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  /** Canonical re-encode of a lane #2618(b) flipped accept row whose `hex`
+   * still carries the unknown member the slice codec skips; absent when the
+   * row is already canonical. */
+  readonly canonicalHex?: string;
   readonly error?: string;
   readonly variant?: string;
 }
@@ -139,7 +143,10 @@ const C4M_ADAPTER_CONTROL_NAMES = new Set(C4M_ADAPTER_CONTROL_ACCEPTS.map((row) 
  * (`readSliceValue` routes the type to `QUERY_RECORD_ADAPTER`), never through
  * this standalone table: the numeric-fk merge added the ten numeric row
  * accepts (tags 22/23/24), the wn8 merge the three typed reply rows (reply
- * ids 5/6/7) and the fkts31 merge the status-error row. Explicit and
+ * ids 5/6/7) and the fkts31 merge the status-error row; lane #2618(b) then
+ * flipped the three `queryrecord-reject-*-unknown-member` rows from reject
+ * to the same adapter control (the canonical re-encode drops the skipped
+ * unknown member). Explicit and
  * count-checked exactly like the C4m inventory above.
  */
 const QUERY_RECORD_ADAPTER_CONTROL_ACCEPTS: ReadonlyArray<{ name: string; type: string }> = [
@@ -158,6 +165,9 @@ const QUERY_RECORD_ADAPTER_CONTROL_ACCEPTS: ReadonlyArray<{ name: string; type: 
   { name: 'queryrecord-typed-plan-result', type: 'QueryRecord' },
   { name: 'queryrecord-typed-status-result', type: 'QueryRecord' },
   { name: 'typed-reply-status-error', type: 'QueryRecord' },
+  { name: 'queryrecord-reject-full-unknown-member', type: 'QueryRecord' },
+  { name: 'queryrecord-reject-projection-unknown-member', type: 'QueryRecord' },
+  { name: 'queryrecord-reject-result-unknown-member', type: 'QueryRecord' },
 ];
 const QUERY_RECORD_ADAPTER_CONTROL_NAMES = new Set(QUERY_RECORD_ADAPTER_CONTROL_ACCEPTS.map((row) => row.name));
 
@@ -353,8 +363,11 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
       const writer = new WireWriter();
       writeSliceValue(writer, row.type, decoded, DEPTH);
       const reEncoded = hexOf(writer.finish());
-      if (reEncoded !== vector.hex) {
-        failures.push(`${row.name}: re-encoded ${reEncoded} != ${vector.hex}`);
+      // A flipped row carries the unknown member the slice codec skips, so
+      // the re-encode drops it: compare against `canonicalHex` when provided.
+      const expectedHex = vector.canonicalHex ?? vector.hex;
+      if (reEncoded !== expectedHex) {
+        failures.push(`${row.name}: re-encoded ${reEncoded} != ${expectedHex}`);
       }
     }
     expect(failures, `${NESTED_ACCEPT_VECTORS.length} nested vectors`).toEqual([]);
@@ -625,8 +638,17 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
     // Shared-vector counts (recomputed from the shared Rust JSON): the tree
     // has grown through rounds C4a/C4c/C4d/C4f/C4gh/C4hi/C4j/C4j2/C4k, the
     // wn8/SW6a/replication merges and the round-373 InsertOp closure to the
-    // CURRENT totals asserted below (1063 vectors = 628 accept / 435 reject,
-    // 73 root accepts / 53 root rejects; the standalone table is 326 rows).
+    // CURRENT totals asserted below (1083 vectors = 654 accept / 429 reject
+    // after lane #2618(b) flipped 16 rows to accept — the 13
+    // `typed-reply-*-unknown-member` rows plus the 3
+    // `queryrecord-reject-{full,projection,result}-unknown-member` rows;
+    // the #2618 nested-extension lane then added 10 NESTED
+    // `typed-reply-*-nested-unknown-member` accepts (BufferConfigDto in
+    // id 20 and DESCRIBE TABLE, Retention, FieldRuleDto, CompareDto and
+    // ForeignKeyDto at field-rule members 16/17, SchemaMigrationMetadata,
+    // SchemaMigrationPredecessor, SchemaMigrationTarget, ResourceRef) with
+    // one nested-duplicate reject each; 73 root accepts / 53 root rejects;
+    // the standalone table is 326 rows).
     const accepts = vectors.filter((vector) => vector.kind === 'accept');
     const acceptVectorNames = accepts.map((vector) => vector.name);
     // The exact accept partition: every accept vector is either a standalone
@@ -650,10 +672,10 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
         .map((vector) => vector.name),
     ];
     expect([...new Set(expectedAcceptNames)].sort()).toEqual([...acceptVectorNames].sort());
-    expect(accepts.length).toBe(628); // 1063 vectors = 628 accept / 435 reject, recomputed from the shared Rust JSON.
+    expect(accepts.length).toBe(658); // 1088 vectors = 658 accept / 430 reject, recomputed from the shared Rust JSON (lane #2618 nested-extension round 2: the four nested-unknown accepts ride the DbResponse batch/status/visibility reply payloads and the describe-table `default` expression, plus the tombstone reject).
     const rootRejects = vectors.filter((candidate) => candidate.kind === 'reject' && candidate.family === 'root');
-    expect(rootRejects.length).toBe(53); // recomputed from the shared Rust JSON
-    expect(vectors.length).toBe(1063);
+    expect(rootRejects.length).toBe(54); // recomputed from the shared Rust JSON
+    expect(vectors.length).toBe(1088);
   });
 
   it('the standalone AggregateField rejects fail through the slice codec (round C4c-1)', () => {

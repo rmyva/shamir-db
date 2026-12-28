@@ -40,6 +40,8 @@ async fn logout_drops_the_rest_session_and_its_nonces() {
         AUTHORITY.to_owned(),
         AUDIENCE.to_owned(),
         [0; 32],
+        shamir_sync::version::query_version_range().0,
+        shamir_sync::version::query_version_range().1,
     ));
 
     let now = UnixNanos::now().as_u64();
@@ -78,9 +80,20 @@ async fn logout_drops_the_rest_session_and_its_nonces() {
     );
 
     let reply = handler.rest_reply(&row, &open_rest_session(AUTHORITY));
-    assert!(
-        matches!(reply, DbResponse::RestSessionOpened { .. }),
-        "{reply:?}"
+    let DbResponse::RestSessionOpened {
+        query_version_min,
+        query_version_max,
+        ..
+    } = reply
+    else {
+        panic!("expected RestSessionOpened, got {reply:?}");
+    };
+    // The reply carries the range passed through `RestControl`; the
+    // server ALWAYS sends both members.
+    let (expected_min, expected_max) = shamir_sync::version::query_version_range();
+    assert_eq!(
+        (query_version_min, query_version_max),
+        (Some(expected_min), Some(expected_max))
     );
     let reply = handler.rest_reply(&row, &issue_rest_nonces(3));
     assert!(

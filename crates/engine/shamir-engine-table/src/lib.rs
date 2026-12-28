@@ -1,6 +1,6 @@
 mod support;
 
-pub(crate) use support::guards::migration_freeze_guard;
+pub(crate) use support::guards::rename_freeze_guard;
 pub use support::guards::{in_flight_create_guard, writer_drain_barrier};
 pub use support::model::settings::{buffer_config, retention_config};
 pub use support::model::{table, table_config};
@@ -10,6 +10,9 @@ pub use support::table_resolver::TableResolver;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub use support::test_seams::index2_backfill_hook;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use support::test_seams::statement_pause::{in_statement_pause_scope, StatementPause};
 pub(crate) use support::test_seams::tx_scan_overlay;
 pub use support::validator_bound;
 
@@ -34,7 +37,7 @@ pub use write_receipt::WriteOutcome;
 pub mod tests;
 
 pub use interner_manager::InternerManager;
-pub use migration_freeze_guard::MigrationFreezeGuard;
+pub use rename_freeze_guard::RenameFreezeGuard;
 
 pub use persistable::{PersistRegistry, Persistable};
 pub use record_counter::RecordCounter;
@@ -44,7 +47,7 @@ pub use support::model::names::{new_table_store_id, table_store_names};
 pub use support::storage::catalog::TableCatalog;
 pub use table_config::{TableConfig, TableRegistration};
 #[doc(hidden)]
-pub use table_manager::MigrationFreezeError;
+pub use table_manager::RenameFreezeError;
 pub use table_manager::{
     table_token_for, Index2ReadView, InternerReadView, TableDataStoreReadView,
     TableInfoStoreReadView, TableManager, ValidatorRegistryReadView, WriteBarrierGuard,

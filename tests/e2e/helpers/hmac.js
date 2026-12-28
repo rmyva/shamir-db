@@ -24,13 +24,4 @@ function drop_index_op(client, db, repo, table, index, opts = {}) {
   return ddl.dropIndex(signerFor(client), db, repo, table, index, opts);
 }
 function drop_user_op(client, user) { return admin.dropUser(signerFor(client), user); }
-function start_migration_op(client, db, repo, table, dstRepo, dstEngine, opts = {}) {
-  return ddl.startMigration(signerFor(client), db, repo, table, dstRepo, dstEngine, opts);
-}
-function commit_migration_op(client, db, id) {
-  return ddl.commitMigration(signerFor(client), db, id);
-}
-function rollback_migration_op(client, db, id) {
-  return ddl.rollbackMigration(signerFor(client), db, id);
-}
-module.exports = { deriveKey, sign, signerFor, drop_db_op, drop_repo_op, drop_table_op, drop_index_op, drop_user_op, start_migration_op, commit_migration_op, rollback_migration_op };
+module.exports = { deriveKey, sign, signerFor, drop_db_op, drop_repo_op, drop_table_op, drop_index_op, drop_user_op };

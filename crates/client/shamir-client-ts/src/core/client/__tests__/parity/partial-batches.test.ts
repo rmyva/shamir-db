@@ -137,6 +137,8 @@ async function restStatus(status: number, pinned: boolean): Promise<any> {
     generation_nonce: new Uint8Array(32).fill(3),
     certificate_sha256: new Uint8Array(32).fill(4),
     expires_at_ns: 5,
+    query_version_min: 2,
+    query_version_max: 7,
   });
   const failed = failureOf((await opening).execute('app', one()));
   await request(s, 2);

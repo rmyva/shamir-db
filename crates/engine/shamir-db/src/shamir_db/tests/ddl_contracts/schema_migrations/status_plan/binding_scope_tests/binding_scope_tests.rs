@@ -122,15 +122,15 @@ async fn create_with_table(db: &ShamirDb, root: &Path, name: &str, suffix: &str)
     bounded(db.execute(name, &request)).await.unwrap();
 }
 
-/// Buffered in-memory fixture; the background flusher may drain at any time,
-/// so the tests rely on the bind/unbind flush, never on a drain happening.
+/// Read-cached in-memory fixture; every write is in the backing store when
+/// it returns, so the tests rely on nothing being delayed.
 async fn create_with_buffered_table(db: &ShamirDb, name: &str) {
     bounded(db.create_db(name)).await.unwrap();
     bounded(db.add_repo(
         name,
         RepoConfig::new(
             REPO,
-            BoxRepoFactory::membuffer(
+            BoxRepoFactory::read_cached(
                 BoxRepoFactory::in_memory(),
                 MemBufferConfig {
                     max_bytes: 1_000_000,

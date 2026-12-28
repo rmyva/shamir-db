@@ -11,9 +11,6 @@
 //! | DropTable | 0x0003 |
 //! | DropIndex | 0x0004 |
 //! | DropUser | 0x0005 |
-//! | StartMigration | 0x0006 |
-//! | CommitMigration | 0x0007 |
-//! | RollbackMigration | 0x0008 |
 //! | GrantRole | 0x0009 |
 //! | RevokeRole | 0x000A |
 //! | Chmod | 0x000B |
@@ -40,6 +37,7 @@
 //! | KickSessions | 0x0024 |
 //!
 //! Wire-auth v2 tags `0x0020`–`0x0023` (the retired token-admin
+//! operations) and `0x0006`–`0x0008` (the retired table-migration
 //! operations) are PERMANENTLY RESERVED and must never be reused for any
 //! new operation.
 
@@ -59,9 +57,6 @@ enum OpTag {
     DropTable = 0x0003,
     DropIndex = 0x0004,
     DropUser = 0x0005,
-    StartMigration = 0x0006,
-    CommitMigration = 0x0007,
-    RollbackMigration = 0x0008,
     GrantRole = 0x0009,
     RevokeRole = 0x000A,
     Chmod = 0x000B,
@@ -226,9 +221,6 @@ pub fn hmac_policy(op: &BatchOp) -> HmacPolicy {
         | DropTable(_)
         | DropIndex(_)
         | DropUser(_)
-        | StartMigration(_)
-        | CommitMigration(_)
-        | RollbackMigration(_)
         | GrantRole(_)
         | RevokeRole(_)
         | Chmod(_)
@@ -273,7 +265,6 @@ pub fn hmac_policy(op: &BatchOp) -> HmacPolicy {
         | GetBufferConfig(_)
         | AlterBufferConfig(_)
         | List(_)
-        | MigrationStatus(_)
         | AccessTree(_)
         | CreateFunction(_)
         | RenameFunction(_)
@@ -410,41 +401,6 @@ pub fn canonical_batch_op(db: &str, op: &BatchOp) -> Result<Vec<u8>, CanonicalOp
             e = Encoder::new(OpTag::DropUser);
             e.str(drop_user)?;
             e.bool(*if_exists);
-        }
-        StartMigration(x) => {
-            let crate::admin::StartMigrationOp {
-                start_migration,
-                repo,
-                dst_repo,
-                dst_engine,
-                dst_path,
-                hmac: _,
-            } = x;
-            e = Encoder::new(OpTag::StartMigration);
-            e.str(db)?;
-            e.str(repo)?;
-            e.str(start_migration)?;
-            e.str(dst_repo)?;
-            e.str(dst_engine)?;
-            e.opt(dst_path.clone(), |e, v| e.str(&v))?;
-        }
-        CommitMigration(x) => {
-            let crate::admin::CommitMigrationOp {
-                commit_migration,
-                hmac: _,
-            } = x;
-            e = Encoder::new(OpTag::CommitMigration);
-            e.str(db)?;
-            e.str(commit_migration)?;
-        }
-        RollbackMigration(x) => {
-            let crate::admin::RollbackMigrationOp {
-                rollback_migration,
-                hmac: _,
-            } = x;
-            e = Encoder::new(OpTag::RollbackMigration);
-            e.str(db)?;
-            e.str(rollback_migration)?;
         }
         GrantRole(x) => {
             let crate::auth::GrantRoleOp {
@@ -635,11 +591,15 @@ pub fn canonical_batch_op(db: &str, op: &BatchOp) -> Result<Vec<u8>, CanonicalOp
         CreateValidator(x) => {
             let crate::admin::CreateValidatorOp {
                 create_validator,
+                lang: _,
                 source,
                 wasm,
                 replace,
                 hmac: _,
             } = x;
+            // NOTE: `lang` is deliberately excluded from canonicalization —
+            // only one source lang ("shamir") is legal, so HMAC coverage
+            // adds nothing. Canonical form is unchanged.
             e = Encoder::new(OpTag::CreateValidator);
             e.str(create_validator)?;
             e.bool(*replace);
@@ -758,9 +718,6 @@ pub fn supplied_hmac(op: &BatchOp) -> Option<&str> {
         DropTable(x) => x.hmac.as_deref(),
         DropIndex(x) => x.hmac.as_deref(),
         DropUser(x) => x.hmac.as_deref(),
-        StartMigration(x) => x.hmac.as_deref(),
-        CommitMigration(x) => x.hmac.as_deref(),
-        RollbackMigration(x) => x.hmac.as_deref(),
         GrantRole(x) => x.hmac.as_deref(),
         RevokeRole(x) => x.hmac.as_deref(),
         Chmod(x) => x.hmac.as_deref(),
@@ -792,9 +749,6 @@ fn hmac_slot(op: &mut BatchOp) -> Option<&mut Option<String>> {
         DropTable(x) => Some(&mut x.hmac),
         DropIndex(x) => Some(&mut x.hmac),
         DropUser(x) => Some(&mut x.hmac),
-        StartMigration(x) => Some(&mut x.hmac),
-        CommitMigration(x) => Some(&mut x.hmac),
-        RollbackMigration(x) => Some(&mut x.hmac),
         GrantRole(x) => Some(&mut x.hmac),
         RevokeRole(x) => Some(&mut x.hmac),
         Chmod(x) => Some(&mut x.hmac),

@@ -42,30 +42,6 @@
       "tag_hex": "a569a6d75fd375e6b69f825c8266031c155332f8ffd387d323cca8787e3a5590"
     },
     {
-      "op_tag": "0006",
-      "op": "start_migration",
-      "fields": {"db":"db","repo":"source","name":"migration","dst_repo":"destination","dst_engine":"fjall","dst_path":null},
-      "fields_hex": "00000002646200000006736f75726365000000096d6967726174696f6e0000000b64657374696e6174696f6e00000005666a616c6c00",
-      "canonical_hex": "7368616d69722d646220686d61632063616e6f6e6963616c20763200000600000002646200000006736f75726365000000096d6967726174696f6e0000000b64657374696e6174696f6e00000005666a616c6c00",
-      "tag_hex": "d338a93b8b1f31873765dea89543b8c87b59a4a947fc5a5bfb14554c5316779d"
-    },
-    {
-      "op_tag": "0007",
-      "op": "commit_migration",
-      "fields": {"db":"db","name":"migration"},
-      "fields_hex": "000000026462000000096d6967726174696f6e",
-      "canonical_hex": "7368616d69722d646220686d61632063616e6f6e6963616c207632000007000000026462000000096d6967726174696f6e",
-      "tag_hex": "31dcca0c43e47ed190deb0189f8d1b2259a1658be64736b8639d81da0d182c9d"
-    },
-    {
-      "op_tag": "0008",
-      "op": "rollback_migration",
-      "fields": {"db":"db","name":"migration"},
-      "fields_hex": "000000026462000000096d6967726174696f6e",
-      "canonical_hex": "7368616d69722d646220686d61632063616e6f6e6963616c207632000008000000026462000000096d6967726174696f6e",
-      "tag_hex": "68e857bc4997e391e7633ac5d0452d67fc61157cd554182cb293a0757f4dcec9"
-    },
-    {
       "op_tag": "0009",
       "op": "grant_role",
       "fields": {"role":"admin","user":"alice"},

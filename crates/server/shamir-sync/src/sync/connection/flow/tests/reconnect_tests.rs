@@ -195,6 +195,7 @@ async fn reconnect_flow_rotates_and_serves_requests() {
         .await;
     let grant_frame =
         ReconnectGrantFrame::decode(&recv_frame(&mut second).await).expect("reconnect grant");
+    support::assert_grant_announces_query_range(&grant_frame.session);
     assert_eq!(
         grant_frame.session.internal_identity, grant1.grant.internal_identity,
         "the family identity must survive the rotation"

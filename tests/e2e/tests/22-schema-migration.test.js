@@ -23,7 +23,7 @@
 
 'use strict';
 
-const { ShamirClient, ShamirDbError } = require('shamir-client');
+const { ShamirClient, ShamirDbError } = require('@shamir/client-node');
 const { createControlledProxy } = require('../helpers/controlled-proxy');
 const { startServer } = require('../helpers/server');
 const {

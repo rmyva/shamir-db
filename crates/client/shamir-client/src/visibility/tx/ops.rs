@@ -1,5 +1,5 @@
 use shamir_query_types::batch::IsolationLevel;
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 
 use super::{Transaction, TxOpened};
 use crate::{Client, ClientError};
@@ -19,7 +19,7 @@ impl Client {
         isolation: Option<IsolationLevel>,
     ) -> Result<TxOpened, ClientError> {
         let request = DbRequest::TxBegin {
-            query_version: CURRENT_QUERY_LANG_VERSION,
+            query_version: u32::from(self.server_query_version()),
             db: db.into(),
             repo: repo.into(),
             isolation,

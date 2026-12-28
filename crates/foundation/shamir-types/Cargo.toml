@@ -10,7 +10,6 @@ license = "MIT OR Apache-2.0"
 shamir-collections = { path = "../shamir-collections" }
 
 # Core data model
-smallvec = "1.11"
 serde = { version = "1.0.217", features = ["derive"] }
 indexmap = { version = "2.7", features = ["serde"] }
 rustc-hash = "2.1"
@@ -37,9 +36,6 @@ bytes = "1.11.0"
 rand = "0.9.2"
 rand_xoshiro = "0.7"
 
-# Text handling for IDs / interner key validation
-unicode-normalization = "0.1.24"
-
 # Errors / logging plumbing used across modules
 thiserror = "2.0.18"
 log = "0.4"
@@ -59,8 +55,6 @@ default = ["crypto"]
 crypto  = ["dep:zeroize"]
 
 [dev-dependencies]
-tempfile = "3.10.1"
-serial_test = "3.3.1"
 bench-scale-tool = { workspace = true }
 
 [[bench]]

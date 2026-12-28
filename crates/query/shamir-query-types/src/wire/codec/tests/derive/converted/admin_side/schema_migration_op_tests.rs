@@ -213,6 +213,7 @@ fn all_cases() -> Vec<(&'static str, SchemaMigrationOp)> {
             CreateValidator,
             CreateValidatorOp {
                 create_validator: "v".into(),
+                lang: None,
                 source: None,
                 wasm: None,
                 replace: false,
@@ -278,6 +279,7 @@ fn schema_migration_carries_function_and_validator_artifacts() {
     }));
     let validator = SchemaMigrationOp::CreateValidator(Box::new(CreateValidatorOp {
         create_validator: "v".into(),
+        lang: None,
         source: None,
         wasm: Some("module".into()),
         replace: false,

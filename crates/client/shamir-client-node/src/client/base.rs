@@ -114,7 +114,8 @@ pub struct ShamirClient {
     /// bounds each JS call (lock wait + write + response wait) from the moment
     /// it starts (RV-CLIENT-NODE-1CFB3796).
     pub(super) request_timeout: Option<Duration>,
-    /// What the server said at authorization, kept for synchronous reads.
+    /// Query-language major negotiated at the connection (the highest both
+    /// sides support), kept for synchronous reads.
     pub(super) server_query_version: u8,
     pub(super) kdf_upgrade_required: bool,
     /// `(previous server public key, end of the overlap)`.

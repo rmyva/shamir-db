@@ -4,10 +4,9 @@
 use shamir_db::shamir_db::{FunctionSource, SystemStoreConfig};
 use shamir_db::ShamirDb;
 use shamir_engine::function::{CreateFunctionOptions, Params, Security, Visibility};
-use shamir_storage::error::DbError;
 use shamir_types::types::value::QueryValue;
 
-use super::support::{echo_wasm, init_redb_retry};
+use super::support::{compile_fixture_with_opts, echo_wasm, init_redb_retry};
 
 // ── Slice 9: secret-grant enforcement + function metadata ────────────
 
@@ -49,41 +48,27 @@ async fn secret_grant_gates_env_read() {
     db.globals()
         .set("my_cache_key", QueryValue::Str("cache_val".to_string()));
 
-    // ── Compile the env reader ──
-    match db
-        .create_function_from_source("reader", ENV_READER_SRC, false)
-        .await
+    // ── Compile the env reader (in-test fixture compile → wasm upload) ──
+    if !compile_fixture_with_opts(
+        &db,
+        "reader",
+        ENV_READER_SRC,
+        CreateFunctionOptions::default(),
+    )
+    .await
     {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!("SKIP secret_grant_gates_env_read — toolchain unavailable: {msg}");
-            std::env::remove_var("SHAMIR_S9_SECRET");
-            return;
-        }
-        Err(e) => {
-            std::env::remove_var("SHAMIR_S9_SECRET");
-            panic!("compile reader failed: {e}");
-        }
+        std::env::remove_var("SHAMIR_S9_SECRET");
+        return;
     }
 
     // Compile the non-env reader.
-    let compiled_non_env = match db
-        .create_function_from_source("non_env_reader", NON_ENV_READER_SRC, false)
-        .await
-    {
-        Ok(()) => true,
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!("SKIP non_env_reader — toolchain unavailable: {msg}");
-            false
-        }
-        Err(e) => panic!("compile non_env_reader failed: {e}"),
-    };
+    let compiled_non_env = compile_fixture_with_opts(
+        &db,
+        "non_env_reader",
+        NON_ENV_READER_SRC,
+        CreateFunctionOptions::default(),
+    )
+    .await;
 
     // ── Invoke WITHOUT grant (default empty) → must see Null ──
     let result = db.invoke_function("reader", Params::new()).await.unwrap();
@@ -115,9 +100,10 @@ async fn secret_grant_gates_env_read() {
         net_grants: Vec::new(),
         ..CreateFunctionOptions::default()
     };
-    db.create_function_with_opts("reader", FunctionSource::Source(ENV_READER_SRC), opts)
-        .await
-        .unwrap();
+    if !compile_fixture_with_opts(&db, "reader", ENV_READER_SRC, opts).await {
+        std::env::remove_var("SHAMIR_S9_SECRET");
+        return;
+    }
 
     let result = db.invoke_function("reader", Params::new()).await.unwrap();
     assert_eq!(
@@ -171,25 +157,9 @@ async fn global_set_cannot_overwrite_seeded_env_value() {
         net_grants: Vec::new(),
         ..CreateFunctionOptions::default()
     };
-    match db
-        .create_function_with_opts("writer", FunctionSource::Source(ENV_WRITER_SRC), opts)
-        .await
-    {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!(
-                "SKIP global_set_cannot_overwrite_seeded_env_value — toolchain unavailable: {msg}"
-            );
-            std::env::remove_var("SHAMIR_S9_WRITE_SECRET");
-            return;
-        }
-        Err(e) => {
-            std::env::remove_var("SHAMIR_S9_WRITE_SECRET");
-            panic!("compile writer failed: {e}");
-        }
+    if !compile_fixture_with_opts(&db, "writer", ENV_WRITER_SRC, opts).await {
+        std::env::remove_var("SHAMIR_S9_WRITE_SECRET");
+        return;
     }
 
     // The write attempt must fail closed (the host import traps): the

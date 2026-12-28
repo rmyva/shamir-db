@@ -159,6 +159,7 @@ async fn execute_with_receipts_sends_one_implicit_execute_and_extracts() {
                 });
             std::future::ready(result)
         },
+        CURRENT_QUERY_LANG_VERSION,
         Some(&registry),
         "db",
         two_write_batch(),
@@ -241,6 +242,7 @@ async fn transport_timeout_sends_exactly_once_and_never_replays() {
                 rmp_serde::from_slice(&payload).map_err(ClientError::from)
             }
         },
+        CURRENT_QUERY_LANG_VERSION,
         None,
         "db",
         two_write_batch(),
@@ -293,6 +295,7 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
     };
     let decoded = changes_since_via(
         logging_send(capture, response),
+        CURRENT_QUERY_LANG_VERSION,
         "db",
         "archive",
         BIG,
@@ -363,6 +366,7 @@ async fn reconciliation_sends_the_exact_wait_for_visibility_requests() {
                         },
                     ))
                 },
+                CURRENT_QUERY_LANG_VERSION,
                 "db",
                 &repo,
                 version,

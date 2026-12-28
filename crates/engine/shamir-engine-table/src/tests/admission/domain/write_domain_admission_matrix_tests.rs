@@ -357,52 +357,12 @@ async fn buffer_config_mutations_block_without_effect() {
 }
 
 #[tokio::test]
-async fn repository_replication_helpers_block_without_effect() {
-    let domain = RepoWriteDomain::new("replication-domain");
-    let src = make_manager_on(&domain, "replication-source").await;
-    let dst = make_manager_on(&domain, "replication-destination").await;
-
-    blocked_until_released(
-        &domain,
-        &dst,
-        || dst.replicate_interner_from(&src),
-        no_extra_effects,
-    )
-    .await
-    .expect("replicate interner");
-    blocked_until_released(
-        &domain,
-        &dst,
-        || dst.replicate_index2_descriptors_from(&src),
-        no_extra_effects,
-    )
-    .await
-    .expect("replicate index2 descriptors");
-    blocked_until_released(
-        &domain,
-        &dst,
-        || dst.seed_log_from_data_store(),
-        no_extra_effects,
-    )
-    .await
-    .expect("seed log");
-    blocked_until_released(
-        &domain,
-        &dst,
-        || dst.bulk_populate_index2(),
-        no_extra_effects,
-    )
-    .await
-    .expect("bulk populate index2");
-}
-
-#[tokio::test]
-async fn migration_freeze_and_leader_write_semantics() {
+async fn rename_freeze_and_leader_write_semantics() {
     let (domain, mgr) = make_manager("adm-freeze").await;
     let _ = blocked_until_released(
         &domain,
         &mgr,
-        || mgr.begin_migration_freeze_impl(),
+        || mgr.begin_rename_freeze_impl(),
         no_extra_effects,
     )
     .await

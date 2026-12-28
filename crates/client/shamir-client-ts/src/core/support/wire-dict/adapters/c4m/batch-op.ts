@@ -46,10 +46,8 @@ const BARE_U64_PAYLOADS: ReadonlySet<string> = new Set(['u64', 'RequestExecId', 
  */
 export const BATCH_OP_ENUM_PAYLOADS: ReadonlySet<string> = new Set(['ListOp', 'SchemaMigrationAdminOp']);
 
-/** The closed variant table, in declaration order: `[wire, payload]` where
- * the payload is the snapshot member type text, `'u64'` for the bare
- * handle; `undefined` remains a generic refusal state (none currently). */
-export const BATCH_OP_VARIANTS: readonly (readonly [string, string | undefined])[] = [
+/** Live variants in wire order. IDs 22–25 are reserved and absent. */
+export const BATCH_OP_VARIANTS: readonly (readonly [string, string])[] = [
   ['from', 'ReadQuery'],
   ['insert_into', 'InsertOp'],
   ['update', 'UpdateOp'],
@@ -72,10 +70,6 @@ export const BATCH_OP_VARIANTS: readonly (readonly [string, string | undefined])
   ['get_buffer_config', 'GetBufferConfigOp'],
   ['alter_buffer_config', 'AlterBufferConfigOp'],
   ['list', 'ListOp'],
-  ['start_migration', 'StartMigrationOp'],
-  ['commit_migration', 'CommitMigrationOp'],
-  ['rollback_migration', 'RollbackMigrationOp'],
-  ['migration_status', 'MigrationStatusOp'],
   ['create_user', 'CreateUserOp'],
   ['drop_user', 'DropUserOp'],
   ['grant_role', 'GrantRoleOp'],
@@ -151,6 +145,9 @@ function decodeError(message: string): WireStrictError {
   return new WireStrictError('decode', `BatchOp: ${message}`);
 }
 
+const RESERVED_START = 22;
+const RESERVED_COUNT = 4;
+
 function variantByWire(wire: string): number {
   const index = BATCH_OP_VARIANTS.findIndex((candidate) => candidate[0] === wire);
   if (index < 0) throw new TypeError(`BatchOp named-form value names the undeclared variant "${wire}"`);
@@ -158,17 +155,7 @@ function variantByWire(wire: string): number {
 }
 
 /** Write one payload value by its resolved kind. */
-function writePayload(writer: WireWriter, id: number, payloadType: string | undefined, raw: unknown, budget: number): void {
-  if (payloadType === undefined) {
-    throw new TypeError(`BatchOp variant "${BATCH_OP_VARIANTS[id]![0]}" is not supported by the TypeScript codec: its payload type has no dictionary entry and no converted TS-reachable oracle pins its bytes`);
-  }
-  if (BARE_U64_PAYLOADS.has(payloadType)) {
-    if (typeof raw !== 'number' && typeof raw !== 'bigint') {
-      throw new TypeError(`BatchOp variant "${BATCH_OP_VARIANTS[id]![0]}" requires a number or bigint handle`);
-    }
-    writer.writeUnsigned(raw);
-    return;
-  }
+function writePayload(writer: WireWriter, payloadType: string, raw: unknown, budget: number): void {
   // `InsertOp.values` is the CUSTOM serde site (`serialize_values`):
   // the builder/lowered named form carries the row maps under `values`;
   // the wire member is `records_idmsgpack`, one numeric QueryValue frame
@@ -206,19 +193,22 @@ export const BATCH_OP_ADAPTER: WireDictAdapter = {
     if (count === 0) throw new WireStrictError('invalid-shape', 'BatchOp: wire enum map must contain exactly one entry');
     if (count > 1) throw new WireStrictError('multiple-entries', 'BatchOp: wire enum map must contain exactly one entry');
     const id = reader.readIdentifier('BatchOp variant id');
-    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id >= BATCH_OP_VARIANTS.length) {
-      throw new WireStrictError('invalid-identifier', `BatchOp: no wire enum variant owns this identifier`);
+    const row = typeof id !== 'number' || (id >= RESERVED_START && id < RESERVED_START + RESERVED_COUNT)
+      ? undefined
+      : BATCH_OP_VARIANTS[id < RESERVED_START ? id : id - RESERVED_COUNT];
+    if (row === undefined) {
+      throw new WireStrictError('invalid-identifier', 'BatchOp: no wire enum variant owns this identifier');
     }
-    const [wire, payloadType] = BATCH_OP_VARIANTS[id]!;
+    const [wire, payloadType] = row;
     let payload: unknown;
-    if (BARE_U64_PAYLOADS.has(payloadType!)) {
+    if (BARE_U64_PAYLOADS.has(payloadType)) {
       const value = reader.readU64();
       if (value < 0n || value > U64_MAX) throw decodeError(`cancel handle ${value} out of range for u64`);
       payload = normalizeInt(value);
     } else {
-      payload = sliceCodec().read(reader, payloadType!, budget);
+      payload = sliceCodec().read(reader, payloadType, budget);
     }
-    if (BATCH_OP_ENUM_PAYLOADS.has(payloadType!)) {
+    if (BATCH_OP_ENUM_PAYLOADS.has(payloadType)) {
       return { variant: wire, [wire]: payload };
     }
     if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
@@ -237,27 +227,28 @@ export const BATCH_OP_ADAPTER: WireDictAdapter = {
     if (typeof variantName !== 'string') {
       throw new TypeError('BatchOp named-form value must carry the "variant" discriminator as a string');
     }
-    const id = variantByWire(variantName);
-    const [wire, payloadType] = BATCH_OP_VARIANTS[id]!;
+    const index = variantByWire(variantName);
+    const [wire, payloadType] = BATCH_OP_VARIANTS[index]!;
+    const id = index < RESERVED_START ? index : index + RESERVED_COUNT;
     const payload: Record<string, unknown> = { ...record };
     delete payload['variant'];
     writer.writeMapHeader(1);
     writer.writeUnsigned(id);
-    if (BARE_U64_PAYLOADS.has(payloadType!)) {
+    if (BARE_U64_PAYLOADS.has(payloadType)) {
       const raw = payload[wire];
       if (typeof raw !== 'number' && typeof raw !== 'bigint') throw new TypeError(`BatchOp variant "${wire}" requires the bare handle beside its discriminator ("${wire}")`);
       writer.writeUnsigned(raw);
       return;
     }
-    if (BATCH_OP_ENUM_PAYLOADS.has(payloadType!)) {
+    if (BATCH_OP_ENUM_PAYLOADS.has(payloadType)) {
       const raw = record[wire];
       if (raw === undefined) throw new TypeError(`BatchOp variant "${wire}" requires its own "${wire}" enum object`);
-      sliceCodec().write(writer, payloadType!, raw, budget);
+      sliceCodec().write(writer, payloadType, raw, budget);
       return;
     }
     // A struct payload carries its fields beside the discriminator; the
     // slice writer re-checks the exact declared field set (a member named like
     // the variant, e.g. `from`, is a real payload field and must stay).
-    writePayload(writer, id, payloadType, payload, budget);
+    writePayload(writer, payloadType, payload, budget);
   },
 };

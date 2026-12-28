@@ -392,7 +392,7 @@ jobs:
           cd crates/client/shamir-client-node
           npm pack --pack-destination "$GITHUB_WORKSPACE"
           cd "$GITHUB_WORKSPACE"
-          mv shamir-client-*.tgz 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz'
+          mv shamir-client-node-*.tgz 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz'
           python -I packaging/clients/client_packages.py record --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)"
           python -I packaging/clients/client_packages.py verify --kind node --file 'shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz' --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)" --node-loader-reference "$RUNNER_TEMP/node-loader-reference.js"
       - name: Upload native node tarball artifact
@@ -427,7 +427,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/node-consumer/pkg"
           cd "$RUNNER_TEMP/node-consumer"
           npm install "$GITHUB_WORKSPACE/shamir-client-node-x86_64-pc-windows-msvc-${{ env.PACKAGE_TAG }}.tgz" typescript@7.0.2 @types/node@22.20.4
-          node -e "const m = require('shamir-client'); if (typeof m.ShamirClient !== 'function') { throw new Error('ShamirClient is not a function'); } if (typeof m.ShamirDbError !== 'function') { throw new Error('ShamirDbError is not a function'); } console.log('node consumer smoke OK');"
+          node -e "const m = require('@shamir/client-node'); if (typeof m.ShamirClient !== 'function') { throw new Error('ShamirClient is not a function'); } if (typeof m.ShamirDbError !== 'function') { throw new Error('ShamirDbError is not a function'); } console.log('node consumer smoke OK');"
           cp "$GITHUB_WORKSPACE/tests/e2e/packaging/consumer.ts" "$GITHUB_WORKSPACE/tests/e2e/packaging/tsconfig.json" pkg/
           npx tsc --noEmit -p pkg/tsconfig.json
           cp "$GITHUB_WORKSPACE/tests/e2e/packaging/execute-smoke.js" .

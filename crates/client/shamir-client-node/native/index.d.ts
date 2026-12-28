@@ -36,6 +36,11 @@ export declare class ReconnectState {
 export declare class RestSession {
   /** Absolute expiry of the REST session (unix nanoseconds). */
   expiresAtNs(): bigint
+  /**
+   * The query-language major negotiated from the REST grant's announced
+   * range (#2618); stamped into every request body of this session.
+   */
+  queryVersion(): number
   /** `GET /shamir/v1/ping` on the REST listener. */
   ping(): Promise<void>
   /**
@@ -263,7 +268,10 @@ export declare class ShamirClient {
   listShapeStats(db: string, repo: string, limit?: number | undefined | null): Promise<Buffer>
   /** Wipe the query-shape statistics of a repository. */
   resetShapeStats(db: string, repo: string): Promise<Buffer>
-  /** Highest query-language version the server advertised; `0` if none. */
+  /**
+   * Query-language major negotiated at the connection: the highest major
+   * both this client and the server support.
+   */
   serverQueryVersion(): number
   /** The server asks for a password change to upgrade the KDF. */
   kdfUpgradeRequired(): boolean

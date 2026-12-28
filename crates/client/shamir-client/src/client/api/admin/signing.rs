@@ -42,7 +42,6 @@ signable_builders!(
     ChgrpBuilder,
     Chmod,
     Chown,
-    CommitMig,
     CreateFunction,
     CreateGroup,
     CreateUser,
@@ -63,9 +62,7 @@ signable_builders!(
     RemoveGroupMember,
     RenameGroup,
     RevokeRole,
-    RollbackMig,
     SetRetention,
-    StartMigration,
 );
 
 impl Client {

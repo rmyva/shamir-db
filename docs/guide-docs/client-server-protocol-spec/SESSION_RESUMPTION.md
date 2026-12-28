@@ -41,7 +41,20 @@
 Восемь значений, которыми заканчивается каждый кадр grant:
 
 `internal_identity bin32, handle bin32, generation u64, generation_nonce bin32,
-connection_nonce bin32, expires_at_ns u64, server_query_version u8, dictionaries`
+connection_nonce bin32, expires_at_ns u64, query-version slot [min, max],
+dictionaries`
+
+Слот версии языка запросов — массив MessagePack из двух элементов `u8`:
+наименьшая и наибольшая мажорные версии языка запросов, которые сервер
+поддерживает. До введения диапазона слот был скаляром `u8` (только максимум);
+такое чтение означает «сервер диапазон не объявил» — старый узел, и соединение
+с ним не открывается. `nil` означает, что слота нет вовсе, — тот же отказ.
+Клиент выбирает наибольший общий мажор из диапазона и шлёт его в
+`query_version` каждого запроса; пересекающихся мажоров нет или диапазон не
+объявлен — соединение закрывается до первого запроса с одной типизированной
+ошибкой, называющей оба диапазона (Rust
+`ClientError::QueryVersionIncompatible`, Node и TypeScript — код
+`query_version_incompatible`).
 
 `internal_identity` не меняется, пока жива сессия, и служит ключевым материалом
 для HMAC административных операций. `handle`, `generation` и `generation_nonce`

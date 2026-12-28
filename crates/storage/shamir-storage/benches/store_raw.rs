@@ -302,23 +302,6 @@ fn bench_fjall(h: &mut Harness) {
     std::mem::forget(dir);
 }
 
-fn cached_in_memory_store() -> Arc<dyn Store> {
-    let inner = in_memory_store();
-    let rt = rt();
-    Arc::new(
-        rt.block_on(shamir_storage::storage_cached::CachedStore::new_sync(inner))
-            .unwrap(),
-    )
-}
-
-fn bench_cached_in_memory(h: &mut Harness) {
-    let name = "cached_in_memory";
-    bench_insert(h, name, cached_in_memory_store());
-    bench_get(h, name, cached_in_memory_store());
-    bench_scan(h, name, cached_in_memory_store());
-    bench_set_many(h, name, cached_in_memory_store());
-}
-
 fn membuffer_in_memory_store() -> Arc<dyn Store> {
     let inner = in_memory_store();
     let cfg = shamir_storage::storage_membuffer::MemBufferConfig {
@@ -346,7 +329,6 @@ fn bench_membuffer_in_memory(h: &mut Harness) {
 fn main() {
     let mut h = Harness::new("store_raw", env!("CARGO_MANIFEST_DIR"));
     bench_in_memory(&mut h);
-    bench_cached_in_memory(&mut h);
     bench_membuffer_in_memory(&mut h);
     #[cfg(feature = "fjall")]
     bench_fjall(&mut h);

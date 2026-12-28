@@ -52,6 +52,16 @@ impl ShamirDb {
         // single point of serialization for the whole group-NAME namespace.
         let _guard = self.group_id_lock.lock().await;
 
+        // Task #2630: group creation stamps an owner that `drop user`'s scan
+        // counts — hold the ownership gate SHARED across the owner-stamping
+        // save and re-validate owner liveness. Innermost lock: nothing under
+        // the gate takes `group_id_lock`.
+        #[cfg(test)]
+        let _ownership_gate = self.read_ownership_gate_notifying().await;
+        #[cfg(not(test))]
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(actor).await?;
+
         // Load the existing-group snapshot ONCE, reused both for the
         // name-uniqueness guard below and for counter seeding in the
         // `next_group_id`-absent branch (avoids a redundant second scan).

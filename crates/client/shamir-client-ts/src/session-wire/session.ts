@@ -50,8 +50,52 @@ export interface SessionGrant {
   generationNonce: Uint8Array;
   connectionNonce: Uint8Array;
   expiresAtNs: bigint;
+  /** Largest announced query-language major; `0` when the slot is nil. */
   serverQueryVersion: number;
+  /**
+   * Smallest announced query-language major; `null` for a legacy scalar
+   * slot (unannounced) or a fully absent/nil one.
+   */
+  serverQueryVersionMin: number | null;
   dictionaries: DictionarySnapshot[];
+}
+
+/** Decoded query-version slot of a session grant. */
+interface QueryVersionSlot {
+  min: number | null;
+  max: number;
+}
+
+/**
+ * Read the shared wire slot in the grant's 7th payload position: a 2-element
+ * array `[min, max]` (marker 0x92) = announced, a scalar u8 = legacy
+ * (unannounced, `max` keeps the scalar, `min` is null), nil = fully absent
+ * (`max` 0, `min` null).
+ */
+function readQueryVersionSlot(reader: StrictReader, context: string): QueryVersionSlot {
+  const marker = reader.peekByte();
+  if (marker === 0xc0) {
+    reader.readNil();
+    return { min: null, max: 0 };
+  }
+  if (marker === 0x92) {
+    reader.readArrayHeader();
+    const min = readU8(reader, context, 'server_query_version_min');
+    const max = readU8(reader, context, 'server_query_version_max');
+    return { min, max };
+  }
+  return { min: null, max: readU8(reader, context, 'server_query_version') };
+}
+
+/** Mirror of {@link readQueryVersionSlot} for the test-mock servers. */
+function writeQueryVersionSlot(w: WireWriter, grant: SessionGrant): void {
+  if (grant.serverQueryVersionMin === null) {
+    w.writeUnsigned(grant.serverQueryVersion);
+    return;
+  }
+  w.writeArrayHeader(2);
+  w.writeUnsigned(grant.serverQueryVersionMin);
+  w.writeUnsigned(grant.serverQueryVersion);
 }
 
 /** Max number of dictionary entries per snapshot (Rust SnapshotVisitor). */
@@ -137,7 +181,7 @@ function validateSnapshot(
 /**
  * Write a session grant: `bin32 internalIdentity, bin32 handle, u64 generation,
  * bin32 generationNonce, bin32 connectionNonce, u64 expiresAtNs,
- * u8 serverQueryVersion, [dictionaries]`.
+ * [min u8, max u8] | u8 serverQueryVersion | nil, [dictionaries]`.
  */
 export function writeSessionGrant(w: WireWriter, grant: SessionGrant): void {
   w.writeBin(grant.internalIdentity);
@@ -146,7 +190,7 @@ export function writeSessionGrant(w: WireWriter, grant: SessionGrant): void {
   w.writeBin(grant.generationNonce);
   w.writeBin(grant.connectionNonce);
   w.writeUnsigned(grant.expiresAtNs);
-  w.writeUnsigned(grant.serverQueryVersion);
+  writeQueryVersionSlot(w, grant);
   w.writeArrayHeader(grant.dictionaries.length);
   grant.dictionaries.forEach((snapshot, i) => writeSnapshot(w, snapshot, 'session grant'));
 }
@@ -159,7 +203,7 @@ export function readSessionGrant(reader: StrictReader, context: string): Session
   const generationNonce = readBinExact(reader, 32, context, 'generation_nonce');
   const connectionNonce = readBinExact(reader, 32, context, 'connection_nonce');
   const expiresAtNs = readU64(reader, context, 'expires_at_ns');
-  const serverQueryVersion = readU8(reader, context, 'server_query_version');
+  const slot = readQueryVersionSlot(reader, context);
   const dictionaries = readSnapshotArray(reader, context);
   const handle = SessionHandle.fromBytes(handleBytes);
   return {
@@ -169,7 +213,8 @@ export function readSessionGrant(reader: StrictReader, context: string): Session
     generationNonce,
     connectionNonce,
     expiresAtNs,
-    serverQueryVersion,
+    serverQueryVersion: slot.max,
+    serverQueryVersionMin: slot.min,
     dictionaries,
   };
 }

@@ -17,7 +17,7 @@ const {
   ShamirDbError,
   PasswordChangedError,
   UnknownServerError,
-} = require('shamir-client');
+} = require('@shamir/client-node');
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assert, assertEq, assertThrows }) {

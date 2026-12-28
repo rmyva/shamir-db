@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { generateNestedTables, memberTag } from '../generate-nested.js';
 import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../../c4k-seeds.js';
 import { C4L_SLICE_ADDITIONS } from '../../c4l-seeds.js';
-import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
+import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_SPARSE_ENUMS, SLICE_STRUCTS } from '../generated/nested.gen.js';
 import {
   ADAPTER_ORACLE_SEEDS,
   ADAPTER_ORACLE_SEEDS_C4L,
@@ -155,6 +155,8 @@ describe('adapter-owned family drift (round C4c-2)', () => {
   it('the independent fixed point with adapter membership reproduces every committed slice table', () => {
     const enums: string[] = [];
     const extEnums: string[] = [];
+    // Round fk-fault: the explicit-id sparse enums ride SLICE_SPARSE_ENUMS.
+    const sparseEnums: string[] = [];
     const newtypes: string[] = [];
     const structs: string[] = [];
     for (const name of Object.keys(snapshot.types)) {
@@ -169,7 +171,9 @@ describe('adapter-owned family drift (round C4c-2)', () => {
       if (entry.kind === 'enum') {
         const variants = entry.variants ?? [];
         const allUnit = variants.length > 0 && variants.every((variant) => variant.shape === 'unit');
-        (allUnit ? enums : extEnums).push(name);
+        // Round fk-fault: an all-unit enum whose variants all carry explicit numeric ids is the sparse family.
+        const sparse = allUnit && variants.every((variant) => typeof variant.id === 'number');
+        (sparse ? sparseEnums : allUnit ? enums : extEnums).push(name);
       } else if (entry.kind === 'newtype') {
         newtypes.push(name);
       } else if (entry.kind === 'struct') {
@@ -177,6 +181,7 @@ describe('adapter-owned family drift (round C4c-2)', () => {
       }
     }
     expect(Object.keys(SLICE_ENUMS)).toEqual(enums);
+    expect(Object.keys(SLICE_SPARSE_ENUMS)).toEqual(sparseEnums);
     expect(Object.keys(SLICE_EXT_ENUMS)).toEqual(extEnums);
     expect(Object.keys(SLICE_NEWTYPES)).toEqual(newtypes);
     expect(Object.keys(SLICE_STRUCTS)).toEqual(structs);

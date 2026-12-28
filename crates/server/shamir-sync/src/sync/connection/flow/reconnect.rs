@@ -25,12 +25,11 @@ use shamir_connect::server::{Admission, Session, SessionPermissions};
 
 use shamir_db::access::{principal64, Actor};
 
-use shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION;
-
 use crate::connection::dict::auth_ok_dictionaries;
-use crate::connection::handshake::{checked_query_version, HandshakeError};
+use crate::connection::handshake::HandshakeError;
 use crate::connection::ConnectionContext;
 use crate::framer::Framer;
+use crate::version::query_version_range;
 
 use super::request::{audit_login, drop_session, row_is_still_admitted, ConnectionSession};
 
@@ -210,6 +209,7 @@ async fn exchange<F: Framer>(
         };
         let dictionaries = auth_ok_dictionaries(ctx, &actor).await;
 
+        let (query_version_min, query_version_max) = query_version_range();
         let grant = SessionGrant {
             internal_identity: outcome.internal_identity,
             handle: outcome.handle,
@@ -219,8 +219,8 @@ async fn exchange<F: Framer>(
             expires_at_ns: family_snapshot
                 .created_at_ns
                 .saturating_add(SESSION_ABSOLUTE_TTL_NS),
-            server_query_version: checked_query_version(CURRENT_QUERY_LANG_VERSION)
-                .map_err(|_| HandshakeError::Io)?,
+            server_query_version: query_version_max,
+            server_min_query_version: Some(query_version_min),
             dictionaries,
         };
         let frame = ReconnectGrantFrame { session: grant };

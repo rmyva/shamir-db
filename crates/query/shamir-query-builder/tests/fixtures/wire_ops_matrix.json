@@ -280,9 +280,10 @@
   },
   {
     "name": "create_validator",
-    "builder": "rust: create_validator(validate).source(source); ts: createValidator(validate,{source:source})",
+    "builder": "rust: create_validator(validate).source(shamir,source); ts: createValidator(validate,{source:source,lang:shamir})",
     "wire": {
       "create_validator": "validate",
+      "lang": "shamir",
       "source": "source",
       "replace": false
     }

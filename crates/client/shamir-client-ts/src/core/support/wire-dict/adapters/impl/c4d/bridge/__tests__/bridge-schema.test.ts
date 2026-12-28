@@ -3,7 +3,7 @@
  *
  * The numeric dial bridge resolves every value by its DECLARED type from the
  * generated wire-dictionary tables. These tests pin that closure: each
- * generated family — the 23 DbRequest roots, the 95 BatchOp variants, the 20
+ * generated family — the 23 DbRequest roots, the 91 live BatchOp variants, the 20
  * externally tagged enums, the 39 unit enums, the 3 newtypes, the 127 slice
  * structs and the 28 adapter-owned types — either has a lowering rule or is
  * an explicit, named refusal. A new generated type, a new adapter or a new
@@ -65,7 +65,7 @@ describe('numeric dial bridge coverage', () => {
       if (!RESOLVABLE.has(kind)) unresolved.push(`${wire} -> ${payload}: ${kind}`);
     }
     expect(unresolved).toEqual([]);
-    expect(BATCH_OP_VARIANTS.filter(([, payload]) => payload === undefined)).toEqual([]);
+    expect(BATCH_OP_VARIANTS).toHaveLength(91);
     expect(TYPED_REFUSALS).toContain('insert_into');
   });
 

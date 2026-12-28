@@ -123,7 +123,7 @@ function build(name: string): unknown {
         { expectedVersion: 3 },
       );
     case 'create_validator':
-      return createValidator('validate', { source: 'source' });
+      return createValidator('validate', { source: 'source', lang: 'shamir' });
     case 'bind_validator':
       return bindValidator('validate', 'users', ['insert', 'update'], 1600, {
         db: 'app',

@@ -5,7 +5,7 @@
 
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
 use shamir_query_types::read::ScopeTable;
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 
 use super::execute_slot_check::check_batch_reply_slots;
 
@@ -55,7 +55,7 @@ impl Client {
         // reach the cache only through the explicit dump/refresh/touch ops.
         let op_count = batch.queries.len();
         let mut req = DbRequest::Execute {
-            query_version: CURRENT_QUERY_LANG_VERSION,
+            query_version: u32::from(self.server_query_version()),
             db: db.to_string(),
             batch,
         };
@@ -87,7 +87,7 @@ impl Client {
     ) -> Result<BatchResponse, ClientError> {
         let op_count = batch.queries.len();
         let request = DbRequest::Execute {
-            query_version: CURRENT_QUERY_LANG_VERSION,
+            query_version: u32::from(self.server_query_version()),
             db: db.to_string(),
             batch,
         };
@@ -125,7 +125,7 @@ impl Client {
     ) -> Result<BatchResponse, ClientError> {
         let op_count = batch.queries.len();
         let mut request = DbRequest::TxExecute {
-            query_version: CURRENT_QUERY_LANG_VERSION,
+            query_version: u32::from(self.server_query_version()),
             db: db.to_string(),
             tx_handle,
             batch,

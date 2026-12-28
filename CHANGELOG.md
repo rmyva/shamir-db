@@ -8,13 +8,132 @@ The project is currently in alpha and has not published a stable release. Until 
 
 During the alpha phase this project uses `MAJOR.MINOR.PATCH-alpha.N` (for example `0.1.0-alpha.1`). The `alpha.N` suffix is a SemVer pre-release identifier — incrementing `N` does **not** imply any compatibility guarantee between two alpha releases.
 
-> **Workspace-version scope (Node client — documented gap, F-52):** the release pipeline's `version-consistency` job (`.github/workflows/release.yml`) verifies that every *Cargo* workspace crate's `version = "..."` agrees with the pushed `v*` tag. It deliberately does **not** cover `crates/shamir-client-node/package.json`'s `"version"` field: that crate is excluded from the Cargo workspace (`Cargo.toml` `exclude` — napi-rs cdylib, MSVC-only, built separately per `CLAUDE.md`), uses a different manifest format (Node `package.json`, never matched by the `crates/*/Cargo.toml` grep), and is versioned on its own cadence. Its `"version": "0.1.0"` therefore legitimately differs from the workspace's `0.1.0-alpha.1` — this is a documented scope gap, **not** a bug to "fix" by bumping it. There is currently no separate npm-publish workflow for it either (only `ts-e2e-nightly.yml`'s `node-e2e` job builds/tests the `.node` binding locally; no publish step exists yet); adding one is a separate, larger task.
+> **Workspace-version scope (F-52):** The Cargo release check covers the `shamir-client-node` Rust crate, but not the private `@shamir/client-node` npm manifest at `crates/client/shamir-client-node/package.json`. The npm package remains version `0.1.0` and is distributed as a release tarball, not published to npm.
 
 > ⚠️ **Alpha-to-alpha compatibility: NOT guaranteed.** The on-disk storage format, the wire protocol, and the public API (Rust, TypeScript, and WASM) MAY change incompatibly between any two `0.1.0-alpha.N` releases. There is **no supported in-place upgrade path** between alpha versions yet — upgrading between alphas may require an **export/import cycle** (dump data with the old version, re-import with the new one). Treat each alpha as throwaway and keep independently verifiable backups. This is the single most important operational fact for an early adopter.
 
 This file follows [Keep a Changelog](https://keepachangelog.com) conventions loosely and will adhere to [Semantic Versioning 2.0.0](https://semver.org) pre-release semantics once stable releases begin.
 
 ## [Unreleased]
+
+### Breaking
+- The delayed-write repository wrappers `BoxRepoFactory::membuffer` and
+  `BoxRepoFactory::cached` (and the matching `BoxRepo::MemBuffer` /
+  `BoxRepo::Cached` variants) are removed: no product code path constructed
+  them — only tests and benchmarks. A repository created with them lost any
+  write other than `transact` if the process died before the background
+  flush. Every write now reaches the backing store when the call returns.
+  The store-level full-mirror cache `CachedStore` (`storage_cached`,
+  with its `Sync`/`Async` `WriteMode` write-behind worker) is removed
+  with them. The read cache (`BoxRepoFactory::read_cached` over
+  `ReadCacheStore`, the default of every disk repository) is unchanged:
+  it never delayed a write
+- The server no longer builds Rust source into WASM functions or validators: a
+  production server no longer starts a `cargo` process, so it works unchanged
+  in release archives and images where that build never worked. A request
+  carrying `source` must now say `lang: "shamir"` — the in-process compiler of
+  the `shamir` language (`compiler://` right, unchanged); a missing `lang` is
+  refused with a message naming the accepted value, and `lang: "rust"` with a
+  message telling you to build the module yourself
+  (`cargo build --target wasm32-unknown-unknown --release`) and upload the
+  `wasm` bytes. Uploading `wasm` and its permissions are unchanged. Functions
+  and validators created earlier from Rust source keep their stored module and
+  continue to work after an upgrade: calls, describe, export, rename, backup
+  and restore, and logical dump are unaffected (#2657).
+
+### Changed
+- Stored functions and validators compiled from `shamir` language source now
+  record the language version they were compiled with in their catalogue row,
+  and `describe_function` returns it as `lang_version` (an optional reply
+  member: it is ABSENT for rows written before the field existed and for
+  non-shamir artifacts — `None` in the Rust receipt, an omitted `undefined`
+  field in the TypeScript/Node clients; an explicit null only means a row
+  that recorded a nil version). Previously a stored source did not say which
+  compiler version produced it, so a future language change could not tell
+  old stored programs from new ones. Every row written before this change
+  stays readable and describes without `lang_version` (#2661).
+- Removed the internal `shamir-numa` crate and its CI workflow. The index
+  registries (`IndexInfo` and the sorted-index manager) now use a plain
+  `ArcSwap` snapshot cell instead of its per-node snapshots, dropping the
+  per-read topology routing. Behaviour, persistence format and APIs are
+  unchanged. The crate was private (`publish = false`), not part of the
+  public API (#2661).
+- CI: the fmt and fast-tier lint jobs now run a pinned `cargo-machete`
+  unused-dependency gate, and thirteen declared-but-never-used dependencies
+  were removed from workspace crates (development-only in almost every case:
+  `serial_test`, `tempfile`, `smallvec`, `indexmap`, `futures-util`,
+  `unicode-normalization`, `metrics-process`, `wasmprinter`, and unused
+  in-workspace path edges). No public API changes (#2661).
+
+- Rust and TypeScript clients now skip an optional unknown member nested
+  inside a typed success reply (schema and access receipts included).
+- A duplicated member id and a body over the depth cap are still refused, and
+  requests are unchanged.
+  Wire-format only; no API changed.
+- The same tolerance now covers every success reply root: inside a batch
+  reply a member added inside `BatchResponse` (its tombstoned member 6 and
+  duplicate ids stay refused), inside a visibility or transaction reply a
+  member added inside `VisibilityState::Pending`, and inside the operator
+  status reply a member added inside the per-repo `DurabilityOverride`. A
+  schema receipt's `default` expression (`FilterValue` and its
+  query-reference navigation) skips the added member the same way. Requests
+  are unchanged.
+  Wire-format only; no API changed.
+- TypeScript follow-up: the same tolerance now really reaches every nested
+  hand-written value — a member added inside `vector_similarity`, inside a
+  nested `Filter`/`FilterValue` of a schema `default`, and inside the per-repo
+  `DurabilityOverride` of the status reply is skipped instead of failing the
+  whole reply; a repeated unknown member id still fails the decode
+  (duplicate-field rule), and requests are unchanged.
+  Wire-format only; no API changed.
+- TypeScript follow-up: an unknown member whose wire id is a plain u64
+  beyond the JavaScript safe-integer range is now skipped inside a success
+  reply like any other unknown member of a `FilterValue` payload or a
+  query-reference map — previously such a reply failed even though the same
+  id below 2^53 skipped; the strict request read and the duplicate refusal
+  are unchanged. A registered `FieldRuleDto` nested inside a reply now
+  inherits the reply tolerance instead of always decoding strictly, and a
+  `Filter` honors an explicit tolerance: strict inside a reply still
+  refuses, tolerant outside a reply still skips.
+  Wire-format only; no API changed.
+- The shared numeric wire vector for a schema receipt's `default` expression
+  recorded a malformed extra `{0: …}` wrapper around the `FilterValue` — a
+  form no encoder produces and the decoder refuses. The vector now pins the
+  bare canonical encoding (the Rust encoder's exact output), and its tolerant
+  sample differs from it by exactly one skipped unknown member inside the
+  query-reference map. The wire register no longer documents the fictional
+  `$query`/`path` members of `FilterValue::QueryRef`: its retired member
+  numbers are recorded in the register, and the variant now carries the
+  typed newtype edge to the `RefStep` register row, so the reply-numbering
+  gate covers the query-reference navigation too.
+  Wire-format only; no API changed.
+- Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
+- CI: dropped `shamir-connect` from the semver gate's public-API crate list.
+  The crate is `publish = false`, the native Rust client consumes
+  `server::rest_nonce` internally, and the shared-only API stays reachable
+  through the existing `shamir-client` re-exports. No Rust API is removed;
+  not a breaking change.
+- Query-version negotiation now works both ways. Previously a session grant
+  announced only the highest supported query-language major, so a client could
+  not know the server's floor, and a server that announced nothing at all was
+  accepted with unknown capabilities. Now every session grant (password login,
+  key login, activation, reconnect) and the REST session reply carry both
+  bounds of the supported major range. The Rust, TypeScript and Node clients
+  negotiate the highest common major at the connection and stamp it on every
+  request body that declares the query-version member, overriding any value the
+  builder supplied; request bodies without the member carry none. An
+  incompatible or unannounced peer fails at the connection with
+  one typed error that names both ranges, before the first request
+  (`ClientError::QueryVersionIncompatible` in Rust,
+  `query_version_incompatible` in TypeScript and Node).
+- Breaking: clients now refuse servers that do not announce a query-version
+  range; such servers can no longer be connected to.
+- Breaking: the REST `rest_session_opened` reply gained two members carrying
+  the announced supported query-language range, `query_version_min` and
+  `query_version_max`. A server conforming to this release always sends both;
+  as additions to a success reply, a reply without them still decodes, and the
+  Rust, TypeScript and Node clients refuse such a grant with the typed
+  `query_version_incompatible` error before the first REST request.
 
 ### Clients: closed subscriptions, early events, server text
 - Events arriving for a closed subscription were held until the connection
@@ -85,6 +204,12 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 - The text of the client's connect timeout now says that the server did not
   answer.
 
+- Retired the experimental table move operation (#2656).
+- Removed `flush_interval_ms` and `flush_batch_size` from per-table buffer DDL
+  because they had no effect on the server's read cache. Existing five-field
+  version-1 buffer-config rows remain readable and retain their stored flush
+  settings. Embedded write-back buffers still honor both settings (#2656).
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
@@ -95,6 +220,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- `DROP USER` no longer deletes from the directory when the target's
+  ownership cannot be resolved. Previously, with a user-administration port
+  installed but no principal resolver (or a resolver that did not know the
+  target), the ownership scan was silently skipped and the drop proceeded —
+  objects could keep an owner that no longer exists. The port is now never
+  called with unresolved ownership: without `IF EXISTS` the drop is refused
+  (`not_found` for an unknown principal, `not_supported` when no resolver is
+  configured); with `IF EXISTS` an unknown principal stays the documented
+  no-op answering `existed: false`. Drops of principals the resolver knows
+  are unchanged (#2641).
 - Age-based background vacuum (`max_age_secs`) no longer leaves interior
   gaps in a row's kept history: it reclaims only a contiguous oldest
   prefix of each row's versions, stopping at the first version that any
@@ -119,6 +254,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   5-byte worst case) (#2625), so a single journal event that fits its real
   header is no longer refused as an empty page, and a full page that fits
   the budget is still returned as one whole encoding.
+- The TypeScript replication codec now rejects an unregistered fault id in a
+  `ReplResponse::error` frame on both the read and the write side, matching
+  the Rust and Node codecs, which already refuse unregistered numbers.
 - `shamir-server service install` on Windows now refuses to install, with a
   clear error and no change to the system, when the log file would be named
   like the server program or the configuration file, including the default
@@ -145,6 +283,30 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   hook between the two catalogue writes), verify fail-closed reads in the
   window plus catalogue/registry names, artifact identity and invocation
   before and after a real restart.
+- Success replies within one query-version major (#2618): every first-party
+  client (Rust, TypeScript, Node) now skips members of any success reply it
+  does not know — including values nested inside a skipped member — does not
+  return them to the caller and does not write them back in any later
+  request. Requests remain strict (an unknown request member is refused) and
+  a duplicate member id — known or unknown — remains invalid, as do a wrong
+  member type, a missing required member, an unknown variant and trailing
+  bytes. A schema change an older peer cannot name still takes a new
+  `query_version`.
+
+- `DROP USER` can no longer lose the race against a concurrent create that
+  stamps the dropped principal as owner. The drop's owned-objects check and
+  the directory drop now run under an exclusive ownership gate, and every
+  owner-stamping create (databases, repositories, tables, functions,
+  function folders, validators and groups — for `User` and admin principals
+  alike) takes the same gate shared and re-validates that its owner still
+  exists before saving: the racing create is refused instead of committing
+  a catalogue row owned by a principal that no longer exists (#2630).
+- A transactional multi-row insert refused at a later row no longer leaves
+  that statement's vector embeddings staged in the transaction while its
+  rows are not. Vectors are now collected during per-row planning and
+  staged together with the rows after the last fallible step, so a refused
+  statement leaves neither; earlier statements of the same transaction keep
+  their staged rows and vectors (#2601).
 
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered

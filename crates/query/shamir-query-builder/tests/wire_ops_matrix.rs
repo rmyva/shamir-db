@@ -141,7 +141,7 @@ fn rust_op(name: &str) -> Option<BatchOp> {
             .expected_version(3)
             .build(),
         "create_validator" => ddl::create_validator("validate")
-            .source("source")
+            .source("shamir", "source")
             .build()
             .unwrap(),
         "bind_validator" => ddl::bind_validator("validate", "users")

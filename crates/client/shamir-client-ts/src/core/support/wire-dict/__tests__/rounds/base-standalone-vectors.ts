@@ -180,6 +180,7 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       wasm: null,
       replace: false,
       hmac: null,
+      lang: null,
     } },
   { name: 'create-validator-op-source', type: 'CreateValidatorOp', expected: {
       create_validator: 'v',
@@ -187,6 +188,7 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       wasm: null,
       replace: false,
       hmac: null,
+      lang: null,
     } },
   { name: 'create-validator-op-wasm', type: 'CreateValidatorOp', expected: {
       create_validator: 'v',
@@ -194,6 +196,7 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       wasm: 'x',
       replace: false,
       hmac: null,
+      lang: null,
     } },
   { name: 'drop-function-op-canonical', type: 'DropFunctionOp', expected: {
       drop_function: 'db0',
@@ -427,18 +430,13 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
   // before (`usize` is now the terminal `u64` tag, pinned by the ActivityRow
   // Session golden); oracle `converted/ddl_side/repo_repl_source_tests/
   // buffer_config_tests.rs`.
-  // Recount (9 bytes): 84 = fixmap(4), then pairs 00 00 / 01 00 / 03 00 /
-  // 04 00 — the Option `ttl_ms` (id 2) is None and OMITTED.
+  // 82 00 00 01 00: two members, with TTL omitted (5 bytes).
   { name: 'buffer-config-dto-minimal', type: 'BufferConfigDto', expected: {
       max_bytes: 0,
       max_entries: 0,
       ttl_ms: null,
-      flush_interval_ms: 0,
-      flush_batch_size: 0,
     } },
-  // Recount (20 bytes): 83 = fixmap(3); 00 a1 74 = {0: "t"} (3); 01 a4 "main"
-  // = {1: "main"} (6); 02 + the nine-byte BufferConfigDto payload above.
-  // 1 + 3 + 6 + 1 + 9 = 20. Second recount: 40 hex digits, even.
+  // 83 00 a1 74 01 a4 "main" 02 <five-byte DTO>: 16 bytes.
   { name: 'set-buffer-config-op-minimal', type: 'SetBufferConfigOp', expected: {
       set_buffer_config: 't',
       repo: 'main',
@@ -446,8 +444,6 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
         max_bytes: 0,
         max_entries: 0,
         ttl_ms: null,
-        flush_interval_ms: 0,
-        flush_batch_size: 0,
       },
     } },
   // Round C4c-1: the NEWTYPE-variant enums. A unit variant decodes to the

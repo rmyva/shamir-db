@@ -150,12 +150,6 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
             WireFaultCode::Cancelled,
         ),
         (
-            22,
-            "table_migrating",
-            TransactionAbortReason::MigrationFrozen,
-            WireFaultCode::MigrationFrozen,
-        ),
-        (
             23,
             "call_in_tx_not_supported",
             TransactionAbortReason::CallInTxNotSupported,
@@ -322,24 +316,6 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
             "backup_unavailable",
             TransactionAbortReason::BackupUnavailable,
             WireFaultCode::BackupUnavailable,
-        ),
-        (
-            51,
-            "migration_restart_required",
-            TransactionAbortReason::MigrationRestartRequired,
-            WireFaultCode::MigrationRestartRequired,
-        ),
-        (
-            52,
-            "migration_state_changed",
-            TransactionAbortReason::MigrationStateChanged,
-            WireFaultCode::MigrationStateChanged,
-        ),
-        (
-            53,
-            "migration_residual_lag",
-            TransactionAbortReason::MigrationResidualLag,
-            WireFaultCode::MigrationResidualLag,
         ),
         (
             54,
@@ -695,6 +671,12 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
             TransactionAbortReason::AsOfBelowHistoryFloor,
             WireFaultCode::AsOfBelowHistoryFloor,
         ),
+        (
+            113,
+            "table_rename_in_progress",
+            TransactionAbortReason::RenameFrozen,
+            WireFaultCode::TableRenameInProgress,
+        ),
     ];
     for (id, label, reason, code) in table {
         assert_eq!(reason.as_u64(), id);
@@ -706,7 +688,11 @@ fn abort_reason_enum_ids_are_the_stable_wire_fault_codes() {
         assert_eq!(TransactionAbortReason::from(code), reason);
         assert_eq!(reason.fault(), WireFault::code(code));
     }
-    assert_eq!(TransactionAbortReason::from_number(113), None);
+    // The retired table-migration numbers (FK1 §15: never reused) and the
+    // first unregistered number classify no abort.
+    for retired in [22, 51, 52, 53, 114] {
+        assert_eq!(TransactionAbortReason::from_number(retired), None);
+    }
     assert_eq!(TransactionAbortReason::from_number(u64::MAX), None);
 }
 

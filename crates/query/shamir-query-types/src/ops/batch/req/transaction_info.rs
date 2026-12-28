@@ -47,7 +47,8 @@ impl<'de> Deserialize<'de> for TransactionStatus {
 ///
 /// The discriminants are the stable numeric [`WireFaultCode`] ids carried
 /// on the wire (`TransactionInfo::abort_code` / `reason` member 0). They
-/// are appended in the fault-code namespace and never reused.
+/// are appended in the fault-code namespace and never reused; the
+/// retired table-migration numbers (22, 51, 52, 53) are gone for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u64)]
 pub enum TransactionAbortReason {
@@ -73,7 +74,6 @@ pub enum TransactionAbortReason {
     WalRetentionExceeded = 19,
     CommitAdmissionRefused = 20,
     Cancelled = 21,
-    MigrationFrozen = 22,
     CallInTxNotSupported = 23,
     UnboundParam = 24,
     TxExpired = 25,
@@ -102,9 +102,6 @@ pub enum TransactionAbortReason {
     OnlineExportScopeUnavailable = 48,
     BackupAlreadyRunning = 49,
     BackupUnavailable = 50,
-    MigrationRestartRequired = 51,
-    MigrationStateChanged = 52,
-    MigrationResidualLag = 53,
     ReplicationDestinationBound = 54,
     ReplicationDestinationQuarantined = 55,
     PendingCreationBarrier = 56,
@@ -164,6 +161,9 @@ pub enum TransactionAbortReason {
     TransactionAborted = 110,
     TxRollbackOnly = 111,
     AsOfBelowHistoryFloor = 112,
+    /// The frozen-by-rename abort, carried by the surviving rename-freeze
+    /// machinery's appended fault code.
+    RenameFrozen = 113,
 }
 
 impl TransactionAbortReason {
@@ -202,7 +202,6 @@ impl TransactionAbortReason {
             Self::WalRetentionExceeded => WireFaultCode::WalRetentionExceeded,
             Self::CommitAdmissionRefused => WireFaultCode::CommitAdmissionRefused,
             Self::Cancelled => WireFaultCode::Cancelled,
-            Self::MigrationFrozen => WireFaultCode::MigrationFrozen,
             Self::CallInTxNotSupported => WireFaultCode::CallInTxNotSupported,
             Self::UnboundParam => WireFaultCode::UnboundParam,
             Self::TxExpired => WireFaultCode::TxExpired,
@@ -231,9 +230,6 @@ impl TransactionAbortReason {
             Self::OnlineExportScopeUnavailable => WireFaultCode::OnlineExportScopeUnavailable,
             Self::BackupAlreadyRunning => WireFaultCode::BackupAlreadyRunning,
             Self::BackupUnavailable => WireFaultCode::BackupUnavailable,
-            Self::MigrationRestartRequired => WireFaultCode::MigrationRestartRequired,
-            Self::MigrationStateChanged => WireFaultCode::MigrationStateChanged,
-            Self::MigrationResidualLag => WireFaultCode::MigrationResidualLag,
             Self::ReplicationDestinationBound => WireFaultCode::ReplicationDestinationBound,
             Self::ReplicationDestinationQuarantined => {
                 WireFaultCode::ReplicationDestinationQuarantined
@@ -303,6 +299,7 @@ impl TransactionAbortReason {
             Self::TransactionAborted => WireFaultCode::TransactionAborted,
             Self::TxRollbackOnly => WireFaultCode::TxRollbackOnly,
             Self::AsOfBelowHistoryFloor => WireFaultCode::AsOfBelowHistoryFloor,
+            Self::RenameFrozen => WireFaultCode::TableRenameInProgress,
         }
     }
 
@@ -331,7 +328,6 @@ impl TransactionAbortReason {
             WireFaultCode::WalRetentionExceeded => Self::WalRetentionExceeded,
             WireFaultCode::CommitAdmissionRefused => Self::CommitAdmissionRefused,
             WireFaultCode::Cancelled => Self::Cancelled,
-            WireFaultCode::MigrationFrozen => Self::MigrationFrozen,
             WireFaultCode::CallInTxNotSupported => Self::CallInTxNotSupported,
             WireFaultCode::UnboundParam => Self::UnboundParam,
             WireFaultCode::TxExpired => Self::TxExpired,
@@ -360,9 +356,6 @@ impl TransactionAbortReason {
             WireFaultCode::OnlineExportScopeUnavailable => Self::OnlineExportScopeUnavailable,
             WireFaultCode::BackupAlreadyRunning => Self::BackupAlreadyRunning,
             WireFaultCode::BackupUnavailable => Self::BackupUnavailable,
-            WireFaultCode::MigrationRestartRequired => Self::MigrationRestartRequired,
-            WireFaultCode::MigrationStateChanged => Self::MigrationStateChanged,
-            WireFaultCode::MigrationResidualLag => Self::MigrationResidualLag,
             WireFaultCode::ReplicationDestinationBound => Self::ReplicationDestinationBound,
             WireFaultCode::ReplicationDestinationQuarantined => {
                 Self::ReplicationDestinationQuarantined
@@ -432,6 +425,7 @@ impl TransactionAbortReason {
             WireFaultCode::TransactionAborted => Self::TransactionAborted,
             WireFaultCode::TxRollbackOnly => Self::TxRollbackOnly,
             WireFaultCode::AsOfBelowHistoryFloor => Self::AsOfBelowHistoryFloor,
+            WireFaultCode::TableRenameInProgress => Self::RenameFrozen,
         }
     }
 

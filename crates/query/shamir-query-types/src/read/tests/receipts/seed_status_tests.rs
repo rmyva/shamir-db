@@ -715,3 +715,54 @@ fn a_named_frame_never_produces_a_typed_reply() {
     assert!(rmp_serde::from_slice::<TypedReplyDto>(&named_envelope).is_err());
     assert!(decode_envelope(&named_envelope).is_err());
 }
+
+#[test]
+fn envelope_and_row_skip_unknown_members_and_refuse_duplicates() {
+    // (a) The empty frame `81 08 81 00 90` gains an unknown payload member:
+    // outer map stays 1 entry, the payload map grows 1 -> 2 entries
+    // ((0 -> []), (9 -> nil)).
+    let mut skipped = h("8108810090");
+    skipped[2] = 0x82;
+    skipped.extend_from_slice(&[0x09, 0xc0]);
+    assert_eq!(
+        decode_envelope(&skipped).expect("unknown payload member skipped"),
+        envelope(Vec::new())
+    );
+    // The decoded value re-encodes to the unpatched canonical bytes.
+    assert_eq!(wire_encode(&envelope(Vec::new())).unwrap(), h("8108810090"));
+
+    // (b) A duplicated unknown payload id is refused: payload map 3 entries
+    // ((0 -> []), (9 -> nil), (9 -> true)).
+    let mut duplicated = h("8108810090");
+    duplicated[2] = 0x83;
+    duplicated.extend_from_slice(&[0x09, 0xc0, 0x09, 0xc2]);
+    assert!(
+        decode_envelope(&duplicated).is_err(),
+        "a duplicated unknown payload member is refused"
+    );
+
+    // (c) The pinned ordinary row (row map 23 entries) gains an unknown row
+    // member: the row map16 header `de 00 17` grows to 24 entries and the
+    // appended `17 c3` is (23 -> true).
+    let golden = h("81088100918100de001700a16401a17202a17303a670617573656404a670617573656405c006c007c008c009000a010b000cc00dc00ec00fc010c011c012c013c014c015c01600");
+    let mut row_extra = golden.clone();
+    row_extra[9] += 1;
+    row_extra.extend_from_slice(&[0x17, 0xc3]);
+    let expected = envelope(vec![SeedStatusRow::Repository(Box::new(repository_row(
+        SeedInstallationState::Ordinary,
+    )))]);
+    let decoded = decode_envelope(&row_extra).expect("unknown row member skipped");
+    assert_eq!(decoded, expected);
+    // Re-encoding is byte-exact against the unpatched canonical row bytes.
+    assert_eq!(wire_encode(&decoded).unwrap(), golden);
+
+    // (d) A duplicated unknown row id is refused: row map grows to 25
+    // entries with (23 -> true) and (23 -> false).
+    let mut row_dup = golden;
+    row_dup[9] += 2;
+    row_dup.extend_from_slice(&[0x17, 0xc3, 0x17, 0xc2]);
+    assert!(
+        decode_envelope(&row_dup).is_err(),
+        "a duplicated unknown row member is refused"
+    );
+}

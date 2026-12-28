@@ -145,12 +145,14 @@ fn put_event(value: &str, record: RecordId, leader_version: u64) -> shamir_tx::C
 /// unbuffered repo whose backend reports `supports_atomic_batch() == true`,
 /// so the first replicated batch applies and the durable bookmark advances.
 ///
-/// COUNTERFACTUAL: with catalogue kind `"fjall"` the boot path
-/// (`factory_from_meta`) re-attaches the image MemBuffer-wrapped; the
-/// receipt pipeline's admission check (`admit_follower`) then fails with
+/// COUNTERFACTUAL: the removed delayed-write wrapper stack (the old
+/// `BoxRepoFactory::membuffer`) re-attached the image with
+/// `validate_repo_wide_atomic_batch() == false`; the receipt pipeline's
+/// admission check (`admit_follower`) then failed with
 /// `DbError::AtomicBatchUnsupported` on EVERY attempt and the follower
-/// stalls forever instead of returning `Applied` — the CI stall this test
-/// pins.
+/// stalled forever instead of returning `Applied` — the CI stall this test
+/// pins. The current boot path re-attaches through the read cache, which
+/// forwards the raw fjall backend's `true`.
 #[test]
 fn seeded_raw_fjall_image_reboots_atomic_batch_capable_and_applies() {
     let root = tempfile::tempdir().unwrap();

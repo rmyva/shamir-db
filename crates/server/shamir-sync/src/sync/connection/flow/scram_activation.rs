@@ -44,6 +44,7 @@ use crate::connection::wire;
 use crate::connection::ConnectionContext;
 use crate::framer::Framer;
 use crate::meta_port::TokenLogin;
+use crate::version::query_version_range;
 
 use super::request::{audit_evicted, drop_evicted, row_is_still_admitted, ConnectionSession};
 
@@ -648,6 +649,7 @@ pub(crate) async fn run<F: Framer>(
         );
 
         // Session grant carried inside the activation-grant frame.
+        let (query_version_min, query_version_max) = query_version_range();
         let grant = SessionGrant {
             internal_identity: opened.internal_identity,
             handle: opened.handle,
@@ -657,8 +659,8 @@ pub(crate) async fn run<F: Framer>(
             expires_at_ns: family_snapshot
                 .created_at_ns
                 .saturating_add(SESSION_ABSOLUTE_TTL_NS),
-            server_query_version: checked_query_version(CURRENT_QUERY_LANG_VERSION)
-                .map_err(|_| HandshakeError::Io)?,
+            server_query_version: query_version_max,
+            server_min_query_version: Some(query_version_min),
             dictionaries,
         };
         let bytes = ActivationGrantFrame { session: grant }

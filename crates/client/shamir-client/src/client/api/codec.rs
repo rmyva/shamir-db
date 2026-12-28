@@ -1,13 +1,15 @@
 //! The single reply-decode entry and request encode entry for DB wire bodies
 //! (wire-dict-3, client side).
 
+use std::borrow::Cow;
+
 use shamir_query_types::batch::{BatchOp, BatchRequest, BatchResponse};
 use shamir_query_types::read::query_record::{ProducerRole, QueryRecord};
 use shamir_query_types::read::select::SelectItem;
 use shamir_query_types::read::{OpSlot, TypedReplyDto};
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::{decode_future_fault, unknown_fault_label, FutureFault};
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{DbRequest, DbResponse};
 
 #[cfg(test)]
 use shamir_connect::common::proof_envelope::ProofRequestFrame;
@@ -232,6 +234,43 @@ pub(crate) fn encode_request_into<T: serde::Serialize>(
     let encoded = wire_encode(request).map_err(ClientError::Encode)?;
     buf.extend_from_slice(&encoded);
     Ok(())
+}
+
+pub(crate) fn stamp_query_version(req: &DbRequest, major: u32) -> Cow<'_, DbRequest> {
+    match req {
+        DbRequest::WaitForVisibility { query_version, .. }
+        | DbRequest::Execute { query_version, .. }
+        | DbRequest::TxBegin { query_version, .. }
+        | DbRequest::TxExecute { query_version, .. }
+        | DbRequest::TxCommit { query_version, .. }
+        | DbRequest::CreateCursor { query_version, .. } => {
+            if *query_version == major {
+                Cow::Borrowed(req)
+            } else {
+                let mut stamped = req.clone();
+                if let DbRequest::WaitForVisibility { query_version, .. }
+                | DbRequest::Execute { query_version, .. }
+                | DbRequest::TxBegin { query_version, .. }
+                | DbRequest::TxExecute { query_version, .. }
+                | DbRequest::TxCommit { query_version, .. }
+                | DbRequest::CreateCursor { query_version, .. } = &mut stamped
+                {
+                    *query_version = major;
+                }
+                Cow::Owned(stamped)
+            }
+        }
+        _ => Cow::Borrowed(req),
+    }
+}
+
+pub(crate) fn encode_stamped_request_into(
+    buf: &mut Vec<u8>,
+    request: &DbRequest,
+    major: u32,
+) -> Result<(), ClientError> {
+    let stamped = stamp_query_version(request, major);
+    encode_request_into(buf, &stamped)
 }
 
 /// Extract the single typed reply record at the exact builder-assigned op

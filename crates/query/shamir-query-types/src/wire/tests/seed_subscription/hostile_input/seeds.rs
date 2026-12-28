@@ -43,6 +43,9 @@ pub(crate) struct RootVector {
     pub kind: String,
     pub ty: String,
     pub bytes: Vec<u8>,
+    /// What a re-encode gives: `canonicalHex` when the decoder drops a part of
+    /// `bytes` (an unknown member of a success reply), else `bytes`.
+    pub canonical: Vec<u8>,
     pub nil_form: bool,
     pub variant: Option<String>,
 }
@@ -84,8 +87,10 @@ pub(crate) fn root_vectors() -> Vec<RootVector> {
         .map(|v| {
             let name = v["name"].as_str().expect("vector name").to_owned();
             let hex = v["hex"].as_str().expect("vector hex");
+            let canonical = v["canonicalHex"].as_str().unwrap_or(hex);
             RootVector {
                 bytes: hex_to_bytes(&name, hex),
+                canonical: hex_to_bytes(&name, canonical),
                 name,
                 kind: v["kind"].as_str().expect("vector kind").to_owned(),
                 ty: v["type"].as_str().expect("vector type").to_owned(),

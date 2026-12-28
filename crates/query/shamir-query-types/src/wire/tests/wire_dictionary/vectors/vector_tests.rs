@@ -836,11 +836,12 @@ fn wire_dictionary_numeric_vectors() {
             }
             continue;
         }
+        let expected = v.canonical_bytes.as_deref().unwrap_or(&v.bytes);
         match roundtrip(&v.bytes) {
-            Ok(reencoded) if reencoded == v.bytes => {}
+            Ok(reencoded) if reencoded == expected => {}
             Ok(reencoded) => failures.push(format!(
                 "`{}`: re-encode mismatch: expected {:02x?}, got {:02x?}",
-                v.name, v.bytes, reencoded
+                v.name, expected, reencoded
             )),
             Err(e) => failures.push(format!("`{}`: roundtrip failed: {e}", v.name)),
         }

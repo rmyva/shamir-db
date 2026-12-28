@@ -1,6 +1,6 @@
 use crate::repo::instance::repo_instance::table_store::{new_table_store_id, table_store_names};
 use crate::repo::instance::repo_instance::RepoInstance;
-use crate::repo::repo_types::{BoxRepo, MemBufferRepoComposite};
+use crate::repo::repo_types::BoxRepo;
 use crate::table::table_manager::table_token_for;
 use crate::table::TableConfig;
 use futures::StreamExt;
@@ -20,8 +20,8 @@ fn create_test_instance() -> RepoInstance {
     )
 }
 
-/// L14+L5: MemBuffer-wrapped repo for testing store-layer unwrap wiring.
-fn create_membuffer_wrapped_instance() -> RepoInstance {
+/// L14+L5: read-cache-wrapped repo for testing store-layer unwrap wiring.
+fn create_read_cache_wrapped_instance() -> RepoInstance {
     let inner = BoxRepo::InMemory(Arc::new(InMemoryRepo::new()));
     let config = MemBufferConfig {
         max_bytes: 64 * 1024 * 1024,
@@ -30,13 +30,13 @@ fn create_membuffer_wrapped_instance() -> RepoInstance {
         flush_interval_ms: 500,
         flush_batch_size: 256,
     };
-    let repo = BoxRepo::MemBuffer(Arc::new(MemBufferRepoComposite { inner, config }));
+    let repo = BoxRepo::read_cached_over(inner, config);
     RepoInstance::new("mb_test".into(), repo, vec![TableConfig::new("items")])
 }
 
 #[tokio::test]
-async fn rename_membuffer_wrapped_table_flushes_copied_history() {
-    let instance = create_membuffer_wrapped_instance();
+async fn rename_read_cache_wrapped_table_flushes_copied_history() {
+    let instance = create_read_cache_wrapped_instance();
     let source = instance.get_table("items").await.unwrap();
     let values: Vec<_> = (0..300)
         .map(|index| InnerValue::Str(format!("value-{index}")))
@@ -451,7 +451,7 @@ async fn test_repo_instance_crud_with_table() {
 /// version log (`history`). The MemBuffer wrapper is dead weight.
 #[tokio::test]
 async fn l14_data_store_unwrapped_for_mvcc_table() {
-    let instance = create_membuffer_wrapped_instance();
+    let instance = create_read_cache_wrapped_instance();
     let table = instance.get_table("items").await.unwrap();
 
     // data_store should be raw (unwrapped) — raw_backend returns None.
@@ -466,7 +466,7 @@ async fn l14_data_store_unwrapped_for_mvcc_table() {
 /// read/written by the index and counter subsystems.
 #[tokio::test]
 async fn l14_info_store_remains_wrapped_for_mvcc_table() {
-    let instance = create_membuffer_wrapped_instance();
+    let instance = create_read_cache_wrapped_instance();
     let table = instance.get_table("items").await.unwrap();
 
     // info_store should still be wrapped — raw_backend returns Some.
@@ -482,7 +482,7 @@ async fn l14_info_store_remains_wrapped_for_mvcc_table() {
 /// explicit vacuum_key → remove, which correctly inserts a Tombstone).
 #[tokio::test]
 async fn l5_history_store_remains_wrapped_for_mvcc_table() {
-    let instance = create_membuffer_wrapped_instance();
+    let instance = create_read_cache_wrapped_instance();
     let table = instance.get_table("items").await.unwrap();
     let mvcc = table.mvcc_store_ref().expect("MVCC must be attached");
 
@@ -498,7 +498,7 @@ async fn l5_history_store_remains_wrapped_for_mvcc_table() {
 /// path and confirming the raw data_store is empty.
 #[tokio::test]
 async fn l14_mvcc_write_does_not_touch_data_store() {
-    let instance = create_membuffer_wrapped_instance();
+    let instance = create_read_cache_wrapped_instance();
     let table = instance.get_table("items").await.unwrap();
 
     // Insert a record through the MVCC path.
@@ -522,7 +522,7 @@ async fn l14_mvcc_write_does_not_touch_data_store() {
 /// and do NOT go to the raw backend on the second read.
 #[tokio::test]
 async fn l5_repeated_read_hits_cache() {
-    let instance = create_membuffer_wrapped_instance();
+    let instance = create_read_cache_wrapped_instance();
     let table = instance.get_table("items").await.unwrap();
 
     // Insert a record through the MVCC path.
@@ -547,7 +547,7 @@ async fn l5_repeated_read_hits_cache() {
 /// deleted version.
 #[tokio::test]
 async fn l5_vacuum_does_not_resurrect_from_cache() {
-    let instance = create_membuffer_wrapped_instance();
+    let instance = create_read_cache_wrapped_instance();
     let table = instance.get_table("items").await.unwrap();
     let mvcc = table
         .mvcc_store_ref()

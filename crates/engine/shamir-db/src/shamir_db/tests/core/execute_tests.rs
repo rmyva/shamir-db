@@ -12,9 +12,6 @@ use shamir_query_builder::Query;
 use shamir_query_types::read::{OpSlot, OutputSlot, QueryRecord};
 use shamir_query_types::write::DVal;
 
-#[path = "../ddl_contracts/schema_migrations/function_family/migration_execute_tests.rs"]
-mod migration_execute_tests;
-
 use crate::shamir_db::dict_scope::{field_scope, RepoScope};
 
 /// Resolver + wire scope for the fixture repo (FK1 numeric wire).

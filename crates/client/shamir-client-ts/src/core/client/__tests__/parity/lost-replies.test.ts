@@ -122,6 +122,8 @@ async function restOf(s: FakeClientSession, fetch: () => Promise<never>) {
     generation_nonce: new Uint8Array(32).fill(3),
     certificate_sha256: new Uint8Array(32).fill(4),
     expires_at_ns: 5,
+    query_version_min: 2,
+    query_version_max: 7,
   });
   return opening;
 }
@@ -191,6 +193,8 @@ describe('REST control requests on the connection', () => {
       generation_nonce: new Uint8Array(32).fill(3),
       certificate_sha256: new Uint8Array(32).fill(4),
       expires_at_ns: 5,
+      query_version_min: 2,
+      query_version_max: 7,
     });
     const rest = await opening;
     const lost = failureOf(rest.execute('app', insertBatch()));

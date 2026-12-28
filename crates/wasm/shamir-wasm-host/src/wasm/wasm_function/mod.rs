@@ -78,6 +78,7 @@ mod linker;
 pub(crate) mod metrics;
 mod state;
 
+#[cfg(test)]
 pub(crate) use function::run_compile_blocking;
 pub use function::WasmFunction;
 #[cfg(test)]

@@ -14,7 +14,6 @@ shamir-lang = { path = "../shamir-lang" }
 # unchanged): the db_execute wire adapter lowers the guest's named request
 # through the typed builder.
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
-shamir-proc-tree = { path = "../../foundation/shamir-proc-tree" }
 shamir-wasm-admission = { path = "../shamir-wasm-admission" }
 shamir-metrics = { path = "../../foundation/shamir-metrics" }
 # Lock-free RCU slot holding a function's live compiled form (two-tier swap).
@@ -36,10 +35,6 @@ wasmtime = { version = "48", default-features = false, features = [
 sha2 = "0.11"
 tempfile = "3.10.1"
 scc = "3.8"
-# Used by `compile_rust_source` to enforce a wall-clock timeout on the
-# guest `cargo build` (CRIT-6 / audit #440 part A). Already a transitive dep
-# in the workspace `Cargo.lock`; pinned here as a direct dependency.
-wait-timeout = "0.2.1"
 # WAT-text -> binary conversion for `WasmFunction::from_wat`.
 wat = "=1.254.2"
 # Owner-private directory create/verify. Windows disk tier (DEC-3 Q5-c) uses
@@ -53,6 +48,10 @@ rustix = { version = "1.1.4", default-features = false, features = ["std", "proc
 
 [dev-dependencies]
 argon2 = "0.5"
+# TEST-ONLY: the Rust-fixture-to-WASM compiler extracted from this crate
+# (lane #2657). A dev-dependency only — no production crate may start a
+# compiler process, so it must never appear under [dependencies].
+shamir-wasm-test-compiler = { path = "../../devtools/shamir-wasm-test-compiler" }
 rmp-serde = "1.3"
 bench-scale-tool = { workspace = true, features = ["async"] }
 # DEV-ONLY: `test-util` enables paused time (`start_paused`/`advance()`)

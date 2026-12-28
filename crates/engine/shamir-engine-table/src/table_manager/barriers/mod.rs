@@ -8,4 +8,4 @@
 pub(super) mod ddl_barriers;
 pub(super) mod guard;
 
-pub use ddl_barriers::MigrationFreezeError;
+pub use ddl_barriers::RenameFreezeError;

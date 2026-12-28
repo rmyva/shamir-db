@@ -493,6 +493,8 @@ impl CredentialSigner for Hsm {
 
 `ClientError::ServerIdentityChanged` — ключ сервера не тот, что в пине, или подпись не сошлась. Проверенная подписанная смена ключа лежит в `rotation` (`previous_pin`, `new_pin`, `transition_until_ns`) и сама не принимается: сверьте `new_pin` по доверенному каналу и передайте его как `trusted_pin`.
 
+`ClientError::QueryVersionIncompatible` — сервер и клиент не договорились о мажорной версии языка запросов. Сервер объявляет в каждом grant диапазон `[min, max]`; клиент выбирает наибольший общий мажор и шлёт его в `query_version` каждого запроса. Диапазоны не пересекаются или сервер диапазона не объявил — соединение не открывается: ошибка приходит до первого запроса и называет оба диапазона.
+
 У `execute_named` текст ошибки называет эти пути и именами (`fields=[..]`) — по словарю, который объявил батч. Для причины отменённой транзакции есть `client.refused_field_names(&reply, fault)`.
 
 Запись, не прошедшая схему, приходит с кодом нарушенного правила (`missing_required`, `type_mismatch`, `out_of_range`, `fk_violation`, …), а при разных нарушениях — `validation` со списком в `field_faults()`. Для создания `foreign_key` или `unique` без индекса — `fk_requires_index` и `unique_requires_index`.

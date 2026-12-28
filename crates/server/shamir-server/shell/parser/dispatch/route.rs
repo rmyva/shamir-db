@@ -291,7 +291,6 @@ pub(in crate::shell::parser) fn dispatch(
         Command::Shapes { action } => action.plan(),
         Command::Holds { action } => action.plan(),
         Command::Ddl { action } => action.plan(),
-        Command::EngineMigration { action } => action.plan(),
         Command::Backup { action } => {
             let which = match action {
                 BackupCli::Start { to, yes } => MaintenanceCommand::BackupStart { to, yes },

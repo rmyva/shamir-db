@@ -12,7 +12,7 @@ const EMPTY_REPLY = Buffer.from('81038100840000018002900400', 'hex');
 
 // Only the Node tarball: the real binding is loaded, nothing reaches it.
 async function withoutPeer() {
-  const { ShamirClient } = require('shamir-client');
+  const { ShamirClient } = require('@shamir/client-node');
   const client = Object.create(ShamirClient.prototype);
   await assert.rejects(() => client.execute('db', {}), /npm install @shamir\/client@/);
 }
@@ -32,7 +32,7 @@ async function withPeer() {
     if (request === '../native/index.js') return { ShamirClient: NativeClient };
     return load.call(this, request, parent, isMain);
   };
-  const { ShamirClient } = require('shamir-client');
+  const { ShamirClient } = require('@shamir/client-node');
   const { Batch, ddl } = await import('@shamir/client');
   const batch = Batch.create('mk').add('mk', ddl.createDb('shop')).build();
   const reply = await new ShamirClient().execute('default', batch);

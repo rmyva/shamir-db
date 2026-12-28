@@ -258,7 +258,7 @@ over HTTP, with two wire requests (request ids 34 and 35, reply ids 33 and 34):
 
 | Request | Reply |
 |---|---|
-| `OpenRestSession { authority }` | `RestSessionOpened { handle, generation, generation_nonce, certificate_sha256, expires_at_ns }` |
+| `OpenRestSession { authority }` | `RestSessionOpened { handle, generation, generation_nonce, certificate_sha256, expires_at_ns, query_version_min, query_version_max }` — the server always sends the two `query_version_*` members as plain `u8`, carrying the announced supported query-language major range; as additions to a success reply they are skipped by readers that ignore unknown members, and a client that finds them missing refuses the grant with `query_version_incompatible` before the first REST request (same negotiation as the session grant in SESSION_RESUMPTION.md §1.1: the client takes the highest common major at open time; a disjoint range fails with the same typed error) |
 | `IssueRestNonces { count }` | `RestNoncesIssued { nonces, ttl_ms }` — `nonces` is `count × 32` bytes, concatenated |
 
 Refusals: `not_supported` (no REST listener), `validation` (another authority,

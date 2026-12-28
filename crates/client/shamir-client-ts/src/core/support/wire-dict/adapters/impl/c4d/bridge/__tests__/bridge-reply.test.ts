@@ -187,7 +187,9 @@ describe('numeric dial bridge: reply projection', () => {
     expect(projected !== undefined && 'transaction' in projected).toBe(false);
   });
 
-  it('a_empty_interner_delta_and_absent_transaction_are_dropped', () => {
+  // Member 6 (the former `interner_delta`) is retired: a frame carrying it is
+  // refused, so the named form's empty default is what must not leak out.
+  it('an_absent_interner_delta_and_transaction_are_dropped', () => {
     const reply = bytesOf({
       entries: [{
         key: 3,
@@ -200,7 +202,6 @@ describe('numeric dial bridge: reply projection', () => {
                 { key: 1, value: { entries: [] } },
                 { key: 2, value: [] },
                 { key: 4, value: 5 },
-                { key: 6, value: { entries: [] } },
               ],
             },
           }],

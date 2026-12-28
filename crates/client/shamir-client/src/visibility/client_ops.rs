@@ -1,5 +1,5 @@
 use shamir_query_types::batch::{BatchRequest, BatchResponse, VisibilityState, VisibilityWait};
-use shamir_query_types::wire::{DbRequest, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::DbRequest;
 
 use super::CommitResult;
 use crate::{Client, ClientError};
@@ -16,6 +16,7 @@ impl Client {
     ) -> Result<VisibilityState, ClientError> {
         crate::receipts::wait_for_visibility_via(
             |req| async move { self.roundtrip(&req).await },
+            u32::from(self.server_query_version()),
             db,
             repo,
             version,
@@ -33,7 +34,7 @@ impl Client {
         visibility_wait: Option<VisibilityWait>,
     ) -> Result<CommitResult, ClientError> {
         let request = DbRequest::TxCommit {
-            query_version: CURRENT_QUERY_LANG_VERSION,
+            query_version: u32::from(self.server_query_version()),
             visibility_wait,
             db: db.into(),
             tx_handle,

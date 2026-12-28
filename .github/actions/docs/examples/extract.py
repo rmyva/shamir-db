@@ -17,8 +17,9 @@ import sys
 LANGUAGES = {".ts": "ts", ".mjs": "js", ".rs": "rust"}
 IMPORT = re.compile(r"import (?:type )?\{([^}]*)\} from '@shamir/client';\n?")
 REQUIRE = re.compile(
-    r"^ *const \{([^}]*)\} = require\('(shamir-client|@shamir/client)'\);\n?", re.M
+    r"^ *const \{([^}]*)\} = require\('(@shamir/client-node|@shamir/client)'\);\n?", re.M
 )
+OLD_REQUIRE = re.compile(r"require\('shamir-client'\)")
 USE = re.compile(r"^ *use (.*?);", re.S | re.M)
 
 
@@ -65,12 +66,14 @@ def typescript(found):
 
 
 def javascript(found):
-    imports = {"shamir-client": {"ShamirClient"}}
+    imports = {"@shamir/client-node": {"ShamirClient"}}
     parts = []
     for page, line, source, declared in found:
         for listed, package in REQUIRE.findall(source):
             imports.setdefault(package, set()).update(names_of(listed))
         code = REQUIRE.sub("", source)
+        if OLD_REQUIRE.search(code):
+            sys.exit(f"::error::{page}:{line}: the binding is '@shamir/client-node'")
         if not code.strip():
             continue
         params = [("client", "ShamirClient")]

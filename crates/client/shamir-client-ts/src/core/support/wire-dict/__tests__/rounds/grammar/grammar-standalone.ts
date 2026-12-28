@@ -25,8 +25,6 @@ export const GRAMMAR_NESTED_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
   { name: 'buffer-config-patch-empty', type: 'BufferConfigPatch', expected: {
       max_bytes: null,
       max_entries: null,
-      flush_interval_ms: null,
-      flush_batch_size: null,
     } },
   // buffer-config-patch-ttl-null (3 bytes): 81 02 c0 = {2: nil} — the
   // explicit `Some(None)` (PATCH_TTL_NULL, buffer_config_tests.rs line 187).
@@ -35,8 +33,6 @@ export const GRAMMAR_NESTED_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       max_bytes: null,
       max_entries: null,
       ttl_ms: null,
-      flush_interval_ms: null,
-      flush_batch_size: null,
     } },
   // buffer-config-patch-ttl-127 (3 bytes): 81 02 7f = {2: 127} — the
   // `Some(Some(127))` (PATCH_TTL_127, buffer_config_tests.rs line 190).
@@ -47,20 +43,12 @@ export const GRAMMAR_NESTED_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       max_bytes: null,
       max_entries: null,
       ttl_ms: 127,
-      flush_interval_ms: null,
-      flush_batch_size: null,
     } },
-  // buffer-config-patch-full (24 bytes): 85 = fixmap(5); 00 cc ff (Some(255)),
-  // 01 cd 01 00 (Some(256)), 02 00 (Some(Some(0))), 03 cd ff ff (Some(65535)),
-  // 04 cf + 8 bytes (Some(4294967296)) (PATCH_FULL, buffer_config_tests.rs
-  // lines 193-201). Recount #1: 1 + 3 + 4 + 2 + 4 + 10 = 24. Recount #2:
-  // 48 hex digits, even.
+  // PATCH_FULL: 83 00 cc ff 01 cd 01 00 02 00 (10 bytes).
   { name: 'buffer-config-patch-full', type: 'BufferConfigPatch', expected: {
       max_bytes: 255,
       max_entries: 256,
       ttl_ms: 0,
-      flush_interval_ms: 65535,
-      flush_batch_size: 4294967296,
     } },
   // alter-buffer-config-op-minimal (12 bytes): 83 = fixmap(3); 00 a1 74 ("t",
   // 3), 01 a4 "main" (6), 02 80 (the empty patch: every member's outer `None`
@@ -73,8 +61,6 @@ export const GRAMMAR_NESTED_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       patch: {
         max_bytes: null,
         max_entries: null,
-        flush_interval_ms: null,
-        flush_batch_size: null,
       },
     } },
   // alter-buffer-config-op-ttl-null (14 bytes): as minimal but 02 81 02 c0
@@ -88,8 +74,6 @@ export const GRAMMAR_NESTED_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
         max_bytes: null,
         max_entries: null,
         ttl_ms: null,
-        flush_interval_ms: null,
-        flush_batch_size: null,
       },
     } },
   // interner-delta-one-entry (9 bytes): 82 = fixmap(2); 00 03 (epoch 3),

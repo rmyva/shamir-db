@@ -62,6 +62,7 @@ fn check_function(source: Option<&str>, wasm: Option<&str>) -> CheckFunctionOp {
 fn create_validator(source: Option<&str>, wasm: Option<&str>) -> CreateValidatorOp {
     CreateValidatorOp {
         create_validator: "v_age".to_owned(),
+        lang: source.map(|_| "shamir".to_owned()),
         source: source.map(str::to_owned),
         wasm: wasm.map(str::to_owned),
         replace: false,

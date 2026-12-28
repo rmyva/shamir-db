@@ -10,22 +10,36 @@ fn through_a_dump(config: MemBufferConfig) -> MemBufferConfig {
 }
 
 #[test]
-fn every_member_of_a_stored_configuration_is_carried() {
+fn every_live_member_of_a_stored_configuration_is_carried() {
     let sized = MemBufferConfig {
         max_bytes: 8 << 20,
         max_entries: 777,
         ttl_ms: Some(9_000),
-        flush_interval_ms: 250,
-        flush_batch_size: 17,
+        ..MemBufferConfig::default()
     };
     for config in [sized, MemBufferConfig::default()] {
         let read = through_a_dump(config.clone());
         assert_eq!(read.max_bytes, config.max_bytes);
         assert_eq!(read.max_entries, config.max_entries);
         assert_eq!(read.ttl_ms, config.ttl_ms);
-        assert_eq!(read.flush_interval_ms, config.flush_interval_ms);
-        assert_eq!(read.flush_batch_size, config.flush_batch_size);
     }
+}
+
+/// A stored configuration of an embedded write-back store differs from the
+/// defaults only in its flush knobs; a dump carries the three live members
+/// only, so such a configuration imports at the storage defaults.
+#[test]
+fn an_embedded_stores_flush_knobs_do_not_travel() {
+    let written_back = MemBufferConfig {
+        flush_interval_ms: 250,
+        flush_batch_size: 17,
+        ..MemBufferConfig::default()
+    };
+    let read = through_a_dump(written_back);
+    assert_eq!(
+        format!("{read:?}"),
+        format!("{:?}", MemBufferConfig::default())
+    );
 }
 
 /// A TTL over the defaults keeps the earlier shape; saying it twice is refused.

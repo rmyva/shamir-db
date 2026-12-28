@@ -87,7 +87,6 @@ log = "0.4"
 # rmp-serde covers the client-wire path used in shamir-client.
 rmp-serde = "1"
 tempfile = "3.10.1"
-serial_test = "3.3.1"
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros"] }
 bench-scale-tool = { workspace = true, features = ["async"] }
 
@@ -118,20 +117,6 @@ harness = false
 # contention or cold reads — see `docs/dev-artifacts/design/fjall-worker-loop-524-findings.md`.
 [[bench]]
 name = "storage_fjall_write_worker"
-harness = false
-
-# Dedicated CachedStore pump — isolates the two audit
-# `2026-07-06-perf-radical-o-notation` findings on the cache layer:
-#   §1.4 — `transact` with `Set` must POPULATE the cache (not
-#          invalidate), so read-after-write hits RAM not the backend;
-#   §1.3 — `iter_stream` / `scan_prefix_stream` must yield batches
-#          INCREMENTALLY (cursor/resume), not eagerly materialize the
-#          whole corpus before the first yield.
-# Each workload pairs an "early-exit" / "cache-hit" measurement with a
-# "full" / "backend-hit" counterpart so the before→after delta is
-# directly readable off the two columns.
-[[bench]]
-name = "storage_cached_pump"
 harness = false
 
 # MemBuffer scan-under-writes — audit finding 2.3 (task #530). Measures a full

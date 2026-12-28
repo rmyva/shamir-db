@@ -132,6 +132,7 @@ export {
   LoginRefusedError,
   SessionAuthError,
   ReconnectRequiredError,
+  QueryVersionIncompatibleError,
   ConnectionLostError,
   WebTransportUnavailableError,
   ShamirServerError,

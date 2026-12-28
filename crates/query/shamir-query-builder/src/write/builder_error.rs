@@ -83,4 +83,10 @@ pub enum BuilderError {
         "check_function requires exactly one of .wasm(..) / .source(..) — got both or neither"
     )]
     ConflictingFunctionPayload,
+    /// A function/validator builder was given `lang: "wasm"` (via
+    /// `.lang("wasm")` or `.source("wasm", ..)`) without `.wasm(..)`.
+    /// Wasm modules must be pre-compiled and uploaded; non-`shamir` source
+    /// langs are refused server-side with build guidance.
+    #[error("lang \"wasm\" requires .wasm(bytes) — build with `cargo build --target wasm32-unknown-unknown --release` and upload the wasm module")]
+    InvalidFunctionLang,
 }

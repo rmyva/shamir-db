@@ -76,8 +76,6 @@ use tokio::sync::OnceCell;
 ///   admission in `TableManager::intern_query_value_admitted`, chained with
 ///   the dictionary-delta persist by
 ///   `SystemStore::persist_table_interner` (called with `Some(record)`).)
-/// * [`load_migration_state`](Self::load_migration_state) — read a persisted
-///   migration state record for COMMIT MIGRATION retry.
 pub struct TableInfoStoreReadView<'a> {
     pub(super) manager: &'a TableManager,
 }
@@ -170,15 +168,6 @@ impl<'a> TableInfoStoreReadView<'a> {
         let interner = self.manager.interner.get().await?;
         inner_value_to_query_value(value, interner)
             .map_err(|e| shamir_storage::error::DbError::Codec(e.to_string()))
-    }
-
-    /// Read a persisted migration state record for COMMIT MIGRATION retry.
-    /// Read-only twin of `MigrationCoordinator::load_state`.
-    pub async fn load_migration_state(
-        &self,
-        id: &str,
-    ) -> DbResult<Option<super::migration::MigrationState>> {
-        super::migration::MigrationCoordinator::load_state(&self.manager.info_store, id).await
     }
 
     /// Prefix scan over this table's sidecar metadata (`info`) store.
@@ -338,8 +327,7 @@ impl InternerReadView {
 /// Read-only view over the table's row (`data`) store.
 ///
 /// Obtain via [`TableManager::data_store_read_view`]. Today's production
-/// readers only need the durability flush; the migration snapshot stream is
-/// encapsulated engine-side in `admitted_ops.rs`.
+/// readers only need the durability flush.
 pub struct TableDataStoreReadView<'a> {
     pub(super) manager: &'a TableManager,
 }

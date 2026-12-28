@@ -52,7 +52,7 @@ fn rv_query_builder_e6f53e38_create_function_conditional_hmac_gate() {
 #[test]
 fn rv_query_builder_e6f53e38_create_validator_conditional_hmac_gate() {
     let op = ddl::create_validator("v")
-        .source("pub fn validate() {}")
+        .source("shamir", "pub fn validate() {}")
         .build()
         .unwrap();
     match &op {

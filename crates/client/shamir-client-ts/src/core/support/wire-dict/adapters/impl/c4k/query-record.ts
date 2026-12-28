@@ -127,10 +127,26 @@ function readDictionaryReceipt(reader: StrictReader, depth: number): DictionaryR
   let incSeen = false;
   let cursorSeen = false;
   let payloadSeen = false;
+  // Lane #2618(b): a success reply may gain optional members within one
+  // query-version major — an unknown member id is SKIPPED (every value
+  // nested inside it with it); a duplicated id, known or unknown, stays
+  // the `decode` refusal (readFieldMap semantics).
+  const unknownSeen = new Set<number>();
   for (let i = 0; i < count; i += 1) {
     const id = reader.readIdentifier('dictionary receipt member id');
-    if (typeof id !== 'number' || id < 0 || id > 3) {
+    if (typeof id !== 'number' || id < 0) {
       throw decodeError(`dictionary receipt has no member id ${id}`);
+    }
+    if (id > 3) {
+      if (id > 0xff) {
+        // The Rust visitor keys are `UnsignedU8`: an out-of-u8 member id is
+        // the `decode` refusal, never a skippable unknown member.
+        throw decodeError(`dictionary receipt member id ${id} is out of u8 range`);
+      }
+      if (unknownSeen.has(id)) throw decodeError(`duplicate dictionary receipt member id ${id}`);
+      unknownSeen.add(id);
+      reader.skipUnknownValue('dictionary receipt');
+      continue;
     }
     const key = String(id);
     if (key in members) throw decodeError(`duplicate dictionary receipt member id ${id}`);
@@ -414,16 +430,18 @@ function readRowRecordId(reader: StrictReader): string {
   return raw;
 }
 
-/** One numeric row envelope: `{tag: {0: value, 1?: id}}` (second envelope
- * entries, unknown/duplicate members and a missing value are `decode`). Each
- * row value is a `DVal` root: the slice budget of the enclosing decode is not
- * its depth. */
+/** One numeric row envelope: `{tag: {0: value, 1?: id}}` (a second envelope
+ * entry stays `decode`; an unknown member id is skipped within the physical
+ * skip budget, while a duplicated id and a missing value stay `decode`).
+ * Each row value is a `DVal` root: the slice budget of the enclosing decode
+ * is not its depth. */
 function readNumericRow(reader: StrictReader, tag: number, envelopeCount: number): Record<string, unknown> {
   const payloadCount = reader.readMapHeader();
   let value: unknown;
   let id: string | undefined;
   let seenValue = false;
   let seenId = false;
+  const unknownSeen = new Set<number>();
   for (let i = 0; i < payloadCount; i += 1) {
     const member = reader.readIdentifier('numeric row member id');
     if (typeof member !== 'number' || !Number.isSafeInteger(member)) {
@@ -476,10 +494,18 @@ function readNumericRow(reader: StrictReader, tag: number, envelopeCount: number
     } else if (member === 1 && !seenId) {
       seenId = true;
       id = readRowRecordId(reader);
+    } else if (member === 0 || member === 1) {
+      throw decodeError('duplicate numeric row member');
+    } else if (unknownSeen.has(member)) {
+      throw decodeError(`duplicate unknown numeric row member id ${member}`);
     } else {
-      throw decodeError(member === 0 || member === 1
-        ? 'duplicate numeric row member'
-        : 'unknown numeric row member');
+      // Lane #2618(b): a success reply may gain optional members within one
+      // query-version major — an unknown member id is SKIPPED within the
+      // physical skip budget (the row's slice budget is intentionally its
+      // own, like the DVal root below); a duplicated id, known or unknown,
+      // stays the `decode` refusal.
+      unknownSeen.add(member);
+      reader.skipUnknownValue('numeric row unknown member');
     }
   }
   if (!seenValue) throw decodeError('missing numeric row value');
@@ -552,7 +578,10 @@ function readTypedReply(reader: StrictReader, id: number | bigint, envelopeCount
     throw invalidIdentifier('no typed reply owns this reply_type_id');
   }
   // Payload nesting is fixed by the tables, except the access tree, which follows the resources.
-  const depth = MAX_SKIP_DEPTH;
+  // Lane #2618(b): the envelope map `{reply_type_id: payload}` already
+  // consumed one physical container in `read()` — every family reader
+  // receives the budget of its own payload map (readFieldMap convention).
+  const depth = MAX_SKIP_DEPTH - 1;
   switch (id) {
     case 0: case 1: case 2:
       return readExportReply(reader, id, depth);
@@ -589,7 +618,7 @@ function readTypedReply(reader: StrictReader, id: number | bigint, envelopeCount
       if (fields === undefined) {
         throw decodeError(`typed reply id ${id} has no TypeScript payload reader (migration consumer lane)`);
       }
-      const payload = readFieldMap(reader, fields, `typed reply ${id}`, depth - 1);
+      const payload = readFieldMap(reader, fields, `typed reply ${id}`, depth);
       return { typedReply: id, ...payload };
     }
   }
@@ -600,7 +629,9 @@ export function readTypedReplyPayload(reader: StrictReader, id: number | bigint)
 }
 
 function writeTypedReply(writer: WireWriter, value: Record<string, unknown>): void {
-  const depth = MAX_SKIP_DEPTH;
+  // Mirror of `readTypedReply`: the writer emits the envelope map header
+  // itself, so one physical container is charged before the payload map.
+  const depth = MAX_SKIP_DEPTH - 1;
   const id = value['typedReply'];
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || !isTypedReplyId(id)) {
     throw new TypeError(`QueryRecord typed reply value carries no implemented reply id`);
@@ -660,7 +691,7 @@ function writeTypedReply(writer: WireWriter, value: Record<string, unknown>): vo
       if (fields === undefined) {
         throw new TypeError(`QueryRecord typed reply value carries no implemented reply id`);
       }
-      writeFieldMap(writer, fields, payload, depth - 1);
+      writeFieldMap(writer, fields, payload, depth);
     }
   }
 }

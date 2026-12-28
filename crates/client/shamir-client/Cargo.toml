@@ -22,7 +22,6 @@ tokio-rustls = "0.26"
 rustls  = { version = "0.23", default-features = false, features = ["std"] }
 # Native WebSocket transport (Client::connect_ws / resume_ws).
 tokio-tungstenite = "0.30"
-bytes          = "1.9"
 webpki-roots   = "1"
 
 # Stream trait + `stream::unfold` combinator (Client::stream_cursor, FG-5c).

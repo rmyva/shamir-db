@@ -133,21 +133,3 @@ async fn describe_table_never_follows_a_name_to_another_table() {
 
     assert_eq!(code.as_deref(), Some("access_denied"));
 }
-
-#[tokio::test]
-async fn start_migration_never_copies_a_table_that_took_the_name() {
-    let db = fixture().await;
-    db.enable_experimental_migration_api();
-    let mut batch = Batch::new();
-    batch
-        .try_op(
-            "m",
-            ddl::start_migration("open", "cold", "in_memory").hmac("x"),
-        )
-        .expect("build start_migration");
-
-    let code = swap_while_parked(&db, &batch.try_build().expect("encoding")).await;
-
-    assert_eq!(code.as_deref(), Some("access_denied"));
-    assert!(!db.get_db(DB).expect("db").has_repo("cold"));
-}

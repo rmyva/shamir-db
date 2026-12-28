@@ -240,9 +240,9 @@ pub(in crate::tx) async fn pre_commit_prelock(
             if tbl
                 .index_manager_ref()
                 .write_barrier_flags()
-                .is_set(crate::index::write_barrier_flags::MIGRATION_FREEZE)
+                .is_set(crate::index::write_barrier_flags::RENAME_FREEZE)
             {
-                return Err(TxError::MigrationFrozen {
+                return Err(TxError::RenameFrozen {
                     table: tbl.name().to_string(),
                 });
             }
@@ -420,13 +420,13 @@ async fn validate_staging_table_identities(
         // Lock-free and without write-domain admission: this runs while the commit already
         // holds drain guards. A dormant (not yet instantiated) cell means another incarnation.
         let Some(current) = repo.table_by_token_if_live(*token).await else {
-            return Err(TxError::MigrationFrozen {
+            return Err(TxError::RenameFrozen {
                 table: name.clone(),
             });
         };
         let same_incarnation = Arc::ptr_eq(staging.base(), current.data_store());
         if !same_incarnation {
-            return Err(TxError::MigrationFrozen {
+            return Err(TxError::RenameFrozen {
                 table: name.clone(),
             });
         }

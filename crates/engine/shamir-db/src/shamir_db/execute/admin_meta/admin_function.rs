@@ -111,11 +111,12 @@ impl ShamirAdminExecutor {
         let home = self.shamir.database_identity_for_fence(&self.db_name);
 
         if let Some(ref source) = op.source {
-            // Dispatch by lang: `validate_lang` above rejects lang = "wasm"
-            // with a source payload; absent lang stays rust.
+            // Dispatch by lang: `validate_lang` above accepts only
+            // lang = "shamir" with a source payload, so this arm is the
+            // only reachable source dispatch.
             let source = match op.lang.as_deref() {
                 Some("shamir") => FunctionSource::Shamir(source),
-                _ => FunctionSource::Source(source),
+                _ => unreachable!("validate_lang accepted a non-shamir source lang"),
             };
             on_heap(|| {
                 self.shamir.create_function_written_for(

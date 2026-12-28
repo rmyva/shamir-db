@@ -153,7 +153,7 @@ On an abort `resp.transaction?.status` is `'aborted'`. The field
 `resp.transaction?.abort_code` is the numeric code of the same fault. Plan-stage
 abort labels are for example `call_in_tx_not_supported` or `skip_aborted`;
 commit-stage ones are `tx_conflict`, `unique_violation`, `version_conflict`,
-`table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`,
+`table_rename_in_progress`, `wal_retention_exceeded`, `commit_admission_refused`,
 `wal_requires_reopen`, `tx_expired`
 (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
 For `committed` and `indeterminate` outcomes `reason` and `abort_code` are absent
@@ -285,7 +285,7 @@ client.signOp('default', { drop_function: 'old_fn', if_exists: true });
 removing publications, subscriptions and replication profiles, for
 `set_retention` and `purge_history`, for access operations (`chmod`/`chown`/
 `chgrp`, groups, `grantRole`/`revokeRole`, `createUser`, `createScramUser`,
-`setSuperuser`, `setReplicator`, `kickSessions`) and engine migrations, and for
+`setSuperuser`, `setReplicator`, `kickSessions`), and for
 `createFunction` and `createValidator` — with `replace`, `security: 'definer'`
 or `secret_grants`.
 

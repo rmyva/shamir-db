@@ -146,9 +146,10 @@ pub enum DbError {
     #[error("Version conflict: {0}")]
     VersionConflict(String),
 
-    /// Source writes are temporarily frozen for an online migration.
-    #[error("table '{table}' is frozen for migration")]
-    MigrationFrozen { table: String },
+    /// The source table of a `RENAME TABLE` is temporarily frozen for writes
+    /// while the rename is in flight.
+    #[error("table '{table}' is frozen for rename")]
+    RenameFrozen { table: String },
 
     /// An index is currently being dropped and is in its reader-drain window.
     /// The lookup result is deliberately withheld. Callers should retry or
@@ -339,7 +340,7 @@ impl DbError {
             DbError::AsOfFutureVersion { .. } => Some("as_of_future_version"),
             DbError::AsOfBelowHistoryFloor { .. } => Some("as_of_below_history_floor"),
             DbError::AsOfReopenRequired { .. } => Some("as_of_reopen_required"),
-            DbError::MigrationFrozen { .. } => Some("table_migrating"),
+            DbError::RenameFrozen { .. } => Some("table_rename_in_progress"),
             DbError::Validation(_) => Some("validation"),
             DbError::DuplicateKey(_) => Some("unique_violation"),
             DbError::VersionConflict(_) => Some("version_conflict"),

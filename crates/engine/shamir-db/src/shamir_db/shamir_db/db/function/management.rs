@@ -186,7 +186,7 @@ impl ShamirDb {
         // `ready` is Some for shamir sources: the service already built and
         // gate-checked the function, so rebuild from bytes would compile
         // twice under two gate acquisitions.
-        let (wasm, lang_tag, source_str, ready, call_signature) =
+        let (wasm, lang_tag, lang_version, source_str, ready, call_signature) =
             on_heap(|| self.materialize_function_source(source, &actor, opts.optimize)).await?;
         let (wf, report) = match ready {
             Some((wf, report)) => (wf, report),
@@ -256,6 +256,12 @@ impl ShamirDb {
             "lang".to_string(),
             shamir_types::types::value::QueryValue::Str(lang_tag.to_string()),
         );
+        if let Some(lang_version) = lang_version {
+            m.insert(
+                "lang_version".to_string(),
+                shamir_types::types::value::QueryValue::Int(lang_version as i64),
+            );
+        }
         m.insert(
             "source".to_string(),
             match source_str {
@@ -295,7 +301,7 @@ impl ShamirDb {
         // Authorization, the live-only guard and the `home` merge happen here,
         // before the write task is spawned.
         meta.inject_into(&mut record);
-        let save_meta = if opts.replace {
+        let (save_meta, stamps_new_owner) = if opts.replace {
             let existing_record = self.system_store.load_function(name).await?;
             if self.functions.contains(name) && existing_record.is_none() {
                 return Err(DbError::Function(format!(
@@ -314,12 +320,14 @@ impl ShamirDb {
                             fields.insert(HOME_DB_FIELD.to_string(), kept.clone());
                         }
                     }
-                    ResourceMeta::from_record(&existing)
+                    // Replaces keep the existing meta: no NEW ownership is
+                    // stamped, so no ownership-gate re-validation is needed.
+                    (ResourceMeta::from_record(&existing), false)
                 }
-                None => ResourceMeta::owned_enforced(actor.clone()),
+                None => (ResourceMeta::owned_enforced(actor.clone()), true),
             }
         } else {
-            ResourceMeta::owned_enforced(actor.clone())
+            (ResourceMeta::owned_enforced(actor.clone()), true)
         };
 
         // #2639: the DDL guard must serialise the whole write tail even when
@@ -335,9 +343,25 @@ impl ShamirDb {
             let _function_ddl_guard = function_ddl_guard;
             let db = &db;
             let name: &str = &name;
+            let actor: &Actor = &actor;
+            // Task #2630: hold the ownership gate SHARED across the
+            // owner-stamping save (a concurrent `drop user` holds it
+            // EXCLUSIVE), re-validating that the owner principal still
+            // exists. Acquired INSIDE the spawned task so the guard can
+            // live in this `'static` future, and bound as an `Option`
+            // (not inside an `if`) so it is held THROUGH `save_function`
+            // below, not released before the catalogue row is written.
+            let ownership_guard = if stamps_new_owner {
+                let guard = db.ownership_gate().read().await;
+                db.ensure_owner_alive(actor).await?;
+                Some(guard)
+            } else {
+                None
+            };
             db.system_store
                 .save_function(name, &record, &save_meta)
                 .await?;
+            drop(ownership_guard);
 
             #[cfg(test)]
             db.function_ddl_test_hook(FunctionDdlHookPoint::ReplaceAfterRowSaveBeforeRegistryWrite)
@@ -534,6 +558,15 @@ impl ShamirDb {
                 shamir_types::types::value::QueryValue::List(segments_list),
             );
             let record = shamir_types::types::value::QueryValue::Map(m);
+            // Task #2630: this arm stamps a NEW owner (`existing.is_some()`
+            // arm above already `continue`d), so hold the ownership gate
+            // SHARED across the owner-stamping save (a concurrent
+            // `drop user` holds it EXCLUSIVE), re-validating that the owner
+            // principal still exists. Rare admin/DDL op, never a per-record
+            // hot path. Scoped to the iteration, dropped before the next
+            // folder prefix.
+            let _ownership_gate = self.ownership_gate().read().await;
+            self.ensure_owner_alive(&actor).await?;
             self.system_store
                 .save_function_folder(
                     &path_key,

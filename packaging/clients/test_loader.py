@@ -134,7 +134,7 @@ process.stdout.write(JSON.stringify({ requested, error }))
 
     def test_sandboxed_loader_reports_missing_binding_on_linux_x64(self):
         result = self.run_loader_in_node_sandbox()
-        self.assertIn("Cannot find native binding of shamir-client for linux-x64", result["error"])
+        self.assertIn("Cannot find native binding of @shamir/client-node for linux-x64", result["error"])
         self.assertIn("none is published", result["error"])
 
     def test_sandboxed_loader_attempts_the_local_linux_x64_path(self):
@@ -152,9 +152,59 @@ process.stdout.write(JSON.stringify({ requested, error }))
     def test_committed_loader_is_already_processed(self):
         self.assertEqual(strip_loader(self.source), self.source)
 
+    def test_binding_manifest_uses_the_scoped_package_name(self):
+        package = json.loads((BINDING / "package.json").read_text(encoding="utf-8"))
+        lock = json.loads((BINDING / "package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(package["name"], "@shamir/client-node")
+        self.assertEqual(lock["name"], "@shamir/client-node")
+        self.assertEqual(lock["packages"][""]["name"], "@shamir/client-node")
+        self.assertTrue(package.get("private"))
+        # The napi binaryName, the version and the Rust crates keep their names.
+        self.assertEqual(package["napi"]["binaryName"], "shamir-client")
+        self.assertEqual(package["version"], "0.1.0")
+        self.assertEqual(lock["version"], "0.1.0")
+
+    PLATFORM_PACKAGE_NAMES = (
+        "@shamir/client-node-linux-x64-gnu",
+        "@shamir/shamir-client-win32-x64-msvc",
+        "shamir-client-darwin-arm64",
+    )
+
+    def test_raw_napi_loader_loses_every_platform_package_fallback(self):
+        for full_name in self.PLATFORM_PACKAGE_NAMES:
+            with self.subTest(full_name=full_name):
+                # The shape napi 3.10.4 actually emits with binaryName
+                # `shamir-client`: a require block per platform package plus
+                # the canonical load error.
+                raw = (
+                    "let loadErrors = []\n"
+                    "let nativeBinding = null\n"
+                    "    try {\n"
+                    f"      const binding = require('{full_name}')\n"
+                    "      if (!nativeBinding) {\n"
+                    "        nativeBinding = binding\n"
+                    "      }\n"
+                    "    } catch (e) {\n"
+                    "      loadErrors.push(e)\n"
+                    "    }\n"
+                    "    const error = new Error(\n"
+                    "      `Cannot find native binding. ` +\n"
+                    "        'npm has a bug related to optional dependencies',\n"
+                    "    )\n"
+                )
+                stripped = strip_loader(raw)
+                self.assertNotIn(full_name, stripped)
+                self.assertNotRegex(stripped, r"require\('(?:@shamir/)?shamir-client-")
+                self.assertIn(
+                    "Cannot find native binding of @shamir/client-node for", stripped
+                )
+                self.assertNotIn("npm has a bug", stripped)
+
     def test_changed_generator_shape_fails(self):
-        with self.assertRaises(ValueError):
-            strip_loader(self.source + "require('shamir-client-new-shape')\n")
+        for full_name in self.PLATFORM_PACKAGE_NAMES:
+            with self.subTest(full_name=full_name):
+                with self.assertRaises(ValueError):
+                    strip_loader(self.source + f"require('{full_name}')\n")
 
     def test_both_builds_run_the_step(self):
         package = (BINDING / "package.json").read_text(encoding="utf-8")

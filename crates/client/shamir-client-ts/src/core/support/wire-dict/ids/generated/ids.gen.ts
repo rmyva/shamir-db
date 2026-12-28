@@ -308,6 +308,8 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 2, wire: 'generation_nonce', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
     Object.freeze({ index: 3, wire: 'certificate_sha256', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
     Object.freeze({ index: 4, wire: 'expires_at_ns', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 5, wire: 'query_version_min', type: 'u8', option: true, serde: [] }),
+    Object.freeze({ index: 6, wire: 'query_version_max', type: 'u8', option: true, serde: [] }),
   ]),
   'rest_nonces_issued': Object.freeze([
     Object.freeze({ index: 0, wire: 'nonces', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),

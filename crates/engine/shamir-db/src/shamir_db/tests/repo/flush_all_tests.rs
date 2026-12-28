@@ -1,5 +1,5 @@
-//! Tests for ShamirDb::flush_all — draining repo MemBuffers on graceful
-//! shutdown so buffered commits survive a drop-and-reopen cycle.
+//! Tests for ShamirDb::flush_all — persisting every repo on graceful
+//! shutdown so commits survive a drop-and-reopen cycle.
 
 use crate::wait_released::wait_released;
 use shamir_query_builder::batch::Batch;
@@ -27,11 +27,10 @@ async fn reinit_with_retry(sys_path: std::path::PathBuf) -> ShamirDb {
         .expect("reopen the system store")
 }
 
-/// A buffered commit (autocommit / execute) in a redb+MemBuffer repo is NOT
-/// flushed to disk by default — only the ~500 ms background tick or an
-/// explicit `flush()` drains the buffer. This test proves that `flush_all`
-/// drains every repo's buffers so the data survives a full drop-and-reopen
-/// cycle, closing the buffered-commit loss window on graceful shutdown.
+/// A commit that did not request `durability: synced` is not pushed to
+/// disk by the write path itself. This test proves that `flush_all`
+/// persists every repo so the data survives a full drop-and-reopen
+/// cycle, closing the unsynced-commit loss window on graceful shutdown.
 #[cfg(feature = "fjall")]
 #[tokio::test]
 async fn buffered_commit_survives_graceful_flush_all() {

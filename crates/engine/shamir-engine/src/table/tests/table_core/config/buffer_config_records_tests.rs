@@ -10,19 +10,13 @@ use shamir_storage::storage_membuffer::MemBufferConfig;
 use shamir_storage::types::{RecordKey, Repo};
 
 use crate::repo::instance::repo_instance::RepoInstance;
-use crate::repo::repo_types::{BoxRepo, MemBufferRepoComposite};
+use crate::repo::repo_types::BoxRepo;
 use crate::table::buffer_config;
 use crate::table::{TableConfig, TableManager};
 
-fn buffered_repo(backing: Arc<InMemoryRepo>) -> RepoInstance {
-    RepoInstance::new(
-        "test".into(),
-        BoxRepo::MemBuffer(Arc::new(MemBufferRepoComposite {
-            inner: BoxRepo::InMemory(backing),
-            config: MemBufferConfig::default(),
-        })),
-        vec![TableConfig::new("items")],
-    )
+async fn buffered_repo(backing: Arc<InMemoryRepo>) -> RepoInstance {
+    let repo = BoxRepo::read_cached_over(BoxRepo::InMemory(backing), MemBufferConfig::default());
+    RepoInstance::new("test".into(), repo, vec![TableConfig::new("items")])
 }
 
 fn cache_off() -> MemBufferConfig {
@@ -50,7 +44,7 @@ async fn records_are_cached(table: &TableManager, pause: Duration) -> bool {
 
 #[tokio::test]
 async fn set_reaches_the_records_at_once() {
-    let repo = buffered_repo(Arc::new(InMemoryRepo::new()));
+    let repo = buffered_repo(Arc::new(InMemoryRepo::new())).await;
     let table = repo.get_table("items").await.unwrap();
     assert!(records_are_cached(&table, Duration::ZERO).await);
 
@@ -75,7 +69,7 @@ async fn set_reaches_the_records_at_once() {
 
 #[tokio::test]
 async fn ttl_applies_to_the_records() {
-    let repo = buffered_repo(Arc::new(InMemoryRepo::new()));
+    let repo = buffered_repo(Arc::new(InMemoryRepo::new())).await;
     let table = repo.get_table("items").await.unwrap();
     table
         .set_buffer_config(&MemBufferConfig {
@@ -94,7 +88,7 @@ async fn stored_config_reaches_the_records_on_open() {
     let info = backing.store_get("__info__items").await.unwrap();
     buffer_config::save(&info, &cache_off()).await.unwrap();
 
-    let repo = buffered_repo(backing);
+    let repo = buffered_repo(backing).await;
     let table = repo.get_table("items").await.unwrap();
 
     assert!(!records_are_cached(&table, Duration::ZERO).await);
@@ -102,7 +96,7 @@ async fn stored_config_reaches_the_records_on_open() {
 
 #[tokio::test]
 async fn only_a_buffered_repository_has_something_to_configure() {
-    let buffered = buffered_repo(Arc::new(InMemoryRepo::new()));
+    let buffered = buffered_repo(Arc::new(InMemoryRepo::new())).await;
     let table = buffered.get_table("items").await.unwrap();
     assert!(table.records_are_buffered());
 

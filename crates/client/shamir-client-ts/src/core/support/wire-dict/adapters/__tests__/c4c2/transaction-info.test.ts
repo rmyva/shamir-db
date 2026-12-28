@@ -202,8 +202,8 @@ describe('TransactionInfo adapter (round C4c-2 item 4)', () => {
     expect(hexOf(writer.finish())).toBe('830001010107c3');
   });
 
-  it('parses unknown numeric ids permissively (oracle lines 141-149), even repeated ones', () => {
-    // Oracle lines 141-146 EXACTLY: map3 {0:1, 1:1(aborted), 9:nil} decodes
+  it('skips a single unknown numeric id but refuses a repeated one', () => {
+    // A single unknown member is allowed: map3 {0:1, 1:1(aborted), 9:nil} decodes
     // to minimal(); an unknown id is ONE entry, so decoding stops at the
     // header count instead of reading another (absent) entry past the map.
     expect(
@@ -219,21 +219,8 @@ describe('TransactionInfo adapter (round C4c-2 item 4)', () => {
       materialized: true,
       visibility: null,
     });
-    // The same rule holds when the SAME unknown id repeats: both entries are
-    // consumed inside the declared map header, never past it.
-    expect(
-      decode('840001010109c009c2'),
-    ).toEqual({
-      tx_id: 1n,
-      status: 'aborted',
-      reason: null,
-      abort_code: null,
-      error: null,
-      snapshot_version: null,
-      commit_version: null,
-      materialized: true,
-      visibility: null,
-    });
+    // StrictIds records unknown ids before skipping their values.
+    expectRejected('840001010109c009c2', 'decode');
   });
 
   it('rejects wrong types, missing required members and duplicate known ids with the decode class', () => {

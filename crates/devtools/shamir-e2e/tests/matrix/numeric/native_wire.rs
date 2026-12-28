@@ -395,7 +395,7 @@ fn decode_auth_ok(bytes: &[u8]) -> Result<ServerAuthOk, String> {
     let expires_at_ns = c.read_uint()?;
     let _resumption_ticket = c.read_bin()?;
     let _resumption_expires_at_ns = c.read_uint()?;
-    let _server_query_version = c.read_uint()? as u8;
+    let _server_query_version = read_query_version_slot(&mut c)?;
     // Optional rotation / KDF-upgrade hints and the `dictionaries` tail
     // member (field-id-dictionary-delivery §1: the wire frame is a fixed
     // 11-slot positional array; every slot past 8 is skipped whole).
@@ -414,6 +414,21 @@ fn decode_auth_ok(bytes: &[u8]) -> Result<ServerAuthOk, String> {
         rotation_in_progress: None,
         kdf_upgrade_required: None,
     })
+}
+
+/// The version slot of a grant-style frame: legacy/absent servers send a
+/// scalar; announcing servers send the fixarray `[min, max]` (0x92).
+/// Accept both so a simulated server may announce.
+fn read_query_version_slot(c: &mut Cursor<'_>) -> Result<(u8, Option<u8>), String> {
+    let start = c.pos;
+    let marker = c.byte()?;
+    if marker == 0x92 {
+        let min = c.read_uint()? as u8;
+        let max = c.read_uint()? as u8;
+        return Ok((max, Some(min)));
+    }
+    c.pos = start;
+    Ok((c.read_uint()? as u8, None))
 }
 
 /// Depth floor handed to [`Cursor::skip_value`] when draining `auth_ok`

@@ -7,7 +7,7 @@
 
 import type { Platform } from '../../support/platform.js';
 import { WsFramer } from '../framing.js';
-import { normalizeUsername } from '../scram.js';
+import { normalizeUsername, negotiateQueryVersion } from '../scram.js';
 import { withConnectTimeout, withHandshakeTimeout } from '../../client/api/internals.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../../types/connection.js';
 import type { SessionTransport, WebTransportOptions } from '../../types/connection.js';
@@ -181,7 +181,10 @@ export async function openKeyLoginSession(
       internalIdentity: session.internalIdentity,
       serverPubKey: verified.serverIdentityKey,
       expiresAtNs: session.expiresAtNs,
-      serverQueryVersion: session.serverQueryVersion,
+      serverQueryVersion: negotiateQueryVersion(
+        session.serverQueryVersionMin,
+        session.serverQueryVersion,
+      ),
       normalizedUser,
       binding: link.binding,
       trustedPin: verified.serverPin,

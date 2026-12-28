@@ -152,10 +152,10 @@ async fn corrupt_table_counter(data_dir: &Path) {
         .await
         .expect("corrupt counter");
 
-    // Flush the buffered stores first: the counter write sits in the repo's
-    // MemBuffer (500 ms write-behind) and dropping does not flush it, so a
-    // doctor reopening right away could read the pre-corruption 0 and report
-    // a healthy table (CI census, 2 of 40).
+    // Flush the stores first: the counter write is not yet persisted and
+    // dropping does not flush it, so a doctor reopening right away could
+    // read the pre-corruption 0 and report a healthy table (CI census,
+    // 2 of 40).
     shamir
         .flush_all_waiting()
         .await

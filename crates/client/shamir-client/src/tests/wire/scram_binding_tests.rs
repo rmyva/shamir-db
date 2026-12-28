@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::client::transport::{ChannelBinding, WireAuthInit, WireChallenge, WireClientProof};
-use crate::client::{run_scram, ScramRequest};
+use crate::client::{run_scram, ScramOutcome, ScramRequest};
 use crate::error::{ClientError, IdentityFailure};
 use shamir_connect::common::credential::HolderKind;
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
@@ -299,7 +299,7 @@ const KDF: KdfParams = KdfParams {
     argon2_version: 0x13,
 };
 const SESSION_MAX_AGE_NS: u64 = 60_000_000_000;
-const SERVER_QUERY_VERSION: u8 = 2;
+const SERVER_QUERY_VERSION: u8 = 5;
 
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Vec<u8> {
     shamir_transport_tcp::framing::read_frame(reader, 64 * 1024)
@@ -337,12 +337,22 @@ struct AuthOkWire {
     dictionaries: Vec<shamir_connect::common::wire::RepoDictionarySnapshot>,
 }
 
+/// The query-version range the emulated server puts in its grant.
+#[derive(Clone, Copy)]
+enum GrantSlot {
+    /// Legacy scalar: the old single version, no announced range.
+    Scalar(u8),
+    /// The announced `[min, max]` range.
+    Range(u8, u8),
+}
+
 async fn run_server<R, W>(
     reader: &mut R,
     writer: &mut W,
     transport_kind: TransportKind,
     binding_mode: BindingMode,
     exporter: [u8; 32],
+    grant_slot: GrantSlot,
 ) -> ([u8; 32], SessionGrant)
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -510,6 +520,10 @@ where
     activation
         .confirm(&confirm.challenge, &confirm.mac, now_ns)
         .expect("activation confirm");
+    let (grant_max, grant_min) = match grant_slot {
+        GrantSlot::Range(min, max) => (max, Some(min)),
+        GrantSlot::Scalar(scalar) => (scalar, None),
+    };
     let grant = SessionGrant {
         internal_identity: SessionIdentity::try_generate().expect("internal identity"),
         handle: SessionHandle::try_generate().expect("session handle"),
@@ -517,7 +531,8 @@ where
         generation_nonce: GenerationNonce::try_generate().expect("generation nonce"),
         connection_nonce: ConnectionNonce::try_generate().expect("connection nonce"),
         expires_at_ns: now_ns.saturating_add(3_600_000_000_000),
-        server_query_version: SERVER_QUERY_VERSION,
+        server_query_version: grant_max,
+        server_min_query_version: grant_min,
         dictionaries: Vec::new(),
     };
     write_frame(
@@ -538,6 +553,28 @@ async fn run_binding(
     exporter: [u8; 32],
     binding: ChannelBinding,
 ) {
+    let outcome = run_binding_slot(
+        transport_kind,
+        binding_mode,
+        exporter,
+        binding,
+        GrantSlot::Range(SERVER_QUERY_VERSION, SERVER_QUERY_VERSION),
+    )
+    .await
+    .expect("run_scram succeeds");
+    assert_eq!(outcome.holder.kind(), HolderKind::Mac);
+    // The stored value is the NEGOTIATED major, not the announced scalar.
+    assert_eq!(outcome.server_query_version, SERVER_QUERY_VERSION);
+    assert_eq!(outcome.grant.server_query_version, SERVER_QUERY_VERSION);
+}
+
+async fn run_binding_slot(
+    transport_kind: TransportKind,
+    binding_mode: BindingMode,
+    exporter: [u8; 32],
+    binding: ChannelBinding,
+    grant_slot: GrantSlot,
+) -> Result<ScramOutcome, ClientError> {
     let (client_end, server_end) = tokio::io::duplex(64 * 1024);
     let (mut client_r, mut client_w) = split(client_end);
     let (mut server_r, mut server_w) = split(server_end);
@@ -548,6 +585,7 @@ async fn run_binding(
         transport_kind,
         binding_mode,
         exporter,
+        grant_slot,
     );
     // Exercises production run_scram v2 identity verification on each binding.
     let client = async {
@@ -566,20 +604,14 @@ async fn run_binding(
             },
         )
         .await
-        .expect("run_scram succeeds")
     };
 
-    let (session, outcome) = tokio::time::timeout(Duration::from_secs(60), async {
+    let (_session, outcome) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(server, client)
     })
     .await
     .expect("SCRAM exchange timed out");
-    let (session_id, grant) = session;
-    assert_eq!(outcome.verified.success.session_id, session_id);
-    assert_eq!(outcome.grant, grant);
-    assert_eq!(outcome.server_query_version, SERVER_QUERY_VERSION);
-    assert_eq!(outcome.holder.kind(), HolderKind::Mac);
-    assert_eq!(outcome.grant.server_query_version, SERVER_QUERY_VERSION);
+    outcome
 }
 
 #[tokio::test]
@@ -613,4 +645,80 @@ async fn scram_completes_with_ws_browser_binding() {
         ChannelBinding::ws_browser(),
     )
     .await;
+}
+
+// ── #2618 regressions: the grant slot is a negotiated range ────────────────
+
+/// `ChannelBinding::ipc()` is not a `const fn`, so the plain shape is built
+/// by this helper instead of a `const`.
+fn plain_binding() -> (TransportKind, BindingMode, [u8; 32], ChannelBinding) {
+    (
+        TransportKind::Unix,
+        BindingMode::None,
+        [0u8; 32],
+        ChannelBinding::ipc(),
+    )
+}
+
+/// A server with a HIGHER ceiling still logs in: the negotiated major is the
+/// highest common version, here the client's own max.
+#[tokio::test]
+async fn scram_with_a_higher_server_ceiling_negotiates_the_client_max() {
+    let (kind, mode, exporter, binding) = plain_binding();
+    let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(5, 9))
+        .await
+        .expect("overlapping range must log in");
+    assert_eq!(outcome.server_query_version, 5);
+}
+
+/// Overlapping ranges pick the highest common version: client [5,5] vs
+/// server [2,7] negotiates 5.
+#[tokio::test]
+async fn scram_with_overlapping_ranges_negotiates_the_highest_common() {
+    let (kind, mode, exporter, binding) = plain_binding();
+    let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(2, 7))
+        .await
+        .expect("overlapping range must log in");
+    assert_eq!(outcome.server_query_version, 5);
+}
+
+/// Disjoint ranges fail the login with the typed error that names both
+/// ranges — before any request could be sent.
+#[tokio::test]
+async fn scram_with_disjoint_ranges_fails_with_the_typed_error() {
+    let (kind, mode, exporter, binding) = plain_binding();
+    let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Range(2, 4)).await;
+    let Err(error) = outcome else {
+        panic!("disjoint range must refuse the login");
+    };
+    assert!(matches!(
+        error,
+        ClientError::QueryVersionIncompatible {
+            client_min: 5,
+            client_max: 5,
+            server_min: Some(2),
+            server_max: Some(4),
+        }
+    ));
+}
+
+/// A legacy SCALAR grant announces no range: the login fails with the typed
+/// error (the emulated server cannot send a literal nil slot, but the scalar
+/// decodes to the same `min = None` shape the nil slot produces).
+#[tokio::test]
+async fn scram_with_a_legacy_scalar_grant_fails_with_the_typed_error() {
+    let (kind, mode, exporter, binding) = plain_binding();
+    let outcome = run_binding_slot(kind, mode, exporter, binding, GrantSlot::Scalar(2)).await;
+    let Err(error) = outcome else {
+        panic!("legacy scalar grant must refuse the login");
+    };
+    assert!(matches!(
+        error,
+        ClientError::QueryVersionIncompatible {
+            client_min: 5,
+            client_max: 5,
+            server_min: None,
+            server_max: Some(2),
+        }
+    ));
 }

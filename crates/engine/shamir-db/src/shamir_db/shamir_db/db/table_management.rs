@@ -91,6 +91,17 @@ impl ShamirDb {
         let store_id = config.store_id;
         let actual_enable_indexes = config.enable_indexes;
 
+        // Task #2630: hold the ownership gate SHARED across the
+        // owner-stamping save (a concurrent `drop user` holds it EXCLUSIVE),
+        // re-validating that the owner principal still exists. Rare admin/
+        // DDL op, never a per-record hot path. Released (explicit `drop`
+        // below) BEFORE `repo.add_table_admitted` so the admission tail never
+        // runs under the gate.
+        #[cfg(test)]
+        let _ownership_gate = self.read_ownership_gate_notifying().await;
+        #[cfg(not(test))]
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(&actor).await?;
         // The row first: the name is registered only once its owner and mode
         // are durable.
         let permit =
@@ -125,6 +136,8 @@ impl ShamirDb {
             }
             return Err(error);
         }
+        // The save tail is done: release the shared gate before admission.
+        drop(_ownership_gate);
 
         repo.add_table_admitted(config, &permit).await
     }

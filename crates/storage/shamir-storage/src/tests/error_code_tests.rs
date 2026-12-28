@@ -3,7 +3,6 @@
 //! call chains (`CodecError::Interner`).
 
 use crate::core::error::DbError;
-use crate::storage_cached::CachedStore;
 #[cfg(feature = "fjall")]
 use crate::storage_fjall::FjallRepo;
 use crate::storage_in_memory::InMemoryStore;
@@ -68,7 +67,6 @@ fn validation_error_maps_to_wire_code() {
 async fn missing_key_diagnostics_are_bounded_across_backends() {
     let key = RecordKey::from_slice(&vec![255; 8192]);
     let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    let cached = CachedStore::new_sync(inner.clone()).await.unwrap();
     let buffered = MemBufferStore::new(inner.clone(), MemBufferConfig::default());
     buffered.disable_background_flusher_for_test();
     let check = |error: DbError| {
@@ -80,7 +78,6 @@ async fn missing_key_diagnostics_are_bounded_across_backends() {
         assert!(!message.contains("255, 255"));
     };
     check(inner.get(key.clone()).await.unwrap_err());
-    check(cached.get(key.clone()).await.unwrap_err());
     check(buffered.get(key.clone()).await.unwrap_err());
     check(buffered.get(key.clone()).await.unwrap_err());
     buffered.remove(key.clone()).await.unwrap();

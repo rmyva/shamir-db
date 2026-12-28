@@ -10,7 +10,7 @@ import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
 import { WsFramer } from '../framing.js';
 import { runHandshake } from '../protocol.js';
-import { normalizeUsername } from '../scram.js';
+import { normalizeUsername, negotiateQueryVersion } from '../scram.js';
 import { withConnectTimeout, withHandshakeTimeout } from '../../client/api/internals.js';
 import { DEFAULT_CONNECT_TIMEOUT_MS } from '../../types/connection.js';
 import type {
@@ -23,6 +23,7 @@ import { browserWsBinding, ipcBinding } from './binding.js';
 import type { ChannelBinding } from './binding.js';
 import { BINDING_MODE_TLS_EXPORTER } from '../scram.js';
 import {
+  QueryVersionIncompatibleError,
   ReconnectRequiredError,
   ServerIdentityChangedError,
   SessionAuthError,
@@ -265,7 +266,6 @@ export async function openSession(
       serverPubKey,
       identitySig,
       expiresAtNs,
-      serverQueryVersion,
       authMessage,
       clientKey,
       challengeRotation,
@@ -316,9 +316,12 @@ export async function openSession(
     const holder = createMacHolderSigner(platform, holderKey);
     const dictionaries = new DictionaryCache();
     dictionaries.applySnapshots(grantFrame.session.dictionaries);
-    const sessionQueryVersion = grantFrame.session.serverQueryVersion !== 0
-      ? grantFrame.session.serverQueryVersion
-      : serverQueryVersion;
+    // The grant names the query-version range; no auth_ok fallback: an
+    // unannounced grant fails the connection before the first request.
+    const sessionQueryVersion = negotiateQueryVersion(
+      grantFrame.session.serverQueryVersionMin,
+      grantFrame.session.serverQueryVersion,
+    );
 
     return {
       framer,
@@ -679,6 +682,7 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
  */
 function reconnectFailure(e: unknown): Error {
   if (e instanceof ServerIdentityChangedError) return e;
+  if (e instanceof QueryVersionIncompatibleError) return e;
   if (e instanceof ReconnectRequiredError) return e;
   if (e instanceof ShamirDbError) return e;
   if (e instanceof SessionAuthError) {
@@ -785,6 +789,10 @@ export async function openReconnectSession(
     }
     const dictionaries = new DictionaryCache();
     dictionaries.applySnapshots(session.dictionaries);
+    const sessionQueryVersion = negotiateQueryVersion(
+      session.serverQueryVersionMin,
+      session.serverQueryVersion,
+    );
     return {
       framer,
       handle: session.handle,
@@ -795,7 +803,7 @@ export async function openReconnectSession(
       internalIdentity: session.internalIdentity,
       serverPubKey: challenge.serverIdentityKey,
       expiresAtNs: session.expiresAtNs,
-      serverQueryVersion: session.serverQueryVersion,
+      serverQueryVersion: sessionQueryVersion,
       normalizedUser: options.normalizedUser,
       binding: link.binding,
       trustedPin: platform.sha256(challenge.serverIdentityKey),

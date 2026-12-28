@@ -9,7 +9,8 @@
  *
  * Numeric wire rule — a member-id keyed map over the declaration order
  * `0=id, 1=results, 2=execution_plan, 3=edge_provenance,
- * 4=execution_time_us, 5=transaction, 6=interner_delta`:
+ * 4=execution_time_us, 5=transaction` (member `6` former `interner_delta`
+ * is a TOMBSTONE: never emitted, refused on decode — lane #2618 round 2):
  * - `id` (QueryValue), `execution_plan` (`Vec<Vec<String>>`) and
  *   `execution_time_us` (u64) carry NO serde default: a missing member is
  *   serde `missing_field` — the `decode` class (the BROKEN golden fails
@@ -17,7 +18,7 @@
  * - `results` (`#[serde(default)]` TMap) is ALWAYS SERIALIZED (no skip
  *   attribute) and decodes an absent member as the empty map (MIN golden
  *   `01 80`);
- * - `edge_provenance` / `interner_delta` carry `default +
+ * - `edge_provenance` carries `default +
  *   skip_serializing_if = "TMap::is_empty"`: skipped when empty on encode,
  *   decoded as `{}` when absent;
  * - `transaction` carries `default + skip_serializing_if Option::is_none`:
@@ -28,20 +29,21 @@
  *
  * Member routing: `id` → the `QueryValue` adapter (raw scalar `07` for
  * `Int(7)`), `results` values → slice `QueryResult`, `transaction` → the
- * `TransactionInfo` adapter, `interner_delta` values → slice
- * `InternerDelta` (its `entries` are the `u64-string` tuple pairs).
+ * `TransactionInfo` adapter.
  *
  * Named-form TS value: `{ id, results, execution_plan, edge_provenance,
  * execution_time_us, transaction, interner_delta }` — absent defaults are
- * filled on decode (`results`/`edge_provenance`/`interner_delta` `{}`,
- * `execution_plan` `[]`, `transaction` `null`), `id`/`execution_time_us`
- * are required, and the encoder omits exactly the skip-predicate members.
+ * filled on decode (`results`/`edge_provenance` `{}`;
+ * `interner_delta` stays `{}` as a tombstone compatibility key, never
+ * written), `execution_plan` `[]`, `transaction` `null`),
+ * `id`/`execution_time_us` are required, and the encoder omits exactly the
+ * skip-predicate members.
  * Trailing bytes stay the caller's `reader.finish()` duty.
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
 import { normalizeInt } from '../../../root/common.js';
-import { MAX_SKIP_DEPTH, type StrictReader } from '../../../primitives/reader.js';
+import { type StrictReader } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { sliceCodec } from '../../slice-codec.js';
 import type { WireDictAdapter } from '../../adapter.js';
@@ -114,16 +116,6 @@ function checkU64(raw: unknown, name: string): number | bigint {
   throw new TypeError(`BatchResponse ${name} requires a number or bigint`);
 }
 
-/** Read one `map<String, T>` member with the given per-entry value reader. */
-function readStringMap(reader: StrictReader, readValue: (reader: StrictReader) => unknown): Record<string, unknown> {
-  const count = reader.readMapHeader();
-  const out: Record<string, unknown> = {};
-  for (let i = 0; i < count; i += 1) {
-    out[reader.readStr()] = readValue(reader);
-  }
-  return out;
-}
-
 /** Read one `map<OpSlot, T>` member: unsigned keys; the TS named side
  * carries each slot as its decimal string. */
 function readSlotMap(reader: StrictReader, readValue: (reader: StrictReader) => unknown): Record<string, unknown> {
@@ -163,34 +155,33 @@ function planEntry(item: unknown): bigint {
   return BigInt(raw);
 }
 
-/** Write one `map<String, T>` member (insertion order, like Rust `TMap`). */
-function writeStringMap(writer: WireWriter, value: unknown, what: string, writeValue: (writer: WireWriter, item: unknown) => void): void {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`BatchResponse ${what} requires an object map`);
-  }
-  const record = value as Record<string, unknown>;
-  writer.writeMapHeader(Object.keys(record).length);
-  for (const key of Object.keys(record)) {
-    writer.writeStr(key);
-    writeValue(writer, record[key]);
-  }
-}
-
 export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
   typeName: 'BatchResponse',
 
-  read(reader: StrictReader, budget: number): unknown {
+  read(reader: StrictReader, budget: number, tolerant = reader.tolerant): unknown {
     if (budget <= 0) throw decodeError('nested slice depth budget exceeded');
     const count = readWireStructHeader(reader);
-    const seen = new Set<number>();
+    const seen = new Set<number | bigint>();
     const values = new Map<number, unknown>();
     let requiredSeen = 0;
     for (let entry = 0; entry < count; entry += 1) {
       const id = reader.readIdentifier('BatchResponse member id');
+      // Member 6 (`interner_delta`) is a TOMBSTONE (batch_response.rs):
+      // refused in every context, never a skippable unknown extension and
+      // never read as the retired interner map (lane #2618 round 2).
+      if (id === 6) {
+        // Fully parsed under the TOTAL physical ledger, then refused (Rust
+        // `IgnoredAny` charges every enclosing container, not the slice
+        // budget).
+        reader.skipUnknownValue('BatchResponse tombstoned member');
+        throw decodeError('member 6 (interner_delta) is tombstoned and is not accepted on the wire');
+      }
       // Plain derived struct (NO `deny_unknown_fields`): an unknown member
       // id is skipped with its value fully parsed.
       if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0 || id >= 7) {
-        reader.skipValue(MAX_SKIP_DEPTH, 'BatchResponse unknown member');
+        if (seen.has(id)) throw decodeError(`duplicate member index ${String(id)}`);
+        seen.add(id);
+        reader.skipUnknownValue('BatchResponse unknown member');
         continue;
       }
       if (seen.has(id)) throw decodeError(`duplicate member index ${id}`);
@@ -201,7 +192,7 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
           values.set(id, QUERY_VALUE_ADAPTER.read(reader, budget));
           break;
         case 1:
-          values.set(id, readResultsMember(reader, budget));
+          values.set(id, readResultsMember(reader, budget, tolerant));
           break;
         case 2: {
           const outer = reader.readArrayHeader();
@@ -219,11 +210,9 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
           values.set(id, reader.readU64());
           break;
         case 5:
-          values.set(id, reader.peekByte() === 0xc0 ? (reader.readNil(), null) : sliceCodec().read(reader, 'TransactionInfo', budget));
+          values.set(id, reader.peekByte() === 0xc0 ? (reader.readNil(), null) : sliceCodec().read(reader, 'TransactionInfo', budget, tolerant));
           break;
-        default:
-          values.set(id, readStringMap(reader, (entryReader) => sliceCodec().read(entryReader, 'InternerDelta', budget)));
-          break;
+        // id 6 is refused above; the switch is exhaustive over 0..=5.
       }
     }
     if (requiredSeen < 3) {
@@ -238,7 +227,9 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
       edge_provenance: values.get(3) ?? {},
       execution_time_us: normalizeInt(values.get(4) as bigint),
       transaction: values.get(5) ?? null,
-      interner_delta: values.get(6) ?? {},
+      // Member 6 is a tombstone: never read, never decoded (lane #2618
+      // round 2); the named-form key stays `{}` for shape compatibility.
+      interner_delta: {},
     };
   },
 
@@ -271,13 +262,12 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
     const edge = record['edge_provenance'] ?? {};
     const interner = record['interner_delta'] ?? {};
     const transaction = record['transaction'];
-    // The plain `Serialize` derive: ids 0, 1, 2, 4 are ALWAYS written; 3/6
-    // skip an empty map and 5 skips a `None` (the golden omission rule: the
-    // MIN frame carries 0, 1, 2, 4 only).
+    // The plain `Serialize` derive: ids 0, 1, 2, 4 are ALWAYS written; 3
+    // skips an empty map and 5 skips a `None` (the golden omission rule:
+    // the MIN frame carries 0, 1, 2, 4 only).
     let emitted = 4;
     if (typeof edge === 'object' && edge !== null && Object.keys(edge).length > 0) emitted += 1;
     if (!isNone(transaction)) emitted += 1;
-    if (typeof interner === 'object' && interner !== null && Object.keys(interner).length > 0) emitted += 1;
     writer.writeMapHeader(emitted);
     writer.writeUnsigned(0);
     QUERY_VALUE_ADAPTER.write(writer, id, budget);
@@ -301,10 +291,11 @@ export const BATCH_RESPONSE_ADAPTER: WireDictAdapter = {
       writer.writeUnsigned(5);
       sliceCodec().write(writer, 'TransactionInfo', transaction, budget);
     }
+    // Member 6 `interner_delta` is a TOMBSTONE (batch_response.rs): never
+    // emitted, so a non-empty named-form value is a TypeError like any
+    // undeclared member (lane #2618 round 2).
     if (typeof interner === 'object' && interner !== null && Object.keys(interner).length > 0) {
-      writer.writeUnsigned(6);
-      writeStringMap(writer, interner, 'interner_delta', (deltaWriter, item) =>
-        sliceCodec().write(deltaWriter, 'InternerDelta', item, budget));
+      throw new TypeError('BatchResponse member 6 (interner_delta) is tombstoned and is not written');
     }
   },
 };
@@ -322,7 +313,7 @@ function readPlanRow(reader: StrictReader): string[] {
  * decodes through the slot-qualified grant reader; every other alias
  * keeps the generic slice `QueryResult` path unchanged.
  */
-function readResultsMember(reader: StrictReader, budget: number): Record<string, unknown> {
+function readResultsMember(reader: StrictReader, budget: number, tolerant: boolean): Record<string, unknown> {
   const count = reader.readMapHeader();
   const out: Record<string, unknown> = {};
   for (let i = 0; i < count; i += 1) {
@@ -333,7 +324,7 @@ function readResultsMember(reader: StrictReader, budget: number): Record<string,
     const expectation = batchGrantSlotExpectations.get(slot);
     out[slot] = expectation !== undefined && !isEmptyResultSlot(reader.fork())
       ? readGrantResultSlot(reader, expectation)
-      : sliceCodec().read(reader, 'QueryResult', budget);
+      : sliceCodec().read(reader, 'QueryResult', budget, tolerant);
   }
   return out;
 }

@@ -125,6 +125,7 @@ async fn create_validator_replace_with_valid_hmac_executes_a3d93402() {
     let op = |replace: bool, hmac: Option<String>| {
         BatchOp::CreateValidator(CreateValidatorOp {
             create_validator: "replaceable_validator".into(),
+            lang: None,
             source: None,
             wasm: Some(wasm.into()),
             replace,
@@ -513,6 +514,7 @@ async fn create_function_replace_with_wrong_hmac_rejected_a3d93402() {
 fn replace_validator_op(hmac: Option<String>) -> BatchOp {
     BatchOp::CreateValidator(CreateValidatorOp {
         create_validator: "validator".into(),
+        lang: Some("shamir".into()),
         source: Some("pub fn shamir_call() {}".into()),
         wasm: None,
         replace: true,

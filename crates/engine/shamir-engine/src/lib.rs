@@ -23,12 +23,13 @@ pub mod index {
     pub use shamir_index::base_index::sorted_index_manager;
     pub use shamir_index::base_index::write_barrier_flags;
 }
-// Compatibility paths: `shamir_engine::migration` moved to `db_instance::migration`.
-pub use db_instance::migration;
 // Compatibility path: `shamir_engine::meta` moved to `repo::meta`.
 pub use repo::meta;
 pub use shamir_index as index2;
 pub mod query;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use query::batch::in_tokio_deadline_clock_scope;
 pub mod repo;
 pub mod table;
 pub mod tx;

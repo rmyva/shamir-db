@@ -5,7 +5,7 @@
 'use strict';
 
 const process = require('process');
-const { ShamirClient, ShamirDbError } = require('shamir-client');
+const { ShamirClient, ShamirDbError } = require('@shamir/client-node');
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assert, assertEq, assertThrows }) {

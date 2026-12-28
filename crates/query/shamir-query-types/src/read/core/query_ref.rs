@@ -263,11 +263,24 @@ impl<'de> Visitor<'de> for RefStepVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut id = None;
         let mut steps = None;
+        // Unconditional duplicate detection (#2618): the same seen-set the
+        // strict-ids struct map wraps every DTO with — a repeated reference
+        // field id is refused even when the id itself is skippable inside a
+        // reply scope. TSet::default() allocates only on first insert.
+        let mut seen = shamir_collections::TSet::default();
         while let Some(Unsigned(field)) = map.next_key()? {
+            if !seen.insert(field) {
+                return Err(A::Error::custom("duplicate query-reference field"));
+            }
             match field {
-                0 if id.is_none() => id = Some(map.next_value::<StrictSlot>()?.0),
-                1 if steps.is_none() => steps = Some(map.next_value::<StrictRefSteps>()?.0),
-                0 | 1 => return Err(A::Error::custom("duplicate query-reference field")),
+                0 => id = Some(map.next_value::<StrictSlot>()?.0),
+                1 => steps = Some(map.next_value::<StrictRefSteps>()?.0),
+                // #2618: inside a success reply (a schema-receipt `default`
+                // expression) an unknown reference field is skipped with its
+                // whole value; the request decode keeps refusing it.
+                _ if crate::wire::codec::strict_ids::tolerant_reply_scope() => {
+                    let _: serde::de::IgnoredAny = map.next_value()?;
+                }
                 _ => return Err(A::Error::custom("unknown query-reference field")),
             }
         }

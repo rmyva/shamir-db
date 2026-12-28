@@ -66,8 +66,7 @@ async fn function_refusals_without_permission_with_wrong_hmac_and_for_bad_artifa
         "invalid_request",
     );
     let long_source = ddl::create_function("long_source")
-        .lang("shamir")
-        .source(" ".repeat(MAX_SOURCE_BYTES + 1))
+        .source("shamir", " ".repeat(MAX_SOURCE_BYTES + 1))
         .build()
         .expect("create builder");
     assert_refused(fixture.run(long_source).await, "invalid_request");

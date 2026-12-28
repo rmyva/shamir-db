@@ -35,7 +35,6 @@ mod numeric {
     use super::BufferConfigOpKind;
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBufferConfig {
         #[serde(
             default,

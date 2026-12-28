@@ -146,12 +146,12 @@ describe('subscription grant union (tags 9/10)', () => {
     expect(encodeGrant(value)).toEqual(hex(GRANT_ACTIVE_HEX));
   });
 
-  it('accepts fault codes 34..=112 in a grant refusal and refuses 113', () => {
+  it('accepts fault codes 34..=113 in a grant refusal except reserved codes', () => {
     const cases: readonly (readonly [number, string])[] = [
       [34, '22'], [35, '23'], [36, '24'], [37, '25'], [38, '26'], [39, '27'],
       [40, '28'], [41, '29'], [42, '2a'], [43, '2b'], [44, '2c'], [45, '2d'],
-      [46, '2e'], [47, '2f'], [48, '30'], [49, '31'], [50, '32'], [51, '33'],
-      [52, '34'], [53, '35'], [54, '36'], [55, '37'], [56, '38'], [57, '39'],
+      [46, '2e'], [47, '2f'], [48, '30'], [49, '31'], [50, '32'],
+      [54, '36'], [55, '37'], [56, '38'], [57, '39'],
       [58, '3a'], [59, '3b'], [60, '3c'], [61, '3d'], [62, '3e'], [63, '3f'],
       [64, '40'], [65, '41'], [66, '42'], [67, '43'], [68, '44'], [69, '45'],
       [70, '46'], [71, '47'], [72, '48'], [73, '49'], [74, '4a'], [75, '4b'],
@@ -161,7 +161,7 @@ describe('subscription grant union (tags 9/10)', () => {
       [92, '5c'], [93, '5d'], [94, '5e'], [95, '5f'], [96, '60'], [97, '61'],
       [98, '62'], [99, '63'], [100, '64'], [101, '65'], [102, '66'], [103, '67'],
       [104, '68'], [105, '69'], [106, '6a'], [107, '6b'], [108, '6c'], [109, '6d'],
-      [110, '6e'], [111, '6f'],
+      [110, '6e'], [111, '6f'], [112, '70'], [113, '71'],
     ];
     for (const [code, byte] of cases) {
       const frame = hex(`81098300c30101038100${byte}`);
@@ -170,17 +170,19 @@ describe('subscription grant union (tags 9/10)', () => {
       expect(value.grant.error).toEqual({ code });
       expect(encodeGrant(value)).toEqual(frame);
     }
-    expect(() => decodeGrant(hex('81098300c3010103810071'))).toThrow(); // code 113 out of range
+    for (const byte of ['16', '33', '34', '35', '72']) {
+      expect(() => decodeGrant(hex(`81098300c30101038100${byte}`))).toThrow();
+    }
   });
 
-  it('writeWireFault/readWireFault cover fault code 112 and refuse 113', () => {
+  it('writeWireFault/readWireFault cover fault code 113 and refuse 114', () => {
     const writer = new WireWriter();
-    writeWireFault(writer, { code: 112 }, 0);
+    writeWireFault(writer, { code: 113 }, 0);
     const bytes = writer.finish();
-    expect(Array.from(bytes).map((byte) => byte.toString(16).padStart(2, '0')).join('')).toBe('810070');
-    expect(() => writeWireFault(new WireWriter(), { code: 113 }, 0)).toThrow(TypeError);
+    expect(Array.from(bytes).map((byte) => byte.toString(16).padStart(2, '0')).join('')).toBe('810071');
+    expect(() => writeWireFault(new WireWriter(), { code: 114 }, 0)).toThrow(TypeError);
     const reader = new StrictReader(bytes);
-    expect(readWireFault(reader, 0)).toEqual({ code: 112 });
+    expect(readWireFault(reader, 0)).toEqual({ code: 113 });
     reader.finish();
   });
 });

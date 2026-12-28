@@ -10,6 +10,11 @@
 
 mod back;
 
+/// Version of the `shamir` language, stamped into persisted function and
+/// validator catalogue rows at compile time. Bump whenever the language
+/// changes meaningfully; rows compiled before the field existed carry none.
+pub const LANGUAGE_VERSION: u32 = 1;
+
 /// Unstable compiler API, until the milestone 4 compile API is available.
 #[doc(hidden)]
 pub mod api;

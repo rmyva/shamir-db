@@ -49,7 +49,7 @@
 
 'use strict';
 
-const { ShamirClient } = require('shamir-client');
+const { ShamirClient } = require('@shamir/client-node');
 const { ddl, admin, write, Query, replication } = require('@shamir/client');
 const hmac = require('../helpers/hmac');
 const { startServerWithReplication } = require('../helpers/server');

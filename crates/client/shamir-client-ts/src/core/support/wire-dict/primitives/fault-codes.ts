@@ -4,15 +4,16 @@
  * `WireFaultCode::label`, indexed by wire code.
  */
 
-/** Stable snake-case labels of `WireFaultCode`, indexed by wire code. */
-export const WIRE_FAULT_CODE_LABELS: readonly string[] = Object.freeze([
+/** Stable snake-case labels indexed by wire code; retired codes have no label. */
+export const WIRE_FAULT_CODE_LABELS: readonly (string | undefined)[] = Object.freeze([
   'invalid_request', 'unknown_field_id', 'dictionary_mismatch', 'access_denied',
   'interner_quota_exceeded', 'bad_slot', 'validation', 'unique_violation',
   'fk_violation', 'unsupported_operation', 'internal', 'conflicting_binding',
   'missing_binding', 'ambiguous_output', 'wal_durability', 'tx_conflict',
   'version_conflict', 'wal_requires_reopen', 'wal_outcome_unknown',
   'wal_retention_exceeded', 'commit_admission_refused', 'cancelled',
-  'table_migrating', 'call_in_tx_not_supported', 'unbound_param', 'tx_expired',
+  undefined, // reserved code 22
+  'call_in_tx_not_supported', 'unbound_param', 'tx_expired',
   'skip_aborted', 'as_of_future_version', 'as_of_reopen_required',
   'visibility_future_version', 'visibility_wait_invalid',
   'write_committed_visibility_pending', 'resync_required',
@@ -23,8 +24,8 @@ export const WIRE_FAULT_CODE_LABELS: readonly string[] = Object.freeze([
   'online_export_not_found', 'online_export_unavailable',
   'online_export_already_running', 'online_export_scope_unavailable',
   'backup_already_running', 'backup_unavailable',
-  'migration_restart_required', 'migration_state_changed',
-  'migration_residual_lag', 'replication_destination_bound',
+  undefined, undefined, undefined, // reserved codes 51–53
+  'replication_destination_bound',
   'replication_destination_quarantined', 'pending_creation_barrier',
   'index_drain_in_progress', 'server_shutting_down', 'result_too_large',
   'schema_migration_in_progress',
@@ -80,6 +81,7 @@ export const WIRE_FAULT_CODE_LABELS: readonly string[] = Object.freeze([
   'transaction_aborted',
   'tx_rollback_only',
   'as_of_below_history_floor',
+  'table_rename_in_progress',
 ]);
 
 /** Highest registered fault code. */

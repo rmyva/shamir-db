@@ -21,6 +21,7 @@ import { WireStrictError } from '../../../primitives/errors.js';
 import { StrictReader } from '../../../primitives/reader.js';
 import { WireWriter } from '../../../primitives/writer.js';
 import { SLICE_CODEC } from '../../../root/nested.js';
+import { SLICE_SPARSE_ENUMS } from '../../../ids/generated/nested.gen.js';
 
 function bytesOf(hex: string): Uint8Array {
   expect(hex.length % 2).toBe(0);
@@ -216,5 +217,60 @@ describe('ReplRequest/ReplResponse adapters (round C4l)', () => {
     expect(() => REPL_RESPONSE_ADAPTER.write(new WireWriter(), { variant: 'nope' }, 6)).toThrowError(TypeError);
     expect(() => REPL_RESPONSE_ADAPTER.write(new WireWriter(), { variant: 'error', leader_epoch: 1n }, 6)).toThrowError(TypeError);
     expect(() => REPL_REQUEST_ADAPTER.write(new WireWriter(), 42, 6)).toThrowError(TypeError);
+  });
+
+  // Round fk-2656: the error frame's flat numeric fault_code is validated
+  // against the registered `WireFaultCode` sparse id table in BOTH
+  // directions; the numeric named-form API is preserved (numbers and the
+  // u64 bigint form still encode, never wire-name strings).
+  function errorFrame(faultBytes: string): string {
+    return '8102' + '82' + '0001' + '01' + faultBytes;
+  }
+
+  it('round trips the boundary registered fault ids 0 and 113 numerically', () => {
+    for (const [id, hex] of [[0, '00'], [113, '71']] as const) {
+      const frame = errorFrame(hex);
+      const decoded = decodeResponse(frame) as Record<string, unknown>;
+      expect(decoded['variant']).toBe('error');
+      expect(decoded['fault_code']).toBe(id);
+      expect(encodeResponse({ variant: 'error', leader_epoch: 1, fault_code: id })).toBe(frame);
+    }
+  });
+
+  it('accepts every registered id of the generated sparse table on the read side', () => {
+    for (const id of SLICE_SPARSE_ENUMS['WireFaultCode'] as unknown as readonly (readonly [string, number])[]) {
+      const decoded = decodeResponse(errorFrame(id[1].toString(16).padStart(2, '0'))) as Record<string, unknown>;
+      expect(decoded['fault_code']).toBe(id[1]);
+    }
+  });
+
+  it.each([22, 51, 52, 53])('refuses the retired fault hole id %i with the decode class', (retired) => {
+    expectRejected(errorFrame(retired.toString(16).padStart(2, '0')), 'decode');
+  });
+
+  it('refuses ids beyond the sparse table with the decode class, including the u64 boundary', () => {
+    expectRejected(errorFrame('72'), 'decode'); // 114, one past the renamed tail id 113
+    // u64 max: 0xcf + eight ff bytes.
+    expectRejected(errorFrame('cfffffffffffffffff'), 'decode');
+  });
+
+  it('refuses unregistered ids on the write side with TypeError', () => {
+    const writer = new WireWriter();
+    expect(() => REPL_RESPONSE_ADAPTER.write(writer, { variant: 'error', leader_epoch: 1, fault_code: 22 }, 6)).toThrowError(TypeError);
+    expect(() => REPL_RESPONSE_ADAPTER.write(writer, { variant: 'error', leader_epoch: 1, fault_code: 114 }, 6)).toThrowError(TypeError);
+    // The numeric API: a wire-name string is NOT accepted either.
+    expect(() => REPL_RESPONSE_ADAPTER.write(writer, { variant: 'error', leader_epoch: 1, fault_code: 'Internal' }, 6)).toThrowError(TypeError);
+  });
+
+  it('preserves the numeric API for the u64 bigint form of a registered id', () => {
+    const writer = new WireWriter();
+    REPL_RESPONSE_ADAPTER.write(writer, { variant: 'error', leader_epoch: 1, fault_code: 10n }, 6);
+    expect(hexOf(writer.finish())).toBe(ERROR_FRAME);
+  });
+
+  it('refuses an absent fault_code on both sides', () => {
+    // The generated table row is `option: false`: {2: {0: 1}} is decode.
+    expectRejected('8102' + '81' + '0001', 'decode');
+    expect(() => REPL_RESPONSE_ADAPTER.write(new WireWriter(), { variant: 'error', leader_epoch: 1 }, 6)).toThrowError(TypeError);
   });
 });

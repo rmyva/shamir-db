@@ -93,6 +93,12 @@ export function sampleGrant(overrides: Partial<SessionGrant> = {}): SessionGrant
     connectionNonce: CONNECTION_NONCE,
     expiresAtNs: 1_000_000_000_000n,
     serverQueryVersion: 5,
+    // Announced range `[1, 5]`: the client negotiates 5 and every scripted
+    // open that expects to CONNECT succeeds. A `null` min (the legacy scalar
+    // slot) makes the negotiated open refuse with
+    // `QueryVersionIncompatibleError` — override `serverQueryVersionMin:
+    // null` for tests that specifically exercise an unannounced grant.
+    serverQueryVersionMin: 1,
     dictionaries: [
       {
         database: 'default',

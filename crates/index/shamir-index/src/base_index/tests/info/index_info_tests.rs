@@ -121,7 +121,7 @@ fn rv_index_8f977bf5_snapshot_shares_one_arc_no_per_definition_clone() {
     let snap_again = target.snapshot();
     assert!(
         std::sync::Arc::ptr_eq(&snap, &snap_again),
-        "snapshot() must return the shared node-local Arc, not a rebuilt Vec"
+        "snapshot() must return the shared Arc, not a rebuilt Vec"
     );
     let names: Vec<u64> = snap.iter().map(|d| d.name_interned).collect();
     assert!(names.contains(&1011) && names.contains(&1012));

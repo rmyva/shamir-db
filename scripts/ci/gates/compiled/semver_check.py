@@ -49,7 +49,6 @@ PUBLIC_API_CRATES = (
     "shamir-query-types",  # wire types re-exported by the client SDK and builder
     "shamir-types",  # QueryValue and the value types inside those wire types
     "shamir-collections",  # TMap/TSet/THasher re-exported by shamir-types
-    "shamir-connect",  # login and push types re-exported by the client SDK
     "shamir-sdk",  # guest SDK for WASM functions
 )
 # Exit status of cargo-semver-checks for "completed, found violations".

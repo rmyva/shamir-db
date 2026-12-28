@@ -1,7 +1,6 @@
 //! Build an `IndexBackend` from an `IndexDescriptor` + `info_store`.
 //!
-//! Shared by `TableManager::create` (reopen path) and
-//! `replicate_index2_descriptors_from` (migration cutover).
+//! Shared by `TableManager::create` (reopen path).
 
 use crate::backend::IndexBackend;
 use crate::descriptor::IndexDescriptor;

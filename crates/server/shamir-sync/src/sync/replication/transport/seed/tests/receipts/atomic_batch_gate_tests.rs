@@ -2,7 +2,8 @@
 //! supervisor terminal persistence (R7-3 regressions 2 and 3), plus the R9
 //! CREATE/RESUME admission refusals.
 //!
-//! A destination repository whose backend is MemBuffer-wrapped (or Hybrid)
+//! A destination repository whose backend cannot host repository-wide atomic
+//! batches (Hybrid)
 //! cannot host the receipt pipeline (`DbError::AtomicBatchUnsupported` from
 //! admission). Before R7 the supervisor spawned the loop anyway and the
 //! follower spun warn+backoff+retry forever (the round-6 CI stall). Now
@@ -34,7 +35,7 @@ use shamir_query_types::admin::{ReplDirection, ReplMode};
 use crate::replication::supervisor::{ReplSourceFactory, SubscriptionSupervisor};
 
 /// Build a follower `ShamirDb` whose `app/main` destination repo uses the
-/// given factory (`build_membuffer_follower` / `build_hybrid_follower`).
+/// given factory.
 async fn build_follower(factory: BoxRepoFactory) -> Arc<ShamirDb> {
     let shamir = ShamirDb::init_memory().await.expect("init shamir");
     let owner = Actor::User(principal64_from_username("alice"));
@@ -48,16 +49,6 @@ async fn build_follower(factory: BoxRepoFactory) -> Arc<ShamirDb> {
         .await
         .expect("add repo");
     Arc::new(shamir)
-}
-
-/// Follower whose `app/main` destination is MemBuffer-wrapped
-/// (`Store::supports_atomic_batch() == false`).
-async fn build_membuffer_follower() -> Arc<ShamirDb> {
-    build_follower(BoxRepoFactory::membuffer(
-        BoxRepoFactory::in_memory(),
-        Default::default(),
-    ))
-    .await
 }
 
 /// Follower whose `app/main` destination is Hybrid: the tx-info store reports
@@ -115,7 +106,7 @@ async fn execute_op(
 /// `SubscriptionBinding::from_row` (the merged catalogue reader used by
 /// `read_subscriptions`) parses it and reconcile reaches the backend
 /// admission path these tests exist to exercise — while the destination
-/// stays MemBuffer/Hybrid so the refusal still fires.
+/// stays unsupported (Hybrid) so the refusal still fires.
 async fn inject_legacy_row(follower: &ShamirDb, name: &str, state: &str) {
     let mut row_map = shamir_db::types::common::new_map();
     row_map.insert("name".to_string(), QueryValue::from(name));
@@ -178,7 +169,7 @@ fn field<'a>(row: &'a QueryValue, name: &str) -> Option<&'a str> {
     row.get(name).and_then(|v| v.as_str())
 }
 
-/// R7-3 (2) / R9 (a): CREATE SUBSCRIPTION on a MemBuffer-wrapped destination
+/// R7-3 (2) / R9 (a): CREATE SUBSCRIPTION on an unsupported destination
 /// is refused UP FRONT with the typed `atomic_batch_unsupported` code and the
 /// subscription catalogue stays EMPTY; the supervisor's reconcile of the
 /// (non-existent) row neither spawns a loop nor constructs a source.
@@ -191,8 +182,8 @@ fn field<'a>(row: &'a QueryValue, name: &str) -> Option<&'a str> {
 /// removing only one leaves this test green through the other, which is the
 /// intended defence in depth.
 #[tokio::test]
-async fn create_subscription_on_membuffer_destination_is_refused() {
-    let follower = build_membuffer_follower().await;
+async fn create_subscription_on_unsupported_destination_is_refused() {
+    let (follower, _dir) = build_hybrid_follower().await;
     create_profile(&follower).await;
 
     let err = execute_op(
@@ -201,7 +192,7 @@ async fn create_subscription_on_membuffer_destination_is_refused() {
         subscription("gate_sub", "tcp://leader:9000", "pub_ab", "prof_ab"),
     )
     .await
-    .expect_err("CREATE SUBSCRIPTION on a MemBuffer destination must be refused");
+    .expect_err("CREATE SUBSCRIPTION on an unsupported destination must be refused");
     assert_eq!(
         err.code(),
         Some("atomic_batch_unsupported"),
@@ -226,7 +217,7 @@ async fn create_subscription_on_membuffer_destination_is_refused() {
     sup.stop_all().await;
 }
 
-/// R9 (b): ALTER SUBSCRIPTION ... RESUME on a MemBuffer-wrapped destination is
+/// R9 (b): ALTER SUBSCRIPTION ... RESUME on an unsupported destination is
 /// refused the same way, with the injected paused legacy row byte-identical.
 ///
 /// COUNTERFACTUAL: the refusal is enforced twice on this path — by the RESUME
@@ -237,8 +228,8 @@ async fn create_subscription_on_membuffer_destination_is_refused() {
 /// the byte-identical row comparison); removing only one leaves this test
 /// green through the other, which is the intended defence in depth.
 #[tokio::test]
-async fn resume_on_membuffer_destination_is_refused_with_row_unchanged() {
-    let follower = build_membuffer_follower().await;
+async fn resume_on_unsupported_destination_is_refused_with_row_unchanged() {
+    let (follower, _dir) = build_hybrid_follower().await;
     create_profile(&follower).await;
     inject_legacy_row(&follower, "gate_sub", "paused").await;
     let before = sub_row(&follower, "gate_sub").await.expect("row injected");
@@ -252,7 +243,7 @@ async fn resume_on_membuffer_destination_is_refused_with_row_unchanged() {
             .expect("resume op"),
     )
     .await
-    .expect_err("RESUME on a MemBuffer destination must be refused");
+    .expect_err("RESUME on an unsupported destination must be refused");
     assert_eq!(
         err.code(),
         Some("atomic_batch_unsupported"),
@@ -319,13 +310,13 @@ async fn hybrid_destination_is_refused_by_supervisor_without_spinning() {
     sup.stop_all().await;
 }
 
-/// Keep the legacy MemBuffer supervisor regression: an `active` legacy row on
-/// a MemBuffer destination is refused by the supervisor with the terminal
-/// status and no spin (same shape as the Hybrid test above, different arm of
+/// Supervisor regression: an `active` legacy row on an unsupported
+/// destination is refused by the supervisor with the terminal status and no
+/// spin (same shape as the CREATE/RESUME refusals, the start arm of
 /// `validate_repo_wide_atomic_batch`).
 #[tokio::test]
-async fn membuffer_destination_is_refused_up_front() {
-    let follower = build_membuffer_follower().await;
+async fn unsupported_destination_is_refused_up_front() {
+    let (follower, _dir) = build_hybrid_follower().await;
     create_profile(&follower).await;
     inject_legacy_row(&follower, "gate_sub", "active").await;
     let calls = Arc::new(AtomicUsize::new(0));

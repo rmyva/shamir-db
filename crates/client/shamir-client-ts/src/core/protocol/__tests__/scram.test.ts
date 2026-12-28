@@ -14,12 +14,14 @@ import {
   computeClientProof,
   verifyServerSignature,
   validateKdfParams,
+  negotiateQueryVersion,
   ARGON2_VERSION_13,
   TRANSPORT_KIND_WS,
   BINDING_MODE_TLS_NO_EXPORT,
   type KdfParams,
   type AuthMessageChallenge,
 } from '../scram.js';
+import { QueryVersionIncompatibleError } from '../../support/errors.js';
 import { NodePlatform } from '../../../platform/node.js';
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -247,4 +249,41 @@ describe('verifyServerSignature', () => {
       verifyServerSignature(NodePlatform, serverKey, authMessage, bytes(16)),
     ).toBe(false);
   }, 60_000);
+});
+
+describe('negotiateQueryVersion', () => {
+  it('a higher server ceiling picks the client major', () => {
+    expect(negotiateQueryVersion(1, 8)).toBe(5);
+  });
+
+  it('overlapping ranges pick the highest common major', () => {
+    expect(negotiateQueryVersion(4, 6)).toBe(5);
+    expect(negotiateQueryVersion(5, 9)).toBe(5);
+  });
+
+  it('a disjoint range throws the typed error naming both ranges', () => {
+    const check = (min: number | null, max: number | null): void => {
+      try {
+        negotiateQueryVersion(min, max);
+        expect.unreachable('must refuse');
+      } catch (err) {
+        expect(err).toBeInstanceOf(QueryVersionIncompatibleError);
+        const typed = err as InstanceType<typeof QueryVersionIncompatibleError>;
+        expect(typed.code).toBe('query_version_incompatible');
+        expect([typed.clientMin, typed.clientMax]).toEqual([5, 5]);
+        expect([typed.serverMin, typed.serverMax]).toEqual([min, max]);
+        expect(typed.message).toContain('client supports [5, 5]');
+      }
+    };
+    check(1, 4);
+    check(6, 9);
+    check(2, 3);
+  });
+
+  it('an unannounced peer (null both sides, one-sided, or zero ceiling) throws', () => {
+    expect(() => negotiateQueryVersion(null, null)).toThrow(QueryVersionIncompatibleError);
+    expect(() => negotiateQueryVersion(null, 7)).toThrow(QueryVersionIncompatibleError);
+    expect(() => negotiateQueryVersion(1, null)).toThrow(QueryVersionIncompatibleError);
+    expect(() => negotiateQueryVersion(1, 0)).toThrow(QueryVersionIncompatibleError);
+  });
 });

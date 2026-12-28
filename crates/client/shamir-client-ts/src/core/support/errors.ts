@@ -45,7 +45,7 @@ export const FAULT_CODE_TEXT: Readonly<Record<string, string>> = Object.freeze({
   wal_retention_exceeded: 'WAL retention limit exceeded',
   commit_admission_refused: 'Commit admission refused',
   cancelled: 'Cancelled',
-  table_migrating: 'Table is migrating',
+  table_rename_in_progress: 'Table is frozen while a rename is in progress; retry after it completes',
   call_in_tx_not_supported: 'Call inside a transaction is not supported',
   unbound_param: 'Unbound parameter',
   tx_expired: 'Transaction expired',
@@ -75,9 +75,6 @@ export const FAULT_CODE_TEXT: Readonly<Record<string, string>> = Object.freeze({
   online_export_scope_unavailable: 'Online export scope unavailable',
   backup_already_running: 'Backup already running',
   backup_unavailable: 'Backup unavailable',
-  migration_restart_required: 'Migration restart required',
-  migration_state_changed: 'Migration state changed',
-  migration_residual_lag: 'Migration residual lag',
   replication_destination_bound: 'Replication destination bound',
   replication_destination_quarantined: 'Replication destination quarantined',
   pending_creation_barrier: 'Subscription creation pending',
@@ -156,9 +153,7 @@ export type FaultClientAction =
   | 'check_availability'
   | 'inspect_or_wait_job'
   | 'refresh_or_backoff'
-  | 'restart_migration'
   | 'refresh_state'
-  | 'retry_after_catch_up'
   | 'resolve_binding'
   | 'quarantine_recovery'
   | 'finish_pending_creation'
@@ -191,9 +186,6 @@ export const FAULT_CODE_CLIENT_ACTION: Readonly<Record<string, FaultClientAction
   online_export_scope_unavailable: 'refresh_or_backoff',
   backup_already_running: 'inspect_or_wait_job',
   backup_unavailable: 'check_availability',
-  migration_restart_required: 'restart_migration',
-  migration_state_changed: 'refresh_state',
-  migration_residual_lag: 'retry_after_catch_up',
   replication_destination_bound: 'resolve_binding',
   replication_destination_quarantined: 'quarantine_recovery',
   pending_creation_barrier: 'finish_pending_creation',
@@ -253,6 +245,7 @@ export const FAULT_CODE_CLIENT_ACTION: Readonly<Record<string, FaultClientAction
   transaction_aborted: 'refresh_state',
   tx_rollback_only: 'rollback_and_restart',
   as_of_below_history_floor: 'correct_or_refresh_selection',
+  table_rename_in_progress: 'wait_for_transition',
 });
 
 /** Required client recovery action for a fault label; undefined for codes 0..=37 and unknown labels. */
@@ -281,9 +274,11 @@ export function faultCodeClientAction(code: string): FaultClientAction | undefin
  *   surrounding batch did not mutate state).
  * - `online_export_scope_unavailable` — new M1 wire-fault label; retry with
  *   bounded backoff.
- * - `migration_residual_lag` — new M1 wire-fault label; retry after catch-up.
  * - `index_drain_in_progress` — new M1 wire-fault label; wait for the drain
  *   to finish.
+ * - `table_rename_in_progress` — the table is frozen while a table rename is
+ *   in progress; the refused request had no effect, so retrying it after the
+ *   rename completes (a bounded backoff) succeeds.
  * - `schema_migration_in_progress` — a live migration runner holds the
  *   database; the refused request had no effect.
  * - `schema_migration_follower_read_only` /
@@ -302,13 +297,13 @@ export const RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   'wal_retention_exceeded',
   'server_busy',
   'online_export_scope_unavailable',
-  'migration_residual_lag',
   'index_drain_in_progress',
   'schema_migration_in_progress',
   'schema_migration_follower_read_only',
   'tx_handle_conflict',
   'online_backup_follower_read_only',
   'cursor_id_conflict',
+  'table_rename_in_progress',
 ]);
 
 /** `true` if `code` is a transient failure worth retrying. */
@@ -718,6 +713,35 @@ export class ReconnectRequiredError extends Error {
     super(`primary login required: ${detail}`);
     this.name = 'ReconnectRequiredError';
     Object.setPrototypeOf(this, ReconnectRequiredError.prototype);
+  }
+}
+
+/**
+ * The session grant (or the `rest_session_opened` reply) announces no query
+ * version range, or none both sides support. Raised BEFORE the first request,
+ * so nothing was sent and nothing can have run. `clientMin`/`clientMax` name
+ * this client's range, `serverMin`/`serverMax` the peer's (`null` = legacy
+ * scalar or fully absent announcement). Not retryable against the same peer.
+ */
+export class QueryVersionIncompatibleError extends Error {
+  readonly code = 'query_version_incompatible';
+  readonly retryable = false;
+  readonly clientMin: number;
+  readonly clientMax: number;
+  readonly serverMin: number | null;
+  readonly serverMax: number | null;
+
+  constructor(clientMin: number, clientMax: number, serverMin: number | null, serverMax: number | null) {
+    super(
+      `query version negotiation failed: client supports [${clientMin}, ${clientMax}], `
+        + `server announces [${serverMin === null ? 'none' : serverMin}, ${serverMax === null ? 'none' : serverMax}]`,
+    );
+    this.name = 'QueryVersionIncompatibleError';
+    this.clientMin = clientMin;
+    this.clientMax = clientMax;
+    this.serverMin = serverMin;
+    this.serverMax = serverMax;
+    Object.setPrototypeOf(this, QueryVersionIncompatibleError.prototype);
   }
 }
 

@@ -63,7 +63,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { MAX_SKIP_DEPTH, type StrictReader } from '../../../primitives/reader.js';
+import { skipUnknownMember, type StrictReader } from '../../../primitives/reader.js';
 import { SLICE_ENUMS } from '../../../ids/generated/nested.gen.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
@@ -208,7 +208,7 @@ function isNone(raw: unknown): boolean {
 export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
   typeName: 'DurabilityOverride',
 
-  read(reader, budget) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'DurabilityOverride: nested slice depth budget exceeded');
     }
@@ -236,20 +236,30 @@ export const DURABILITY_OVERRIDE_ADAPTER: WireDictAdapter = {
       replication_serve: null,
     };
     const seen: boolean[] = [false, false, false, false, false, false];
-    let emitted = 0;
-    while (emitted < count) {
+    const seenUnknown = new Set<number | bigint>();
+    for (let entry = 0; entry < count; entry += 1) {
       const id = reader.readIdentifier('DurabilityOverride member id');
       if (typeof id !== 'number' || id >= MEMBER_COUNT) {
-        // `deny_unknown_fields` (lines 54-58): fully parse the value first,
-        // then reject with the `decode` class (oracle lines 247-250, 287).
-        reader.skipValue(MAX_SKIP_DEPTH, 'DurabilityOverride unknown member');
-        throw new WireStrictError('decode', `DurabilityOverride: unknown member id ${id}`);
+        // `deny_unknown_fields` (lines 54-58): strict decode fully parses
+        // the value first, then rejects with the `decode` class (oracle
+        // lines 247-250, 287). Lane #2618: inside a SUCCESS reply (the
+        // operator status' `effective`/`stored`) the unknown member is
+        // SKIPPED with its whole value instead — the skip bound is the
+        // TOTAL physical ledger (every enclosing container charges
+        // MAX_RAW_WIRE_DEPTH), independent of the graph budget, and a
+        // repeated id stays the `decode` class.
+        if (!tolerant) {
+          reader.skipUnknownValue('DurabilityOverride unknown member');
+          throw new WireStrictError('decode', `DurabilityOverride: unknown member id ${id}`);
+        }
+        // Lane #2618: a reply skips the unknown member; its repeat refuses.
+        skipUnknownMember(reader, id, 'DurabilityOverride unknown member', seenUnknown);
+        continue;
       }
       if (seen[id]!) {
         throw new WireStrictError('decode', `DurabilityOverride: duplicate member id ${id}`);
       }
       seen[id] = true;
-      emitted += 1;
       switch (id) {
         case 0:
           value.wal_commit = readOptionMember(reader, () =>

@@ -134,6 +134,15 @@ impl TableManager {
         };
         // Refused below the history floor; kept readable until this read ends.
         let _history = mvcc.pin_as_of(version).await?;
+        // #2610 test seam: park AFTER the pin but BEFORE any row is read, so
+        // a test can run an explicit vacuum in that window. Only for the
+        // AGGREGATE scan path (`AggregateScan` below) — the seek arm has its
+        // own F-58 hook deeper in, which this must not hijack. Reuses the
+        // F-58 hook via the cfg(test) helper in `read_asof_seek`.
+        #[cfg(test)]
+        if exec::has_aggregates(&query.select) {
+            super::read_asof_seek::fire_asof_aggregate_pause_test_hook().await;
+        }
 
         // The changefeed handle carries the same repo gate as the MVCC store.
         // Standalone MVCC tables must attach it too: an eager floor cannot

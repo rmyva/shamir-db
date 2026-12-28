@@ -22,6 +22,7 @@ fn sample_session_grant() -> SessionGrant {
         connection_nonce: ConnectionNonce::from_bytes([0x51; 32]),
         expires_at_ns: 1_000_000_000_000,
         server_query_version: 5,
+        server_min_query_version: None,
         dictionaries: Vec::new(),
     }
 }
@@ -145,4 +146,99 @@ fn grant_round_trip_with_dictionaries() {
     let bytes = frame.encode().expect("encode");
     let decoded = ActivationGrantFrame::decode(&bytes).expect("decode");
     assert_eq!(decoded.session, frame.session);
+}
+
+fn grant_with_range(min: Option<u8>, max: u8) -> SessionGrant {
+    let mut grant = sample_session_grant();
+    grant.server_query_version = max;
+    grant.server_min_query_version = min;
+    grant
+}
+
+fn slot_of(grant: &SessionGrant) -> rmpv::Value {
+    grant.to_values().expect("encode")[6].clone()
+}
+
+fn decode_slot(slot: &[u8]) -> crate::common::error::Error {
+    let values = sample_session_grant().to_values().expect("encode");
+    let mut fields: Vec<Vec<u8>> = values
+        .iter()
+        .map(|value| rmp_serde::to_vec(value).expect("field encode"))
+        .collect();
+    fields[6] = slot.to_vec();
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    SessionGrant::from_values(&refs, 0, "test").expect_err("slot must be rejected")
+}
+
+#[test]
+fn grant_range_round_trips() {
+    let grant = grant_with_range(Some(2), 5);
+    assert_eq!(
+        slot_of(&grant),
+        rmpv::Value::Array(vec![rmpv::Value::from(2u8), rmpv::Value::from(5u8)])
+    );
+    let frame = ActivationGrantFrame {
+        session: grant.clone(),
+    };
+    let bytes = frame.encode().expect("encode");
+    let decoded = ActivationGrantFrame::decode(&bytes).expect("decode");
+    assert_eq!(decoded.session.server_query_version, 5);
+    assert_eq!(decoded.session.server_min_query_version, Some(2));
+    assert_eq!(decoded.session, grant);
+}
+
+#[test]
+fn grant_equal_bounds_round_trips() {
+    let grant = grant_with_range(Some(5), 5);
+    let frame = ActivationGrantFrame {
+        session: grant.clone(),
+    };
+    let bytes = frame.encode().expect("encode");
+    let decoded = ActivationGrantFrame::decode(&bytes).expect("decode");
+    assert_eq!(decoded.session.server_min_query_version, Some(5));
+    assert_eq!(decoded.session, grant);
+}
+
+#[test]
+fn legacy_grant_without_range_keeps_scalar_bytes() {
+    let grant = grant_with_range(None, 5);
+    let slot = slot_of(&grant);
+    assert_eq!(
+        rmp_serde::to_vec(&slot).expect("slot encode"),
+        vec![0x05],
+        "legacy slot must stay a scalar fixint"
+    );
+    let frame = ActivationGrantFrame {
+        session: grant.clone(),
+    };
+    let bytes = frame.encode().expect("encode");
+    let decoded = ActivationGrantFrame::decode(&bytes).expect("decode");
+    assert_eq!(decoded.session.server_min_query_version, None);
+    assert_eq!(decoded.session, grant);
+}
+
+#[test]
+fn rejects_three_element_range_slot() {
+    let error = decode_slot(&[0x93, 0x02, 0x05, 0x07]);
+    assert!(matches!(error, crate::common::error::Error::Encoding(_)));
+}
+
+#[test]
+fn rejects_out_of_range_bound() {
+    let error = decode_slot(&[0xcd, 0x01, 0x2c, 0x05]);
+    assert!(matches!(error, crate::common::error::Error::Encoding(_)));
+}
+
+#[test]
+fn nil_slot_decodes_as_absent() {
+    let values = sample_session_grant().to_values().expect("encode");
+    let mut fields: Vec<Vec<u8>> = values
+        .iter()
+        .map(|value| rmp_serde::to_vec(value).expect("field encode"))
+        .collect();
+    fields[6] = vec![0xc0];
+    let refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    let grant = SessionGrant::from_values(&refs, 0, "test").expect("nil slot");
+    assert_eq!(grant.server_query_version, 0);
+    assert_eq!(grant.server_min_query_version, None);
 }

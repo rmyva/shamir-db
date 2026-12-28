@@ -690,7 +690,10 @@ impl UserAdminPort for BusyWritePort {
 async fn a_busy_directory_is_server_busy_for_every_user_write() {
     let shamir = setup()
         .await
-        .with_user_admin_port(Arc::new(BusyWritePort) as Arc<dyn UserAdminPort>);
+        .with_user_admin_port(Arc::new(BusyWritePort) as Arc<dyn UserAdminPort>)
+        // Task #2641: the drop path now fails closed without a resolver, so
+        // `bob` must resolve for the busy-port drop to actually be reached.
+        .with_principal_resolver(Arc::new(KnownNames(&["bob"])));
     let requests = [
         one_op(ddl::drop_user("bob").hmac("dummy").build().unwrap()),
         one_op(
@@ -752,6 +755,29 @@ async fn drop_user_without_resolver_degrades_to_global_admin_only() {
         port.drop_calls.lock().unwrap().is_empty(),
         "the port must not be reached — the authorization gate must deny first"
     );
+}
+
+/// A resolver that knows exactly the given usernames (unscoped, ids 0).
+/// Task #2641: lets port-reaching drop tests satisfy the fail-closed
+/// ownership-resolution precondition without a full directory double.
+struct KnownNames(&'static [&'static str]);
+
+impl PrincipalResolver for KnownNames {
+    fn resolve(&self, _id: u64) -> Option<PrincipalInfo> {
+        None // not used by these tests — only resolve_by_name matters
+    }
+    fn list(&self) -> Vec<PrincipalInfo> {
+        self.0
+            .iter()
+            .map(|name| PrincipalInfo {
+                principal64: 0,
+                name: (*name).to_string(),
+                user_id: [0u8; 16],
+                database: None,
+                superuser: false,
+            })
+            .collect()
+    }
 }
 
 struct OneUser(u64);

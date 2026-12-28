@@ -19,6 +19,7 @@ import {
   schemaMigration,
 } from '../model/index.js';
 import { ApplicationMigrationSet } from '../index.js';
+import { markBuilderMigrationOp } from '../model/operation-provenance.js';
 import { canonicalBodyWith, checksumWith } from '../canonical/body.js';
 import {
   MigrationDictionaries,
@@ -178,15 +179,30 @@ function buildOp(op: FixtureOp): Parameters<typeof schemaMigration>[3][number] {
         arg<string[]>(a, 'path'),
         { repo: opt<string>(a, 'repo') },
       );
-    case 'create_function':
-      return migrationDdl.createFunction(arg<string>(a, 'create_function'), {
-        source: opt<string>(a, 'source'),
-        wasm: opt<string>(a, 'wasm'),
-        lang: opt<FunctionLang>(a, 'lang'),
-        optimize: opt<FunctionOptimize>(a, 'optimize'),
-        replace: opt<boolean>(a, 'replace'),
-        visibility: opt<string>(a, 'visibility'),
-      });
+    case 'create_function': {
+      // Raw canonical fixture (lane 2657): the fixture op carries `source`
+      // WITHOUT `lang`, whose canonical bytes resolve the UNCHANGED 'rust'
+      // default — the strict `migrationDdl.createFunction` wrapper (which now
+      // requires `lang: 'shamir'` for source at the caller) must not be used
+      // here or the pinned bytes would change. Compose the raw payload
+      // verbatim instead; negative coverage lives in the builder/wrapper
+      // test suites.
+      const payload: Record<string, unknown> = {
+        create_function: arg<string>(a, 'create_function'),
+        replace: opt<boolean>(a, 'replace') ?? false,
+      };
+      const source = opt<string>(a, 'source');
+      if (source !== undefined) payload.source = source;
+      const wasm = opt<string>(a, 'wasm');
+      if (wasm !== undefined) payload.wasm = wasm;
+      const lang = opt<FunctionLang>(a, 'lang');
+      if (lang !== undefined) payload.lang = lang;
+      const optimize = opt<FunctionOptimize>(a, 'optimize');
+      if (optimize !== undefined) payload.optimize = optimize;
+      const visibility = opt<string>(a, 'visibility');
+      if (visibility !== undefined) payload.visibility = visibility;
+      return markBuilderMigrationOp({ operation: 'create_function', payload: payload as never });
+    }
     case 'drop_function':
       return migrationDdl.dropFunction(arg<string>(a, 'drop_function'), {
         if_exists: opt<boolean>(a, 'if_exists'),
@@ -197,24 +213,32 @@ function buildOp(op: FixtureOp): Parameters<typeof schemaMigration>[3][number] {
         arg<string>(a, 'to'),
       );
     case 'check_function': {
-      // Exactly one of source/wasm is passed through verbatim — no defaulting
-      // (`checkFunction` itself throws when neither or both are present).
-      return migrationDdl.checkFunction({
-        source: opt<string>(a, 'check_source'),
-        wasm: opt<string>(a, 'check_wasm'),
-      });
+      // Raw canonical fixture, as `create_function` above: the case names no
+      // language, which the typed wrapper requires with a source.
+      const spec: Record<string, unknown> = {};
+      const source = opt<string>(a, 'check_source');
+      if (source !== undefined) spec.source = source;
+      const wasm = opt<string>(a, 'check_wasm');
+      if (wasm !== undefined) spec.wasm = wasm;
+      return markBuilderMigrationOp({ operation: 'check_function', payload: { check_function: spec } as never });
     }
     case 'alter_function':
       return migrationDdl.alterFunction(
         arg<string>(a, 'alter_function'),
         arg<FunctionOptimize>(a, 'optimize'),
       );
-    case 'create_validator':
-      return migrationDdl.createValidator(arg<string>(a, 'create_validator'), {
-        source: opt<string>(a, 'source'),
-        wasm: opt<string>(a, 'wasm'),
-        replace: opt<boolean>(a, 'replace'),
-      });
+    case 'create_validator': {
+      // Raw canonical fixture — same reasoning as `create_function` above.
+      const payload: Record<string, unknown> = {
+        create_validator: arg<string>(a, 'create_validator'),
+        replace: opt<boolean>(a, 'replace') ?? false,
+      };
+      const source = opt<string>(a, 'source');
+      if (source !== undefined) payload.source = source;
+      const wasm = opt<string>(a, 'wasm');
+      if (wasm !== undefined) payload.wasm = wasm;
+      return markBuilderMigrationOp({ operation: 'create_validator', payload: payload as never });
+    }
     case 'drop_validator':
       return migrationDdl.dropValidator(arg<string>(a, 'drop_validator'), {
         if_exists: opt<boolean>(a, 'if_exists'),

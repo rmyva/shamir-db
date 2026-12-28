@@ -54,7 +54,7 @@ async fn check_surfaces_admission_and_contract_failures() {
 }
 
 #[tokio::test]
-async fn check_source_denied_without_compiler_execute_but_wasm_allowed() {
+async fn check_source_refused_and_shamir_denied_without_compiler_execute_but_wasm_allowed() {
     let db = ShamirDb::init_memory().await.expect("init");
     db.set_resource_meta(
         &ResourcePath::WasmCompiler,
@@ -67,6 +67,7 @@ async fn check_source_denied_without_compiler_execute_but_wasm_allowed() {
     .await
     .expect("set meta");
 
+    // Rust source is now refused outright — the server never compiles it.
     let err = db
         .check_function_as(
             Actor::User(2),
@@ -74,13 +75,25 @@ async fn check_source_denied_without_compiler_execute_but_wasm_allowed() {
             TierMode::Auto,
         )
         .await
-        .expect_err("source check must be denied");
+        .expect_err("source check must be refused");
+    let msg = err.to_string();
+    assert!(msg.contains("Rust source is not supported"), "got: {msg}");
+    assert!(!msg.contains("toolchain"), "got: {msg}");
+
+    // The shamir path still routes through the WasmCompiler EXECUTE gate.
+    let err = db
+        .check_function_as(
+            Actor::User(2),
+            FunctionSource::Shamir("@entry scalar f() -> i64 { return 1; }"),
+            TierMode::Auto,
+        )
+        .await
+        .expect_err("shamir check must be denied without EXECUTE");
     let msg = err.to_string();
     assert!(
         msg.contains("access denied") && msg.contains("EXECUTE"),
         "got: {msg}"
     );
-    assert!(!msg.contains("toolchain"), "got: {msg}");
 
     let report = db
         .check_function_as(
@@ -99,11 +112,19 @@ async fn check_rejects_oversize_source_without_toolchain() {
     let limit = db.wasm_engine.admission_limits().max_source_bytes;
     let source = "a".repeat(limit + 1);
 
+    // Rust source is refused outright, regardless of size.
     let err = db
         .check_function(FunctionSource::Source(&source), TierMode::Auto)
         .await
-        .expect_err("oversize source must fail");
+        .expect_err("source check must be refused");
+    let msg = err.to_string();
+    assert!(msg.contains("Rust source is not supported"), "got: {msg}");
 
+    // The shamir path still enforces the size limit in-process (no cargo).
+    let err = db
+        .check_function(FunctionSource::Shamir(&source), TierMode::Auto)
+        .await
+        .expect_err("oversize shamir source must fail");
     let msg = err.to_string();
     assert!(msg.contains("limit"), "got: {msg}");
     assert!(!msg.contains("toolchain"), "got: {msg}");

@@ -18,7 +18,7 @@ use shamir_query_builder::ddl;
 use shamir_query_types::admin::SeedSubscriptionLiveStatus;
 use shamir_query_types::batch::BatchResponse;
 use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 use std::future::Future;
 
 use crate::client::Client;
@@ -37,6 +37,7 @@ impl Client {
     ) -> Result<SeedSubscriptionLiveStatus, ClientError> {
         replication_status_via(
             |request| async move { self.roundtrip(&request).await },
+            self.server_query_version(),
             db,
             alias,
         )
@@ -46,9 +47,11 @@ impl Client {
 
 /// Production core for [`Client::replication_status`]: builds the request
 /// with the query builder, sends the exact `DbRequest::Execute` through
-/// `send` once, and decodes the expected slot.
+/// `send` once, and decodes the expected slot. `query_version` is the major
+/// negotiated for the connection (#2618).
 pub(crate) async fn replication_status_via<F, Fut>(
     send: F,
+    query_version: u8,
     db: &str,
     alias: &str,
 ) -> Result<SeedSubscriptionLiveStatus, ClientError>
@@ -59,7 +62,7 @@ where
     let mut batch = Batch::new();
     let slot = OpSlot(batch.op(alias, ddl::replication_status()).slot());
     let response = send(DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
+        query_version: u32::from(query_version),
         db: db.to_string(),
         batch: batch.try_build().map_err(client_batch_error)?,
     })

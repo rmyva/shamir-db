@@ -32,12 +32,14 @@ pub use session::{
 pub(crate) use api::{decode_db_response, encode_request_into};
 #[cfg(test)]
 pub(crate) use api::{decode_replication_status, replication_status_via};
+#[cfg(test)]
+pub(crate) use api::{encode_stamped_request_into, stamp_query_version};
 
 #[cfg(test)]
 pub(crate) use api::TestRequestFrame;
 
 #[cfg(test)]
-pub(crate) use handshake::{run_key_login, run_scram, KeyLoginRequest, ScramRequest};
+pub(crate) use handshake::{run_key_login, run_scram, KeyLoginRequest, ScramOutcome, ScramRequest};
 #[cfg(test)]
 pub(crate) use session::{
     test_holder_verifier, TEST_CONNECTION_NONCE, TEST_GENERATION, TEST_GENERATION_NONCE,

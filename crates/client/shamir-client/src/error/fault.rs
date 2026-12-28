@@ -30,7 +30,9 @@ pub fn fault_words(code: WireFaultCode) -> &'static str {
         WireFaultCode::WalRetentionExceeded => "the WAL retention limit was exceeded",
         WireFaultCode::CommitAdmissionRefused => "the commit was refused by admission control",
         WireFaultCode::Cancelled => "the operation was cancelled",
-        WireFaultCode::MigrationFrozen => "the table is frozen by a schema migration",
+        WireFaultCode::TableRenameInProgress => {
+            "the table is frozen while a rename rebuilds it; retry after it completes"
+        }
         WireFaultCode::CallInTxNotSupported => "this call is not supported inside a transaction",
         WireFaultCode::UnboundParam => "a parameter was used without a bound value",
         WireFaultCode::TxExpired => "the transaction expired",
@@ -92,15 +94,6 @@ pub fn fault_words(code: WireFaultCode) -> &'static str {
         }
         WireFaultCode::BackupUnavailable => {
             "backup is unavailable; check backup configuration or node capability"
-        }
-        WireFaultCode::MigrationRestartRequired => {
-            "the migration requires a restart through the supported recovery procedure"
-        }
-        WireFaultCode::MigrationStateChanged => {
-            "the migration state changed; refresh migration state before deciding the next action"
-        }
-        WireFaultCode::MigrationResidualLag => {
-            "migration shadow lag remains; retry the migration commit after catch-up"
         }
         WireFaultCode::ReplicationDestinationBound => {
             "the replication destination is bound; resolve the replication binding before lifecycle changes"

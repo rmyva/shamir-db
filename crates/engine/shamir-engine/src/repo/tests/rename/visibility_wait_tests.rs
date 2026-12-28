@@ -1,4 +1,4 @@
-use crate::index::write_barrier_flags::MIGRATION_FREEZE;
+use crate::index::write_barrier_flags::RENAME_FREEZE;
 use crate::repo::{BoxRepo, RenamePersistOutcome, RepoInstance};
 use crate::table::{TableConfig, TableManager};
 use shamir_storage::error::DbError;
@@ -39,7 +39,7 @@ async fn visibility_wait_times_out_before_persist_and_restores_source() {
     assert!(!source
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
     let receipt = source
         .insert_with_receipt(
             &InnerValue::Null,

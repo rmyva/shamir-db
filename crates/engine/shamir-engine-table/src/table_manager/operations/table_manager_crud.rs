@@ -214,9 +214,9 @@ impl TableManager {
             let guard = self.unique_write_lock.lock().await;
             if self
                 .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::MIGRATION_FREEZE)
+                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
             {
-                return Err(DbError::MigrationFrozen {
+                return Err(DbError::RenameFrozen {
                     table: self.name.clone(),
                 });
             }
@@ -331,9 +331,9 @@ impl TableManager {
             let guard = self.unique_write_lock.lock().await;
             if self
                 .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::MIGRATION_FREEZE)
+                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
             {
-                return Err(DbError::MigrationFrozen {
+                return Err(DbError::RenameFrozen {
                     table: self.name.clone(),
                 });
             }
@@ -511,9 +511,9 @@ impl TableManager {
             let guard = self.unique_write_lock.lock().await;
             if self
                 .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::MIGRATION_FREEZE)
+                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
             {
-                return Err(DbError::MigrationFrozen {
+                return Err(DbError::RenameFrozen {
                     table: self.name.clone(),
                 });
             }
@@ -607,9 +607,9 @@ impl TableManager {
             let guard = self.unique_write_lock.lock().await;
             if self
                 .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::MIGRATION_FREEZE)
+                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
             {
-                return Err(DbError::MigrationFrozen {
+                return Err(DbError::RenameFrozen {
                     table: self.name.clone(),
                 });
             }

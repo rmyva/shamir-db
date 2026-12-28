@@ -225,6 +225,15 @@ async fn unsupported_query_version_rejected_before_db_work() {
         DbResponse::Error { fault } => {
             let (code, _message) = shamir_server::db_handler::db_fault_parts(&fault);
             assert_eq!(code, "unsupported_query_version");
+            // The refusal names the supported range structurally: member 8
+            // carries the lowest and member 9 the highest supported version
+            // (see `db_error_response` in wire_faults.rs). Today the list is
+            // `[5]`, so both bounds are the current version.
+            let supported = shamir_server::version::SUPPORTED_QUERY_LANG_VERSIONS;
+            let lo = u64::from(*supported.iter().min().expect("supported is non-empty"));
+            let hi = u64::from(*supported.iter().max().expect("supported is non-empty"));
+            assert_eq!(fault.grammar_member, Some(lo), "member 8 = min supported");
+            assert_eq!(fault.numeric_limit, Some(hi), "member 9 = max supported");
         }
         other => panic!("expected unsupported_query_version, got {:?}", other),
     }

@@ -11,8 +11,9 @@ use shamir_query_builder::ddl;
 
 use crate::access::Action;
 use crate::shamir_db::{FunctionSource, ShamirDb};
-use shamir_engine::function::TierMode;
+use shamir_engine::function::{CreateFunctionOptions, TierMode};
 use shamir_types::access::{Actor, ResourceMeta, ResourcePath};
+use shamir_wasm_test_compiler::{compile_rust_source, TestCompileError};
 
 const SHAMIR_SOURCE: &str = "@entry scalar five() -> i64 { return 5; }";
 
@@ -157,13 +158,13 @@ async fn non_owner_actor_denied_execute_after_owner_only_mode() {
 }
 
 // ============================================================================
-// 4. End-to-end: create_function_with_opts_as(FunctionSource::Source(..))
-//    is denied BEFORE compilation under a 0o700-hardened WasmCompiler for a
-//    non-owner actor, and succeeds once the compiler is opened to others.
+// 4. End-to-end: FunctionSource::Shamir compilation is denied BEFORE the
+//    in-process compile under a 0o700-hardened WasmCompiler for a non-owner
+//    actor, and succeeds once the compiler is opened to others.
 // ============================================================================
 
 #[tokio::test]
-async fn create_function_from_source_denied_under_hardened_wasm_compiler() {
+async fn create_function_from_shamir_source_denied_under_hardened_wasm_compiler() {
     let shamir = ShamirDb::init_memory().await.unwrap();
     let owner = Actor::User(1);
     let actor = Actor::User(999);
@@ -181,7 +182,12 @@ async fn create_function_from_source_denied_under_hardened_wasm_compiler() {
         .unwrap();
 
     let err = shamir
-        .create_function_from_source_as("double_denied", DOUBLE_SOURCE, false, actor)
+        .create_function_with_opts_as(
+            "double_denied",
+            FunctionSource::Shamir(SHAMIR_SOURCE),
+            CreateFunctionOptions::default(),
+            actor,
+        )
         .await
         .unwrap_err();
 
@@ -198,7 +204,7 @@ async fn create_function_from_source_denied_under_hardened_wasm_compiler() {
 }
 
 #[tokio::test]
-async fn create_function_from_source_succeeds_under_an_opened_wasm_compiler() {
+async fn create_function_from_shamir_source_succeeds_under_an_opened_wasm_compiler() {
     let shamir = ShamirDb::init_memory().await.unwrap();
     let actor = Actor::User(999);
     shamir
@@ -206,23 +212,16 @@ async fn create_function_from_source_succeeds_under_an_opened_wasm_compiler() {
         .await
         .unwrap();
 
-    let result = shamir
-        .create_function_from_source_as("double_allowed", DOUBLE_SOURCE, false, actor)
-        .await;
-
-    match result {
-        Ok(()) => {}
-        Err(e) => {
-            let msg = e.to_string();
-            assert!(
-                msg.contains("toolchain"),
-                "expected either success or a toolchain-unavailable skip, got: {msg}"
-            );
-            eprintln!(
-                "SKIP create_function_from_source_succeeds_under_an_opened_wasm_compiler: {msg}"
-            );
-        }
-    }
+    // The shamir source compiles in-process — no external toolchain needed.
+    shamir
+        .create_function_with_opts_as(
+            "double_allowed",
+            FunctionSource::Shamir(SHAMIR_SOURCE),
+            CreateFunctionOptions::default(),
+            actor,
+        )
+        .await
+        .expect("an opened compiler admits the shamir source");
 }
 
 // ============================================================================
@@ -254,9 +253,9 @@ async fn create_function_from_wasm_does_not_require_wasm_compiler_permission() {
     // sequence would fail at `WasmFunction::from_binary` validation, not at
     // the permission gate. Use a real precompiled wasm instead so the call
     // can succeed end-to-end without a toolchain dependency.
-    let wasm = match shamir_engine::function::compile_rust_source(DOUBLE_SOURCE) {
+    let wasm = match compile_rust_source(DOUBLE_SOURCE) {
         Ok(w) => w,
-        Err(shamir_engine::function::FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!(
@@ -299,20 +298,26 @@ async fn create_validator_9d8c5f97_source_denied_under_hardened_wasm_compiler() 
         .await
         .unwrap();
 
+    // Legacy Rust source is refused outright — no permission gate, no cargo.
     let err = shamir
-        .create_validator_from_source_as("val_denied", DOUBLE_SOURCE, false, actor)
+        .create_validator_from_source_as("val_denied", DOUBLE_SOURCE, false, actor.clone())
         .await
         .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("Rust source is not supported"), "got: {msg}");
+    assert!(!msg.contains("toolchain"), "got: {msg}");
 
+    // The shamir validator path still routes through the WasmCompiler
+    // EXECUTE gate before its in-process compile.
+    let err = shamir
+        .create_validator_from_shamir_source_as("val_shamir", SHAMIR_SOURCE, false, actor)
+        .await
+        .unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("access denied") && msg.contains("EXECUTE"),
         "expected a permission-denial error (access denied / EXECUTE) BEFORE \
          compilation was attempted, got: {msg}"
-    );
-    assert!(
-        !msg.contains("toolchain"),
-        "expected the permission gate to fire before any toolchain check, got: {msg}"
     );
 }
 

@@ -27,13 +27,15 @@ import {
   DB_RESPONSE_COUNT,
   DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_FIELDS,
 } from '../generated/ids.gen.js';
-import { SLICE_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
+import { SLICE_ENUMS, SLICE_NEWTYPES, SLICE_SPARSE_ENUMS, SLICE_STRUCTS } from '../generated/nested.gen.js';
 
 /** The part of the snapshot the generator reads. */
 interface SnapshotVariant {
   readonly name: string;
   readonly wire: string;
   readonly shape: string;
+  // Optional: only the sparse family carries per-variant explicit ids.
+  readonly id?: number;
   readonly fields?: readonly {
     readonly wire: string;
     readonly type: string;
@@ -686,11 +688,30 @@ describe('wire dictionary id tables drift', () => {
 });
 
 describe('nested slice tables drift', () => {
-  it('SLICE_ENUMS holds exactly the ALL-UNIT plain enums of the slice, with wire names in declaration order', () => {
+  /** The all-unit slice enums whose snapshot variants carry EXPLICIT ids
+   * (round fk-fault: the `SPARSE_ENUM_IDS` seeded family, today exactly
+   * `WireFaultCode`). Never emitted into `SLICE_ENUMS` by declaration order. */
+  function sparseEnumNames(): ReadonlySet<string> {
+    const sparse = new Set<string>();
+    for (const name of Object.keys(snapshot.types)) {
+      const entry = snapshot.types[name]!;
+      if (!SLICE.has(name) || entry.kind !== 'enum') continue;
+      const variants = entry.variants ?? [];
+      if (!(variants.length > 0 && variants.every((variant) => variant.shape === 'unit'))) continue;
+      if (variants.length > 0 && variants.every((variant) => typeof variant.id === 'number')) {
+        sparse.add(name);
+      }
+    }
+    return sparse;
+  }
+
+  it('SLICE_ENUMS holds exactly the ALL-UNIT plain enums of the slice (explicit-id sparse enums excluded), with wire names in declaration order', () => {
+    const sparse = sparseEnumNames();
     const expected: Record<string, readonly string[]> = {};
     for (const name of Object.keys(snapshot.types)) {
       const entry = snapshot.types[name]!;
       if (!SLICE.has(name) || entry.kind !== 'enum') continue;
+      if (sparse.has(name)) continue; // round fk-fault: the explicit-id family joins SLICE_SPARSE_ENUMS instead
       const variants = entry.variants ?? [];
       // The ALL-UNIT enums of the slice only: the mixed unit/struct enums are external enums in
       // `SLICE_EXT_ENUMS` (below); the generator must not emit them here (root/nested.ts checks
@@ -699,6 +720,47 @@ describe('nested slice tables drift', () => {
       expected[name] = variants.map((variant) => variant.wire);
     }
     expect({ ...SLICE_ENUMS }).toEqual(expected);
+  });
+
+  it('SLICE_SPARSE_ENUMS holds exactly the explicit-id all-unit slice enums, as exact [wire, id] pairs in id order', () => {
+    const expected: Record<string, readonly (readonly [string, number])[]> = {};
+    for (const name of sparseEnumNames()) {
+      const variants = snapshot.types[name]!.variants ?? [];
+      const pairs = variants.map((variant) => {
+        const id = variant.id;
+        if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 0) throw new Error(`${name}.${variant.wire} id`);
+        return [variant.wire, id] as const;
+      });
+      // Independently pinned: strictly increasing (hence unique), and exactly the Rust discriminants (holes 22/51-53, the fixed 113).
+      pairs.forEach(([, id], index) => {
+        if (index > 0) expect(id, `${name} id order at ${id}`).toBeGreaterThan(pairs[index - 1]![1]);
+      });
+      expected[name] = pairs;
+    }
+    expect(Object.keys(SLICE_SPARSE_ENUMS)).toEqual(Object.keys(expected));
+    expect({ ...SLICE_SPARSE_ENUMS }).toEqual(expected);
+  });
+
+  it('the sparse family excludes the retired ids and pins their boundary pairs plus the renamed tail id', () => {
+    const pairs = (SLICE_SPARSE_ENUMS['WireFaultCode'] ?? []) as unknown as readonly (readonly [string, number])[];
+    expect(pairs.length).toBeGreaterThan(0);
+    // Round fk-fault: the retired ids (22 and 51-53) are EXCLUDED from the
+    // pair table; pin the five boundary pairs around those holes plus the
+    // renamed tail (fixed id 113), not the full 110-pair list.
+    expect(
+      pairs
+        .filter(([wire]) => ['Cancelled', 'CallInTxNotSupported', 'BackupUnavailable', 'ReplicationDestinationBound', 'TableRenameInProgress'].includes(wire))
+        .map(([wire, id]) => [id, wire]),
+    ).toEqual([
+      [21, 'Cancelled'],
+      [23, 'CallInTxNotSupported'],
+      [50, 'BackupUnavailable'],
+      [54, 'ReplicationDestinationBound'],
+      [113, 'TableRenameInProgress'],
+    ]);
+    for (const retired of [22, 51, 52, 53]) {
+      expect(pairs.some(([, id]) => id === retired), `retired ${retired} excluded`).toBe(false);
+    }
   });
 
   it('SLICE_NEWTYPES holds exactly the transparent newtypes of the slice, over their inner terminal tag', () => {
@@ -807,7 +869,8 @@ describe('nested slice tables drift', () => {
       if (entry.kind === 'enum' && (entry.variants ?? []).length > 0 && (entry.variants ?? []).every((variant) => variant.shape === 'unit')) {
         // Round SW6a: PushKind/SubscriptionDataOp have no standalone serde impl (the hand-written subscription adapters project their ids).
         const impl = ['PushKind', 'SubscriptionDataOp', 'OrderDirection', 'NullsOrder', 'WireFaultCode', 'ReactiveEventField', 'TransactionStatus', 'UpdateReturnMode', 'AggFunc'].includes(name) ? 'hand_written' : 'derived';
-        expect(entry.verdict, name).toBe('indexed'); expect(entry.impl, name).toBe(impl); expect(Object.hasOwn(SLICE_ENUMS, name), name).toBe(true);
+        expect(entry.verdict, name).toBe('indexed'); expect(entry.impl, name).toBe(impl); // Round fk-fault: the seeded sparse family rides the SPARSE pair table, not the dense SLICE_ENUMS grid.
+        expect(Object.hasOwn(name === 'WireFaultCode' ? SLICE_SPARSE_ENUMS : SLICE_ENUMS, name), name).toBe(true);
         enums += 1; continue;
       }
       if (

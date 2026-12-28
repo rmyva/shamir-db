@@ -242,14 +242,17 @@ describe('grammar round: the three double-option states stay distinguishable', (
     expect(patch).toEqual({
       max_bytes: null,
       max_entries: null,
-      flush_interval_ms: null,
-      flush_batch_size: null,
     });
     // The canonical re-encode restores member id 1 and equals the existing
     // ALTER_MINIMAL golden (8300a17401a46d61696e0280).
     const writer = new WireWriter();
     writeSliceValue(writer, 'AlterBufferConfigOp', decoded, DEPTH);
     expect(hexOf(writer.finish())).toBe('8300a17401a46d61696e0280');
+  });
+
+  it.each([3, 4])('refuses reserved BufferConfigPatch member %i', (id) => {
+    const reader = new StrictReader(Uint8Array.of(0x81, id, 0));
+    expect(() => readSliceValue(reader, 'BufferConfigPatch', DEPTH)).toThrow(/unknown member/i);
   });
 
   it('the oracle-pinned reject classes hold through the slice codec', () => {

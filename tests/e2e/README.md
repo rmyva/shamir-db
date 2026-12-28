@@ -1,6 +1,6 @@
 # tests/e2e
 
-End-to-end test for the Node.js client binding (`shamir-client`,
+End-to-end test for the Node.js client binding (`@shamir/client-node`,
 crate at `crates/client/shamir-client-node/`). Drives a real `shamir-server`
 subprocess through the full TLS 1.3 + SCRAM-Argon2id + Batch wire
 flow.
@@ -41,10 +41,10 @@ npm run build       # builds @shamir/client's dist/ + shamir-server release + .n
    --dts index.d.ts` produces
    `crates/client/shamir-client-node/native/shamir-client.<triple>.node`
 
-`shamir-client` (the napi binding) and `@shamir/client` (a pure-TypeScript
-package, no native code) are both published locally via `file:`
+`@shamir/client-node` (the napi binding) and `@shamir/client` (a pure-TypeScript
+package, no native code) are both installed locally via `file:`
 references in `package.json`, so `tests/e2e`'s own `npm install` symlinks
-both directly — but only `shamir-client`'s native binary and
+both directly — but only `@shamir/client-node`'s native binary and
 `@shamir/client`'s `dist/` need a build step first; the `file:` symlink
 alone isn't enough for either.
 

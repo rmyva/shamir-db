@@ -34,8 +34,8 @@ bench-sefer       = ["dep:sefer-alloc"]
 bench-sefer-tuned = ["dep:sefer-alloc"]
 
 [dependencies]
-# StreamExt for the migration finalisation scan (admin_migration.rs); already in the
-# lockfile as a dependency of other workspace crates, no new version.
+# StreamExt for the system-store catalogue scan (system_store/catalogue/ops.rs);
+# already in the lockfile as a dependency of other workspace crates, no new version.
 futures = "0.3"
 # Foundation crates re-exported under `shamir_db::*` so callers stay
 # stable. The split is purely organisational; nothing about the public
@@ -77,7 +77,7 @@ bytes       = "1"
 # Paused time in tests.
 tokio       = { version = "1.49.0", features = ["full", "test-util"] }
 tempfile    = "3.10.1"
-serial_test = "3.3.1"
+shamir-wasm-test-compiler = { path = "../../devtools/shamir-wasm-test-compiler" }
 # F-68 (#895) cluster D / task #124: test-only diagnostic-instrumentation
 # visibility. `log = "0.4"` (already a direct dependency above) is the
 # macro facade every `log::debug!`/`log::warn!` call site in shamir-engine

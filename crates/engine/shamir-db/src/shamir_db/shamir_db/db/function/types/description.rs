@@ -9,6 +9,10 @@ pub struct FunctionDescription {
     pub name: String,
     /// Server-derived language tag: `"wasm"`, `"rust"` or `"native"`.
     pub lang: String,
+    /// Version of the `shamir` language the stored source was compiled
+    /// with; `None` for rows written before the version was recorded and
+    /// for non-shamir artifacts.
+    pub lang_version: Option<u32>,
     /// Origin string claimed by the module, if any.
     pub origin_claim: Option<String>,
     /// ABI version declared by the module, if known.

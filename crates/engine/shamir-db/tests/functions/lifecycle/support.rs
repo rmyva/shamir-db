@@ -2,13 +2,14 @@
 
 use crate::wait_released::wait_released;
 use shamir_db::query::batch::{BatchRequest, BatchResponse};
+use shamir_db::shamir_db::FunctionSource;
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
-use shamir_engine::function::Params;
+use shamir_engine::function::{CreateFunctionOptions, Params};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_storage::error::DbError;
 use shamir_types::types::value::QueryValue;
+use shamir_wasm_test_compiler::{compile_rust_source, TestCompileError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Identity-echo WAT matching the slice-2 ABI.
@@ -67,20 +68,50 @@ pub async fn double(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 }
 "#;
 
-/// Helper: compile + register a source function, skipping on toolchain
-/// unavailable.
-pub(crate) async fn compile_or_skip(db: &ShamirDb, name: &str, source: &str) -> bool {
-    match db.create_function_from_source(name, source, false).await {
-        Ok(()) => true,
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
+/// Compile a Rust fixture to wasm; `None` when this machine has no toolchain
+/// and the run does not require one.
+pub(crate) async fn fixture_wasm_or_skip(name: &str, source: &str) -> Option<Vec<u8>> {
+    let src = source.to_string();
+    let compiled = tokio::task::spawn_blocking(move || compile_rust_source(&src))
+        .await
+        .expect("fixture compile task panicked");
+    match compiled {
+        Ok(bytes) => Some(bytes),
+        Err(TestCompileError::ToolchainUnavailable(msg))
+            if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP {name} — toolchain unavailable: {msg}");
-            false
+            None
         }
-        Err(e) => panic!("compile {name} failed: {e}"),
+        Err(e) => panic!("compile fixture {name} failed: {e}"),
     }
+}
+
+/// Helper: compile a Rust fixture to wasm with the test compiler (blocking,
+/// shells out to cargo for up to 120 s — run off the async runtime) and
+/// register it as a wasm function with `opts`, skipping on toolchain
+/// unavailable. Returns `true` when the function was registered, `false`
+/// when the test should SKIP.
+pub(crate) async fn compile_fixture_with_opts(
+    db: &ShamirDb,
+    name: &str,
+    source: &str,
+    opts: CreateFunctionOptions,
+) -> bool {
+    let Some(bytes) = fixture_wasm_or_skip(name, source).await else {
+        return false;
+    };
+    db.create_function_with_opts(name, FunctionSource::Wasm(&bytes), opts)
+        .await
+        .unwrap_or_else(|e| panic!("register fixture {name} failed: {e}"));
+    true
+}
+
+/// Helper: compile + register a source function, skipping on toolchain
+/// unavailable. Production no longer compiles Rust source, so this compiles
+/// in-test via the fixture compiler and uploads the wasm artifact.
+pub(crate) async fn compile_or_skip(db: &ShamirDb, name: &str, source: &str) -> bool {
+    compile_fixture_with_opts(db, name, source, CreateFunctionOptions::default()).await
 }
 
 /// Helper: set up an in-memory ShamirDb with database "testdb", repo "main",

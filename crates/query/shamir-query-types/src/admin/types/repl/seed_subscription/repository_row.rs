@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 
 /// Recorded or observed upstream identity: declaration indexes 0/1 on the
 /// numeric wire (wire contract: identity keys 0=lineage_id, 1=history_epoch).
+/// An unknown member is skipped (success replies gain optional members
+/// within one query-version major; a duplicate member id is refused).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SeedLineageIdentity {
     pub lineage_id: [u8; 16],
     pub history_epoch: u64,
@@ -25,9 +26,10 @@ pub enum SeedInstallationState {
 /// wire; absent facts are PRESENT NIL (`Option::None` serializes as `c0`),
 /// and the declaration order below IS the numeric member order (0..22).
 /// Positions and epochs are u64-EXACT: the typed form writes an exact
-/// msgpack uint64, never through `QueryValue`.
+/// msgpack uint64, never through `QueryValue`. An unknown member is skipped
+/// (success replies gain optional members within one query-version major;
+/// a duplicate member id is refused).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SeedRepositoryLiveStatus {
     pub db: String,
     pub repo: String,

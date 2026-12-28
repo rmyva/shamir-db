@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { BATCH_RESPONSE_ADAPTER } from '../../impl/c4l/batch-response.js';
 import { getAdapter } from '../../registry.js';
 import { WireStrictError } from '../../../primitives/errors.js';
-import { StrictReader } from '../../../primitives/reader.js';
+import { MAX_SKIP_DEPTH, StrictReader } from '../../../primitives/reader.js';
 import { WireWriter } from '../../../primitives/writer.js';
 import { SLICE_CODEC } from '../../../root/nested.js';
 import { decodeDbResponse, encodeDbResponse, type DbResponseValue } from '../../../root/response.js';
@@ -168,6 +168,47 @@ describe('BatchResponse adapter (round C4l)', () => {
     // decodes when the required members follow.
     const withUnknown = '8500070180029007c00405';
     expect(() => decode(withUnknown)).not.toThrow();
+  });
+
+  it('skips an unknown member at the TOTAL 256-container ledger via full decodeDbResponse', () => {
+    // Lane #2618 depth repair: the unknown-member skip of a SUCCESS reply is
+    // bounded by the TOTAL physical ledger — every enclosing container
+    // counts, exactly like the Rust raw cursor's shared depth ledger — and
+    // is independent of the generated slice graph budget (6). Full root
+    // regression with the golden header shape `{3: {0: payload}}`: the
+    // unknown member 7 is a one-entry MAP carrying the nested arrays, so
+    // the frame holds FOUR open maps (root variant map, wrapper map, payload
+    // map, unknown-member map) and the arrays get 252 containers; 252 decodes
+    // (256 total), 253 refuses (257 total) with the `decode` class. Red on
+    // the old code: the skip rode the slice budget and refused past SIX.
+    const deepArrays = (depth: number): string => '91'.repeat(depth) + 'c0';
+    const batchFrame = (containers: number): Uint8Array => bytesOf(
+      '810381' + '00' + // {3: {0: payload}} — the exact BATCH_ROOT_FRAME header
+      '84' + '0007' + '0290' + '0405' + // members 0 (id), 2, 4 of the golden
+      '078100' + deepArrays(containers), // unknown member 7 = {0: arrays}
+    );
+    // The decoded named form and types match the holes-only golden exactly
+    // (id a safe number, execution_time_us narrowed to number, absent
+    // members at their defaults, tombstone key `{}`).
+    expect(decodeDbResponse(batchFrame(7))).toEqual({
+      kind: 'batch',
+      response: {
+        id: 7, results: {}, execution_plan: [],
+        edge_provenance: {}, execution_time_us: 5, transaction: null, interner_delta: {},
+      },
+    });
+    expect(decodeDbResponse(batchFrame(MAX_SKIP_DEPTH - 4))).toEqual({
+      kind: 'batch',
+      response: {
+        id: 7, results: {}, execution_plan: [],
+        edge_provenance: {}, execution_time_us: 5, transaction: null, interner_delta: {},
+      },
+    });
+    expect(() => decodeDbResponse(batchFrame(MAX_SKIP_DEPTH - 3))).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    // The encoder is untouched: the golden root frame still decodes.
+    expect(() => decodeDbResponse(bytesOf(BATCH_ROOT_FRAME))).not.toThrow();
   });
 
   it('rejects writer-side named-form violations with TypeError', () => {

@@ -80,7 +80,6 @@ fn repeatable_op(op: &BatchOp) -> bool {
                 | BatchOp::GetTableSchema(_)
                 | BatchOp::GetBufferConfig(_)
                 | BatchOp::ListValidators(_)
-                | BatchOp::MigrationStatus(_)
                 | BatchOp::ChangesSince(_)
                 | BatchOp::ListActivity(_)
                 | BatchOp::ListShapeStats(_)
@@ -260,9 +259,7 @@ pub enum ClientAction {
     CheckAvailability,
     InspectOrWaitJob,
     RefreshOrBackoff,
-    RestartMigration,
     RefreshState,
-    RetryAfterCatchUp,
     ResolveBinding,
     QuarantineRecovery,
     FinishPendingCreation,
@@ -293,9 +290,7 @@ impl ClientAction {
             Self::CheckAvailability => "check_availability",
             Self::InspectOrWaitJob => "inspect_or_wait_job",
             Self::RefreshOrBackoff => "refresh_or_backoff",
-            Self::RestartMigration => "restart_migration",
             Self::RefreshState => "refresh_state",
-            Self::RetryAfterCatchUp => "retry_after_catch_up",
             Self::ResolveBinding => "resolve_binding",
             Self::QuarantineRecovery => "quarantine_recovery",
             Self::FinishPendingCreation => "finish_pending_creation",
@@ -340,7 +335,6 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
         | WireFaultCode::WalOutcomeUnknown
         | WireFaultCode::CommitAdmissionRefused
         | WireFaultCode::Cancelled
-        | WireFaultCode::MigrationFrozen
         | WireFaultCode::CallInTxNotSupported
         | WireFaultCode::UnboundParam
         | WireFaultCode::TxExpired
@@ -374,9 +368,9 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
             (false, Some(ClientAction::InspectOrWaitJob))
         }
         WireFaultCode::OnlineExportScopeUnavailable => (true, Some(ClientAction::RefreshOrBackoff)),
-        WireFaultCode::MigrationRestartRequired => (false, Some(ClientAction::RestartMigration)),
-        WireFaultCode::MigrationStateChanged => (false, Some(ClientAction::RefreshState)),
-        WireFaultCode::MigrationResidualLag => (true, Some(ClientAction::RetryAfterCatchUp)),
+        // The table is frozen while a rename rebuilds it; the retry succeeds
+        // once the rename completes.
+        WireFaultCode::TableRenameInProgress => (true, Some(ClientAction::WaitForTransition)),
         WireFaultCode::ReplicationDestinationBound => (false, Some(ClientAction::ResolveBinding)),
         WireFaultCode::ReplicationDestinationQuarantined => {
             (false, Some(ClientAction::QuarantineRecovery))
@@ -530,9 +524,7 @@ impl ClientError {
         action.filter(|action| {
             !(matches!(
                 action,
-                ClientAction::RetryWithBackoff
-                    | ClientAction::RetryAfterCatchUp
-                    | ClientAction::RefreshOrBackoff
+                ClientAction::RetryWithBackoff | ClientAction::RefreshOrBackoff
             ) && matches!(
                 self,
                 Self::Db {

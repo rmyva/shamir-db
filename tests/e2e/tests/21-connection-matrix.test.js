@@ -13,7 +13,7 @@
 const dgram = require('dgram');
 const process = require('process');
 const { Query, filter, write } = require('@shamir/client');
-const shamirClient = require('shamir-client');
+const shamirClient = require('@shamir/client-node');
 const { ShamirClient, ConnectTimeoutError, ServerIdentityChangedError, ConnectionClosedError } = shamirClient;
 const { startMatrixServer } = require('../helpers/matrix-server');
 

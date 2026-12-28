@@ -15,9 +15,10 @@ fn default_repo() -> String {
 /// this struct into the storage struct on its way in.
 ///
 /// `max_bytes`, `max_entries` and `ttl_ms` size and age the read cache of the
-/// records and of the table's service store. No write is delayed, so the
-/// `flush_*` members act on nothing and the server refuses a value other than
-/// the default (500 ms, 256). A table whose repository has no buffer refuses
+/// records and of the table's service store; the config controls nothing
+/// else. The former `flush_*` members were removed because no write is ever
+/// delayed (wire numbers 3 and 4 are retired in the wire dictionary). A table
+/// whose repository has no buffer refuses
 /// every change (`buffer_config_no_effect`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,8 +27,6 @@ pub struct BufferConfigDto {
     pub max_entries: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_ms: Option<u64>,
-    pub flush_interval_ms: u64,
-    pub flush_batch_size: usize,
 }
 
 /// Partial-update payload for `alter_buffer_config`.
@@ -37,6 +36,10 @@ pub struct BufferConfigDto {
 ///   * key missing → no change,
 ///   * key present and `null` → clear TTL,
 ///   * key present and a number → set TTL to that many ms.
+///
+/// The former `flush_*` members were removed because no write is ever
+/// delayed (their wire numbers 3 and 4 are retired; a request carrying them
+/// is refused as an unknown member).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BufferConfigPatch {
@@ -50,10 +53,6 @@ pub struct BufferConfigPatch {
         deserialize_with = "deserialize_double_option"
     )]
     pub ttl_ms: Option<Option<u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flush_interval_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub flush_batch_size: Option<usize>,
 }
 
 /// Custom deserializer that distinguishes "absent" from "null".

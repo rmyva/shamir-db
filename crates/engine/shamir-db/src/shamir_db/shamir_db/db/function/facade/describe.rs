@@ -62,6 +62,7 @@ impl ShamirDb {
             return Ok(FunctionDescription {
                 name: name.to_string(),
                 lang: "native".to_string(),
+                lang_version: None,
                 origin_claim: None,
                 abi_version: None,
                 hash: None,
@@ -85,6 +86,11 @@ impl ShamirDb {
         Ok(FunctionDescription {
             name: name.to_string(),
             lang: row["lang"].as_str().unwrap_or("wasm").to_string(),
+            // Rows compiled before the language version was recorded have no
+            // field; reading them stays possible and reports `None`.
+            lang_version: row["lang_version"]
+                .as_i64()
+                .and_then(|v| u32::try_from(v).ok()),
             origin_claim: row["origin"].as_str().map(str::to_string),
             abi_version: row["abi"].as_i64().and_then(|a| u32::try_from(a).ok()),
             hash,

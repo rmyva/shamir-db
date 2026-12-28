@@ -7,8 +7,8 @@ use crate::admin::{
     CancelExportOp, CreateDbOp, CreatePublicationOp, CreateReplicationProfileOp,
     CreateSubscriptionOp, DescribeTableOp, DropPublicationOp, DropReplicationProfileOp,
     DropSubscriptionOp, ExportStatusOp, GetBufferConfigOp, ListActivityReq, ListOp,
-    ListPublicationsOp, ListSubscriptionsOp, MigrationStatusOp, ReplDirection, ReplMode, ReplScope,
-    ReplStream, ReplicationStatusOp, StartBackupOp, StartExportOp, SubAction,
+    ListPublicationsOp, ListSubscriptionsOp, ReplDirection, ReplMode, ReplScope, ReplStream,
+    ReplicationStatusOp, StartBackupOp, StartExportOp, SubAction,
 };
 use crate::auth::{CreateUserOp, SecretString};
 use crate::batch::{BatchLimits, BatchOp, BatchRequest, ForEachOp, QueryEntry, SubBatchOp};
@@ -342,14 +342,7 @@ fn is_write_read_only_admin_introspection_is_false() {
     }));
     assert!(matches!(get_buf, BatchOp::GetBufferConfig(_)));
     assert!(!get_buf.is_write());
-
-    let mig_status = typed_roundtrip(BatchOp::MigrationStatus(MigrationStatusOp {
-        migration_status: "m1".to_string(),
-    }));
-    assert!(matches!(mig_status, BatchOp::MigrationStatus(_)));
-    assert!(!mig_status.is_write());
 }
-
 #[test]
 fn is_write_subbatch_with_only_reads_is_false() {
     let inner_read = typed_read(TableRef::new("users"));
@@ -906,10 +899,6 @@ fn activity_name_vocabulary_is_pinned() {
     for wire in [typed_update(), typed_set(), typed_delete()] {
         assert_eq!(typed_roundtrip(wire).activity_name(), "write");
     }
-    let migrate = typed_roundtrip(BatchOp::MigrationStatus(MigrationStatusOp {
-        migration_status: String::new(),
-    }));
-    assert_eq!(migrate.activity_name(), "admin:migration_status");
     let backup = typed_roundtrip(BatchOp::BackupStatus(BackupStatusOp {
         backup_status: true,
     }));

@@ -44,12 +44,13 @@ fn scope() -> Rc<dyn crate::dict::FieldResolver> {
 #[test]
 fn create_function_from_source_wire() {
     let op = ddl::create_function("my_fn")
-        .source("pub fn main() {}")
+        .source("shamir", "pub fn main() {}")
         .build()
         .unwrap();
     let f = expect_variant!(roundtrip(&op), CreateFunction);
     assert_eq!(f.create_function, "my_fn");
     assert_eq!(f.source.as_deref(), Some("pub fn main() {}"));
+    assert_eq!(f.lang.as_deref(), Some("shamir"));
     assert_eq!(f.wasm, None);
     assert!(!f.replace);
     assert!(op.is_admin());
@@ -96,12 +97,13 @@ fn rename_function_wire() {
 #[test]
 fn create_validator_from_source_wire() {
     let op = ddl::create_validator("v_age")
-        .source("pub fn validate() {}")
+        .source("shamir", "pub fn validate() {}")
         .build()
         .unwrap();
     let v = expect_variant!(roundtrip(&op), CreateValidator);
     assert_eq!(v.create_validator, "v_age");
     assert_eq!(v.source.as_deref(), Some("pub fn validate() {}"));
+    assert_eq!(v.lang.as_deref(), Some("shamir"));
     assert_eq!(v.wasm, None);
     assert!(!v.replace);
     assert!(op.is_admin());
@@ -296,14 +298,14 @@ fn check_function_from_wasm_produces_op() {
 #[test]
 fn check_function_from_source_produces_op() {
     let op = ddl::check_function()
-        .source("pub fn main() {}")
+        .source("shamir", "pub fn main() {}")
         .build()
         .unwrap();
     assert_eq!(
         op,
         BatchOp::CheckFunction(CheckFunctionOp {
             check_function: CheckFunctionSpec {
-                lang: None,
+                lang: Some("shamir".to_string()),
                 wasm: None,
                 source: Some("pub fn main() {}".to_string()),
                 optimize: None,
@@ -317,7 +319,7 @@ fn check_function_from_source_produces_op() {
 fn check_function_rejects_both_wasm_and_source() {
     let err = ddl::check_function()
         .wasm("AQIDBA==")
-        .source("pub fn main() {}")
+        .source("shamir", "pub fn main() {}")
         .build()
         .unwrap_err();
     assert_eq!(err, BuilderError::ConflictingFunctionPayload);
@@ -327,6 +329,25 @@ fn check_function_rejects_both_wasm_and_source() {
 fn check_function_rejects_missing_payload() {
     let err = ddl::check_function().build().unwrap_err();
     assert_eq!(err, BuilderError::ConflictingFunctionPayload);
+}
+
+#[test]
+fn create_function_rejects_wasm_lang_without_wasm() {
+    let err = ddl::create_function("my_fn")
+        .lang("wasm")
+        .build()
+        .unwrap_err();
+    assert_eq!(err, BuilderError::InvalidFunctionLang);
+}
+
+#[test]
+fn check_function_rejects_wasm_lang_without_wasm() {
+    let err = ddl::check_function()
+        .source("shamir", "pub fn main() {}")
+        .lang("wasm")
+        .build()
+        .unwrap_err();
+    assert_eq!(err, BuilderError::InvalidFunctionLang);
 }
 
 #[test]

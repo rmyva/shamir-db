@@ -59,7 +59,7 @@ impl ShamirDb {
                 .map_err(|e| DbError::Function(e.to_string()))
             }
             other => {
-                let (bytes, _, _, _, _) =
+                let (bytes, _, _, _, _, _) =
                     on_heap(|| self.materialize_function_source(other, &actor, optimize)).await?;
                 on_heap(|| {
                     check_module(

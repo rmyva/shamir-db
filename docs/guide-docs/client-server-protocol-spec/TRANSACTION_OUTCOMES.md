@@ -16,7 +16,7 @@ The response variant alone is not proof of success: inspect `status`, then
 | `tx_id` | Repository transaction identifier. |
 | `status` | `"committed"`, `"aborted"`, or `"indeterminate"`. |
 | `reason` | Abort diagnostic; omitted when absent and for indeterminate outcomes (`error: "wal_outcome_unknown"`). Usually this is legacy plan-error debug text, not a stable code; `"skip_aborted"` is the literal plan-level exception. Commit-time classification labels may also appear in `reason`; use `abort_code` as the authoritative stable abort code when present. |
-| `abort_code` | **Additive, optional** stable code for an abort when available, including `skip_aborted` and commit classifications such as `tx_conflict`, `unique_violation`, `version_conflict`, `table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, and `cancelled`. Omitted when the abort has no stable code, and for committed/indeterminate outcomes. |
+| `abort_code` | **Additive, optional** stable code for an abort when available, including `skip_aborted` and commit classifications such as `tx_conflict`, `unique_violation`, `version_conflict`, `table_rename_in_progress`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, and `cancelled`. Omitted when the abort has no stable code, and for committed/indeterminate outcomes. |
 | `error` | **Additive, optional** published-commit error; omitted when absent. Does not change `status` or set `reason`. |
 | `snapshot_version` | Read snapshot version; present for committed outcomes. |
 | `commit_version` | Published version for committed outcomes; the ATTEMPTED version (no success claim) for indeterminate outcomes; absent for aborted outcomes. |
@@ -521,7 +521,7 @@ Commit errors are mapped to transaction metadata, not necessarily to a top-level
 | `abort_code: "version_conflict"` | Commit-time CAS mismatch; also used by staging-time CAS errors. Re-read and refresh the expected version before retrying; do not blindly resend the stale expectation. |
 | `abort_code: "unique_violation"` | Unique constraint failure. Not retryable without changing input/state. |
 | `abort_code: "skip_aborted"` | A `QueryEntry` with `abort_on_skip: true` was skipped in a single-call transactional batch; the whole batch was aborted. Not retryable without changing the input. |
-| `abort_code: "table_migrating"` | Source table is frozen for migration, or a table the transaction wrote was dropped, re-created or renamed after the writes were staged; nothing was applied. Wait for any migration to finish, resolve the active table and submit a new transaction. |
+| `abort_code: "table_rename_in_progress"` | A table is frozen for rename, or a table the transaction wrote was dropped, re-created or renamed after the writes were staged; nothing was applied. If a rename is underway, wait for it to finish, then resolve the active table and submit a new transaction. |
 | `schema_migration_in_progress` / `schema_migration_in_doubt` (60 / 61) | An application-schema migration holds the database: writes, DDL and stored-procedure calls are refused before any effect. `_in_progress` is retryable after the runner finishes; `_in_doubt` needs migration recovery first. Every schema-migration refusal has its own code (60–69, [operations guide](../guide/07-operations.md)). |
 | `status: "indeterminate"` + `error: "wal_outcome_unknown"` | WAL outcome unknown AFTER the frame was queued; carries the ATTEMPTED `commit_version` (no success claim). Reopen and reconcile by reading first; never blind-retry and never treat as rolled back. Implicit single ops fail with the stable `wal_requires_reopen` code carrying the attempted commit_version as a typed field of the batch error. An admission refusal BEFORE admission is `status: "aborted"` with `reason: "wal_requires_reopen"`. |
 | `abort_code: "wal_retention_exceeded"` | Retained sealed WAL exceeded `durability.wal_retention_max_bytes` under `on_wal_retention_exceeded: refuse_writes`. Retryable: transient admission refusal; clears once the drainer truncates, then a retried commit succeeds. |
@@ -529,11 +529,7 @@ Commit errors are mapped to transaction metadata, not necessarily to a top-level
 | `reason` beginning `tx expired: elapsed ` | Engine commit lifetime check failed; diagnostic includes elapsed/max durations, **not** the literal code `tx_expired`. Begin a new transaction. |
 | `error: "wal_durability"` with committed status | Published writes; **not retryable**, no rollback. |
 
-Migration freeze can also surface `table_migrating` as a structured query error
-on a direct write. Preparation raises the freeze bit, drains writers, then
-fences the write lock; transactional commit checks the bit too
-(`crates/engine/shamir-engine-table/src/table_manager.rs::begin_migration_freeze`,
-`crates/engine/shamir-engine-tx/src/preparation/pre_commit`).
+A direct write can also return `table_rename_in_progress` while a table is frozen for rename.
 
 ## Read-only visibility reconciliation (protocol v5)
 

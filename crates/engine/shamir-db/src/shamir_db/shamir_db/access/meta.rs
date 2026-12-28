@@ -1,4 +1,12 @@
 use std::borrow::Cow;
+use std::sync::Arc;
+
+#[cfg(test)]
+use std::future::poll_fn;
+#[cfg(test)]
+use std::future::Future;
+#[cfg(test)]
+use std::task::Poll;
 
 use shamir_engine::function::Security;
 use shamir_types::types::value::QueryValue;
@@ -30,6 +38,78 @@ pub(super) fn checked_meta(record: &QueryValue, kind: &str) -> DbResult<Resource
 }
 
 impl ShamirDb {
+    /// The ownership gate (task #2630): creators `.read()` it around an
+    /// owner-stamping save; `drop user` `.write()`s it across the
+    /// owned-objects check and the port drop. Contention model: rare
+    /// admin/DDL operations, never a per-record hot path.
+    pub(in crate::shamir_db) fn ownership_gate(&self) -> &Arc<tokio::sync::RwLock<()>> {
+        &self.ownership_gate
+    }
+
+    /// The per-instance ownership-gate test probe (cfg(test) only). A test
+    /// arms it by installing its `Notify` before racing the gate; when
+    /// armed, `add_table_as_locked` notifies it the moment the gate's SHARED
+    /// acquisition actually suspends behind the EXCLUSIVE holder. Unused
+    /// instances cost nothing.
+    #[cfg(test)]
+    pub(in crate::shamir_db) fn ownership_gate_probe(
+        &self,
+    ) -> &Arc<std::sync::OnceLock<Arc<tokio::sync::Notify>>> {
+        &self.ownership_gate_probe
+    }
+
+    /// Acquire the ownership gate SHARED via the real acquisition future, and
+    /// when the per-instance test probe is armed, notify it the FIRST time
+    /// the acquisition suspends (`Poll::Pending` — i.e. the create is
+    /// genuinely queued behind the gate's EXCLUSIVE holder). Deterministic
+    /// test seam for task #2630: cfg(test) only, per-instance probe,
+    /// identical poll result.
+    #[cfg(test)]
+    pub(in crate::shamir_db) async fn read_ownership_gate_notifying(
+        &self,
+    ) -> tokio::sync::RwLockReadGuard<'_, ()> {
+        let read_fut = self.ownership_gate.read();
+        tokio::pin!(read_fut);
+        poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+            Poll::Pending => {
+                if let Some(probe) = self.ownership_gate_probe.get() {
+                    probe.notify_one();
+                }
+                Poll::Pending
+            }
+            ready @ Poll::Ready(_) => ready,
+        })
+        .await
+    }
+
+    /// Task #2630 — owner-liveness re-validation performed under the SHARED
+    /// ownership gate just before an owner-stamping catalogue save: with a
+    /// resolver installed, an `Actor::User` or `Actor::Admin` owner must
+    /// still resolve, or the create is refused instead of committing a row
+    /// owned by a principal a concurrent `drop user` is removing. Admin
+    /// owners are validated like User owners because `Actor::to_owner_id`
+    /// persists `Admin(id)` and `User(id)` identically
+    /// (`shamir-types/src/entries/access/identity.rs`) — the drop's owner
+    /// scan cannot tell them apart, so a stale Admin id would orphan exactly
+    /// like a stale User id. `Actor::System` bypass; with NO resolver
+    /// installed the check is a no-op — the documented permissive fallback
+    /// for embedded/no-directory deployments (§1),
+    /// where `drop user` itself is `not_supported`.
+    pub(in crate::shamir_db) async fn ensure_owner_alive(&self, actor: &Actor) -> DbResult<()> {
+        let (Actor::Admin(p64) | Actor::User(p64)) = actor else {
+            return Ok(());
+        };
+        let Some(resolver) = self.principal_resolver() else {
+            return Ok(());
+        };
+        if resolver.resolve(*p64).is_none() {
+            return Err(DbError::Validation(format!(
+                "owner '{p64}' no longer exists"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn set_table_resource_meta_locked(
         &self,
         db: &str,

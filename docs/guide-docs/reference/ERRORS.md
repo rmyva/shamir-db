@@ -31,7 +31,6 @@ The table is checked against the code by a test of `shamir-query-types`.
 | 19 | `wal_retention_exceeded` | WAL retention limit exceeded | yes |  |
 | 20 | `commit_admission_refused` | Commit admission refused |  |  |
 | 21 | `cancelled` | Cancelled |  |  |
-| 22 | `table_migrating` | Table is migrating |  |  |
 | 23 | `call_in_tx_not_supported` | Call inside a transaction is not supported |  |  |
 | 24 | `unbound_param` | Unbound parameter |  |  |
 | 25 | `tx_expired` | Transaction expired |  |  |
@@ -60,9 +59,6 @@ The table is checked against the code by a test of `shamir-query-types`.
 | 48 | `online_export_scope_unavailable` | Online export scope unavailable | yes | `refresh_or_backoff` |
 | 49 | `backup_already_running` | Backup already running |  | `inspect_or_wait_job` |
 | 50 | `backup_unavailable` | Backup unavailable |  | `check_availability` |
-| 51 | `migration_restart_required` | Migration restart required |  | `restart_migration` |
-| 52 | `migration_state_changed` | Migration state changed |  | `refresh_state` |
-| 53 | `migration_residual_lag` | Migration residual lag | yes | `retry_after_catch_up` |
 | 54 | `replication_destination_bound` | Replication destination bound |  | `resolve_binding` |
 | 55 | `replication_destination_quarantined` | Replication destination quarantined |  | `quarantine_recovery` |
 | 56 | `pending_creation_barrier` | Subscription creation pending |  | `finish_pending_creation` |
@@ -122,3 +118,4 @@ The table is checked against the code by a test of `shamir-query-types`.
 | 110 | `transaction_aborted` | Transaction aborted |  | `refresh_state` |
 | 111 | `tx_rollback_only` | Roll back the transaction and start again |  | `rollback_and_restart` |
 | 112 | `as_of_below_history_floor` | As-of point is older than the kept history |  | `correct_or_refresh_selection` |
+| 113 | `table_rename_in_progress` | A table is frozen while it is renamed | yes | `wait_for_transition` |

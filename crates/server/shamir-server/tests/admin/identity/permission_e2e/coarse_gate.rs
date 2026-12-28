@@ -440,9 +440,9 @@ async fn coarse_gate_access_tree_and_list_semantics() {
 /// (f) Every OTHER non-exempted `is_admin()` op remains superuser-only:
 /// `CreateDb`, `Chmod`, `CreateUser` (representative DML/DDL sample) plus
 /// explicitly the ops the REJECTED `is_write()`-based relaxation would
-/// have silently exempted (`GetBufferConfig`, `MigrationStatus`,
-/// `ChangesSince`, `ListValidators`, `ListPublications`,
-/// `ListSubscriptions`, `ReplicationStatus`). `InternerDump` is exempt: the
+/// have silently exempted (`GetBufferConfig`, `ChangesSince`,
+/// `ListValidators`, `ListPublications`, `ListSubscriptions`,
+/// `ReplicationStatus`). `InternerDump` is exempt: the
 /// engine checks `Read` on the repo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn coarse_gate_non_exempted_ops_stay_superuser_only() {
@@ -562,7 +562,6 @@ async fn coarse_gate_non_exempted_ops_stay_superuser_only() {
             "GetBufferConfig",
             get_buffer_config_only_req(db_name, table_name),
         ),
-        ("MigrationStatus", migration_status_only_req(db_name)),
         ("ChangesSince", changes_since_only_req(db_name)),
         (
             "ListValidators",

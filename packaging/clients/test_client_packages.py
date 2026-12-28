@@ -17,7 +17,8 @@ SPEC.loader.exec_module(packages)
 
 RUST_MANIFEST = "tag=pr-7\nrevision=abc123\n"
 TS_PACKAGE_JSON = b'{"name": "@shamir/client", "version": "0.1.0-alpha.1"}\n'
-NODE_PACKAGE_JSON = b'{"name": "shamir-client", "version": "0.1.0"}\n'
+NODE_PACKAGE_JSON = b'{"name": "@shamir/client-node", "version": "0.1.0"}\n'
+OLD_NODE_PACKAGE_JSON = b'{"name": "shamir-client", "version": "0.1.0"}\n'
 NODE_LOADER = b"module.exports = require('./shamir-client.node');\n"
 LIB_RS = b"pub fn placeholder() {}\n"
 
@@ -132,6 +133,39 @@ class ClientPackageTests(unittest.TestCase):
         packages.record(file, "pr-7", "abc123")
         with self.assertRaises(packages.PackageError):
             packages.verify("ts", file, "pr-7", "abc123")
+
+    def test_verify_rejects_a_node_tarball_carrying_the_old_package_name(self) -> None:
+        file = self.build("shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz", [
+            ("package/package.json", OLD_NODE_PACKAGE_JSON),
+            ("package/js/wrapper.js", b"module.exports = require('./native/index.js');\n"),
+            ("package/js/wrapper.d.ts", b"export declare class ShamirClient {}\n"),
+            ("package/native/index.js", NODE_LOADER),
+            ("package/native/shamir-client.win32-x64-msvc.node", b"\x00binary binding\x00"),
+        ])
+        with self.assertRaisesRegex(packages.PackageError, "@shamir/client-node"):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
+
+    def test_verify_rejects_a_node_tarball_with_unreadable_package_json(self) -> None:
+        file = self.build("shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz", [
+            ("package/package.json", b"not json at all\n"),
+            ("package/js/wrapper.js", b"module.exports = require('./native/index.js');\n"),
+            ("package/js/wrapper.d.ts", b"export declare class ShamirClient {}\n"),
+            ("package/native/index.js", NODE_LOADER),
+            ("package/native/shamir-client.win32-x64-msvc.node", b"\x00binary binding\x00"),
+        ])
+        with self.assertRaisesRegex(packages.PackageError, "package.json"):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
+
+    def test_verify_rejects_a_node_tarball_whose_package_json_is_not_an_object(self) -> None:
+        file = self.build("shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz", [
+            ("package/package.json", b"[1, 2]\n"),
+            ("package/js/wrapper.js", b"module.exports = require('./native/index.js');\n"),
+            ("package/js/wrapper.d.ts", b"export declare class ShamirClient {}\n"),
+            ("package/native/index.js", NODE_LOADER),
+            ("package/native/shamir-client.win32-x64-msvc.node", b"\x00binary binding\x00"),
+        ])
+        with self.assertRaisesRegex(packages.PackageError, "package.json"):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
 
     def test_verify_rejects_a_node_tarball_without_a_prebuilt_module(self) -> None:
         root = pathlib.Path(tempfile.mkdtemp())

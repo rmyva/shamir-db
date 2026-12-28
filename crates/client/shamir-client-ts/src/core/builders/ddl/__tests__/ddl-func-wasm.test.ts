@@ -13,7 +13,7 @@ describe('ddl.createFunction — lang/optimize', () => {
     expect(op).not.toHaveProperty('optimize');
   });
 
-  it.each(['wasm', 'rust', 'shamir'] as const)('threads lang %s', (lang) => {
+  it.each(['shamir'] as const)('threads lang %s for source', (lang) => {
     const op = ddl.createFunction('f', { source: 'src', lang });
     expect(op).toEqual({
       create_function: 'f',
@@ -59,10 +59,20 @@ describe('ddl.checkFunction', () => {
     });
   });
 
-  it('source only', () => {
-    expect(ddl.checkFunction({ source: 'src' })).toEqual({
+  it('source only — lang required', () => {
+    expect(ddl.checkFunction({ source: 'src', lang: 'shamir' })).toEqual({
       check_function: {
+        lang: 'shamir',
         source: 'src',
+      },
+    });
+  });
+
+  it('wasm with explicit lang wasm', () => {
+    expect(ddl.checkFunction({ wasm: 'AAEC', lang: 'wasm' })).toEqual({
+      check_function: {
+        lang: 'wasm',
+        wasm: 'AAEC',
       },
     });
   });
@@ -95,6 +105,87 @@ describe('ddl.checkFunction', () => {
     expect(() => ddl.checkFunction({ wasm: 'AAEC', source: 'src' })).toThrow(
       TypeError,
     );
+  });
+
+  it('throws TypeError when source has no lang or lang rust', () => {
+    expect(() =>
+      ddl.checkFunction({ source: 'src' } as never),
+    ).toThrow(/lang is required when source is set.*'shamir'/);
+    expect(() =>
+      ddl.checkFunction({ source: 'src', lang: 'rust' }),
+    ).toThrow(/lang 'rust' is not accepted for source.*cargo build --target wasm32-unknown-unknown/);
+    expect(() =>
+      ddl.checkFunction({ source: 'src', lang: 'wasm' }),
+    ).toThrow(/'shamir'/);
+  });
+
+  it('throws TypeError when wasm has lang rust or shamir', () => {
+    expect(() =>
+      ddl.checkFunction({ wasm: 'AAEC', lang: 'rust' }),
+    ).toThrow(/lang 'rust' is not accepted for wasm.*cargo build --target wasm32-unknown-unknown/);
+    expect(() =>
+      ddl.checkFunction({ wasm: 'AAEC', lang: 'shamir' }),
+    ).toThrow(/'wasm'/);
+  });
+});
+
+/**
+ * Builder-level lang requirement (lane 2657): `source` requires explicit
+ * `lang: 'shamir'`; `lang: 'rust'` is refused with wasm-build guidance.
+ * Raw-op canonical fixtures are unchanged (canonical defaults intact).
+ */
+describe('builder-level lang requirement (source ⇒ shamir)', () => {
+  it('createFunction requires lang shamir for source', () => {
+    expect(() =>
+      ddl.createFunction('f', { source: 'src' } as never),
+    ).toThrow(TypeError);
+    expect(() =>
+      ddl.createFunction('f', { source: 'src' } as never),
+    ).toThrow(/lang is required when source is set.*'shamir'/);
+    expect(() =>
+      ddl.createFunction('f', { source: 'src', lang: 'rust' }),
+    ).toThrow(/lang 'rust' is not accepted for source.*cargo build --target wasm32-unknown-unknown --release/);
+    const op = ddl.createFunction('f', { source: 'src', lang: 'shamir' });
+    expect(op.lang).toBe('shamir');
+  });
+
+  it('createFunction keeps wasm lang optional', () => {
+    expect(ddl.createFunction('f', { wasm: 'AAEC' })).not.toHaveProperty('lang');
+    expect(ddl.createFunction('f', { wasm: 'AAEC', lang: 'wasm' }).lang).toBe('wasm');
+    expect(() =>
+      ddl.createFunction('f', { wasm: 'AAEC', lang: 'rust' }),
+    ).toThrow(TypeError);
+    expect(() =>
+      ddl.createFunction('f', { wasm: 'AAEC', lang: 'shamir' }),
+    ).toThrow(TypeError);
+  });
+
+  it('createValidator requires lang shamir for source', () => {
+    expect(() =>
+      ddl.createValidator('v', { source: 'src' } as never),
+    ).toThrow(/lang is required when source is set.*'shamir'/);
+    expect(() =>
+      ddl.createValidator('v', { source: 'src', lang: 'rust' }),
+    ).toThrow(/lang 'rust' is not accepted for source.*cargo build --target wasm32-unknown-unknown --release/);
+    expect(ddl.createValidator('v', { source: 'src', lang: 'shamir' }).lang).toBe('shamir');
+  });
+
+  it('createValidator keeps wasm lang optional', () => {
+    expect(ddl.createValidator('v', { wasm: 'AAEC' })).not.toHaveProperty('lang');
+    expect(() =>
+      ddl.createValidator('v', { wasm: 'AAEC', lang: 'rust' }),
+    ).toThrow(TypeError);
+  });
+
+  it('checkFunction rejects lang before HMAC-shaped work (TypeError type)', () => {
+    for (const bad of [
+      () => ddl.checkFunction({ source: 'src' } as never),
+      () => ddl.checkFunction({ source: 'src', lang: 'rust' }),
+      () => ddl.createFunction('f', { source: 'src' } as never),
+      () => ddl.createValidator('v', { source: 'src' } as never),
+    ]) {
+      expect(bad).toThrow(TypeError);
+    }
   });
 });
 

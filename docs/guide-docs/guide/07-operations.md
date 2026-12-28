@@ -322,7 +322,7 @@ listeners: [
 | Клиент | Вызов | Что он сообщает после успеха |
 |---|---|---|
 | Rust `shamir-client` | `client.change_password(old, new, ActiveKeysChoice::KeepActive \| RevokeAll)` | клиент закрыт; дальнейшие вызовы — `ConnectionClosed(CloseCause::PasswordChanged)` |
-| Node `shamir-client` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
+| Node `@shamir/client-node` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
 | TypeScript `@shamir/client` | `client.changePassword(old, new, 'keep_active' \| 'revoke_all')` | дальнейшие вызовы — `PasswordChangedError` |
 | Административная оболочка | `password change --active-keys keep_active\|revoke_all` | `sessions_ended: true`; следующая команда — `primary_login_required` |
 
@@ -645,17 +645,7 @@ separator ≤ **1024 bytes** (не символов), default separator `,`;
 `crates/engine/shamir-engine-query/src/query/filter/evaluation/runtime/core/eval_context.rs`,
 `crates/engine/shamir-engine/src/query/batch/runner/query_runner`.
 
-### Migration source freeze и исход commit
-
-При подготовке миграции source table замораживается для data writes:
-raise freeze bit → drain writers → write-lock fence. Freeze guard живёт до
-завершения/отмены миграции; отмена подготовки снимает bit. Это не удержание
-DDL admission на весь срок: DDL остаётся разрешённым. Direct writes и commit
-транзакции, попавшие на freeze, получают `table_migrating`; не делайте busy
-retry, дождитесь завершения/отмены и заново разрешите активную таблицу
-(`crates/engine/shamir-engine-table/src/table_manager.rs::begin_migration_freeze`,
-`table_manager_crud.rs`, `crates/engine/shamir-engine-tx/src/preparation/pre_commit`,
-`crates/engine/shamir-db/src/shamir_db/execute/admin_db/admin_migration.rs`).
+### Исход commit
 
 `wal_requires_reopen` требует reopen/reconciliation, новые commits отказаны.
 Попытка commit с неизвестным исходом WAL (frame уже поставлен в очередь)
@@ -690,7 +680,7 @@ WAL is not proof that writes are absent and is reported as
 `reason` as its own code
 (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`),
 and commit-time classifications also populate `abort_code` now — `tx_conflict`,
-`unique_violation`, `version_conflict`, `table_migrating`,
+`unique_violation`, `version_conflict`, `table_rename_in_progress`,
 `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`,
 `cancelled`
 (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
@@ -1214,7 +1204,7 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime, bound_addrs, ready
 | `shamir_query_duration_seconds_bucket{db,repo,op,le}` | gauge, кумулятивный bucket | `op=read\|write\|batch\|tx\|function`, плюс `db,repo,le` | Длительности операций, секунды | обычно 1 мс–1 с | Проверить p95 и тип операции |
 | `shamir_query_duration_seconds_count{db,repo,op}` | counter | `db,repo,op` | Число операций | соразмерно запросам | Сверить поток запросов |
 | `shamir_query_duration_seconds_sum{db,repo,op}` | gauge | `db,repo,op` | Сумма длительностей, секунды | пропорционально count | Проверить среднее/p95 |
-| `shamir_query_errors_total{db,repo,code}` | counter | `db,repo`; `code=write_committed_visibility_pending\|visibility_future_version\|visibility_wait_invalid\|as_of_visibility_timeout\|repo_requires_reopen\|as_of_future_version\|as_of_below_history_floor\|as_of_reopen_required\|table_migrating\|version_conflict\|tx_conflict\|index_drain_in_progress\|resync_required\|subscription_catalogue_invalid\|replication_destination_bound\|replication_destination_quarantined\|interner_quota_exceeded\|timeout\|unique_violation\|result_too_large\|other` | Ошибки запросов из закрытого словаря code | около 0 | Разбить по code и проверить логи |
+| `shamir_query_errors_total{db,repo,code}` | counter | `db,repo`; `code=write_committed_visibility_pending\|visibility_future_version\|visibility_wait_invalid\|as_of_visibility_timeout\|repo_requires_reopen\|as_of_future_version\|as_of_below_history_floor\|as_of_reopen_required\|table_rename_in_progress\|version_conflict\|tx_conflict\|index_drain_in_progress\|resync_required\|subscription_catalogue_invalid\|replication_destination_bound\|replication_destination_quarantined\|interner_quota_exceeded\|timeout\|unique_violation\|result_too_large\|other` | Ошибки запросов из закрытого словаря code | около 0 | Разбить по code и проверить логи |
 | `shamir_query_rows_viewed_total{db,repo}` | counter | `db,repo` | Просмотренные движком строки | соответствует сканированию | Сопоставить с returned и запросами |
 | `shamir_query_rows_returned_total{db,repo}` | counter | `db,repo` | Возвращённые строки | соответствует страницам | Сверить с клиентскими запросами |
 | `shamir_shapes_tracked{db,repo}` | gauge | `db,repo` | Отслеживаемые формы, максимум 256 | ниже 256 | Рост — разнообразие форм запросов |
@@ -1459,7 +1449,7 @@ backlog на truncate, проверить фоновую очистку сегм
    истечение permit-бюджета или сбой часов дают `server_busy` до KDF. Это
    описывает отказ самого gate и НЕ гарантирует, что он сохранится через
    внешний `Call` stored function. Не повторяйте смешанный батч по этому коду.
-2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
+2. Стабильный код отказавшей операции в строгом транзакционном батче читается из `transaction.abort_code`, а не из `transaction.reason`: у отклонённого `CreateUser` там будет `server_busy` (`crates/engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`). `reason` парсингу не подлежит, но и не всегда является debug-текстом: `skip_aborted` — единственный план-аборт, который записывается в `reason` собственным кодом (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`), а commit-time классификации теперь тоже заполняют `abort_code` — `tx_conflict`, `unique_violation`, `version_conflict`, `table_rename_in_progress`, `wal_retention_exceeded`, `commit_admission_refused`, `wal_requires_reopen`, `cancelled` (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`). Поля `abort_code` может не быть вовсе — когда у аборта нет стабильного слова (`Storage` без собственного `code`, `Expired`; `crates/query/shamir-query-types/src/ops/batch/req/transaction_info.rs`), — поэтому полагаться на код в каждом аборте нельзя. Внутри `for_each` первая неуспешная итерация останавливает цикл. Уже независимо закоммиченный префикс сохраняется; повтор всего внешнего `ForEach` не эквивалентен повтору только упавшей итерации и может дублировать префикс. `indeterminate` у тела останавливает цикл с `wal_requires_reopen` (итерация могла закоммититься — сначала reconcile, не слепой повтор; `crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`, вызов в `crates/engine/shamir-engine/src/query/batch/runner/query_runner/arms/read.rs`). TS SDK помечает `tx_conflict` как retryable для новой транзакции, но автоматически запрос не повторяет.
 3. Внешний `Call` хранимой функции несёт стабильный код отказа, который классифицировал шлюз БД на вызове `db_execute` или другого `db_*` (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). Код пишет только сервер (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), поэтому гость не может его подделать: текст guest-trap, лишь упоминающий кодовое слово, кодом не становится. Если шлюз отказ не классифицировал, стабильного кода у `Call` нет, и судить о причине по тексту ошибки нельзя. Вложенный хранимый вызов (функция вызывает функцию), внутри которого транзакционный `db_execute` абортится, кода наружу не передаёт: абортированный `BatchResponse` — это успех на шлюзе (данные, которые разбирает гость), а транзакционная проверка гостя поднимает общий abort без кода (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`; `crates/wasm/shamir-lang/src/back/emit/support/db/tx.rs`), тогда как код наружного `Call` берётся только из ускользнувшего отказа шлюза (`crates/engine/shamir-db/src/shamir_db/execute/core/function_invoker.rs`). `DbGatewayError::code()` классифицирует только `not_found` и `access_denied`, поэтому отказ на ЧТЕНИЕ таблицы по ACL даёт наружному `Call` вообще без стабильного кода (не `unknown_table`): `unknown_table` намеренно не имеет ветки и попадает в общий `ExecutionSource` (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`), а сам `code()` возвращает код лишь для этих двух классов (`crates/wasm/shamir-wasm-host/src/gateway/db_gateway.rs`).
 4. Фиксированный серверный конверт отказа доходит до клиента со своим кодом при любом клиентском `limits.max_result_size`, но таких случаев четыре: `cancelled`, типизированный `unknown_table` (текст `table is unavailable`), типизированный `server_busy` с пустым алиасом (отказ Argon2-gate прямого `CreateUser`) и типизированный `WalOutcomeUnknown` (текст `WAL outcome indeterminate` с указанием `commit_version`). Их байты резервируются заранее (`FIXED_ERROR_ALLOWANCE`), предел для них — серверный `max_result_size_bytes`. Любой ДРУГОЙ ответ, включая ошибки с контекстными полями (`resync_required`, `read_only_replica`, `permission_denied`, `AsOfVisibilityTimeout`), выше клиентского лимита заменяется на `result_too_large`. Типизированный отказ `server_busy` с пустым алиасом теперь проходит через вложенные оболочки `Batch`/`ForEach` неизменным (`crates/engine/shamir-engine/src/query/batch/runner/query_runner/helpers.rs`) и доходит до клиента своим фиксированным конвертом `server_busy` при любом клиентском лимите, если конверт укладывается в серверный `max_result_size_bytes` (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`). Код говорит только о занятости: отказ после уже опубликованных эффектов того же батча (ранние итерации, предыдущие операции дочернего батча) приходит тем же конвертом, поэтому смешанный батч по нему не повторяют. При включённом счётчике результата предел меньше оболочки контейнера `ForEach` отклоняется как `result_too_large` ещё до первой итерации. В множество фиксированных отказов входит и типизированный `WalOutcomeUnknown` — bounded server-owned текст с указанием попытанного `commit_version`, код `wal_requires_reopen` сохраняется при любом клиентском лимите (`crates/server/shamir-server/src/engine/db_handler/repo_admin/execute.rs`).
 
@@ -2902,9 +2892,8 @@ replication-конфигурация (`profiles`/`publications`/`subscriptions`)
 поэтому будущий экспортёр с явной типизацией не потребует изменений импорта.
 
 **Конфигурация буфера.** Сохранённая конфигурация буфера таблицы переносится
-целиком: `ttl_ms`, `max_bytes`, `max_entries`, `flush_interval_ms`,
-`flush_batch_size`; у таблицы без неё на цели конфигурации тоже нет. Содержимое
-буфера пересоздаётся при импорте. `ttl_ms` — настройка буфера, а не срок жизни
+с полями `ttl_ms`, `max_bytes` и `max_entries`; у таблицы без неё на цели
+конфигурации тоже нет. Содержимое буфера пересоздаётся при импорте. `ttl_ms` — настройка буфера, а не срок жизни
 записи: per-record expiry в системе нет, сроки не переводятся и записи как
 «истёкшие» не отбрасываются. Поле `buffer_settings` появляется в дампе, только
 когда одного `ttl_ms` недостаточно; дамп без него читают и прежние версии.
@@ -3142,10 +3131,9 @@ const described = await app2.run(ddl.describeRepo('archive'));
 
 Онлайн-задание создаёт согласованный снимок работающей базы в том же
 переносимом формате, что и `logical-export`. Сервер включает запуск только
-в обычном режиме **ReadWrite**, с настроенным приватным `security.export_root`
-и отключённым `enable_experimental_migration_api` (экспериментальные миграции
-хранилища). Когда онлайн-запуск недоступен, используйте офлайн-команду
-с эксклюзивным владением каталогом данных.
+в обычном режиме **ReadWrite**, с настроенным приватным `security.export_root`.
+Когда онлайн-запуск недоступен, используйте офлайн-команду с эксклюзивным
+владением каталогом данных.
 
 **Конфигурация: `security.export_root`.** Сервер проверяет и открывает
 настроенный корень при загрузке.
@@ -3171,9 +3159,8 @@ owner-private каталогу артефактов:
 `online_export_not_configured` (конфигурация клиенту не раскрывается; по
 проводу это код `unsupported_operation`).
 При настроенном корне корректный `StartExport` от SCRAM-суперпользователя
-возвращает `online_export_unavailable` в режиме только для чтения, при
-включённых экспериментальных миграциях хранилища или если транспорт не
-позволяет привязать отмену к времени жизни соединения. Если запуск отключён
+возвращает `online_export_unavailable` в режиме только для чтения или если
+транспорт не позволяет привязать отмену к времени жизни соединения. Если запуск отключён
 на сервере при настроенном корне, `ExportStatus` и `CancelExport` не находят
 видимого задания (`online_export_not_found`).
 
@@ -3812,7 +3799,8 @@ The server's stable codes (`schema_migration_in_progress`, `_in_doubt`,
 `_durability_unavailable`, `_postcondition_failed`, `_identity_mismatch`,
 `_operation_deferred`; wire codes 60–69, see the table below) map one-to-one
 onto typed variants. No server prose travels: the message is rendered by the
-client from the code. `table_migrating` (22) is the table freeze only.
+client from the code. `table_rename_in_progress` (113) is a separate
+table-level refusal, not an application-schema migration code.
 
 `resolve_unknown_apply` checks the attempted id / ordinal / canonical
 checksum against the **whole verified reported `applied` list**, not only
@@ -4545,7 +4533,7 @@ shamir-server shell --profile prod --secret-prompt -- function create price --fi
 shamir-server shell --profile prod --secret-prompt -- validator bind guard main invoices --on insert,update --yes
 ```
 
-Кроме `db`, все команды действуют в базе профиля. `db drop` и `repo drop` без `--cascade` сервер отклоняет, пока внутри есть хранилища или таблицы; у `table drop` `--cascade` вместе с таблицей убирает привязки валидаторов, схему и индексы, а внешний ключ другой таблицы блокирует удаление в любом случае. Документ схемы — `{"rules": [{"path": "email", "type": "string", "required": true}], "expected_version": 1}`; `schema add` читает одно правило; `table create --file` — `{"schema": [правила], "retention": {"max_count": 10}}`; правила из `create_table` действуют с самого создания: таблица появляется вместе с ними или не появляется вовсе. Проверки те же, что у `schema set`; у новой таблицы нет индексов, поэтому `unique` и `foreign_key` на саму себя отклоняются — добавьте их после индекса. Для `foreign_key` на другую таблицу нужны владение ею и индекс по полю. Таблицу с правилами, как и после `schema set`, нельзя переименовать, и `logical-export` её не выгружает; таблицу, на которую ссылается `foreign_key`, нельзя ни переименовать, ни удалить. Ключи правила: `path`, `type`, `required`, `nullable`, `unsigned`, `unique`, `auto_now`, `auto_now_add`, `min`, `max`, `len`, `min_len`, `max_len`, `array_of`, `format`, `scalar`, `one_of`, `default`, `foreign_key` (`table`, `field`, `on_delete`, `on_update`), `compare` (`other`, `op`). `table buffer-set` читает `max_bytes`, `max_entries`, `ttl_ms`, `flush_interval_ms`, `flush_batch_size`, `buffer-alter` — любое их подмножество (действуют только на репозиторий с буфером, `flush_*` — только значения по умолчанию, [Этаж 3](./03-storage.md)); `repo alter --file` и `repo create --durability-file` — переопределение долговечности.
+Кроме `db`, все команды действуют в базе профиля. `db drop` и `repo drop` без `--cascade` сервер отклоняет, пока внутри есть хранилища или таблицы; у `table drop` `--cascade` вместе с таблицей убирает привязки валидаторов, схему и индексы, а внешний ключ другой таблицы блокирует удаление в любом случае. Документ схемы — `{"rules": [{"path": "email", "type": "string", "required": true}], "expected_version": 1}`; `schema add` читает одно правило; `table create --file` — `{"schema": [правила], "retention": {"max_count": 10}}`; правила из `create_table` действуют с самого создания: таблица появляется вместе с ними или не появляется вовсе. Проверки те же, что у `schema set`; у новой таблицы нет индексов, поэтому `unique` и `foreign_key` на саму себя отклоняются — добавьте их после индекса. Для `foreign_key` на другую таблицу нужны владение ею и индекс по полю. Таблицу с правилами, как и после `schema set`, нельзя переименовать, и `logical-export` её не выгружает; таблицу, на которую ссылается `foreign_key`, нельзя ни переименовать, ни удалить. Ключи правила: `path`, `type`, `required`, `nullable`, `unsigned`, `unique`, `auto_now`, `auto_now_add`, `min`, `max`, `len`, `min_len`, `max_len`, `array_of`, `format`, `scalar`, `one_of`, `default`, `foreign_key` (`table`, `field`, `on_delete`, `on_update`), `compare` (`other`, `op`). `table buffer-set` читает `max_bytes`, `max_entries`, `ttl_ms`, `buffer-alter` — любое их подмножество (действуют только на репозиторий с буфером, [Этаж 3](./03-storage.md)); `repo alter --file` и `repo create --durability-file` — переопределение долговечности.
 
 Модуль функции или валидатора берётся из `--file`; `function check` и `validator check` проверяют его без сохранения; `--replace` заменяет существующий. `function export` пишет модуль в `--out` и исходник в `--source-out` только в новые файлы (`output_file_refused`). Экспорта валидатора сервер не предлагает.
 
@@ -4555,7 +4543,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 
 ### 18. Эксплуатация и репликация
 
-`activity transactions` и `activity cursors` показывают открытые транзакции и курсоры, `activity cancel-tx HANDLE` и `activity cancel-cursor ID` их отменяют. `shapes list REPO` и `shapes reset REPO` — статистика форм запросов. `holds list REPO` и `holds cancel REPO ID` — удержания журнала для первой загрузки реплик (superuser; отмена пишется в аудит, [Этаж 9](./09-seed-recovery.md) §3.2). `ddl status REPO TABLE OP_ID` — состояние DDL-операции по `op_id` из ответа. `engine-migration start REPO TABLE --to-repo REPO --to-engine ENGINE`, затем `status`, `commit` или `rollback` по идентификатору; сервер отвечает отказом (`unsupported`, выход 6), пока миграция движка не включена в его конфигурации (`security.enable_experimental_migration_api`).
+`activity transactions` и `activity cursors` показывают открытые транзакции и курсоры, `activity cancel-tx HANDLE` и `activity cancel-cursor ID` их отменяют. `shapes list REPO` и `shapes reset REPO` — статистика форм запросов. `holds list REPO` и `holds cancel REPO ID` — удержания журнала для первой загрузки реплик (superuser; отмена пишется в аудит, [Этаж 9](./09-seed-recovery.md) §3.2). `ddl status REPO TABLE OP_ID` — состояние DDL-операции по `op_id` из ответа.
 
 Репликация: `replication publications`, `status`, `hello --node-id ID`, `pull DB REPO FROM`; `profile-create NAME --file profile.json` (`{"streams": [{"db": "billing", "repo": "main", "direction": …, "mode": …}]}`), `publication-create NAME --scope DB[/REPO[/TABLE]]`, `subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused]`, `subscription-pause`/`resume`/`set-profile`, и соответствующие `drop`.
 
@@ -4686,7 +4674,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | `cancelled` (целевой запрос был отменён другим оператором — не путать с успешным ответом отмены `data.outcome: cancelled`) | `cancelled` | 5 |
 | `session_expired`, `session_invalidated` | `primary_login_required` | 3 |
 | `rate_limited` | `rate_limited` | 5 |
-| `not_supported`, `unsupported_operation` (в том числе ненастроенный экспорт, `online_export_unsupported` и выключенная миграция движка: по проводу они приходят этим кодом) | `unsupported` | **6** |
+| `not_supported`, `unsupported_operation` (в том числе ненастроенный экспорт и `online_export_unsupported`: по проводу они приходят этим кодом) | `unsupported` | **6** |
 | `backup_already_running`, `backup_invalid_destination`, `backup_unavailable`, `backup_io_error`, `online_backup_follower_read_only`, `schema_migration_follower_read_only`, `online_export_already_running` → `online_export_already_running`, `online_export_unavailable`, `online_export_not_found` | те же | 5 |
 | `schema_migration_in_progress`, `_in_doubt`, `_checksum_mismatch`, `_gap`, `_predecessor_mismatch`, `_durability_unavailable`, `_postcondition_failed`, `_identity_mismatch`, `_operation_deferred` | те же | 5 |
 | `online_export_invalid_scope`, `online_export_invalid_form`, `internal_error` | `server_error` (сопоставлены явно) | 5 |

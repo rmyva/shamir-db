@@ -1,7 +1,7 @@
 /**
  * DDL schema & lifecycle builders — database/table/repo create, drop and
- * rename, table schema rules, introspection and online migrations. Split
- * out of the former monolithic `builders/ddl.ts`.
+ * rename, table schema rules and introspection. Split out of the former
+ * monolithic `builders/ddl.ts`.
  */
 
 import type {
@@ -21,9 +21,6 @@ import type {
   RenameTableOp,
   RenameRepoOp,
   RenameDbOp,
-  StartMigrationOp,
-  CommitMigrationOp,
-  RollbackMigrationOp,
 } from '../../types/schema/ddl.js';
 import { assertSafeVersion } from '../write/write.js';
 import { canonicalBatchOp } from '../../protocol/hmac.js';
@@ -160,54 +157,6 @@ export function renameDb(from: string, to: string): RenameDbOp {
   return op;
 }
 
-
-/** Start an online table migration (HMAC-gated). */
-export function startMigration(
-  signer: HmacSigner,
-  dbInUse: string,
-  srcRepo: string,
-  table: string,
-  dstRepo: string,
-  dstEngine: string,
-  opts?: { dst_path?: string },
-): StartMigrationOp {
-  const canonical = canonicalBatchOp(dbInUse, { start_migration: table, repo: srcRepo, dst_repo: dstRepo, dst_engine: dstEngine, dst_path: opts?.dst_path });
-  const op: StartMigrationOp = {
-    start_migration: table,
-    repo: srcRepo,
-    dst_repo: dstRepo,
-    dst_engine: dstEngine,
-    hmac: signer.hmacTagHex(canonical),
-  };
-  if (opts?.dst_path !== undefined) op.dst_path = opts.dst_path;
-  return op;
-}
-
-/** Commit a running migration (HMAC-gated). */
-export function commitMigration(
-  signer: HmacSigner,
-  dbInUse: string,
-  migrationId: string,
-): CommitMigrationOp {
-  const canonical = canonicalBatchOp(dbInUse, { commit_migration: migrationId });
-  return {
-    commit_migration: migrationId,
-    hmac: signer.hmacTagHex(canonical),
-  };
-}
-
-/** Rollback a running migration (HMAC-gated). */
-export function rollbackMigration(
-  signer: HmacSigner,
-  dbInUse: string,
-  migrationId: string,
-): RollbackMigrationOp {
-  const canonical = canonicalBatchOp(dbInUse, { rollback_migration: migrationId });
-  return {
-    rollback_migration: migrationId,
-    hmac: signer.hmacTagHex(canonical),
-  };
-}
 
 // ── Schema DDL ops ─────────────────────────────────────────────────
 

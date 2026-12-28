@@ -182,9 +182,7 @@ fn shell_changes_storage_settings() {
         "buffer.json",
         r#"{
             "max_bytes": 1048576,
-            "max_entries": 1000,
-            "flush_interval_ms": 500,
-            "flush_batch_size": 256
+            "max_entries": 1000
         }"#,
     );
     // An in_memory repository has no buffer to configure.

@@ -33,7 +33,7 @@
 
 'use strict';
 
-const { ShamirClient } = require('shamir-client');
+const { ShamirClient } = require('@shamir/client-node');
 const { ddl, admin, write, replication } = require('@shamir/client');
 const { encodeReplRequest, decodeReplResponse } = require('@shamir/client/numeric');
 const hmac = require('../helpers/hmac');

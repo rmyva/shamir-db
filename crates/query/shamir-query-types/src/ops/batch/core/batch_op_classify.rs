@@ -60,10 +60,6 @@ impl BatchOp {
             | BatchOp::GetBufferConfig(_)
             | BatchOp::AlterBufferConfig(_)
             | BatchOp::List(_)
-            | BatchOp::StartMigration(_)
-            | BatchOp::CommitMigration(_)
-            | BatchOp::RollbackMigration(_)
-            | BatchOp::MigrationStatus(_)
             | BatchOp::CreateUser(_)
             | BatchOp::DropUser(_)
             | BatchOp::GrantRole(_)
@@ -216,10 +212,6 @@ impl BatchOp {
                 | BatchOp::GetBufferConfig(_)
                 | BatchOp::AlterBufferConfig(_)
                 | BatchOp::List(_)
-                | BatchOp::StartMigration(_)
-                | BatchOp::CommitMigration(_)
-                | BatchOp::RollbackMigration(_)
-                | BatchOp::MigrationStatus(_)
                 | BatchOp::CreateUser(_)
                 | BatchOp::DropUser(_)
                 | BatchOp::GrantRole(_)
@@ -312,7 +304,6 @@ impl BatchOp {
             BatchOp::Read(_) => false,
             BatchOp::List(_) => false,
             BatchOp::GetBufferConfig(_) => false,
-            BatchOp::MigrationStatus(_) => false,
             BatchOp::AccessTree(_) => false,
             BatchOp::ListValidators(_) => false,
             BatchOp::GetTableSchema(_) => false,
@@ -383,11 +374,6 @@ impl BatchOp {
             BatchOp::RenameIndex(_) => true,
             BatchOp::SetBufferConfig(_) => true,
             BatchOp::AlterBufferConfig(_) => true,
-
-            // ----- migrations (engine swap) ------------------------------
-            BatchOp::StartMigration(_) => true,
-            BatchOp::CommitMigration(_) => true,
-            BatchOp::RollbackMigration(_) => true,
 
             // ----- auth mutations ----------------------------------------
             BatchOp::CreateUser(_) => true,

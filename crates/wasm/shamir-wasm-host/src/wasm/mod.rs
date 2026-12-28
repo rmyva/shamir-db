@@ -61,7 +61,7 @@ pub(crate) use fuel::FuelObserver;
 #[cfg(test)]
 pub(crate) use engine::TierFaults;
 
-/// Re-export: lets `compile::compile_rust_source_blocking` offload the
-/// synchronous pipeline via the shared `spawn_blocking` helper, and
-/// `tests::runtime::compile_tests` exercise its `JoinError` mapping path.
+/// Test-only re-export: `tests::runtime` exercise the shared `spawn_blocking`
+/// helper and its `JoinError` mapping path.
+#[cfg(test)]
 pub(crate) use wasm_function::run_compile_blocking;

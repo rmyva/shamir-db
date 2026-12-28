@@ -612,12 +612,20 @@ module.exports = async function ({ client, fixtures, test, assert, assertEq, ass
     const total = 280;
     await insertClusteredBatched(client, db, 'docs', total, dim, 32);
 
-    // Pick a known vector — the first one we inserted — and verify it appears
-    // in its own top-3 (soft recall: SQ8 dequant-rescore can reorder near-ties
-    // but the exact-match vector must survive).
-    const probeId = 'v-0';
-    // Reconstruct the exact vector for v-0: it is an axis vector on axis 0.
-    const probeVec = axisVector(dim, 0);
+    // The clustered fixture repeats pure axis vectors (v-0 ties with v-2, v-4,
+    // ..., v-160, ...), so a fixture id is not a stable probe. Insert one vector
+    // with a direction no fixture vector has; its exact match must survive in
+    // its own top-3 (SQ8 dequant-rescore can reorder near-ties only).
+    const probeId = 'probe';
+    const probeVec = new Array(dim).fill(0.0);
+    probeVec[3] = 1.0;
+    probeVec[11] = 1.0;
+    await client.execute(db, {
+      id: 'ins-probe',
+      queries: {
+        ins: write.insert('docs', [{ id: probeId, embedding: probeVec, cluster: -1 }]),
+      },
+    });
 
     const resp = await client.execute(db, {
       id: 'q-probe',

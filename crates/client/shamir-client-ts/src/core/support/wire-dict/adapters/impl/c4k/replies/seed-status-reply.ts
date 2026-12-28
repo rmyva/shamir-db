@@ -5,8 +5,9 @@
  *
  * Wire contract (verified against `read/tests/receipts/seed_status_tests.rs`
  * and the shared `typed-reply-seed-status-*` vector rows):
- * - `SeedSubscriptionLiveStatus`: `{0: subscriptions}` (a strict envelope,
- *   `deny_unknown_fields`; an empty list is the legitimate empty status);
+ * - `SeedSubscriptionLiveStatus`: `{0: subscriptions}` (unknown member
+ *   indexes are skipped within the depth budget, lane #2618b; an empty list
+ *   is the legitimate empty status);
  * - `SeedStatusRow`: EXTERNALLY TAGGED at the point that generated it — a
  *   one-entry map `{0: repository fields}` or `{1: catalogue fields}`;
  *   row tag 2+ is `invalid-identifier` (the shared bad-row-tag pin), a
@@ -351,23 +352,42 @@ function writeStatusRow(writer: WireWriter, value: unknown, depth: number): void
 /** Read the seed-status payload (reply id 8) after the envelope id was
  * consumed; returns the full `{typedReply: 8, subscriptions: [...]}`. */
 export function readSeedStatusReply(reader: StrictReader, depth: number): Record<string, unknown> {
+  // Mirror of readFieldMap: the family's payload map consumes `depth`.
+  if (depth <= 0) throw decodeError('nested slice depth budget exceeded');
   const count = reader.readMapHeader();
   let rows: unknown;
   let seen = false;
+  // Lane #2618(b): a success reply may gain optional members within one
+  // query-version major — an unknown member index is SKIPPED (every value
+  // nested inside it with it); a duplicated index, known or unknown, stays
+  // the `decode` refusal (readFieldMap semantics).
+  const unknownSeen = new Set<number>();
   for (let entry = 0; entry < count; entry += 1) {
     const key = reader.readIdentifier('typed reply 8 member id');
     if (typeof key !== 'number' || !Number.isSafeInteger(key) || key < 0) {
       throw decodeError(`typed reply 8 denies the member index ${String(key)}`);
     }
     if (key !== 0) {
-      throw decodeError(`typed reply 8 denies the unknown member index ${key}`);
+      if (key > 0xff) {
+        // The Rust visitor keys are unsigned bytes: an out-of-range member
+        // index is the `decode` refusal, never a skippable unknown member.
+        throw decodeError(`typed reply 8 member index ${key} is out of range`);
+      }
+      if (unknownSeen.has(key)) throw decodeError(`typed reply 8 duplicate member index ${key}`);
+      unknownSeen.add(key);
+      reader.skipUnknownValue('typed reply 8');
+      continue;
     }
     if (seen) throw decodeError('typed reply 8 duplicate member index 0');
     seen = true;
     const itemCount = reader.readArrayHeader();
     const items: Record<string, unknown>[] = [];
     for (let i = 0; i < itemCount; i += 1) {
-      items.push(readStatusRow(reader, depth - 1));
+      // Every physical container costs one level: the payload map consumes
+      // `depth`, the subscriptions array `depth - 1`, and each row tag map
+      // sits at `depth - 2` (`readStatusRow`'s parameter is its row-tag-map
+      // level; it already reads the row body at `param - 1`).
+      items.push(readStatusRow(reader, depth - 2));
     }
     rows = items;
   }
@@ -387,5 +407,7 @@ export function writeSeedStatusReply(writer: WireWriter, payload: Record<string,
   writer.writeMapHeader(1);
   writer.writeUnsigned(0);
   writer.writeArrayHeader(rows.length);
-  for (const row of rows) writeStatusRow(writer, row, depth - 1);
+  // Mirror of the read side: the subscriptions array consumes `depth - 1`,
+  // each row tag map sits at `depth - 2`.
+  for (const row of rows) writeStatusRow(writer, row, depth - 2);
 }

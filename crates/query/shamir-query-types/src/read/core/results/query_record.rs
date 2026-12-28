@@ -300,6 +300,11 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NumericPayload<T> {
                 let mut value = None;
                 let mut id = None;
                 let mut seen_id = false;
+                // Success-reply payload: an unknown member id is skipped
+                // (its whole nested value drained) while a repeated id is
+                // refused.
+                let mut seen_unknown: std::collections::BTreeSet<u64> =
+                    std::collections::BTreeSet::new();
                 while let Some(key) = map.next_key::<QueryRecordMapKey>()? {
                     let key = match key {
                         QueryRecordMapKey::ReplyType(key) => key,
@@ -316,7 +321,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for NumericPayload<T> {
                             id = Some(map.next_value::<CanonicalRecordId>()?.0)
                         }
                         0 | 1 => return Err(de::Error::custom("duplicate numeric row member")),
-                        _ => return Err(de::Error::custom("unknown numeric row member")),
+                        other if seen_unknown.insert(other) => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                        _ => return Err(de::Error::custom("duplicate unknown numeric row member")),
                     }
                 }
                 Ok(NumericPayload {

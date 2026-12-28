@@ -692,10 +692,10 @@ fn audit_initial_password(
 ///
 /// The caller applies this allowlist only to leaves of `BatchTreeVisitor`.
 /// Containers are not exemptions: every nested leaf still undergoes the
-/// coarse gate and its own per-resource authorization. The other 7 ops that
-/// `is_write() == false` covers (`GetBufferConfig`, `MigrationStatus`,
-/// `ChangesSince`, `ListValidators`, `ListPublications`,
-/// `ListSubscriptions`, `ReplicationStatus`) are deliberately excluded too
+/// coarse gate and its own per-resource authorization. The other 6 ops that
+/// `is_write() == false` covers (`GetBufferConfig`, `ChangesSince`,
+/// `ListValidators`, `ListPublications`, `ListSubscriptions`,
+/// `ReplicationStatus`) are deliberately excluded too
 /// — extending the exemption to any of them is a separate, deliberate
 /// decision to be made individually, not swept in by a blanket classifier.
 pub(crate) fn is_coarse_admin_gate_exempt(op: &BatchOp) -> bool {

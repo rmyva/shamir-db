@@ -5,7 +5,7 @@
 
 'use strict';
 
-const { ShamirClient } = require('shamir-client');
+const { ShamirClient } = require('@shamir/client-node');
 const fixtures = require('./fixtures');
 const { runTests } = require('./runner');
 

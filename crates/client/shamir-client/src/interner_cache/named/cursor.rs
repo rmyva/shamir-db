@@ -10,7 +10,7 @@ use shamir_types::types::record_id::RecordId;
 
 use super::learn::{is_full_history, HISTORY_NAMES};
 use super::scopes::{NameScopes, NamedBuildError};
-use crate::builder::cursor::create_cursor;
+use crate::builder::cursor::create_cursor_with_version;
 use crate::client::cursor_stream::CursorStream;
 use crate::error::ClientError;
 use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
@@ -80,7 +80,14 @@ impl Client {
                 absent,
                 pinned: vec![(repo.clone(), incarnation)],
             });
-            let request = create_cursor(db, query, page_size, &repo, incarnation);
+            let request = create_cursor_with_version(
+                u32::from(self.server_query_version()),
+                db,
+                query,
+                page_size,
+                &repo,
+                incarnation,
+            );
             match self.roundtrip(&request).await {
                 Ok(DbResponse::CursorPage {
                     cursor_id,

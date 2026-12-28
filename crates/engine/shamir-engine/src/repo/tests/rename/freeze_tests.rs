@@ -1,4 +1,4 @@
-use crate::index::write_barrier_flags::MIGRATION_FREEZE;
+use crate::index::write_barrier_flags::RENAME_FREEZE;
 use crate::repo::{BoxRepo, RenamePersistOutcome, RepoInstance};
 use crate::table::{TableConfig, TableManager};
 use futures::poll;
@@ -34,16 +34,16 @@ async fn successful_rename_rejects_stale_clone_crud_and_ddl() {
 
     assert!(matches!(
         old.create_index("ix_after", &["name"]).await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
     assert!(matches!(
         old.begin_write_barrier(crate::index::write_barrier_flags::SCHEMA_ACTIVATION)
             .await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
     assert!(matches!(
         old.insert(&InnerValue::Null).await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
     let permit = repo.write_domain().admit().await.unwrap();
     assert!(matches!(
@@ -58,7 +58,7 @@ async fn successful_rename_rejects_stale_clone_crud_and_ddl() {
             &permit,
         )
         .await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
     drop(permit);
 
@@ -83,7 +83,7 @@ async fn successful_rename_rejects_stale_clone_crud_and_ddl() {
     assert!(source
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
 }
 
 #[tokio::test]
@@ -117,7 +117,7 @@ async fn in_doubt_rename_fences_both_names_until_same_pair_commits() {
     assert_eq!(source.table_token(), old.table_token());
     assert!(matches!(
         old.insert(&InnerValue::Null).await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
     assert!(matches!(
         repo.rename_table_stores_with("a", "c", |_| async { RenamePersistOutcome::Committed })
@@ -183,7 +183,7 @@ async fn failed_rename_reattaches_and_unfreezes_source() {
     assert!(!source
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
     old.insert(&InnerValue::Null).await.unwrap();
     old.create_index("ix_after_abort", &["name"]).await.unwrap();
 }
@@ -260,7 +260,7 @@ async fn writer_is_drained_before_successful_rename() {
     };
     assert!(!ids.is_empty());
     let expected_count = ids.len();
-    assert!(matches!(&error, DbError::MigrationFrozen { table } if table == "a"));
+    assert!(matches!(&error, DbError::RenameFrozen { table } if table == "a"));
     let destination = tokio::time::timeout(std::time::Duration::from_secs(30), repo.get_table("b"))
         .await
         .expect("destination lookup timed out")
@@ -285,7 +285,7 @@ async fn writer_is_drained_before_successful_rename() {
     )
     .await
     .expect("stale-handle write timed out");
-    assert!(matches!(stale_write, Err(DbError::MigrationFrozen { table }) if table == "a"));
+    assert!(matches!(stale_write, Err(DbError::RenameFrozen { table }) if table == "a"));
 }
 
 #[tokio::test]
@@ -343,7 +343,7 @@ async fn cancelled_preparing_rename_aborts_fresh_and_restores_source() {
                     if source
                         .index_manager_ref()
                         .write_barrier_flags()
-                        .is_set(MIGRATION_FREEZE) =>
+                        .is_set(RENAME_FREEZE) =>
                 {
                     break
                 }
@@ -353,7 +353,7 @@ async fn cancelled_preparing_rename_aborts_fresh_and_restores_source() {
         assert!(source
             .index_manager_ref()
             .write_barrier_flags()
-            .is_set(MIGRATION_FREEZE));
+            .is_set(RENAME_FREEZE));
         assert!(
             !entered.load(Ordering::Acquire),
             "persist callback must not run during the preparing phase"
@@ -369,7 +369,7 @@ async fn cancelled_preparing_rename_aborts_fresh_and_restores_source() {
         assert!(!source
             .index_manager_ref()
             .write_barrier_flags()
-            .is_set(MIGRATION_FREEZE));
+            .is_set(RENAME_FREEZE));
         assert!(!repo.has_rename_in_doubt());
         assert!(repo.check_table_rename_fence("a").is_ok());
         assert!(repo.check_table_rename_fence("b").is_ok());

@@ -83,13 +83,11 @@ mod numeric {
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorListSubscriptions {
         pub subscriptions: Vec<super::SubscriptionCatalogueRow>,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorSubscriptionRow {
         pub name: String,
         pub upstream: String,
@@ -138,14 +136,12 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBindingDestination {
         pub db: String,
         pub repo: String,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorSeedReceiptRow {
         pub artifact_digest: String,
         pub source_db: String,
@@ -157,27 +153,23 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorSeedIdentityRow {
         pub lineage_id: [u8; 16],
         pub history_epoch: u64,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorListPublications {
         pub publications: Vec<super::PublicationCatalogueRow>,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorPublicationRow {
         pub name: String,
         pub scopes: Vec<super::PublicationScope>,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorPublicationScope {
         pub db: String,
         #[serde(

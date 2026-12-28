@@ -4,7 +4,7 @@
 #![allow(deprecated)]
 
 use crate::storage_fjall::FjallRepo;
-use crate::types::{RecordKey, Repo, Store};
+use crate::types::{RecordKey, Repo};
 use bytes::Bytes;
 use futures::StreamExt;
 use std::fs;
@@ -61,7 +61,7 @@ async fn rv_storage_5e99bede_fjall_zero_batch_is_empty() {
 /// the shim advertised via `supports_atomic_transact() == true` rather than
 /// reroute hot-path reads through held snapshots. The flag must stay
 /// honestly `false` for the raw fjall backend (and every wrapper that
-/// forwards to it, e.g. `CachedStore`).
+/// forwards its flag, e.g. `MemBufferStore`).
 #[tokio::test]
 async fn rv_storage_cc8d9eb5_atomic_transact_visibility_capability_is_withdrawn() {
     let path = fresh_path("cc8d9eb5");
@@ -74,13 +74,6 @@ async fn rv_storage_cc8d9eb5_atomic_transact_visibility_capability_is_withdrawn(
          3.1.6 backend, so native batch visibility atomicity must NOT be \
          advertised"
     );
-
-    // A wrapper that forwards the inner flag inherits the withdrawn
-    // capability rather than re-advertising it.
-    let cached = crate::storage_cached::CachedStore::new_sync(store.clone())
-        .await
-        .unwrap();
-    assert!(!cached.supports_atomic_transact());
 
     // Withdrawal is a static backend property, not per-state: it stays
     // `false` across writes on the same store instance.

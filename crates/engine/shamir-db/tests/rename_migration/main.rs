@@ -1,4 +1,4 @@
-//! Rename, migration and parity-matrix end-to-end tests.
+//! Rename and parity-matrix end-to-end tests.
 
 #[path = "../rename_repo_e2e/row_util.rs"]
 pub mod row_util;
@@ -12,6 +12,5 @@ pub mod admin_bool;
 #[path = "../rename_repo_e2e/support/admin_str.rs"]
 pub mod admin_str;
 
-mod migrations;
 mod parity_matrix_gap_tests;
 mod renames;

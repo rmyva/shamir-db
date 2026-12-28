@@ -20,8 +20,8 @@ const RETRYABLE: [&str; 13] = [
     "wal_retention_exceeded",
     "server_busy",
     "online_export_scope_unavailable",
-    "migration_residual_lag",
     "index_drain_in_progress",
+    "table_rename_in_progress",
     "schema_migration_in_progress",
     "schema_migration_follower_read_only",
     "tx_handle_conflict",
@@ -30,7 +30,7 @@ const RETRYABLE: [&str; 13] = [
 ];
 
 /// `FAULT_CODE_CLIENT_ACTION` of TypeScript.
-const ACTIONS: [(&str, &str); 75] = [
+const ACTIONS: [(&str, &str); 73] = [
     ("unknown_db", "correct_or_refresh_selection"),
     ("unknown_repo", "correct_or_refresh_selection"),
     ("unknown_table", "refresh_schema_or_correct_table"),
@@ -44,13 +44,11 @@ const ACTIONS: [(&str, &str); 75] = [
     ("online_export_scope_unavailable", "refresh_or_backoff"),
     ("backup_already_running", "inspect_or_wait_job"),
     ("backup_unavailable", "check_availability"),
-    ("migration_restart_required", "restart_migration"),
-    ("migration_state_changed", "refresh_state"),
-    ("migration_residual_lag", "retry_after_catch_up"),
     ("replication_destination_bound", "resolve_binding"),
     ("replication_destination_quarantined", "quarantine_recovery"),
     ("pending_creation_barrier", "finish_pending_creation"),
     ("index_drain_in_progress", "wait_for_transition"),
+    ("table_rename_in_progress", "wait_for_transition"),
     ("server_shutting_down", "reconnect_and_reconcile"),
     ("result_too_large", "reduce_result_size"),
     ("schema_migration_in_progress", "wait_for_transition"),
@@ -134,7 +132,7 @@ fn db(code: &str) -> ClientError {
 
 #[test]
 fn every_wire_code_follows_the_typescript_tables() {
-    assert!(WireFaultCode::all().count() >= 112, "closed code space");
+    assert_eq!(WireFaultCode::all().count(), 110, "closed code space");
     for code in WireFaultCode::all() {
         let label = code.label();
         let error = db(label);

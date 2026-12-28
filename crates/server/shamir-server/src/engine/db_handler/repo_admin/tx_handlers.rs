@@ -590,6 +590,18 @@ impl ShamirDbHandler {
             }
         };
 
+        // #2596 (test-only): a write batch runs on a DETACHED mutation
+        // worker (below), and task-locals are NOT inherited across a spawn.
+        // The armed statement pause and tokio-following deadline clock are
+        // therefore wrapped around `execute` HERE, so the scopes travel with
+        // the future into the worker task. Unarmed test and production
+        // builds keep `execute` byte-for-byte unchanged (both scopes inert).
+        #[cfg(test)]
+        let execute = {
+            let seams = self.begin_pause.tx_budget_seams.clone();
+            async move { seams.run(execute).await }
+        };
+
         if writes {
             // A write runs on a task shutdown waits for: the connection's
             // request task is aborted. Admin writes directly, not just stages.

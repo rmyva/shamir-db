@@ -43,9 +43,9 @@ pub use interner_ops::{
 pub use journal_hold_ops::{CancelJournalHoldOp, JournalHoldInfo, ListJournalHoldsOp};
 pub use list_ops::ListOp;
 pub use migration_ops::{
-    BackupStatusOp, CancelBackupOp, CancelExportOp, CommitMigrationOp, ExportCancelReceipt,
-    ExportFailure, ExportPhase, ExportStartReceipt, ExportStatusOp, ExportStatusReceipt,
-    MigrationStatusOp, RollbackMigrationOp, StartBackupOp, StartExportOp, StartMigrationOp,
+    BackupStatusOp, CancelBackupOp, CancelExportOp, ExportCancelReceipt, ExportFailure,
+    ExportPhase, ExportStartReceipt, ExportStatusOp, ExportStatusReceipt, StartBackupOp,
+    StartExportOp,
 };
 pub use repl_ops::{
     AlterSubscriptionOp, CreatePublicationOp, CreateReplicationProfileOp, CreateSubscriptionOp,

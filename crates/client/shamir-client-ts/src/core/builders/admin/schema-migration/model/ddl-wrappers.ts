@@ -170,6 +170,11 @@ export interface MigrationCreateIndexOptions {
 export interface MigrationCreateFunctionOptions {
   source?: string;
   wasm?: string;
+  /**
+   * Source language. REQUIRED (and must be `'shamir'`) whenever `source` is
+   * set; optional (must be `'wasm'` when present) for `wasm` modules. A
+   * missing or `'rust'` language is refused with a typed `MigrationError`.
+   */
   lang?: FunctionLang;
   optimize?: FunctionOptimize;
   replace?: boolean;
@@ -182,7 +187,64 @@ export interface MigrationCreateFunctionOptions {
 export interface MigrationCreateValidatorOptions {
   source?: string;
   wasm?: string;
+  /**
+   * Source language. REQUIRED (and must be `'shamir'`) whenever `source` is
+   * set; optional (must be `'wasm'` when present) for `wasm` modules.
+   */
+  lang?: FunctionLang;
   replace?: boolean;
+}
+
+const RUST_LANG_GUIDANCE =
+  'build with `cargo build --target wasm32-unknown-unknown --release` and upload the wasm module';
+
+/**
+ * Wrapper-level `lang` requirement (lane 2657): a `source` spec REQUIRES
+ * `lang: 'shamir'`; `lang: 'rust'` is refused with wasm-build guidance.
+ * Surfaced as a typed `MigrationError` (`'invalid_set'`) — the underlying
+ * builder's `TypeError` is converted below. The canonical encoder defaults
+ * are UNCHANGED (an absent `lang` on a raw body still resolves to today's
+ * bytes; that wire tolerance belongs to lane 2618).
+ */
+function requireLangForMigration(
+  api: string,
+  lang: FunctionLang | undefined,
+  hasSource: boolean,
+  hasWasm: boolean,
+): void {
+  if (hasSource) {
+    if (lang === undefined) {
+      throw new MigrationError(
+        'invalid_set',
+        `${api}: lang is required when source is set — the only accepted value is 'shamir'`,
+      );
+    }
+    if (lang === 'rust') {
+      throw new MigrationError(
+        'invalid_set',
+        `${api}: lang 'rust' is not accepted for source — the only accepted value is 'shamir'; ${RUST_LANG_GUIDANCE}`,
+      );
+    }
+    if (lang !== 'shamir') {
+      throw new MigrationError(
+        'invalid_set',
+        `${api}: lang '${lang}' is not accepted for source — the only accepted value is 'shamir'`,
+      );
+    }
+  } else if (hasWasm && lang !== undefined && lang !== 'wasm') {
+    throw new MigrationError(
+      'invalid_set',
+      lang === 'rust'
+        ? `${api}: lang 'rust' is not accepted for wasm — the only accepted value is 'wasm'; ${RUST_LANG_GUIDANCE}`
+        : `${api}: lang '${lang}' is not accepted for wasm — the only accepted value is 'wasm'`,
+    );
+  }
+}
+
+/** Convert the underlying builder's `TypeError` into a typed `MigrationError`. */
+function asMigrationError(api: string, error: unknown): MigrationError {
+  if (error instanceof MigrationError) throw error;
+  return new MigrationError('invalid_set', `${api}: ${(error as Error).message}`);
 }
 
 // ── The wrapper namespace ───────────────────────────────────────────
@@ -343,10 +405,15 @@ export const migrationDdl = {
    * a per-op HMAC.
    */
   createFunction(name: string, opts?: MigrationCreateFunctionOptions): SchemaMigrationOp {
-    const payload: MigrationCreateFunctionPayload = stripHmac(
-      createFunction(name, { ...opts, hmac: INERT_SIGNER.hmacTagHex(new Uint8Array(0)) }),
-    );
-    return markBuilderMigrationOp({ operation: 'create_function', payload });
+    requireLangForMigration('create_function', opts?.lang, opts?.source !== undefined, opts?.wasm !== undefined);
+    try {
+      const payload: MigrationCreateFunctionPayload = stripHmac(
+        createFunction(name, { ...opts, hmac: INERT_SIGNER.hmacTagHex(new Uint8Array(0)) }),
+      );
+      return markBuilderMigrationOp({ operation: 'create_function', payload });
+    } catch (error) {
+      throw asMigrationError('create_function', error);
+    }
   },
 
   /** `drop_function` — HMAC-stripped. */
@@ -362,9 +429,14 @@ export const migrationDdl = {
     return markBuilderMigrationOp({ operation: 'rename_function', payload: renameFunction(from, to) });
   },
 
-  /** `check_function` — composed with the existing builder. */
+  /** `check_function` — composed with the existing builder; lang enforced. */
   checkFunction(opts: Parameters<typeof checkFunction>[0]): SchemaMigrationOp {
-    return markBuilderMigrationOp({ operation: 'check_function', payload: checkFunction(opts) });
+    requireLangForMigration('check_function', opts.lang, opts.source !== undefined, opts.wasm !== undefined);
+    try {
+      return markBuilderMigrationOp({ operation: 'check_function', payload: checkFunction(opts) });
+    } catch (error) {
+      throw asMigrationError('check_function', error);
+    }
   },
 
   /** `alter_function` — composed with the existing builder. */
@@ -374,12 +446,17 @@ export const migrationDdl = {
 
   // ── validator ───────────────────────────────────────────────────
 
-  /** `create_validator` — HMAC-stripped (see `createFunction`). */
+  /** `create_validator` — HMAC-stripped (see `createFunction`); lang enforced. */
   createValidator(name: string, opts?: MigrationCreateValidatorOptions): SchemaMigrationOp {
-    const payload: MigrationCreateValidatorPayload = stripHmac(
-      createValidator(name, { ...opts, hmac: INERT_SIGNER.hmacTagHex(new Uint8Array(0)) }),
-    );
-    return markBuilderMigrationOp({ operation: 'create_validator', payload });
+    requireLangForMigration('create_validator', opts?.lang, opts?.source !== undefined, opts?.wasm !== undefined);
+    try {
+      const payload: MigrationCreateValidatorPayload = stripHmac(
+        createValidator(name, { ...opts, hmac: INERT_SIGNER.hmacTagHex(new Uint8Array(0)) }),
+      );
+      return markBuilderMigrationOp({ operation: 'create_validator', payload });
+    } catch (error) {
+      throw asMigrationError('create_validator', error);
+    }
   },
 
   /** `drop_validator` — HMAC-stripped. */

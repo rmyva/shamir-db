@@ -49,15 +49,30 @@ fn export_cancel_receipt_numeric_bytes_are_the_field_declaration_order() {
 
 #[test]
 fn export_cancel_receipt_strict_decoder_rejects_bad_keys_and_values() {
-    let unknown_field_id = [0x82, 0x00, 0xc3, 0x01, 0xc3];
+    // #2618: an unknown numeric member id carrying a nested map value is
+    // SKIPPED — the old `deny_unknown_fields` mirror decoded `Decode` here,
+    // so this accept assertion is red on the old code.
+    // Entry counts: outer map 0x82 = 2 entries ((0 -> true), (1 -> {2:[1]}));
+    // the nested map 0x81 = 1 entry ({2: [1]}, array of 1 element).
+    let unknown_field_id_with_nested_map = [0x82, 0x00, 0xc3, 0x01, 0x81, 0x02, 0x91, 0x01];
+    assert_eq!(
+        wire_decode::<ExportCancelReceipt>(&unknown_field_id_with_nested_map).unwrap(),
+        ExportCancelReceipt { cancelled: true }
+    );
+    // A duplicate of the UNKNOWN member id is still refused: the seen-set
+    // makes a repeated id an error even though the value is skippable —
+    // the old code refused only via `deny_unknown_fields` (and last-won
+    // duplicates of known ids), so this duplicate-unknown refusal is red
+    // on the old code for the wrong reason and must stay green.
+    let duplicate_unknown_field_id = [0x83, 0x00, 0xc3, 0x01, 0xc2, 0x01, 0xc3];
+    assert!(matches!(
+        wire_decode::<ExportCancelReceipt>(&duplicate_unknown_field_id),
+        Err(StrictIdsError::Decode(_))
+    ));
     let signed_marker = [0x81, 0xff, 0xc3];
     let string_key = [0x81, 0xa1, b'x', 0xc3];
     let nil_bool_value = [0x81, 0x00, 0xc0];
     let trailing = [0x81, 0x00, 0xc3, 0xff];
-    assert!(matches!(
-        wire_decode::<ExportCancelReceipt>(&unknown_field_id),
-        Err(StrictIdsError::Decode(_))
-    ));
     assert!(matches!(
         wire_decode::<ExportCancelReceipt>(&signed_marker),
         Err(StrictIdsError::InvalidIdentifier)

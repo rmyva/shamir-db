@@ -16,8 +16,7 @@
 //! Authorization ordering: the SCRAM + superuser check runs BEFORE any
 //! form/receipt detail is distinguishable, and the not-configured refusal
 //! (`online_export_not_configured`) stays the stable no-configured code.
-//! Node-mode / experimental-migration capability gates are a separate
-//! slice; none are consulted here.
+//! Node-mode capability gates are a separate slice; none are consulted here.
 //!
 //! Response convention: the receipt is returned as a typed result under
 //! the EXISTING batch convention — the result map is keyed by the query's

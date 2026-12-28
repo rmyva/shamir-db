@@ -416,7 +416,7 @@ fn main() {
         let id = format!("bulk_insert_membuffer_in_memory/{count}");
         h.bench_batched_async(
             &id,
-            || async move { fresh_db_membuffer_in_memory().await },
+            || async move { fresh_db_read_cache_in_memory().await },
             move |shamir| async move {
                 let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
                 let req = req_bulk_insert(&scope, 0, count);
@@ -437,7 +437,7 @@ fn main() {
             &id,
             || async move {
                 let tempdir = tempfile::TempDir::new().expect("tempdir");
-                let shamir = fresh_db_membuffer_fjall(tempdir.path()).await;
+                let shamir = fresh_db_read_cache_fjall(tempdir.path()).await;
                 (shamir, tempdir)
             },
             move |(shamir, tempdir)| async move {
@@ -453,7 +453,7 @@ fn main() {
     // ── steady_state_insert — inserts into a fresh MemBuffer DB ──
     h.bench_batched_async(
         "steady_state_insert_500/membuffer_in_memory",
-        || async move { fresh_db_membuffer_in_memory().await },
+        || async move { fresh_db_read_cache_in_memory().await },
         |shamir| async move {
             let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
             let req = req_bulk_insert(&scope, 0, 500);
@@ -570,7 +570,7 @@ fn main() {
     // ── wal_high_qps — 200 single-record batches into fresh MemBuffer DB ──
     h.bench_batched_async(
         "wal_high_qps/200_single_record_batches",
-        || async move { fresh_db_membuffer_in_memory().await },
+        || async move { fresh_db_read_cache_in_memory().await },
         |shamir| async move {
             let scope = bench_scope::acquire(&shamir, "bench", "main", USER_FIELDS).await;
             let req = req_bulk_insert(&scope, 0, 1);

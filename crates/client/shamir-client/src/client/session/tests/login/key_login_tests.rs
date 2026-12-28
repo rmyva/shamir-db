@@ -1,12 +1,15 @@
 //! Key-login acceptance tests: good path, wrong pin, rotation chains,
 //! expired challenges — driven through the real `run_key_login` client
 //! against a hand-rolled server over duplex pipes. Negative cases must
-//! observe NO proof frame at the server.
+//! observe NO proof frame at the server. The legacy-grant refusal is driven
+//! through the PUBLIC `connect_key_plain` entry point over a loopback TCP
+//! listener, because that is where the grant is negotiated.
 
 use std::sync::atomic::AtomicU8;
 use std::time::Duration;
 
 use tokio::io::{duplex, split, DuplexStream, ReadHalf};
+use tokio::net::TcpListener;
 
 use shamir_connect::common::credential::{CredentialAlgorithm, HolderKind, HolderVerifier};
 use shamir_connect::common::crypto::{sha256, Ed25519Keypair};
@@ -32,7 +35,7 @@ use shamir_transport_tcp::framing::{read_frame, write_frame, FrameError};
 
 use crate::client::session::entry::bound_handshake;
 use crate::client::transport::ChannelBinding;
-use crate::client::{run_key_login, CredentialKey, KeyConnectOptions, KeyLoginRequest};
+use crate::client::{run_key_login, Client, CredentialKey, KeyConnectOptions, KeyLoginRequest};
 use crate::error::{ClientError, IdentityFailure, PendingRotation};
 use crate::DEFAULT_HANDSHAKE_TIMEOUT;
 
@@ -62,7 +65,17 @@ fn session_grant(now: u64) -> SessionGrant {
         connection_nonce: ConnectionNonce::from_bytes([0x51; 32]),
         expires_at_ns: now.saturating_add(3600 * 1_000_000_000),
         server_query_version: 5,
+        server_min_query_version: Some(5),
         dictionaries: Vec::new(),
+    }
+}
+
+/// Pre-#2618 peer: the old scalar slot with no announced range.
+fn legacy_session_grant(now: u64) -> SessionGrant {
+    SessionGrant {
+        server_query_version: 2,
+        server_min_query_version: None,
+        ..session_grant(now)
     }
 }
 
@@ -106,7 +119,7 @@ async fn expect_no_proof(server_r: &mut ReadHalf<DuplexStream>) {
 }
 
 /// Read + decode the client's hello frame on the server side.
-async fn read_hello(server_r: &mut ReadHalf<DuplexStream>) -> KeyLoginHello {
+async fn read_hello<R: tokio::io::AsyncRead + Unpin>(server_r: &mut R) -> KeyLoginHello {
     let bytes = read_frame(server_r, MAX_PRE_AUTH_FRAME)
         .await
         .expect("hello read");
@@ -210,6 +223,101 @@ async fn key_login_succeeds_and_verifies_the_pinned_server_identity() {
         verifier.verify(b"probe", &proof),
         "the holder must be the ephemeral session signing key"
     );
+}
+
+/// A pre-#2618 peer answers with the legacy SCALAR grant (no announced
+/// range): the key login fails with the typed error instead of storing the
+/// scalar. This is driven through the PUBLIC `connect_key_plain` entry point
+/// over a real loopback TCP listener, because the grant is negotiated in
+/// `Client::key_and_assemble`, AFTER `run_key_login` has returned the grant —
+/// the wire exchange itself succeeds here and the refusal happens at the
+/// negotiating layer.
+#[tokio::test]
+async fn legacy_scalar_grant_fails_the_key_login_with_the_typed_error() {
+    let identity = Ed25519Keypair::from_seed(&[0x31; 32]);
+    let credential = CredentialKey::from_seed([0x41; 32]);
+    let trusted_pin = sha256(&identity.public_bytes());
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+
+    // The spawned server owns its own copy of the credential: it verifies the
+    // proofs against the credential's public key while the client signs with
+    // its own.
+    let server_credential = credential.clone();
+    let server_task = tokio::spawn(async move {
+        let (tcp, _peer) = listener.accept().await.expect("accept client");
+        let (mut server_r, mut server_w) = split(tcp);
+        let hello = read_hello(&mut server_r).await;
+        let ctx = context(&identity, SERVER_VERSION);
+        let mut state = KeyLoginServer::new();
+        let now = now_ns();
+        let challenge = state
+            .begin(hello.clone(), &ctx, &identity, now)
+            .expect("begin");
+        let bytes = KeyLoginChallengeFrame::new(CONNECTION_NONCE, challenge)
+            .encode()
+            .expect("challenge encode");
+        write_frame(&mut server_w, &bytes)
+            .await
+            .expect("write challenge");
+
+        let bytes = read_frame(&mut server_r, MAX_PRE_AUTH_FRAME)
+            .await
+            .expect("proofs read");
+        let proofs = KeyLoginProofsFrame::decode(&bytes).expect("proofs decode");
+        let grant = state
+            .verify(
+                &proofs.challenge_id,
+                &CONNECTION_NONCE,
+                &server_credential.public_key(),
+                &proofs.proofs.credential_proof,
+                &proofs.proofs.session_key_proof,
+                now,
+            )
+            .expect("verify proofs");
+        let session = legacy_session_grant(now);
+        let receipt = sign_key_login_receipt(
+            &identity,
+            &grant,
+            &session.handle,
+            &session.internal_identity,
+            session.generation.as_u64(),
+            session.generation_nonce.as_bytes(),
+        );
+        let bytes = KeyLoginGrantFrame::from_grant(&grant, receipt, session.clone())
+            .encode()
+            .expect("grant encode");
+        write_frame(&mut server_w, &bytes)
+            .await
+            .expect("write grant");
+    });
+
+    let opts = KeyConnectOptions::new(
+        addr,
+        "localhost".to_owned(),
+        "alice".to_owned(),
+        "kid-1".to_owned(),
+        credential,
+        trusted_pin,
+        CANONICAL_AUTHORITY.to_owned(),
+    );
+    let result = Client::connect_key_plain(opts).await;
+    let Err(error) = result else {
+        panic!("legacy scalar grant must fail the key login at connect");
+    };
+    match error {
+        ClientError::QueryVersionIncompatible {
+            client_min: 5,
+            client_max: 5,
+            server_min: None,
+            server_max: Some(2),
+        } => {}
+        other => panic!("expected QueryVersionIncompatible, got {other:?}"),
+    }
+    server_task.await.expect("server task");
 }
 
 /// A wrong pinned identity must be refused BEFORE any proof is disclosed.

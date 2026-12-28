@@ -64,12 +64,13 @@ const CHANGES_SINCE_FIELDS: readonly ReplyField[] = [
 /** Read the changes-since payload (reply id 4) after the envelope id was
  * consumed; returns the full `{typedReply: 4, ...members}` record. */
 export function readChangesSinceReply(reader: StrictReader, depth: number): Record<string, unknown> {
-  const payload = readFieldMap(reader, CHANGES_SINCE_FIELDS, 'typed reply 4', depth - 1);
+  // The payload map is the family's own map: it consumes `depth`.
+  const payload = readFieldMap(reader, CHANGES_SINCE_FIELDS, 'typed reply 4', depth);
   return { typedReply: 4, ...payload };
 }
 
 /** Write the changes-since payload (reply id 4); the envelope header
  * `{4: ...}` is written by the caller. */
 export function writeChangesSinceReply(writer: WireWriter, payload: Record<string, unknown>, depth: number): void {
-  writeFieldMap(writer, CHANGES_SINCE_FIELDS, payload, depth - 1);
+  writeFieldMap(writer, CHANGES_SINCE_FIELDS, payload, depth);
 }

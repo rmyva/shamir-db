@@ -2109,7 +2109,6 @@ dependencies = [
  "shamir-collections",
  "shamir-funclib",
  "shamir-index-core",
- "shamir-numa",
  "shamir-query-types",
  "shamir-storage",
  "shamir-tunables",
@@ -2159,21 +2158,10 @@ name = "shamir-metrics"
 version = "0.1.0-alpha.1"
 
 [[package]]
-name = "shamir-numa"
-version = "0.1.0-alpha.1"
-dependencies = [
- "arc-swap",
- "libc",
- "shamir-collections",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "shamir-query-types"
 version = "0.1.0-alpha.1"
 dependencies = [
  "hmac",
- "indexmap",
  "num-bigint",
  "rmp-serde",
  "rmpv",
@@ -2225,7 +2213,6 @@ dependencies = [
 name = "shamir-transport-tcp"
 version = "0.1.0-alpha.1"
 dependencies = [
- "futures-util",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -2284,9 +2271,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "shamir-collections",
- "smallvec",
  "thiserror 2.0.21",
- "unicode-normalization",
  "zeroize",
 ]
 
@@ -2322,7 +2307,6 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "bytes",
  "crc32fast",
- "futures",
  "log",
  "postcard",
  "serde",

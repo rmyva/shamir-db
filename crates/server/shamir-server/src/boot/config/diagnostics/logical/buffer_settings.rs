@@ -38,8 +38,7 @@ pub(super) fn from_dump(
         max_bytes: size(settings.max_bytes)?,
         max_entries: size(settings.max_entries)?,
         ttl_ms,
-        flush_interval_ms: settings.flush_interval_ms,
-        flush_batch_size: size(settings.flush_batch_size)?,
+        ..MemBufferConfig::default()
     }))
 }
 
@@ -47,8 +46,6 @@ fn settings_of(config: &MemBufferConfig) -> TableBufferSettings {
     TableBufferSettings {
         max_bytes: config.max_bytes as u64,
         max_entries: config.max_entries as u64,
-        flush_interval_ms: config.flush_interval_ms,
-        flush_batch_size: config.flush_batch_size as u64,
     }
 }
 

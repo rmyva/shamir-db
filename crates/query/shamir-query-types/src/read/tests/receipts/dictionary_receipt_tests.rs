@@ -231,3 +231,46 @@ fn control_ops_refuse_hostile_members() {
     assert!(wire_decode::<InternerDumpOp>(&named).is_err());
     assert!(wire_decode::<InternerTouchOp>(&named).is_err());
 }
+
+#[test]
+fn reply_skips_unknown_member_and_refuses_duplicates() {
+    // Golden kind-60 receipt: outer map 4 entries
+    // {0:60, 1:BIN16(Inc), 2:3, 3:[[1,"address"],[3,"city"]]}.
+    let receipt = DictionaryReceipt::Dump(DictionaryDumpReceipt {
+        incarnation: INC,
+        watermark: 3,
+        entries: vec![(1, "address".to_owned()), (3, "city".to_owned())],
+    });
+    let golden = wire_encode(&receipt).expect("numeric encode");
+
+    // Unknown member id 4 is skipped: outer map 5 entries — the golden 4
+    // plus 4 -> {2: [7]} (nested map 1 entry holding an array of 1 element).
+    let mut skipped = golden.clone();
+    skipped[0] += 1;
+    skipped.extend_from_slice(&[0x04, 0x81, 0x02, 0x91, 0x07]);
+    let decoded: DictionaryReceipt = wire_decode(&skipped).expect("unknown member skipped");
+    assert_eq!(decoded, receipt);
+    assert_eq!(wire_encode(&decoded).expect("re-encode"), golden);
+
+    // A duplicated UNKNOWN id is refused: outer map 6 entries — the golden
+    // 4 plus 4 -> nil and 4 -> true.
+    let mut dup_unknown = golden.clone();
+    dup_unknown[0] += 2;
+    dup_unknown.extend_from_slice(&[0x04, 0xc2, 0x04, 0xc3]);
+    let error = wire_decode::<DictionaryReceipt>(&dup_unknown).unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate"),
+        "duplicate unknown member id refused, got: {error}"
+    );
+
+    // A duplicated KNOWN id stays refused: outer map 5 entries — the golden
+    // 4 plus a second member 2 -> 5.
+    let mut dup_known = golden;
+    dup_known[0] += 1;
+    dup_known.extend_from_slice(&[0x02, 0x05]);
+    let error = wire_decode::<DictionaryReceipt>(&dup_known).unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate"),
+        "duplicate known member id refused, got: {error}"
+    );
+}

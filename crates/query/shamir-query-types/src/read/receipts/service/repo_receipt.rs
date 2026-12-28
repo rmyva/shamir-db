@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use serde::de::{self, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -98,7 +98,6 @@ mod numeric {
     use super::{RepoDurability, RepoReplicationServe, RepoRetentionOverflow, RepoWalCommit};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorDescribeRepo {
         pub describe_repo: String,
         pub repo: String,
@@ -131,51 +130,25 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAlterRepoDurability {
         pub altered_repo: String,
         pub altered: bool,
         pub durability: RepoDurability,
     }
 
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[derive(Serialize)]
     pub(super) struct MirrorRepoDurability {
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub wal_commit: Option<Option<RepoWalCommit>>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub wal_retention_max_bytes: Option<Option<u64>>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub on_wal_retention_exceeded: Option<Option<RepoRetentionOverflow>>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub replication_serve: Option<Option<RepoReplicationServe>>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub changelog_retention_max_age_secs: Option<Option<u64>>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::read::receipts::base::numeric_wire::deserialize_double_option"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         pub changelog_retention_max_bytes: Option<Option<u64>>,
     }
 }
@@ -201,19 +174,83 @@ numeric_serde_fields!(
     MirrorAlterRepoDurability,
     [altered_repo, altered, durability]
 );
-numeric_serde_fields!(
-    RepoDurability,
-    numeric,
-    MirrorRepoDurability,
-    [
-        wal_commit,
-        wal_retention_max_bytes,
-        on_wal_retention_exceeded,
-        replication_serve,
-        changelog_retention_max_age_secs,
-        changelog_retention_max_bytes
-    ]
-);
+impl Serialize for RepoDurability {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        numeric::MirrorRepoDurability {
+            wal_commit: self.wal_commit,
+            wal_retention_max_bytes: self.wal_retention_max_bytes,
+            on_wal_retention_exceeded: self.on_wal_retention_exceeded,
+            replication_serve: self.replication_serve,
+            changelog_retention_max_age_secs: self.changelog_retention_max_age_secs,
+            changelog_retention_max_bytes: self.changelog_retention_max_bytes,
+        }
+        .serialize(serializer)
+    }
+}
+
+struct DurabilityMember(u64);
+
+impl<'de> Deserialize<'de> for DurabilityMember {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Unsigned;
+        impl Visitor<'_> for Unsigned {
+            type Value = DurabilityMember;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an unsigned durability member id")
+            }
+
+            fn visit_u64<E: de::Error>(self, id: u64) -> Result<Self::Value, E> {
+                Ok(DurabilityMember(id))
+            }
+        }
+        deserializer.deserialize_any(Unsigned)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepoDurability {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DurabilityVisitor;
+        impl<'de> Visitor<'de> for DurabilityVisitor {
+            type Value = RepoDurability;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a numeric repository durability map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut value = RepoDurability {
+                    wal_commit: None,
+                    wal_retention_max_bytes: None,
+                    on_wal_retention_exceeded: None,
+                    replication_serve: None,
+                    changelog_retention_max_age_secs: None,
+                    changelog_retention_max_bytes: None,
+                };
+                let mut seen = shamir_collections::TSet::default();
+                while let Some(DurabilityMember(id)) = map.next_key()? {
+                    if !seen.insert(id) {
+                        return Err(de::Error::custom("duplicate durability member"));
+                    }
+                    // A present nil must remain distinct from an omitted member.
+                    match id {
+                        0 => value.wal_commit = Some(map.next_value()?),
+                        1 => value.wal_retention_max_bytes = Some(map.next_value()?),
+                        2 => value.on_wal_retention_exceeded = Some(map.next_value()?),
+                        3 => value.replication_serve = Some(map.next_value()?),
+                        4 => value.changelog_retention_max_age_secs = Some(map.next_value()?),
+                        5 => value.changelog_retention_max_bytes = Some(map.next_value()?),
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(value)
+            }
+        }
+        deserializer.deserialize_map(DurabilityVisitor)
+    }
+}
 
 impl Serialize for RepoReceiptDto {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -250,6 +287,10 @@ impl<'de> Visitor<'de> for RepoReceiptVisitor {
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut op_kind: Option<u8> = None;
         let mut payload: Option<RepoReceiptPayload> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if op_kind.is_none() => op_kind = Some(map.next_value::<StrictU8>()?.0),
@@ -262,6 +303,13 @@ impl<'de> Visitor<'de> for RepoReceiptVisitor {
                         1 => RepoReceiptPayload::AlterRepoDurability(map.next_value()?),
                         _ => return Err(de::Error::custom("unknown repo receipt op-kind")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1} (and let the
+                    // `_` arm swallow duplicates by last-won silence); the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: serde::de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(de::Error::custom(

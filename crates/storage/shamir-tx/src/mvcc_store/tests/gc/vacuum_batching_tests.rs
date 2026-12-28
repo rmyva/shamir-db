@@ -200,15 +200,47 @@ async fn rv_tx_088de4b5_age_scan_reclaim_batches_removals_into_one_transact() {
         .await
         .unwrap();
 
-    // v1 is replaced here, so it is young; 100s later the next write takes it.
     mvcc.set_test_now(100_001);
     mvcc.set_versioned(key.clone(), Bytes::from_static(b"new1"))
         .await
         .unwrap();
+    // Step-by-step derivation of `ts_reads` (each line is one counted
+    // 9-byte ts-key `get`; the counting double counts them in `get`):
+    //   w1 (t=1, v1): `vacuum_scan` ranks no old version (`old` is empty),
+    //     no age check runs — 0 reads.
+    //   w2 (t=100_001, v2): the age cap of v1 reads ts(v2) = 100_001 through
+    //     `commit_time_of` -> `try_lookup_ts` (`pending_ts` is stamped only
+    //     by the tx/WAL-replay paths and evicted for durable versions, so
+    //     this is a store get). 100_001 >= cutoff 40_001, so v1 is kept by
+    //     age and the run stops — nothing is doomed and `remove_versions`
+    //     returns before reading anything. Total: 1.
+    assert_eq!(
+        history.ts_reads.load(Ordering::SeqCst),
+        1,
+        "w1 reads nothing; w2's only ts read is v1's age check of v2's \
+         commit time (no reclaim work follows)"
+    );
+    // v1 is replaced here, so it is young; 100s later the next write takes it.
     mvcc.set_test_now(200_002);
     mvcc.set_versioned(key.clone(), Bytes::from_static(b"new2"))
         .await
         .unwrap();
+    //   w3 (t=200_002, v3), oldest-first walk: v1's age check reads ts(v2)
+    //     = 100_001 < cutoff 140_002, so v1 is doomed with `time: None`;
+    //     then v2's age check reads ts(v3) = 200_002 >= cutoff, so v2 is
+    //     kept and the run stops. Total so far: 1 + 2 = 3.
+    //   The prune of v1 re-reads ts(v1) exactly once (`read_times` ->
+    //     `get_many`, which the counting double sees as one ts-key `get`
+    //     because it does not override `get_many`; v1's commit time has no
+    //     shared rows, so no further read follows). Total: 4.
+    // w2: 1 age check; w3: 2 age checks; prune of v1: 1 `read_times` ts read.
+    assert_eq!(
+        history.ts_reads.load(Ordering::SeqCst),
+        4,
+        "w2: one age-check ts read; w3: two age-check ts reads; the prune \
+         of v1 re-reads ts(v1) via `read_times` -> `get_many`, whose \
+         default loops `get` and is seen by the counting double"
+    );
 
     // v1 gone, v2 (age-kept) + v3 (current).
     assert_eq!(count_history_entries(&mvcc).await, 2);

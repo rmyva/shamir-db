@@ -1,7 +1,6 @@
 /**
- * DDL misc builders — retention/history, buffer config, migrations status,
- * interner and list operations. Split out of the former monolithic
- * `builders/ddl.ts`.
+ * DDL misc builders — retention/history, buffer config, interner and list
+ * operations. Split out of the former monolithic `builders/ddl.ts`.
  */
 
 import type {
@@ -13,7 +12,6 @@ import type {
   SetBufferConfigOp,
   GetBufferConfigOp,
   AlterBufferConfigOp,
-  MigrationStatusOp,
   SetRetentionOp,
   PurgeHistoryOp,
   ChangesSinceOp,
@@ -123,13 +121,6 @@ export function exportStatus(): ExportStatusOp {
 /** Cancel this session's export job. */
 export function cancelExport(): CancelExportOp {
   return { cancel_export: true };
-}
-
-/** Query migration status by ID, or list all active migrations. */
-export function migrationStatus(
-  idOrEmpty: string,
-): MigrationStatusOp {
-  return { migration_status: idOrEmpty };
 }
 
 /**

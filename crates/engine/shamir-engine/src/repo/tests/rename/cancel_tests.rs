@@ -1,4 +1,4 @@
-use crate::index::write_barrier_flags::MIGRATION_FREEZE;
+use crate::index::write_barrier_flags::RENAME_FREEZE;
 use crate::repo::{BoxRepo, RenamePersistOutcome, RepoInstance};
 use crate::table::{TableConfig, TableManager};
 use futures::poll;
@@ -25,7 +25,7 @@ async fn assert_source_recovered(repo: &RepoInstance, source: &TableManager) {
     assert!(!source
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
     source.ensure_attached().unwrap();
     source.insert(&InnerValue::Null).await.unwrap();
     source
@@ -60,7 +60,7 @@ async fn cancelled_persisting_rename_keeps_source_fenced() {
     assert!(source
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
     assert!(repo.has_rename_in_doubt());
     assert!(matches!(
         repo.get_table("a").await,
@@ -72,7 +72,7 @@ async fn cancelled_persisting_rename_keeps_source_fenced() {
     ));
     assert!(matches!(
         source.create_index("while_cancelled", &["name"]).await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
     assert!(matches!(
         repo.rename_table_stores_with("a", "b", |_| async {
@@ -83,7 +83,7 @@ async fn cancelled_persisting_rename_keeps_source_fenced() {
     ));
     assert!(matches!(
         source.insert(&InnerValue::Null).await,
-        Err(DbError::MigrationFrozen { table }) if table == "a"
+        Err(DbError::RenameFrozen { table }) if table == "a"
     ));
 
     assert!(repo
@@ -144,7 +144,7 @@ async fn fenced_retry_cancel_keeps_both_names_fenced() {
         ));
         assert!(matches!(
             source.insert(&InnerValue::Null).await,
-            Err(DbError::MigrationFrozen { table }) if table == "a"
+            Err(DbError::RenameFrozen { table }) if table == "a"
         ));
         drop(retry);
 
@@ -161,11 +161,11 @@ async fn fenced_retry_cancel_keeps_both_names_fenced() {
         ));
         assert!(matches!(
             source.insert(&InnerValue::Null).await,
-            Err(DbError::MigrationFrozen { table }) if table == "a"
+            Err(DbError::RenameFrozen { table }) if table == "a"
         ));
         assert!(matches!(
             source.create_index("after_cancel", &["name"]).await,
-            Err(DbError::MigrationFrozen { table }) if table == "a"
+            Err(DbError::RenameFrozen { table }) if table == "a"
         ));
 
         assert!(repo
@@ -198,7 +198,7 @@ async fn cancelled_visibility_wait_reattaches_and_unfreezes_source() {
                 if source
                     .index_manager_ref()
                     .write_barrier_flags()
-                    .is_set(MIGRATION_FREEZE) =>
+                    .is_set(RENAME_FREEZE) =>
             {
                 break
             }
@@ -208,7 +208,7 @@ async fn cancelled_visibility_wait_reattaches_and_unfreezes_source() {
     assert!(source
         .index_manager_ref()
         .write_barrier_flags()
-        .is_set(MIGRATION_FREEZE));
+        .is_set(RENAME_FREEZE));
     drop(rename);
     drop(version);
     assert_source_recovered(&repo, &source).await;

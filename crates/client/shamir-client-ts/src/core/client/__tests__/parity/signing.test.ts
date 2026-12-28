@@ -80,10 +80,10 @@ describe('gated function and validator builders take the client as signer', () =
     for (const op of [
       dropFunction('f', { signer, if_exists: true }),
       dropValidator('v', { signer }),
-      createFunction('f', { source: 's', replace: true, signer }),
-      createFunction('f', { source: 's', security: 'definer', signer }),
-      createFunction('f', { source: 's', secret_grants: ['TOKEN'], signer }),
-      createValidator('v', { source: 's', replace: true, signer }),
+      createFunction('f', { source: 's', lang: 'shamir', replace: true, signer }),
+      createFunction('f', { source: 's', lang: 'shamir', security: 'definer', signer }),
+      createFunction('f', { source: 's', lang: 'shamir', secret_grants: ['TOKEN'], signer }),
+      createValidator('v', { source: 's', lang: 'shamir', replace: true, signer }),
     ]) {
       const { hmac, ...unsigned } = op;
       expect(hmac).toBe(serverTag(canonicalBatchOp('', unsigned as never)));

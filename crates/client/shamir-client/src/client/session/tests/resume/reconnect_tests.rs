@@ -157,7 +157,17 @@ fn new_session_grant(now: u64) -> SessionGrant {
         connection_nonce: ConnectionNonce::from_bytes(NEW_CONNECTION_NONCE),
         expires_at_ns: now.saturating_add(3600 * 1_000_000_000),
         server_query_version: 5,
+        server_min_query_version: Some(5),
         dictionaries: Vec::new(),
+    }
+}
+
+/// Pre-#2618 peer: the old scalar slot with no announced range.
+fn legacy_session_grant(now: u64) -> SessionGrant {
+    SessionGrant {
+        server_query_version: 2,
+        server_min_query_version: None,
+        ..new_session_grant(now)
     }
 }
 
@@ -282,6 +292,92 @@ async fn reconnect_replaces_the_generation_after_a_verified_proof() {
 
     let next = Client::assemble_for_test(s2c_client, c2s_client, meta);
     next.ping().await.expect("ping on the resumed session");
+    server_task.await.expect("server task");
+}
+
+/// A pre-#2618 peer answers the reconnect with the legacy SCALAR grant (no
+/// announced range): the reconnect fails with the typed error instead of
+/// storing the scalar. The harness cannot observe the wire after the
+/// refusal, so only the error is asserted.
+#[tokio::test]
+async fn legacy_scalar_grant_fails_the_reconnect_with_the_typed_error() {
+    let server_key = Ed25519Keypair::from_seed(&[0x51; 32]);
+    let client_pin = sha256(&server_key.public_bytes());
+    let now = now_ns();
+
+    let (old_c2s_client, _old_c2s_server, old_s2c_client, _old_s2c_server) = old_pipes();
+    let client = Client::for_test_with_pin(
+        old_s2c_client,
+        old_c2s_client,
+        LifecycleHooks::default(),
+        client_pin,
+        SERVER_VERSION,
+        None,
+    );
+    let (mut c2s_client, c2s_server) = duplex(64 * 1024);
+    let (mut s2c_client, s2c_server) = duplex(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        let mut server_r = c2s_server;
+        let mut server_w = s2c_server;
+        let request_bytes = read_frame(&mut server_r, MAX_PRE_AUTH_FRAME)
+            .await
+            .expect("request");
+        let request = read_request(&request_bytes);
+        let challenge = build_challenge(
+            &server_key,
+            request.client_nonce,
+            TEST_GENERATION,
+            now + 60 * 1_000_000_000,
+        );
+        let bytes = challenge_frame(&challenge)
+            .encode()
+            .expect("challenge encode");
+        write_frame(&mut server_w, &bytes)
+            .await
+            .expect("write challenge");
+
+        let proof_bytes = read_frame(&mut server_r, MAX_PRE_AUTH_FRAME)
+            .await
+            .expect("proof");
+        let proof = ReconnectProofFrame::decode(&proof_bytes).expect("proof decode");
+        let verifier = HolderVerifier::Mac(Zeroizing::new(TEST_HOLDER_KEY));
+        let transcript =
+            build_reconnect_proof_transcript(&build_reconnect_challenge_transcript(&challenge));
+        assert!(
+            verifier.verify(&transcript, &proof.proof),
+            "the holder proof must verify over the reconnect transcripts"
+        );
+
+        let grant = legacy_session_grant(now);
+        let bytes = ReconnectGrantFrame { session: grant }
+            .encode()
+            .expect("grant encode");
+        write_frame(&mut server_w, &bytes)
+            .await
+            .expect("write grant");
+    });
+
+    let result = client
+        .reconnect_exchange(
+            &mut s2c_client,
+            &mut c2s_client,
+            ChannelBinding::tcp_plain(),
+            None,
+        )
+        .await;
+    let Err(error) = result else {
+        panic!("legacy scalar grant must fail the reconnect");
+    };
+    match error {
+        ClientError::QueryVersionIncompatible {
+            client_min: 5,
+            client_max: 5,
+            server_min: None,
+            server_max: Some(2),
+        } => {}
+        other => panic!("expected QueryVersionIncompatible, got {other:?}"),
+    }
     server_task.await.expect("server task");
 }
 

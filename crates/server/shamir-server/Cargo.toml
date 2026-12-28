@@ -137,7 +137,6 @@ sefer-alloc = { version = "0.2.1", features = ["production"] }
 # /metrics output (the process metrics register against a different global).
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
-metrics-process = "2"
 
 # Admin shell (PR1, design §7/§9): strict profile directory ownership checks.
 # In-workspace path edge only — no new registry crate.
@@ -175,6 +174,10 @@ tokio = { version = "1", features = ["test-util"] }
 # `*_for_test` handles, which only exist with the opt-in `test-util` feature.
 # Dev-only; production builds of shamir-server never enable it.
 shamir-db = { path = "../../engine/shamir-db", features = ["test-util"] }
+# #2596: the interactive-tx budget tests arm the table layer's statement
+# pause seam (`StatementPause`), which exists only with the `test-util`
+# feature. Dev-only; production builds of shamir-server never enable it.
+shamir-engine-table = { path = "../../engine/shamir-engine-table", features = ["test-util"] }
 serial_test = "3"
 # W-2/W-3 (#789): construct QueryValue::Dec/Big test fixtures for keyset
 # cursor bookmark-typing regression tests (cursor_handler_tests.rs). Same

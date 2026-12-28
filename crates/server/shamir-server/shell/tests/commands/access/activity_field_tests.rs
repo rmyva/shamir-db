@@ -130,7 +130,7 @@ fn hostile_text_does_not_drop_the_row() {
 /// (`crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs`).
 /// The list is pinned here on purpose: the labels are `&'static str` literals
 /// in that match, not exported constants.
-const OP_LABELS: [&str; 81] = [
+const OP_LABELS: [&str; 77] = [
     "admin:access_tree",
     "admin:add_group_member",
     "admin:add_schema_rule",
@@ -150,7 +150,6 @@ const OP_LABELS: [&str; 81] = [
     "admin:chgrp",
     "admin:chmod",
     "admin:chown",
-    "admin:commit_migration",
     "admin:create_db",
     "admin:create_function",
     "admin:create_function_folder",
@@ -188,7 +187,6 @@ const OP_LABELS: [&str; 81] = [
     "admin:list_publications",
     "admin:list_subscriptions",
     "admin:list_validators",
-    "admin:migration_status",
     "admin:purge_history",
     "admin:remove_group_member",
     "admin:remove_schema_rule",
@@ -202,12 +200,10 @@ const OP_LABELS: [&str; 81] = [
     "admin:rename_validator",
     "admin:replication_status",
     "admin:revoke_role",
-    "admin:rollback_migration",
     "admin:set_buffer_config",
     "admin:set_retention",
     "admin:set_table_schema",
     "admin:start_backup",
-    "admin:start_migration",
     "admin:unbind_validator",
     "read",
     "tx_open",

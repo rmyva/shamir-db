@@ -444,6 +444,18 @@ planned key change through an independent trusted channel.
 обязательной активации (SESSION_RESUMPTION.md §2). Рабочая сессия открывается
 кадром activation grant; ключ строки сессии — её `internal_identity`.
 
+7.1.1. Каждый кадр grant (вход по паролю, вход по ключу, activation,
+reconnect) и REST-открытие сессии несут объявленный сервером диапазон
+поддерживаемых мажорных версий языка запросов: слот grant — массив MessagePack
+из двух элементов `u8` `[min, max]` (SESSION_RESUMPTION.md §1.1). Скаляр в
+слоте — прежнее, до-диапазонное чтение: сервер диапазон не объявил, это старый
+узел. `nil` — слота нет, читается так же. Клиент выбирает наибольший общий
+мажор из диапазона и шлёт его в `query_version` каждого запроса; пересекающихся
+мажоров нет или диапазон не объявлен — соединение не открывается: клиент даёт
+одну типизированную ошибку, называющую оба диапазона, до первого запроса
+(Rust `ClientError::QueryVersionIncompatible`, Node и TypeScript — код
+`query_version_incompatible`).
+
 7.2. Server in-memory state:
 ```
 struct Session {

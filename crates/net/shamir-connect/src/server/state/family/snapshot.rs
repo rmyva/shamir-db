@@ -207,6 +207,11 @@ pub struct RestSessionGrant {
     pub generation_nonce: GenerationNonce,
     /// Login time of the family.
     pub created_at_ns: u64,
+    /// Smallest query-language major the server supports; the store does
+    /// not know the version list, so the caller threads it in.
+    pub query_version_min: u8,
+    /// Largest query-language major the server supports.
+    pub query_version_max: u8,
 }
 
 impl core::fmt::Debug for RestSessionGrant {

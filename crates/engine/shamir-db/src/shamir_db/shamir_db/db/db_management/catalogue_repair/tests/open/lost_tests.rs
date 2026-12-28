@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::engine::repo::{BoxRepoFactory, RepoConfig};
+use crate::engine::table::TableConfig;
 use crate::types::value::QueryValue;
 use crate::wait_released::wait_released;
 
@@ -61,6 +63,45 @@ async fn a_repository_with_a_deleted_directory_stays_lost_until_accepted() {
         assert!(db.get_db("a").unwrap().has_repo("main"));
         assert!(has_row(&db, "a", "side", &sibling).await);
     }
+}
+
+/// The `on_disk` field is written only from a directory check that covers
+/// BOTH directories (`missing_dir` walks the store and the journal), and the
+/// journal itself exists BEFORE the row is saved: the rendezvous parks inside
+/// `save_repository`'s durable tail (`repository.rs` calls it after the repo
+/// was opened) and the directories are asserted there. A journal created
+/// only after the save would make the parked assertion fail, and a row
+/// saved without both directories would later hide a real loss from the
+/// doctor (`lost_part` requires `on_disk`).
+#[tokio::test]
+async fn the_journal_exists_when_the_on_disk_row_is_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let (db, _) = database(temp.path()).await;
+    let dir = temp.path().join("a-late");
+
+    let config =
+        RepoConfig::new("late", BoxRepoFactory::fjall_raw(&dir)).add_table(TableConfig::new("t"));
+    let tail = db.system_store().arm_durability_tail_rendezvous(1);
+    let mut create = Box::pin(db.add_repo("a", config));
+    tokio::select! {
+        res = &mut create => panic!("the save was never parked at: {res:?}"),
+        () = tail.parked() => {}
+    }
+
+    // Parked inside the save of the repository row, before its WAL sync.
+    let [store, journal] = repo_parts(&dir);
+    assert!(store.is_dir(), "store directory at the save seam");
+    assert!(journal.is_dir(), "journal directory at the save seam");
+
+    tail.release();
+    create.await.expect("add_repo completes");
+    let row = db
+        .system_store()
+        .load_repository_record("a", "late")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get("on_disk"), Some(&QueryValue::Bool(true)));
 }
 
 /// An old repository row without the `on_disk` field opens without the loss

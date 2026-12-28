@@ -85,13 +85,26 @@ fn upgrade_state_name(state: UpgradeState) -> FunctionUpgradeState {
     }
 }
 
-/// `lang` validation shared by create/check (PROC-0 D6 rule 1): the explicit
-/// `lang` must name the supplied payload field. `payload` is `Some("wasm")`,
+/// `lang` validation shared by create/check (PROC-0 D6 rule 1) and by the
+/// validator registration wire (same rule: the explicit `lang` must name the
+/// supplied payload field). `payload` is `Some("wasm")`,
 /// `Some("source")` or `None`; callers only invoke this against a supplied
-/// field, so `None` never reaches the mismatch arms. `lang = "shamir"` names
-/// the source field — compiled in-process by the host shamir service.
-pub(super) fn validate_lang(lang: Option<&str>, payload: Option<&str>) -> Result<(), String> {
+/// field, so `None` only matters for the `source` rule below. `lang = "shamir"`
+/// names the source field. Rust sources are no longer built by the server:
+/// `lang = "rust"` is refused with build-and-upload-wasm guidance, and a
+/// `source` payload without an explicit `lang` is refused as well.
+pub(in crate::shamir_db::execute) fn validate_lang(
+    lang: Option<&str>,
+    payload: Option<&str>,
+) -> Result<(), String> {
     match lang {
+        None if payload == Some("source") => Err(
+            "lang is required for source; accepted value: \"shamir\"".to_string(),
+        ),
+        Some("rust") if payload == Some("source") => Err(
+            "the server does not build Rust; build the module (`cargo build --target wasm32-unknown-unknown --release`) and upload it as wasm"
+                .to_string(),
+        ),
         Some("shamir") if payload == Some("wasm") => Err(
             "lang \"shamir\" requires the \"source\" field, but \"wasm\" was supplied".to_string(),
         ),
@@ -150,6 +163,7 @@ impl ShamirAdminExecutor {
             FunctionValidatorReceiptDto::DescribeFunction(DescribeFunctionReceipt {
                 name: d.name.clone(),
                 lang: d.lang.clone(),
+                lang_version: d.lang_version.map(Some),
                 origin: d.origin_claim.clone().map(Some),
                 abi: d.abi_version.map(Some),
                 hash: d.hash.clone().map(Some),
@@ -235,15 +249,13 @@ impl ShamirAdminExecutor {
             .await
             .map_err(facade_err)?
         } else {
-            // `spec.source` is Some: the exactly-one guard above proves it.
+            // Lang-aware dispatch: `validate_lang` above only accepts
+            // lang = "shamir" with a source payload, so this arm is the
+            // only reachable source dispatch.
             let src = spec.source.as_deref().expect("source present");
-            // Lang-aware dispatch: shamir compiles in-process through the
-            // check-only service path.
-            let shamir = spec.lang.as_deref() == Some("shamir");
-            let source = if shamir {
-                FunctionSource::Shamir(src)
-            } else {
-                FunctionSource::Source(src)
+            let source = match spec.lang.as_deref() {
+                Some("shamir") => FunctionSource::Shamir(src),
+                _ => unreachable!("validate_lang accepted a non-shamir source lang"),
             };
             on_heap(|| {
                 self.shamir

@@ -47,9 +47,6 @@ const vectorCanonical = (v: (typeof vectorFixture.vectors)[number]): Uint8Array 
     case 'drop_table': return canonicalBatchOp(str(f, 'db'), { drop_table: str(f, 'name'), repo: str(f, 'repo'), cascade: flag(f, 'cascade'), if_exists: flag(f, 'if_exists') });
     case 'drop_index': return canonicalBatchOp(str(f, 'db'), { drop_index: str(f, 'name'), repo: str(f, 'repo'), table: str(f, 'table'), if_exists: flag(f, 'if_exists') });
     case 'drop_user': return canonicalBatchOp('', { drop_user: str(f, 'name'), if_exists: flag(f, 'if_exists') });
-    case 'start_migration': return canonicalBatchOp(str(f, 'db'), { start_migration: str(f, 'name'), repo: str(f, 'repo'), dst_repo: str(f, 'dst_repo'), dst_engine: str(f, 'dst_engine'), dst_path: optStr(f, 'dst_path') });
-    case 'commit_migration': return canonicalBatchOp(str(f, 'db'), { commit_migration: str(f, 'name') });
-    case 'rollback_migration': return canonicalBatchOp(str(f, 'db'), { rollback_migration: str(f, 'name') });
     case 'grant_role': return canonicalBatchOp('', { grant_role: str(f, 'role'), user: str(f, 'user') });
     case 'revoke_role': return canonicalBatchOp('', { revoke_role: str(f, 'role'), user: str(f, 'user') });
     case 'chmod': return canonicalBatchOp('', { chmod: resource(), mode: Number(f.mode) });
@@ -83,8 +80,8 @@ describe('canonical v2 encoder', () => {
     // The token-admin ops (tags 32-35) were removed from the client with the
     // token-admin surface; their fixture vectors no longer apply to this encoder.
     const vectors = vectorFixture.vectors.filter(v => !['create_api_token', 'list_api_tokens', 'revoke_api_token', 'revoke_user_tokens'].includes(v.op));
-    expect(vectors).toHaveLength(32);
-    const liveTags = [...Array.from({ length: 31 }, (_, i) => i + 1), 0x24];
+    expect(vectors).toHaveLength(29);
+    const liveTags = [...Array.from({ length: 31 }, (_, i) => i + 1).filter(tag => tag < 6 || tag > 8), 0x24];
     const tags = new Set<number>();
     const sessionId = fromHex(vectorFixture.session_id_hex);
     const key = createHash('sha256').update('shamir-db hmac key v1\0').update(sessionId).digest();

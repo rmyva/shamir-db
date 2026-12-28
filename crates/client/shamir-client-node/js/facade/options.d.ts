@@ -9,8 +9,8 @@
  * Deadlines, here and in every other options type: `0` is no deadline. Omitted,
  * `connectTimeoutMs` is 10000, `handshakeTimeoutMs` 30000 and
  * `requestTimeoutMs` 35000, except that a long operation the server runs to
- * completion (index create or rename, table rename, schema change, migration
- * start, apply and commit, history purge, function and validator compilation)
+ * completion (index create or rename, table rename, schema change, application-schema
+ * migration apply, history purge, function and validator compilation)
  * has no deadline unless `requestTimeoutMs` is set.
  */
 export interface ConnectOptions {

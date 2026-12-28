@@ -579,15 +579,33 @@ impl ShamirDbHandler {
 /// Bodies above this decode off the async worker.
 const OFF_WORKER_BODY_BYTES: usize = 1024 * 1024;
 
-/// Run `decode`, telling a multi-thread runtime to move its other tasks away
-/// for a large body.
-fn off_worker_if_large<T>(len: usize, decode: impl FnOnce() -> T) -> T {
-    if len > OFF_WORKER_BODY_BYTES
-        && Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread
-    {
-        tokio::task::block_in_place(decode)
-    } else {
-        decode()
+impl ShamirDbHandler {
+    /// Run `decode`, letting a multi-thread runtime reschedule its other
+    /// tasks around a large body. THE single offload branch: threshold,
+    /// runtime-flavour guard and `block_in_place` live only here. Under
+    /// `cfg(test)`, a probe installed via `with_decode_offload_probe` is
+    /// observed INSIDE the exact `block_in_place` closure. The handshake
+    /// (`DecodeProbe::enter_and_wait_for_probe_tick`) can only complete when
+    /// that closure actually runs (the offload branch was taken) AND the
+    /// runtime scheduled the probe task inside it, before the actual decode
+    /// call. It does NOT claim the decode moved to the dedicated blocking
+    /// pool: `block_in_place` keeps the task on its own converted worker.
+    /// Mutating this method to a direct decode fails the witness test instead
+    /// of passing through a duplicated branch.
+    fn off_worker_if_large<T>(&self, len: usize, decode: impl FnOnce() -> T) -> T {
+        if len > OFF_WORKER_BODY_BYTES
+            && Handle::current().runtime_flavor() == RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(|| {
+                #[cfg(test)]
+                if let Some(probe) = self.begin_pause.decode_probe.as_ref() {
+                    probe.enter_and_wait_for_probe_tick();
+                }
+                decode()
+            })
+        } else {
+            decode()
+        }
     }
 }
 
@@ -611,7 +629,7 @@ impl RequestHandler for ShamirDbHandler {
         request_id: Option<u32>,
     ) -> shamir_connect::server::dispatch::HandlerFuture<'a> {
         Box::pin(async move {
-            let decoded = off_worker_if_large(req.len(), || {
+            let decoded = self.off_worker_if_large(req.len(), || {
                 super::super::native_handler::decode_request_gated(req)
             });
             let request = match decoded {
@@ -639,20 +657,6 @@ impl RequestHandler for ShamirDbHandler {
 }
 
 impl ShamirDbHandler {
-    /// Handle an already decoded request through the native authorization and execution path.
-    #[cfg(test)]
-    pub(crate) async fn handle_decoded(
-        &self,
-        session: &Session,
-        request: DbRequest,
-        conn: &ConnectionServices,
-    ) -> Result<Vec<u8>, String> {
-        // R4b-1 — compatibility path has no request id; rid callers use the variant below.
-        crate::db_handler::subscribe_handler::with_projected_reply_slot(|| {
-            self.handle_decoded_with_request_id(session, request, conn, None)
-        })
-        .await
-    }
     /// R4b-1 — rid-carrying variant of [`Self::handle_decoded`]. The
     /// client's OPTIONAL wire `rid` is carried alongside the minted
     /// [`RequestExecId`] into the in-flight activity entry; it never

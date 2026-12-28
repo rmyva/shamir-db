@@ -7,7 +7,6 @@ use std::future::Future;
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_builder::query::Query;
 
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
 use crate::engine::repo::{BoxRepoFactory, RepoConfig, RepoWritePermit};
@@ -225,34 +224,6 @@ async fn a_renamed_database_is_not_live_before_its_row() {
     drop(catalogue);
     rename.await.expect("rename");
     assert!(!may_read(&db, "other", "main", "secret").await);
-}
-
-/// The destination of an engine migration is published without catalogue rows.
-#[tokio::test]
-async fn a_migration_destination_is_closed() {
-    let db = fixture().await;
-    db.enable_experimental_migration_api();
-    let mut start = Batch::new();
-    start
-        .try_op(
-            "m",
-            ddl::start_migration("secret", "cold", "in_memory").hmac("x"),
-        )
-        .expect("build start_migration");
-    db.execute(DB, &start.try_build().expect("batch request encoding"))
-        .await
-        .expect("start migration");
-
-    assert!(!may_read(&db, DB, "cold", "secret").await);
-
-    let mut read = Batch::new();
-    read.query(
-        "all",
-        Query::with_repo("cold", "secret").build().expect("query"),
-    );
-    db.execute_as(USER, DB, &read.build())
-        .await
-        .expect_err("the copy of a private table is private");
 }
 
 /// The one dependent of the open default for a live name: a registration made

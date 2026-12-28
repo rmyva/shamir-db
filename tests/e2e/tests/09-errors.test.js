@@ -4,16 +4,16 @@
  * `ShamirDbError` carrying `.code` and `.retryable` (see
  * `crates/client/shamir-client-node/js/wrapper.js`).
  *
- * These assertions go through the PUBLIC `shamir-client` package: the shared
+ * These assertions go through the PUBLIC `@shamir/client-node` package: the shared
  * `ctx.client` connected by the orchestrator (`e2e.test.js`) IS a
- * `shamir-client` `ShamirClient`, so a real server error round-trips the
+ * `@shamir/client-node` `ShamirClient`, so a real server error round-trips the
  * typed surface end-to-end. Queries are built with the typed query builder
  * from the TS SDK (`@shamir/client`), exactly as in the neighbouring tests.
  */
 
 'use strict';
 
-const { ShamirDbError, isRetryableCode } = require('shamir-client');
+const { ShamirDbError, isRetryableCode } = require('@shamir/client-node');
 const { Query, filter, ddl } = require('@shamir/client');
 
 module.exports = async function ({ client, fixtures, test, assertThrows, assert }) {

@@ -20,7 +20,7 @@ const {
   ConnectionLostError,
   LoggedOutError,
   ReconnectRequiredError,
-} = require('shamir-client');
+} = require('@shamir/client-node');
 const { startMatrixServer } = require('../helpers/matrix-server');
 const { setupDb } = require('../helpers/fixtures');
 

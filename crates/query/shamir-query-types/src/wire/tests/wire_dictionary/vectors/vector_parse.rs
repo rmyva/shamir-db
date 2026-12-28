@@ -19,6 +19,9 @@ pub(super) struct Vector {
     pub(super) kind: String,
     pub(super) ty: String,
     pub(super) bytes: Vec<u8>,
+    /// Canonical bytes: the expected re-encode when the vector's own bytes
+    /// are not canonical (optional `canonicalHex`; falls back to `bytes`).
+    pub(super) canonical_bytes: Option<Vec<u8>>,
     pub(super) error: Option<String>,
     /// Wire name of the sampled root variant (root-family accept vectors;
     /// REQUIRED for a `nil_form` vector, used to find its bare-id twin).
@@ -60,6 +63,38 @@ pub(super) fn parse_vector(value: &serde_json::Value) -> Result<Vector, String> 
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("bad hex in `{name}`: {e}"))?;
+    let canonical_hex = match obj.get("canonicalHex") {
+        None => None,
+        Some(v) => {
+            let canonical_hex = v
+                .as_str()
+                .ok_or_else(|| format!("`{name}`: `canonicalHex` must be a string"))?;
+            if !canonical_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(format!(
+                    "`canonicalHex` must be lowercase hex without spaces, got `{canonical_hex}`"
+                ));
+            }
+            if canonical_hex.len() % 2 != 0 {
+                return Err(format!(
+                    "`canonicalHex` has an odd number of digits: `{canonical_hex}`"
+                ));
+            }
+            Some(canonical_hex.to_owned())
+        }
+    };
+    let canonical_bytes = match canonical_hex {
+        None => None,
+        Some(canonical_hex) => Some(
+            (0..canonical_hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&canonical_hex[i..i + 2], 16))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("bad canonical hex in `{name}`: {e}"))?,
+        ),
+    };
     let error = match obj.get("error") {
         None => None,
         Some(v) => Some(
@@ -100,6 +135,7 @@ pub(super) fn parse_vector(value: &serde_json::Value) -> Result<Vector, String> 
         kind,
         ty,
         bytes,
+        canonical_bytes,
         error,
         variant,
         nil_form,

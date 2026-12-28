@@ -521,8 +521,6 @@ fn set_buffer_config_wire() {
         max_bytes: 1024,
         max_entries: 100,
         ttl_ms: Some(5000),
-        flush_interval_ms: 500,
-        flush_batch_size: 50,
     };
     let op = ddl::set_buffer_config("users", cfg).build();
     let b = expect_variant!(roundtrip(&op), SetBufferConfig);

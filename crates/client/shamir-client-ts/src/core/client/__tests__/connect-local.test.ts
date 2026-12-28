@@ -389,7 +389,8 @@ describe('ShamirClient.connectLocal', () => {
           generationNonce: GENERATION_NONCE,
           connectionNonce: CONNECTION_NONCE,
           expiresAtNs: BigInt(Date.now()) * 1_000_000n + 3600n * 1_000_000_000n,
-          serverQueryVersion: 2,
+          serverQueryVersion: 6,
+          serverQueryVersionMin: 2,
           dictionaries: grantDictionaries,
         },
       }));
@@ -407,7 +408,8 @@ describe('ShamirClient.connectLocal', () => {
     expect(client.sessionHandle().bytes()).toEqual(HANDLE_BYTES);
     expect(client.sessionHandle().bytes()).not.toEqual(familyIdentity);
     expect(client.generation()).toBe(0n);
-    expect(client.serverQueryVersion()).toBe(2);
+    // [2,6] ∩ [5,5] → the highest common major.
+    expect(client.serverQueryVersion()).toBe(5);
 
     // FK1-D §4: the GRANT-delivered snapshot fills the session's dictionary
     // cache (name ↔ id both directions, exact Inc) — the numeric insert path

@@ -30,7 +30,7 @@ impl super::inner::SortedIndexManager {
         // interner OR after load on bootstrap) so the one-shot Vec clone
         // is acceptable.
         self.indexes.rcu(|cur| {
-            let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
+            let mut new_vec: Vec<SortedIndexDefinition> = (**cur).clone();
             for def in new_vec.iter_mut() {
                 if def.included_fields.is_empty() {
                     continue;
@@ -72,7 +72,7 @@ impl super::inner::SortedIndexManager {
         record: &(impl RecordRef + ?Sized),
         version: u64,
     ) -> DbResult<Vec<IndexWriteOp>> {
-        if self.indexes.load_local().is_empty() {
+        if self.indexes.load().is_empty() {
             return Ok(Vec::new());
         }
         let defs = self.snapshot();
@@ -115,7 +115,7 @@ impl super::inner::SortedIndexManager {
         R: RecordRef + ?Sized + 'a,
         I: IntoIterator<Item = (&'a RecordId, &'a R)> + Clone,
     {
-        if self.indexes.load_local().is_empty() {
+        if self.indexes.load().is_empty() {
             return Ok(Vec::new());
         }
         let defs = self.snapshot();
@@ -156,7 +156,7 @@ impl super::inner::SortedIndexManager {
         new: &(impl RecordRef + ?Sized),
         version: u64,
     ) -> DbResult<Vec<IndexWriteOp>> {
-        if self.indexes.load_local().is_empty() {
+        if self.indexes.load().is_empty() {
             return Ok(Vec::new());
         }
         let defs = self.snapshot();
@@ -230,7 +230,7 @@ impl super::inner::SortedIndexManager {
         record_id: &RecordId,
         record: &(impl RecordRef + ?Sized),
     ) -> DbResult<Vec<IndexWriteOp>> {
-        if self.indexes.load_local().is_empty() {
+        if self.indexes.load().is_empty() {
             return Ok(Vec::new());
         }
         let defs = self.snapshot();
@@ -381,7 +381,7 @@ impl super::inner::SortedIndexManager {
         R: RecordRef + ?Sized + 'a,
         I: IntoIterator<Item = (&'a RecordId, &'a R)> + Clone,
     {
-        if self.indexes.load_local().is_empty() {
+        if self.indexes.load().is_empty() {
             return Ok(());
         }
         let defs = self.snapshot();

@@ -51,6 +51,7 @@ struct FixedInputs {
     challenge_transcript_hash_hex: String,
     receipt_sig_hex: String,
     server_query_version: u8,
+    server_query_version_min: u8,
     dictionary_database: String,
     dictionary_repo: String,
     dictionary_incarnation_hex: String,
@@ -136,6 +137,7 @@ fn sample_session_grant(fixed: &FixedInputs) -> SessionGrant {
         ),
         expires_at_ns: fixed.expires_at_ns,
         server_query_version: fixed.server_query_version,
+        server_min_query_version: Some(fixed.server_query_version_min),
         dictionaries: vec![RepoDictionarySnapshot {
             database: fixed.dictionary_database.clone(),
             repo: fixed.dictionary_repo.clone(),
@@ -282,6 +284,19 @@ fn key_login_grant_vector() {
     let bytes = frame.encode().expect("encode");
     assert_vector(&bytes, &v.expected.key_login_grant_hex);
     assert_eq!(KeyLoginGrantFrame::decode(&bytes).expect("decode"), frame);
+    // Decode the VECTOR bytes themselves: the version slot is the fixarray
+    // `[min 2, max 5]`, so the grant announces the announced range.
+    let vector_bytes = hex_to_vec(&v.expected.key_login_grant_hex);
+    let decoded = KeyLoginGrantFrame::decode(&vector_bytes).expect("vector bytes decode");
+    assert_eq!(
+        decoded.session.server_query_version, 5,
+        "vector announces max 5"
+    );
+    assert_eq!(
+        decoded.session.server_min_query_version,
+        Some(2),
+        "vector announces min 2"
+    );
 }
 
 #[test]
@@ -328,6 +343,19 @@ fn activation_vectors() {
     let bytes = grant.encode().expect("encode");
     assert_vector(&bytes, &v.expected.activation_grant_hex);
     assert_eq!(ActivationGrantFrame::decode(&bytes).expect("decode"), grant);
+    // Decode the VECTOR bytes themselves: the version slot is the fixarray
+    // `[min 2, max 5]`, so the grant announces the announced range.
+    let vector_bytes = hex_to_vec(&v.expected.activation_grant_hex);
+    let decoded = ActivationGrantFrame::decode(&vector_bytes).expect("vector bytes decode");
+    assert_eq!(
+        decoded.session.server_query_version, 5,
+        "vector announces max 5"
+    );
+    assert_eq!(
+        decoded.session.server_min_query_version,
+        Some(2),
+        "vector announces min 2"
+    );
 }
 
 #[test]
@@ -415,6 +443,19 @@ fn reconnect_vectors() {
     let bytes = grant.encode().expect("encode");
     assert_vector(&bytes, &v.expected.reconnect_grant_hex);
     assert_eq!(ReconnectGrantFrame::decode(&bytes).expect("decode"), grant);
+    // Decode the VECTOR bytes themselves: the version slot is the fixarray
+    // `[min 2, max 5]`, so the grant announces the announced range.
+    let vector_bytes = hex_to_vec(&v.expected.reconnect_grant_hex);
+    let decoded = ReconnectGrantFrame::decode(&vector_bytes).expect("vector bytes decode");
+    assert_eq!(
+        decoded.session.server_query_version, 5,
+        "vector announces max 5"
+    );
+    assert_eq!(
+        decoded.session.server_min_query_version,
+        Some(2),
+        "vector announces min 2"
+    );
 }
 
 #[test]

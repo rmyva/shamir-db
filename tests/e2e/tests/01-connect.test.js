@@ -5,12 +5,12 @@
  * Also carries the napi-binding card regressions (RV-CLIENT-NODE-067017C8 /
  * 105a725d / f90a248f): a controlled TCP forwarding proxy gates the real
  * server's replies so request overlap and close ordering can be observed
- * deterministically through the public `shamir-client` package.
+ * deterministically through the public `@shamir/client-node` package.
  */
 
 'use strict';
 
-const { ShamirClient } = require('shamir-client');
+const { ShamirClient } = require('@shamir/client-node');
 const { encodeReplRequest, decodeReplResponse } = require('@shamir/client/numeric');
 const { createControlledProxy } = require('../helpers/controlled-proxy');
 

@@ -53,8 +53,6 @@ def fields(vector):
         "drop_table": lambda: s("db") + s("repo") + s("name") + b("cascade") + b("if_exists"),
         "drop_index": lambda: s("db") + s("repo") + s("table") + s("name") + b("if_exists"),
         "drop_user": lambda: s("name") + b("if_exists"),
-        "start_migration": lambda: s("db") + s("repo") + s("name") + s("dst_repo") + s("dst_engine") + optional(f["dst_path"], string),
-        "commit_migration": lambda: s("db") + s("name"), "rollback_migration": lambda: s("db") + s("name"),
         "grant_role": lambda: s("role") + s("user"), "revoke_role": lambda: s("role") + s("user"),
         "chmod": lambda: resource(f["resource_kind"], f["resource"]) + u16(f["mode"]),
         "chown": lambda: resource(f["resource_kind"], f["resource"]) + u64(f["owner"]),

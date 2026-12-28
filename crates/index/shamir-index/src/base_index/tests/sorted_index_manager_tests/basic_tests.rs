@@ -757,7 +757,7 @@ async fn rv_index_0577e3c4_direct_update_batches_into_one_transact() {
 
 /// Old-code failure: singular planners consumed `iter_indexes()`, which
 /// deep-cloned every `SortedIndexDefinition` on every row. The borrowed
-/// snapshot returns the shared node-local Arc with one refcount bump.
+/// snapshot returns the shared Arc with one refcount bump.
 #[tokio::test]
 async fn rv_index_8f977bf5_sorted_snapshot_shares_arc_without_cloning_defs() {
     let (_, mgr) = fresh_mgr().await;

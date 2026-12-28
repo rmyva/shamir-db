@@ -160,6 +160,9 @@ use runner::{param_subst, producers, query_runner, result_size};
 pub use authorized::{registration_changed, AccessGate, Authorized};
 pub use batch_execute::execute_batch;
 pub use control::scope_fence::check_field_scopes;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub use exec::exec_scope::in_tokio_deadline_clock_scope;
 pub use exec_scope::ExecScope;
 pub use execution_deadline::ExecutionDeadline;
 pub use executor_traits::{

@@ -387,6 +387,9 @@ function validateFunctionCodeSize(source: string | undefined, wasm: string | und
   }
 }
 
+const RUST_LANG_GUIDANCE =
+  'build with `cargo build --target wasm32-unknown-unknown --release` and upload the wasm module';
+
 function validateFunctionDefaults(
   lang: string | undefined,
   hasWasm: boolean,
@@ -394,13 +397,26 @@ function validateFunctionDefaults(
   security: string | undefined,
   visibility: string | undefined,
 ): void {
-  const validLanguage =
-    lang === undefined ||
-    (hasWasm && lang === 'wasm') ||
-    (!hasWasm && (lang === 'rust' || lang === 'shamir'));
-  if (!validLanguage) {
-    fail('function language must match its source/module representation');
+  if (hasWasm) {
+    // `lang` stays OPTIONAL only for wasm; anything other than 'wasm' is refused.
+    if (lang === 'rust') {
+      fail(`function language 'rust' is not accepted for wasm modules — the only accepted value is 'wasm'; ${RUST_LANG_GUIDANCE}`);
+    }
+    if (lang !== undefined && lang !== 'wasm') {
+      fail(`function language '${lang}' is not accepted for wasm modules — the only accepted value is 'wasm'`);
+    }
+  } else if (lang === 'rust') {
+    // Source spec with explicit 'rust': refused with wasm-build guidance.
+    fail(`function language 'rust' is not accepted for source — the only accepted value is 'shamir'; ${RUST_LANG_GUIDANCE}`);
+  } else if (lang !== undefined && lang !== 'shamir') {
+    fail(`function language '${lang}' is not accepted for source — the only accepted value is 'shamir'`);
   }
+  // NOTE: an ABSENT `lang` on a source spec stays accepted at the MODEL layer
+  // (wire tolerance; the canonical encoder resolves the unchanged 'rust'
+  // default, and the Rust-pinned canonical vector fixtures — raw ops without
+  // `lang` — must keep reproducing today's bytes byte-for-byte). The
+  // REQUIRED-at-caller enforcement lives in the DDL builders (TypeError) and
+  // the migration DDL wrappers (typed MigrationError), not here.
   if (optimize !== undefined && !OPTIMIZE_MODES.has(optimize)) {
     fail('unsupported function optimization mode is not admitted');
   }

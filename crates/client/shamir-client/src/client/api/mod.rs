@@ -13,7 +13,12 @@ pub(crate) use codec::TestRequestFrame;
 
 #[cfg(test)]
 pub(crate) use codec::decode_db_response;
-pub(crate) use codec::{decode_db_response_checked, encode_request_into, validate_records_for_ops};
+#[cfg(test)]
+pub(crate) use codec::stamp_query_version;
+pub(crate) use codec::{
+    decode_db_response_checked, encode_request_into, encode_stamped_request_into,
+    validate_records_for_ops,
+};
 
 #[cfg(test)]
 pub(crate) use request::replication_status_slot::{

@@ -17,6 +17,7 @@ fn sample_session_grant() -> SessionGrant {
         connection_nonce: crate::common::handle::ConnectionNonce::from_bytes([0x51; 32]),
         expires_at_ns: 1_000_000_000_000,
         server_query_version: 5,
+        server_min_query_version: None,
         dictionaries: Vec::new(),
     }
 }

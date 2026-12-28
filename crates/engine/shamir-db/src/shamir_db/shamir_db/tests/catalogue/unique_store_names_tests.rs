@@ -224,7 +224,7 @@ async fn durability_tail_failure_retry_reconciles_registration_and_is_idempotent
     assert!(dbi.get_table("main", "b").await.is_err());
     assert!(matches!(
         source.insert(&InnerValue::Str("stale-write".into())).await,
-        Err(crate::DbError::MigrationFrozen { table }) if table == "a"
+        Err(crate::DbError::RenameFrozen { table }) if table == "a"
     ));
     assert_rows(&source, &expected).await;
     assert!(db

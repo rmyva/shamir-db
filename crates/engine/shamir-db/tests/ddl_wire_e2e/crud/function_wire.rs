@@ -244,8 +244,7 @@ async fn create_lang_shamir_compiles_and_succeeds() {
     b.create_function(
         "op",
         ddl::create_function("fn_shamir")
-            .source("@entry scalar five() -> i64 { return 5; }")
-            .lang("shamir")
+            .source("shamir", "@entry scalar five() -> i64 { return 5; }")
             .build()
             .expect("valid create function"),
     );
@@ -264,9 +263,7 @@ async fn check_lang_shamir_source_reports_and_persists_nothing() {
     b.id(4);
     b.try_check_function(
         "op",
-        ddl::check_function()
-            .source("@entry scalar five() -> i64 { return 5; }")
-            .lang("shamir"),
+        ddl::check_function().source("shamir", "@entry scalar five() -> i64 { return 5; }"),
     )
     .expect("valid check function");
     let req = b.try_build().expect("batch request encoding");
@@ -289,8 +286,7 @@ async fn create_lang_shamir_compile_error_is_a_positioned_code_string() {
     b.create_function(
         "op",
         ddl::create_function("fn_broken")
-            .source("@entry scalar x( -> i64 { }")
-            .lang("shamir")
+            .source("shamir", "@entry scalar x( -> i64 { }")
             .build()
             .expect("valid create function"),
     );
@@ -312,9 +308,9 @@ async fn create_lang_shamir_procedure_with_database_calls_succeeds() {
         "op",
         ddl::create_function("fn_procedure")
             .source(
+                "shamir",
                 "@entry procedure find(key: i64) -> i64 { let user: { id: i64 }? = db_get(\"users\", key); if (is_null(user)) { return -1; } return unwrap(user).id; }",
             )
-            .lang("shamir")
             .build()
             .expect("valid create function"),
     );
@@ -336,9 +332,9 @@ async fn create_lang_shamir_scalar_with_database_calls_is_rejected_with_t007() {
         "op",
         ddl::create_function("fn_scalar_db")
             .source(
+                "shamir",
                 "@entry scalar probe() -> i64 { let rows: [{ id: i64 }] = db_query(\"users\", null); return 1; }",
             )
-            .lang("shamir")
             .build()
             .expect("valid create function"),
     );

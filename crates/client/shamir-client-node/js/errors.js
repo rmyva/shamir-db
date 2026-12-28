@@ -234,6 +234,27 @@ class RestConfigError extends Error {
   }
 }
 
+/**
+ * The server and this client share no query-language major, or the server
+ * announced none: the connection failed before the first request.
+ * `serverMin` and `serverMax` are `null` where the server sent no range
+ * (legacy scalar or nothing). Never retryable against the same server.
+ */
+class QueryVersionIncompatibleError extends Error {
+  constructor(clientMin, clientMax, serverMin, serverMax) {
+    const range = (min, max) => `${min === null ? 'none' : min}–${max === null ? 'none' : max}`;
+    super(`query version incompatible: this client supports ${clientMin}–${clientMax}, `
+      + `the server supports ${range(serverMin, serverMax)}`);
+    this.name = 'QueryVersionIncompatibleError';
+    this.code = 'query_version_incompatible';
+    this.retryable = false;
+    this.clientMin = clientMin;
+    this.clientMax = clientMax;
+    this.serverMin = serverMin;
+    this.serverMax = serverMax;
+  }
+}
+
 /** The handshake contexts of the Rust client that are session authentication. */
 const SESSION_AUTH_CODES = {
   'activation session identity mismatch': 'activation_mismatch',
@@ -276,6 +297,12 @@ const REASONS = [
   [/^rest_unknown_outcome:(none|unknown):(.*)$/s,
     ([, lost, detail]) => new RestUnknownOutcomeError(detail, lost === 'unknown')],
   [/^rest_not_sent:(.*)$/s, ([, detail]) => new RestNotSentError(detail)],
+  [/^query_version_incompatible:(\d+):(\d+):(none|\d+):(none|\d+)$/,
+    ([, clientMin, clientMax, serverMin, serverMax]) => new QueryVersionIncompatibleError(
+      Number(clientMin),
+      Number(clientMax),
+      serverMin === 'none' ? null : Number(serverMin),
+      serverMax === 'none' ? null : Number(serverMax))],
 ];
 
 function typedError(error) {
@@ -315,6 +342,7 @@ module.exports = {
     LoggedOutError,
     SessionAuthError,
     RestConfigError,
+    QueryVersionIncompatibleError,
     // The names `@shamir/client` gives the same conditions.
     ConnectionLostError: ConnectionClosedError,
     ShamirServerError: ServerEnvelopeError,

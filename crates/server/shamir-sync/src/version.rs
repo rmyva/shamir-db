@@ -38,6 +38,26 @@ pub const SUPPORTED_QUERY_LANG_VERSIONS: &[u32] = &[5];
 /// The query-language version the server prefers to advertise.
 pub const CURRENT_QUERY_LANG_VERSION: u32 = shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION;
 
+/// The query-language range this server announces in every session grant:
+/// the smallest and the largest supported major. Single source of truth
+/// for both the stream grants and the REST grant.
+#[inline]
+pub fn query_version_range() -> (u8, u8) {
+    assert!(
+        !SUPPORTED_QUERY_LANG_VERSIONS.is_empty(),
+        "supported query-language versions must not be empty"
+    );
+    let min = SUPPORTED_QUERY_LANG_VERSIONS
+        .iter()
+        .copied()
+        .min()
+        .expect("supported query-language versions must not be empty");
+    (
+        u8::try_from(min).expect("query version fits u8"),
+        u8::try_from(CURRENT_QUERY_LANG_VERSION).expect("query version fits u8"),
+    )
+}
+
 /// Version-mismatch error.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VersionError {

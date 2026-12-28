@@ -63,7 +63,7 @@ impl SortedIndexManager {
     /// read checks it after its last lookup: true then means no drop or rename
     /// came between the plan and the answer.
     pub fn is_current(&self, planned: PlannedIndex) -> bool {
-        self.indexes.load_local().iter().any(|d| {
+        self.indexes.load().iter().any(|d| {
             d.name_interned == planned.name_interned
                 && d.instance_epoch == planned.instance_epoch
                 && d.state == IndexState::Ready
@@ -79,7 +79,7 @@ impl SortedIndexManager {
         }
         let building = self
             .indexes
-            .load_local()
+            .load()
             .iter()
             .any(|d| d.name_interned == name_interned && d.state == IndexState::Building);
         (!building).then_some(guard)
@@ -118,7 +118,7 @@ impl SortedIndexManager {
         // The backfill breaks the proof again for a row without a value.
         self.set_row_proof(name_interned, RowProof::Holds { since: 0 });
         self.indexes.rcu(|cur| {
-            let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
+            let mut new_vec: Vec<SortedIndexDefinition> = (**cur).clone();
             if let Some(def) = new_vec
                 .iter_mut()
                 .find(|d| d.name_interned == name_interned)

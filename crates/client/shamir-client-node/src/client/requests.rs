@@ -227,7 +227,8 @@ impl ShamirClient {
         })
     }
 
-    /// Highest query-language version the server advertised; `0` if none.
+    /// Query-language major negotiated at the connection: the highest major
+    /// both this client and the server support.
     #[napi]
     pub fn server_query_version(&self) -> u32 {
         u32::from(self.server_query_version)

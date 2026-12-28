@@ -21,7 +21,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{issue_rest_nonces, open_rest_session};
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
 use shamir_query_types::read::ScopeTable;
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -31,6 +31,7 @@ use super::trust::pinned_connector;
 use crate::client::api::codec::decode_reply_of_any_version;
 use crate::client::api::request::execute_slot_check::check_batch_reply_slots;
 use crate::client::api::{encode_request_into, validate_records_for_ops};
+use crate::client::handshake::negotiate_query_version;
 use crate::client::transport::{build_connector, WssTrust};
 use crate::client::{effective_timeout, request_deadline, Client, DEFAULT_REQUEST_TIMEOUT};
 use crate::error::ClientError;
@@ -59,6 +60,9 @@ pub struct RestSession {
     /// is the server, not a proxy.
     pinned: bool,
     expires_at_ns: u64,
+    /// Query-language major negotiated from the REST grant's OWN announced
+    /// range (#2618); stamped into every request body of this session.
+    server_query_version: u8,
     next_request_id: AtomicU32,
     request_timeout: Option<Duration>,
 }
@@ -130,12 +134,18 @@ impl Client {
             generation_nonce,
             certificate_sha256,
             expires_at_ns,
+            query_version_min,
+            query_version_max,
         } = reply
         else {
             return Err(ClientError::Protocol(
                 "expected RestSessionOpened response".into(),
             ));
         };
+        // The REST grant's OWN announced range is negotiated HERE, before the
+        // session is handed out, so an incompatible grant fails before the
+        // first REST request (#2618).
+        let server_query_version = negotiate_query_version(query_version_min, query_version_max)?;
         Ok(RestSession {
             authority: authority.to_owned(),
             audience,
@@ -146,6 +156,7 @@ impl Client {
             connector: pinned_connector(exact32(&certificate_sha256, "certificate hash")?)?,
             pinned: true,
             expires_at_ns,
+            server_query_version,
             next_request_id: AtomicU32::new(1),
             request_timeout: self.request_timeout,
         })
@@ -177,6 +188,12 @@ impl RestSession {
     /// Absolute session expiry (unix nanoseconds).
     pub fn expires_at_ns(&self) -> u64 {
         self.expires_at_ns
+    }
+
+    /// The query-language major negotiated from the REST grant's announced
+    /// range (#2618); stamped into every request body of this session.
+    pub fn query_version(&self) -> u8 {
+        self.server_query_version
     }
 
     /// `GET /shamir/v1/ping`. Unauthenticated: it only shows the listener
@@ -226,7 +243,10 @@ impl RestSession {
         client.check_declared(request)?;
         client.forget_retired(&retired_by(request));
         let mut body = Vec::new();
-        encode_request_into(&mut body, request)?;
+        encode_request_into(
+            &mut body,
+            &stamped_query_version(request, self.server_query_version),
+        )?;
         let reply = client.roundtrip(&issue_rest_nonces(1)).await?;
         let DbResponse::RestNoncesIssued { nonces, .. } = reply else {
             return Err(ClientError::Protocol(
@@ -367,7 +387,7 @@ impl RestSession {
     ) -> Result<(BatchResponse, Vec<ScopeTable>), ClientError> {
         let op_count = batch.queries.len();
         let declaration = client.declare_cached(db, &mut batch);
-        let mut request = execute_request(db, batch);
+        let mut request = execute_request(self.server_query_version, db, batch);
         let reply = self
             .exchange_declaring(client, db, &mut request, &declaration)
             .await?;
@@ -406,7 +426,7 @@ impl RestSession {
         batch: BatchRequest,
     ) -> Result<BatchResponse, ClientError> {
         let op_count = batch.queries.len();
-        let request = execute_request(db, batch);
+        let request = execute_request(self.server_query_version, db, batch);
         let reply = self.exchange_request(client, &request).await?;
         batch_of(reply, op_count)
     }
@@ -430,9 +450,38 @@ impl RestSession {
     }
 }
 
-fn execute_request(db: &str, batch: BatchRequest) -> DbRequest {
+/// Stamp the REST session's negotiated major on every request body that
+/// carries a query version (#2618), matching the native client's request path.
+/// Requests without a query-version member are returned unchanged.
+fn stamped_query_version(request: &DbRequest, query_version: u8) -> DbRequest {
+    let mut stamped = request.clone();
+    match &mut stamped {
+        DbRequest::WaitForVisibility {
+            query_version: v, ..
+        }
+        | DbRequest::Execute {
+            query_version: v, ..
+        }
+        | DbRequest::TxBegin {
+            query_version: v, ..
+        }
+        | DbRequest::TxExecute {
+            query_version: v, ..
+        }
+        | DbRequest::TxCommit {
+            query_version: v, ..
+        }
+        | DbRequest::CreateCursor {
+            query_version: v, ..
+        } => *v = u32::from(query_version),
+        _ => {}
+    }
+    stamped
+}
+
+fn execute_request(query_version: u8, db: &str, batch: BatchRequest) -> DbRequest {
     DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
+        query_version: u32::from(query_version),
         db: db.to_owned(),
         batch,
     }

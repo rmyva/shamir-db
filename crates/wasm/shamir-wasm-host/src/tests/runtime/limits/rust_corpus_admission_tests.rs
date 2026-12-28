@@ -1,13 +1,12 @@
-use crate::{
-    admit_module, compile_rust_source_blocking, AdmissionLimits, AdmissionPolicy, FunctionError,
-};
+use crate::{admit_module, AdmissionLimits, AdmissionPolicy};
+use shamir_wasm_test_compiler::{compile_rust_source, TestCompileError};
 
 /// Compiles `source`, then asserts the admission gate set accepts the output.
 /// Skips (prints `SKIP`) when the toolchain or target is unavailable.
 async fn assert_corpus_entry_admitted(name: &str, source: &str) {
-    let bytes = match compile_rust_source_blocking(source).await {
+    let bytes = match compile_rust_source(source) {
         Ok(bytes) => bytes,
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP {name}: {msg}");

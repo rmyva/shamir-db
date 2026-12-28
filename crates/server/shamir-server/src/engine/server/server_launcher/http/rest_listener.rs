@@ -84,12 +84,16 @@ pub(in crate::engine::server::server_launcher) async fn spawn_rest_listener(
     };
     let config = RestServerConfig::new(authority)
         .map_err(|_| BootError::Bind("rest_listener.authority is not canonical".to_string()))?;
+    let (rest_query_version_min, rest_query_version_max) =
+        shamir_sync::version::query_version_range();
     env.handler_concrete.bind_rest_control(RestControl::new(
         Arc::clone(env.family_store),
         Arc::clone(env.rest_nonces),
         config.authority().to_owned(),
         config.audience().to_owned(),
         sha256(tls.certificate),
+        rest_query_version_min,
+        rest_query_version_max,
     ));
     let verifier = Arc::new(RestSessionVerifierImpl::new(
         Arc::clone(env.family_store),

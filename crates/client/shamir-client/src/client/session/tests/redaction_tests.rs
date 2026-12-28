@@ -100,6 +100,7 @@ fn grant_handle_and_proof_debug_are_redacted() {
         connection_nonce: ConnectionNonce::from_bytes([0x51; 32]),
         expires_at_ns: 1,
         server_query_version: 0,
+        server_min_query_version: None,
         dictionaries: Vec::new(),
     };
     let debug = format!("{grant:?}");

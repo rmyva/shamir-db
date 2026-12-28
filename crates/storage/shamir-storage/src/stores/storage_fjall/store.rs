@@ -78,7 +78,7 @@ impl Store for FjallStore {
             // `contains_key` here doubles the LSM point-lookup cost of every
             // `set`. The flag is needed by the `Store` trait contract
             // (`set` returns `bool` = "was created") and several callers
-            // consume it (engine's `delete_returning_version`, CachedStore's
+            // consume it (engine's `delete_returning_version`, MemBufferStore's
             // size tracking, the storage fjall tests). fjall 3.x
             // `Keyspace::insert` returns `Result<(), Error>` — no prior-value
             // — so `existed` CANNOT be derived from the write op itself; the

@@ -29,7 +29,7 @@ struct Snapshot {
     types: serde_json::Value,
 }
 
-fn snapshot_ops() -> Vec<String> {
+fn snapshot_ops() -> Vec<(String, u64)> {
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     root.pop();
     root.pop();
@@ -49,10 +49,20 @@ fn snapshot_ops() -> Vec<String> {
         .expect("BatchOp ops array is a list")
         .iter()
         .map(|op| {
-            op.get("variant")
+            let variant = op
+                .get("variant")
                 .and_then(serde_json::Value::as_str)
                 .expect("variant string")
-                .to_owned()
+                .to_owned();
+            let key = op
+                .get("keys")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|keys| keys.first())
+                .and_then(serde_json::Value::as_str)
+                .expect("single numeric wire key")
+                .parse::<u64>()
+                .expect("numeric wire key");
+            (variant, key)
         })
         .collect()
 }
@@ -97,7 +107,7 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
     ),
     (
         "SetBufferConfig",
-        r#"{"set_buffer_config":"x","repo":"main","config":{"max_bytes":1,"max_entries":1,"flush_interval_ms":1,"flush_batch_size":1}}"#,
+        r#"{"set_buffer_config":"x","repo":"main","config":{"max_bytes":1,"max_entries":1}}"#,
     ),
     (
         "GetBufferConfig",
@@ -108,13 +118,6 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
         r#"{"alter_buffer_config":"x","repo":"main","patch":{}}"#,
     ),
     ("List", r#"{"list":"databases"}"#),
-    (
-        "StartMigration",
-        r#"{"start_migration":"x","repo":"main","dst_repo":"x","dst_engine":"x"}"#,
-    ),
-    ("CommitMigration", r#"{"commit_migration":"x"}"#),
-    ("RollbackMigration", r#"{"rollback_migration":"x"}"#),
-    ("MigrationStatus", r#"{"migration_status":"x"}"#),
     (
         "CreateUser",
         r#"{"create_user":"x","password":"x","roles":[]}"#,
@@ -479,10 +482,6 @@ fn payload_sample(variant: &str, json: &str) -> Result<BatchOp, String> {
         "SetBufferConfig" => BatchOp::SetBufferConfig(parse(json)?),
         "GetBufferConfig" => BatchOp::GetBufferConfig(parse(json)?),
         "AlterBufferConfig" => BatchOp::AlterBufferConfig(parse(json)?),
-        "StartMigration" => BatchOp::StartMigration(parse(json)?),
-        "CommitMigration" => BatchOp::CommitMigration(parse(json)?),
-        "RollbackMigration" => BatchOp::RollbackMigration(parse(json)?),
-        "MigrationStatus" => BatchOp::MigrationStatus(parse(json)?),
         "CreateUser" => BatchOp::CreateUser(parse(json)?),
         "DropUser" => BatchOp::DropUser(parse(json)?),
         "GrantRole" => BatchOp::GrantRole(parse(json)?),
@@ -642,10 +641,6 @@ fn exhaustive(value: &BatchOp) {
         | B::GetBufferConfig(_)
         | B::AlterBufferConfig(_)
         | B::List(_)
-        | B::StartMigration(_)
-        | B::CommitMigration(_)
-        | B::RollbackMigration(_)
-        | B::MigrationStatus(_)
         | B::CreateUser(_)
         | B::DropUser(_)
         | B::GrantRole(_)
@@ -722,11 +717,11 @@ fn exhaustive(value: &BatchOp) {
 fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
     let ids = snapshot_ops();
     let cases = samples();
-    assert_eq!(ids.len(), 95);
-    assert_eq!(cases.len(), 95);
+    assert_eq!(ids.len(), 91);
+    assert_eq!(cases.len(), 91);
     assert_eq!(BLOCKED.len(), BLOCKED_COUNT);
     let mut cases = cases.iter();
-    for (index, snapshot_variant) in ids.iter().enumerate() {
+    for (snapshot_variant, wire_id) in ids.iter() {
         let (variant, value) = cases.next().expect("sample for snapshot variant");
         assert_eq!(
             variant, snapshot_variant,
@@ -736,8 +731,8 @@ fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
         let numeric = wire_encode(value).unwrap();
         assert_eq!(
             &numeric[..2],
-            &[0x81, index as u8],
-            "{variant}: numeric form must start with the map marker and declaration id"
+            &[0x81, *wire_id as u8],
+            "{variant}: numeric form must start with the map marker and wire id"
         );
         // The BatchOp serializer is manual numeric, so a plain serializer
         // never emits the retired flattened payload body; it either refuses
@@ -748,7 +743,7 @@ fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
         if let Ok(plain) = rmp_serde::to_vec_named(value) {
             assert_eq!(
                 &plain[..2],
-                &[0x81, index as u8],
+                &[0x81, *wire_id as u8],
                 "{variant}: plain encode must keep the numeric BatchOp envelope"
             );
             if matches!(
@@ -943,4 +938,36 @@ fn batch_op_numeric_rejects_invalid_external_shapes_with_typed_errors() {
         let error = wire_decode::<crate::batch::BatchOp>(bytes).unwrap_err();
         assert!(expected(&error), "{error:?}");
     }
+}
+
+/// The retired table-migration op ids (FK1: a retired wire number is never
+/// handed out again) decode as unknown op ids, whatever payload follows.
+#[test]
+fn batch_op_numeric_refuses_each_retired_migration_op_id() {
+    for id in [22u8, 23, 24, 25] {
+        let frame = [0x81, id, 0xc0];
+        let error = wire_decode::<crate::batch::BatchOp>(&frame).unwrap_err();
+        assert!(
+            matches!(error, StrictIdsError::InvalidIdentifier),
+            "{id}: retired op id must be refused as an unknown id, got {error:?}"
+        );
+    }
+}
+
+/// The removed ops have no named surface either: a named one-entry map is
+/// refused on this wire before any op id is resolved.
+#[test]
+fn batch_op_numeric_refuses_the_retired_migration_named_frame() {
+    let legacy: serde_json::Value =
+        serde_json::from_str(r#"{"start_migration":"x"}"#).expect("legacy named sample JSON");
+    let frame = rmp_serde::to_vec_named(&legacy).expect("legacy named frame generation");
+    assert!(
+        frame.iter().any(|byte| *byte >= 0xa0 && *byte <= 0xbf),
+        "legacy named frame must carry text keys"
+    );
+    let error = wire_decode::<crate::batch::BatchOp>(&frame).unwrap_err();
+    assert!(
+        matches!(error, StrictIdsError::InvalidIdentifier),
+        "named frame must be refused as an invalid (text) field key, got {error:?}"
+    );
 }

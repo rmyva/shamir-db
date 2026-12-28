@@ -108,11 +108,11 @@ impl ShamirAdminExecutor {
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
         // Resolve the target user's database scope so a database owner can
-        // only drop users bound to their own database. This used to read
-        // Store B's `users_table()`; it now reads the injected
-        // PrincipalResolver. With no resolver installed (or an unknown
-        // user) scope resolves to `None` → only a global admin may proceed
-        // (documented safe-but-degraded behaviour, design doc §3.1).
+        // only drop users bound to their own database (task #565). With no
+        // resolver installed (or an unknown user) scope resolves to `None`
+        // → only a global admin may proceed past this gate; the fail-closed
+        // ownership check below then refuses anything the resolver cannot
+        // see (task #2641).
         let scope = self
             .shamir
             .principal_resolver()
@@ -123,32 +123,61 @@ impl ShamirAdminExecutor {
             .await
             .map_err(err_access)?;
 
+        // Task #2630: hold the ownership gate EXCLUSIVE across the
+        // `owned_objects` scan AND `port.drop_user`, so a concurrent
+        // owner-stamping create (which holds the gate SHARED across its
+        // save) cannot commit an orphaning row between the check and the
+        // drop. Contention model: rare admin/DDL op, never a per-record hot
+        // path. Neither `owned_objects` (plain system-store reads) nor the
+        // injected port re-enters this gate, so the exclusive section
+        // cannot deadlock.
+        let _ownership_gate = self.shamir.ownership_gate().write().await;
+
         let Some(port) = self.shamir.user_admin_port() else {
             return Err(err_code(
                 "not_supported",
                 "user administration is not configured on this server".to_string(),
             ));
         };
-        // Objects would keep an owner that no longer exists.
-        if let Some(user) = self
-            .shamir
-            .principal_resolver()
-            .and_then(|r| r.resolve_by_name(&op.drop_user))
-        {
-            let owned = self
-                .owned_objects(Actor::User(user.principal64))
-                .await
-                .map_err(|e| err_code("query", e.to_string()))?;
-            if !owned.is_empty() {
-                return Err(err_code(
-                    "validation",
-                    format!(
-                        "user '{}' still owns {}; change their owner first",
-                        op.drop_user,
-                        owned.join(", ")
-                    ),
-                ));
+        // Task #2641 fail-closed: the port is never called with unresolved
+        // ownership — an unproven drop could orphan objects. The only safe
+        // meaning of an unknown principal is "absent": refused without
+        // IF EXISTS, a provable no-op with it.
+        let Some(resolver) = self.shamir.principal_resolver() else {
+            return Err(err_code(
+                "not_supported",
+                "user administration is not configured on this server".to_string(),
+            ));
+        };
+        let Some(user) = resolver.resolve_by_name(&op.drop_user) else {
+            if op.if_exists {
+                return admin_result(mpack!({
+                    "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
+                    "existed": @(QueryValue::Bool(false)),
+                }));
             }
+            return Err(err_code(
+                "not_found",
+                format!(
+                    "user '{}' does not resolve in the directory; refusing to drop",
+                    op.drop_user
+                ),
+            ));
+        };
+        // Objects would keep an owner that no longer exists.
+        let owned = self
+            .owned_objects(Actor::User(user.principal64))
+            .await
+            .map_err(|e| err_code("query", e.to_string()))?;
+        if !owned.is_empty() {
+            return Err(err_code(
+                "validation",
+                format!(
+                    "user '{}' still owns {}; change their owner first",
+                    op.drop_user,
+                    owned.join(", ")
+                ),
+            ));
         }
         let existed = port
             .drop_user(&op.drop_user)

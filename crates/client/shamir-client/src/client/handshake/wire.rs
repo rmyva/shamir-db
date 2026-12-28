@@ -1,3 +1,4 @@
+use crate::error::ClientError;
 use serde::{ser::SerializeStruct, Deserialize, Serialize};
 use shamir_transport_tcp::framing::FrameError;
 
@@ -171,4 +172,56 @@ pub(crate) fn login_reply_error(
         ),
         other => crate::error::ClientError::transport(what, other),
     }
+}
+
+// Query-language version negotiation (#2618).
+//
+// The client supports ONE contiguous query-language version range. The
+// server announces its `[min, max]` range in the shared version slot of the
+// activation/key-login/reconnect grant (legacy peers send the old scalar or
+// nothing at all — `server_min_query_version` is `None`). A connection is
+// admitted only when the ranges overlap; the HIGHEST common version is
+// selected and used in every version-bearing request body. The check runs
+// during the handshake, so an incompatible peer fails with a typed error
+// before the first request is ever sent.
+
+/// Lowest query-language version this client can speak.
+pub(crate) const CLIENT_MIN_QUERY_VERSION: u8 =
+    shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION as u8;
+
+/// Highest query-language version this client can speak.
+pub(crate) const CLIENT_MAX_QUERY_VERSION: u8 =
+    shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION as u8;
+
+/// Pick the highest query-language version both peers support.
+///
+/// `server_min` is the announced range minimum (`None` when the server sent
+/// the legacy scalar or announced nothing); `server_max` is the announced (or
+/// legacy scalar) maximum. Fails with
+/// [`ClientError::QueryVersionIncompatible`] — surfacing both ranges — when
+/// the server did not announce a range or when the ranges do not overlap.
+pub(crate) fn negotiate_query_version(
+    server_min: Option<u8>,
+    server_max: Option<u8>,
+) -> Result<u8, ClientError> {
+    let (Some(server_min), Some(server_max)) = (server_min, server_max) else {
+        return Err(ClientError::QueryVersionIncompatible {
+            client_min: CLIENT_MIN_QUERY_VERSION,
+            client_max: CLIENT_MAX_QUERY_VERSION,
+            server_min,
+            server_max,
+        });
+    };
+    let common_min = server_min.max(CLIENT_MIN_QUERY_VERSION);
+    let common_max = server_max.min(CLIENT_MAX_QUERY_VERSION);
+    if common_min > common_max {
+        return Err(ClientError::QueryVersionIncompatible {
+            client_min: CLIENT_MIN_QUERY_VERSION,
+            client_max: CLIENT_MAX_QUERY_VERSION,
+            server_min: Some(server_min),
+            server_max: Some(server_max),
+        });
+    }
+    // Highest common version, never above what this client can speak.
+    Ok(common_max)
 }

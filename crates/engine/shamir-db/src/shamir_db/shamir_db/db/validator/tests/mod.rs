@@ -3,3 +3,4 @@
 
 pub mod admitted_refusal_tests;
 pub mod binding_holders_tests;
+pub mod lang_version_tests;

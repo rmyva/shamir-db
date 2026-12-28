@@ -76,29 +76,18 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { MAX_SKIP_DEPTH, type StrictReader, readExternalEnum, type ExternalEnumVariant } from '../../../primitives/reader.js';
+import { MAX_SKIP_DEPTH, type StrictReader, readExternalEnum, type ExternalEnumVariant, skipUnknownMember } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { normalizeInt } from '../../../root/common.js';
 import { sliceCodec } from '../../slice-codec.js';
 import { readDVal, writeDVal } from './dval.js';
+import { decodeError, identifierError, I64_MAX, I64_MIN, readFieldId, readRefNavStep, readRow10NavStep } from './filter-nav.js';
 import { validatedFnCall } from './fn-call-arguments.js';
 import type { WireDictAdapter } from '../../adapter.js';
-/** The i64 bounds of the `Int` payload (an out-of-range unsigned is `decode`). */
-const I64_MIN = -0x8000_0000_0000_0000n;
-const I64_MAX = 0x7fff_ffff_ffff_ffffn;
-
 type FnCallNamed = string | Record<string, unknown>;
-
-function decodeError(message: string): never {
-  throw new WireStrictError('decode', message);
-}
 
 function shapeError(message: string): never {
   throw new WireStrictError('invalid-shape', message);
-}
-
-function identifierError(message: string): never {
-  throw new WireStrictError('invalid-identifier', message);
 }
 
 function positionalStruct(): never {
@@ -142,13 +131,11 @@ function isMapMarker(marker: number): boolean {
   return (marker >= 0x80 && marker <= 0x8f) || marker === 0xde || marker === 0xdf;
 }
 
-/**
- * One `Single<T>` payload map (decoder lines 223-262): member id 0 is read
+/** One `Single<T>` payload map (decoder lines 223-262): member id 0 is read
  * with `readMember`, unknown ids are skipped (fully parsed, `IgnoredAny`),
  * a repeated id 0 and a missing id 0 are `decode`, a positional array at
- * the site is `positional-struct`, a scalar is `decode`.
- */
-function readSingleMap(reader: StrictReader, what: string, readMember: () => unknown): unknown {
+ * the site is `positional-struct`, a scalar is `decode`. */
+function readSingleMap(reader: StrictReader, what: string, readMember: () => unknown, budget: number, tolerateUnknown = reader.tolerant): unknown {
   const marker = reader.peekByte();
   if (marker === undefined) {
     decodeError('FilterValue: MessagePack input ended early');
@@ -165,9 +152,17 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
   const count = reader.readMapHeader();
   let value: unknown;
   let seen = false;
+  const seenUnknown = new Set<number | bigint>();
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
+      if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+        // Lane #2618: the Rust `Single<T>` visitor keys are plain u64 — a
+        // member id beyond `Number.MAX_SAFE_INTEGER` is an unknown member in
+        // a reply, skipped whole; the strict read stays `invalid-identifier`.
+        skipUnknownMember(reader, key, what, seenUnknown);
+        continue;
+      }
       identifierError('FilterValue payload keys must be unsigned member ids');
     }
     if (key === 0) {
@@ -176,6 +171,9 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
       }
       seen = true;
       value = readMember();
+    } else if (tolerateUnknown) {
+      // Lane #2618: a reply skips the unknown member; its repeat refuses.
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
       // Strict `Single<T>`: an unknown member id is `invalid-identifier`
       // (decoder line 250), NOT a skipped extension.
@@ -186,13 +184,6 @@ function readSingleMap(reader: StrictReader, what: string, readMember: () => unk
     decodeError('FilterValue payload is missing member id 0');
   }
   return value;
-}
-
-/** Decode one NONZERO unsigned field id (`FieldId`, field_path.rs 43-80). */
-function readFieldId(reader: StrictReader, what: string): bigint {
-  const id = reader.readU64();
-  if (id === 0n) decodeError(`${what}: field id 0 is not a published field`);
-  return id;
 }
 
 /**
@@ -224,85 +215,30 @@ function readFieldTarget(reader: StrictReader, what: string): unknown {
   return segments;
 }
 
-/** One strict row-10 navigation step: the ONE-ENTRY map `{0: F}` / `{1: i64}`. */
-function readRow10NavStep(reader: StrictReader, what: string): unknown {
-  const marker = reader.peekByte();
-  if (marker === undefined || !(marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf)) {
-    reader.skipValue(MAX_SKIP_DEPTH, what);
-    decodeError(`${what}: navigation step must be a one-entry numeric map`);
-  }
-  const count = reader.readMapHeader();
-  if (count === 0) decodeError(`${what}: navigation step map must have exactly one entry`);
-  const tag = reader.readU64();
-  let step: unknown;
-  if (tag === 0n) {
-    step = { field: readFieldId(reader, what) };
-  } else if (tag === 1n) {
-    // RowIndex: the signed i64 marker; a positive value above i64::MAX is
-    // `invalid-identifier` (navigation_step.rs Row10NavStepDe).
-    const value = reader.readI64();
-    if (value > I64_MAX) identifierError(`${what}: navigation index exceeds the signed range`);
-    step = value < 0n ? { indexFromEnd: value } : { index: value };
-  } else {
-    identifierError(`${what}: navigation step tag ${tag} is not 0 or 1`);
-  }
-  if (count > 1) {
-    reader.skipValue(MAX_SKIP_DEPTH, what);
-    throw new WireStrictError('multiple-entries', `${what}: navigation step map must have exactly one entry`);
-  }
-  return step;
-}
-
-/**
- * The strict `NavStep` of a QUERY REFERENCE (`query_ref.rs` StrictRefSteps
- * via NavStepVisitor): a bare id `2`/`3`/`5` (all/count/identity), a
- * one-entry map `{0: F}` / `{1: U}` / `{4: slot}` / `{6: op}`; a SIGNED
- * `{1: i64}` marker is refused in the reference context.
- */
-function readRefNavStep(reader: StrictReader, what: string): unknown {
-  const marker = reader.peekByte();
-  if (marker !== undefined && marker >= 0 && marker <= 0x7f || marker === 0xcc || marker === 0xcd || marker === 0xce || marker === 0xcf) {
-    const bare = reader.readU64();
-    if (bare === 2n) return 'all';
-    if (bare === 3n) return 'count';
-    if (bare === 5n) return 'identity';
-    identifierError(`${what}: navigation id ${bare} owns no step variant`);
-  }
-  if (marker === undefined || !(marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf)) {
-    reader.skipValue(MAX_SKIP_DEPTH, what);
-    decodeError(`${what}: navigation step must be a bare id or a one-entry tagged map`);
-  }
-  const count = reader.readMapHeader();
-  if (count === 0) decodeError(`${what}: navigation step map must have exactly one entry`);
-  const tag = reader.readU64();
-  let step: unknown;
-  if (tag === 0n) {
-    step = { field: readFieldId(reader, what) };
-  } else if (tag === 1n) {
-    const m = reader.peekByte();
-    step = { index: m !== undefined && (m <= 0x7f || m === 0xcc || m === 0xcd || m === 0xce || m === 0xcf) ? reader.readU64() : (reader.readIdentifier(what) as never) };
-  } else if (tag === 4n) {
-    step = { projectedColumn: reader.readU64() };
-  } else if (tag === 6n) {
-    step = { nestedResult: reader.readU64() };
-  } else {
-    identifierError(`${what}: navigation tag ${tag} owns no step variant`);
-  }
-  if (count > 1) {
-    reader.skipValue(MAX_SKIP_DEPTH, what);
-    throw new WireStrictError('multiple-entries', `${what}: navigation step map must have exactly one entry`);
-  }
-  return step;
-}
-
 /** The `RefStep` payload of `QueryRef`: `{0: op u64, 1: [NavStep...]}`. */
-function readRefStep(reader: StrictReader, what: string): unknown {
-  const count = reader.readMapHeader();
+function readRefStep(reader: StrictReader, what: string, budget: number, tolerateUnknown = reader.tolerant): unknown {
+  // The shared struct-site header reader (payload.ts parity): a scalar is
+  // `decode`, a positional array keeps `positional-struct`.
+  const count = readStructHeaderOrDecode(reader, what);
   let op: bigint | undefined;
   let steps: unknown[] | undefined;
+  const seenUnknown = new Set<number | bigint>();
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
+      if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+        // Lane #2618: the Rust `RefStepVisitor` keys are plain u64
+        // (`Unsigned(field)`); an unknown member id beyond the safe-integer
+        // range is skipped in a reply, its repeat refuses via the seen-set.
+        skipUnknownMember(reader, key, what, seenUnknown);
+        continue;
+      }
+      if (typeof key === 'bigint') {
+        // STRICT: a bigint key PARSES (plain u64), so the unknown reference
+        // field keeps the Rust `custom("unknown query-reference field")`
+        // class `decode` — never `invalid-identifier`.
+        decodeError(`${what}: unknown query-reference field ${key}`);
+      }
       identifierError(`${what} keys must be unsigned member ids`);
     }
     if (key === 0) {
@@ -314,6 +250,9 @@ function readRefStep(reader: StrictReader, what: string): unknown {
       const length = reader.readArrayHeader();
       steps = [];
       for (let e = 0; e < length; e += 1) steps.push(readRefNavStep(reader, what));
+    } else if (tolerateUnknown) {
+      // Lane #2618 reply context: the Rust `RefStepVisitor` tolerant arm.
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
       decodeError(`${what}: unknown query-reference field ${key}`);
     }
@@ -323,13 +262,8 @@ function readRefStep(reader: StrictReader, what: string): unknown {
   return { op, steps };
 }
 
-/** True for a fixmap/map16/32 marker byte (local narrow re-check). */
-function isMapMarkerByte(marker: number | undefined): boolean {
-  return marker !== undefined && (marker >= 0x80 && marker <= 0x8f || marker === 0xde || marker === 0xdf);
-}
-
 /** The `FnCall` grammar (fn_call_tests.rs lines 24-27, 40-66): id-dispatched. */
-export function readFnCall(reader: StrictReader, budget: number, what: string): FnCallNamed {
+export function readFnCall(reader: StrictReader, budget: number, what: string, tolerateUnknown = reader.tolerant): FnCallNamed {
   const variants: ExternalEnumVariant<unknown>[] = [
     {
       id: 0,
@@ -351,9 +285,14 @@ export function readFnCall(reader: StrictReader, budget: number, what: string): 
         const count = readMapHeaderOrDecode(payloadReader, 'FnCall.Complex');
         let name: string | undefined;
         let args: unknown[] | undefined;
+        const seenUnknown = new Set<number | bigint>();
         for (let i = 0; i < count; i += 1) {
           const key = payloadReader.readIdentifier(what);
           if (typeof key === 'bigint' || key < 0) {
+            if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+              skipUnknownMember(payloadReader, key, what, seenUnknown);
+              continue;
+            }
             identifierError('FnCall payload keys must be unsigned member ids');
           }
           if (key === 0) {
@@ -364,10 +303,12 @@ export function readFnCall(reader: StrictReader, budget: number, what: string): 
             const elementCount = payloadReader.readArrayHeader();
             args = [];
             for (let e = 0; e < elementCount; e += 1) {
-              args.push(readFilterValueInto(payloadReader, budget - 1));
+              args.push(readFilterValueInto(payloadReader, budget - 1, tolerateUnknown));
             }
+          } else if (tolerateUnknown) {
+            skipUnknownMember(payloadReader, key, what, seenUnknown);
           } else {
-            payloadReader.skipValue(MAX_SKIP_DEPTH, what);
+            payloadReader.skipUnknownValue(what);
           }
         }
         if (name === undefined) {
@@ -381,16 +322,21 @@ export function readFnCall(reader: StrictReader, budget: number, what: string): 
 }
 
 /** The `FilterExpr` grammar (`82 00 <op id> 01 <args array>`, oracle line 65). */
-export function readFilterExpr(reader: StrictReader, budget: number, what: string): Record<string, unknown> {
+export function readFilterExpr(reader: StrictReader, budget: number, what: string, tolerateUnknown = reader.tolerant): Record<string, unknown> {
   const codec = sliceCodec();
   const count = readStructHeaderOrDecode(reader, what);
   let op: unknown;
   let args: unknown;
   let seenOp = false;
   let seenArgs = false;
+  const seenUnknown = new Set<number | bigint>();
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
+      if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+        skipUnknownMember(reader, key, what, seenUnknown);
+        continue;
+      }
       identifierError('FilterExpr keys must be unsigned member ids');
     }
     if (key === 0) {
@@ -404,11 +350,14 @@ export function readFilterExpr(reader: StrictReader, budget: number, what: strin
       const elementCount = reader.readArrayHeader();
       const items: unknown[] = [];
       for (let e = 0; e < elementCount; e += 1) {
-        items.push(readFilterValueInto(reader, budget - 1));
+        items.push(readFilterValueInto(reader, budget - 1, tolerateUnknown));
       }
       args = items;
+    } else if (tolerateUnknown) {
+      // Lane #2618: a reply skips the unknown member; its repeat refuses.
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
-      reader.skipValue(MAX_SKIP_DEPTH, what);
+      reader.skipUnknownValue(what);
     }
   }
   if (!seenOp || !seenArgs) {
@@ -418,13 +367,18 @@ export function readFilterExpr(reader: StrictReader, budget: number, what: strin
 }
 
 /** The `Cond` grammar (`83 00 <Filter> 01 <then> 02 <else>`, oracle line 84). */
-export function readCond(reader: StrictReader, budget: number, what: string): Record<string, unknown> {
+export function readCond(reader: StrictReader, budget: number, what: string, tolerateUnknown = reader.tolerant): Record<string, unknown> {
   const codec = sliceCodec();
   const count = readStructHeaderOrDecode(reader, what);
   const members = new Map<number, unknown>();
+  const seenUnknown = new Set<number | bigint>();
   for (let i = 0; i < count; i += 1) {
     const key = reader.readIdentifier(what);
     if (typeof key === 'bigint' || key < 0) {
+      if (tolerateUnknown && typeof key === 'bigint' && key >= 0n) {
+        skipUnknownMember(reader, key, what, seenUnknown);
+        continue;
+      }
       identifierError('Cond keys must be unsigned member ids');
     }
     if (members.has(key)) {
@@ -432,11 +386,15 @@ export function readCond(reader: StrictReader, budget: number, what: string): Re
     }
     const codecType = key === 0 ? 'Filter' : 'FilterValue';
     if (key === 0 || key === 1 || key === 2) {
-      members.set(key, codec.read(reader, codecType, budget - 1));
+      // Lane #2618: the reply context recurses into Filter/FilterValue.
+      members.set(key, codec.read(reader, codecType, budget - 1, tolerateUnknown));
+    } else if (tolerateUnknown) {
+      // Lane #2618: a reply skips the unknown member; its repeat refuses.
+      skipUnknownMember(reader, key, what, seenUnknown);
     } else {
       // Unknown member id under a PERMISSIVE derived struct: the value is
       // still fully parsed (`IgnoredAny`) and the decode succeeds.
-      reader.skipValue(MAX_SKIP_DEPTH, what);
+      reader.skipUnknownValue(what);
     }
   }
   for (const id of [0, 1, 2]) {
@@ -447,18 +405,16 @@ export function readCond(reader: StrictReader, budget: number, what: string): Re
   return { if: members.get(0), then: members.get(1), else: members.get(2) };
 }
 
-/** Decode one `FilterValue` frame from `reader` (the recursion entry). */
-export function readFilterValueInto(reader: StrictReader, budget: number): unknown {
-  return FILTER_VALUE_ADAPTER.read(reader, budget);
+/** Decode one `FilterValue` frame (recursion entry); `tolerateUnknown` is
+ * the lane #2618 REPLY context (unknown payload member skipped whole). */
+export function readFilterValueInto(reader: StrictReader, budget: number, tolerateUnknown = reader.tolerant): unknown {
+  return FILTER_VALUE_ADAPTER.read(reader, budget, tolerateUnknown);
 }
 
-/**
- * The variant callback table of one decode invocation: a FACTORY over the
- * per-call `budget` so every recursion edge captures the budget of ITS OWN
- * invocation (a module-level table with a shared mutable budget would let a
- * nested frame overwrite the sibling frames' budget).
- */
-function filterValueVariants(budget: number): readonly ExternalEnumVariant<unknown>[] {
+/** The variant callback table of one decode invocation: a FACTORY over the
+ * per-call `budget` (each recursion edge captures its own budget, never a
+ * shared mutable one). `tolerateUnknown` is the lane #2618 reply context. */
+function filterValueVariants(budget: number, tolerateUnknown: boolean): readonly ExternalEnumVariant<unknown>[] {
   return [
     { id: 0, unit: true, refuseMapForm: true },
     { id: 1, unit: false, readPayload: (r) => ({ value: r.readBool() }) },
@@ -486,7 +442,8 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
         const count = r.readArrayHeader();
         const items: unknown[] = [];
         for (let i = 0; i < count; i += 1) {
-          items.push(readFilterValueInto(r, budget - 1));
+          // Lane #2618: the reply context recurses into nested frames.
+          items.push(readFilterValueInto(r, budget - 1, tolerateUnknown));
         }
         return { value: items };
       },
@@ -494,38 +451,38 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
     {
       id: 7,
       unit: false,
-      readPayload: (r) => ({ path: readSingleMap(r, 'FilterValue.FieldRef', () => readFieldTarget(r, 'FilterValue.FieldRef')) }),
+      readPayload: (r) => ({ path: readSingleMap(r, 'FilterValue.FieldRef', () => readFieldTarget(r, 'FilterValue.FieldRef'), budget, tolerateUnknown) }),
     },
     {
       id: 8,
       unit: false,
       // The id-8 payload is the BARE RefStep map {0: op, 1: steps}.
-      readPayload: (r) => readRefStep(r, 'FilterValue.QueryRef'),
+      readPayload: (r) => readRefStep(r, 'FilterValue.QueryRef', budget, tolerateUnknown),
     },
     {
       id: 9,
       unit: false,
-      readPayload: (r) => ({ call: readSingleMap(r, 'FilterValue.FnCall', () => readFnCall(r, budget - 1, 'FilterValue.FnCall')) }),
+      readPayload: (r) => ({ call: readSingleMap(r, 'FilterValue.FnCall', () => readFnCall(r, budget - 1, 'FilterValue.FnCall', tolerateUnknown), budget, tolerateUnknown) }),
     },
     {
       id: 10,
       unit: false,
-      readPayload: (r) => ({ expr: readSingleMap(r, 'FilterValue.Expr', () => readFilterExpr(r, budget - 1, 'FilterValue.Expr')) }),
+      readPayload: (r) => ({ expr: readSingleMap(r, 'FilterValue.Expr', () => readFilterExpr(r, budget - 1, 'FilterValue.Expr', tolerateUnknown), budget, tolerateUnknown) }),
     },
     {
       id: 11,
       unit: false,
-      readPayload: (r) => ({ cond: readSingleMap(r, 'FilterValue.Cond', () => readCond(r, budget - 1, 'FilterValue.Cond')) }),
+      readPayload: (r) => ({ cond: readSingleMap(r, 'FilterValue.Cond', () => readCond(r, budget - 1, 'FilterValue.Cond', tolerateUnknown), budget, tolerateUnknown) }),
     },
     {
       id: 12,
       unit: false,
-      readPayload: (r) => ({ slot: readSingleMap(r, 'FilterValue.Param', () => r.readU64()) }),
+      readPayload: (r) => ({ slot: readSingleMap(r, 'FilterValue.Param', () => r.readU64(), budget, tolerateUnknown) }),
     },
     {
       id: 13,
       unit: false,
-      readPayload: (r) => ({ key: readSingleMap(r, 'FilterValue.LiteralKey', () => readFieldId(r, 'FilterValue.LiteralKey')) }),
+      readPayload: (r) => ({ key: readSingleMap(r, 'FilterValue.LiteralKey', () => readFieldId(r, 'FilterValue.LiteralKey'), budget, tolerateUnknown) }),
     },
     {
       id: 14,
@@ -536,20 +493,20 @@ function filterValueVariants(budget: number): readonly ExternalEnumVariant<unkno
           const items: unknown[] = [];
           for (let i = 0; i < length; i += 1) items.push(readRow10NavStep(r, 'FilterValue.Navigation'));
           return items;
-        }) as unknown[];
+        }, budget, tolerateUnknown) as unknown[];
         return { steps };
       },
     },
     {
       id: 15,
       unit: false,
-      readPayload: (r) => ({ value: readSingleMap(r, 'FilterValue.LiteralDocument', () => readDVal(r, 'FilterValue.LiteralDocument')) }),
+      readPayload: (r) => ({ value: readSingleMap(r, 'FilterValue.LiteralDocument', () => readDVal(r, 'FilterValue.LiteralDocument'), budget, tolerateUnknown) }),
     },
     {
       id: 16,
       unit: false,
       readPayload: (r) => {
-        const field = readSingleMap(r, 'FilterValue.Reactive', () => r.readU64()) as bigint;
+        const field = readSingleMap(r, 'FilterValue.Reactive', () => r.readU64(), budget, tolerateUnknown) as bigint;
         if (field > 3n) {
           identifierError(`FilterValue.Reactive: event field index ${field} is outside 0..=3`);
         }
@@ -812,11 +769,11 @@ function writeRow10Steps(writer: WireWriter, steps: unknown): void {
 export const FILTER_VALUE_ADAPTER: WireDictAdapter = {
   typeName: 'FilterValue',
 
-  read(reader, budget) {
+  read(reader, budget, tolerateUnknown = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'FilterValue: nested slice depth budget exceeded');
     }
-    const decoded = readExternalEnum(reader, filterValueVariants(budget), 'FilterValue');
+    const decoded = readExternalEnum(reader, filterValueVariants(budget, tolerateUnknown), 'FilterValue');
     if (decoded.id === 0) {
       return { variant: 'Null' };
     }

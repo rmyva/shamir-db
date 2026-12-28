@@ -40,7 +40,7 @@ async fn staged_tx_is_rejected_after_successful_rename() {
         assert!(repo.rename_table_stores("a", "b").await.unwrap());
         assert!(matches!(
             commit_tx(tx, &repo.core).await,
-            Err(TxError::MigrationFrozen { table }) if table == "a"
+            Err(TxError::RenameFrozen { table }) if table == "a"
         ));
         assert!(!repo.has_table("a"));
         assert!(repo.has_table("b"));
@@ -63,7 +63,7 @@ async fn staged_tx_is_rejected_after_drop_and_recreate() {
 
         assert!(matches!(
             commit_tx(tx, &repo.core).await,
-            Err(TxError::MigrationFrozen { table }) if table == "a"
+            Err(TxError::RenameFrozen { table }) if table == "a"
         ));
         assert!(!Arc::ptr_eq(source.data_store(), recreated.data_store()));
     })
@@ -97,7 +97,7 @@ async fn staged_tx_for_dropped_table_is_rejected() {
 
         assert!(matches!(
             commit_tx(tx, &repo.core).await,
-            Err(TxError::MigrationFrozen { table }) if table == "a"
+            Err(TxError::RenameFrozen { table }) if table == "a"
         ));
     })
     .await
@@ -123,7 +123,7 @@ async fn commit_with_a_unique_guard_never_waits_for_the_repository_permit() {
 
         assert!(matches!(
             commit_tx(tx, &repo.core).await,
-            Err(TxError::MigrationFrozen { table }) if table == "a"
+            Err(TxError::RenameFrozen { table }) if table == "a"
         ));
         drop(permit);
     })

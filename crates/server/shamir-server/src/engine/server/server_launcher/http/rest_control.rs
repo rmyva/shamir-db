@@ -21,6 +21,8 @@ pub(crate) struct RestControl {
     authority: String,
     audience: String,
     certificate_sha256: [u8; 32],
+    query_version_min: u8,
+    query_version_max: u8,
 }
 
 impl RestControl {
@@ -31,6 +33,8 @@ impl RestControl {
         authority: String,
         audience: String,
         certificate_sha256: [u8; 32],
+        query_version_min: u8,
+        query_version_max: u8,
     ) -> Self {
         Self {
             families,
@@ -38,6 +42,8 @@ impl RestControl {
             authority,
             audience,
             certificate_sha256,
+            query_version_min,
+            query_version_max,
         }
     }
 
@@ -60,10 +66,13 @@ impl RestControl {
         if authority != self.authority {
             return db_error_response("validation", "not the configured REST authority");
         }
-        let Ok(grant) = self
-            .families
-            .open_rest_session(identity, &self.audience, now_ns)
-        else {
+        let Ok(grant) = self.families.open_rest_session(
+            identity,
+            &self.audience,
+            now_ns,
+            self.query_version_min,
+            self.query_version_max,
+        ) else {
             return db_error_response("validation", "this connection has no session family");
         };
         // Nonces of a replaced REST session are useless.
@@ -74,6 +83,8 @@ impl RestControl {
             generation_nonce: grant.generation_nonce.as_bytes().to_vec(),
             certificate_sha256: self.certificate_sha256.to_vec(),
             expires_at_ns: grant.created_at_ns.saturating_add(SESSION_ABSOLUTE_TTL_NS),
+            query_version_min: Some(grant.query_version_min),
+            query_version_max: Some(grant.query_version_max),
         }
     }
 

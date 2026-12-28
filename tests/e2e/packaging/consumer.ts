@@ -1,5 +1,5 @@
 /**
- * Type-level consumer check for the published `shamir-client` package.
+ * Type-level consumer check for the published `@shamir/client-node` package.
  *
  * Compiled with `tsc --noEmit` in CI (`node-binding` job): exercises the
  * package's `.d.ts` (`crates/client/shamir-client-node/js/wrapper.d.ts`) exactly as
@@ -24,7 +24,7 @@ import {
   type Subscription,
   type SubscriptionPush,
   type TransactionInfo,
-} from 'shamir-client';
+} from '@shamir/client-node';
 
 async function check(): Promise<void> {
   // Class construction + static factory.

@@ -74,7 +74,7 @@ pub(in crate::query::batch) fn commit_implicit_with_cancel_probed<'a>(
 /// server's `error_code` mapper.
 pub(crate) fn receipt_error_code(error: &CommitError) -> Option<&'static str> {
     match error {
-        CommitError::MigrationFrozen { .. } => Some("table_migrating"),
+        CommitError::RenameFrozen { .. } => Some("table_rename_in_progress"),
         CommitError::UniqueViolation { .. } => Some("unique_violation"),
         CommitError::CasConflict { .. } => Some("version_conflict"),
         CommitError::PhantomConflict { .. }

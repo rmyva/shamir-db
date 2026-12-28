@@ -16,6 +16,8 @@ export interface SnapshotType {
   readonly serde?: readonly { readonly name: string; readonly value?: string }[];
   readonly variants?: readonly {
     readonly wire: string;
+    // Optional: only the sparse family carries explicit ids.
+    readonly id?: number;
     readonly shape: string;
     readonly fields?: readonly { readonly wire: string; readonly type: string; readonly serde?: readonly { readonly name: string; readonly value?: string }[] }[];
   }[];

@@ -10,19 +10,18 @@ use crate::admin::{
     AccessTreeOp, AddGroupMemberOp, AddSchemaRuleOp, AlterBufferConfigOp, AlterFunctionOp,
     AlterRepoOp, AlterSubscriptionOp, BackupStatusOp, BindValidatorOp, CancelBackupOp,
     CancelExportOp, CancelJournalHoldOp, ChangesSinceOp, CheckFunctionOp, ChgrpOp, ChmodOp,
-    ChownOp, CommitMigrationOp, CreateDbOp, CreateFunctionFolderOp, CreateFunctionOp,
-    CreateGroupOp, CreateIndexOp, CreatePublicationOp, CreateReplicationProfileOp, CreateRepoOp,
-    CreateSubscriptionOp, CreateTableOp, CreateValidatorOp, DescribeFunctionOp, DescribeRepoOp,
-    DescribeTableOp, DropDbOp, DropFunctionOp, DropGroupOp, DropIndexOp, DropPublicationOp,
+    ChownOp, CreateDbOp, CreateFunctionFolderOp, CreateFunctionOp, CreateGroupOp, CreateIndexOp,
+    CreatePublicationOp, CreateReplicationProfileOp, CreateRepoOp, CreateSubscriptionOp,
+    CreateTableOp, CreateValidatorOp, DescribeFunctionOp, DescribeRepoOp, DescribeTableOp,
+    DropDbOp, DropFunctionOp, DropGroupOp, DropIndexOp, DropPublicationOp,
     DropReplicationProfileOp, DropRepoOp, DropSubscriptionOp, DropTableOp, DropValidatorOp,
     ExportFunctionOp, ExportStatusOp, GetBufferConfigOp, GetTableSchemaOp, InternerDumpOp,
     InternerTouchOp, ListActivityReq, ListJournalHoldsOp, ListOp, ListPublicationsOp,
-    ListShapeStatsReq, ListSubscriptionsOp, ListValidatorsOp, MigrationStatusOp, PurgeHistoryOp,
-    RemoveGroupMemberOp, RemoveSchemaRuleOp, RenameDbOp, RenameFunctionFolderOp, RenameFunctionOp,
-    RenameGroupOp, RenameIndexOp, RenameRepoOp, RenameTableOp, RenameValidatorOp,
-    ReplicationStatusOp, RequestExecId, ResetShapeStatsReq, RollbackMigrationOp, SetBufferConfigOp,
-    SetRetentionOp, SetTableSchemaOp, StartBackupOp, StartExportOp, StartMigrationOp,
-    UnbindValidatorOp,
+    ListShapeStatsReq, ListSubscriptionsOp, ListValidatorsOp, PurgeHistoryOp, RemoveGroupMemberOp,
+    RemoveSchemaRuleOp, RenameDbOp, RenameFunctionFolderOp, RenameFunctionOp, RenameGroupOp,
+    RenameIndexOp, RenameRepoOp, RenameTableOp, RenameValidatorOp, ReplicationStatusOp,
+    RequestExecId, ResetShapeStatsReq, SetBufferConfigOp, SetRetentionOp, SetTableSchemaOp,
+    StartBackupOp, StartExportOp, UnbindValidatorOp,
 };
 use crate::auth::{CreateUserOp, DropUserOp, GrantRoleOp, RevokeRoleOp};
 use crate::call::CallOp;
@@ -84,12 +83,6 @@ pub enum BatchOp {
     GetBufferConfig(GetBufferConfigOp),
     AlterBufferConfig(AlterBufferConfigOp),
     List(ListOp),
-
-    // Migration (online engine change)
-    StartMigration(StartMigrationOp),
-    CommitMigration(CommitMigrationOp),
-    RollbackMigration(RollbackMigrationOp),
-    MigrationStatus(MigrationStatusOp),
 
     // Auth operations
     CreateUser(CreateUserOp),
@@ -557,8 +550,6 @@ batch_op_table!(
     16 => DropIndex(DropIndexOp), 17 => RenameIndex(RenameIndexOp),
     18 => SetBufferConfig(SetBufferConfigOp), 19 => GetBufferConfig(GetBufferConfigOp),
     20 => AlterBufferConfig(AlterBufferConfigOp), 21 => List(ListOp),
-    22 => StartMigration(StartMigrationOp), 23 => CommitMigration(CommitMigrationOp),
-    24 => RollbackMigration(RollbackMigrationOp), 25 => MigrationStatus(MigrationStatusOp),
     26 => CreateUser(CreateUserOp), 27 => DropUser(DropUserOp), 28 => GrantRole(GrantRoleOp),
     29 => RevokeRole(RevokeRoleOp), 30 => Chmod(ChmodOp), 31 => Chown(ChownOp), 32 => Chgrp(ChgrpOp),
     33 => CreateGroup(CreateGroupOp), 34 => DropGroup(DropGroupOp), 35 => RenameGroup(RenameGroupOp),

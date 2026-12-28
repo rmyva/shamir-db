@@ -15,7 +15,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { WireStrictError } from '../../primitives/errors.js';
+import { StrictReader } from '../../primitives/reader.js';
 import { WireWriter } from '../../primitives/writer.js';
+import { readSliceValue, sliceDepthBudget } from '../nested.js';
 import {
   DB_REQUEST_IDS,
   DB_REQUEST_PAYLOAD_FIELDS,
@@ -168,16 +170,35 @@ describe('round C4a: Rust error classes at the externally tagged enum site', () 
     );
   });
 
-  it('deny_unknown_fields rejects an unknown member id with decode (oracle line 124-127)', () => {
+  it('a reply SKIPS the Pending unknown member id 3; the strict slice read refuses it (oracle line 124-127)', () => {
     // visibility_observed(1): {0: 7, 1: {1: {0: 3, 1: 4, 2: 0, 3: nil}}} —
     // member 1 is the externally tagged Pending state as the outer map
     // {1: payload-map} (variant id 1, payload member fields 0 visible_through,
     // 1 blocking_version, 2 reason), carrying the unknown member id 3.
+    // A DbResponse payload ESTABLISHES the reply scope (lane #2618), so the
+    // `deny_unknown_fields` Pending map SKIPS member 3 instead of refusing
+    // it — asserting a refusal here contradicted the scope the root codec
+    // itself sets. The strict refusal still holds on the standalone slice
+    // read of the same state bytes (a request or non-reply context).
     const id = (RESPONSE_TABLE.visibility_observed as RootVariantEntry).id;
     const bytes = new Uint8Array([
       0x81, id, 0x82, 0x00, 0x07, 0x01, 0x81, 0x01, 0x84, 0x00, 0x03, 0x01, 0x04, 0x02, 0x00, 0x03, 0xc0,
     ]);
-    expect(strictKindOf(() => decodeDbResponse(bytes))).toBe('decode');
+    expect(decodeDbResponse(bytes)).toEqual({
+      kind: 'visibility_observed',
+      version: 7,
+      visibility: { variant: 'pending', visible_through: 3, blocking_version: 4, reason: 'timeout' },
+    });
+    // STRICT (no reply scope): the same Pending map refuses member 3 with
+    // the `decode` class (oracle lines 124-127).
+    const stateBytes = new Uint8Array([0x81, 0x01, 0x84, 0x00, 0x03, 0x01, 0x04, 0x02, 0x00, 0x03, 0xc0]);
+    expect(strictKindOf(() => readSliceValue(new StrictReader(stateBytes), 'VisibilityState', sliceDepthBudget())))
+      .toBe('decode');
+    // Neighbour unchanged: WITHOUT the unknown member the strict read holds.
+    const clean = new Uint8Array([0x81, 0x01, 0x83, 0x00, 0x03, 0x01, 0x04, 0x02, 0x00]);
+    expect(readSliceValue(new StrictReader(clean), 'VisibilityState', sliceDepthBudget())).toEqual({
+      variant: 'pending', visible_through: 3, blocking_version: 4, reason: 'timeout',
+    });
   });
 
   it('an out-of-range unit-enum member (reason) is decode (oracle line 139)', () => {

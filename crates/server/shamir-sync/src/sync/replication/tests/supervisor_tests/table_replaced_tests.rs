@@ -10,12 +10,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shamir_db::access::{principal64_from_username, Actor};
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::engine::table::TableConfig;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::{alter_subscription, create_index};
+use shamir_query_builder::ddl::{
+    alter_subscription, create_index, repl_scope, replication_profile, subscription,
+};
 use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
+use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::repl::ReplResponse;
@@ -592,4 +597,206 @@ async fn create_index_is_refused_on_a_subscribed_repository() {
         .expect_err("an index on a replicated table is refused");
     let error = format!("{error:?}");
     assert!(error.contains("replication_destination_bound"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Two-repository isolation: a schema refusal in one repository must not stop
+// the other repository of the same subscription.
+// ---------------------------------------------------------------------------
+
+async fn build_two_repo_db() -> Arc<ShamirDb> {
+    let db = ShamirDb::init_memory().await.expect("init database");
+    let owner = Actor::User(principal64_from_username("alice"));
+    db.create_db_as("app", owner.clone())
+        .await
+        .expect("create app");
+    for repo in ["main", "other"] {
+        let config =
+            RepoConfig::new(repo, BoxRepoFactory::in_memory()).add_table(TableConfig::new("items"));
+        db.add_repo_as("app", config, owner.clone())
+            .await
+            .expect("create repo");
+    }
+    Arc::new(db)
+}
+
+/// Profile streaming BOTH `app/main` and `app/other`, plus a subscription.
+async fn create_two_target_subscription(follower: &ShamirDb) {
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.op(
+        "cp",
+        replication_profile("prof_ab")
+            .stream(
+                repl_scope("app").repo("main").build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            )
+            .stream(
+                repl_scope("app").repo("other").build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            ),
+    );
+    batch.op(
+        "cs",
+        subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_ab"),
+    );
+    follower
+        .execute("app", &batch.try_build().expect("encode batch"))
+        .await
+        .expect("create two-target subscription");
+}
+
+async fn put_repo(db: &ShamirDb, repo: &str, key: &str) {
+    let (resolver, scope) = field_scope(db, "app", repo, &["id"]).await;
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.scopes([scope]);
+    batch
+        .try_insert(
+            "put",
+            insert::Insert::with_repo(repo, "items").row(doc! { "id" => key }),
+            resolver.as_ref(),
+        )
+        .expect("insert lowers through the dictionary scope");
+    let response = db
+        .execute_as(owner(), "app", &batch.build())
+        .await
+        .expect("fixture write");
+    assert!(!response.results.is_empty(), "write failed: {response:?}");
+}
+
+/// The record ids `items` serves on the given repository.
+async fn repo_ids(db: &ShamirDb, repo: &str) -> BTreeSet<String> {
+    let (resolver, scope) = field_scope(db, "app", repo, &["id"]).await;
+    let mut batch = Batch::new();
+    batch.id(2);
+    batch.scopes([scope]);
+    let handle = batch
+        .try_query("rows", Query::with_repo(repo, "items").with_scope(resolver))
+        .expect("query registers");
+    let response = db
+        .execute_as(owner(), "app", &batch.build())
+        .await
+        .expect("fixture read");
+    response.results[&OpSlot(handle.slot())]
+        .records
+        .iter()
+        .map(|record| match record {
+            QueryRecord::Full(_, Some(id)) => id.to_string(),
+            other => panic!("row carries no record id: {other:?}"),
+        })
+        .collect()
+}
+
+async fn repo_bookmark(db: &ShamirDb, repo: &str) -> u64 {
+    db.get_db("app")
+        .and_then(|d| d.get_repo(repo))
+        .expect("repo")
+        .replication_bookmark()
+        .await
+        .expect("bookmark")
+}
+
+async fn wait_for_repo_ids(db: &ShamirDb, repo: &str, expected: &BTreeSet<String>) {
+    for _ in 0..300 {
+        if &repo_ids(db, repo).await == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(&repo_ids(db, repo).await, expected);
+}
+
+// The refusal stops the WHOLE subscription by design: the healthy repository's
+// events stay undelivered but not lost, and both catch up once the operator
+// repairs and resumes.
+#[tokio::test]
+async fn a_schema_refusal_stops_the_whole_subscription_until_repaired() {
+    let leader = build_two_repo_db().await;
+    put_repo(&leader, "main", "m-1").await;
+    put_repo(&leader, "other", "o-1").await;
+
+    let follower = build_two_repo_db().await;
+    // The index predates the subscription, so creating it is allowed; it makes
+    // the leader's first `main` insert event refused at apply time.
+    field_scope(&follower, "app", "main", &["id"]).await;
+    items_table_index(&follower, true).await;
+    create_two_target_subscription(&follower).await;
+    let source_db = Arc::clone(&leader);
+    let sup = supervisor(&follower, move || {
+        Arc::new(InProcessReplSource::new((*source_db).clone()))
+    });
+    sup.reconcile().await;
+
+    // The refusal in `main` is observable and explicit.
+    wait_for_sub_state(&follower, "schema_refused").await;
+    let message = status_message(&follower).await;
+    assert!(
+        message.contains("table 'items'") && message.contains("index 'by_id'"),
+        "{message}"
+    );
+    // Nothing is applied in the refused repository, but reads are still
+    // served there. The healthy repository may already have progressed: the
+    // supervisor spawns independent target tasks (`supervisor/start.rs`), so
+    // `other` can deliver its pre-stop event before the sibling refusal
+    // stops the subscription. Assert a consistent PREFIX of the leader's
+    // rows, not emptiness — the healthy repository must hold only rows the
+    // leader published, never more.
+    assert!(repo_ids(&follower, "main").await.is_empty(), "m-1 refused");
+    assert_eq!(repo_bookmark(&follower, "main").await, 0);
+    let other_applied = repo_ids(&follower, "other").await;
+    let leader_other = repo_ids(&leader, "other").await;
+    assert!(
+        other_applied.iter().all(|id| leader_other.contains(id)),
+        "the healthy repository applied rows the leader never published: {other_applied:?}"
+    );
+
+    // New leader writes while stopped stay undelivered.
+    put_repo(&leader, "main", "m-2").await;
+    put_repo(&leader, "other", "o-2").await;
+
+    // While stopped, the post-stop writes are provably absent. `main`
+    // refused its first event and stays empty at bookmark 0, so m-2 is
+    // absent without any timing assumption. `other` may already hold a
+    // pre-stop healthy prefix (o-1), so emptiness there would race it:
+    // o-2 carries a fresh record id that `leader_other` — captured before
+    // the stop — cannot contain, so the subset check proves o-2 absent
+    // whatever the pre-stop prefix was.
+    assert!(
+        repo_ids(&follower, "main").await.is_empty(),
+        "m-2 must be undelivered while the subscription is stopped"
+    );
+    assert_eq!(
+        repo_bookmark(&follower, "main").await,
+        0,
+        "m-2 must be undelivered while the subscription is stopped"
+    );
+    let follower_other = repo_ids(&follower, "other").await;
+    assert!(
+        follower_other.iter().all(|id| leader_other.contains(id)),
+        "o-2 must be undelivered while the subscription is stopped: \
+         the follower applied {follower_other:?} but only {leader_other:?} \
+         existed before the stop"
+    );
+
+    // Repair, resume: both repositories catch up, including `other`'s event
+    // published BEFORE the stop — nothing was lost.
+    items_table_index(&follower, false).await;
+    alter(
+        &follower,
+        alter_subscription("sub_a").resume().build().unwrap(),
+    )
+    .await;
+    sup.notify_changed().await;
+    let leader_main = repo_ids(&leader, "main").await;
+    assert!(leader_main.len() == 2, "both m-1 and m-2: {leader_main:?}");
+    wait_for_repo_ids(&follower, "main", &leader_main).await;
+    wait_for_repo_ids(&follower, "other", &repo_ids(&leader, "other").await).await;
+    assert_eq!(
+        sub_state(&follower, "sub_a").await.as_deref(),
+        Some("active")
+    );
+    sup.stop_all().await;
 }

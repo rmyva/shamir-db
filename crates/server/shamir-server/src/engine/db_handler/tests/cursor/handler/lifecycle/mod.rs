@@ -6,3 +6,4 @@
 pub mod db_dropped_mid_scroll_tests;
 pub mod index_seek_tests;
 pub mod lifecycle_permission_tests;
+pub mod lifetime_expiry_tests;

@@ -197,29 +197,6 @@ export class Db {
   dropDb(opts?: { cascade?: boolean }): Promise<QueryResult> {
     return this.run(ddl.dropDb(this.client, this.name, opts));
   }
-
-  /** Start an online table migration (HMAC-signed). */
-  startMigration(
-    srcRepo: string,
-    table: string,
-    dstRepo: string,
-    dstEngine: string,
-    opts?: { dst_path?: string },
-  ): Promise<QueryResult> {
-    return this.run(
-      ddl.startMigration(this.client, this.name, srcRepo, table, dstRepo, dstEngine, opts),
-    );
-  }
-
-  /** Commit a running migration (HMAC-signed). */
-  commitMigration(migrationId: string): Promise<QueryResult> {
-    return this.run(ddl.commitMigration(this.client, this.name, migrationId));
-  }
-
-  /** Rollback a running migration (HMAC-signed). */
-  rollbackMigration(migrationId: string): Promise<QueryResult> {
-    return this.run(ddl.rollbackMigration(this.client, this.name, migrationId));
-  }
 }
 
 /**

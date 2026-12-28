@@ -236,6 +236,8 @@ pub(super) struct __WireCodecDbResponseRestSessionOpenedRef<'__wire_codec> {
     pub(super) generation_nonce: &'__wire_codec serde_bytes::Bytes,
     pub(super) certificate_sha256: &'__wire_codec serde_bytes::Bytes,
     pub(super) expires_at_ns: &'__wire_codec u64,
+    pub(super) query_version_min: &'__wire_codec Option<u8>,
+    pub(super) query_version_max: &'__wire_codec Option<u8>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseRestSessionOpenedPayload {
@@ -244,6 +246,8 @@ pub(super) struct __WireCodecDbResponseRestSessionOpenedPayload {
     pub(super) generation_nonce: serde_bytes::ByteBuf,
     pub(super) certificate_sha256: serde_bytes::ByteBuf,
     pub(super) expires_at_ns: u64,
+    pub(super) query_version_min: Option<u8>,
+    pub(super) query_version_max: Option<u8>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseRestNoncesIssuedRef<'__wire_codec> {

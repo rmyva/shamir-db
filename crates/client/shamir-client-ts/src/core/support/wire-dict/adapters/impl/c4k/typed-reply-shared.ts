@@ -8,9 +8,8 @@
  * `typed_reply_record`):
  * - a payload struct is a map keyed by DECLARATION INDEX; `skip` holes are
  *   legal, the header count is the WRITTEN entry count;
- * - unknown member id, duplicate member id, a missing required member and
- *   a wrong member type are the `decode` class (`deny_unknown_fields` /
- *   serde `missing_field`);
+ * - unknown member ids are skipped within the depth budget; duplicate ids,
+ *   missing required members and wrong member types are the `decode` class;
  * - a signed or string identifier at a struct member-key site is
  *   `invalid-identifier` (the `StrictIds` identifier rejection);
  * - bare enums are their declaration index and decode to the wire name;
@@ -31,7 +30,7 @@ import { sliceCodec } from '../../slice-codec.js';
 // typed-reply-shared), so a registry import here is a load-time cycle that
 // leaves QUERY_RECORD_ADAPTER undefined; the FieldRuleDto chain reaches no
 // registry import.
-import { FIELD_RULE_DTO_ADAPTER } from './field-rule-dto.js';
+import { FIELD_RULE_DTO_ADAPTER, readFieldRuleReply } from './field-rule-dto.js';
 import { readWireFault, writeWireFault, type GrantWireFault } from './subscription/grant.js';
 
 /** The wire index → member spec of one typed reply payload struct. */
@@ -91,7 +90,8 @@ export type ReplyKind =
   | { readonly doubleStruct: readonly ReplyField[] } // Option<Option<struct>>
   | { readonly doubleVecStruct: readonly ReplyField[] } // Option<Option<Vec<struct>>>
   | { readonly custom: ReplyCustomCodec } // a tagged/payload sub-record codec
-  | { readonly slice: string }; // a nested slice type (ResourceRef) via the published codec
+  | { readonly slice: string } // a nested slice type via the published codec (strict)
+  | { readonly sliceReply: string } // lane #2618: the same, in the REPLY context — a `deny_unknown_fields` frame SKIPS unknown member ids
 
 /** Custom member codec for the tagged service-receipt sub-records. */
 export interface ReplyCustomCodec {
@@ -381,9 +381,11 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
       );
     case 'fieldRuleVec': {
       const count = reader.readArrayHeader();
-      const adapter = FIELD_RULE_DTO_ADAPTER;
       const items: unknown[] = [];
-      for (let i = 0; i < count; i += 1) items.push(adapter.read(reader, depth - 1));
+      // Lane #2618: the typed receipts are the REPLY context — the
+      // FieldRuleDto records skip unknown member ids (duplicates refused,
+      // depth respected); the standalone adapter read stays strict.
+      for (let i = 0; i < count; i += 1) items.push(readFieldRuleReply(reader, depth - 1));
       return items;
     }
     case 'optStr':
@@ -452,7 +454,10 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
         const count = reader.readArrayHeader();
         const items: unknown[] = [];
         for (let i = 0; i < count; i += 1) {
-          items.push(readFieldMap(reader, field.kind.doubleVecStruct, `${field.wire}[${i}]`, depth));
+          // Lane #2618(b): the array is a physical container — each
+          // element struct costs one budget level (the `fieldRuleVec`
+          // precedent).
+          items.push(readFieldMap(reader, field.kind.doubleVecStruct, `${field.wire}[${i}]`, depth - 1));
         }
         return items;
       }
@@ -460,17 +465,20 @@ export function readMember(reader: StrictReader, field: ReplyField, depth: numbe
         return field.kind.custom.read(reader, field.wire, depth);
       }
       if ('slice' in field.kind) return sliceCodec().read(reader, field.kind.slice, depth);
+      if ('sliceReply' in field.kind) return sliceCodec().read(reader, field.kind.sliceReply, depth, true);
       if ('struct' in field.kind) return readFieldMap(reader, field.kind.struct, field.wire, depth);
       const count = reader.readArrayHeader();
       const items: unknown[] = [];
-      for (let i = 0; i < count; i += 1) items.push(readFieldMap(reader, field.kind.vec, `${field.wire}[${i}]`, depth));
+      // Lane #2618(b): the array is a physical container — each element
+      // struct costs one budget level (the `fieldRuleVec` precedent).
+      for (let i = 0; i < count; i += 1) items.push(readFieldMap(reader, field.kind.vec, `${field.wire}[${i}]`, depth - 1));
       return items;
     }
   }
 }
 
-/** The member-id keyed payload struct: required holes and unknown or
- * duplicate member ids are the `decode` class (`deny_unknown_fields`). */
+/** Read a payload map, skipping unknown values with the remaining depth
+ * budget and rejecting duplicate ids (including unknown ids). */
 export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[], what: string, depth: number): Record<string, unknown> {
   if (depth <= 0) throw decodeError('nested slice depth budget exceeded');
   let count: number;
@@ -482,24 +490,25 @@ export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[]
     }
     throw error;
   }
-  const seen = new Set<number>();
+  const seen = new Set<bigint>();
   const values = new Map<number, unknown>();
   for (let entry = 0; entry < count; entry += 1) {
     const key = readUnsignedId(reader, `${what} member id`);
-    if (typeof key !== 'number' || !Number.isSafeInteger(key) || key < 0) {
-      throw decodeError(`${what} denies the member index ${String(key)}`);
-    }
-    const field = fields.find((candidate) => candidate.index === key);
+    const id = BigInt(key);
+    if (seen.has(id)) throw decodeError(`${what} duplicate member index ${key}`);
+    seen.add(id);
+    const field = typeof key === 'number' ? fields.find((candidate) => candidate.index === key) : undefined;
     if (field === undefined) {
-      throw decodeError(`${what} denies the unknown member index ${key}`);
+      // The TOTAL physical ledger (`skipUnknownValue`): identical to the
+      // threaded envelope depth, uniform with every other member skip.
+      reader.skipUnknownValue(what);
+      continue;
     }
-    if (seen.has(key)) throw decodeError(`${what} duplicate member index ${key}`);
-    seen.add(key);
-    values.set(key, readMember(reader, field, depth - 1));
+    values.set(field.index, readMember(reader, field, depth - 1));
   }
   const out: Record<string, unknown> = {};
   for (const field of fields) {
-    if (!seen.has(field.index)) {
+    if (!seen.has(BigInt(field.index))) {
       // Double-`Option` members (and the single skip-`Option<u64>`) omit
       // the key when the outer option is `None`: the Rust named form.
       if (isOmittedWhenAbsent(field.kind)) continue;
@@ -727,7 +736,9 @@ export function writeMember(writer: WireWriter, field: ReplyField, raw: unknown,
         if (raw === null || raw === undefined) { writer.writeNil(); return; }
         if (!Array.isArray(raw)) throw new TypeError(`QueryRecord member "${field.wire}" requires an array`);
         writer.writeArrayHeader(raw.length);
-        for (const item of raw) writeFieldMap(writer, field.kind.doubleVecStruct, item, depth);
+        // Lane #2618(b): the array is a physical container on the write
+        // side too (mirror of the read-side budget).
+        for (const item of raw) writeFieldMap(writer, field.kind.doubleVecStruct, item, depth - 1);
         return;
       }
       if ('custom' in field.kind) {
@@ -735,10 +746,13 @@ export function writeMember(writer: WireWriter, field: ReplyField, raw: unknown,
         return;
       }
       if ('slice' in field.kind) { sliceCodec().write(writer, field.kind.slice, raw, depth); return; }
+      if ('sliceReply' in field.kind) { sliceCodec().write(writer, field.kind.sliceReply, raw, depth); return; }
       if ('struct' in field.kind) return writeFieldMap(writer, field.kind.struct, raw, depth);
       if (!Array.isArray(raw)) throw new TypeError(`QueryRecord member "${field.wire}" requires an array`);
       writer.writeArrayHeader(raw.length);
-      for (const item of raw) writeFieldMap(writer, field.kind.vec, item, depth);
+      // Lane #2618(b): the array is a physical container on the write side
+      // too (mirror of the read-side budget).
+      for (const item of raw) writeFieldMap(writer, field.kind.vec, item, depth - 1);
       return;
     }
   }

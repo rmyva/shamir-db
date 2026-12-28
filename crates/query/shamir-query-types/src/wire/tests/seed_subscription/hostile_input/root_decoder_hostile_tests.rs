@@ -353,7 +353,7 @@ fn shared_accept_vectors_route_and_round_trip() {
                 bare_twin(v).name
             );
         } else {
-            assert_eq!(canonical, v.bytes, "`{}`: not byte-canonical", v.name);
+            assert_eq!(canonical, v.canonical, "`{}`: not byte-canonical", v.name);
         }
     }
 }

@@ -212,7 +212,10 @@ async fn a_parked_transaction_does_not_commit_into_a_recreated_table() {
         .expect("an outcome");
 
     assert_eq!(info.status, TransactionStatus::Aborted);
-    assert_eq!(info.abort_code, Some(WireFaultCode::MigrationFrozen as u64));
+    assert_eq!(
+        info.abort_code,
+        Some(WireFaultCode::TableRenameInProgress as u64)
+    );
     let mut count = Batch::new();
     count.query("all", Query::from("open").build().expect("query"));
     let response = db.execute(DB, &count.build()).await.expect("count");

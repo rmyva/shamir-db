@@ -437,10 +437,11 @@ async fn binding_scope_resume_marker_removal_survives_reopen() {
         shamir
             .add_repo(
                 "testdb",
-                // RAW fjall (no MemBuffer): this test binds a SUBSCRIPTION to
+                // RAW fjall (unwrapped): this test binds a SUBSCRIPTION to
                 // this repo, and the CREATE/RESUME admission
-                // (validate_repo_wide_atomic_batch) refuses MemBuffer-wrapped
-                // destinations with `atomic_batch_unsupported`. Raw fjall is also
+                // (validate_repo_wide_atomic_batch) refuses destinations without
+                // repository-wide atomic batches (the removed delayed-write
+                // wrappers; a Hybrid destination) with `atomic_batch_unsupported`. Raw fjall is also
                 // the backend the seed writes through, so the durable directory
                 // survives the reopen below.
                 RepoConfig::new("main", BoxRepoFactory::fjall_raw(repo_path.clone())),
@@ -651,10 +652,11 @@ async fn set_profile_alone_preserves_complete_row_through_reopen() {
             .await
             .unwrap();
         let db = shamir.create_db("testdb").await.expect("create_db");
-        // RAW fjall (no MemBuffer): this test binds a SUBSCRIPTION to
+        // RAW fjall (unwrapped): this test binds a SUBSCRIPTION to
         // this repo, and the CREATE/RESUME admission
-        // (validate_repo_wide_atomic_batch) refuses MemBuffer-wrapped
-        // destinations with `atomic_batch_unsupported`. Raw fjall is also
+        // (validate_repo_wide_atomic_batch) refuses destinations without
+        // repository-wide atomic batches (the removed delayed-write
+        // wrappers; a Hybrid destination) with `atomic_batch_unsupported`. Raw fjall is also
         // the backend the seed writes through, so the durable directory
         // survives the reopen below.
         db.add_repo(RepoConfig::new(
@@ -747,10 +749,10 @@ async fn pause_and_set_profile_persist_exact_durable_row() {
         let db = shamir.create_db("testdb").await.expect("create_db");
         db.add_repo(RepoConfig::new(
             "main",
-            // RAW fjall (no MemBuffer): this test binds a SUBSCRIPTION to
+            // RAW fjall (unwrapped): this test binds a SUBSCRIPTION to
             // this repo, and the CREATE/RESUME admission
-            // (validate_repo_wide_atomic_batch) refuses MemBuffer-wrapped
-            // destinations with `atomic_batch_unsupported`. Raw fjall is also
+            // (validate_repo_wide_atomic_batch) refuses destinations without
+            // repository-wide atomic batches with `atomic_batch_unsupported`. Raw fjall is also
             // the backend the seed writes through, so the durable directory
             // survives the reopen below.
             BoxRepoFactory::fjall_raw(repo_path.clone()),

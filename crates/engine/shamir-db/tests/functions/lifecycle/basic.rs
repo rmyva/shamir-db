@@ -4,10 +4,9 @@
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
 use shamir_engine::function::Params;
-use shamir_storage::error::DbError;
 use shamir_types::types::value::QueryValue;
 
-use super::support::{echo_wasm, init_redb_retry, make_echo_params, DOUBLE_SRC};
+use super::support::{compile_or_skip, echo_wasm, init_redb_retry, make_echo_params, DOUBLE_SRC};
 
 #[tokio::test]
 async fn lifecycle_create_use_rename_use_drop() {
@@ -86,28 +85,15 @@ async fn functions_persist_across_reopen() {
 async fn create_from_source_compiles() {
     let db = ShamirDb::init_memory().await.unwrap();
 
-    let res = db
-        .create_function_from_source("double", DOUBLE_SRC, false)
-        .await;
-
-    match res {
-        Ok(()) => {
-            let mut params = Params::new();
-            params.set("n", QueryValue::Int(21));
-            let result = db.invoke_function("double", params).await.unwrap();
-            assert_eq!(result, QueryValue::Int(42));
-        }
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!(
-                "SKIP create_from_source_compiles — toolchain unavailable: {}",
-                msg
-            );
-        }
-        Err(e) => panic!("unexpected error: {}", e),
+    // Compile the Rust fixture in-test and upload the wasm artifact.
+    if !compile_or_skip(&db, "double", DOUBLE_SRC).await {
+        return;
     }
+
+    let mut params = Params::new();
+    params.set("n", QueryValue::Int(21));
+    let result = db.invoke_function("double", params).await.unwrap();
+    assert_eq!(result, QueryValue::Int(42));
 }
 
 /// The full requested e2e in ONE flow on a SOURCE-COMPILED function:
@@ -117,20 +103,9 @@ async fn create_from_source_compiles() {
 async fn source_function_full_lifecycle() {
     let db = ShamirDb::init_memory().await.unwrap();
 
-    // create + compile (Rust source → wasm).
-    match db
-        .create_function_from_source("double", DOUBLE_SRC, false)
-        .await
-    {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!("SKIP source_function_full_lifecycle — toolchain unavailable: {msg}");
-            return;
-        }
-        Err(e) => panic!("unexpected error: {e}"),
+    // create + compile (Rust fixture → wasm upload).
+    if !compile_or_skip(&db, "double", DOUBLE_SRC).await {
+        return;
     }
 
     let mut params = Params::new();

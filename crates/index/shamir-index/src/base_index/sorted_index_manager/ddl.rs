@@ -437,7 +437,7 @@ impl super::inner::SortedIndexManager {
     pub async fn rename_definition(&self, old_id: u64, new_id: u64) -> DbResult<()> {
         let mut not_found = false;
         self.indexes.rcu(|cur| {
-            let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
+            let mut new_vec: Vec<SortedIndexDefinition> = (**cur).clone();
             match new_vec.iter().position(|d| d.name_interned == old_id) {
                 Some(pos) => {
                     new_vec[pos].name_interned = new_id;

@@ -4,7 +4,9 @@
 //!
 //! Member ids follow declaration order:
 //! BufferConfigDto: 0=max_bytes, 1=max_entries, 2=ttl_ms (skip when
-//! `None`), 3=flush_interval_ms, 4=flush_batch_size.
+//! `None`). The retired flush members sat at 3 and 4; those numbers are
+//! `reserved` in the dictionary and refused as unknown members (both
+//! numeric and named forms — see the regression tests below).
 //! BufferConfigPatch: same ids, all members skipped when the outer
 //! `Option` is `None`; `ttl_ms` is the double option — absent → `None`,
 //! `nil` → `Some(None)`, number → `Some(Some(v))` (the custom
@@ -24,32 +26,26 @@ fn sample_dto() -> BufferConfigDto {
         max_bytes: 0,
         max_entries: 0,
         ttl_ms: None,
-        flush_interval_ms: 0,
-        flush_batch_size: 0,
     }
 }
 
-// 9 bytes; recount 1: 1 header (fixmap4 — the actual serialized entry
-// count; rmp-serde patches the declared 5 down for the skipped ttl id 2)
-// + 2+2+2+2 entries; recount 2: 1+8=9.
-const DTO_MINIMAL: &[u8] = &[0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x04, 0x00];
+// 5 bytes; recount 1: 1 header (fixmap2 — the actual serialized entry
+// count; rmp-serde patches the declared 3 down for the skipped ttl id 2)
+// + 2+2 entries; recount 2: 1+4=5.
+const DTO_MINIMAL: &[u8] = &[0x82, 0x00, 0x00, 0x01, 0x00];
 
-// 33 bytes; recount 1: 1 header + 10 (id0: cf+8) + 6 (id1: ce+4) + 3
-// (id2: cc+1) + 10 (id3: cf+8) + 3 (id4: cc+1); recount 2: 1+10+6+3+10+3=33.
+// 20 bytes; recount 1: 1 header + 10 (id0: cf+8) + 6 (id1: ce+4) + 3
+// (id2: cc+1); recount 2: 1+10+6+3=20.
 const DTO_FULL: &[u8] = &[
-    0x85, //
+    0x83, //
     0x00, 0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // max_bytes: 4294967296 (u64)
     0x01, 0xce, 0x00, 0x01, 0x00, 0x00, // max_entries: 65536 (u32)
     0x02, 0xcc, 0x80, // ttl_ms: Some(128) (u8)
-    0x03, 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // flush_interval_ms: u64::MAX
-    0x04, 0xcc, 0xff, // flush_batch_size: 255 (u8)
 ];
 
-// 11 bytes; recount 1: 1 header + 5 entries of (id, pos-fixint) = 2 bytes
-// each → 1+10=11; recount 2: 1+5*2=11.
-const DTO_TTL_SOME_ZERO: &[u8] = &[
-    0x85, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00,
-];
+// 7 bytes; recount 1: 1 header + 2+2+2 (ttl present, zero) entries of
+// (id, pos-fixint) = 2 bytes each → 1+6=7; recount 2: 1+3*2=7.
+const DTO_TTL_SOME_ZERO: &[u8] = &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00];
 
 #[test]
 fn buffer_config_dto_has_exact_numeric_bytes() {
@@ -57,8 +53,6 @@ fn buffer_config_dto_has_exact_numeric_bytes() {
         max_bytes: 4294967296,
         max_entries: 65536,
         ttl_ms: Some(128),
-        flush_interval_ms: u64::MAX,
-        flush_batch_size: 255,
     };
     let ttl_zero = BufferConfigDto {
         ttl_ms: Some(0),
@@ -76,108 +70,111 @@ fn buffer_config_dto_has_exact_numeric_bytes() {
     }
 }
 
-/// u64 width ladder on `flush_interval_ms` (id 3): each value with its
-/// exact MessagePack width. Byte counts asserted per literal.
-/// (`usize`/`u64` note: on every supported 64-bit target `usize` == `u64`,
-/// so the widths below are exact for both.)
+/// u64 width ladder on `ttl_ms` (id 2, `Option<u64>`, `Some` case): each
+/// value with its exact MessagePack width. Byte counts asserted per
+/// literal. (`usize`/`u64` note: on every supported 64-bit target
+/// `usize` == `u64`, so the widths below are exact for both.)
 #[test]
-fn buffer_config_dto_flush_interval_width_ladder() {
-    let ladder: [(u64, &[u8]); 9] = [
-        // 9 bytes; recount 1: 1 fixmap4 header + 2 (id0 key+value) + 2 (id1)
-        // + 2 (id3: pos-fixint 0) + 2 (id4) = 9; recount 2 (token-by-token):
-        // 1 fixmap4 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
-        // + 1 key 3 + 1 value 0 (pos-fixint) + 1 key 4 + 1 value 0 = 9.
-        (0, &[0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x04, 0x00]), // 9
-        // 9 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-        // + 2 (id3: pos-fixint 127) + 2 (id4) = 9; recount 2 (token-by-token):
-        // 1 fixmap4 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
-        // + 1 key 3 + 1 value 7f (pos-fixint) + 1 key 4 + 1 value 0 = 9.
-        (127, &[0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0x7f, 0x04, 0x00]), // 9
+fn buffer_config_dto_ttl_width_ladder() {
+    let ladder: [(u64, &[u8]); 10] = [
+        // 7 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+        // + 2 (id2: pos-fixint 0) = 7; recount 2 (token-by-token):
+        // 1 fixmap3 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
+        // + 1 key 2 + 1 value 0 (pos-fixint) = 7.
+        (0, &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00]), // 7
+        // 7 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+        // + 2 (id2: pos-fixint 127) = 7; recount 2 (token-by-token):
+        // 1 fixmap3 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
+        // + 1 key 2 + 1 value 7f (pos-fixint) = 7.
+        (127, &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0x7f]), // 7
         (
-            // 10 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 3 (id3: cc marker + 1 value byte) + 2 (id4) = 10;
-            // recount 2 (token-by-token): 1 fixmap4 header + 1 key 0 + 1
-            // value 0 + 1 key 1 + 1 value 0 + 1 key 3 + 1 cc marker + 1
-            // payload 80 + 1 key 4 + 1 value 0 = 10.
+            // 8 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 3 (id2: cc marker + 1 value byte) = 8; recount 2
+            // (token-by-token): 1 fixmap3 header + 1 key 0 + 1 value 0
+            // + 1 key 1 + 1 value 0 + 1 key 2 + 1 cc marker + 1
+            // payload 80 = 8.
             128,
-            &[0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xcc, 0x80, 0x04, 0x00],
-        ), // 10
+            &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xcc, 0x80],
+        ), // 8
         (
-            // 10 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 3 (id3: cc+1) + 2 (id4) = 10; recount 2 (token-by-token):
-            // 1 fixmap4 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
-            // + 1 key 3 + 1 cc marker + 1 payload ff + 1 key 4 + 1 value 0
-            // = 10.
+            // 8 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 3 (id2: cc+1) = 8; recount 2 (token-by-token): 1 fixmap3
+            // header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
+            // + 1 key 2 + 1 cc marker + 1 payload ff = 8.
             255,
-            &[0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xcc, 0xff, 0x04, 0x00],
-        ), // 10
+            &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xcc, 0xff],
+        ), // 8
         (
-            // 11 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 4 (id3: cd marker + 2 value bytes) + 2 (id4) = 11;
-            // recount 2 (token-by-token): 1 fixmap4 header + 1 key 0 + 1
-            // value 0 + 1 key 1 + 1 value 0 + 1 key 3 + 1 cd marker + 2
-            // payload bytes (01 00) + 1 key 4 + 1 value 0 = 11.
+            // 9 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 4 (id2: cd marker + 2 value bytes) = 9; recount 2
+            // (token-by-token): 1 fixmap3 header + 1 key 0 + 1 value 0
+            // + 1 key 1 + 1 value 0 + 1 key 2 + 1 cd marker + 2 payload
+            // bytes (01 00) = 9.
             256,
-            &[
-                0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xcd, 0x01, 0x00, 0x04, 0x00,
-            ],
-        ), // 11
+            &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xcd, 0x01, 0x00],
+        ), // 9
         (
-            // 11 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 4 (id3: cd+2) + 2 (id4) = 11; recount 2 (token-by-token):
-            // 1 fixmap4 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
-            // + 1 key 3 + 1 cd marker + 2 payload bytes (ff ff) + 1 key 4
-            // + 1 value 0 = 11.
+            // 9 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 4 (id2: cd+2) = 9; recount 2 (token-by-token): 1 fixmap3
+            // header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0 + 1 key 2
+            // + 1 cd marker + 2 payload bytes (ff ff) = 9.
             65535,
-            &[
-                0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xcd, 0xff, 0xff, 0x04, 0x00,
-            ],
-        ), // 11
+            &[0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xcd, 0xff, 0xff],
+        ), // 9
         (
-            // 13 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 6 (id3: ce marker + 4 value bytes) + 2 (id4) = 13;
-            // recount 2 (token-by-token): 1 fixmap4 header + 1 key 0 + 1
-            // value 0 + 1 key 1 + 1 value 0 + 1 key 3 + 1 ce marker + 4
-            // payload bytes (00 01 00 00) + 1 key 4 + 1 value 0 = 13.
+            // 11 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 6 (id2: ce marker + 4 value bytes) = 11; recount 2
+            // (token-by-token): 1 fixmap3 header + 1 key 0 + 1 value 0
+            // + 1 key 1 + 1 value 0 + 1 key 2 + 1 ce marker + 4 payload
+            // bytes (00 01 00 00) = 11.
             65536,
             &[
-                0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xce, 0x00, 0x01, 0x00, 0x00, 0x04, 0x00,
+                0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xce, 0x00, 0x01, 0x00, 0x00,
             ],
-        ), // 13
+        ), // 11
         (
-            // 13 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 6 (id3: ce+4) + 2 (id4) = 13; recount 2 (token-by-token):
-            // 1 fixmap4 header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0
-            // + 1 key 3 + 1 ce marker + 4 payload bytes (ff ff ff ff)
-            // + 1 key 4 + 1 value 0 = 13.
+            // 11 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 6 (id2: ce+4) = 11; recount 2 (token-by-token): 1 fixmap3
+            // header + 1 key 0 + 1 value 0 + 1 key 1 + 1 value 0 + 1 key 2
+            // + 1 ce marker + 4 payload bytes (ff ff ff ff) = 11.
             4294967295,
             &[
-                0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xce, 0xff, 0xff, 0xff, 0xff, 0x04, 0x00,
+                0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xce, 0xff, 0xff, 0xff, 0xff,
             ],
-        ), // 13
+        ), // 11
         (
-            // 17 bytes; recount 1: 1 fixmap4 header + 2 (id0) + 2 (id1)
-            // + 10 (id3: cf marker + 8 value bytes) + 2 (id4) = 17;
-            // recount 2 (token-by-token): 1 fixmap4 header + 1 key 0 + 1
-            // value 0 + 1 key 1 + 1 value 0 + 1 key 3 + 1 cf marker + 8
-            // payload bytes (00 00 00 01 00 00 00 00) + 1 key 4 + 1 value 0
-            // = 17.
+            // 15 bytes; recount 1: 1 fixmap3 header + 2 (id0) + 2 (id1)
+            // + 10 (id2: cf marker + 8 value bytes) = 15; recount 2
+            // (token-by-token): 1 fixmap3 header + 1 key 0 + 1 value 0
+            // + 1 key 1 + 1 value 0 + 1 key 2 + 1 cf marker + 8 payload
+            // bytes (00 00 00 01 00 00 00 00) = 15.
             4294967296,
             &[
-                0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-                0x00, 0x04, 0x00,
+                0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                0x00,
             ],
-        ), // 17
+        ), // 15
+        (
+            // 15 bytes; recount 1: 1+2+2+10; recount 2: same as 4294967296
+            // (cf+8, all-ff payload) = 15.
+            u64::MAX,
+            &[
+                0x83, 0x00, 0x00, 0x01, 0x00, 0x02, 0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff,
+            ],
+        ), // 15
     ];
+    assert_eq!(ladder.len(), 10);
     for (value, golden) in ladder {
         let dto = BufferConfigDto {
-            flush_interval_ms: value,
+            ttl_ms: Some(value),
             ..sample_dto()
         };
         assert_eq!(wire_encode(&dto).unwrap(), golden, "value {value}");
         assert_eq!(wire_decode::<BufferConfigDto>(golden).unwrap(), dto);
     }
-    // u64::MAX already pinned at id 3 by DTO_FULL.
+    // The full boundary set is pinned; DTO_FULL pins Some(128) inside the
+    // complete three-member frame.
 }
 
 // 1 byte; recount 1: fixmap0, every member `None`-skipped; recount 2: 1.
@@ -188,16 +185,13 @@ const PATCH_TTL_NULL: &[u8] = &[0x81, 0x02, 0xc0];
 // 3 bytes; recount 1: 1 header + id2 (pos-fixint 127) → Some(Some(127));
 // recount 2: 1+2=3.
 const PATCH_TTL_127: &[u8] = &[0x81, 0x02, 0x7f];
-// 24 bytes; recount 1: 1 header + 3 (id0: cc+1) + 4 (id1: cd+2) + 2 (id2)
-// + 4 (id3: cd+2) + 10 (id4: cf+8); recount 2: 1+3+4+2+4+10=24.
+// 10 bytes; recount 1: 1 header + 3 (id0: cc+1) + 4 (id1: cd+2) + 2 (id2);
+// recount 2: 1+3+4+2=10.
 const PATCH_FULL: &[u8] = &[
-    0x85, //
+    0x83, //
     0x00, 0xcc, 0xff, // max_bytes: Some(255) (u8)
     0x01, 0xcd, 0x01, 0x00, // max_entries: Some(256) (u16)
     0x02, 0x00, // ttl_ms: Some(Some(0))
-    0x03, 0xcd, 0xff, 0xff, // flush_interval_ms: Some(65535) (u16)
-    0x04, 0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
-    0x00, // flush_batch_size: Some(4294967296)
 ];
 
 #[test]
@@ -206,8 +200,6 @@ fn buffer_config_patch_double_option_has_exact_numeric_bytes() {
         max_bytes: Some(255),
         max_entries: Some(256),
         ttl_ms: Some(Some(0)),
-        flush_interval_ms: Some(65535),
-        flush_batch_size: Some(4294967296),
     };
     let cases: [(BufferConfigPatch, &[u8]); 4] = [
         (BufferConfigPatch::default(), PATCH_EMPTY),
@@ -326,6 +318,50 @@ fn buffer_config_named_forms_round_trip_unchanged() {
     assert_eq!(rmp_serde::to_vec_named(&back).unwrap(), named);
 }
 
+/// REGRESSION (retired flush members, named form): a JSON payload carrying
+/// `flush_interval_ms` or `flush_batch_size` is refused with serde's
+/// unknown-field error NAMING the key (`deny_unknown_fields`). On the
+/// pre-removal code both keys decoded.
+#[test]
+fn retired_flush_members_are_unknown_in_the_named_form() {
+    let error = serde_json::from_str::<BufferConfigDto>(
+        r#"{
+            "max_bytes": 1,
+            "max_entries": 1,
+            "flush_interval_ms": 1
+        }"#,
+    )
+    .expect_err("flush_interval_ms was removed from BufferConfigDto");
+    assert!(
+        error.to_string().contains("flush_interval_ms"),
+        "the refusal must name the member, got {error}"
+    );
+
+    let error = serde_json::from_str::<BufferConfigDto>(
+        r#"{
+            "max_bytes": 1,
+            "max_entries": 1,
+            "flush_batch_size": 1
+        }"#,
+    )
+    .expect_err("flush_batch_size was removed from BufferConfigDto");
+    assert!(
+        error.to_string().contains("flush_batch_size"),
+        "the refusal must name the member, got {error}"
+    );
+
+    let error = serde_json::from_str::<BufferConfigPatch>(
+        r#"{
+            "flush_interval_ms": 1
+        }"#,
+    )
+    .expect_err("flush_interval_ms was removed from BufferConfigPatch");
+    assert!(
+        error.to_string().contains("flush_interval_ms"),
+        "the refusal must name the member, got {error}"
+    );
+}
+
 fn assert_rejected(bytes: &[u8], expected: Expected) {
     let error = wire_decode::<BufferConfigDto>(bytes).expect_err("unexpectedly decoded");
     assert!(
@@ -336,30 +372,25 @@ fn assert_rejected(bytes: &[u8], expected: Expected) {
 
 #[test]
 fn buffer_config_dto_rejects_plain_serde_decode_classes() {
-    // Undeclared member id 5 (declared ids are 0..=4): a COMPLETE
-    // otherwise-valid DTO_MINIMAL frame (id0=0, id1=0, id3=0, id4=0; ttl
-    // skipped) plus the next undeclared key id5 = nil, so the rejection
-    // exercises ONLY plain derived serde `deny_unknown_fields` (→ Decode,
-    // rmp-serde through `entry.rs:47-59`). Map header counts all 5 present
-    // entries (fixmap5).
+    // Undeclared member id 3 (declared ids are 0..=2; the retired flush
+    // members sat at 3 and 4): a COMPLETE otherwise-valid DTO_MINIMAL frame
+    // (id0=0, id1=0; ttl skipped) plus the next undeclared key id3 = nil,
+    // so the rejection exercises ONLY plain derived serde
+    // `deny_unknown_fields` (→ Decode, rmp-serde through
+    // `entry.rs:47-59`). Map header counts all 3 present entries (fixmap3).
     assert_rejected(
         &[
-            0x85, //
+            0x83, //
             0x00, 0x00, //
             0x01, 0x00, //
-            0x03, 0x00, //
-            0x04, 0x00, //
-            0x05, 0xc0, // undeclared id5 (declared ids are 0..=4)
+            0x03, 0xc0, // undeclared id3 (declared ids are 0..=2)
         ],
         Expected::Decode,
     );
     // Wrong member type: max_bytes nil.
     assert_rejected(&[0x81, 0x00, 0xc0], Expected::Decode);
     // Trailing bytes after a valid minimal frame.
-    assert_rejected(
-        &[0x84, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x04, 0x00, 0xff],
-        Expected::Decode,
-    );
+    assert_rejected(&[0x82, 0x00, 0x00, 0x01, 0x00, 0xff], Expected::Decode);
     // Scalar where a struct map is expected.
     assert_rejected(&[0x00], Expected::Decode);
     // Positional array where a struct map is expected.
@@ -376,12 +407,13 @@ fn buffer_config_dto_rejects_plain_serde_decode_classes() {
 
 #[test]
 fn buffer_config_patch_rejects_plain_serde_decode_classes() {
-    // Undeclared member id 5 (declared ids are 0..=4): BufferConfigPatch's
-    // members are ALL optional, so the empty map is already a complete,
-    // otherwise-valid baseline frame; appending id5 = nil means the
-    // rejection exercises ONLY plain derived serde `deny_unknown_fields`
-    // (→ Decode). 3 bytes: 1 fixmap1 header + 2 (id5 key + nil value).
-    let error = wire_decode::<BufferConfigPatch>(&[0x81, 0x05, 0xc0]).unwrap_err();
+    // Undeclared member id 3 (declared ids are 0..=2; the retired flush
+    // members sat at 3 and 4): BufferConfigPatch's members are ALL
+    // optional, so the empty map is already a complete, otherwise-valid
+    // baseline frame; appending id3 = nil means the rejection exercises
+    // ONLY plain derived serde `deny_unknown_fields` (→ Decode). 3 bytes:
+    // 1 fixmap1 header + 2 (id3 key + nil value).
+    let error = wire_decode::<BufferConfigPatch>(&[0x81, 0x03, 0xc0]).unwrap_err();
     assert!(
         typed_error_contract::matches(&error, Expected::Decode),
         "{error:?}"

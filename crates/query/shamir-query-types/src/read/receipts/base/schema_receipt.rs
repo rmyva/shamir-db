@@ -182,7 +182,6 @@ mod numeric {
     use super::*;
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct Get {
         pub table: String,
         pub repo: String,
@@ -191,7 +190,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct Mutation {
         #[serde(
             default,
@@ -221,7 +219,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct Index {
         pub name: String,
         pub unique: bool,
@@ -230,14 +227,12 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct Validator {
         pub validator_id: String,
         pub priority: u16,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct Describe {
         pub table: String,
         pub repo: String,
@@ -278,7 +273,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct ListIndexes {
         #[serde(
             serialize_with = "serialize_list_indexes_target",
@@ -505,6 +499,10 @@ impl<'de> serde::de::Visitor<'de> for SchemaReceiptVisitor {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut tag = None;
         let mut payload: Option<SchemaReceiptPayloadOwned> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<UnsignedU8>()? {
             match key.0 {
                 0 if tag.is_none() => tag = Some(map.next_value::<UnsignedU8>()?.0),
@@ -517,6 +515,12 @@ impl<'de> serde::de::Visitor<'de> for SchemaReceiptVisitor {
                         52..=54 => SchemaReceiptPayloadOwned::Mutation(map.next_value()?),
                         _ => return Err(serde::de::Error::custom("unknown schema operation tag")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1}; the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: serde::de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(serde::de::Error::custom(

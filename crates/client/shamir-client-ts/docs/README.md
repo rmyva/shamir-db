@@ -1049,7 +1049,7 @@ ddl.createTable('items', { repo: 'main' })
 ddl.createIndex('by_email', 'users', [['email']], { unique: true })
 ```
 
-**Destructive ops** (`dropTable`, `dropDb`, `dropRepo`, `dropIndex`, `startMigration`, `commitMigration`, `rollbackMigration`) require an HMAC tag derived from the session. Pass the connected `client` as the first `signer` argument — the builder calls `client.hmacTagHex()` internally:
+**Destructive ops** (`dropTable`, `dropDb`, `dropRepo`, `dropIndex`) require an HMAC tag derived from the session. Pass the connected `client` as the first `signer` argument — the builder calls `client.hmacTagHex()` internally:
 
 ```ts
 import { ddl } from '@shamir/client';

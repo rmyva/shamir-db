@@ -19,7 +19,7 @@
  */
 
 import { WireStrictError } from '../../../../primitives/errors.js';
-import { MAX_WIRE_FAULT_CODE, namesAnOperation } from '../../../../primitives/fault-codes.js';
+import { wireFaultLabelFromCode, namesAnOperation } from '../../../../primitives/fault-codes.js';
 import { MAX_SKIP_DEPTH, StrictReader } from '../../../../primitives/reader.js';
 import { WireWriter } from '../../../../primitives/writer.js';
 import { normalizeU64, type SubId } from './ids.js';
@@ -107,8 +107,8 @@ export function readWireFault(reader: StrictReader, depth: number): GrantWireFau
     if (seen.has(id)) throw decodeError(`duplicate WireFault field id ${id}`);
     if (id === 0) {
       const code = readU64Field(reader, 'WireFault code');
-      if (code > BigInt(MAX_WIRE_FAULT_CODE)) {
-        throw decodeError(`${code} is not a fault code 0..=${MAX_WIRE_FAULT_CODE}`);
+      if (wireFaultLabelFromCode(Number(code)) === undefined) {
+        throw decodeError(`${code} is not a registered fault code`);
       }
       seen.set(id, Number(code));
     } else if (id === 2 || id === 5 || id === 6 || id === 7 || id === 8 || id === 9) {
@@ -174,8 +174,8 @@ export function readWireFault(reader: StrictReader, depth: number): GrantWireFau
  * wire/scalars/wire_fault.rs 440-442). */
 export function writeWireFault(writer: WireWriter, fault: GrantWireFault, depth: number): void {
   if (typeof fault !== 'object' || fault === null || typeof fault.code !== 'number'
-    || !Number.isInteger(fault.code) || fault.code < 0 || fault.code > MAX_WIRE_FAULT_CODE) {
-    throw new TypeError(`GrantWireFault requires a numeric code 0..=${MAX_WIRE_FAULT_CODE}`);
+    || wireFaultLabelFromCode(fault.code) === undefined) {
+    throw new TypeError(`GrantWireFault requires a registered numeric fault code`);
   }
   // `WireFault::validate` (wire/scalars/wire_fault.rs 411-437) plus the
   // path rules (`FieldId::new`/`IdPath::new`, read/core/field_path.rs 65

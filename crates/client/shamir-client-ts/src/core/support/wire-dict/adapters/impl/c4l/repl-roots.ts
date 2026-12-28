@@ -9,14 +9,60 @@
  * through the published slice codec. The variant tables below are the
  * declaration-order snapshot rows (pinned member-for-member by the
  * converted oracles cited above).
+ *
+ * The `error` variant's `fault_code` keeps its flat NUMERIC named-form API
+ * (a `WireFaultCode` id as a number, never the wire name string), but the
+ * id is no longer an unrestricted u64: read and write both validate it
+ * against the generated sparse id table (`SLICE_SPARSE_ENUMS`, module
+ * `ids/generated/nested.gen.ts`), so a retired hole (22, 51-53) or an id
+ * beyond the table is refused — the `decode` class on the wire side,
+ * `TypeError` on the named-form side.
  */
 
 import { StrictReader } from '../../../primitives/reader.js';
 import { WireWriter } from '../../../primitives/writer.js';
 import { REQUEST_DEPTH_BUDGET } from '../../../primitives/slice-depth.js';
+import { WireStrictError } from '../../../primitives/errors.js';
 import type { RootStructField } from '../../../root/common.js';
 import type { WireDictAdapter } from '../../adapter.js';
+import { SLICE_SPARSE_ENUMS } from '../../../ids/generated/nested.gen.js';
 import { createRootEnumAdapter, type RootEnumAdapterSpec } from './root-enum.js';
+
+/**
+ * The registered `WireFaultCode` ids of the generated sparse table, as an
+ * id set (built lazily from the frozen `[wire, id]` pairs).
+ */
+let FAULT_CODE_IDS: ReadonlySet<number> | undefined;
+function faultCodeIds(): ReadonlySet<number> {
+  if (FAULT_CODE_IDS !== undefined) return FAULT_CODE_IDS;
+  const rows = SLICE_SPARSE_ENUMS['WireFaultCode'] as unknown as readonly (readonly [string, number])[];
+  const ids = new Set<number>();
+  for (const [, id] of rows) ids.add(id);
+  FAULT_CODE_IDS = ids;
+  return FAULT_CODE_IDS;
+}
+
+/** The flat numeric id of a named-form `fault_code`, or -1 when it is not
+ * a non-negative safe integer or an in-range bigint. */
+function faultCodeId(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return raw;
+  if (typeof raw === 'bigint' && raw >= 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(raw);
+  return -1;
+}
+
+/**
+ * Validate one `ReplResponse::error` `fault_code` against the registered
+ * sparse id table. The wire side (read) reports the `decode` class, the
+ * named form (write) `TypeError` — mirroring the split the slice codec's
+ * sparse branch uses (`root/nested.ts`).
+ */
+function validateFaultCode(raw: unknown, side: 'read' | 'write'): void {
+  if (faultCodeIds().has(faultCodeId(raw))) return;
+  if (side === 'read') {
+    throw new WireStrictError('decode', `ReplResponse fault_code ${String(raw)} is not a registered WireFaultCode id`);
+  }
+  throw new TypeError(`ReplResponse fault_code must be a registered WireFaultCode id, got ${String(raw)}`);
+}
 
 function field(
   index: number,
@@ -131,9 +177,18 @@ export const REPL_REQUEST_ADAPTER: WireDictAdapter = {
 export const REPL_RESPONSE_ADAPTER: WireDictAdapter = {
   typeName: REPL_RESPONSE.typeName,
   read(reader: StrictReader, budget: number) {
-    return REPL_RESPONSE.read(reader, budget);
+    const decoded = REPL_RESPONSE.read(reader, budget) as Record<string, unknown>;
+    // The error frame's flat fault id must be REGISTERED (registered/retired
+    // holes/beyond-table regressions in `adapters/__tests__/c4l`).
+    if (decoded['variant'] === 'error') {
+      validateFaultCode(decoded['fault_code'], 'read');
+    }
+    return decoded;
   },
   write(writer: WireWriter, value: unknown, budget: number): void {
+    if (typeof value === 'object' && value !== null && !Array.isArray(value) && (value as Record<string, unknown>)['variant'] === 'error') {
+      validateFaultCode((value as Record<string, unknown>)['fault_code'], 'write');
+    }
     REPL_RESPONSE.write(writer, value, budget);
   },
 };

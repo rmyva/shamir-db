@@ -33,7 +33,7 @@
 //! genuine BIN), so the marker type is enforced on the raw bytes before the
 //! typed decoder runs.
 //! The count resets for each collection and for each nested batch: the walk
-//! follows `BatchOp` ids 66 (`Batch` -> `SubBatchOp` field 0) and 67
+//! follows `BatchOp` wire ids 66 (`Batch` -> `SubBatchOp` field 0) and 67
 //! (`ForEach` -> `ForEachOp` field 2) into nested `BatchRequest`s. `ForEachOp` fields `over` and `bind_row` are skipped and
 //! never descended into; all other fields and ops, and all
 //! user record-data maps are structurally skipped — their keys are never
@@ -185,9 +185,9 @@ impl core::fmt::Display for NumericPreflightError {
 
 impl std::error::Error for NumericPreflightError {}
 
-/// Declaration-position wire IDs for the numeric request grammar, pinned by
-/// the `id_table_tests` snapshot test against
-/// `docs/guide-docs/client-server-protocol-spec/wire-dictionary.json`.
+/// Numeric wire ids for the request grammar, pinned by the `id_table_tests`
+/// snapshot test against the wire dictionary; BatchOp entries pin wire ids,
+/// stable across declaration-order shifts.
 #[allow(dead_code)]
 pub(crate) struct IdTable {
     /// `DbRequest::Ping` external variant declaration index (bare unit id).
@@ -272,13 +272,13 @@ pub(crate) struct IdTable {
     pub(crate) query_entry_when: u64,
     /// `QueryEntry.abort_on_skip` field id.
     pub(crate) query_entry_abort_on_skip: u64,
-    /// `BatchOp::Insert` external variant declaration index.
+    /// `BatchOp::Insert` external variant wire id.
     pub(crate) batch_op_insert: u64,
-    /// `BatchOp::Batch` external variant declaration index.
+    /// `BatchOp::Batch` external variant wire id.
     pub(crate) batch_op_batch: u64,
-    /// `BatchOp::ForEach` external variant declaration index.
+    /// `BatchOp::ForEach` external variant wire id.
     pub(crate) batch_op_for_each: u64,
-    /// `BatchOp::CancelTx` external variant declaration index.
+    /// `BatchOp::CancelTx` external variant wire id.
     pub(crate) batch_op_cancel_tx: u64,
     /// `InsertOp.insert_into` field id.
     pub(crate) insert_op_insert_into: u64,

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 
 use super::covering::extract_and_encode;
@@ -30,16 +31,12 @@ pub(super) enum RowProof {
 ///
 /// # Storage
 ///
-/// Definitions live in a `NodeReplicated<Vec<SortedIndexDefinition>>` — a
-/// NUMA-aware, read-mostly RCU-style snapshot. Reads (`iter_indexes`/
+/// Definitions live in an `Arc<ArcSwap<Vec<SortedIndexDefinition>>>` — a
+/// read-mostly, RCU-style snapshot. Reads (`iter_indexes`/
 /// `has_indexes`/`find_by_*`/`has_covering_indexes`) are lock-free against
-/// the calling thread's node-local `Arc<Vec<...>>` replica; writes
+/// an `Arc<Vec<...>>` snapshot; writes
 /// (`register`/`drop_index`/`rename_definition`/`intern_included_paths`)
-/// copy-on-write via `NodeReplicated::rcu` and mirror to all per-node
-/// replicas. On single-socket machines (dev, Windows, CI) there is exactly
-/// one replica; local reads still perform topology routing. On
-/// multi-socket NUMA machines each node reads its own replica without
-/// crossing a socket interconnect.
+/// copy-on-write via `ArcSwap::rcu` and publish a new `Arc` snapshot.
 ///
 /// Replaces the previous sharded `DashMap` whose per-shard read-locks
 /// fired on every `plan_record_*` (singular insert path) and every
@@ -57,25 +54,21 @@ pub(super) enum RowProof {
 /// N3's profile of IndexInfo.
 pub struct SortedIndexManager {
     pub(super) info_store: Arc<dyn Store>,
-    /// NUMA-aware RCU snapshot of `Vec<SortedIndexDefinition>`.
-    /// Each NUMA node owns its own cache-padded replica so reads never
-    /// cross a socket interconnect. Writes copy-on-write on node 0 and
-    /// mirror to all other nodes.
+    /// RCU-style snapshot of `Vec<SortedIndexDefinition>`.
     ///
     /// **Shared across clones via `Arc`.** `TableManager` (and hence this
     /// manager) is cloned on every `get_table()` — the DDL path
     /// (`create_sorted_index*` → `register`) and the read path
     /// (`iter_indexes`) each hold their own `TableManager` clone. A
-    /// per-clone `NodeReplicated` (the previous design) desynced: a
-    /// `register` on the DDL clone COW-updated only that clone's replicas,
-    /// so the next read clone (snapshotted from the OnceCell primary, whose
-    /// replicas were never touched) saw zero indexes. Wrapping in `Arc`
-    /// makes every clone observe the same `NodeReplicated`, so any clone's
-    /// `register`/`drop_index`/`rename`/`intern_included_paths` is visible
-    /// to every other clone — mirroring how the sibling `IndexManager`
-    /// shares its `Arc<IndexInfo>` and how `TableManager` shares
-    /// `bindings_len`/`validator_bindings` through `Arc`.
-    pub(super) indexes: Arc<shamir_numa::NodeReplicated<Vec<SortedIndexDefinition>>>,
+    /// per-clone cell (the design before the shared-cell fix) desynced: a `register` on the DDL clone COW-updated only
+    /// that clone's cell, so the next read clone (snapshotted from the
+    /// OnceCell primary, whose cell was never touched) saw zero indexes.
+    /// Wrapping in `Arc` makes every clone observe the same `ArcSwap`, so
+    /// any clone's `register`/`drop_index`/`rename`/`intern_included_paths`
+    /// is visible to every other clone — mirroring how the sibling
+    /// `IndexManager` shares its `Arc<IndexInfo>` and how `TableManager`
+    /// shares `bindings_len`/`validator_bindings` through `Arc`.
+    pub(super) indexes: Arc<ArcSwap<Vec<SortedIndexDefinition>>>,
     /// F-50 Step 2 (#870): monotonic generation counter bumped on
     /// every `register` / `drop_index` (the two operations that change the
     /// queryable def set). Mirrors `IndexRegistry::generation` for the
@@ -258,7 +251,7 @@ pub struct SortedIndexManager {
 
 impl Clone for SortedIndexManager {
     fn clone(&self) -> Self {
-        // Share the SAME NodeReplicated + generation across clones so a
+        // Share the SAME ArcSwap cell + generation across clones so a
         // register/drop on any clone is visible to every other clone (see the
         // field docs for the read-after-write desync this prevents). A
         // snapshot-copy here would silently drop DDL-registered indexes from
@@ -295,10 +288,7 @@ impl SortedIndexManager {
     pub async fn new(info_store: Arc<dyn Store>) -> DbResult<Self> {
         let m = Self {
             info_store,
-            indexes: Arc::new(shamir_numa::NodeReplicated::new(
-                shamir_numa::detect_cached(),
-                Vec::new(),
-            )),
+            indexes: Arc::new(ArcSwap::from_pointee(Vec::new())),
             generation: Arc::new(AtomicU64::new(0)),
             last_mutation_version: Arc::new(scc::HashMap::with_hasher(THasher::default())),
             row_proofs: Arc::new(scc::HashMap::with_hasher(THasher::default())),
@@ -515,7 +505,7 @@ impl SortedIndexManager {
         }
         let mut found = false;
         self.indexes.rcu(|cur| {
-            let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
+            let mut new_vec: Vec<SortedIndexDefinition> = (**cur).clone();
             if let Some(def) = new_vec
                 .iter_mut()
                 .find(|d| d.name_interned == name_interned)
@@ -536,7 +526,7 @@ impl SortedIndexManager {
 
     /// True if at least one sorted index exists.
     pub fn has_indexes(&self) -> bool {
-        !self.indexes.load_local().is_empty()
+        !self.indexes.load().is_empty()
     }
 
     /// True if at least one sorted index has non-empty `included_fields`
@@ -544,23 +534,23 @@ impl SortedIndexManager {
     /// initialization on open when no covering projections are needed.
     pub fn has_covering_indexes(&self) -> bool {
         self.indexes
-            .load_local()
+            .load()
             .iter()
             .any(|d| !d.included_fields.is_empty())
     }
 
     /// Iterate over all sorted-index definitions.
     pub fn iter_indexes(&self) -> Vec<SortedIndexDefinition> {
-        // Snapshot the current node-local Arc<Vec<...>> and clone its contents.
-        // load_local() → Guard<Arc<T>>; *guard → Arc<T>; **guard → Vec<...>.
+        // Snapshot the current Arc<Vec<...>> and clone its contents.
+        // load() → Guard<Arc<T>>; *guard → Arc<T>; **guard → Vec<...>.
         // Callers consume by-value; hot singular planners use `snapshot()`.
-        (**self.indexes.load_local()).clone()
+        (**self.indexes.load()).clone()
     }
 
     /// Borrowed snapshot of the definition set for singular planners:
     /// one `Arc` clone instead of cloning every `SortedIndexDefinition`.
     pub fn snapshot(&self) -> Arc<Vec<SortedIndexDefinition>> {
-        Arc::clone(&*self.indexes.load_local())
+        Arc::clone(&*self.indexes.load())
     }
 
     /// Look up a definition whose `field_path` matches.
@@ -575,7 +565,7 @@ impl SortedIndexManager {
     /// method's doc for the correctness reason.
     pub fn find_by_field(&self, field_path: &[u64]) -> Option<SortedIndexDefinition> {
         self.indexes
-            .load_local()
+            .load()
             .iter()
             .find(|d| d.field_path == field_path)
             .cloned()
@@ -612,7 +602,7 @@ impl SortedIndexManager {
     /// this is a name-keyed lookup used by rename/introspection, not planning.
     pub fn find_by_name_interned(&self, name_interned: u64) -> Option<SortedIndexDefinition> {
         self.indexes
-            .load_local()
+            .load()
             .iter()
             .find(|d| d.name_interned == name_interned)
             .cloned()
@@ -659,13 +649,13 @@ impl SortedIndexManager {
         let rejected = std::cell::Cell::new(None);
         self.indexes.rcu(|cur| {
             rejected.set(None);
-            let mut new_vec: Vec<SortedIndexDefinition> = (*cur).clone();
+            let mut new_vec: Vec<SortedIndexDefinition> = (**cur).clone();
             if let Some(existing) = new_vec
                 .iter()
                 .find(|d| d.name_interned == def.name_interned)
             {
                 rejected.set(Some(existing.clone()));
-                return (*cur).clone();
+                return (**cur).clone();
             }
             new_vec.push(def.clone());
             new_vec
@@ -756,7 +746,7 @@ impl SortedIndexManager {
             self.note_mutation_at_version(def.name_interned, def.ready_at_version);
             self.mark_loaded(def.name_interned);
         }
-        self.indexes.store(new_vec);
+        self.indexes.store(Arc::new(new_vec));
         Ok(())
     }
 

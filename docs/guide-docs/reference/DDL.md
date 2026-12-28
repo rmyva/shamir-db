@@ -430,5 +430,4 @@ Every operation a batch can carry, under the name used in errors, logs and the
 | what is running | `list_activity`, `cancel_request`, `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats` | [Floor 7](../guide/07-operations.md#поиск-и-отмена-зависшего-запроса) |
 | replication | `create_replication_profile`, `drop_replication_profile`, `create_publication`, `drop_publication`, `list_publications`, `create_subscription`, `alter_subscription`, `drop_subscription`, `list_subscriptions`, `replication_status` | [Floor 8](../guide/08-interconnect.md) |
 | journal kept for a replica being seeded | `list_journal_holds`, `cancel_journal_hold` | [Seeding a replica](../guide/09-seed-recovery.md) |
-| another storage engine (experimental) | `start_migration`, `commit_migration`, `rollback_migration`, `migration_status` | [Known limitations](../KNOWN_LIMITATIONS.md#2-schemas) |
 | field names | `interner_dump`, `interner_touch` | used by the clients themselves |

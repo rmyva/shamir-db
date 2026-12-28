@@ -161,22 +161,6 @@ fn batch_op(v: &Vector) -> BatchOp {
             hmac: None,
             if_exists: boolean(f, "if_exists"),
         }),
-        "start_migration" => BatchOp::StartMigration(crate::admin::StartMigrationOp {
-            start_migration: string(f, "name"),
-            repo: string(f, "repo"),
-            dst_repo: string(f, "dst_repo"),
-            dst_engine: string(f, "dst_engine"),
-            dst_path: opt_string(f, "dst_path"),
-            hmac: None,
-        }),
-        "commit_migration" => BatchOp::CommitMigration(crate::admin::CommitMigrationOp {
-            commit_migration: string(f, "name"),
-            hmac: None,
-        }),
-        "rollback_migration" => BatchOp::RollbackMigration(crate::admin::RollbackMigrationOp {
-            rollback_migration: string(f, "name"),
-            hmac: None,
-        }),
         "grant_role" => BatchOp::GrantRole(GrantRoleOp {
             grant_role: string(f, "role"),
             user: string(f, "user"),
@@ -272,6 +256,7 @@ fn batch_op(v: &Vector) -> BatchOp {
         }),
         "create_validator" => BatchOp::CreateValidator(CreateValidatorOp {
             create_validator: string(f, "name"),
+            lang: opt_string(f, "lang"),
             source: opt_string(f, "source"),
             wasm: opt_string(f, "wasm"),
             replace: boolean(f, "replace"),
@@ -315,8 +300,11 @@ fn admin_hmac_v2_fixture_matches_all_op_tags_and_tags_f1dc8e9a() {
         .try_into()
         .expect("32-byte session id");
     let key = derive_session_hmac_key(&session);
-    assert_eq!(fixture.vectors.len(), 32);
-    let live_tags: BTreeSet<u16> = (1u16..=31).chain([0x24]).collect();
+    // 29 live vectors: the retired v2 tags 0x0006-0x0008 (the removed
+    // table-migration ops) and 0x0020-0x0023 (the retired token ops) carry
+    // no live vector.
+    assert_eq!(fixture.vectors.len(), 29);
+    let live_tags: BTreeSet<u16> = (1u16..=5).chain(9u16..=31).chain([0x24]).collect();
     let mut seen = BTreeSet::new();
     for v in &fixture.vectors {
         let tag: u16 = u16::from_str_radix(&v.op_tag, 16).expect("op tag hex");

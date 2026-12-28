@@ -9,6 +9,7 @@ use bytes::Bytes;
 #[cfg(feature = "fjall")]
 use shamir_storage::error::DbError;
 use shamir_storage::types::RecordKey;
+use shamir_test_diag::FlakeGuard;
 #[cfg(feature = "fjall")]
 use shamir_tx::{CancelHandle, WaitState};
 use shamir_tx::{CommitVisibility, IsolationLevel, SnapshotGuard, TxContext};
@@ -38,6 +39,19 @@ async fn pending<F: Future>(mut future: Pin<&mut F>) {
     assert!(poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx)))
         .await
         .is_pending());
+}
+
+/// Drive `future` until its commit parks at the seam. One poll is not enough:
+/// any await before the seam may yield, and nobody else polls the future again.
+async fn park<F: Future>(future: Pin<&mut F>, reached: &Notify) {
+    within(async {
+        tokio::select! {
+            biased;
+            _ = future => panic!("the commit finished before the seam"),
+            () = reached.notified() => {}
+        }
+    })
+    .await;
 }
 
 async fn fixture(name: &str) -> (RepoInstance, Arc<PostWalPrePublishHook>) {
@@ -288,19 +302,20 @@ async fn async_index_background_tail_blocks_quiescence_after_outcome_returns() {
 
 #[tokio::test]
 async fn quiescence_counts_inline_and_detached_tails() {
+    let guard = FlakeGuard::new("quiescence_counts_inline_and_detached_tails");
     let (repo, hook) = fixture("detach_barrier").await;
     let (inline_tx, _inline_snapshot) = staged(&repo, "inline").await;
     hook.armed.store(true, Ordering::Release);
     let mut inline = Box::pin(repo.commit_tx(inline_tx));
-    pending(inline.as_mut()).await;
-    within(hook.reached.notified()).await;
+    park(inline.as_mut(), &hook.reached).await;
+    guard.mark("inline-parked");
     // Inline alone must prevent quiescence before any detached tx exists.
     assert!(repo.quiesce_commits(Duration::ZERO).await.is_err());
     let (detached_tx, _detached_snapshot) = staged(&repo, "detached").await;
     hook.armed.store(true, Ordering::Release);
     let mut detached = Box::pin(repo.commit_tx(detached_tx));
-    pending(detached.as_mut()).await;
-    within(hook.reached.notified()).await;
+    park(detached.as_mut(), &hook.reached).await;
+    guard.mark("detached-parked");
     drop(detached);
     let mut quiescence = Box::pin(repo.quiesce_commits(BUDGET));
     pending(quiescence.as_mut()).await;
@@ -309,9 +324,11 @@ async fn quiescence_counts_inline_and_detached_tails() {
     // drives it to completion before the detached task can consume another permit.
     hook.resume.notify_one();
     within(inline).await.unwrap();
+    guard.mark("inline-done");
     pending(quiescence.as_mut()).await;
     assert!(repo.quiesce_commits(Duration::ZERO).await.is_err());
     hook.resume.notify_one();
+    guard.mark("detached-released");
     within(quiescence).await.unwrap();
     repo.quiesce_commits(Duration::ZERO).await.unwrap();
     assert_eq!(repo.tx_gate().await.unwrap().orphan_max(), 0);

@@ -23,8 +23,6 @@ shamir-client = { path = "../../client/shamir-client" }
 shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 shamir-transport-ws = { path = "../../net/shamir-transport-ws" }
 tokio = { version = "1", features = ["full"] }
-tokio-rustls = "0.26"
-rustls = "0.23"
 futures-util = "0.3"
 tokio-util = "0.7"
 tokio-tungstenite = "0.30"

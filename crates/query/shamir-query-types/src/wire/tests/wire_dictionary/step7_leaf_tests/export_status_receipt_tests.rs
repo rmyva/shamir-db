@@ -100,19 +100,35 @@ fn export_status_receipt_nil_optionals_decode_to_none_on_ids_five_and_six() {
 
 #[test]
 fn export_status_receipt_strict_decoder_rejects_bad_keys_and_values() {
-    let unknown_field_id = [
-        0x88, 0x00, 0xa4, b'i', b'd', b'-', b'1', 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x04, 0x05,
-        0x07, 0xc0,
+    // #2618: an unknown numeric member id (id 7; declared ids are 0-6)
+    // carrying a nested array value is SKIPPED — the old
+    // `deny_unknown_fields` mirror decoded `Decode` here, so this accept
+    // assertion is red on the old code. Known ids 0-4 still decode; ids
+    // 5/6 stay absent (None).
+    let unknown_field_id_with_nested_array = [
+        0x86, 0x00, 0xa4, b'i', b'd', b'-', b'1', 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x04, 0x05,
+        0x07, 0x92, 0x01, 0x02,
     ];
+    assert_eq!(
+        wire_decode::<ExportStatusReceipt>(&unknown_field_id_with_nested_array).unwrap(),
+        absent()
+    );
+    // A duplicate of the UNKNOWN member id is still refused: the seen-set
+    // makes a repeated id an error even though the value is skippable —
+    // red on the old code, which refused only via `deny_unknown_fields`.
+    let duplicate_unknown_field_id = [
+        0x87, 0x00, 0xa4, b'i', b'd', b'-', b'1', 0x01, 0x01, 0x02, 0x03, 0x03, 0x04, 0x04, 0x05,
+        0x07, 0xc2, 0x07, 0xc3,
+    ];
+    assert!(matches!(
+        wire_decode::<ExportStatusReceipt>(&duplicate_unknown_field_id),
+        Err(StrictIdsError::Decode(_))
+    ));
     let signed_marker = [0x81, 0xff, 0xa4, b'i', b'd', b'-', b'1'];
     let string_key = [0x81, 0xa1, b'x', 0xa4, b'i', b'd', b'-', b'1'];
     let nil_string_value = [0x81, 0x00, 0xc0];
     let mut trailing = ABSENT_NUMERIC.to_vec();
     trailing.push(0xff);
-    assert!(matches!(
-        wire_decode::<ExportStatusReceipt>(&unknown_field_id),
-        Err(StrictIdsError::Decode(_))
-    ));
     assert!(matches!(
         wire_decode::<ExportStatusReceipt>(&signed_marker),
         Err(StrictIdsError::InvalidIdentifier)

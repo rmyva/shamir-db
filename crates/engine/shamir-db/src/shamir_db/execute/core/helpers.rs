@@ -260,6 +260,8 @@ pub(super) fn validate_name_component(s: &str, label: &str) -> Result<(), BatchE
 /// Map the wire DTO into the storage struct without dragging the
 /// storage crate's serde-compatible-by-coincidence layout into
 /// the API contract — the two types are intentionally distinct.
+/// The DTO carries no flush knobs: a DDL-set config always flushes
+/// at the storage defaults (no write is delayed on this path).
 pub(super) fn storage_from_dto(
     dto: &crate::query::admin::BufferConfigDto,
 ) -> crate::storage::storage_membuffer::MemBufferConfig {
@@ -267,8 +269,7 @@ pub(super) fn storage_from_dto(
         max_bytes: dto.max_bytes,
         max_entries: dto.max_entries,
         ttl_ms: dto.ttl_ms,
-        flush_interval_ms: dto.flush_interval_ms,
-        flush_batch_size: dto.flush_batch_size,
+        ..crate::storage::storage_membuffer::MemBufferConfig::default()
     }
 }
 
@@ -279,8 +280,6 @@ pub(super) fn dto_from_storage(
         max_bytes: cfg.max_bytes,
         max_entries: cfg.max_entries,
         ttl_ms: cfg.ttl_ms,
-        flush_interval_ms: cfg.flush_interval_ms,
-        flush_batch_size: cfg.flush_batch_size,
     }
 }
 
@@ -299,12 +298,6 @@ pub(super) fn apply_patch(
     }
     if let Some(v) = patch.ttl_ms {
         cfg.ttl_ms = v;
-    }
-    if let Some(v) = patch.flush_interval_ms {
-        cfg.flush_interval_ms = v;
-    }
-    if let Some(v) = patch.flush_batch_size {
-        cfg.flush_batch_size = v;
     }
 }
 

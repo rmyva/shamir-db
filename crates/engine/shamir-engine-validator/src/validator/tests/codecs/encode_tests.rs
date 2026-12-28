@@ -345,8 +345,8 @@ fn every_wire_fault_code_round_trips_canonically() {
     let resolve = resolver_of(&interner);
     for code in WireFaultCode::all() {
         assert_eq!(guest_code_spelling(code), code.label());
-        if code == WireFaultCode::MigrationFrozen {
-            assert_eq!(guest_code_spelling(code), "table_migrating");
+        if code == WireFaultCode::TableRenameInProgress {
+            assert_eq!(guest_code_spelling(code), "table_rename_in_progress");
         }
         if code == WireFaultCode::AmbiguousOutput {
             let mut v = Validation::accept();

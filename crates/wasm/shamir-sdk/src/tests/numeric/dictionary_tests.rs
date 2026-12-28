@@ -543,7 +543,7 @@ fn new_m1_fault_codes_map_to_host_db_faults_with_canonical_labels() {
         WireFaultCode::UnknownRepo,
         WireFaultCode::UnknownTable,
         WireFaultCode::CursorNotFound,
-        WireFaultCode::MigrationResidualLag,
+        WireFaultCode::TableRenameInProgress,
         WireFaultCode::ResultTooLarge,
     ] {
         let error = crate::dictionary::fault_error(&WireFault::code(code));

@@ -16,6 +16,9 @@ use crate::server::state::rest_nonce::store::{RestNonceError, RestNonceStore};
 const NOW: u64 = 1_000_000;
 const STREAM: &str = "shamir-db";
 const AUDIENCE: &str = "rest:api.example:8443";
+/// shamir-connect does not know the version list; the caller threads the
+/// announced range in. Any consistent pair serves these tests.
+const QUERY_VERSION_RANGE: (u8, u8) = (5, 5);
 
 fn open_family(families: &SessionFamilyStore) -> OpenedFamily {
     let holder = HolderSigner::Ed25519(Ed25519Keypair::from_seed(&[0x41; 32]));
@@ -59,7 +62,13 @@ fn rest_session_shares_the_family_and_is_not_the_stream_handle() {
     });
     let opened = open_family(&families);
     let grant = families
-        .open_rest_session(&opened.internal_identity, AUDIENCE, NOW + 5)
+        .open_rest_session(
+            &opened.internal_identity,
+            AUDIENCE,
+            NOW + 5,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open rest session");
     assert_ne!(grant.handle.digest(), opened.handle.digest());
     assert_eq!(grant.created_at_ns, NOW, "the login time is the family's");
@@ -105,10 +114,22 @@ fn rotation_and_reopen_end_the_rest_handle() {
         RestNonceError::NoRestSession
     );
     let first = families
-        .open_rest_session(&identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("first");
     let second = families
-        .open_rest_session(&identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("second");
     assert!(families.snapshot_for_handle(&first.handle).is_none());
     assert!(families.snapshot_for_handle(&second.handle).is_some());
@@ -128,12 +149,24 @@ fn ending_the_family_ends_the_rest_handle() {
     let families = SessionFamilyStore::new();
     let opened = open_family(&families);
     let grant = families
-        .open_rest_session(&opened.internal_identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &opened.internal_identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open");
     assert!(families.end_family(&opened.internal_identity));
     assert!(families.snapshot_for_handle(&grant.handle).is_none());
     assert!(matches!(
-        families.open_rest_session(&opened.internal_identity, AUDIENCE, NOW),
+        families.open_rest_session(
+            &opened.internal_identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1
+        ),
         Err(FamilyError::UnknownHandle)
     ));
 }
@@ -144,7 +177,13 @@ fn a_batch_of_nonces_stops_at_the_cap() {
     let nonces = RestNonceStore::new();
     let identity = open_family(&families).internal_identity;
     families
-        .open_rest_session(&identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open");
     let batch = nonces
         .issue_for_family(&families, &identity, 30, NOW)
@@ -168,7 +207,13 @@ fn a_claimed_nonce_serves_one_request() {
     let nonces = RestNonceStore::new();
     let identity = open_family(&families).internal_identity;
     let grant = families
-        .open_rest_session(&identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open");
     let nonce = issue_one(&families, &nonces, &identity);
     let first = families.admit(&grant.handle, NOW).expect("admit");
@@ -204,7 +249,13 @@ fn a_nonce_expires_between_claim_and_consume() {
     let nonces = RestNonceStore::new();
     let identity = open_family(&families).internal_identity;
     let grant = families
-        .open_rest_session(&identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open");
     let nonce = issue_one(&families, &nonces, &identity);
     let permit = families.admit(&grant.handle, NOW).expect("admit");

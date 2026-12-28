@@ -130,6 +130,8 @@ pub(in crate::shell) enum ValidatorCli {
         name: String,
         #[arg(long, value_name = "PATH")]
         file: String,
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
         #[arg(long)]
         replace: bool,
         #[arg(long)]
@@ -236,6 +238,46 @@ fn module(path: &str) -> Result<Module, Refusal> {
         .map_err(|_| Refusal::document("the module is neither WASM nor UTF-8 source"))
 }
 
+/// The one language the server accepts for source text: `shamir`, compiled
+/// in-process. The server does not build Rust any more.
+const SOURCE_LANG: &str = "shamir";
+
+/// The explicit language a source file must name.
+pub(in crate::shell) fn source_lang(
+    lang: Option<&str>,
+    what: &str,
+) -> Result<&'static str, Refusal> {
+    match lang {
+        Some(SOURCE_LANG) => Ok(SOURCE_LANG),
+        Some("rust") => Err(Refusal::document(
+            "the server does not build Rust source; build the module yourself \
+             (cargo build --target wasm32-unknown-unknown --release) and pass \
+             the .wasm file",
+        )),
+        Some(other) => Err(Refusal::document(format!(
+            "unknown source language {other:?} for {what}; \
+             the accepted language for source is \"{SOURCE_LANG}\""
+        ))),
+        None => Err(Refusal::document(format!(
+            "{what} needs an explicit language for a source file (--lang {SOURCE_LANG})"
+        ))),
+    }
+}
+
+/// A WASM module is `wasm`; naming any other language is refused.
+pub(in crate::shell) fn wasm_lang(lang: Option<&str>) -> Result<(), Refusal> {
+    match lang {
+        None | Some("wasm") => Ok(()),
+        Some("rust") => Err(Refusal::document(
+            "a WASM module is not Rust source; pass the .wasm file without --lang",
+        )),
+        Some(other) => Err(Refusal::document(format!(
+            "unknown language {other:?} for a WASM module; \
+             omit --lang or pass --lang wasm"
+        ))),
+    }
+}
+
 fn check_op(
     file: &str,
     lang: Option<String>,
@@ -243,12 +285,14 @@ fn check_op(
 ) -> Result<BatchOp, Refusal> {
     let mut check = ddl::check_function();
     check = match module(file)? {
-        Module::Wasm(wasm) => check.wasm(wasm),
-        Module::Source(source) => check.source(source),
+        Module::Wasm(wasm) => {
+            wasm_lang(lang.as_deref())?;
+            check.wasm(wasm)
+        }
+        Module::Source(source) => {
+            check.source(source_lang(lang.as_deref(), "function check")?, source)
+        }
     };
-    if let Some(lang) = lang {
-        check = check.lang(lang);
-    }
     if let Some(optimize) = optimize {
         check = check.optimize(optimize);
     }
@@ -428,37 +472,48 @@ impl FunctionCli {
 
 impl FunctionCreate {
     fn plan(self, id: &'static str) -> Result<Plan, Refusal> {
-        let mut create = ddl::create_function(self.name.clone());
-        create = match module(&self.file)? {
-            Module::Wasm(wasm) => create.wasm(wasm),
-            Module::Source(source) => create.source(source),
+        let FunctionCreate {
+            name,
+            file,
+            lang,
+            replace,
+            visibility,
+            security,
+            secret_grants,
+            net_grants,
+            optimize,
+            yes,
+        } = self;
+        let mut create = ddl::create_function(name.clone());
+        create = match module(&file)? {
+            Module::Wasm(wasm) => {
+                wasm_lang(lang.as_deref())?;
+                create.wasm(wasm)
+            }
+            Module::Source(source) => {
+                create.source(source_lang(lang.as_deref(), "function create")?, source)
+            }
         };
-        if let Some(lang) = self.lang {
-            create = create.lang(lang);
-        }
-        if let Some(visibility) = self.visibility {
+        if let Some(visibility) = visibility {
             create = create.visibility(visibility);
         }
-        if let Some(security) = self.security {
+        if let Some(security) = security {
             create = create.security(security);
         }
-        if let Some(optimize) = self.optimize {
+        if let Some(optimize) = optimize {
             create = create.optimize(optimize);
         }
-        create = create
-            .secret_grants(self.secret_grants)
-            .net_grants(self.net_grants);
-        let guard = if self.replace {
+        create = create.secret_grants(secret_grants).net_grants(net_grants);
+        let guard = if replace {
             create = create.replace();
             Guard::Destroy {
-                yes: self.yes,
+                yes,
                 loss: format!(
-                    "the stored module and source of the function {}; the old version is lost",
-                    self.name
+                    "the stored module and source of the function {name}; the old version is lost",
                 ),
             }
         } else {
-            Guard::Change { yes: self.yes }
+            Guard::Change { yes }
         };
         let op = create
             .hmac(String::new())
@@ -487,13 +542,19 @@ impl ValidatorCli {
             Self::Create {
                 name,
                 file,
+                lang,
                 replace,
                 yes,
             } => {
                 let mut create = ddl::create_validator(name.clone());
                 create = match module(&file)? {
-                    Module::Wasm(wasm) => create.wasm(wasm),
-                    Module::Source(source) => create.source(source),
+                    Module::Wasm(wasm) => {
+                        wasm_lang(lang.as_deref())?;
+                        create.wasm(wasm)
+                    }
+                    Module::Source(source) => {
+                        create.source(source_lang(lang.as_deref(), "validator create")?, source)
+                    }
                 };
                 let guard = if replace {
                     create = create.replace();
@@ -762,6 +823,7 @@ fn description(receipt: DescribeFunctionReceipt) -> Value {
     json!({
         "name": output::sanitize(&receipt.name),
         "lang": output::sanitize(&receipt.lang),
+        "lang_version": receipt.lang_version.flatten().map(|v| v.to_string()),
         "origin": receipt.origin.flatten().map(|text| output::sanitize(&text)),
         "abi": receipt.abi.flatten().map(|abi| abi.to_string()),
         "hash": receipt.hash.flatten().map(|text| output::sanitize(&text)),

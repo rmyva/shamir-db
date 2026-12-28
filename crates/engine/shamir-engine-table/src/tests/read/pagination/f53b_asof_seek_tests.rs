@@ -10,40 +10,40 @@
 //!
 //! ## What each test proves
 //!
-//! - `asof_seek_asc_pages_match_baseline` — when NO concurrent write has
-//!   touched the index since the pin (the common, quiescent-table cursor
-//!   workload), the production seek arm yields BYTE-IDENTICAL page contents
-//!   to the full-scan baseline across 3 pages, at `O(page_size)` seek cost
-//!   per page instead of `O(N)`. `index_used` is the seek label.
+//! - `asof_seek_asc_pages_match_baseline` — with NO concurrent write since
+//!   the pin, the seek arm yields BYTE-IDENTICAL pages to the full-scan
+//!   baseline across 3 pages, at `O(page_size)` seek cost per page instead
+//!   of `O(N)`. `index_used` is the seek label.
 //!
-//! - `asof_seek_desc_parity` — DESC direction: same proof as the ASC case
-//!   but walking the index in reverse.
+//! - `asof_seek_desc_parity` — DESC direction: same proof, reversed walk.
 //!
-//! - `asof_seek_gate_fallback_on_concurrent_insert` — a concurrent INSERT
+//! - `asof_seek_gate_fallback_on_concurrent_insert` — concurrent INSERT
 //!   after the pin advances the high-water; the seek arm DECLINES and the
-//!   result equals the full-scan baseline (insert correctly excluded by the
-//!   full scan's `get_at == None` check). Proves the gate is bumped on
-//!   creates.
+//!   result equals the baseline (insert excluded by `get_at == None`).
+//!   Proves the gate is bumped on creates.
 //!
-//! - `asof_seek_gate_fallback_on_concurrent_update` — a concurrent UPDATE to
+//! - `asof_seek_gate_fallback_on_concurrent_update` — concurrent UPDATE to
 //!   the indexed field after the pin advances the high-water; the seek arm
-//!   declines and the row appears at its OLD (pinned) position via the full
-//!   scan. This is the test that proves the gate prevents the spike's
-//!   negative-test failure modes from ever reaching a real cursor.
+//!   declines and the row appears at its OLD (pinned) position. Proves the
+//!   gate prevents the spike's negative-test failure modes from reaching a
+//!   real cursor.
 //!
 //! - `asof_seek_gate_fallback_on_concurrent_delete` — same but with DELETE.
 
 use crate::read_asof_seek::{SeekLoopPreIterHook, TEST_SEEK_LOOP_PRE_ITER_HOOK};
-use crate::support::test_seams::test_support::filter_field_target::field_target;
+use crate::support::test_seams::test_support::filter_field_target::{field_target, id_path};
 use crate::TableManager;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::read::{QueryRecord, QueryResult};
 use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::{
+    AggFunc, AggregateField, At, OrderBy, OutputSlot, Pagination, ReadQuery, SelectItem, Temporal,
+};
 use shamir_query_types::write::DVal;
+use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_storage::types::Store;
+use shamir_storage::types::{RecordKey, Store};
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::new_map;
@@ -111,11 +111,8 @@ fn pinned_at(gate: &RepoTxGate) -> u64 {
     gate.last_committed()
 }
 
-/// `score` (i64) for each row of a `QueryResult`, in result order.
-///
-/// Seek-arm rows under the numeric contract are slot-keyed `Projection`
-/// rows or `Full` field-id rows; local paths keep name-keyed rows
-/// (`InsertedRecord` fields or legacy `Direct`).
+/// `score` (i64) per row in result order (slot-keyed seek rows, name-keyed
+/// local rows).
 fn row_score(record: &QueryRecord) -> Option<i64> {
     match record {
         QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
@@ -132,9 +129,7 @@ fn baseline_scores(result: &QueryResult) -> Vec<i64> {
     result.records.iter().filter_map(row_score).collect()
 }
 
-/// Extract the `_id` (RecordId) from a `QueryRecord::Inserted` row — the
-/// seek arm's wire shape (mirrors `read_keyset_seek`). Used to thread the
-/// `after_id` tie-breaker across pages.
+/// The `_id` of a row, for the `after_id` tie-breaker across pages.
 fn row_id(record: &QueryRecord) -> Option<RecordId> {
     match record {
         QueryRecord::Inserted(rec) => rec.id,
@@ -143,8 +138,7 @@ fn row_id(record: &QueryRecord) -> Option<RecordId> {
     }
 }
 
-/// Build a seek AsOf query (ASC): ORDER BY + `Pagination::After` + at the
-/// pinned version. This is the shape that triggers the new seek arm.
+/// Seek AsOf query (ASC): the shape that triggers the seek arm.
 fn seek_query_asc(
     interner: &Interner,
     seek: i64,
@@ -215,20 +209,13 @@ fn assert_fullscan_path(result: &QueryResult) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GREEN — production seek arm: ASC, 3 pages, no concurrent writes.
-//
-// The gate only passes when `last_mutation_version <= pinned` — i.e. NO
-// write has touched the index since the pin. This is the dominant cursor
-// workload (paging a large, stable result set), and the case where the seek
-// arm delivers the O(page_size) asymptotic win. A concurrent write trips the
-// gate (one-way ratchet) and later pages fall back to the full scan — see
-// the gate-fallback tests below.
+// GREEN — production seek arm: ASC, 3 pages, no concurrent writes. The
+// one-way-ratchet gate only passes when no write has touched the index
+// since the pin; a concurrent write falls back to the full scan (below).
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When no concurrent write has touched the index since the pin, the
-/// production seek arm yields BYTE-IDENTICAL page contents to the full-scan
-/// baseline across 3 pages, at `O(page_size)` seek cost per page instead of
-/// `O(N)`. `index_used` is the seek label on every page.
+/// No concurrent write since the pin: the seek arm matches the full-scan
+/// baseline byte-for-byte across 3 pages at O(page_size) per page.
 #[tokio::test]
 async fn asof_seek_asc_pages_match_baseline() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -303,9 +290,8 @@ async fn asof_seek_asc_pages_match_baseline() {
     );
 }
 
-/// Baseline full-scan ASC page with inclusive boundary + OFFSET 1 (mirrors
-/// the cursor's boundary_filter + tie_skip so the baseline matches the
-/// seek's "strictly after" semantics).
+/// Baseline full-scan ASC page: boundary + OFFSET 1 mirror the seek's
+/// "strictly after" semantics.
 fn baseline_asc_page(interner: &Interner, seek_score: i64, limit: u64, pinned: u64) -> ReadQuery {
     let offset = if seek_score == i64::MIN { 0 } else { 1 };
     let mut q = ReadQuery::new("t")
@@ -390,22 +376,14 @@ async fn asof_seek_desc_parity() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GATE FALLBACK — concurrent INSERT / UPDATE / DELETE trips the gate → full scan.
-//
-// The gate is bumped on EVERY mutation (create / update / delete). A
-// concurrent INSERT trips it just like an UPDATE or DELETE — a one-way
-// ratchet that disables the fast path for the cursor's remaining lifetime.
-// This is the accepted tradeoff: the gate cannot distinguish a safe
-// INSERT-after-pin (the classifier would exclude it) from an unsafe
-// UPDATE/DELETE-after-pin (the classifier cannot place the row), so it
-// conservatively declines on ANY mutation. The full-scan fallback is always
-// correct.
+// GATE FALLBACK — concurrent INSERT / UPDATE / DELETE trips the gate → full
+// scan. The gate is bumped on EVERY mutation and is a one-way ratchet: it
+// cannot distinguish a safe INSERT-after-pin from an unsafe UPDATE/DELETE,
+// so it conservatively declines on ANY mutation; the full scan is correct.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A concurrent INSERT after the pin advances the per-index mutation
-/// high-water; the seek arm DECLINES and the result equals the full-scan
-/// baseline (insert excluded by `get_at == None`). Proves the gate is bumped
-/// on creates.
+/// A concurrent INSERT after the pin advances the high-water; the seek arm
+/// DECLINES (proves the gate is bumped on creates).
 #[tokio::test]
 async fn asof_seek_gate_fallback_on_concurrent_insert() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -448,11 +426,8 @@ async fn asof_seek_gate_fallback_on_concurrent_insert() {
 }
 
 /// A concurrent UPDATE to the indexed field after the pin advances the
-/// per-index mutation high-water past the pin. The seek arm DECLINES (gate
-/// check fails in `read_as_of`) and the result equals the full-scan baseline
-/// — the row appears at its OLD (pinned) position. This is the test that
-/// proves the gate actually prevents the spike's negative-test failure modes
-/// from ever reaching a real cursor.
+/// high-water; the seek arm declines and the row appears at its OLD (pinned)
+/// position — the gate prevents the spike's failure modes.
 #[tokio::test]
 async fn asof_seek_gate_fallback_on_concurrent_update() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -506,8 +481,8 @@ async fn asof_seek_gate_fallback_on_concurrent_update() {
 }
 
 /// A concurrent DELETE after the pin advances the high-water; the seek arm
-/// declines and the full scan returns the deleted-at-pin row via
-/// tombstone-inclusive enumeration.
+/// declines and the full scan returns the row via tombstone-inclusive
+/// enumeration.
 #[tokio::test]
 async fn asof_seek_gate_fallback_on_concurrent_delete() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -578,32 +553,17 @@ fn score_from_bytes(bytes: &bytes::Bytes, score_id: u64) -> Option<i64> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// F-58 (#884) — mid-scan TOCTOU: DELETE during the parked seek walk.
-//
-// Unlike the gate-fallback tests above (which mutate BEFORE the entry gate
-// check and correctly prove the gate declines up front), this test parks the
-// seek walk AFTER the entry gate has passed but BEFORE the loop's first
-// iteration, then performs a concurrent DELETE. PRE-FIX: the seek silently
-// returns a page missing the deleted row (whose posting vanished from the
-// index) — the `concurrent_modified` classifier cannot detect a posting that
-// vanished entirely. POST-FIX: the F-58 post-scan re-check detects the
-// advanced high-water and returns `Ok(None)`, so `read_as_of` falls back to
-// the full scan for this page, which correctly includes the deleted-after-pin
-// row at its pinned value.
+// F-58 (#884) — mid-scan TOCTOU: DELETE during the parked seek walk. The
+// hook parks the walk AFTER the entry gate but BEFORE the first iteration;
+// PRE-FIX the page silently misses the deleted row (the classifier cannot
+// see a vanished posting); POST-FIX the post-scan re-check detects the
+// advanced high-water and falls back to the correct full scan.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// F-58 (#884): a concurrent DELETE landing DURING the seek walk (after the
-/// entry gate passed) removes a posting the walk has not yet reached. The
-/// per-candidate classifier cannot detect a posting that vanished entirely.
-/// The F-58 post-scan re-check catches the advanced high-water and falls back
-/// to the full scan, which returns the deleted-after-pin row at its pinned
-/// position.
-///
-/// RED (pre-fix): the seek path walks the current-state index (now missing
-/// score-30's posting) and returns `[10, 20, 40]` — silently missing the row
-/// that existed in the pinned snapshot. GREEN (post-fix): the post-scan
-/// re-check detects `last_mutation_version > pinned` and returns `Ok(None)`,
-/// so `read_as_of` falls back to the full scan, which returns `[10, 20, 30]`.
+/// F-58: a DELETE landing DURING the seek walk removes a posting the walk
+/// has not yet reached; the post-scan re-check falls back to the full scan,
+/// which returns the deleted-after-pin row at its pinned position. RED
+/// (pre-fix): [10, 20, 40]; GREEN: [10, 20, 30].
 #[tokio::test]
 async fn f58_post_check_catches_mid_scan_delete() {
     let (tbl, mvcc, gate) = make_mvcc_score_table().await;
@@ -692,30 +652,12 @@ async fn f58_post_check_catches_mid_scan_delete() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// F-67 (#893) — per-index mutation epoch: scope-narrowing proof.
-//
-// An independent readonly review (snapshot `e145b1d3`, section P1-4) flagged
-// that `SortedIndexManager::last_mutation_version()` (pre-F-67) was a SINGLE
-// manager-wide `AtomicU64` high-water, even though the AsOf cursor seek
-// (`read_as_of_keyset_seek`) always plans against ONE specific sorted index.
-// Consequence: mutating any UNRELATED sorted index on the same table bumped
-// the shared high-water and disabled the seek fast path for every cursor on
-// that table, not just cursors reading the index that actually changed.
-//
-// This harness has TWO sorted indexes on the SAME table: `score_idx` (on
-// `score`) and `rank_idx` (on `rank`). The test below proves:
-// 1. mutating `rank_idx` (via an UPDATE that changes ONLY `rank`, leaving
-//    `score` untouched) does NOT disable the AsOf seek fast path for a
-//    cursor planned against `score_idx`;
-// 2. a subsequent mutation to `score_idx` itself still correctly disables
-//    the seek fast path for a `score_idx`-planned cursor, and the full-scan
-//    fallback still produces the correct (pinned-snapshot) page.
-//
-// RED (pre-F-67, manager-wide counter): step 1 would FAIL — the `rank_idx`
-// UPDATE bumps the single shared `last_mutation_version`, so the `score_idx`
-// cursor's gate (`last_mutation_version() <= pinned`) trips even though
-// `score_idx` itself never changed, and `assert_seek_path` below would see
-// the full-scan label instead.
+// F-67 (#893) — per-index mutation epoch: scope-narrowing proof. Pre-F-67
+// `last_mutation_version()` was a SINGLE manager-wide high-water, so mutating
+// an UNRELATED sorted index disabled the seek fast path for every cursor on
+// the table. Two indexes on ONE table prove: (1) a rank-only UPDATE does not
+// disable a `score_idx`-planned cursor; (2) a score UPDATE still does, with
+// the full-scan fallback returning the correct pinned-snapshot page.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Two-index harness: `score_idx` on `score`, `rank_idx` on `rank`, both
@@ -933,4 +875,126 @@ async fn repair_does_not_prove_rows_of_older_versions() {
     assert!(!indexes.holds_every_row_since(name, older));
     assert!(indexes.holds_every_row_since(name, pinned));
     assert!(indexes.last_mutation_version(name) >= pinned);
+}
+
+/// BOTH extremes of `score` in ONE pinned query: two `SelectItem::Aggregate`
+/// items (`AggFunc::Min` at slot 0, `AggFunc::Max` at slot 1) folded by the
+/// single `AggregateScan` scan path — NOT an ORDER BY + LIMIT 1 seek, which
+/// returns the first row instead of folding extremes.
+async fn pinned_extremes(tbl: &TableManager, pinned: u64) -> DbResult<QueryResult> {
+    let interner = tbl.interner().get().await.unwrap();
+    let field = AggregateField::Field(id_path(interner, "score"));
+    let items = [AggFunc::Min, AggFunc::Max]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, func)| SelectItem::Aggregate {
+            func,
+            field: field.clone(),
+            input: None,
+            alias: OutputSlot(slot as u64),
+            distinct: false,
+        })
+        .collect();
+    let mut q = ReadQuery::new("t");
+    q.select = Select {
+        items,
+        distinct: false,
+    };
+    q.temporal = Temporal::AsOf {
+        at: At::Version(pinned),
+    };
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    tbl.read(&q, &ctx).await
+}
+
+/// #2610 — VACUUM OVERLAP: ONE pinned `AS OF` query folding BOTH extremes
+/// (`AggFunc::Min` + `AggFunc::Max` on sorted-indexed `score`) parks at the
+/// post-pin seam while the test runs an EXPLICIT `vacuum_superseded` on a row
+/// replaced once before the pin and once after it. The vacuum drops the
+/// version replaced before the pin and keeps the one the pin still reads, so
+/// the floor rises to the first replacement and `AS OF` version 1 refuses
+/// `AsOfBelowHistoryFloor`. Temporal aggregates always take the
+/// `AggregateScan` full scan, never the seek arm; the ordered read of the same
+/// pin is checked for its rows.
+#[tokio::test]
+async fn asof_read_overlapped_with_explicit_vacuum() {
+    let (tbl, mvcc, gate) = make_mvcc_score_table().await;
+    let row10 = insert_score(&tbl, &mvcc, 5, "r10").await.0;
+    let (score_id, label_id) = {
+        let i = tbl.interner().get().await.unwrap();
+        (
+            i.touch_ind("score").unwrap().key().id(),
+            i.touch_ind("label").unwrap().key().id(),
+        )
+    };
+    let record = |score: i64, label: &str| {
+        let mut m = new_map();
+        m.insert(
+            shamir_types::core::interner::InternerKey::new(score_id),
+            InnerValue::Int(score),
+        );
+        m.insert(
+            shamir_types::core::interner::InternerKey::new(label_id),
+            InnerValue::Str(label.to_owned()),
+        );
+        InnerValue::Map(m)
+    };
+    tbl.set(row10, &record(10, "r10-replaced")).await.unwrap();
+    let replaced_by = mvcc.version_of(&row10.to_bytes());
+    let _ = insert_score(&tbl, &mvcc, 30, "r30").await;
+    let pinned = pinned_at(&gate);
+    assert!(replaced_by < pinned, "replacement must precede the pin");
+    // A replacement AFTER the pin: the version the pinned query needs is now
+    // superseded, and only the pin keeps it from the vacuum.
+    tbl.set(row10, &record(99, "r10-after-pin")).await.unwrap();
+    let hook = Arc::new(SeekLoopPreIterHook {
+        reached: AtomicUsize::new(0),
+        resume: tokio::sync::Notify::new(),
+        armed: AtomicBool::new(true),
+    });
+    TEST_SEEK_LOOP_PRE_ITER_HOOK
+        .set(Arc::clone(&hook))
+        .expect("hook once per process");
+    let tbl_r = tbl.clone();
+    let read = tokio::spawn(async move { pinned_extremes(&tbl_r, pinned).await });
+    while hook.reached.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // Parked AFTER the pin: current-only, EXPLICITLY vacuum the superseded versions.
+    mvcc.set_retention(Retention::current_only()).unwrap();
+    let removed = mvcc
+        .vacuum_superseded(RecordKey::from_slice(&row10.to_bytes()))
+        .await
+        .unwrap();
+    assert!(removed >= 1, "the version replaced before the pin must go");
+    hook.resume.notify_one();
+    // BOTH slots of the SAME pinned read survive: (MIN, MAX).
+    let result = read.await.unwrap().unwrap();
+    let [QueryRecord::Projection(values, _)] = result.records.as_slice() else {
+        panic!("expected one projection record, got {:?}", result.records);
+    };
+    assert_eq!(values.get(&OutputSlot(0)), Some(&DVal::Int(10)));
+    assert_eq!(values.get(&OutputSlot(1)), Some(&DVal::Int(30)));
+    let interner = tbl.interner().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    // The ordered read of the same pin. The write after the pin changed the
+    // sorted index, so it is answered without the seek shortcut.
+    let ordered = tbl
+        .read(&seek_query_asc(interner, i64::MIN, 1, pinned, None), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(baseline_scores(&ordered), [10]);
+    assert_eq!(
+        mvcc.history_floor().await.unwrap(),
+        replaced_by,
+        "floor == the replacement version (no vacuum after the reads)"
+    );
+    let mut q = ReadQuery::new("t")
+        .select(Select::fields([field_target(interner, "score")]))
+        .order_by(OrderBy::asc(field_target(interner, "score")));
+    q.temporal = Temporal::AsOf { at: At::Version(1) };
+    let err = tbl.read(&q, &ctx).await.unwrap_err();
+    assert!(matches!(err, DbError::AsOfBelowHistoryFloor { .. }));
 }

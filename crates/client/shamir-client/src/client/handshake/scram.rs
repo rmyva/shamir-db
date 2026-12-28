@@ -28,6 +28,7 @@ use shamir_connect::frames::session::{listener_profile_name, SESSION_AUDIENCE};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 
 use super::auth_ok::{verify_auth_ok, VerifiedAuthOk};
+use super::negotiate_query_version;
 use super::wire::{
     decode_auth_ok_envelope, login_reply_error, WireAuthInit, WireChallenge, WireClientProof,
 };
@@ -465,7 +466,12 @@ where
         Ok(frame) => frame,
         Err(error) => return Err(ClientError::handshake_with(error.to_string(), error)),
     };
-    let server_query_version = grant_frame.session.server_query_version;
+    // #2618: the shared slot is a negotiated range, not a stored scalar. A
+    // legacy scalar or nil grant fails HERE, before any request can be sent.
+    let server_query_version = negotiate_query_version(
+        grant_frame.session.server_min_query_version,
+        Some(grant_frame.session.server_query_version),
+    )?;
     let holder_key = match derive_activation_holder_key(&derived.client_key, &transcript_hash) {
         Ok(key) => key,
         Err(error) => return Err(ClientError::handshake_with(error.to_string(), error)),

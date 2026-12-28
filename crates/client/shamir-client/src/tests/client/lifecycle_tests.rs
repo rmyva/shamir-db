@@ -752,7 +752,8 @@ fn rv_client_e16a04e5_roundtrip_serialize_uses_borrowed_request_bytes() {
     // the roundtrip encodes the typed request body against the OWNED
     // thread-local scratch slots (`mem`-take style `take()` out of the
     // `RefCell`, borrow released before any `.await`), via the single
-    // numeric `encode_request_into` helper (`wire_encode` only), then signs
+    // numeric `encode_stamped_request_into` helper (stamp + `wire_encode`
+    // only, #2618 finding 9), then signs
     // a proof frame over the authenticated envelope and patches the 4-byte
     // length prefix in place — no second/third frame buffer, no owned
     // envelope constructor.
@@ -760,7 +761,7 @@ fn rv_client_e16a04e5_roundtrip_serialize_uses_borrowed_request_bytes() {
     assert!(
         serializer.contains("REQ_BODY_BUF.with(|cell| std::mem::take(&mut *cell.borrow_mut()))")
     );
-    assert!(serializer.contains("encode_request_into"));
+    assert!(serializer.contains("encode_stamped_request_into"));
     // The proof-frame construction happens after writer acquisition, so it
     // is asserted against the WHOLE source, not the scratch span.
     assert!(source.contains("AuthenticatedRequestEnvelope {"));

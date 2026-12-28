@@ -5,7 +5,10 @@
 //!   * `get_buffer_config` reads it back,
 //!   * `alter_buffer_config` partially-updates,
 //!   * the value SURVIVES a TableManager reopen (factory rebuilt),
-//!   * defaults stay `None` when no DDL was ever issued.
+//!   * defaults stay `None` when no DDL was ever issued,
+//!   * the stored row: v2 rows carry only the live members; a raw
+//!     envelope-v1 row (all five fields) still decodes through the
+//!     real load path.
 
 use std::sync::Arc;
 
@@ -57,6 +60,8 @@ async fn set_then_get_buffer_config_roundtrip() {
     assert_eq!(got.max_bytes, cfg.max_bytes);
     assert_eq!(got.max_entries, cfg.max_entries);
     assert_eq!(got.ttl_ms, cfg.ttl_ms);
+    // The flush knobs are retained: a config with nondefault knobs is
+    // written as a five-field v1 row and decoded exactly.
     assert_eq!(got.flush_interval_ms, cfg.flush_interval_ms);
     assert_eq!(got.flush_batch_size, cfg.flush_batch_size);
 }
@@ -177,13 +182,13 @@ async fn set_buffer_config_overwrites() {
 }
 
 #[tokio::test]
-async fn set_buffer_config_hot_reloads_into_membuffer() {
-    // End-to-end: DDL changes max_entries on a MemBuffer-wrapped
+async fn set_buffer_config_hot_reloads_into_read_cache() {
+    // End-to-end: DDL changes max_entries on a read-cache-wrapped
     // factory, and a subsequent burst of inserts triggers eviction
     // bounded by the new cap. Without hot-reload reaching the
     // wrapper, this test would see the much-larger default cap
     // and the resident set would grow unbounded.
-    let factory = BoxRepoFactory::membuffer(
+    let factory = BoxRepoFactory::read_cached(
         BoxRepoFactory::in_memory(),
         MemBufferConfig {
             max_bytes: 64 * 1024 * 1024,
@@ -213,7 +218,7 @@ async fn set_buffer_config_hot_reloads_into_membuffer() {
     .unwrap();
 
     // Insert plenty more than the cap. With hot-reload working,
-    // the membuffer's bounded LRU will evict early entries (they
+    // the cache's bounded LRU will evict early entries (they
     // flush inline into the inner in_memory store, so reads still
     // succeed — we're not testing visibility, we're testing that
     // apply_buffer_config actually propagated the new cap).
@@ -271,6 +276,8 @@ async fn save_then_load_roundtrip() {
     assert_eq!(loaded.max_bytes, cfg().max_bytes);
     assert_eq!(loaded.max_entries, cfg().max_entries);
     assert_eq!(loaded.ttl_ms, cfg().ttl_ms);
+    // Knobs are retained on a v1 row — the saved config has nondefault
+    // flush knobs, so they round-trip exactly.
     assert_eq!(loaded.flush_interval_ms, cfg().flush_interval_ms);
     assert_eq!(loaded.flush_batch_size, cfg().flush_batch_size);
 }
@@ -398,8 +405,6 @@ async fn load_fails_closed_on_pre_envelope_raw_blob() {
 
 // ---- Durable record: current envelope pinned, retired record refused ----
 
-const GOLDEN_WRITTEN_AT_NANOS: u64 = 1_700_000_000_000_000_000;
-
 fn golden_cfg_ttl_some() -> MemBufferConfig {
     MemBufferConfig {
         max_bytes: 2 * 1024 * 1024,
@@ -433,6 +438,7 @@ async fn ttl_none_config_round_trips_through_the_current_codec() {
     assert_eq!(loaded.max_bytes, want.max_bytes);
     assert_eq!(loaded.max_entries, want.max_entries);
     assert_eq!(loaded.ttl_ms, None);
+    // Nondefault flush knobs round-trip exactly through the v1 row.
     assert_eq!(loaded.flush_interval_ms, want.flush_interval_ms);
     assert_eq!(loaded.flush_batch_size, want.flush_batch_size);
 }
@@ -468,34 +474,37 @@ const LEGACY_ENVELOPE_TTL_NONE: [u8; 47] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-#[test]
-fn current_envelope_header_is_pinned_and_payload_comes_from_the_encoder() {
-    // The current record: `[magic][version u16 LE][written_at u64 LE]
-    // [postcard payload]`. The header is the family's own pinned framing; the
-    // payload bytes are the REAL encoder's output for the same value, so a
-    // field added, dropped or retyped in `MemBufferConfig` changes this
-    // comparison instead of sliding silently past a hand-typed literal.
-    let cfg = golden_cfg_ttl_some();
-    let env = crate::meta::MetaEnvelope {
-        magic: crate::meta::ENVELOPE_MAGIC,
-        version: crate::meta::ENVELOPE_VERSION,
-        written_at_nanos: GOLDEN_WRITTEN_AT_NANOS,
-        payload: cfg.clone(),
+#[tokio::test]
+async fn current_envelope_header_is_pinned_and_payload_comes_from_the_encoder() {
+    // The current record, as `save` actually writes it: `[magic][version
+    // u16 LE][written_at u64 LE][postcard payload]` with payload schema
+    // version 2 and the THREE live members. The payload bytes are
+    // compared against an INDEPENDENT tuple encoding (postcard
+    // positional encoding of a struct and a tuple agree), so a field
+    // added, dropped or retyped in the stored shape changes this
+    // comparison instead of sliding silently past a literal.
+    let repo = InMemoryRepo::new();
+    let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
+    let cfg = MemBufferConfig {
+        // Default flush knobs: this is the shape that writes a reduced
+        // v2 row; the active members stay the golden values.
+        flush_interval_ms: MemBufferConfig::default().flush_interval_ms,
+        flush_batch_size: MemBufferConfig::default().flush_batch_size,
+        ..golden_cfg_ttl_some()
     };
-    let bytes = env.encode().unwrap();
+    save(&info_store, &cfg).await.unwrap();
+
+    let bytes = info_store.get(raw_buffer_config_key()).await.unwrap();
+    let bytes = bytes.as_ref();
 
     assert_same_bytes("envelope magic", &bytes[..4], &crate::meta::ENVELOPE_MAGIC);
-    assert_same_bytes(
-        "envelope version",
-        &bytes[4..6],
-        &crate::meta::ENVELOPE_VERSION.to_le_bytes(),
-    );
-    assert_same_bytes(
-        "envelope written_at_nanos",
-        &bytes[6..ENVELOPE_HEADER_LEN],
-        &GOLDEN_WRITTEN_AT_NANOS.to_le_bytes(),
-    );
-    let payload = shamir_types::codecs::basic::postcard::to_bytes(&cfg).unwrap();
+    assert_same_bytes("envelope version", &bytes[4..6], &2u16.to_le_bytes());
+    let payload = shamir_types::codecs::basic::postcard::to_bytes(&(
+        cfg.max_bytes,
+        cfg.max_entries,
+        cfg.ttl_ms,
+    ))
+    .unwrap();
     assert_same_bytes("envelope payload", &bytes[ENVELOPE_HEADER_LEN..], &payload);
 }
 
@@ -537,4 +546,145 @@ async fn legacy_envelope_blob_fails_closed_through_buffer_config() {
             "{label}: expected a coded Codec error on a retired record, got {err:?}"
         );
     }
+}
+
+// ---- Literal five-field v1 row: old bytes no current code path writes ----
+//
+// The round-trip tests above share the encoder and the decoder, so a drift
+// that moves BOTH together (a field reordered, retyped or reshaped in
+// `StoredV1`, with the encoder updated in the same commit) would pass them.
+// The vectors below are hand-written wire bytes that nothing in this tree
+// emits: they pin the version-1 layout older releases wrote, exactly as the
+// strict Postcard + envelope contract decodes it.
+
+/// The literal VERSION-1 buffer-config row for
+/// `MemBufferConfig { max_bytes: 1_048_576, max_entries: 500,
+/// ttl_ms: Some(7_000), flush_interval_ms: 60_000, flush_batch_size: 128 }`.
+///
+/// Wire form (`meta_envelope.rs`):
+/// `[magic="SDP1": 4][version: u16 LE][written_at_nanos: u64 LE]
+/// [postcard payload]`, 14 + 13 = 27 bytes. The payload is positional
+/// Postcard over `StoredV1`'s five fields in declaration order: integers
+/// are shortest-form LEB128 varints (7 payload bits per byte, high bit
+/// `0x80` marks "another group follows"), and `Option` is a one-byte tag
+/// (`0x01` = `Some`, `0x00` = `None`) followed by the value.
+///
+/// Derivation, byte by byte:
+///
+/// * magic: `53 44 50 31` = `"SDP1"`.
+/// * version: `01 00` = `1u16.to_le_bytes()` — the five-field v1 shape.
+///   `load` probes the reduced v2 row first; this exact value is what
+///   yields `UnsupportedVersion(1)` and triggers the v1 fallback.
+/// * written_at_nanos: `00 00 2A 36 FE 9C 97 17` =
+///   `1_700_000_000_000_000_000u64.to_le_bytes()`. The decoder never
+///   inspects this field (`open_versions` accepts any `u64`, zero
+///   included), so a fixed round epoch-nanos value is pinned here.
+/// * `max_bytes = 1_048_576` = 2^20 = `0b1_0000_0000_0000_0000_0000`:
+///   7-bit groups, least-significant first —
+///   `0000000` (cont) | `0000000` (cont) | `1000000` (bit 20, last)
+///   → `0x80 0x80 0x40` (3 bytes).
+/// * `max_entries = 500` = `0b111110100`:
+///   `1110100` (cont) | `11` (last)
+///   → `0xF4 0x03` (2 bytes).
+/// * `ttl_ms = Some(7_000)`: tag `0x01` (Some), then
+///   `7_000` = `0b1101101011000`:
+///   `1011000` (cont) | `110110` (last)
+///   → `0x01 0xD8 0x36` (3 bytes).
+/// * `flush_interval_ms = 60_000` = `0b1110101001100000`:
+///   `1100000` (cont) | `1010100` (cont) | `11` (last)
+///   → `0xE0 0xD4 0x03` (3 bytes).
+/// * `flush_batch_size = 128` = 2^7:
+///   `0000000` (cont) | `1` (last)
+///   → `0x80 0x01` (2 bytes).
+///
+/// `open_accepting_exact` refuses a value that does not consume the whole
+/// payload region, so the row is EXACTLY these 27 bytes — trailing
+/// padding would be a typed refusal, not tolerated.
+const LITERAL_V1_ROW: [u8; 27] = [
+    0x53, 0x44, 0x50, 0x31, // magic "SDP1"
+    0x01, 0x00, // version = 1, u16 LE
+    0x00, 0x00, 0x2A, 0x36, 0xFE, 0x9C, 0x97, 0x17, // written_at_nanos, u64 LE
+    0x80, 0x80, 0x40, // max_bytes = 1_048_576
+    0xF4, 0x03, // max_entries = 500
+    0x01, 0xD8, 0x36, // ttl_ms = Some(7_000): tag 0x01 + varint
+    0xE0, 0xD4, 0x03, // flush_interval_ms = 60_000
+    0x80, 0x01, // flush_batch_size = 128
+];
+
+/// Feeds the hand-written five-field v1 row — bytes produced by NO current
+/// code path — through the real `load` path and proves every field lands,
+/// flush knobs included. `load` first probes the reduced v2 shape; the
+/// row's version `1` yields `UnsupportedVersion(1)` and the v1 fallback
+/// decodes the row EXACTLY — nothing is substituted with
+/// `MemBufferConfig::default()` (whose flush knobs are 500 / 256).
+#[tokio::test]
+async fn a_literal_version1_row_with_nondefault_flush_knobs_opens_exactly() {
+    let repo = InMemoryRepo::new();
+    let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
+    info_store
+        .set(
+            raw_buffer_config_key(),
+            bytes::Bytes::from(LITERAL_V1_ROW.to_vec()),
+        )
+        .await
+        .unwrap();
+
+    let loaded = load(&info_store).await.unwrap().expect("config present");
+    assert_eq!(loaded.max_bytes, 1_048_576);
+    assert_eq!(loaded.max_entries, 500);
+    assert_eq!(loaded.ttl_ms, Some(7_000));
+    // The backward-compatibility proof: the flush knobs come from the row
+    // itself, never from the defaults.
+    assert_eq!(loaded.flush_interval_ms, 60_000);
+    assert_eq!(loaded.flush_batch_size, 128);
+}
+
+/// Fail-closed, case 1 — truncated payload: the LAST payload byte (the top
+/// varint byte of `flush_batch_size`) is dropped while magic and version
+/// stay valid, so the v1 fallback runs and its strict Postcard decode must
+/// refuse the unterminated varint as a coded error. `unwrap_err` is itself
+/// the "not a default config" assertion: a substituted default would arrive
+/// as `Ok`, and this demands `Err`.
+#[tokio::test]
+async fn a_truncated_literal_v1_row_fails_closed_as_a_codec_error() {
+    let repo = InMemoryRepo::new();
+    let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
+    let truncated = &LITERAL_V1_ROW[..LITERAL_V1_ROW.len() - 1];
+    info_store
+        .set(
+            raw_buffer_config_key(),
+            bytes::Bytes::from(truncated.to_vec()),
+        )
+        .await
+        .unwrap();
+
+    let err = load(&info_store).await.unwrap_err();
+    assert!(
+        matches!(&err, shamir_storage::error::DbError::Codec(message)
+            if message.contains("input truncated")),
+        "expected a coded Codec error naming the truncated payload, got {err:?}"
+    );
+}
+
+/// Fail-closed, case 2 — unsupported version: one header byte moves the
+/// row to version 3, which is neither the v2 probe's version nor the v1
+/// fallback's, so `UnsupportedVersion(3)` must convert to a coded error
+/// instead of being swallowed by the fallback or decoded as defaults.
+#[tokio::test]
+async fn a_literal_v1_row_with_an_unsupported_version_fails_closed() {
+    let repo = InMemoryRepo::new();
+    let info_store: Arc<dyn Store> = repo.store_get("info").await.unwrap();
+    let mut bumped = LITERAL_V1_ROW;
+    bumped[4] = 0x03; // version u16 LE: 1 -> 3
+    info_store
+        .set(raw_buffer_config_key(), bytes::Bytes::from(bumped.to_vec()))
+        .await
+        .unwrap();
+
+    let err = load(&info_store).await.unwrap_err();
+    assert!(
+        matches!(&err, shamir_storage::error::DbError::Codec(message)
+            if message.contains("unsupported envelope version: 3")),
+        "expected a coded Codec error naming version 3, got {err:?}"
+    );
 }

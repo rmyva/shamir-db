@@ -21,9 +21,13 @@ export interface WireDictAdapter {
   /**
    * Decode one value of the owned type from `reader`. `budget` is the
    * remaining depth budget of the enclosing frame (a recursion guard the
-   * adapter must pass on, never a constant).
+   * adapter must pass on, never a constant). `tolerant` is the REPLY
+   * context of lane #2618: a `deny_unknown_fields` frame SKIPS an unknown
+   * member id (its whole value, nesting budget charged) instead of
+   * refusing it; it DEFAULTS to the reader's reply scope
+   * (`StrictReader.tolerant`), so a reply inherits it without passing it.
    */
-  read(reader: StrictReader, budget: number): unknown;
+  read(reader: StrictReader, budget: number, tolerant?: boolean): unknown;
 
   /**
    * Encode one value of the owned type to `writer`. `budget` mirrors

@@ -57,11 +57,13 @@ impl WasmFunction {
     /// Runs the pre-instantiation admission gate
     /// ([`admit_module`] with [`AdmissionPolicy::Load`]) on the raw bytes before
     /// `wasmtime::Module::from_binary`/`instantiate_pre` ever see them —
-    /// this is the path both the compile-on-DDL pipeline
-    /// (`compile_rust_source`'s output) and durable-catalogue recovery
-    /// (loading previously-stored `.wasm` bytes back at startup) both go
-    /// through, so every production call site is covered by this single
-    /// choke point.
+    /// this is the path durable-catalogue recovery
+    /// (loading previously-stored `.wasm` bytes back at startup) and the
+    /// test fixtures (which compile via `shamir-wasm-test-compiler` and
+    /// upload the artifact) go through. The in-process shamir source
+    /// pipeline (`create_shamir_source`) instead admits through
+    /// [`admit_module`] directly, so this choke point covers the
+    /// uploaded-binary call sites.
     ///
     /// NOTE: despite the `wasm_or_cwasm_bytes` name (inherited from
     /// `wasmtime::Module::from_binary`, which accepts either raw `.wasm`

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::admin::types::db_ops::is_false;
 
-/// Create (or replace) a stored function from Rust source or pre-compiled WASM.
+/// Create (or replace) a stored function from `shamir` source or pre-compiled WASM.
 ///
 /// Exactly one of `source` or `wasm` must be provided. `wasm` is the raw
 /// binary bytes (base64-encoded on the wire).
@@ -20,7 +20,7 @@ use crate::admin::types::db_ops::is_false;
 /// NOT require an `hmac` tag.
 ///
 /// ```text
-/// { "create_function": "my_fn", "source": "pub fn shamir_call …", "replace": false }
+/// { "create_function": "my_fn", "lang": "shamir", "source": "pub fn shamir_call …", "replace": false }
 /// { "create_function": "my_fn", "wasm": "<base64>", "replace": true }
 /// { "create_function": "my_fn", "wasm": "<base64>", "security": "definer", "hmac": "<hex>" }
 /// ```
@@ -58,8 +58,11 @@ pub struct CreateFunctionOp {
     /// compatibility default, this repo has not released yet).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub net_grants: Vec<String>,
-    /// `"wasm"`, `"rust"` or `"shamir"`. Absent: inferred from which of
-    /// `wasm`/`source` is supplied; present: must agree with it.
+    /// Source language. Required when `source` is supplied; only
+    /// `"shamir"` is accepted — `"rust"` (or an absent lang alongside
+    /// `source`) is refused server-side with guidance to build the module
+    /// (`cargo build --target wasm32-unknown-unknown --release`) and upload
+    /// the wasm via `wasm`. `"wasm"` must accompany a `wasm` payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
     /// `"auto"`, `"now"` or `"never"`. Absent means `"auto"`.
@@ -128,8 +131,12 @@ pub struct ExportFunctionOp {
 ///
 /// ```text
 /// { "wasm": "<base64>" }
-/// { "lang": "rust", "source": "pub fn shamir_call …", "optimize": "now" }
+/// { "lang": "shamir", "source": "pub fn shamir_call …", "optimize": "now" }
 /// ```
+///
+/// Note: `"rust"` (or a missing lang with `source`) is refused — build the
+/// module with `cargo build --target wasm32-unknown-unknown --release` and
+/// upload the wasm instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckFunctionSpec {
@@ -147,8 +154,12 @@ pub struct CheckFunctionSpec {
 ///
 /// ```text
 /// { "check_function": { "wasm": "<base64>" } }
-/// { "check_function": { "lang": "rust", "source": "pub fn shamir_call …" } }
+/// { "check_function": { "lang": "shamir", "source": "pub fn shamir_call …" } }
 /// ```
+///
+/// Note: `"rust"` (or a missing lang with `source`) is refused — build the
+/// module with `cargo build --target wasm32-unknown-unknown --release` and
+/// upload the wasm instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckFunctionOp {

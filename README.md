@@ -36,7 +36,7 @@ Alpha (`0.1.0-alpha.1`). **Not recommended for production data.** The API, the w
 | **One server instead of four.** Documents, [text and vector search](docs/guide-docs/guide/06-search.md) and [live updates](docs/guide-docs/reference/OQL.md#live-queries) share one process and one copy of the data. | One node. Live delivery is best effort: a gap is announced, not repaired. |
 | **A query is an object.** There is no query text to inject into, and a value from outside is never taken for an expression. | No SQL and none of the tools around it. Never pass a whole filter that came from outside. |
 | **Several steps, one round trip.** Read, decide, loop and write in one [batch](docs/guide-docs/reference/OQL.md#batches), atomically if you ask. | A transaction works in one repository. |
-| **Your code runs beside the data.** [WebAssembly functions](docs/guide-docs/guide/05-functions.md) from Rust or the built-in `shamir` language, in a sandbox with limits. | Over the network, uploading modules and compiling Rust source are for superusers. |
+| **Your code runs beside the data.** [WebAssembly functions](docs/guide-docs/guide/05-functions.md) from uploaded modules or the built-in `shamir` language, in a sandbox with limits. | Over the network, uploading modules and compiling `shamir` source are for superusers (the compiler right is grantable). |
 
 Also: [snapshot, serializable or pessimistic transactions](docs/guide-docs/reference/OQL.md#transactions) (`serializable` does not notice rows newly inserted into a scanned range), [owner, group and mode on databases, tables and functions](docs/guide-docs/guide/04-access.md), TLS 1.3 with SCRAM-Argon2id and a pinned server key, [online backup](docs/guide-docs/guide/07-operations.md) of a running server.
 

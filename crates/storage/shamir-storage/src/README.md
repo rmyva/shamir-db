@@ -4,18 +4,18 @@ This crate provides the unified `Store` / `Repo` trait surface that every
 ShamirDB table sits on, plus the concrete implementations behind it.
 
 There is **one** on-disk storage engine today — **Fjall** (an LSM-tree,
-journal-based, keyspace-oriented KV store) — and three always-compiled,
-in-RAM implementations: `InMemoryStore`, `CachedStore` (a full-mirror
-read cache + sync/async write wrapper), and `MemBufferStore` (a
-`moka`-backed write-back buffer). The `Cached`/`MemBuffer` wrappers are
-*decorators*: they stack on top of any other backend (`Cached →
-MemBuffer → Fjall` is the default disk stack; see `shamir-engine`'s
+journal-based, keyspace-oriented KV store) — and two always-compiled,
+in-RAM implementations: `InMemoryStore`, and `MemBufferStore` (a
+`moka`-backed write-back buffer that also backs the read-cache view
+`ReadCacheStore`, which never delays a write). The wrappers are
+*decorators*: they stack on top of any other backend (`ReadCached →
+Fjall` is the default disk stack; see `shamir-engine`'s
 `BoxRepoFactory`).
 
 ## Architecture
 
 `error`, `types` (the `Store` / `Repo` trait surface), `storage_in_memory`,
-`storage_cached`, and `storage_membuffer` are always compiled — they have
+and `storage_membuffer` are always compiled — they have
 no extra dependencies and are required by tests across the workspace. The
 single on-disk backend, `storage_fjall`, is gated behind the `fjall` cargo
 feature. The default feature set (`all-backends`) pulls it in so today's
@@ -39,7 +39,6 @@ shamir-storage/src/
 ├── error.rs                     # DbError, DbResult                      (always compiled)
 ├── key_bytes.rs                 # KeyBytes — small-buffer RecordKey repr (always compiled)
 ├── storage_in_memory.rs         # InMemoryStore / InMemoryRepo            (always compiled)
-├── storage_cached.rs            # CachedStore — full-mirror cache wrapper (always compiled)
 ├── storage_membuffer.rs         # MemBufferStore — moka write-back buffer (always compiled)
 ├── storage_fjall.rs             # FjallStore / FjallRepo — on-disk LSM    (feature = "fjall")
 ├── membuffer_clear_race_hook.rs # test-only deterministic seam for MemBufferStore  (cfg(test))
@@ -114,7 +113,6 @@ Notes on the default impls (`types.rs:148-303`):
   sequential semantics.
 - **`flush`** — default is a no-op (fine for `InMemoryStore`). Buffering
   backends override: `FjallStore` calls `Database::persist(PersistMode::SyncAll)`;
-  `CachedStore`'s `Async` mode drains its pending-write worker.
 - **`raw_backend`** — returns `None` on a raw backend, `Some(inner)` on a
   wrapper. `fully_unwrap_store` (`types.rs:373`) walks the chain to the
   first non-wrapper backend.
@@ -189,10 +187,10 @@ repo.store_delete("users").await?;
 
 Application code does not normally construct `FjallRepo` by hand — it goes
 through `shamir-engine`'s `BoxRepoFactory`, which composes the wrapper
-layers. `BoxRepoFactory::fjall(path)` returns `MemBuffer(Fjall(...))` by
+layers. `BoxRepoFactory::fjall(path)` returns `ReadCached(Fjall(...))` by
 default; `BoxRepoFactory::fjall_raw(path)` returns the unwrapped `Fjall`;
-`BoxRepoFactory::cached(inner, mode)` stacks a `CachedStore` on top. See
-`shamir-engine::repo::repo_types`.
+`BoxRepoFactory::read_cached(inner, config)` puts a read cache (no delayed
+write) on top. See `shamir-engine::repo::repo_types`.
 
 ## Backend-Specific Details
 
@@ -214,38 +212,12 @@ default; `BoxRepoFactory::fjall_raw(path)` returns the unwrapped `Fjall`;
   workloads needing cross-op atomicity use Fjall.
 - **No durability**: data is lost on restart.
 
-### CachedStore (`storage_cached.rs`)
+### ReadCacheStore (`storage_membuffer/read_cache.rs`)
 
-Full-mirror read cache over any `Store`. On construction it streams every
-record from `inner` into an `scc::TreeIndex`; subsequent reads are
-pure-memory, falling back to `inner` on a miss (lazy fill).
-
-- **Write modes** (`WriteMode`):
-  - `Sync` — write-through: awaits `inner` then updates the cache. Safer;
-    use for indexes and other critical data.
-  - `Async` — write-behind: updates the cache immediately and enqueues the
-    `inner` write onto a single long-lived background worker. Faster, but
-    `inner` may lag; pending writes are observable via `pending_writes()`
-    and drained by `flush().await`.
-- **Ordered background writes** (task #616 pt.2): `Async` mode routes every
-  `set`/`remove` through one `mpsc`-drained worker that applies jobs
-  strictly FIFO, so two writes to the same key land in submission order
-  (independently-spawned tasks gave no ordering guarantee).
-- **Incremental scans** (audit finding 1.3): `iter_stream` /
-  `scan_prefix_stream` are cursor-resumed (`Bound::Excluded(last_key)`,
-  one bounded `range` per batch under a short-lived `Guard`) rather than
-  eagerly materializing the whole cache before the first yield.
-- **`transact` cache action** (audit finding 1.4): a committed `Set`
-  *populates* the cache with the fresh value instead of invalidating, so
-  read-after-write hits RAM.
-
-```rust
-let cached = CachedStore::new_sync(inner).await?;   // write-through (indexes)
-let cached = CachedStore::new_async(inner).await?;  // write-behind (data)
-
-let pending = cached.pending_writes();
-cached.flush().await?;                              // drain Async-mode pending writes
-```
+A read cache over any `Store` that never delays a write: every write
+reaches the backing store before the call returns; only reads go through
+the bounded `MemBufferStore` cache. This is what every disk repository is
+opened with (see `shamir-engine`'s `BoxRepoFactory::read_cached`).
 
 ### MemBufferStore (`storage_membuffer.rs`)
 
@@ -366,10 +338,11 @@ With only one on-disk backend, the cursor story is uniform:
   re-seeks to just past the previous batch's last key and `.take(batch_size)`
   bounds the per-batch cost. `scan_prefix_stream` additionally terminates
   when a key no longer `starts_with(prefix)`.
-- **InMemoryStore / CachedStore**: same `Bound::Excluded(last_key)` resume
-  pattern, over `scc::TreeIndex::range` under a short-lived epoch `Guard`
-  (the `Guard` must not outlive its scope, so the cursor is re-seeked each
-  batch rather than held across `.await` points).
+- **InMemoryStore** (and the read cache over it): same
+  `Bound::Excluded(last_key)` resume pattern, over `scc::TreeIndex::range`
+  under a short-lived epoch `Guard` (the `Guard` must not outlive its
+  scope, so the cursor is re-seeked each batch rather than held across
+  `.await` points).
 
 (The earlier per-backend cursor table — Sled's `skip_first`, Redb's
 `(Bound, Bound)`, Nebari's scan-skip, Persy's collect-then-slice, Canopy's
@@ -391,8 +364,7 @@ crate's tests:
 (Or the `cargo t` / `cargo tl` aliases from `.cargo/config.toml`.)
 
 Per-backend coverage lives in `crates/storage/shamir-storage/src/tests/`:
-`storage_in_memory_tests.rs`, `storage_cached_tests.rs`,
-`storage_membuffer_tests.rs`, `storage_fjall_tests.rs` (the last gated
+`storage_in_memory_tests.rs`, `storage_membuffer_tests.rs`, `storage_fjall_tests.rs` (the last gated
 behind `feature = "fjall"`), plus `types_tests.rs` and the `key_bytes/`
 serde/ord/hash suites. There is one on-disk backend to exercise, so there
 is no per-engine `cargo test test_<backend>` list anymore.
@@ -405,17 +377,14 @@ is no per-engine `cargo test test_<backend>` list anymore.
 |----------|----------------|
 | **Unit tests / ephemeral data** | `InMemoryStore` |
 | **Persistence (production)** | Fjall — the only on-disk backend |
-| **Small hot dataset, reads must avoid disk latency** | `CachedStore` wrapper over Fjall (or over `MemBuffer(Fjall)`) |
-| **Bounded RAM write-back cache with background flush** | `MemBufferStore` wrapper (the default disk stack already is `MemBuffer(Fjall)`) |
+| **Bounded RAM read cache, no delayed write** | `ReadCacheStore` view (the default disk stack already is `ReadCached(Fjall)`) |
 
-The wrapper layers compose: `BoxRepoFactory::cached(fjall(path), mode)`
-yields `Cached → Fjall`; the default disk stack is `MemBuffer → Fjall`.
+The wrapper layers compose: `BoxRepoFactory::read_cached(fjall(path), config)`
+yields `ReadCached → Fjall`; that read cache is the default disk stack.
 
 ### Memory Usage
 - **Streaming**: constant memory per batch regardless of dataset size.
-- **CachedStore**: full mirror — memory scales with the *entire* `inner`
-  dataset, not just the hot set. Best for small tables.
-- **MemBufferStore**: bounded by `max_bytes` / `max_entries` (moka
+- **MemBufferStore / ReadCacheStore**: bounded by `max_bytes` / `max_entries` (moka
   W-TinyLFU eviction); `dirty` additionally holds not-yet-flushed values.
 - **Batch size**: tune per workload (typical 100–1000).
 
@@ -424,8 +393,8 @@ yields `Cached → Fjall`; the default disk stack is `MemBuffer → Fjall`.
 ### Thread Safety
 All backends are `Send + Sync`:
 - `Arc` for shared ownership; blocking Fjall ops run under `spawn_blocking`.
-- `InMemoryStore` / `CachedStore` use `scc::TreeIndex` (lock-free reads via
-  epoch-based reclamation).
+- `InMemoryStore` (and the read cache over it) use `scc::TreeIndex`
+  (lock-free reads via epoch-based reclamation).
 - `MemBufferStore` uses `moka` (lock-free reads) + `DashMap` for `dirty` +
   `ArcSwap` for the hot-swappable cache instance.
 

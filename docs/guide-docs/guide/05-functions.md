@@ -117,38 +117,32 @@ pub async fn require_name(record: Value, _old: Option<Value>, _ctx: Ctx) -> Vali
 
 ## 3. Компиляция и деплой
 
-### Из исходника (Rust → WASM)
+### Из исходника (`lang: "shamir"`)
 
-> ⚠ **Experimental, только для разработки.** Компиляция запускает `cargo` на
-> хосте сервера и подключает `shamir-sdk` по абсолютному пути, с которым
-> собран бинарник, — поэтому в релизных архивах и Docker-образе она не
-> работает. По умолчанию доступна только суперпользователю (ресурс
-> `compiler://`, System, mode `0o700`); открыть её другим может администратор
-> через `chown` / `chgrp` / `chmod` на `compiler://` (`admin.refCompiler()`) —
-> см. [этаж 4](./04-access.md). По сети выданное право касается только языка
-> `shamir`: Rust-исходник (и валидаторы из него) сервер принимает только от
-> суперпользователя, какой бы mode ни был. Ранее сохранённая в базе запись
-> `compiler://` действует как записана. В проде загружай готовый `.wasm`.
-
-ShamirDB умеет компилировать Rust-исходник в WASM на сервере:
+> Компиляция исходника идёт встроенным компилятором языка `shamir` **внутри
+> сервера** — внешний тулчейн не нужен. По умолчанию доступна только
+> суперпользователю (ресурс `compiler://`, System, mode `0o700`); открыть её
+> другим может администратор через `chown` / `chgrp` / `chmod` на `compiler://`
+> (`admin.refCompiler()`) — см. [этаж 4](./04-access.md). Ранее сохранённая в
+> базе запись `compiler://` действует как записана.
 
 ```ts
 import { ddl, Batch } from '@shamir/client';
 
 await Batch.create('deploy')
-  .add('fn', ddl.createFunction('list_users', {
-    source: `use shamir_sdk::prelude::*;\n#[shamir_sdk::procedure]\npub async fn list_users(ctx: Ctx, _p: Params) -> Result<Value> {\n    let rows = ctx.db().table("users").query(None)?;\n    Ok(Value::List(rows))\n}`,
+  .add('fn', ddl.createFunction('five', {
+    source: '@entry scalar five() -> i64 { return 5; }',
+    lang: 'shamir',
   }))
   .execute(client, 'my_app');
 ```
 
-Движок scaffolds временный крейт, подставляет `shamir-sdk` по абсолютному
-пути и запускает `cargo build --target wasm32-unknown-unknown --release`.
-Нужен toolchain (`cargo` + target `wasm32-unknown-unknown`). Если его нет —
-ошибка `ToolchainUnavailable`.
-
-Если на сервере есть `wasm-opt` (binaryen), модуль дополнительно уменьшается;
-если его нет или он завершился с ошибкой, используется модуль как есть.
+`lang` для исходника обязателен: запрос с `source` без `lang` или с
+`lang: 'rust'` отклоняется. Сервер больше не собирает Rust-исходник: собери
+модуль локально (`cargo build --target wasm32-unknown-unknown --release`) и
+загрузи готовый `.wasm` (ниже). Функции и валидаторы, созданные раньше из
+Rust-исходника, продолжают работать: их сохранённый модуль остаётся в каталоге
+после обновления сервера.
 
 ### Из бинарника (pre-compiled WASM)
 
@@ -249,7 +243,8 @@ Cranelift, компиляция дольше, код быстрее. В режи
 | Поле | Что в нём |
 |---|---|
 | `name` | имя функции |
-| `lang` | производный сервером: `wasm` / `rust` / `shamir` |
+| `lang` | производный сервером: `wasm` / `shamir` (строки, созданные раньше из Rust-исходника, сохраняют записанный `lang`, например `rust`) |
+| `lang_version` | версия языка `shamir`, которым скомпилирован сохранённый исходник; поле отсутствует (в TS-клиенте `undefined`) для строк, записанных до появления поля, и не-shamir артефактов |
 | `origin` | заявка загрузившего: `rust-cargo`, `shamir-lang` или `external`. Только заявка — на валидацию, лимиты и права не влияет |
 | `abi` | номер ABI или `null` |
 | `hash` | 32 строчных hex-символа или `null` |
@@ -266,7 +261,7 @@ Cranelift, компиляция дольше, код быстрее. В режи
 const resp = await Batch.create('describe-fn')
   .add('d', ddl.describeFunction('my_fn'))
   .execute(client, 'my_app');
-resp.results.d.records[0]; // { name, lang, origin, abi, hash, size, optimize, tier, state }
+resp.results.d.records[0]; // { name, lang, lang_version, origin, abi, hash, size, optimize, tier, state }
 ```
 
 ### Выгрузка: `export_function`
@@ -290,11 +285,14 @@ const resp = await Batch.create('export-fn')
 const { wasm, source, hash } = resp.results.e.records[0];
 ```
 
-`create_function` принимает необязательный `lang: 'wasm' | 'rust' | 'shamir'`
-(без него выводится: `wasm`, если прислан модуль `wasm`, `rust` — если
-прислан `source`). `lang: 'shamir'` берёт поле `source` и компилирует
-исходник встроенным компилятором языка `shamir` внутри сервера (внешний
-тулчейн не нужен); вместе с полем `wasm` он отвергается. Компиляция идёт
+`create_function` принимает необязательный `lang: 'wasm' | 'shamir'`
+(без него выводится `wasm`, если прислан модуль `wasm`). Запрос с `source`
+обязан нести `lang: 'shamir'`: без `lang` он отклоняется с сообщением, которое
+называет принимаемое значение, а `lang: 'rust'` — с сообщением, которое
+предлагает собрать модуль и загрузить `wasm`. `lang: 'shamir'` берёт поле
+`source` и компилирует исходник встроенным компилятором языка `shamir` внутри
+сервера (внешний тулчейн не нужен); вместе с полем `wasm` он отвергается.
+Компиляция идёт
 под тем же ограничением одновременных сборок, что и остальные, с таймаутом
 10 секунд, и итоговый модуль проходит ту же адмиссию. Ошибка компиляции
 приходит одной детерминированной строкой: стабильный код, затем
@@ -627,7 +625,7 @@ await Batch.create('alter-fn')
 | data-сегментов | 10 000 |
 | суммарно data-байтов | 4 MiB |
 | min страниц памяти | 1 024 |
-| Rust-исходник | 1 MiB |
+| исходник `shamir` | 1 MiB |
 | время компиляции | 10 s (отвергает только запрос — структурные лимиты остаются реальной границей) |
 | одновременных компиляций | половина ядер (min 1) |
 
@@ -647,7 +645,7 @@ GC, exceptions, tail calls, memory64, multi-memory, component model.
 |---|---|
 | `describe_function` | `Read` на функцию (legacy-строки открыты, как все остальные права на них) |
 | `export_function` | `Write` на функцию (байты выдают логику; legacy-строки без режима открыты — это заявлено открыто, а не спрятано) |
-| `check_function` | `Create` на `FunctionNamespace`, плюс `Execute` на `WasmCompiler` для исходника (`lang = rust` и `lang = shamir`), как у `create_function` (сухая проверка запускает компилятор) |
+| `check_function` | `Create` на `FunctionNamespace`, плюс `Execute` на `WasmCompiler` для исходника (`lang = "shamir"`), как у `create_function` (сухая проверка запускает компилятор) |
 | `alter_function` | `Write` на функцию |
 
 По проводу эти операции — административные, как `create_function` и `drop_function`: сервер принимает их
@@ -875,9 +873,9 @@ ddl.createValidator →  ddl.bindValidator → (validates inserts) → ddl.unbin
 
 * **WASM — sandboxed.** Функция не может выйти за пределы хост-импортов.
   Побочные эффекты — только через `ctx`: БД, HTTP-эгресс, globals.
-* **Toolchain на сервере — опционален.** Компиляция из исходника —
-  experimental и работает только на dev-машине с checkout репозитория; в
-  проде отправляй pre-compiled `.wasm`.
+* **Компиляция — только язык `shamir`.** Встроенный компилятор работает
+  внутри сервера; Rust-исходник не принимается — собери `.wasm` локально
+  (`cargo build --target wasm32-unknown-unknown --release`) и загрузи его.
 * **Функция — ресурс Shomer.** На неё действуют `chmod`/`chown`/`chgrp`
   (этаж 4). Setuid — это setuid-бит в mode.
 * **Валидатор — fail-closed.** Если bound-валидатор не найден в registry,

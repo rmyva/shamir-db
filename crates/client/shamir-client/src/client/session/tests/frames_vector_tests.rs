@@ -275,6 +275,11 @@ fn key_login_frames_match_the_vector() {
     );
     assert_eq!(session.expires_at_ns, get_u64(&fixed, "expires_at_ns"));
     assert_eq!(session.server_query_version, 5);
+    assert_eq!(
+        session.server_min_query_version,
+        Some(2),
+        "the shared vector announces the range"
+    );
     assert_eq!(session.dictionaries.len(), 1);
     let dictionary = &session.dictionaries[0];
     assert_eq!(dictionary.database, "default");
@@ -330,6 +335,11 @@ fn activation_frames_match_the_vector() {
     assert_eq!(
         grant.session, key_login_grant.session,
         "activation grant session must equal the key-login grant session"
+    );
+    assert_eq!(
+        grant.session.server_min_query_version,
+        Some(2),
+        "the shared vector announces the range"
     );
 }
 
@@ -424,6 +434,11 @@ fn reconnect_frames_match_the_vector() {
     assert_eq!(
         grant.session, key_login_grant.session,
         "reconnect grant session must equal the key-login grant session"
+    );
+    assert_eq!(
+        grant.session.server_min_query_version,
+        Some(2),
+        "the shared vector announces the range"
     );
 }
 

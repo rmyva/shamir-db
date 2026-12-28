@@ -231,6 +231,8 @@ impl serde::Serialize for DbResponse {
                 generation_nonce,
                 certificate_sha256,
                 expires_at_ns,
+                query_version_min,
+                query_version_max,
             } => {
                 let payload = __WireCodecDbResponseRestSessionOpenedRef {
                     handle: serde_bytes::Bytes::new(handle),
@@ -238,6 +240,8 @@ impl serde::Serialize for DbResponse {
                     generation_nonce: serde_bytes::Bytes::new(generation_nonce),
                     certificate_sha256: serde_bytes::Bytes::new(certificate_sha256),
                     expires_at_ns,
+                    query_version_min,
+                    query_version_max,
                 };
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(&ids::REST_SESSION_OPENED, &payload)?;
@@ -392,6 +396,18 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                         )
                     })?
                     .0;
+                // #2618: every SUCCESS reply payload tolerates an unknown
+                // optional member, with everything nested inside it — the
+                // batch reply (`BatchResponse`), the tx replies
+                // (`TransactionInfo`, `VisibilityState::Pending`) and the
+                // operator status (`DurabilityOverride`) included. The
+                // `Error` fault decode and the structured read-wait failure
+                // stay strict: a fault carries no extension contract.
+                let _reply_scope = if id == ids::ERROR || id == ids::AS_OF_VISIBILITY_TIMEOUT {
+                    None
+                } else {
+                    Some(crate::wire::codec::strict_ids::TolerantReplyScope::enter())
+                };
                 let value = match id {
                     ids::PONG => map.next_value::<()>().map(|()| DbResponse::Pong),
                     ids::VISIBILITY_OBSERVED => map
@@ -545,6 +561,8 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                             generation_nonce: payload.generation_nonce.into_vec(),
                             certificate_sha256: payload.certificate_sha256.into_vec(),
                             expires_at_ns: payload.expires_at_ns,
+                            query_version_min: payload.query_version_min,
+                            query_version_max: payload.query_version_max,
                         }),
                     ids::REST_NONCES_ISSUED => map
                         .next_value::<__WireCodecDbResponseRestNoncesIssuedPayload>()

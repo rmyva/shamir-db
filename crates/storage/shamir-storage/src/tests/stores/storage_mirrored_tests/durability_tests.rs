@@ -1,7 +1,6 @@
 #![allow(deprecated)]
 
 use crate::error::DbResult;
-use crate::storage_cached::CachedStore;
 use crate::storage_in_memory::InMemoryStore;
 use crate::storage_mirrored::{is_durable_table_config, MirroredStore};
 use crate::tests::types_tests::collect_stream;
@@ -288,31 +287,6 @@ async fn f77_supports_atomic_transact_is_honest_for_every_backend() {
         "a backend that genuinely delivers whole-batch visibility \
          atomicity must be able to report true (proves the flag is not \
         hard-wired false and the honesty signal works both ways)"
-    );
-
-    // --- CachedStore: capability WITHDRAWN at the cache layer --------
-    // RV-STORAGE-007DEF6B: the cache layer republishes a committed
-    // transaction's cache entries ONE KEY AT A TIME while cache-hit reads
-    // trust an unfenced mirror probe, so whole-batch visibility is NOT
-    // guaranteed even when the inner backend is genuinely atomic. The
-    // flag is therefore NOT re-derived from inner: CachedStore reports
-    // `false` for every inner (F-77 honesty contract, cache layer).
-    let cached_over_mem: Arc<dyn Store> = Arc::new(
-        CachedStore::new_sync(Arc::new(InMemoryStore::new()))
-            .await
-            .unwrap(),
-    );
-    assert!(
-        !cached_over_mem.supports_atomic_transact(),
-        "CachedStore(InMemoryStore) must report false"
-    );
-    let cached_over_atomic: Arc<dyn Store> =
-        Arc::new(CachedStore::new_sync(atomic_mock.clone()).await.unwrap());
-    assert!(
-        !cached_over_atomic.supports_atomic_transact(),
-        "CachedStore must NOT advertise atomic transact visibility even \
-         over a genuinely-atomic inner: the cache layer itself publishes \
-         the batch per-key with unfenced cache-hit reads"
     );
 
     // --- The mirror-inside-MirroredStore's flag is IRRELEVANT --------

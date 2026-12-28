@@ -1,10 +1,13 @@
 //! Strict streaming deserialization for indexed MessagePack identifiers.
 
 use serde::de::Error as _;
-use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
-use serde::Deserializer;
+use serde::de::{
+    self, DeserializeSeed, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
+use serde::{Deserialize, Deserializer};
 use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
 
 use super::entry::{
     context_member, field_display_name, infer_static_member, struct_display_name,
@@ -75,6 +78,55 @@ impl<E> StrictIdsError<E> {
 
 thread_local! {
     static LAST_IDENTIFIER: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tolerant-reply mode of the decode running on this thread. It is set
+    /// only inside [`TolerantReplyScope`], at the typed-reply payload
+    /// boundary, and restored by its guard on every path; request decode,
+    /// fault decode and the reply roots outside that boundary stay strict.
+    static TOLERANT_REPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn set_tolerant_reply(mode: bool) -> bool {
+    TOLERANT_REPLY.with(|cell| cell.replace(mode))
+}
+
+fn tolerant_reply() -> bool {
+    TOLERANT_REPLY.with(Cell::get)
+}
+
+/// True when the decode running on this thread sits inside a success-reply
+/// payload boundary (#2618): hand-written visitors (the `BatchResponse`
+/// member loop, the `RefStep` query-reference map) consult this to skip an
+/// unknown member instead of refusing it. Request decode never sets the
+/// flag, so the same visitors stay strict there.
+pub(crate) fn tolerant_reply_scope() -> bool {
+    tolerant_reply()
+}
+
+/// Reply-only scope (#2618): while it is alive, unknown members of structs
+/// decoded on this thread are skipped, recursively, at any depth. Entered at
+/// the typed-reply payload boundary — the same strict types keep refusing an
+/// unknown member on the request side, and `DbResponse` fault decode and the
+/// `BatchResponse` root stay strict. Repeated member ids, wrong member
+/// types, missing required members, unknown variant ids, positional struct
+/// form and nesting over the depth limit stay refused inside the scope.
+/// Restores the previous mode on drop, so a panicked or nested decode cannot
+/// leak the flag into later decodes.
+pub(crate) struct TolerantReplyScope {
+    previous: bool,
+}
+
+impl TolerantReplyScope {
+    pub(crate) fn enter() -> Self {
+        Self {
+            previous: set_tolerant_reply(true),
+        }
+    }
+}
+
+impl Drop for TolerantReplyScope {
+    fn drop(&mut self) {
+        set_tolerant_reply(self.previous);
+    }
 }
 
 struct ContextMap<'m, A> {
@@ -83,6 +135,7 @@ struct ContextMap<'m, A> {
     fields: &'static [&'static str],
     member: &'m Cell<Option<u64>>,
     wrapped: &'m Cell<bool>,
+    seen: Option<shamir_collections::TSet<u64>>,
 }
 
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for ContextMap<'_, A> {
@@ -92,10 +145,57 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for ContextMap<'_, A> {
         seed: K,
     ) -> Result<Option<K::Value>, Self::Error> {
         LAST_IDENTIFIER.with(|cell| cell.set(None));
+        if tolerant_reply() {
+            // Reply mode (#2618): read the raw member id, refuse a repeated
+            // id (known or unknown), replay a known id into the caller's
+            // field-identifier seed, and drain an unknown member's whole
+            // value with IgnoredAny — the nesting budget still applies to
+            // its containers, so the depth limit counts them.
+            loop {
+                let raw = self
+                    .inner
+                    .next_key_seed(StrictSeed(PhantomData::<RawMemberId>))?;
+                let RawMemberId(id) = match raw {
+                    Some(id) => id,
+                    None => return Ok(None),
+                };
+                let known = usize::try_from(id).is_ok_and(|index| index < self.fields.len());
+                if let Some(seen) = &mut self.seen {
+                    if !seen.insert(id) {
+                        self.wrapped.set(true);
+                        let name = field_display_name(self.fields, id);
+                        let error = match name {
+                            Some(name) => A::Error::duplicate_field(name),
+                            None => A::Error::custom("duplicate receipt member"),
+                        };
+                        return Err(context_member(self.type_name, id, name, error));
+                    }
+                }
+                self.member.set(Some(id));
+                if known {
+                    return seed
+                        .deserialize(serde::de::value::U64Deserializer::<A::Error>::new(id))
+                        .map(Some);
+                }
+                let _: IgnoredAny = self.inner.next_value()?;
+            }
+        }
         let result = self.inner.next_key_seed(StrictSeed(seed));
         match result {
             Ok(Some(key)) => {
-                self.member.set(LAST_IDENTIFIER.with(Cell::get));
+                let id = LAST_IDENTIFIER.with(Cell::get);
+                if let (Some(seen), Some(id)) = (&mut self.seen, id) {
+                    if !seen.insert(id) {
+                        self.wrapped.set(true);
+                        let name = field_display_name(self.fields, id);
+                        let error = match name {
+                            Some(name) => A::Error::duplicate_field(name),
+                            None => A::Error::custom("duplicate receipt member"),
+                        };
+                        return Err(context_member(self.type_name, id, name, error));
+                    }
+                }
+                self.member.set(id);
                 Ok(Some(key))
             }
             Ok(None) => Ok(None),
@@ -164,6 +264,11 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for StructMapVisitor<V> {
             fields,
             member: &member,
             wrapped: &wrapped,
+            // Unconditional duplicate detection (#2618): every struct under
+            // StrictIds (requests and replies alike) refuses a repeated member
+            // id, known or unknown. TSet::default() allocates only on first
+            // insert — the same cost precedent the buffer-config types had.
+            seen: Some(shamir_collections::TSet::default()),
         });
         match result {
             Err(error) if !wrapped.get() => {
@@ -178,6 +283,26 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for StructMapVisitor<V> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<V::Value, A::Error> {
         Err(A::Error::custom("StrictIds: positional struct rejected"))
+    }
+}
+
+/// Raw member id of a reply struct; the strict identifier rules (unsigned
+/// marker only) still apply through `StrictIds::deserialize_identifier`.
+struct RawMemberId(u64);
+
+impl<'de> Deserialize<'de> for RawMemberId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawMemberId;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an unsigned member identifier")
+            }
+            fn visit_u64<E: de::Error>(self, id: u64) -> Result<RawMemberId, E> {
+                Ok(RawMemberId(id))
+            }
+        }
+        deserializer.deserialize_identifier(V)
     }
 }
 

@@ -1,7 +1,6 @@
 //! Repository-wide atomic-batch tests (PR6b-1): in-memory + fjall backends.
 
 use crate::error::DbError;
-use crate::storage_cached::CachedStore;
 use crate::storage_in_memory::InMemoryRepo;
 use crate::types::{AtomicCommitOutcome, RecordKey, Repo, Store};
 use bytes::Bytes;
@@ -79,8 +78,11 @@ async fn atomic_batch_capability_flags() {
     // batch writes through the RAW backend by store name, bypassing any
     // wrapper cache, so wrapper stacks must report unsupported.
     let inner = std::sync::Arc::new(crate::storage_in_memory::InMemoryStore::new());
-    let cached = CachedStore::new_sync(inner).await.unwrap();
-    assert!(!cached.supports_atomic_batch());
+    let buffered = crate::storage_membuffer::MemBufferStore::new(
+        inner,
+        crate::storage_membuffer::MemBufferConfig::default(),
+    );
+    assert!(!buffered.supports_atomic_batch());
 }
 
 #[cfg(feature = "fjall")]

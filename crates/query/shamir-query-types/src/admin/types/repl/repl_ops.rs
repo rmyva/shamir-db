@@ -11,7 +11,7 @@
 //!
 //! Each op carries a unique top-level key (the first named field) used by
 //! [`BatchOp`](crate::batch::BatchOp) deserialization for dispatch, exactly
-//! like the other admin ops (`create_db`, `start_migration`, …):
+//! like the other admin ops (`create_db`, `start_backup`, …):
 //!
 //! | Discriminator | Op struct |
 //! |---|---|

@@ -573,7 +573,7 @@ pub(super) fn collect_op_query_refs(alias: &str, op: &BatchOp) -> Result<Vec<OpS
             }
         }
         BatchOp::ForEach(fe) => collect_filter_value_refs(&fe.over, &mut refs),
-        // DDL/admin/introspection/migration/auth/listing ops carry no
+        // DDL/admin/introspection/auth/listing ops carry no
         // `$query`-bearing fields (audited against the `BatchOp` variant
         // list; a new variant must be classified here explicitly).
         _ => {}

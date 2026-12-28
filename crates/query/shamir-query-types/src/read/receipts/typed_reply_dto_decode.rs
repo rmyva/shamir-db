@@ -7,9 +7,15 @@ use crate::read::receipts::{AccessAckReceipt, AccessReceiptDto, ReplyTypeId, Typ
 use crate::wire::codec::external_enum::{
     EXTERNAL_ENUM_INVALID_IDENTIFIER, EXTERNAL_ENUM_INVALID_SHAPE, EXTERNAL_ENUM_MULTIPLE_ENTRIES,
 };
+use crate::wire::codec::strict_ids::TolerantReplyScope;
 
 impl<'de> Deserialize<'de> for TypedReplyDto {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // #2618: inside this typed-reply payload an unknown optional member
+        // is skipped together with everything nested inside it; duplicates,
+        // wrong types, missing required members, unknown variants and depth
+        // stay refused. The same types stay strict as request payloads.
+        let _scope = TolerantReplyScope::enter();
         deserializer.deserialize_any(TypedReplyDtoVisitor)
     }
 }

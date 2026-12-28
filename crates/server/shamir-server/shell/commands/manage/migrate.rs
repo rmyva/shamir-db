@@ -22,6 +22,7 @@ use shamir_query_types::read::FieldId;
 use shamir_query_types::WriteOp;
 use shamir_types::types::record_id::RecordId;
 
+use super::code::{source_lang, wasm_lang};
 use super::named::{AnyName, DdlWork, IndexSpec};
 use super::plan::{Guard, Plan, Refusal, Work};
 use super::schema::{RuleDoc, SchemaDoc, TableDoc};
@@ -64,6 +65,11 @@ struct MigrationDoc {
 
 fn main_repo() -> String {
     "main".to_owned()
+}
+
+/// The detail of a planned-command refusal, for the migration document.
+fn detail(refusal: Refusal) -> String {
+    refusal.detail.unwrap_or_default()
 }
 
 /// The operations a migration admits.
@@ -174,6 +180,8 @@ enum OperationDoc {
         source: Option<String>,
         #[serde(default)]
         wasm_base64: Option<String>,
+        #[serde(default)]
+        lang: Option<String>,
         #[serde(default)]
         replace: bool,
     },
@@ -360,14 +368,23 @@ impl OperationDoc {
                 optimize,
             } => {
                 let mut create = ddl::create_function(name.clone()).hmac(String::new());
-                if let Some(source) = source {
-                    create = create.source(source.clone());
-                }
-                if let Some(wasm) = wasm_base64 {
-                    create = create.wasm(wasm.clone());
-                }
-                if let Some(lang) = lang {
-                    create = create.lang(lang.clone());
+                match (source, wasm_base64) {
+                    (Some(source), wasm) => {
+                        let lang =
+                            source_lang(lang.as_deref(), "create_function").map_err(detail)?;
+                        create = create.source(lang, source.clone());
+                        // Both given: passed on, the server refuses the pair.
+                        if let Some(wasm) = wasm {
+                            create = create.wasm(wasm.clone());
+                        }
+                    }
+                    (None, Some(wasm)) => {
+                        wasm_lang(lang.as_deref()).map_err(detail)?;
+                        create = create.wasm(wasm.clone());
+                    }
+                    (None, None) => {
+                        return Err("create_function needs source or wasm_base64".to_owned())
+                    }
                 }
                 if *replace {
                     create = create.replace();
@@ -397,14 +414,23 @@ impl OperationDoc {
                 lang,
             } => {
                 let mut check = ddl::check_function();
-                if let Some(source) = source {
-                    check = check.source(source.clone());
-                }
-                if let Some(wasm) = wasm_base64 {
-                    check = check.wasm(wasm.clone());
-                }
-                if let Some(lang) = lang {
-                    check = check.lang(lang.clone());
+                match (source, wasm_base64) {
+                    (Some(source), wasm) => {
+                        let lang =
+                            source_lang(lang.as_deref(), "check_function").map_err(detail)?;
+                        check = check.source(lang, source.clone());
+                        // Both given: passed on, the server refuses the pair.
+                        if let Some(wasm) = wasm {
+                            check = check.wasm(wasm.clone());
+                        }
+                    }
+                    (None, Some(wasm)) => {
+                        wasm_lang(lang.as_deref()).map_err(detail)?;
+                        check = check.wasm(wasm.clone());
+                    }
+                    (None, None) => {
+                        return Err("check_function needs source or wasm_base64".to_owned())
+                    }
                 }
                 check.build()
             }
@@ -415,14 +441,27 @@ impl OperationDoc {
                 name,
                 source,
                 wasm_base64,
+                lang,
                 replace,
             } => {
                 let mut create = ddl::create_validator(name.clone()).hmac(String::new());
-                if let Some(source) = source {
-                    create = create.source(source.clone());
-                }
-                if let Some(wasm) = wasm_base64 {
-                    create = create.wasm(wasm.clone());
+                match (source, wasm_base64) {
+                    (Some(source), wasm) => {
+                        let lang =
+                            source_lang(lang.as_deref(), "create_validator").map_err(detail)?;
+                        create = create.source(lang, source.clone());
+                        // Both given: passed on, the server refuses the pair.
+                        if let Some(wasm) = wasm {
+                            create = create.wasm(wasm.clone());
+                        }
+                    }
+                    (None, Some(wasm)) => {
+                        wasm_lang(lang.as_deref()).map_err(detail)?;
+                        create = create.wasm(wasm.clone());
+                    }
+                    (None, None) => {
+                        return Err("create_validator needs source or wasm_base64".to_owned())
+                    }
                 }
                 if *replace {
                     create = create.replace();
@@ -741,3 +780,7 @@ fn refused(error: MigrationError) -> ShellError {
         _ => ShellError::Server,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/commands/maintenance/migrate_source_lang_tests.rs"]
+mod migrate_source_lang_tests;

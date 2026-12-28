@@ -1,9 +1,10 @@
 //! Structured BatchOp pinning test. The snapshot `ops` array is compared with
 //! every independent BatchOp variant source: the enum declaration (via the
 //! scanner), the production exhaustive matches (`required_access` and
-//! `activity_name`), the shamir-lang ledger index table (`variant_index.rs`),
-//! and the preflight `IDS` declaration-index pins. All snapshot reads share
-//! the authorization scanner's cached JSON document.
+//! `activity_name`), the `batch_op_table!` wire-id table, the shamir-lang
+//! ledger declaration-index table (`variant_index.rs`), and the preflight
+//! `IDS` wire-id pins. All snapshot reads share the authorization scanner's
+//! cached JSON document.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -224,6 +225,97 @@ fn lang_ledger_variant_index() -> Result<(Vec<(String, usize)>, usize), String> 
     Ok((rows, count))
 }
 
+/// The numeric `{id: payload}` table of `batch_op_table!` in
+/// `ops/batch/ops/batch_op.rs`: the wire id of every `BatchOp` variant —
+/// the authority for the discriminator keys (retired numbers are never
+/// reused, so ids survive declaration-order shifts).
+fn batch_op_table_wire_ids() -> Result<Vec<(String, usize)>, String> {
+    let path = crate_source_path("ops/batch/ops/batch_op.rs");
+    let ast = parse_source(&path)?;
+    for item in &ast.items {
+        let syn::Item::Macro(item_macro) = item else {
+            continue;
+        };
+        if !item_macro.mac.path.is_ident("batch_op_table") {
+            continue;
+        }
+        let mut rows: Vec<(String, usize)> = Vec::new();
+        // The crate has no direct `proc_macro2` dependency, so the macro
+        // body is walked through the `syn::buffer::Cursor` API exactly like
+        // the ledger's codec evidence. The buffer must be bound to a local:
+        // `begin()` borrows it, so chaining `new2(..).begin()` would drop
+        // the temporary and leave `cursor` borrowing a dead value.
+        let buffer = syn::buffer::TokenBuffer::new2(item_macro.mac.tokens.clone());
+        let mut cursor = buffer.begin();
+        while !cursor.eof() {
+            // Each arm is `<id> => Variant ( Payload ) [@ wire],` with the
+            // separator comma optional on the last arm.
+            let (literal, rest) = cursor.literal().ok_or_else(|| {
+                format!(
+                    "{}: batch_op_table arm does not start with a numeric id",
+                    path.display()
+                )
+            })?;
+            let id: usize = literal.to_string().parse().map_err(|_| {
+                format!(
+                    "{}: batch_op_table id `{}` is not a number",
+                    path.display(),
+                    literal
+                )
+            })?;
+            // `=>` is two distinct joint `Punct`s in a token stream: `=` then `>`.
+            let (equals, rest) = rest
+                .punct()
+                .ok_or_else(|| format!("{}: arm {id} has no =>", path.display()))?;
+            if equals.as_char() != '=' {
+                return Err(format!("{}: arm {id} has no =>", path.display()));
+            }
+            let (greater, rest) = rest
+                .punct()
+                .ok_or_else(|| format!("{}: arm {id} has no =>", path.display()))?;
+            if greater.as_char() != '>' {
+                return Err(format!("{}: arm {id} has no =>", path.display()));
+            }
+            let (variant, rest) = rest
+                .ident()
+                .ok_or_else(|| format!("{}: arm {id} names no variant", path.display()))?;
+            let mut rest = rest;
+            if let Some((_inside, delimiter, _span, after)) = rest.any_group() {
+                if format!("{delimiter:?}") != "Parenthesis" {
+                    return Err(format!(
+                        "{}: arm {id} payload is not parenthesized",
+                        path.display()
+                    ));
+                }
+                rest = after;
+            }
+            if let Some((at, after)) = rest.punct() {
+                if at.as_char() == '@' {
+                    let (_wire, after_wire) = after
+                        .ident()
+                        .ok_or_else(|| format!("{}: arm {id} has a bare @", path.display()))?;
+                    rest = after_wire;
+                }
+            }
+            if let Some((comma, after)) = rest.punct() {
+                if comma.as_char() == ',' {
+                    rest = after;
+                }
+            }
+            cursor = rest;
+            rows.push((variant.to_string(), id));
+        }
+        if rows.is_empty() {
+            return Err(format!("{}: batch_op_table pins no ids", path.display()));
+        }
+        return Ok(rows);
+    }
+    Err(format!(
+        "{}: no batch_op_table invocation — the wire-id table moved",
+        path.display()
+    ))
+}
+
 fn snake_to_variant(suffix: &str) -> String {
     let mut out = String::new();
     for part in suffix.split('_') {
@@ -412,25 +504,29 @@ fn compare_variant_indices(
 
 fn compare_numeric_pins(
     source: &str,
-    expected: &[String],
+    expected: &[(String, usize)],
     actual: &[(String, u64)],
 ) -> Result<(), String> {
     if actual.is_empty() {
         return Err(format!(
-            "{source}: no BatchOp declaration-index pins found — scanner is broken"
+            "{source}: no BatchOp wire-id pins found — scanner is broken"
         ));
     }
     for (variant, value) in actual {
-        let Some(expected_index) = expected.iter().position(|name| name == variant) else {
+        let Some(expected_id) = expected
+            .iter()
+            .find(|(name, _)| name == variant)
+            .map(|(_, id)| *id)
+        else {
             return Err(format!(
                 "{source}: pins `{variant}` which is not a BatchOp enum variant — protocol version change required"
             ));
         };
-        let expected_key = u64::try_from(expected_index)
-            .map_err(|_| format!("{source}: enum position {expected_index} exceeds u64"))?;
+        let expected_key = u64::try_from(expected_id)
+            .map_err(|_| format!("{source}: wire id {expected_id} exceeds u64"))?;
         if *value != expected_key {
             return Err(format!(
-                "{source}: pins `{variant}` to {value} but the BatchOp enum declares it at {expected_index} — protocol version change required"
+                "{source}: pins `{variant}` to {value} but the batch_op_table assigns it wire id {expected_key} — protocol version change required"
             ));
         }
     }
@@ -442,15 +538,15 @@ fn verify_batch_op_sources(
     json_ops: &[BatchOpEntry],
     classify: &[String],
     activity: &[String],
-    ledger: &[(String, usize)],
-    ledger_count: usize,
+    wire_ids: &[(String, usize)],
+    (ledger, ledger_count): (&[(String, usize)], usize),
     pins: &[(String, u64)],
 ) -> Result<(), String> {
     let enum_names: Vec<String> = scan_ops
         .iter()
         .map(|(variant, _)| variant.clone())
         .collect();
-    compare_batch_op_ops(scan_ops, json_ops, &ledger_key_pairs(ledger))?;
+    compare_batch_op_ops(scan_ops, json_ops, &ledger_key_pairs(wire_ids))?;
     compare_variant_names(
         "production exhaustive match in ops/batch/core/batch_op_classify.rs",
         &enum_names,
@@ -467,7 +563,7 @@ fn verify_batch_op_sources(
         ledger,
         ledger_count,
     )?;
-    compare_numeric_pins("src/wire/preflight/numeric_caps.rs IDS", &enum_names, pins)?;
+    compare_numeric_pins("src/wire/preflight/numeric_caps.rs IDS", wire_ids, pins)?;
     Ok(())
 }
 
@@ -477,6 +573,7 @@ fn batchop_ops_array_matches_every_variant_source() {
     let json_ops = load_ops();
     let (ledger, ledger_count) =
         lang_ledger_variant_index().unwrap_or_else(|error| panic!("{error}"));
+    let wire_ids = batch_op_table_wire_ids().unwrap_or_else(|error| panic!("{error}"));
     let classify = production_match_variants("ops/batch/core/batch_op_classify.rs")
         .unwrap_or_else(|error| panic!("{error}"));
     let activity = production_match_variants("admin/activity/op_name.rs")
@@ -487,8 +584,8 @@ fn batchop_ops_array_matches_every_variant_source() {
         &json_ops,
         &classify,
         &activity,
-        &ledger,
-        ledger_count,
+        &wire_ids,
+        (&ledger, ledger_count),
         &pins,
     )
     .unwrap_or_else(|error| panic!("{error}"));
@@ -504,8 +601,14 @@ fn batchop_compare_is_non_vacuous() {
         "BatchOp ops array is implausibly small"
     );
 
-    let (ledger, _) = lang_ledger_variant_index().unwrap_or_else(|error| panic!("{error}"));
-    let key_pairs = ledger_key_pairs(&ledger);
+    let (ledger, ledger_count) =
+        lang_ledger_variant_index().unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        !ledger.is_empty() && ledger.len() <= ledger_count,
+        "the ledger index table must be non-empty and within VARIANT_COUNT"
+    );
+    let wire_ids = batch_op_table_wire_ids().unwrap_or_else(|error| panic!("{error}"));
+    let key_pairs = ledger_key_pairs(&wire_ids);
 
     let mut mutated = json_ops.clone();
     let flip = mutated[0].keys[0].clone();
@@ -568,14 +671,19 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         ("Write".to_string(), 2usize),
     ];
     let pins = vec![("Insert".to_string(), 1u64)];
+    let wire_ids = vec![
+        ("Read".to_string(), 0usize),
+        ("Insert".to_string(), 1usize),
+        ("Write".to_string(), 2usize),
+    ];
 
     verify_batch_op_sources(
         &scan_ops,
         &json_ops,
         &classify,
         &activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect("synthetic BatchOp sources agree");
@@ -587,8 +695,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &drifted_classify,
         &activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the classification match alone must fail");
@@ -604,8 +712,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &classify,
         &drifted_activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the activity match alone must fail");
@@ -621,8 +729,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &classify,
         &activity,
-        &drifted_ledger,
-        drifted_ledger.len(),
+        &wire_ids,
+        (&drifted_ledger, drifted_ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the ledger index table alone must fail");
@@ -638,8 +746,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &classify,
         &activity,
-        &reindexed_ledger,
-        ledger.len(),
+        &wire_ids,
+        (&reindexed_ledger, ledger.len()),
         &pins,
     )
     .expect_err("a moved ledger index alone must fail");
@@ -653,8 +761,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &classify,
         &activity,
-        &ledger,
-        ledger.len() + 1,
+        &wire_ids,
+        (&ledger, ledger.len() + 1),
         &pins,
     )
     .expect_err("a moved VARIANT_COUNT alone must fail");
@@ -674,8 +782,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &drifted_json,
         &classify,
         &activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant added to the snapshot alone must fail");
@@ -691,8 +799,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &drifted_keys,
         &classify,
         &activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a moved snapshot key alone must fail");
@@ -708,11 +816,11 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &classify,
         &activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &drifted_pins,
     )
-    .expect_err("a moved preflight index pin alone must fail");
+    .expect_err("a moved preflight wire-id pin alone must fail");
     assert!(
         error.contains("Insert") && error.contains("protocol version change required"),
         "preflight pin drift must name the variant, got: {error}"
@@ -725,8 +833,8 @@ fn batchop_source_drift_is_rejected_for_every_source() {
         &json_ops,
         &classify,
         &activity,
-        &ledger,
-        ledger.len(),
+        &wire_ids,
+        (&ledger, ledger.len()),
         &pins,
     )
     .expect_err("a variant declared by the enum alone must fail");

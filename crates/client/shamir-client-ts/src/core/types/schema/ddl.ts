@@ -234,22 +234,21 @@ export interface Retention {
 
 /**
  * Full per-table buffer config (admin/types.rs `BufferConfigDto`).
- * `ttl_ms` is skip-if-none; the rest are required.
+ * `ttl_ms` is skip-if-none; the rest are required. Members 3/4 are reserved
+ * (the removed inert `flush_*` write-back knobs): the server loads the DTO
+ * with `deny_unknown_fields`, so a frame or config file carrying them is
+ * refused naming the member.
  *
  * `max_bytes`, `max_entries` and `ttl_ms` size and age the read cache of the
  * records and of the table's service store; they apply under the server-wide
- * `read_cache.max_bytes` ceiling. No write is delayed, so the
- * `flush_*` members act on nothing and the server refuses a value other than
- * the default (500 ms, 256). A table whose repository has no buffer
- * (`in_memory`, `hybrid`, or one recorded as `fjall_raw`) refuses every change
- * with `buffer_config_no_effect`.
+ * `read_cache.max_bytes` ceiling. No write is delayed. A table whose
+ * repository has no buffer (`in_memory`, `hybrid`, or one recorded as
+ * `fjall_raw`) refuses every change with `buffer_config_no_effect`.
  */
 export interface BufferConfigDto {
   max_bytes: number;
   max_entries: number;
   ttl_ms?: number;
-  flush_interval_ms: number;
-  flush_batch_size: number;
 }
 
 /**
@@ -264,8 +263,6 @@ export interface BufferConfigPatch {
   max_bytes?: number;
   max_entries?: number;
   ttl_ms?: number | null;
-  flush_interval_ms?: number;
-  flush_batch_size?: number;
 }
 
 /**
@@ -361,10 +358,14 @@ export interface AlterBufferConfigOp {
   patch: BufferConfigPatch;
 }
 
-export interface MigrationStatusOp {
-  migration_status: string;
-}
-
+/**
+ * Source language of a stored function/validator.
+ *
+ * `source`-based creation REQUIRES `lang: 'shamir'` (the only accepted
+ * value); `lang: 'rust'` is refused at the caller — build with
+ * `cargo build --target wasm32-unknown-unknown --release` and upload the
+ * `wasm` module instead. `lang` stays OPTIONAL only for `wasm`.
+ */
 export type FunctionLang = 'wasm' | 'rust' | 'shamir';
 export type FunctionOptimize = 'auto' | 'now' | 'never';
 
@@ -372,7 +373,10 @@ export interface CreateFunctionOp {
   create_function: string;
   source?: string;
   wasm?: string;
-  /** Source language (absent → inferred by the server). */
+  /**
+   * Source language. REQUIRED (and must be `'shamir'`) whenever `source`
+   * is set; optional (must be `'wasm'` when present) for `wasm` modules.
+   */
   lang?: FunctionLang;
   /** Optimization policy (absent → `"auto"`). */
   optimize?: FunctionOptimize;
@@ -418,6 +422,10 @@ export interface ExportFunctionOp {
 
 export interface CheckFunctionOp {
   check_function: {
+    /**
+     * Source language. REQUIRED (and must be `'shamir'`) whenever `source`
+     * is set; optional (must be `'wasm'` when present) for `wasm` modules.
+     */
     lang?: FunctionLang;
     /** Base64-encoded wasm module. */
     wasm?: string;
@@ -448,6 +456,10 @@ export type FunctionState =
 export interface DescribeFunctionRecord {
   name: string;
   lang: FunctionLang;
+  /** Version of the `shamir` language the stored source was compiled with;
+   * the field is absent (undefined) for rows written before the version was
+   * recorded and for non-shamir artifacts; null is explicit nil. */
+  lang_version?: number | null;
   origin: string | null;
   abi: number | null;
   hash: string | null;
@@ -481,6 +493,8 @@ export interface CheckFunctionRecord {
 
 export interface CreateValidatorOp {
   create_validator: string;
+  /** Source language; required (`'shamir'`) with `source`. */
+  lang?: FunctionLang;
   source?: string;
   wasm?: string;
   replace: boolean;
@@ -656,25 +670,6 @@ export interface DropIndexOp {
   request_id?: string;
 }
 
-export interface StartMigrationOp {
-  start_migration: string;
-  repo: string;
-  dst_repo: string;
-  dst_engine: string;
-  hmac: string;
-  dst_path?: string;
-}
-
-export interface CommitMigrationOp {
-  commit_migration: string;
-  hmac: string;
-}
-
-export interface RollbackMigrationOp {
-  rollback_migration: string;
-  hmac: string;
-}
-
 // ── Union ───────────────────────────────────────────────────────────
 
 /** Union of all DDL admin operations. */
@@ -701,10 +696,6 @@ export type DdlOp =
   | SetBufferConfigOp
   | GetBufferConfigOp
   | AlterBufferConfigOp
-  | MigrationStatusOp
-  | StartMigrationOp
-  | CommitMigrationOp
-  | RollbackMigrationOp
   | CreateFunctionOp
   | DropFunctionOp
   | RenameFunctionOp

@@ -284,26 +284,6 @@ impl TryFrom<crate::batch::BatchOp> for SchemaMigrationOp {
                 ))
             }
             BatchOp::List(_) => return Err(SchemaMigrationError::UnsupportedOperation("list")),
-            BatchOp::StartMigration(_) => {
-                return Err(SchemaMigrationError::UnsupportedOperation(
-                    "online storage migration",
-                ))
-            }
-            BatchOp::CommitMigration(_) => {
-                return Err(SchemaMigrationError::UnsupportedOperation(
-                    "online storage migration",
-                ))
-            }
-            BatchOp::RollbackMigration(_) => {
-                return Err(SchemaMigrationError::UnsupportedOperation(
-                    "online storage migration",
-                ))
-            }
-            BatchOp::MigrationStatus(_) => {
-                return Err(SchemaMigrationError::UnsupportedOperation(
-                    "online storage migration status",
-                ))
-            }
             BatchOp::CreateUser(_) => {
                 return Err(SchemaMigrationError::UnsupportedOperation(
                     "user administration",

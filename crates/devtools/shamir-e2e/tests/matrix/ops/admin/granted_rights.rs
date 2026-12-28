@@ -268,21 +268,19 @@ async fn compiling_source_follows_the_rights_on_the_compiler() {
 
     let check = || {
         ddl::check_function()
-            .lang("shamir")
-            .source(SOURCE)
+            .source("shamir", SOURCE)
             .build()
             .expect("check builds")
     };
     let create = |name: &str| {
         ddl::create_function(name)
-            .lang("shamir")
-            .source(SOURCE)
+            .source("shamir", SOURCE)
             .build()
             .expect("function builds")
     };
     let validator = || {
         ddl::create_validator("guard")
-            .source(RUST_SOURCE)
+            .source("rust", RUST_SOURCE)
             .build()
             .expect("validator builds")
     };
@@ -318,13 +316,12 @@ async fn compiling_source_follows_the_rights_on_the_compiler() {
 
     // Rust source runs on the host: the right does not cover it.
     let rust_check = ddl::check_function()
-        .source(RUST_SOURCE)
+        .source("rust", RUST_SOURCE)
         .build()
         .expect("check builds");
     let rust_function = || {
         ddl::create_function("native")
-            .lang("rust")
-            .source(RUST_SOURCE)
+            .source("rust", RUST_SOURCE)
             .build()
             .expect("function builds")
     };

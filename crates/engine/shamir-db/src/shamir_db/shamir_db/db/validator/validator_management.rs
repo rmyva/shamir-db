@@ -11,8 +11,8 @@ use crate::shamir_db::shamir_db::ReplicationControlGuard;
 use crate::shamir_db::system_store::DatabaseIdentity;
 use crate::{DbError, DbResult};
 use shamir_engine::function::{
-    compile_rust_source_blocking, create_shamir_source, AdmissionPolicy, CompileOptions,
-    FunctionError, ModuleReport, TierMode, WasmFunction, WasmLimits,
+    create_shamir_source, AdmissionPolicy, CompileOptions, ModuleReport, TierMode, WasmFunction,
+    WasmLimits, LANGUAGE_VERSION,
 };
 use shamir_engine::validator::{
     NativeRecordValidator, RecordFields, RecordValidator, Validation, ValidatorBinding,
@@ -103,6 +103,7 @@ impl ValidatorRegistrationError {
 struct PreparedValidatorRegistration {
     name: String,
     lang: &'static str,
+    lang_version: Option<u32>,
     source: Option<String>,
     wasm_b64: Option<String>,
     module_hash: Option<String>,
@@ -182,6 +183,7 @@ impl ShamirDb {
         let prepared = PreparedValidatorRegistration {
             name: name.to_string(),
             lang: "rust",
+            lang_version: None,
             source: None,
             wasm_b64: None,
             module_hash: None,
@@ -322,32 +324,13 @@ impl ShamirDb {
         // built and gate-checked the validator function, so rebuilding from
         // bytes would compile twice under two gate acquisitions.
         let mut validator_ready: Option<(WasmFunction, ModuleReport)> = None;
+        let mut lang_version: Option<u32> = None;
         let (wasm, lang_tag, source_str) = match source {
             FunctionSource::Wasm(bytes) => (bytes.to_vec(), "wasm", None),
-            FunctionSource::Source(src) => {
-                // Compiling Rust source runs a host compiler process — gate it
-                // (mirrors the function_management WasmCompiler check).
-                self.authorize_access(&actor, &ResourcePath::WasmCompiler, Action::Execute)
-                    .await
-                    .map_err(|e| DbError::Validation(e.to_string()))?;
-                // Reject oversize source before spawning the compiler.
-                let limit = self.wasm_engine.admission_limits().max_source_bytes;
-                if src.len() > limit {
-                    return Err(DbError::Validation(format!(
-                        "source is {} bytes, limit is {}",
-                        src.len(),
-                        limit
-                    )));
-                }
-                let compiled = compile_rust_source_blocking(src)
-                    .await
-                    .map_err(|e| match e {
-                        FunctionError::ToolchainUnavailable(msg) => {
-                            DbError::Validation(format!("toolchain unavailable: {}", msg))
-                        }
-                        other => DbError::Validation(other.to_string()),
-                    })?;
-                (compiled, "rust", Some(src.to_string()))
+            FunctionSource::Source(_) => {
+                return Err(DbError::Function(
+                    "Rust source is not supported; build the module and upload wasm".into(),
+                ));
             }
             FunctionSource::Shamir(src) => {
                 // Compiling shamir source is in-process, but the same
@@ -375,6 +358,7 @@ impl ShamirDb {
                 .await
                 .map_err(|e| DbError::Validation(e.to_string()))?;
                 validator_ready = Some((wf, report));
+                lang_version = Some(LANGUAGE_VERSION);
                 (wasm, "shamir", Some(src.to_string()))
             }
         };
@@ -401,6 +385,7 @@ impl ShamirDb {
         Ok(PreparedValidatorRegistration {
             name: name.to_string(),
             lang: lang_tag,
+            lang_version,
             source: source_str,
             wasm_b64: Some(wasm_b64),
             module_hash: Some(report.hash.to_hex()),
@@ -497,6 +482,7 @@ impl ShamirDb {
         let PreparedValidatorRegistration {
             name,
             lang,
+            lang_version,
             source,
             wasm_b64,
             module_hash,
@@ -514,21 +500,25 @@ impl ShamirDb {
             "_id".to_string(),
             shamir_types::types::value::QueryValue::Str(id.to_string()),
         );
-        if let Some(wasm_b64) = wasm_b64 {
-            m.insert(
-                "wasm_b64".to_string(),
-                shamir_types::types::value::QueryValue::Str(wasm_b64),
-            );
-        }
-        if let Some(module_hash) = module_hash {
-            m.insert(
-                "module_hash".to_string(),
-                shamir_types::types::value::QueryValue::Str(module_hash),
-            );
-        }
+        // The row is MERGED with the stored one, so a member that does not
+        // apply is written as null: a replacement must not keep the old value.
+        let text = |value: Option<String>| {
+            value.map_or(
+                shamir_types::types::value::QueryValue::Null,
+                shamir_types::types::value::QueryValue::Str,
+            )
+        };
+        m.insert("wasm_b64".to_string(), text(wasm_b64));
+        m.insert("module_hash".to_string(), text(module_hash));
         m.insert(
             "lang".to_string(),
             shamir_types::types::value::QueryValue::Str(lang.to_string()),
+        );
+        m.insert(
+            "lang_version".to_string(),
+            lang_version.map_or(shamir_types::types::value::QueryValue::Null, |version| {
+                shamir_types::types::value::QueryValue::Int(i64::from(version))
+            }),
         );
         m.insert(
             "source".to_string(),
@@ -555,6 +545,12 @@ impl ShamirDb {
             kind.as_query_value(),
         );
         let record = shamir_types::types::value::QueryValue::Map(m);
+        // Task #2630: hold the ownership gate SHARED across the
+        // owner-stamping save (a concurrent `drop user` holds it EXCLUSIVE),
+        // re-validating that the owner principal still exists. Rare admin/
+        // DDL op, never a per-record hot path.
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(&actor).await?;
         // Persist before registering so a crash can't leave a live entry
         // without a catalogue record.
         self.system_store

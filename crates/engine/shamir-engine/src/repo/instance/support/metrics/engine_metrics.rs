@@ -14,7 +14,7 @@ pub const ERROR_LABELS: [&str; 21] = [
     "as_of_future_version",
     "as_of_below_history_floor",
     "as_of_reopen_required",
-    "table_migrating",
+    "table_rename_in_progress",
     "version_conflict",
     "tx_conflict",
     "index_drain_in_progress",

@@ -93,14 +93,8 @@ const ALIASES: &[(&str, WireFaultCode)] = &[
         WireFaultCode::UnsupportedOperation,
     ),
     ("unsupported_field", WireFaultCode::UnsupportedOperation),
-    (
-        "experimental_feature_disabled",
-        WireFaultCode::UnsupportedOperation,
-    ),
     ("persist_failed", WireFaultCode::Internal),
     ("cascade_drop_failed", WireFaultCode::Internal),
-    ("migration_start_error", WireFaultCode::Internal),
-    ("migration_cutover_error", WireFaultCode::Internal),
     ("subscription_catalogue_invalid", WireFaultCode::Internal),
     ("seed_upstream_unavailable", WireFaultCode::Internal),
     ("seed_storage_failure", WireFaultCode::Internal),
@@ -332,9 +326,9 @@ newly_separated_label_reaches_handler!(
     WireFaultCode::CallInTxNotSupported
 );
 newly_separated_label_reaches_handler!(
-    table_migrating_reaches_handler,
-    "table_migrating",
-    WireFaultCode::MigrationFrozen
+    table_rename_in_progress_reaches_handler,
+    "table_rename_in_progress",
+    WireFaultCode::TableRenameInProgress
 );
 newly_separated_label_reaches_handler!(
     schema_migration_in_progress_reaches_handler,
@@ -526,18 +520,6 @@ fn m1_2_legacy_labels_map_to_their_decided_codes() {
         ),
         ("backup_unavailable", WireFaultCode::BackupUnavailable),
         (
-            "migration_restart_required",
-            WireFaultCode::MigrationRestartRequired,
-        ),
-        (
-            "migration_state_changed",
-            WireFaultCode::MigrationStateChanged,
-        ),
-        (
-            "migration_residual_lag",
-            WireFaultCode::MigrationResidualLag,
-        ),
-        (
             "replication_destination_bound",
             WireFaultCode::ReplicationDestinationBound,
         ),
@@ -557,13 +539,10 @@ fn m1_2_legacy_labels_map_to_their_decided_codes() {
         // Folds onto existing codes.
         ("persist_failed", I),
         ("cascade_drop_failed", I),
-        ("migration_start_error", I),
-        ("migration_cutover_error", I),
         ("subscription_catalogue_invalid", I),
         ("seed_upstream_unavailable", I),
         ("seed_storage_failure", I),
         ("unsupported_field", UO),
-        ("experimental_feature_disabled", UO),
         ("online_export_unsupported", UO),
         ("online_export_not_configured", UO),
         ("atomic_batch_unsupported", UO),
@@ -652,18 +631,6 @@ fn newly_dedicated_labels_reach_the_handler_classification() {
         ),
         ("backup_unavailable", WireFaultCode::BackupUnavailable),
         (
-            "migration_restart_required",
-            WireFaultCode::MigrationRestartRequired,
-        ),
-        (
-            "migration_state_changed",
-            WireFaultCode::MigrationStateChanged,
-        ),
-        (
-            "migration_residual_lag",
-            WireFaultCode::MigrationResidualLag,
-        ),
-        (
             "replication_destination_bound",
             WireFaultCode::ReplicationDestinationBound,
         ),
@@ -678,6 +645,10 @@ fn newly_dedicated_labels_reach_the_handler_classification() {
         (
             "index_drain_in_progress",
             WireFaultCode::IndexDrainInProgress,
+        ),
+        (
+            "table_rename_in_progress",
+            WireFaultCode::TableRenameInProgress,
         ),
         ("server_shutting_down", WireFaultCode::ServerShuttingDown),
         ("result_too_large", WireFaultCode::ResultTooLarge),

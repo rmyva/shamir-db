@@ -144,9 +144,10 @@ pub const SORTED_INDEX_CREATE: u8 = 1 << 5;
 /// created regular index.
 pub const REGULAR_INDEX_EXISTS: u8 = 1 << 6;
 
-/// Bit 7 — source writes are frozen for an online migration.
+/// Bit 7 — the source table of a `RENAME TABLE` is frozen for writes while
+/// the rename is in flight (see `RenameFreezeGuard` in `shamir-engine`).
 /// This fills the u8 selector namespace; the backing atomic remains AtomicU16.
-pub const MIGRATION_FREEZE: u8 = 1 << 7;
+pub const RENAME_FREEZE: u8 = 1 << 7;
 
 /// Every bit this word packs — used only for `debug_assert!`-style sanity
 /// checks (no production code should need to mask against this directly).
@@ -158,7 +159,7 @@ pub const ALL_BITS: u16 = (UNIQUE_INDEX_EXISTS
     | UNIQUE_INDEX_CREATE
     | SORTED_INDEX_CREATE
     | REGULAR_INDEX_EXISTS
-    | MIGRATION_FREEZE) as u16;
+    | RENAME_FREEZE) as u16;
 
 /// Only the bits that participate in `needs_write_barrier()`'s predicate.
 /// Excludes [`REGULAR_INDEX_EXISTS`] (bit 6) because it is a steady-state
@@ -171,7 +172,7 @@ pub const BARRIER_BITS: u16 = (UNIQUE_INDEX_EXISTS
     | REGULAR_INDEX_CREATE
     | UNIQUE_INDEX_CREATE
     | SORTED_INDEX_CREATE
-    | MIGRATION_FREEZE) as u16;
+    | RENAME_FREEZE) as u16;
 
 /// The single packed atomic backing the whole write-barrier predicate.
 ///

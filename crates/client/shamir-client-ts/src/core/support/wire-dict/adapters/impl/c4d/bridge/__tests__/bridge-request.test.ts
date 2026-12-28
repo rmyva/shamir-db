@@ -457,12 +457,15 @@ describe('numeric dial bridge: request lowering', () => {
     expect(request).toEqual(snapshot); // actual (after) vs expected (before) on failure
   });
 
-  it('the_discriminator_table_covers_all_95_batch_op_arms', () => {
+  it('the_discriminator_table_covers_all_91_batch_op_arms', () => {
     // The bridge derives its discriminator keys from the adapter's closed
     // variant table, which the public-path test pins against the Rust
     // `op_kind!` macro; here the COUNT and uniqueness are pinned, so a
-    // silently dropped arm cannot pass.
-    expect(BATCH_OP_DISCRIMINATOR_KEYS.size).toBe(95);
+    // silently dropped arm cannot pass. The table holds 91 live arms; the
+    // numeric id space 0..94 additionally reserves the four ids 22-25
+    // (`RESERVED_START`/`RESERVED_COUNT` in `adapters/c4m/batch-op.ts`),
+    // which the stale count of 95 double-counted as arms.
+    expect(BATCH_OP_DISCRIMINATOR_KEYS.size).toBe(91);
     expect(BATCH_OP_DISCRIMINATOR_KEYS.size).toBe(BATCH_OP_VARIANTS.length);
   });
 

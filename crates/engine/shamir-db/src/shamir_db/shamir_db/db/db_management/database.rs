@@ -97,6 +97,12 @@ impl ShamirDb {
             shamir_types::types::value::QueryValue::Int(created_at as i64),
         );
         let record = shamir_types::types::value::QueryValue::Map(m);
+        // Task #2630: hold the ownership gate SHARED across the
+        // owner-stamping save (a concurrent `drop user` holds it EXCLUSIVE),
+        // re-validating that the owner principal still exists. Rare admin/
+        // DDL op, never a per-record hot path.
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(&actor).await?;
         // Persist FIRST, publish second: a failed save propagates before
         // any live registration exists, so there is nothing to roll back
         // and no concurrent creator can observe (or delete through a

@@ -2,9 +2,8 @@ use shamir_collections::TMap;
 use shamir_types::mpack;
 
 use crate::admin::{
-    AccessTreeOp, AddGroupMemberOp, ChgrpOp, ChmodOp, ChownOp, CommitMigrationOp, CreateGroupOp,
-    DropGroupOp, GroupRef, MigrationStatusOp, RemoveGroupMemberOp, ResourceRef,
-    RollbackMigrationOp, StartMigrationOp,
+    AccessTreeOp, AddGroupMemberOp, ChgrpOp, ChmodOp, ChownOp, CreateGroupOp, DropGroupOp,
+    GroupRef, RemoveGroupMemberOp, ResourceRef,
 };
 use crate::batch::{
     BatchLimits, BatchOp, BatchRequest, BatchResponse, EdgeKind, InternerDelta, QueryEntry,
@@ -67,97 +66,6 @@ fn base_batch_request(id: u64) -> BatchRequest {
         interner_epochs: TMap::default(),
         scopes: Vec::new(),
     }
-}
-
-#[test]
-fn start_migration_serde() {
-    let op = roundtrip_op_typed(BatchOp::StartMigration(StartMigrationOp {
-        start_migration: "users".into(),
-        repo: "main".into(),
-        dst_repo: "cold".into(),
-        dst_engine: "redb".into(),
-        dst_path: Some("/data/cold".into()),
-        hmac: Some("deadbeef".into()),
-    }));
-    match &op {
-        BatchOp::StartMigration(m) => {
-            assert_eq!(m.start_migration, "users");
-            assert_eq!(m.repo, "main");
-            assert_eq!(m.dst_repo, "cold");
-            assert_eq!(m.dst_engine, "redb");
-            assert_eq!(m.dst_path.as_deref(), Some("/data/cold"));
-            assert_eq!(m.hmac.as_deref(), Some("deadbeef"));
-        }
-        _ => panic!("expected StartMigration"),
-    }
-    assert!(op.is_admin());
-    assert!(op.table_ref().is_none());
-}
-
-#[test]
-fn start_migration_defaults() {
-    let op = roundtrip_op_typed(BatchOp::StartMigration(StartMigrationOp {
-        start_migration: "logs".into(),
-        repo: "main".into(),
-        dst_repo: "archive".into(),
-        dst_engine: "fjall".into(),
-        dst_path: None,
-        hmac: None,
-    }));
-    match &op {
-        BatchOp::StartMigration(m) => {
-            assert_eq!(m.repo, "main");
-            assert!(m.dst_path.is_none());
-            assert!(m.hmac.is_none());
-        }
-        _ => panic!("expected StartMigration"),
-    }
-}
-
-#[test]
-fn commit_migration_serde() {
-    let inner = CommitMigrationOp {
-        commit_migration: "mig-001".into(),
-        hmac: Some("abcd1234".into()),
-    };
-    let op = roundtrip_op_typed(BatchOp::CommitMigration(inner));
-    match &op {
-        BatchOp::CommitMigration(m) => {
-            assert_eq!(m.commit_migration, "mig-001");
-            assert_eq!(m.hmac.as_deref(), Some("abcd1234"));
-        }
-        _ => panic!("expected CommitMigration"),
-    }
-    assert!(op.is_admin());
-}
-
-#[test]
-fn rollback_migration_serde() {
-    let inner = RollbackMigrationOp {
-        rollback_migration: "mig-001".into(),
-        hmac: Some("ff00".into()),
-    };
-    let op = roundtrip_op_typed(BatchOp::RollbackMigration(inner));
-    match &op {
-        BatchOp::RollbackMigration(m) => {
-            assert_eq!(m.rollback_migration, "mig-001");
-            assert_eq!(m.hmac.as_deref(), Some("ff00"));
-        }
-        _ => panic!("expected RollbackMigration"),
-    }
-}
-
-#[test]
-fn migration_status_serde() {
-    let inner = MigrationStatusOp {
-        migration_status: "mig-001".into(),
-    };
-    let op = roundtrip_op_typed(BatchOp::MigrationStatus(inner));
-    match &op {
-        BatchOp::MigrationStatus(m) => assert_eq!(m.migration_status, "mig-001"),
-        _ => panic!("expected MigrationStatus"),
-    }
-    assert!(op.is_admin());
 }
 
 #[test]

@@ -1,6 +1,9 @@
 //! [`ChangesSinceResponse`] — typed decode of the `changes_since` admin
 //! response payload.
 
+use std::fmt;
+
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use shamir_types::access::Actor;
 use shamir_types::types::common::TMap;
@@ -14,8 +17,8 @@ use super::record_change::{ChangeOpKind, ChangesSinceRecordChange};
 /// Mirrors the payload `ShamirDb::handle_changes_since` emits. `gap_at` is
 /// the CF-1 re-sync marker (`None` = no gap). `visible_through` is the
 /// settled prefix W sampled BEFORE the journal read (VIS-4c) — omitted by
-/// older servers when the repo gate is not initialized, hence
-/// `#[serde(default)]` so payloads from older servers still decode.
+/// older servers when the repo gate is not initialized, hence absent
+/// members decode as `None` so payloads from older servers still decode.
 ///
 /// u64 PRECISION: this DTO decodes u64 positions exactly, in every form the
 /// `QueryValue` round-trip produces (msgpack uint/int, or the decimal
@@ -32,7 +35,10 @@ use super::record_change::{ChangeOpKind, ChangesSinceRecordChange};
 /// cursor to `visible_through` from this field alone; `WaitForVisibility`
 /// remains the primary reconciliation operation, and `gap_at` / retention
 /// truncation still require resynchronisation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The decode half is hand-written (#2618): unknown members are skipped and
+/// a repeated member, known or unknown, is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChangesSinceResponse {
     /// Echoed cursor: events carry `commit_version` strictly greater.
     #[serde(deserialize_with = "super::u64_wire::deserialize")]
@@ -49,6 +55,162 @@ pub struct ChangesSinceResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub visible_through: Option<u64>,
+}
+
+/// One response map key: a known member (by name or declaration id) or an
+/// unknown member (named or numeric).
+enum ResponseKey {
+    ChangesSince,
+    Events,
+    GapAt,
+    VisibleThrough,
+    UnknownId(u64),
+    UnknownName(String),
+}
+
+impl<'de> Deserialize<'de> for ResponseKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = ResponseKey;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a member name or unsigned member id")
+            }
+
+            fn visit_u64<E: de::Error>(self, id: u64) -> Result<Self::Value, E> {
+                Ok(match id {
+                    0 => ResponseKey::ChangesSince,
+                    1 => ResponseKey::Events,
+                    2 => ResponseKey::GapAt,
+                    3 => ResponseKey::VisibleThrough,
+                    other => ResponseKey::UnknownId(other),
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                Ok(match name {
+                    "changes_since" => ResponseKey::ChangesSince,
+                    "events" => ResponseKey::Events,
+                    "gap_at" => ResponseKey::GapAt,
+                    "visible_through" => ResponseKey::VisibleThrough,
+                    other => ResponseKey::UnknownName(other.to_owned()),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(KeyVisitor)
+    }
+}
+
+/// Seed reusing the lossless u64 adapter (`u64` as msgpack uint/int or a
+/// decimal string).
+struct U64Wire;
+
+impl<'de> de::DeserializeSeed<'de> for U64Wire {
+    type Value = u64;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<u64, D::Error> {
+        super::u64_wire::deserialize(deserializer)
+    }
+}
+
+/// Seed reusing the lossless optional-u64 adapter.
+struct OptionalU64Wire;
+
+impl<'de> de::DeserializeSeed<'de> for OptionalU64Wire {
+    type Value = Option<u64>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<u64>, D::Error> {
+        super::u64_wire::deserialize_option(deserializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ChangesSinceResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ResponseVisitor;
+
+        impl<'de> Visitor<'de> for ResponseVisitor {
+            type Value = ChangesSinceResponse;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the changes_since response map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut changes_since = None;
+                let mut events = None;
+                let mut gap_at = None;
+                let mut visible_through = None;
+                // Unconditional seen-set (#2618): a repeated member is
+                // refused, known or unknown; an UNKNOWN member's whole value
+                // is drained with IgnoredAny and skipped (success replies
+                // only gain optional members).
+                let mut seen_ids: std::collections::BTreeSet<u64> =
+                    std::collections::BTreeSet::new();
+                let mut seen_names: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<ResponseKey>()? {
+                    match key {
+                        ResponseKey::ChangesSince => {
+                            if changes_since.is_some() {
+                                return Err(de::Error::duplicate_field("changes_since"));
+                            }
+                            changes_since = Some(map.next_value_seed(U64Wire)?);
+                        }
+                        ResponseKey::Events => {
+                            if events.is_some() {
+                                return Err(de::Error::duplicate_field("events"));
+                            }
+                            events = Some(map.next_value::<Vec<ChangesSinceEvent>>()?);
+                        }
+                        ResponseKey::GapAt => {
+                            if gap_at.is_some() {
+                                return Err(de::Error::duplicate_field("gap_at"));
+                            }
+                            gap_at = Some(map.next_value_seed(OptionalU64Wire)?);
+                        }
+                        ResponseKey::VisibleThrough => {
+                            if visible_through.is_some() {
+                                return Err(de::Error::duplicate_field("visible_through"));
+                            }
+                            visible_through = Some(map.next_value_seed(OptionalU64Wire)?);
+                        }
+                        ResponseKey::UnknownId(id) => {
+                            if !seen_ids.insert(id) {
+                                return Err(de::Error::custom(
+                                    "duplicate changes-since response member",
+                                ));
+                            }
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                        ResponseKey::UnknownName(name) => {
+                            if !seen_names.insert(name) {
+                                return Err(de::Error::custom(
+                                    "duplicate changes-since response member",
+                                ));
+                            }
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(ChangesSinceResponse {
+                    changes_since: changes_since
+                        .ok_or_else(|| de::Error::missing_field("changes_since"))?,
+                    events: events.ok_or_else(|| de::Error::missing_field("events"))?,
+                    gap_at: gap_at.unwrap_or_default(),
+                    visible_through: visible_through.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "ChangesSinceResponse",
+            &["changes_since", "events", "gap_at", "visible_through"],
+            ResponseVisitor,
+        )
+    }
 }
 
 impl ChangesSinceResponse {

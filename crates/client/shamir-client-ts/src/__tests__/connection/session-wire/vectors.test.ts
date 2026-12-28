@@ -67,7 +67,11 @@ import {
   encodeSessionResponseFrame,
   encodeSessionErrorFrame,
   decodeServerSessionFrame,
+  readSessionGrant,
+  writeSessionGrant,
 } from '../../../session-wire/session.js';
+import { StrictReader } from '../../../core/support/wire-dict/primitives/reader.js';
+import { WireWriter } from '../../../core/support/wire-dict/primitives/writer.js';
 import {
   AUTH_KEY_FINGERPRINT_V1,
   KEY_LOGIN_HELLO_V1,
@@ -258,7 +262,10 @@ function sampleSessionGrant(v: typeof framesVector): SessionGrant {
     generationNonce: array32(fixedStr('generation_nonce_hex', v)),
     connectionNonce: array32(fixedStr('connection_nonce_hex', v)),
     expiresAtNs: BigInt(fixedNum('expires_at_ns', v)),
+    // The frozen frame vectors announce the range: the slot is the fixarray
+    // `[server_query_version_min, server_query_version]`.
     serverQueryVersion: fixedNum('server_query_version', v),
+    serverQueryVersionMin: fixedNum('server_query_version_min', v),
     dictionaries: [
       {
         database: fixedStr('dictionary_database', v),
@@ -401,6 +408,18 @@ describe('session_frames_v1 vectors vs production encoders', () => {
       requireExpected(v.expected, 'activation_grant_hex'),
       'activation grant round trip',
     );
+  });
+
+  it('round-trips an announced [min, max] query-version slot next to the scalar one', () => {
+    const w = new WireWriter();
+    writeSessionGrant(w, {
+      ...sampleSessionGrant(framesVector),
+      serverQueryVersion: 7,
+      serverQueryVersionMin: 2,
+    });
+    const grant = readSessionGrant(new StrictReader(w.finish()), 'announced slot');
+    expect(grant.serverQueryVersion).toBe(7);
+    expect(grant.serverQueryVersionMin).toBe(2);
   });
 
   it('byte-matches the four reconnect frames (decode + re-encode)', () => {

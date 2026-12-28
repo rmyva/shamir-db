@@ -36,6 +36,11 @@ export interface SessionOpened {
   internalIdentity: Uint8Array;
   serverPubKey: Uint8Array;
   expiresAtNs: bigint;
+  /**
+   * Query-language major NEGOTIATED at the connection (highest common major
+   * of the client's range and the grant's announced range). Every request
+   * carries it; a grant with no common major never opens a session.
+   */
   serverQueryVersion: number;
   /** NFC-normalised username; undefined on reconnected sessions without one. */
   normalizedUser: string | undefined;

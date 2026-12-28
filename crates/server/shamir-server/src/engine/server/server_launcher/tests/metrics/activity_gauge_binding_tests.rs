@@ -290,9 +290,23 @@ async fn run() {
     guard.note("observability bound addr", obs_addr.to_string());
 
     // Seed the app database on the ACTUAL boot DB through the handler.
-    let alice = stamped_session(0x31, "alice", [0xAA; 16]);
-    let bob = stamped_session(0x32, "bob", [0xBB; 16]);
-    let carol = stamped_session(0x33, "carol", [0xCC; 16]);
+    // Mint a REAL directory user through the launcher-installed
+    // UserAdminPort: task #2630's owner-liveness re-validation resolves the
+    // create_db owner through the boot's PrincipalResolver, so a fabricated
+    // user id (never minted by the directory) is correctly refused with
+    // `Validation("owner … no longer exists")`. All three sessions carry
+    // this same directory-minted user id; distinct sid tags keep their
+    // activity handles distinct.
+    let user_id = handle
+        .shamir
+        .user_admin_port()
+        .expect("launcher installed a user admin port")
+        .create_user("alice", "fixture password for alice", vec![], None)
+        .await
+        .expect("mint live fixture principal");
+    let alice = stamped_session(0x31, "alice", user_id);
+    let bob = stamped_session(0x32, "bob", user_id);
+    let carol = stamped_session(0x33, "carol", user_id);
     let alice_arc = store.insert(alice.session_id, alice);
     let bob_arc = store.insert(bob.session_id, bob);
     let carol_arc = store.insert(carol.session_id, carol);
@@ -300,7 +314,7 @@ async fn run() {
     assert_ne!(bob_arc.activity_handle(), carol_arc.activity_handle());
     assert_ne!(alice_arc.activity_handle(), carol_arc.activity_handle());
 
-    let owner = Actor::User(principal64([0xAA; 16]));
+    let owner = Actor::User(principal64(user_id));
     let db = handler.db().clone();
     db.create_db_as("app", owner.clone())
         .await

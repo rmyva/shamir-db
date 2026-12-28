@@ -6,7 +6,7 @@
 
 'use strict';
 
-const { ShamirDbError } = require('shamir-client');
+const { ShamirDbError } = require('@shamir/client-node');
 const { Query, write, Batch, subscribe } = require('@shamir/client');
 
 module.exports = async function ({ client, fixtures, test, assert, assertEq, assertThrows }) {

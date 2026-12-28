@@ -210,7 +210,12 @@ impl ReconnectState {
             holder: Arc::clone(&self.holder),
             pinned_hash: self.pinned_hash,
             expires_at_ns: grant.expires_at_ns,
-            server_query_version: grant.server_query_version,
+            // #2618: the negotiated range overlap replaces the stored scalar;
+            // a legacy or nil grant fails the reconnect here.
+            server_query_version: crate::client::handshake::negotiate_query_version(
+                grant.server_min_query_version,
+                Some(grant.server_query_version),
+            )?,
             request_timeout: self.request_timeout,
             rotation_in_progress: self.rotation_in_progress.clone(),
             kdf_upgrade_required: self.kdf_upgrade_required,

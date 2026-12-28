@@ -1,1 +1,1 @@
-pub mod migration_freeze_tests;
+pub mod rename_freeze_tests;

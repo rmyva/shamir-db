@@ -14,9 +14,9 @@
  *   `read/tests/receipts/seed_status_tests.rs` (`h("...")` literals).
  *
  * Oracles: byte-exact decode + re-encode of every accept frame; the typed
- * error kind of every reject frame; the strictness controls (unknown /
- * duplicate / missing member, wrong types, bad enum ids, scalar payload at
- * a struct site, id 3 and the out-of-range ids, second envelope entries,
+ * error kind of every reject frame; the strictness controls (duplicate / missing
+ * member, wrong types, bad enum ids, scalar payload at a struct site,
+ * id 3 and the out-of-range ids, second envelope entries,
  * trailing bytes).
  */
 
@@ -27,10 +27,10 @@ import { describe, expect, it } from 'vitest';
 import { decodeDbResponse, encodeDbResponse } from '../root/response.js';
 import '../root/index.js';
 import { QUERY_RECORD_ADAPTER } from '../adapters/impl/c4k/query-record.js';
-import { StrictReader } from '../primitives/reader.js';
 import { WireWriter } from '../primitives/writer.js';
 import { WireStrictError } from '../primitives/errors.js';
 import { REQUEST_DEPTH_BUDGET } from '../primitives/slice-depth.js';
+import { MAX_SKIP_DEPTH, StrictReader } from '../primitives/reader.js';
 
 const VECTORS_URL = new URL(
   '../../../../../../../query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json',
@@ -47,9 +47,11 @@ const SEED_TESTS_URL = new URL(
 
 interface VectorRecord {
   readonly name: string;
+  readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly error?: string;
   readonly hex: string;
+  readonly canonicalHex?: string;
 }
 
 const vectors = JSON.parse(readFileSync(VECTORS_URL, 'utf8')) as readonly VectorRecord[];
@@ -195,10 +197,12 @@ describe('typed reply families 0/1/2/4 (export receipts, changes-since)', () => 
   });
 
   it('strictness controls of the export and changes-since families', () => {
-    // Unknown member id, nil required value, a string payload at the
-    // struct site, missing required member, a bad bare-enum id, and a
-    // signed gap position.
-    expectKind('81008200a16101c0', 'decode');
+    // The unknown member 1 of the start receipt is skipped (lane #2618b): the
+    // frame decodes to its known member and re-encodes canonically without it.
+    expect(adapterRead(bytesOf('81008200a16101c0'))).toEqual({ typedReply: 0, export_id: 'a' });
+    expect(adapterRoundTrip(bytesOf('81008200a16101c0'))).toBe('81008100a161');
+    // Nil required value, string payload at the struct site, missing required
+    // member, bad bare-enum id, and signed gap position.
     expectKind('81008100c0', 'decode');
     expectKind('8100a178c0', 'decode');
     expectKind('81018100a161', 'decode');
@@ -330,7 +334,7 @@ describe('replies as the Rust serializer writes them', () => {
     const failures = rows.flatMap((row) => {
       try {
         const actual = adapterRoundTrip(bytesOf(row.hex));
-        return actual === row.hex ? [] : [`${row.name}: ${actual}`];
+        return actual === (row.canonicalHex ?? row.hex) ? [] : [`${row.name}: ${actual}`];
       } catch (error) {
         return [`${row.name}: ${String(error)}`];
       }
@@ -344,7 +348,10 @@ describe('replies as the Rust serializer writes them', () => {
     const failures = roots.flatMap((row) => {
       try {
         const actual = hexOf(encodeDbResponse(decodeDbResponse(bytesOf(row.hex))));
-        return actual === row.hex ? [] : [`${row.name}: ${actual}`];
+        // A lane #2618 row carries an unknown member the reply codec SKIPS,
+        // so the canonical re-encode drops it — the same rule the root
+        // slice test pins with `canonicalHex`.
+        return actual === (row.canonicalHex ?? row.hex) ? [] : [`${row.name}: ${actual}`];
       } catch (error) {
         return [`${row.name}: ${String(error)}`];
       }
@@ -370,7 +377,7 @@ describe('replies as the Rust serializer writes them', () => {
     const full = decoded('typed-reply-describe-table-full');
     expect(full['retention']).toEqual({ max_count: 100n });
     expect(full['buffer']).toEqual({
-      max_bytes: 1048576n, max_entries: 500n, flush_interval_ms: 2000n, flush_batch_size: 100n,
+      max_bytes: 1048576n, max_entries: 500n,
     });
     expect(full).toMatchObject({ owner: 'alice', group: 'staff', mode: 448 });
     expect(Object.keys(decoded('typed-reply-describe-table-receipt'))).not.toContain('retention');
@@ -394,5 +401,269 @@ describe('replies as the Rust serializer writes them', () => {
     const row = decoded('queryrecord-full-row-id-with-i-and-o');
     expect(row['id']).toBe('8C2kCzsB2fJy9MiZos1mS');
     expect(row['value'].entries[0]).toEqual({ key: 1n, value: -5 });
+  });
+});
+
+// ── lane #2618(b): a client skips unknown success-reply members ─────────────
+//
+// Per major typed-reply family: (a) an unknown member id carrying a nested
+// map/array is skipped, (b) the known members decode to their values, (c) a
+// duplicate of the UNKNOWN id is refused, and (d) a frame whose unknown
+// value nests exactly one level past the UNIFIED budget throws the
+// decode-class depth error while the same frame at the bound decodes.
+// All frames are built programmatically.
+
+/** nestedArrays(k) writes k + 1 containers. The envelope and payload maps
+ * own levels 1–2; SKIP_BUDGET + 1 goes one level past the bound. */
+const SKIP_BUDGET = MAX_SKIP_DEPTH - 3;
+
+function unsigned(value: number | bigint) {
+  return (writer: WireWriter): void => {
+    writer.writeUnsigned(value);
+  };
+}
+
+function text(value: string) {
+  return (writer: WireWriter): void => {
+    writer.writeStr(value);
+  };
+}
+
+/** `'91' * k + '90'` — k nested one-element arrays over an empty array,
+ * written with the writer, never a literal. */
+function nestedArrays(k: number) {
+  return (writer: WireWriter): void => {
+    const build = (remaining: number): void => {
+      if (remaining === 0) {
+        writer.writeArrayHeader(0);
+        return;
+      }
+      writer.writeArrayHeader(1);
+      build(remaining - 1);
+    };
+    build(k);
+  };
+}
+
+/** A zeroed `[u8; 32]` checksum value. */
+function zeroChecksum(writer: WireWriter): void {
+  writer.writeArrayHeader(32);
+  for (let i = 0; i < 32; i += 1) writer.writeUnsigned(0);
+}
+
+/** `{replyId: {…members}}` with the entries written in the given order. */
+function typedFrame(
+  id: number,
+  entries: readonly (readonly [number, (writer: WireWriter) => void])[],
+): Uint8Array {
+  const writer = new WireWriter();
+  writer.writeMapHeader(1);
+  writer.writeUnsigned(id);
+  writer.writeMapHeader(entries.length);
+  for (const [key, value] of entries) {
+    writer.writeUnsigned(key);
+    value(writer);
+  }
+  return writer.finish();
+}
+
+function expectDepthBound(
+  canonicalAtBound: Uint8Array,
+  frameAtBound: Uint8Array,
+  frameTooDeep: Uint8Array,
+  expectedDecoded: unknown,
+): void {
+  expect(adapterRead(frameAtBound)).toEqual(expectedDecoded);
+  expect(hexOf(canonicalAtBound)).toBe(adapterRoundTrip(frameAtBound));
+  expect(() => adapterRead(frameTooDeep)).toThrowError(
+    expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+  );
+}
+
+describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => {
+  it('export receipts (ids 0/1/2): unknown member skipped, duplicate refused, depth counted', () => {
+    // (a)+(b): the status receipt {0:'e',1:done,2:1,3:2,4:3} plus the
+    // unknown member 9 with a nested map/array value.
+    const atBound = typedFrame(1, [
+      [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
+      [9, nestedArrays(SKIP_BUDGET)],
+    ]);
+    const canonical = typedFrame(1, [
+      [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
+    ]);
+    expect(adapterRead(atBound)).toEqual({
+      typedReply: 1, export_id: 'e', phase: 'done', sections: 1, items: 2, bytes: 3,
+      artifact_name: null, failure: null,
+    });
+    expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
+    // (c): duplicate of the UNKNOWN id 9 (different widths) is the decode class.
+    const duplicated = typedFrame(1, [
+      [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
+      [9, unsigned(0)], [9, unsigned(0)],
+    ]);
+    expect(() => adapterRead(duplicated)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    // (d): one level past the unified budget throws, at the bound decodes.
+    expectDepthBound(
+      canonical,
+      atBound,
+      typedFrame(1, [
+        [0, text('e')], [1, unsigned(3)], [2, unsigned(1)], [3, unsigned(2)], [4, unsigned(3)],
+        [9, nestedArrays(SKIP_BUDGET + 1)],
+      ]),
+      {
+        typedReply: 1, export_id: 'e', phase: 'done', sections: 1, items: 2, bytes: 3,
+        artifact_name: null, failure: null,
+      },
+    );
+  });
+
+  it('changes-since (id 4): unknown member skipped, duplicate refused, depth counted', () => {
+    const known: readonly (readonly [number, (writer: WireWriter) => void])[] = [
+      [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)], [3, unsigned(8)],
+    ];
+    const expected = { typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8 };
+    const atBound = typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
+    // `gap_at` is a plain `Option` (present-nil `c0`), so the canonical
+    // re-encode writes it even though the input omitted it.
+    const canonical = typedFrame(4, [
+      [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],
+      [2, (writer) => writer.writeNil()], [3, unsigned(8)],
+    ]);
+    expect(adapterRead(atBound)).toEqual(expected);
+    expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
+    const duplicated = typedFrame(4, [...known, [9, unsigned(0)], [9, unsigned(0)]]);
+    expect(() => adapterRead(duplicated)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    expectDepthBound(
+      canonical,
+      atBound,
+      typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET + 1)]]),
+      expected,
+    );
+  });
+
+  it('seed status (id 8): unknown member skipped, duplicate refused, depth counted', () => {
+    const known: readonly (readonly [number, (writer: WireWriter) => void])[] = [
+      [0, (writer) => writer.writeArrayHeader(0)],
+    ];
+    const expected = { typedReply: 8, subscriptions: [] };
+    // The seed-status top-level loop skips at the same unified budget as
+    // every other family (envelope + payload map + rows array charged).
+    const atBound = typedFrame(8, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
+    const canonical = typedFrame(8, known);
+    expect(adapterRead(atBound)).toEqual(expected);
+    expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
+    const duplicated = typedFrame(8, [...known, [9, unsigned(0)], [9, unsigned(0)]]);
+    expect(() => adapterRead(duplicated)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    expectDepthBound(
+      canonical,
+      atBound,
+      typedFrame(8, [...known, [9, nestedArrays(SKIP_BUDGET + 1)]]),
+      expected,
+    );
+  });
+
+  it('migration apply (id 5) and schema receipt (id 18): unknown members skipped, duplicates refused', () => {
+    const applyKnown: readonly (readonly [number, (writer: WireWriter) => void])[] = [
+      [0, unsigned(1)], [1, text('m')], [2, unsigned(1)], [3, zeroChecksum], [4, text('done')],
+    ];
+    const applyExpected = {
+      typedReply: 5, protocol_version: 1, migration_id: 'm', ordinal: 1,
+      checksum: new Uint8Array(32), status: 'done', applied_at_unix_micros: null,
+      fence_generation: null, error: null,
+    };
+    const applyAtBound = typedFrame(5, [...applyKnown, [9, nestedArrays(SKIP_BUDGET)]]);
+    const applyCanonical = typedFrame(5, applyKnown);
+    expect(adapterRead(applyAtBound)).toEqual(applyExpected);
+    expect(adapterRoundTrip(applyAtBound)).toBe(hexOf(applyCanonical));
+    const applyDuplicated = typedFrame(5, [...applyKnown, [9, unsigned(0)], [9, unsigned(0)]]);
+    expect(() => adapterRead(applyDuplicated)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    expectDepthBound(
+      applyCanonical,
+      applyAtBound,
+      typedFrame(5, [...applyKnown, [9, nestedArrays(SKIP_BUDGET + 1)]]),
+      applyExpected,
+    );
+    // The schema receipt `{0: tag, 1: payload}` skips an unknown member id
+    // anywhere in the loop (the schema-tag order stays strict).
+    const schemaKnown: readonly (readonly [number, (writer: WireWriter) => void])[] = [
+      [0, unsigned(55)],
+      [1, (writer) => {
+        writer.writeMapHeader(4);
+        writer.writeUnsigned(0); writer.writeStr('t');
+        writer.writeUnsigned(1); writer.writeStr('r');
+        writer.writeUnsigned(2); writer.writeArrayHeader(0);
+        writer.writeUnsigned(3); writer.writeUnsigned(1);
+      }],
+    ];
+    const schemaExpected = { typedReply: 18, schemaTag: 55, table: 't', repo: 'r', schema: [], schema_version: 1 };
+    const schemaAtBound = typedFrame(18, [...schemaKnown, [9, nestedArrays(SKIP_BUDGET)]]);
+    const schemaCanonical = typedFrame(18, schemaKnown);
+    expect(adapterRead(schemaAtBound)).toEqual(schemaExpected);
+    expect(adapterRoundTrip(schemaAtBound)).toBe(hexOf(schemaCanonical));
+    const schemaDuplicated = typedFrame(18, [...schemaKnown, [9, unsigned(0)], [9, unsigned(0)]]);
+    expect(() => adapterRead(schemaDuplicated)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    expectDepthBound(
+      schemaCanonical,
+      schemaAtBound,
+      typedFrame(18, [...schemaKnown, [9, nestedArrays(SKIP_BUDGET + 1)]]),
+      schemaExpected,
+    );
+  });
+
+  it('describe table (id 25): unknown member with a nested vec/map value skips and re-encodes canonically', () => {
+    const known: readonly (readonly [number, (writer: WireWriter) => void])[] = [
+      [0, text('t')], [1, text('r')],
+      [2, (writer) => writer.writeArrayHeader(0)],
+      [3, unsigned(1)],
+      [4, (writer) => writer.writeArrayHeader(0)],
+      [5, (writer) => writer.writeArrayHeader(0)],
+    ];
+    const expected = {
+      typedReply: 25, table: 't', repo: 'r', schema: [], schema_version: 1,
+      indexes: [], validators: [],
+    };
+    const atBound = typedFrame(25, [...known, [12, nestedArrays(SKIP_BUDGET)]]);
+    const canonical = typedFrame(25, known);
+    expect(adapterRead(atBound)).toEqual(expected);
+    expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
+    expect(() => adapterRead(typedFrame(25, [...known, [12, unsigned(0)], [12, unsigned(0)]])))
+      .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
+    expectDepthBound(
+      canonical,
+      atBound,
+      typedFrame(25, [...known, [12, nestedArrays(SKIP_BUDGET + 1)]]),
+      expected,
+    );
+  });
+});
+
+// ── lane #2618: the shared NESTED duplicate rows ride these readers ────────
+//
+// The plain accept rows are already consumed by the existing families tests
+// above; this sweep pins the `-nested-duplicate-member` REJECT twins: a
+// repeated member id INSIDE a nested reply struct (`FieldRuleDto`,
+// `ResourceRef`, `Retention`, ... ) is the `decode` class.
+
+const NESTED_DUPLICATE_REJECTS = vectors.filter(
+  (row) => row.type === 'TypedReplyDto' && row.kind === 'reject' &&
+    row.name.startsWith('typed-reply-') && row.name.endsWith('-nested-duplicate-member'),
+);
+
+describe('the shared nested duplicate-member vector rows (lane #2618)', () => {
+  it('every nested duplicate-member reject row throws the decode class', () => {
+    expect(NESTED_DUPLICATE_REJECTS.length).toBeGreaterThanOrEqual(10);
+    for (const row of NESTED_DUPLICATE_REJECTS) {
+      expectKind(row.hex, 'decode');
+    }
   });
 });

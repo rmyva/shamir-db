@@ -215,7 +215,6 @@ fn fault_code_table_pins_numbers_labels_and_rendering() {
             WireFaultCode::CommitAdmissionRefused,
         ),
         (21, "cancelled", WireFaultCode::Cancelled),
-        (22, "table_migrating", WireFaultCode::MigrationFrozen),
         (
             23,
             "call_in_tx_not_supported",
@@ -300,21 +299,6 @@ fn fault_code_table_pins_numbers_labels_and_rendering() {
             WireFaultCode::BackupAlreadyRunning,
         ),
         (50, "backup_unavailable", WireFaultCode::BackupUnavailable),
-        (
-            51,
-            "migration_restart_required",
-            WireFaultCode::MigrationRestartRequired,
-        ),
-        (
-            52,
-            "migration_state_changed",
-            WireFaultCode::MigrationStateChanged,
-        ),
-        (
-            53,
-            "migration_residual_lag",
-            WireFaultCode::MigrationResidualLag,
-        ),
         (
             54,
             "replication_destination_bound",
@@ -415,6 +399,11 @@ fn fault_code_table_pins_numbers_labels_and_rendering() {
         ),
         (84, "backup_io_error", WireFaultCode::BackupIoError),
         (85, "nesting_too_deep", WireFaultCode::NestingTooDeep),
+        (
+            113,
+            "table_rename_in_progress",
+            WireFaultCode::TableRenameInProgress,
+        ),
     ];
     for &(n, label, variant) in TABLE {
         assert_eq!(variant as u64, n, "code {label}");

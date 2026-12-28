@@ -122,7 +122,9 @@ pub struct PrincipalInfo {
 /// When absent (embedded/no-directory deployments, most tests): names
 /// resolve to `None`, `access_tree`/`List` principals sections are empty,
 /// and owner-delegation scope lookup degrades to "global-admin only"
-/// (documented safe-but-degraded behaviour, per design doc §3.1).
+/// (documented safe-but-degraded behaviour, per design doc §3.1). `DROP
+/// USER` fails closed without a resolver: the port is never called with
+/// unresolved ownership.
 pub trait PrincipalResolver: Send + Sync {
     /// Resolve a single principal by its `principal64` projection key.
     /// `None` if unknown/removed.

@@ -24,6 +24,11 @@
 //!   rejected with `invalid_owner`; without one it's allowed. The GROUP side
 //!   of this op is validated unconditionally via `group_id_exists` (see
 //!   `add_group_member_nonexistent_group_id_is_rejected`).
+//! - **`drop_user` ownership-check race.** `drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_owner`
+//!   (sibling module `drop_user_race_tests.rs`, task #2630) parks the handler
+//!   inside the injected `UserAdminPort` (deterministic pause point) and
+//!   commits a table owned by the victim in that window.
+//!
 //! - **`chgrp` group-id check — UNCONDITIONAL.** Groups have ALWAYS been
 //!   directly, id-keyed checkable via `group_id_exists` (a point lookup on
 //!   `load_group`, not a scan), so this check never depended on the
@@ -826,3 +831,9 @@ async fn access_tree_db_filter_scopes_to_one_database() {
     assert_eq!(dbs.len(), 1, "filter must yield exactly one database");
     assert_eq!(dbs[0]["name"].as_str(), Some("alpha"));
 }
+
+// ============================================================================
+// drop_user — race of the ownership check with a concurrent object creation:
+// MOVED to `drop_user_race_tests.rs` (sibling module) so this file stays
+// under the 1000-line layout limit (task #2630).
+// ============================================================================

@@ -207,8 +207,9 @@ export class NumericSession {
   }
 
   /**
-   * The namer of the pushes of subscription `op`, as `subscribe(...)` builds
-   * it: data bin in, the push with field names out.
+   * @internal The namer of the pushes of subscription `op`, as
+   * `subscribe(...)` builds it: data bin in, the push with field names out.
+   * Not part of the public API.
    */
   pushNamer(db: string, op: object): (data: Uint8Array) => Promise<Rec> {
     const plan = planSubscribe(op);

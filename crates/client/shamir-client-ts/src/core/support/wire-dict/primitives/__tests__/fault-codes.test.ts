@@ -18,6 +18,10 @@ import {
 } from '../../../errors.js';
 
 describe('shared WireFaultCode label table', () => {
+  /** The dense in-order projection of the indexed label table (the four
+   * retired codes 22/51/52/53 have no label). */
+  const DENSE_LABELS: readonly string[] = WIRE_FAULT_CODE_LABELS.filter((label): label is string => label !== undefined);
+
   it('matches the Rust WireFaultCode::label table', () => {
     const rustSource = readFileSync(new URL(
       '../../../../../../../../query/shamir-query-types/src/wire/scalars/wire_fault.rs',
@@ -27,89 +31,15 @@ describe('shared WireFaultCode label table', () => {
       rustSource.matchAll(/Self::\w+\s*=>\s*\{?\s*"([a-z0-9_]+)"/g),
       (match) => match[1]!,
     );
-    expect(rustLabels).toHaveLength(113);
-    expect(rustLabels).toEqual(WIRE_FAULT_CODE_LABELS);
-    expect(WIRE_FAULT_CODE_LABELS.slice(34)).toEqual([
-      'cursor_expired',
-      'cursor_limit_exceeded',
-      'cursor_page_too_large',
-      'cursor_temporal_not_supported',
-      'unknown_db',
-      'unknown_repo',
-      'unknown_table',
-      'cursor_not_found',
-      'not_found',
-      'exists',
-      'still_referenced',
-      'online_export_not_found',
-      'online_export_unavailable',
-      'online_export_already_running',
-      'online_export_scope_unavailable',
-      'backup_already_running',
-      'backup_unavailable',
-      'migration_restart_required',
-      'migration_state_changed',
-      'migration_residual_lag',
-      'replication_destination_bound',
-      'replication_destination_quarantined',
-      'pending_creation_barrier',
-      'index_drain_in_progress',
-      'server_shutting_down',
-      'result_too_large',
-      'schema_migration_in_progress',
-      'schema_migration_in_doubt',
-      'schema_migration_checksum_mismatch',
-      'schema_migration_gap',
-      'schema_migration_predecessor_mismatch',
-      'schema_migration_follower_read_only',
-      'schema_migration_durability_unavailable',
-      'schema_migration_postcondition_failed',
-      'schema_migration_identity_mismatch',
-      'schema_migration_operation_deferred',
-      'server_busy',
-      'user_exists',
-      'tx_not_found',
-      'tx_too_large',
-      'tx_handle_conflict',
-      'timeout',
-      'lock_timeout',
-      'read_only_replica',
-      'online_backup_follower_read_only',
-      'permission_denied',
-      'hmac_required',
-      'hmac_mismatch',
-      'invalid_owner',
-      'backup_invalid_destination',
-      'backup_io_error',
-      'nesting_too_deep',
-      'missing_required',
-      'type_mismatch',
-      'out_of_range',
-      'not_in_enum',
-      'wrong_length',
-      'too_short',
-      'too_long',
-      'null_not_allowed',
-      'bad_format',
-      'compare_violation',
-      'fk_requires_index',
-      'unique_requires_index',
-      'rename_index_failed',
-      'cross_family_collision',
-      'repository_replaced',
-      'gateway_op_disallowed',
-      'invalid_username',
-      'tx_already_open',
-      'tx_wrong_db',
-      'tx_wrong_repo',
-      'unknown_repo_scope',
-      'buffer_config_no_effect',
-      'cursor_id_conflict',
-      'unsupported_query_version',
-      'transaction_aborted',
-      'tx_rollback_only',
-      'as_of_below_history_floor',
-    ]);
+    expect(rustLabels).toHaveLength(110);
+    // The indexed TS table (indexed by wire code) projects to exactly the
+    // Rust label order, and the retired ids have no label.
+    expect(DENSE_LABELS).toEqual(rustLabels);
+    expect(WIRE_FAULT_CODE_LABELS.length).toBe(114);
+    for (const retired of [22, 51, 52, 53]) {
+      expect(WIRE_FAULT_CODE_LABELS[retired]).toBeUndefined();
+    }
+    expect(WIRE_FAULT_CODE_LABELS[113]).toBe('table_rename_in_progress');
   });
 
   it('matches the Node wrapper FAULT_CODE_NAMES table', () => {
@@ -123,7 +53,7 @@ describe('shared WireFaultCode label table', () => {
     for (const match of block![1]!.matchAll(/(\d+):\s*'([a-z0-9_]+)'/g)) {
       nodeNames.set(Number(match[1]), match[2]!);
     }
-    expect(nodeNames.size).toBe(WIRE_FAULT_CODE_LABELS.length);
+    expect(nodeNames.size).toBe(DENSE_LABELS.length);
     for (let code = 0; code <= MAX_WIRE_FAULT_CODE; code += 1) {
       expect(nodeNames.get(code)).toBe(WIRE_FAULT_CODE_LABELS[code]);
     }
@@ -138,7 +68,12 @@ describe('shared WireFaultCode label table', () => {
       addonSource.matchAll(/"([a-z0-9_]+)"\s*=>\s*\{?\s*WireFaultCode::\w+/g),
       (match) => match[1]!,
     );
-    expect(addonLabels).toEqual(WIRE_FAULT_CODE_LABELS);
+    // Round fk-fault (finding 5): the addon's `match` arms are NOT in wire-id
+    // order, so the tables are compared as MULTISETS. Sorting still detects
+    // duplicates (a duplicated arm breaks the length/counts) and wrong
+    // mappings (a label the Rust table lacks, and vice versa), only the
+    // incidental arm order is ignored.
+    expect([...addonLabels].sort()).toEqual([...DENSE_LABELS].sort());
   });
 
   it('keeps one retry table for the TS and Node clients', () => {
@@ -151,11 +86,10 @@ describe('shared WireFaultCode label table', () => {
     const nodeRetryable = Array.from(nodeBlock![1]!.matchAll(/'([a-z0-9_]+)'/g), (match) => match[1]!);
     expect(nodeRetryable.sort()).toEqual([...RETRYABLE_ERROR_CODES].sort());
 
-    expect(WIRE_FAULT_CODE_LABELS.filter((label) => isRetryableCode(label))).toEqual([
+    expect(WIRE_FAULT_CODE_LABELS.filter((label) => label !== undefined && isRetryableCode(label))).toEqual([
       'tx_conflict',
       'wal_retention_exceeded',
       'online_export_scope_unavailable',
-      'migration_residual_lag',
       'index_drain_in_progress',
       'schema_migration_in_progress',
       'schema_migration_follower_read_only',
@@ -165,6 +99,7 @@ describe('shared WireFaultCode label table', () => {
       'read_only_replica',
       'online_backup_follower_read_only',
       'cursor_id_conflict',
+      'table_rename_in_progress',
     ]);
     // Every retryable entry is a code the wire can carry.
     for (const label of RETRYABLE_ERROR_CODES) {
@@ -173,19 +108,26 @@ describe('shared WireFaultCode label table', () => {
   });
 
   it('pins the maximum code and folds decoded numeric faults', () => {
-    expect(MAX_WIRE_FAULT_CODE).toBe(112);
+    expect(MAX_WIRE_FAULT_CODE).toBe(113);
     expect(wireFaultLabel({ code: 34 })).toBe('cursor_expired');
     expect(wireFaultLabel({ code: 38 })).toBe('unknown_db');
     expect(wireFaultLabel({ code: 41 })).toBe('cursor_not_found');
     expect(wireFaultLabel({ code: 59 })).toBe('result_too_large');
     expect(wireFaultLabel({ code: 60 })).toBe('schema_migration_in_progress');
     expect(wireFaultLabel({ code: 70 })).toBe('server_busy');
-    expect(wireFaultLabel({ code: 113 })).toBeUndefined();
+    expect(wireFaultLabel({ code: 112 })).toBe('as_of_below_history_floor');
+    expect(wireFaultLabel({ code: 113 })).toBe('table_rename_in_progress');
+    // The retired table-migration codes have no label: refused like any code
+    // outside the table.
+    for (const retired of [22, 51, 52, 53]) {
+      expect(wireFaultLabel({ code: retired })).toBeUndefined();
+      expect(wireFaultLabelFromCode(retired)).toBeUndefined();
+    }
     expect(wireFaultLabel('cursor_expired')).toBeUndefined();
     expect(wireFaultLabel(null)).toBeUndefined();
     expect(wireFaultLabel({ code: 1.5 })).toBeUndefined();
     expect(wireFaultLabelFromCode(59)).toBe('result_too_large');
-    expect(wireFaultLabelFromCode(113)).toBeUndefined();
+    expect(wireFaultLabelFromCode(114)).toBeUndefined();
   });
 
   it.each([
@@ -202,9 +144,6 @@ describe('shared WireFaultCode label table', () => {
     [48, 'online_export_scope_unavailable'],
     [49, 'backup_already_running'],
     [50, 'backup_unavailable'],
-    [51, 'migration_restart_required'],
-    [52, 'migration_state_changed'],
-    [53, 'migration_residual_lag'],
     [54, 'replication_destination_bound'],
     [55, 'replication_destination_quarantined'],
     [56, 'pending_creation_barrier'],
@@ -264,6 +203,7 @@ describe('shared WireFaultCode label table', () => {
     [110, 'transaction_aborted'],
     [111, 'tx_rollback_only'],
     [112, 'as_of_below_history_floor'],
+    [113, 'table_rename_in_progress'],
   ] as const)('maps code %i to %s', (code, label) => {
     expect(WIRE_FAULT_CODE_LABELS[code]).toBe(label);
     expect(wireFaultLabelFromCode(code)).toBe(label);
@@ -280,14 +220,15 @@ describe('shared WireFaultCode label table', () => {
   });
 
   it('covers text and client actions for every fault code', () => {
-    for (const label of WIRE_FAULT_CODE_LABELS) {
+    for (const label of DENSE_LABELS) {
       expect(typeof FAULT_CODE_TEXT[label]).toBe('string');
     }
     expect(Object.keys(FAULT_CODE_CLIENT_ACTION).sort()).toEqual(
-      WIRE_FAULT_CODE_LABELS.slice(38).sort(),
+      WIRE_FAULT_CODE_LABELS.slice(38).filter((label): label is string => label !== undefined).sort(),
     );
     expect(faultCodeClientAction('cursor_not_found')).toBe('discard_handle');
     expect(faultCodeClientAction('cursor_expired')).toBeUndefined();
+    expect(faultCodeClientAction('table_rename_in_progress')).toBe('wait_for_transition');
     expect(FAULT_CODE_TEXT['cursor_not_found']).toBe('Cursor not found');
     expect(FAULT_CODE_TEXT['exists']).toBe('Already exists');
     expect(FAULT_CODE_TEXT['result_too_large']).toBe('Result too large');

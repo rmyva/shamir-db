@@ -98,17 +98,41 @@ export function readSchemaReceipt(reader: StrictReader, depth: number): Record<s
     }
     throw error;
   }
-  if (count !== 2) throw decodeError(`schema receipt must hold exactly members 0 and 1, got ${count}`);
-  if (readReceiptUnsigned(reader, 'schema receipt member') !== 0) {
-    throw decodeError('schema receipt operation tag must precede the payload');
+  // Lane #2618(b): a success reply may gain optional members within one
+  // query-version major — an unknown member id is SKIPPED (every value
+  // nested inside it with it); a duplicated id, known or unknown, stays
+  // the `decode` refusal (readFieldMap semantics). The tag-before-payload
+  // order and the known tag set stay strict.
+  const unknownSeen = new Set<number>();
+  let tag: number | undefined;
+  let payload: Record<string, unknown> | undefined;
+  for (let entry = 0; entry < count; entry += 1) {
+    const key = readReceiptUnsigned(reader, 'schema receipt member');
+    if (key > 0xff) {
+      // The Rust visitor keys are `UnsignedU8`: an out-of-u8 member id is
+      // the `decode` refusal, never a skippable unknown member.
+      throw decodeError(`schema receipt member id ${key} is out of u8 range`);
+    }
+    if (key === 0) {
+      if (tag !== undefined) throw decodeError('schema receipt duplicate member 0');
+      tag = readReceiptUnsigned(reader, 'schema receipt operation tag');
+      if (!isSchemaTag(tag)) throw decodeError(`unknown schema operation tag ${tag}`);
+    } else if (key === 1) {
+      if (payload !== undefined) throw decodeError('schema receipt duplicate member 1');
+      if (tag === undefined) throw decodeError('schema receipt operation tag must precede the payload');
+      const fields = tag === SCHEMA_TAG_GET ? SCHEMA_GET_FIELDS : SCHEMA_MUTATION_FIELDS;
+      // The payload map is a container OF the receipt: it is charged its own
+      // depth slot for the KNOWN members, while the unknown-member skip
+      // beside it runs under the TOTAL physical ledger (lane #2618 round 2).
+      payload = readFieldMap(reader, fields, 'schema receipt', depth - 1);
+    } else {
+      if (unknownSeen.has(key)) throw decodeError(`schema receipt duplicate member ${key}`);
+      unknownSeen.add(key);
+      reader.skipUnknownValue('schema receipt');
+    }
   }
-  const tag = readReceiptUnsigned(reader, 'schema receipt operation tag');
-  if (!isSchemaTag(tag)) throw decodeError(`unknown schema operation tag ${tag}`);
-  if (readReceiptUnsigned(reader, 'schema receipt member') !== 1) {
-    throw decodeError('schema receipt payload must ride member 1');
-  }
-  const fields = tag === SCHEMA_TAG_GET ? SCHEMA_GET_FIELDS : SCHEMA_MUTATION_FIELDS;
-  return { schemaTag: tag, ...readFieldMap(reader, fields, 'schema receipt', depth) };
+  if (tag === undefined || payload === undefined) throw decodeError('schema receipt incomplete');
+  return { schemaTag: tag, ...payload };
 }
 
 export function writeSchemaReceipt(writer: WireWriter, value: Record<string, unknown>, depth: number): void {

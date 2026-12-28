@@ -144,14 +144,6 @@ impl AdminExecutor for ShamirAdminExecutor {
             BatchOp::GrantRole(op) => on_heap(|| self.handle_grant_role(op)).await,
             BatchOp::RevokeRole(op) => on_heap(|| self.handle_revoke_role(op)).await,
 
-            // ── Migration ──────────────────────────────────────────────
-            op @ BatchOp::StartMigration(_) => on_heap(|| self.handle_start_migration(op)).await,
-            op @ BatchOp::CommitMigration(_) => on_heap(|| self.handle_commit_migration(op)).await,
-            op @ BatchOp::RollbackMigration(_) => {
-                on_heap(|| self.handle_rollback_migration(op)).await
-            }
-            op @ BatchOp::MigrationStatus(_) => on_heap(|| self.handle_migration_status(op)).await,
-
             // ── Access control ─────────────────────────────────────────
             BatchOp::CreateGroup(op) => on_heap(|| self.handle_create_group(op)).await,
             BatchOp::DropGroup(op) => on_heap(|| self.handle_drop_group(op)).await,

@@ -8,6 +8,8 @@ pub(in crate::client) mod wire;
 
 pub use key_login::{CredentialKey, CredentialSigner, SignFuture, SignerError};
 
+pub(crate) use wire::negotiate_query_version;
+
 pub(crate) use key_login::{run_key_login, KeyLoginOutcome, KeyLoginRequest};
 
 pub(crate) use scram::{run_scram, ScramOutcome, ScramRequest};

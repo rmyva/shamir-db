@@ -19,7 +19,7 @@ import { getAdapter } from '../../registry.js';
 import { WireStrictError } from '../../../primitives/errors.js';
 import { StrictReader } from '../../../primitives/reader.js';
 import { WireWriter } from '../../../primitives/writer.js';
-import { SLICE_CODEC } from '../../../root/nested.js';
+import { SLICE_CODEC, sliceDepthBudget } from '../../../root/nested.js';
 
 function bytesOf(hex: string): Uint8Array {
   expect(hex.length % 2).toBe(0);
@@ -396,5 +396,43 @@ describe('DurabilityOverride adapter (round C4c-2 item 3)', () => {
     expect(hexOf(bytes)).toBe('84000101a43130323402010301');
     const decoded = SLICE_CODEC.read(new StrictReader(bytes), 'DurabilityOverride', 4);
     expect(decoded).toEqual(value);
+  });
+});
+
+// ── lane #2618: the reader's reply scope INHERITS into the adapter ──────────
+//
+// (a) a reader reply scope reaches the nested `DurabilityOverride` of the
+// status reply through `readSliceValue`, (b) a REPEAT of the same unknown
+// member id stays the `decode` class, (c) strict standalone decode keeps
+// refusing the unknown member.
+
+describe('DurabilityOverride reply tolerance (lane #2618)', () => {
+  it('the reader reply scope reaches the adapter; its duplicate refuses; strict refuses', () => {
+    // map(2): 0 = WalCommitTier::buffered, 9 = nil (the unknown member).
+    const once = bytesOf('8200000900');
+    expect(() => SLICE_CODEC.read(new StrictReader(once), 'DurabilityOverride', sliceDepthBudget())).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    expect(new StrictReader(once).inReplyScope((r) => SLICE_CODEC.read(r, 'DurabilityOverride', sliceDepthBudget()))).toEqual({
+      wal_commit: 'buffered',
+      wal_retention_max_bytes: null,
+      on_wal_retention_exceeded: null,
+      replication_serve: null,
+    });
+    // map(3): 0, 9, 9 — the SAME unknown id twice is `decode` in the reply.
+    const twice = bytesOf('83000009000900');
+    expect(() => new StrictReader(twice).inReplyScope((r) => SLICE_CODEC.read(r, 'DurabilityOverride', sliceDepthBudget())))
+      .toThrowError(expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }));
+    // The adapter alone refuses the duplicate in its tolerant arm too.
+    expect(() => DURABILITY_OVERRIDE_ADAPTER.read(new StrictReader(twice), 4, true)).toThrowError(
+      expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+    );
+    // The adapter alone skips a SINGLE unknown member in the tolerant arm.
+    expect(DURABILITY_OVERRIDE_ADAPTER.read(new StrictReader(once), 4, true)).toEqual({
+      wal_commit: 'buffered',
+      wal_retention_max_bytes: null,
+      on_wal_retention_exceeded: null,
+      replication_serve: null,
+    });
   });
 });

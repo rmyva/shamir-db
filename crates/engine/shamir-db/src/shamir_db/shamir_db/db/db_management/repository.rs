@@ -133,6 +133,13 @@ impl ShamirDb {
             None => DbInstance::build_repo(config, policy).await?,
         };
 
+        // Task #2630: hold the ownership gate SHARED across BOTH owner-
+        // stamping saves below (repo row + inline table rows); a concurrent
+        // `drop user` holds it EXCLUSIVE. The liveness check refuses a
+        // create whose owner was just dropped. Rare admin/DDL op, never a
+        // per-record hot path.
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(&actor).await?;
         let meta = ResourceMeta::owned_enforced(actor.clone());
 
         // Persist to system store

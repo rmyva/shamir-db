@@ -1,63 +1,12 @@
-//! Online table migration DDL operations.
-//!
-//! Also hosts the node-local online-backup admin ops (R2a step 3a): these
-//! target the node's storage roots rather than a specific database, and are
-//! superuser-only — authorization is enforced inside `shamir-db`'s admin
-//! handler, so `BatchOp::required_access` returns `None` for them (same as
-//! every other admin op).
+//! Node-local online-backup admin ops (R2a step 3a) and the online
+//! logical-export admin ops (R3 step 2b): these target the node's storage
+//! roots rather than a specific database, and are superuser-only —
+//! authorization is enforced inside `shamir-db`'s admin handler, so
+//! `BatchOp::required_access` returns `None` for them (same as every other
+//! admin op).
 
 use crate::admin::types::db_ops::is_false;
 use serde::{Deserialize, Serialize};
-
-fn default_repo() -> String {
-    "main".to_string()
-}
-
-/// Start an online table migration to a different storage engine.
-///
-/// Requires a hex HMAC-SHA256 tag over the canonical v2 operation encoding.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartMigrationOp {
-    pub start_migration: String,
-    #[serde(default = "default_repo")]
-    pub repo: String,
-    pub dst_repo: String,
-    pub dst_engine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hmac: Option<String>,
-}
-
-/// Commit a running migration — performs cutover + swap.
-///
-/// Requires a hex HMAC-SHA256 tag over the canonical v2 operation encoding.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommitMigrationOp {
-    pub commit_migration: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hmac: Option<String>,
-}
-
-/// Rollback a running (or committed-but-not-dropped) migration.
-///
-/// Requires a hex HMAC-SHA256 tag over the canonical v2 operation encoding.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RollbackMigrationOp {
-    pub rollback_migration: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hmac: Option<String>,
-}
-
-/// Query the status of a migration by ID, or list all active migrations.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MigrationStatusOp {
-    pub migration_status: String,
-}
 
 // ------------------------------------------------------------------------
 // Node-local online-backup admin ops (R2a step 3a).
@@ -208,15 +157,19 @@ pub enum ExportFailure {
 }
 
 /// Receipt for a successful `StartExport`.
+///
+/// Reply DTO under the #2618 compatibility contract: an unknown member is
+/// skipped (never echoed back); a duplicate member is still refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExportStartReceipt {
     pub export_id: String,
 }
 
 /// Receipt for `ExportStatus`: phase, progress counters, and outcome.
+///
+/// Reply DTO under the #2618 compatibility contract: an unknown member is
+/// skipped (never echoed back); a duplicate member is still refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExportStatusReceipt {
     pub export_id: String,
     pub phase: ExportPhase,
@@ -233,8 +186,10 @@ pub struct ExportStatusReceipt {
 }
 
 /// Receipt for `CancelExport`.
+///
+/// Reply DTO under the #2618 compatibility contract: an unknown member is
+/// skipped (never echoed back); a duplicate member is still refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExportCancelReceipt {
     pub cancelled: bool,
 }

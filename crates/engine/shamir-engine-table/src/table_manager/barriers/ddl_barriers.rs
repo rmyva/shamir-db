@@ -2,7 +2,7 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 
 use crate::interner_manager::InternerManager;
-use crate::migration_freeze_guard::MigrationFreezeGuard;
+use crate::rename_freeze_guard::RenameFreezeGuard;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::sorted_index_manager::SortedIndexManager;
 use shamir_storage::error::{DbError, DbResult};
@@ -13,9 +13,9 @@ use super::guard::WriteBarrierGuard;
 /// Table-local freeze acquisition error; the facade (repo/instance) maps
 /// it into the public CommitError contract for shamir-db.
 #[derive(Debug)]
-pub enum MigrationFreezeError {
+pub enum RenameFreezeError {
     Storage(DbError),
-    MigrationFrozen { table: String },
+    RenameFrozen { table: String },
 }
 
 impl TableManager {
@@ -35,7 +35,7 @@ impl TableManager {
     #[doc(hidden)]
     pub fn ensure_attached(&self) -> DbResult<()> {
         if self.detached.load(std::sync::atomic::Ordering::Acquire) {
-            Err(shamir_storage::error::DbError::MigrationFrozen {
+            Err(shamir_storage::error::DbError::RenameFrozen {
                 table: self.name.clone(),
             })
         } else {
@@ -89,30 +89,28 @@ impl TableManager {
     }
 
     /// S5c-X — acquire per-REPOSITORY write admission. Lock order (BINDING):
-    /// Freeze source writes until the returned guard is dropped.
+    /// Freeze the source table's writes until the returned guard is dropped.
     /// Preparation order: ddl_admission → raise bit → drain → lock fence.
     /// Admission is released before returning; DDL remains allowed during
-    /// the migration, and the unique write lock is only a preparation fence.
+    /// the rename, and the unique write lock is only a preparation fence.
     ///
     /// cancel-safe: yes — admission acquisition has no side effect; after
     /// the bit is claimed its owner exists before drain or lock can suspend.
     /// Cancelling either wait drops that owner and clears only the freeze bit.
-    pub async fn begin_migration_freeze_impl(
-        &self,
-    ) -> Result<MigrationFreezeGuard, MigrationFreezeError> {
-        let permit = self.admit().await.map_err(MigrationFreezeError::Storage)?;
-        self.begin_migration_freeze_admitted_impl(&permit).await
+    pub async fn begin_rename_freeze_impl(&self) -> Result<RenameFreezeGuard, RenameFreezeError> {
+        let permit = self.admit().await.map_err(RenameFreezeError::Storage)?;
+        self.begin_rename_freeze_admitted_impl(&permit).await
     }
 
-    pub async fn begin_migration_freeze_admitted_impl(
+    pub async fn begin_rename_freeze_admitted_impl(
         &self,
         permit: &RepoWritePermit,
-    ) -> Result<MigrationFreezeGuard, MigrationFreezeError> {
+    ) -> Result<RenameFreezeGuard, RenameFreezeError> {
         self.write_domain.debug_check_permit(permit);
         let admission = self.ddl_admission.lock().await;
         let guard =
-            MigrationFreezeGuard::try_set(self.write_barrier_flags.clone()).ok_or_else(|| {
-                MigrationFreezeError::MigrationFrozen {
+            RenameFreezeGuard::try_set(self.write_barrier_flags.clone()).ok_or_else(|| {
+                RenameFreezeError::RenameFrozen {
                     table: self.name.clone(),
                 }
             })?;
@@ -364,8 +362,6 @@ impl TableManager {
     }
 
     /// Public accessor for the attached MvccStore (the version-log handle).
-    /// Used by the migration coordinator (Q1) to read the source snapshot
-    /// through the log seam (`current_stream`) instead of the raw data_store.
     #[doc(hidden)]
     pub fn mvcc_store(&self) -> Option<Arc<shamir_tx::MvccStore>> {
         self.mvcc_store_ref().cloned()

@@ -1,7 +1,8 @@
-//! Wire-dictionary snapshot pin of the [`IDS`] declaration-position table:
-//! every constant must equal the declaration-order array index of the
-//! matching entry in
-//! `docs/guide-docs/client-server-protocol-spec/wire-dictionary.json`.
+//! Wire-dictionary snapshot pin of the [`IDS`] table: every constant must
+//! equal the dictionary number of the matching entry in
+//! `docs/guide-docs/client-server-protocol-spec/wire-dictionary.json` —
+//! the explicit `id` where the list carries one, the declaration position
+//! otherwise.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -40,7 +41,8 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
     let mut failures = Vec::new();
 
     // (type, list key, declared name, pinned constant) — each constant must
-    // equal the declaration-position array index of the matching name.
+    // equal the entry's dictionary number: the explicit `id` where the list
+    // carries one, the declaration position otherwise.
     let list_pins: [(&str, &str, &str, u64); 35] = [
         ("DbRequest", "variants", "Ping", IDS.db_request_ping),
         ("DbRequest", "variants", "Execute", IDS.db_request_execute),
@@ -216,7 +218,7 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
             &mut failures,
         );
     }
-    // InsertOp.values is pinned to declaration index 1 as a retired tombstone.
+    // InsertOp.values is pinned to field position 1 as a retired tombstone.
     assert!(
         failures.is_empty(),
         "snapshot pin failures:\n{}",
@@ -224,8 +226,8 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
     );
 }
 
-/// Pin one constant to an entry's declaration-position index in a snapshot
-/// list (a variant or field array), recording mismatches in `failures`.
+/// Pin one constant to an entry's dictionary number in a snapshot list (a
+/// variant or field array), recording mismatches in `failures`.
 fn pin_list_position(
     types: &serde_json::Value,
     type_name: &str,
@@ -271,13 +273,19 @@ fn pin_variant_field(
     report_pin(&path, field_name, index, pinned, failures);
 }
 
-/// Find an entry's array position by its `name` member.
+/// Find an entry's dictionary number by its `name` member: the explicit
+/// `id` when the list carries one, the array position otherwise.
 fn declaration_index(entries: Option<&Vec<serde_json::Value>>, name: &str) -> Option<u64> {
     entries.and_then(|entries| {
         entries
             .iter()
             .position(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
-            .map(|position| position as u64)
+            .map(|position| {
+                entries[position]
+                    .get("id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(position as u64)
+            })
     })
 }
 
@@ -285,14 +293,14 @@ fn declaration_index(entries: Option<&Vec<serde_json::Value>>, name: &str) -> Op
 fn report_pin(
     path: &str,
     entry_name: &str,
-    index: Option<u64>,
+    number: Option<u64>,
     pinned: u64,
     failures: &mut Vec<String>,
 ) {
-    match index {
+    match number {
         None => failures.push(format!("{path} has no entry named {entry_name}")),
-        Some(index) if index != pinned => failures.push(format!(
-            "{path}.{entry_name} is at declaration index {index} but the table pins {pinned}"
+        Some(number) if number != pinned => failures.push(format!(
+            "{path}.{entry_name} has dictionary number {number} but the table pins {pinned}"
         )),
         Some(_) => {}
     }

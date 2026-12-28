@@ -1,12 +1,14 @@
-#[cfg(unix)]
-use crate::compile::cargo_build_args;
-use crate::compile::{maybe_wasm_opt_with_tool, test_find_forbidden_macro};
 use crate::wasm::run_compile_blocking;
 use crate::{
-    compile_rust_source, compile_rust_source_with_timeout, FnBatch, FnCtx, FunctionError, Params,
-    ShamirFunction, WasmEngine, WasmFunction, WasmLimits, WASM_COMPILE_TIMEOUT,
+    FnBatch, FnCtx, FunctionError, Params, ShamirFunction, WasmEngine, WasmFunction, WasmLimits,
 };
 use shamir_types::types::value::QueryValue;
+#[cfg(unix)]
+use shamir_wasm_test_compiler::cargo_build_args;
+use shamir_wasm_test_compiler::{
+    compile_rust_source, compile_rust_source_with_timeout, find_forbidden_macro,
+    maybe_wasm_opt_with_tool, TestCompileError, WASM_COMPILE_TIMEOUT,
+};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 #[cfg(unix)]
@@ -52,7 +54,7 @@ pub async fn double(_ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 async fn compile_and_invoke_double() {
     let wasm = match compile_rust_source(DOUBLE_SOURCE) {
         Ok(w) => w,
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP compile_and_invoke_double: {msg}");
@@ -85,7 +87,7 @@ async fn compile_and_invoke_double() {
 /// Helper: assert a source is rejected with a message containing `needle`.
 fn assert_forbidden(src: &str, needle: &str) {
     match compile_rust_source(src) {
-        Err(FunctionError::Compute(msg)) => {
+        Err(TestCompileError::Compile(msg)) => {
             assert!(
                 msg.contains(needle),
                 "expected message to mention `{needle}`, got: {msg}"
@@ -150,7 +152,7 @@ let env_record = std::env::var("PATH");
 let _ = environment;
 "#;
     assert!(
-        test_find_forbidden_macro(src).is_none(),
+        find_forbidden_macro(src).is_none(),
         "legit source wrongly flagged by forbidden-macro filter"
     );
 }
@@ -163,15 +165,15 @@ fn forbidden_macro_after_comment_is_caught() {
 // a comment that says env! — fine
 let _x = env!("LEAKED");
 "#;
-    assert_eq!(test_find_forbidden_macro(src), Some("env"));
+    assert_eq!(find_forbidden_macro(src), Some("env"));
 }
 
 /// `myenv!(...)` (an identifier ending in `env`) must NOT trip the filter,
 /// because the preceding char is an identifier char.
 #[test]
 fn prefixed_macro_lookalike_is_not_flagged() {
-    assert_eq!(test_find_forbidden_macro("myenv!(\"X\")"), None);
-    assert_eq!(test_find_forbidden_macro("xinclude!(\"y\")"), None);
+    assert_eq!(find_forbidden_macro("myenv!(\"X\")"), None);
+    assert_eq!(find_forbidden_macro("xinclude!(\"y\")"), None);
 }
 
 /// CRIT-6 regression: a forbidden name landing exactly at the end of the
@@ -182,16 +184,16 @@ fn prefixed_macro_lookalike_is_not_flagged() {
 /// input; it must return `None`, not crash the compiling thread.
 #[test]
 fn forbidden_name_as_bare_source_suffix_does_not_panic() {
-    assert_eq!(test_find_forbidden_macro("pub fn get_env"), None);
-    assert_eq!(test_find_forbidden_macro("env"), None);
-    assert_eq!(test_find_forbidden_macro("include"), None);
-    assert_eq!(test_find_forbidden_macro("include_bytes"), None);
-    assert_eq!(test_find_forbidden_macro("include_str"), None);
-    assert_eq!(test_find_forbidden_macro("option_env"), None);
+    assert_eq!(find_forbidden_macro("pub fn get_env"), None);
+    assert_eq!(find_forbidden_macro("env"), None);
+    assert_eq!(find_forbidden_macro("include"), None);
+    assert_eq!(find_forbidden_macro("include_bytes"), None);
+    assert_eq!(find_forbidden_macro("include_str"), None);
+    assert_eq!(find_forbidden_macro("option_env"), None);
     // The macro invocation shape must still be caught when the source
     // does NOT end exactly at the name (regression guard against an
     // overcorrection that stops matching altogether).
-    assert_eq!(test_find_forbidden_macro("env!(\"X\")"), Some("env"));
+    assert_eq!(find_forbidden_macro("env!(\"X\")"), Some("env"));
 }
 
 /// RV-WASM-HOST-5E65E165 regression: whitespace and/or comments between a
@@ -199,18 +201,18 @@ fn forbidden_name_as_bare_source_suffix_does_not_panic() {
 #[test]
 fn rv_wasm_host_5e65e165_forbidden_macro_detected_across_comment_and_whitespace_gaps() {
     assert_eq!(
-        test_find_forbidden_macro(r#"include_bytes /*c*/!("x")"#),
+        find_forbidden_macro(r#"include_bytes /*c*/!("x")"#),
         Some("include_bytes")
     );
     assert_eq!(
-        test_find_forbidden_macro(r#"include_str ! ("x")"#),
+        find_forbidden_macro(r#"include_str ! ("x")"#),
         Some("include_str")
     );
-    assert_eq!(test_find_forbidden_macro("env\n  !(\"HOME\")"), Some("env"));
+    assert_eq!(find_forbidden_macro("env\n  !(\"HOME\")"), Some("env"));
     // Negative controls: unchanged behavior.
-    assert_eq!(test_find_forbidden_macro("env!(\"HOME\")"), Some("env"));
-    assert_eq!(test_find_forbidden_macro("my_include_bytes!(\"x\")"), None);
-    assert_eq!(test_find_forbidden_macro("let x = 1;\nlet y = 2;"), None);
+    assert_eq!(find_forbidden_macro("env!(\"HOME\")"), Some("env"));
+    assert_eq!(find_forbidden_macro("my_include_bytes!(\"x\")"), None);
+    assert_eq!(find_forbidden_macro("let x = 1;\nlet y = 2;"), None);
 }
 
 /// Block-comment and raw-string bodies are skipped.
@@ -226,7 +228,7 @@ let s2 = r#"include_bytes!("x")"#;
 let s3 = b"option_env!(\"Y\")";
 // line comment with env!
 "##;
-    assert_eq!(test_find_forbidden_macro(src), None);
+    assert_eq!(find_forbidden_macro(src), None);
 }
 
 /// RV-WASM-HOST-5E65E165 (C-string/raw-hash fix): EVERY current Rust
@@ -327,7 +329,7 @@ fn every_string_literal_form_is_one_token_and_later_macros_are_found() {
             );
         }
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             Some(*name),
             "literal contents must not hide the following `{name}!`: {src:?}"
         );
@@ -364,7 +366,7 @@ fn raw_prefix_hash_matrix_all_macro_names_after_literal_and_inert() {
             for name in NAMES {
                 let src = format!("let s = {literal}; {name}!(\"X\")");
                 assert_eq!(
-                    crate::compile::test_find_forbidden_macro(&src),
+                    find_forbidden_macro(&src),
                     Some(name),
                     "raw {prefix} with {hashes} hashes must not hide `{name}!`: {src:?}"
                 );
@@ -372,7 +374,7 @@ fn raw_prefix_hash_matrix_all_macro_names_after_literal_and_inert() {
             // Negative control: the SAME literal with no macro stays clean.
             let inert = format!("let s = {literal};");
             assert_eq!(
-                crate::compile::test_find_forbidden_macro(&inert),
+                find_forbidden_macro(&inert),
                 None,
                 "literal-only source must stay clean: {inert:?}"
             );
@@ -389,11 +391,11 @@ fn malformed_prefix_shapes_fall_back_to_token_scanning() {
     // 256 hashes exceeds the Rust raw-string maximum — not a raw string.
     let h256 = "#".repeat(256);
     let src = format!("let s = r{h256}x; env!(\"X\")");
-    assert_eq!(crate::compile::test_find_forbidden_macro(&src), Some("env"));
+    assert_eq!(find_forbidden_macro(&src), Some("env"));
     // `bc` is not a Rust literal prefix: identifier `b` + C-string `c"…"`
     // (invalid as a whole, but scanned as plain tokens, no desync).
     assert_eq!(
-        crate::compile::test_find_forbidden_macro(r#"bc"env!(\"x\")"; include!("f")"#),
+        find_forbidden_macro(r#"bc"env!(\"x\")"; include!("f")"#),
         Some("include")
     );
 }
@@ -412,7 +414,7 @@ fn literal_forms_without_macros_stay_clean_and_prefix_lookalikes_are_identifiers
         r##"let s = r#"env!("x")"#;"##,
     ] {
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             None,
             "literal text must be inert: {src:?}"
         );
@@ -430,7 +432,7 @@ fn literal_forms_without_macros_stay_clean_and_prefix_lookalikes_are_identifiers
         r##"let env = r#"env!("x")"#;"##,
     ] {
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             None,
             "prefix lookalike must be an identifier token: {src:?}"
         );
@@ -451,7 +453,7 @@ async fn legit_compile_completes_within_default_timeout() {
     let start = std::time::Instant::now();
     let wasm = match compile_rust_source_with_timeout(DOUBLE_SOURCE, WASM_COMPILE_TIMEOUT) {
         Ok(w) => w,
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP legit_compile_completes_within_default_timeout: {msg}");
@@ -507,7 +509,7 @@ pub async fn heavy(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
     // 1 ms: deliberately tiny. The point is to exercise the kill branch.
     let res = compile_rust_source_with_timeout(heavy, std::time::Duration::from_millis(1));
     match res {
-        Err(FunctionError::Compute(msg)) => {
+        Err(TestCompileError::Compile(msg)) => {
             assert!(
                 msg.contains("timed out"),
                 "expected timeout message, got: {msg}"
@@ -520,7 +522,7 @@ pub async fn heavy(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
                  timeout path not exercised this run."
             );
         }
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP tiny_timeout_triggers_timeout_error_or_completes: {msg}");
@@ -540,7 +542,7 @@ pub async fn heavy(_ctx: Ctx, _batch: Batch, _params: Params) -> Result<Value> {
 async fn from_binary_blocking_matches_sync_behavior() {
     let wasm = match compile_rust_source(DOUBLE_SOURCE) {
         Ok(w) => w,
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP from_binary_blocking_matches_sync_behavior: {msg}");
@@ -636,7 +638,7 @@ fn rv_wasm_host_5e65e165_token_gaps_all_macros_including_unicode_whitespace() {
     ];
     for (name, src) in cases {
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             Some(name),
             "gap must not hide `{name}!`: {src:?}"
         );
@@ -658,7 +660,7 @@ fn longer_ascii_and_unicode_identifiers_are_not_flagged() {
         "\u{65e5}\u{672c}env!(\"X\")",
     ] {
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             None,
             "longer identifier must not match: {src:?}"
         );
@@ -668,19 +670,10 @@ fn longer_ascii_and_unicode_identifiers_are_not_flagged() {
 /// Raw identifiers ARE the macro: `r#env!(...)` must be caught.
 #[test]
 fn raw_identifiers_still_match() {
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("r#env!(\"X\")"),
-        Some("env")
-    );
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("r#include!(\"X\")"),
-        Some("include")
-    );
+    assert_eq!(find_forbidden_macro("r#env!(\"X\")"), Some("env"));
+    assert_eq!(find_forbidden_macro("r#include!(\"X\")"), Some("include"));
     // Raw identifiers with other names stay clean.
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("r#environment!(\"X\")"),
-        None
-    );
+    assert_eq!(find_forbidden_macro("r#environment!(\"X\")"), None);
 }
 
 /// A literal between a forbidden name and `!` breaks the invocation shape
@@ -696,7 +689,7 @@ fn literal_between_name_and_bang_breaks_invocation_shape() {
         "env b'x'!",
     ] {
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             None,
             "literal must break the name–! adjacency: {src:?}"
         );
@@ -707,22 +700,16 @@ fn literal_between_name_and_bang_breaks_invocation_shape() {
 /// mis-slice (scanner never indexes off char boundaries).
 #[test]
 fn unicode_boundaries_around_invocations_are_safe() {
+    assert_eq!(find_forbidden_macro("d\u{e9}bit env!(\"X\")"), Some("env"));
     assert_eq!(
-        crate::compile::test_find_forbidden_macro("d\u{e9}bit env!(\"X\")"),
+        find_forbidden_macro("\u{65e5}\u{672c}\u{8a9e} env!(\"X\")"),
         Some("env")
     );
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("\u{65e5}\u{672c}\u{8a9e} env!(\"X\")"),
-        Some("env")
-    );
-    assert_eq!(crate::compile::test_find_forbidden_macro("caf\u{e9}"), None);
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("\u{1f600} env!(\"X\")"),
-        Some("env")
-    );
+    assert_eq!(find_forbidden_macro("caf\u{e9}"), None);
+    assert_eq!(find_forbidden_macro("\u{1f600} env!(\"X\")"), Some("env"));
     // Char literals containing quote-like ASCII inside strings stay inert.
     assert_eq!(
-        crate::compile::test_find_forbidden_macro("let s = \"'\"; env!(\"X\")"),
+        find_forbidden_macro("let s = \"'\"; env!(\"X\")"),
         Some("env")
     );
 }
@@ -761,7 +748,7 @@ fn char_literals_multibyte_and_escapes_do_not_hide_later_macros() {
             );
         }
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             Some(*name),
             "macro after char literal/lifetime must be found: {src:?}"
         );
@@ -773,7 +760,7 @@ fn char_literals_multibyte_and_escapes_do_not_hide_later_macros() {
         "let x: 'a;",
     ] {
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             None,
             "clean char/lifetime source must stay clean: {src:?}"
         );
@@ -806,7 +793,7 @@ fn valid_quote_char_literal_does_not_start_string_scanning() {
             "control fixture must contain real escape/separator bytes: {src:?}"
         );
         assert_eq!(
-            crate::compile::test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             Some("env"),
             "a valid char literal must not swallow the following code: {src:?}"
         );
@@ -814,7 +801,7 @@ fn valid_quote_char_literal_does_not_start_string_scanning() {
     // And the same source WITHOUT the macro stays clean (negative control
     // — the scanner did not merely miss the whole tail).
     assert_eq!(
-        crate::compile::test_find_forbidden_macro(r#"let c = '"'; let s = "safe"; let n = 1;"#),
+        find_forbidden_macro(r#"let c = '"'; let s = "safe"; let n = 1;"#),
         None
     );
 }
@@ -833,35 +820,20 @@ fn valid_quote_char_literal_does_not_start_string_scanning() {
 #[test]
 fn unicode_continuation_and_whitespace_token_boundaries() {
     // Combining mark extends the identifier: one token "envé", no match.
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("env\u{301}!(\"X\")"),
-        None
-    );
+    assert_eq!(find_forbidden_macro("env\u{301}!(\"X\")"), None);
     // ...but Rust whitespace between name and ! does NOT hide it.
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("env\u{2029}!(\"X\")"),
-        Some("env")
-    );
+    assert_eq!(find_forbidden_macro("env\u{2029}!(\"X\")"), Some("env"));
     // NOT Rust whitespace (though char::is_whitespace says yes): the token
     // extends and never matches — see the EXACT-set table test below.
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("env\u{a0}!(\"X\")"),
-        None
-    );
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("env\u{3000}!(\"X\")"),
-        None
-    );
+    assert_eq!(find_forbidden_macro("env\u{a0}!(\"X\")"), None);
+    assert_eq!(find_forbidden_macro("env\u{3000}!(\"X\")"), None);
     // Non-ASCII punctuation adjacent to the name ends the token; no `!`
     // follows the token, so no match (and no panic).
-    assert_eq!(
-        crate::compile::test_find_forbidden_macro("env\u{2014}!(\"X\")"),
-        None
-    );
+    assert_eq!(find_forbidden_macro("env\u{2014}!(\"X\")"), None);
     // Byte-char literals cannot hide a later macro (RAW string: the
     // scanner must see the real backslash of `b'\''`).
     assert_eq!(
-        crate::compile::test_find_forbidden_macro(r#"let c = b'\''; env!("X")"#),
+        find_forbidden_macro(r#"let c = b'\''; env!("X")"#),
         Some("env")
     );
 }
@@ -906,7 +878,7 @@ fn rv_wasm_host_5e65e165_exact_pattern_white_space_gap_table() {
     for (c, ws) in TABLE {
         let src = format!("env{c}!(\"X\")");
         assert_eq!(
-            test_find_forbidden_macro(&src),
+            find_forbidden_macro(&src),
             ws.then_some("env"),
             "U+{:04X} gap handling wrong: {src:?}",
             *c as u32
@@ -920,7 +892,7 @@ fn rv_wasm_host_5e65e165_exact_pattern_white_space_gap_table() {
         for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
             let src = format!("env{c}!{c}{open}\"X\"{c}{close}");
             assert_eq!(
-                test_find_forbidden_macro(&src),
+                find_forbidden_macro(&src),
                 Some("env"),
                 "U+{:04X} must stay a gap around `{open}{close}`: {src:?}",
                 *c as u32
@@ -958,7 +930,7 @@ fn rv_wasm_host_5e65e165_exact_pattern_white_space_gap_table() {
     ];
     for (src, expected) in COMMENT_PATH_CASES {
         assert_eq!(
-            test_find_forbidden_macro(src),
+            find_forbidden_macro(src),
             *expected,
             "comment/path form wrong: {src:?}"
         );

@@ -8,7 +8,6 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/shamir-db/shamir-db"
 
 [dependencies]
-shamir-connect = { path = "../shamir-connect", default-features = false, features = ["client", "server"] }
 shamir-transport-tcp = { path = "../shamir-transport-tcp" }
 
 # Async runtime
@@ -20,7 +19,6 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 # TLS (re-exported from shamir-transport-tcp's choice)
 rustls = "0.23"
-tokio-rustls = "0.26"
 
 # Errors
 thiserror = "2.0"

@@ -507,10 +507,6 @@ fn guest_surface(op: &BatchOp) -> GuestSurface {
         | BatchOp::GetBufferConfig(_)
         | BatchOp::AlterBufferConfig(_)
         | BatchOp::List(_)
-        | BatchOp::StartMigration(_)
-        | BatchOp::CommitMigration(_)
-        | BatchOp::RollbackMigration(_)
-        | BatchOp::MigrationStatus(_)
         | BatchOp::CreateUser(_)
         | BatchOp::DropUser(_)
         | BatchOp::GrantRole(_)
@@ -801,17 +797,6 @@ async fn guest_gateway_refuses_list_admin() {
 }
 
 #[tokio::test]
-async fn guest_gateway_refuses_migration_admin() {
-    assert_family_refused(&[
-        "StartMigration",
-        "CommitMigration",
-        "RollbackMigration",
-        "MigrationStatus",
-    ])
-    .await;
-}
-
-#[tokio::test]
 async fn guest_gateway_refuses_auth_admin() {
     assert_family_refused(&["CreateUser", "DropUser", "GrantRole", "RevokeRole"]).await;
 }
@@ -944,7 +929,7 @@ async fn guest_gateway_refuses_nested_disallowed_op_inside_container() {
 async fn guest_gateway_allowlist_exhaustively_covers_all_batch_ops() {
     let (_shamir, gateway) = seeded_facade().await;
     let all = ledger_variants::all_variants();
-    assert_eq!(all.len(), 95, "ledger must list all 95 BatchOp variants");
+    assert_eq!(all.len(), 91, "ledger must list all 91 BatchOp variants");
     let allowed = all
         .iter()
         .filter(|op| guest_surface(op) == GuestSurface::Allowed)

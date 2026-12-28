@@ -3,7 +3,7 @@ use crate::TableConfig;
 use shamir_engine_repo::journal::backend::repo_types::RepoFactory;
 use shamir_engine_repo::repo_types::BoxRepoFactory;
 #[cfg(feature = "fjall")]
-use shamir_storage::storage_cached::WriteMode;
+use shamir_storage::storage_membuffer::MemBufferConfig;
 use shamir_storage::types::Repo;
 use shamir_types::types::record_id::RecordId;
 
@@ -91,7 +91,7 @@ fn generated_names_open_in_hybrid_backend() {
 
 #[cfg(feature = "fjall")]
 #[test]
-fn generated_names_open_in_cached_backend() {
+fn generated_names_open_in_read_cached_backend() {
     let names = table_store_names("items", Some(&RecordId::new()));
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -99,7 +99,10 @@ fn generated_names_open_in_cached_backend() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let factory = BoxRepoFactory::cached(BoxRepoFactory::fjall(dir.path()), WriteMode::Sync);
+        let factory = BoxRepoFactory::read_cached(
+            BoxRepoFactory::fjall(dir.path()),
+            MemBufferConfig::default(),
+        );
         let repo = factory.create().await.unwrap();
         for name in [names.data, names.info, names.history] {
             repo.store_get(name).await.unwrap();

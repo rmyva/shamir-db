@@ -639,23 +639,12 @@ pub(crate) fn create_user_only_req(db_name: &str, new_user: &str) -> DbRequest {
     }
 }
 
-/// Build a request with a single `GetBufferConfig` op — one of the 8 ops
+/// Build a request with a single `GetBufferConfig` op — one of the 7 ops
 /// the REJECTED `is_write()`-based relaxation would have silently
 /// exempted; must remain superuser-only under the explicit allowlist.
 pub(crate) fn get_buffer_config_only_req(db_name: &str, table: &str) -> DbRequest {
     let mut b = shamir_query_builder::batch::Batch::new();
     b.get_buffer_config("gb", shamir_query_builder::ddl::get_buffer_config(table));
-    DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
-        db: db_name.into(),
-        batch: b.build(),
-    }
-}
-
-/// Build a request with a single `MigrationStatus` op.
-pub(crate) fn migration_status_only_req(db_name: &str) -> DbRequest {
-    let mut b = shamir_query_builder::batch::Batch::new();
-    b.migration_status("ms", shamir_query_builder::ddl::migration_status("m1"));
     DbRequest::Execute {
         query_version: CURRENT_QUERY_LANG_VERSION,
         db: db_name.into(),

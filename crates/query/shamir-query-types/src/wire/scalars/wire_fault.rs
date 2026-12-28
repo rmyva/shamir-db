@@ -33,7 +33,6 @@ pub enum WireFaultCode {
     WalRetentionExceeded = 19,
     CommitAdmissionRefused = 20,
     Cancelled = 21,
-    MigrationFrozen = 22,
     CallInTxNotSupported = 23,
     UnboundParam = 24,
     TxExpired = 25,
@@ -62,9 +61,6 @@ pub enum WireFaultCode {
     OnlineExportScopeUnavailable = 48,
     BackupAlreadyRunning = 49,
     BackupUnavailable = 50,
-    MigrationRestartRequired = 51,
-    MigrationStateChanged = 52,
-    MigrationResidualLag = 53,
     ReplicationDestinationBound = 54,
     ReplicationDestinationQuarantined = 55,
     PendingCreationBarrier = 56,
@@ -124,11 +120,12 @@ pub enum WireFaultCode {
     TransactionAborted = 110,
     TxRollbackOnly = 111,
     AsOfBelowHistoryFloor = 112,
+    TableRenameInProgress = 113,
 }
 
 impl WireFaultCode {
     /// Highest registered number.
-    pub const MAX_NUMBER: u64 = 112;
+    pub const MAX_NUMBER: u64 = 113;
 
     /// Whether member 4 (`op_trace`) may name the refused operation: the
     /// ambiguous output, and the operation whose repository has no scope.
@@ -171,7 +168,6 @@ impl WireFaultCode {
             19 => Some(Self::WalRetentionExceeded),
             20 => Some(Self::CommitAdmissionRefused),
             21 => Some(Self::Cancelled),
-            22 => Some(Self::MigrationFrozen),
             23 => Some(Self::CallInTxNotSupported),
             24 => Some(Self::UnboundParam),
             25 => Some(Self::TxExpired),
@@ -200,9 +196,6 @@ impl WireFaultCode {
             48 => Some(Self::OnlineExportScopeUnavailable),
             49 => Some(Self::BackupAlreadyRunning),
             50 => Some(Self::BackupUnavailable),
-            51 => Some(Self::MigrationRestartRequired),
-            52 => Some(Self::MigrationStateChanged),
-            53 => Some(Self::MigrationResidualLag),
             54 => Some(Self::ReplicationDestinationBound),
             55 => Some(Self::ReplicationDestinationQuarantined),
             56 => Some(Self::PendingCreationBarrier),
@@ -262,6 +255,7 @@ impl WireFaultCode {
             110 => Some(Self::TransactionAborted),
             111 => Some(Self::TxRollbackOnly),
             112 => Some(Self::AsOfBelowHistoryFloor),
+            113 => Some(Self::TableRenameInProgress),
             _ => None,
         }
     }
@@ -291,7 +285,6 @@ impl WireFaultCode {
             Self::WalRetentionExceeded => "wal_retention_exceeded",
             Self::CommitAdmissionRefused => "commit_admission_refused",
             Self::Cancelled => "cancelled",
-            Self::MigrationFrozen => "table_migrating",
             Self::CallInTxNotSupported => "call_in_tx_not_supported",
             Self::UnboundParam => "unbound_param",
             Self::TxExpired => "tx_expired",
@@ -320,9 +313,6 @@ impl WireFaultCode {
             Self::OnlineExportScopeUnavailable => "online_export_scope_unavailable",
             Self::BackupAlreadyRunning => "backup_already_running",
             Self::BackupUnavailable => "backup_unavailable",
-            Self::MigrationRestartRequired => "migration_restart_required",
-            Self::MigrationStateChanged => "migration_state_changed",
-            Self::MigrationResidualLag => "migration_residual_lag",
             Self::ReplicationDestinationBound => "replication_destination_bound",
             Self::ReplicationDestinationQuarantined => "replication_destination_quarantined",
             Self::PendingCreationBarrier => "pending_creation_barrier",
@@ -382,6 +372,7 @@ impl WireFaultCode {
             Self::TransactionAborted => "transaction_aborted",
             Self::TxRollbackOnly => "tx_rollback_only",
             Self::AsOfBelowHistoryFloor => "as_of_below_history_floor",
+            Self::TableRenameInProgress => "table_rename_in_progress",
         }
     }
 }

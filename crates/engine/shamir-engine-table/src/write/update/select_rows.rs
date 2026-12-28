@@ -66,6 +66,14 @@ impl TableManager {
         // Refused before anything is staged, and before the rest is read.
         let mut budget = RowBudget::of(tx);
         let mut rows: Vec<(RecordId, Bytes)> = Vec::new();
+        // #2596 statement seam (test-util only): the scan parks ONCE, at the
+        // top of the first chunk and BEFORE that chunk's existing
+        // `check_running` — a test holding the rendezvous there expires the tx
+        // budget while the statement is parked, and the already-present
+        // deadline check then refuses before a single row is staged. No
+        // extra check is added; the seam is a no-op when unarmed.
+        #[cfg(any(test, feature = "test-util"))]
+        let mut statement_seam_armed = true;
         let viewed = |count: usize| {
             if let Some(meter) = ctx.row_byte_meter {
                 meter.viewed(count as u64);
@@ -77,6 +85,13 @@ impl TableManager {
             // The whole filter, not only what the index leaves open. An index
             // entry without a row is skipped.
             for chunk in ids.chunks(SCAN_BATCH) {
+                #[cfg(any(test, feature = "test-util"))]
+                {
+                    if statement_seam_armed {
+                        crate::support::test_seams::statement_pause::pause_here().await;
+                        statement_seam_armed = false;
+                    }
+                }
                 ctx.check_running()?;
                 let records = self.get_many(chunk).await?;
                 viewed(chunk.len());
@@ -99,6 +114,13 @@ impl TableManager {
             let stream = self.list_stream(SCAN_BATCH);
             futures::pin_mut!(stream);
             while let Some(batch) = stream.next().await {
+                #[cfg(any(test, feature = "test-util"))]
+                {
+                    if statement_seam_armed {
+                        crate::support::test_seams::statement_pause::pause_here().await;
+                        statement_seam_armed = false;
+                    }
+                }
                 ctx.check_running()?;
                 let batch = batch?;
                 viewed(batch.len());

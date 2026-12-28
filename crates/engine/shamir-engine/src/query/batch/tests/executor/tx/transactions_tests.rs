@@ -338,7 +338,10 @@ fn plan_abort_reason_keeps_every_stable_classification() {
         ("version_conflict", TransactionAbortReason::VersionConflict),
         ("tx_conflict", TransactionAbortReason::TxConflict),
         ("cancelled", TransactionAbortReason::Cancelled),
-        ("table_migrating", TransactionAbortReason::MigrationFrozen),
+        (
+            "table_rename_in_progress",
+            TransactionAbortReason::RenameFrozen,
+        ),
         ("tx_expired", TransactionAbortReason::TxExpired),
         (
             "as_of_future_version",
@@ -446,18 +449,6 @@ fn plan_abort_reason_keeps_every_stable_classification() {
         (
             "backup_unavailable",
             TransactionAbortReason::BackupUnavailable,
-        ),
-        (
-            "migration_restart_required",
-            TransactionAbortReason::MigrationRestartRequired,
-        ),
-        (
-            "migration_state_changed",
-            TransactionAbortReason::MigrationStateChanged,
-        ),
-        (
-            "migration_residual_lag",
-            TransactionAbortReason::MigrationResidualLag,
         ),
         (
             "replication_destination_bound",

@@ -64,6 +64,11 @@ function isDetachable(handler: SubscriptionHandler): handler is Exclude<Subscrip
   return typeof handler !== 'function';
 }
 
+/**
+ * @internal Used by the Node binding via the client's `subscriptions` getter;
+ * not part of the public API. The export itself stays (the Node binding
+ * reaches it); new code should use the client surface instead.
+ */
 export class SubscriptionRouter {
   /** Maps sub_id to registered handler. */
   private handlers = new Map<SubId, SubscriptionHandler>();

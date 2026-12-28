@@ -38,7 +38,7 @@ A Cargo workspace layered from the foundation upward; crates live in
 
 | Group | Contents |
 |---|---|
-| `foundation` | types, collections, tunables, NUMA, private directories, process trees, metrics |
+| `foundation` | types, collections, tunables, private directories, process trees, metrics |
 | `storage` | store traits and backends, WAL, MVCC transactions |
 | `query` | wire DTOs, query builder and macros, function library, wire derive |
 | `index` | index model, index backends, vector backends |

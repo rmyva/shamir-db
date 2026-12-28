@@ -16,6 +16,16 @@ fn pin_hex(pin: &[u8; 32]) -> String {
     })
 }
 
+/// The server's announced query-version slot rendered for the message:
+/// the `[min,max]` range, or the fact that none was announced. Takes the
+/// `&Option<u8>` bindings the `#[error(...)]` match arms hold.
+fn server_slot(min: &Option<u8>, max: &Option<u8>) -> String {
+    match (min, max) {
+        (Some(min), Some(max)) => format!("[{min},{max}]"),
+        _ => "no query-version range".to_owned(),
+    }
+}
+
 /// All errors surfaced by the SDK.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -128,6 +138,26 @@ pub enum ClientError {
     UnknownServer {
         /// `SHA256(server_pub_key)` the server presented.
         presented_pin: [u8; 32],
+    },
+
+    /// The server's announced query-language range and the range this client
+    /// supports do not overlap — or the server announced no range at all.
+    /// Raised during the handshake, before any request was sent.
+    #[error(
+        "query protocol versions incompatible: client supports [{client_min},{client_max}], server announced {}",
+        server_slot(.server_min, .server_max)
+    )]
+    QueryVersionIncompatible {
+        /// Lowest query-language version this client supports.
+        client_min: u8,
+        /// Highest query-language version this client supports.
+        client_max: u8,
+        /// Lowest version the server announced (`None` when it announced
+        /// no range).
+        server_min: Option<u8>,
+        /// Highest version the server announced (`None` when it announced
+        /// no range).
+        server_max: Option<u8>,
     },
 
     /// The new password does not meet the password policy; nothing was sent.

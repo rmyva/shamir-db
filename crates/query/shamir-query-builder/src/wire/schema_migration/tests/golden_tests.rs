@@ -62,7 +62,7 @@ fn canonical_operations() -> Vec<shamir_query_types::batch::BatchOp> {
             .unwrap(),
         ddl::rename_index("t", "ix", "iy").build(),
         ddl::create_function("f")
-            .source("fn f() {}")
+            .source("shamir", "fn f() {}")
             .build()
             .unwrap(),
         ddl::drop_function("f")
@@ -71,10 +71,13 @@ fn canonical_operations() -> Vec<shamir_query_types::batch::BatchOp> {
             .build()
             .unwrap(),
         ddl::rename_function("f", "g"),
-        ddl::check_function().source("fn f() {}").build().unwrap(),
+        ddl::check_function()
+            .source("shamir", "fn f() {}")
+            .build()
+            .unwrap(),
         ddl::alter_function("f", "never"),
         ddl::create_validator("v")
-            .source("fn validate() {}")
+            .source("shamir", "fn validate() {}")
             .build()
             .unwrap(),
         ddl::drop_validator("v")
@@ -123,7 +126,7 @@ fn all_operations() -> Vec<shamir_query_types::batch::BatchOp> {
             .build(scope().as_ref())
             .unwrap(),
         ddl::create_function("f")
-            .source("fn f() {}")
+            .source("shamir", "fn f() {}")
             .build()
             .unwrap(),
         ddl::drop_function("f")
@@ -132,10 +135,13 @@ fn all_operations() -> Vec<shamir_query_types::batch::BatchOp> {
             .build()
             .unwrap(),
         ddl::rename_function("f", "g"),
-        ddl::check_function().source("fn f() {}").build().unwrap(),
+        ddl::check_function()
+            .source("shamir", "fn f() {}")
+            .build()
+            .unwrap(),
         ddl::alter_function("f", "never"),
         ddl::create_validator("v")
-            .source("fn validate() {}")
+            .source("shamir", "fn validate() {}")
             .build()
             .unwrap(),
         ddl::drop_validator("v")

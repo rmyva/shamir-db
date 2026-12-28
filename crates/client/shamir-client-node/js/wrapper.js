@@ -106,7 +106,6 @@ const FAULT_CODE_NAMES = {
   19: 'wal_retention_exceeded',
   20: 'commit_admission_refused',
   21: 'cancelled',
-  22: 'table_migrating',
   23: 'call_in_tx_not_supported',
   24: 'unbound_param',
   25: 'tx_expired',
@@ -135,9 +134,6 @@ const FAULT_CODE_NAMES = {
   48: 'online_export_scope_unavailable',
   49: 'backup_already_running',
   50: 'backup_unavailable',
-  51: 'migration_restart_required',
-  52: 'migration_state_changed',
-  53: 'migration_residual_lag',
   54: 'replication_destination_bound',
   55: 'replication_destination_quarantined',
   56: 'pending_creation_barrier',
@@ -197,6 +193,7 @@ const FAULT_CODE_NAMES = {
   110: 'transaction_aborted',
   111: 'tx_rollback_only',
   112: 'as_of_below_history_floor',
+  113: 'table_rename_in_progress',
 };
 
 /** Local prose for the typed fault's optional numeric members. */
@@ -244,7 +241,7 @@ const RETRYABLE_ERROR_CODES = new Set([
   'wal_retention_exceeded',
   'server_busy',
   'online_export_scope_unavailable',
-  'migration_residual_lag',
+  'table_rename_in_progress',
   'index_drain_in_progress',
   'schema_migration_in_progress',
   'schema_migration_follower_read_only',
@@ -579,6 +576,11 @@ class RestSession {
   /** Absolute expiry of this REST session (unix nanoseconds). */
   get expiresAtNs() {
     return this.#native.expiresAtNs();
+  }
+
+  /** The query-language major negotiated from the REST grant's range. */
+  get queryVersion() {
+    return this.#native.queryVersion();
   }
 
   async ping() {

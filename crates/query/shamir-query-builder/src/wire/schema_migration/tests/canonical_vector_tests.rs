@@ -24,6 +24,18 @@ fn fixture_cases() -> Vec<serde_json::Value> {
     value["cases"].as_array().unwrap().clone()
 }
 
+/// The vector file names no language: its pinned bytes are those of an
+/// operation without `lang`, which the builders no longer produce.
+fn without_lang(mut operation: BatchOp) -> BatchOp {
+    match &mut operation {
+        BatchOp::CreateFunction(op) => op.lang = None,
+        BatchOp::CheckFunction(op) => op.check_function.lang = None,
+        BatchOp::CreateValidator(op) => op.lang = None,
+        other => panic!("no source language in {other:?}"),
+    }
+    operation
+}
+
 fn string_field(case: &serde_json::Value, key: &str) -> String {
     case[key].as_str().unwrap().to_owned()
 }
@@ -572,22 +584,31 @@ fn all_nineteen_kinds(case: &serde_json::Value) -> SchemaMigrationBody {
         ddl::remove_schema_rule("t", ["a"])
             .build(scope().as_ref())
             .unwrap(),
-        ddl::create_function("f")
-            .source("fn f() {}")
-            .build()
-            .unwrap(),
+        without_lang(
+            ddl::create_function("f")
+                .source("shamir", "fn f() {}")
+                .build()
+                .unwrap(),
+        ),
         ddl::drop_function("f")
             .hmac("tag")
             .if_exists()
             .build()
             .unwrap(),
         ddl::rename_function("f", "g"),
-        ddl::check_function().source("fn f() {}").build().unwrap(),
+        without_lang(
+            ddl::check_function()
+                .source("shamir", "fn f() {}")
+                .build()
+                .unwrap(),
+        ),
         ddl::alter_function("f", "never"),
-        ddl::create_validator("v")
-            .source("fn validate() {}")
-            .build()
-            .unwrap(),
+        without_lang(
+            ddl::create_validator("v")
+                .source("shamir", "fn validate() {}")
+                .build()
+                .unwrap(),
+        ),
         ddl::drop_validator("v")
             .hmac("tag")
             .if_exists()
@@ -615,14 +636,18 @@ fn dependency_ordering(case: &serde_json::Value) -> SchemaMigrationBody {
         },
     ];
     let operations = vec![
-        ddl::create_function("zeta_fn")
-            .source("fn zeta_fn() {}")
-            .build()
-            .unwrap(),
-        ddl::create_validator("alpha_v")
-            .source("fn alpha_v() {}")
-            .build()
-            .unwrap(),
+        without_lang(
+            ddl::create_function("zeta_fn")
+                .source("shamir", "fn zeta_fn() {}")
+                .build()
+                .unwrap(),
+        ),
+        without_lang(
+            ddl::create_validator("alpha_v")
+                .source("shamir", "fn alpha_v() {}")
+                .build()
+                .unwrap(),
+        ),
     ];
     build_single(case, dependencies, operations)
 }
@@ -637,14 +662,16 @@ fn optional_fields(case: &serde_json::Value) -> SchemaMigrationBody {
                 min_count: Some(10),
             })
             .build(),
-        ddl::create_function("opts_f")
-            .source("fn opts_f() {}")
-            .replace()
-            .visibility("public")
-            .optimize("now")
-            .hmac("tag")
-            .build()
-            .unwrap(),
+        without_lang(
+            ddl::create_function("opts_f")
+                .source("shamir", "fn opts_f() {}")
+                .replace()
+                .visibility("public")
+                .optimize("now")
+                .hmac("tag")
+                .build()
+                .unwrap(),
+        ),
         ddl::set_table_schema("opts_t").expected_version(7).build(),
         ddl::bind_validator("opts_v", "opts_t")
             .db("db")

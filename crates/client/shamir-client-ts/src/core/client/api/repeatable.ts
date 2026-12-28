@@ -21,7 +21,7 @@ const REQUESTS: ReadonlySet<string> = new Set([
 const OPS: ReadonlySet<string> = new Set([
   'from', 'list', 'access_tree', 'describe_function', 'export_function', 'check_function',
   'describe_table', 'describe_repo', 'get_table_schema', 'get_buffer_config', 'list_validators',
-  'migration_status', 'changes_since', 'list_activity', 'list_shape_stats', 'backup_status',
+  'changes_since', 'list_activity', 'list_shape_stats', 'backup_status',
   'export_status', 'list_publications', 'list_subscriptions', 'replication_status', 'list_journal_holds',
   'interner_dump', 'interner_touch', 'cancel_request', 'cancel_tx', 'cancel_cursor_admin',
 ]);
@@ -68,7 +68,7 @@ const AFTER_OPS: ReadonlySet<string> = new Set([
 ]);
 
 const REPEATING_ACTIONS: ReadonlySet<FaultClientAction> = new Set<FaultClientAction>([
-  'retry_with_backoff', 'retry_after_catch_up', 'refresh_or_backoff',
+  'retry_with_backoff', 'refresh_or_backoff',
 ]);
 
 function entriesOf(batch: unknown): Rec[] {

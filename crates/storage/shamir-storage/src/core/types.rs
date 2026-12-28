@@ -233,7 +233,7 @@ pub trait Store: Send + Sync {
     /// Default impl = `self.flush().await`: for backends where `flush()` IS
     /// the drain (in-memory no-op, backends that fsync per write), the two
     /// are equivalent, so non-participating backends keep today's behaviour
-    /// unchanged. Buffered wrappers (MemBuffer, Cached) and Fjall override.
+    /// unchanged. Buffered wrappers (MemBufferStore) and Fjall override.
     async fn flush_drain(&self) -> DbResult<()> {
         self.flush().await
     }
@@ -241,7 +241,7 @@ pub trait Store: Send + Sync {
     /// Apply a hot-reload of MemBuffer config. Default no-op
     /// (raw backends don't have a buffer layer). `MemBufferStore`
     /// overrides this to update its atomic config fields; wrappers
-    /// like `CachedStore` should override to propagate to inner.
+    /// like `MemBufferStore` should override to propagate to inner.
     ///
     /// Lives on the `Store` trait so the engine can call it on
     /// `Arc<dyn Store>` without downcasting — most backends ignore
@@ -260,7 +260,7 @@ pub trait Store: Send + Sync {
     }
 
     /// Return the unwrapped underlying backend, bypassing any wrapper
-    /// layers (MemBuffer, Cached).
+    /// layers (MemBufferStore, ReadCacheStore).
     ///
     /// Default: `None` — this Store is already raw. Wrappers override
     /// and return `Some(inner.clone())`.
@@ -423,7 +423,7 @@ pub trait Store: Send + Sync {
     /// Whether this backend supports a repository-wide atomic batch
     /// ([`Repo::begin_atomic_batch`]) writing through the RAW backend by
     /// store name — such a batch bypasses any wrapper cache, so wrapper
-    /// backends (`CachedStore`, `MemBufferStore`, `MirroredStore`) keep the
+    /// backends (`MemBufferStore`, `MirroredStore`) keep the
     /// default `false` = unsupported and persistent-follower activation can
     /// reject such stacks. Raw fjall / in-memory backends report `true`.
     fn supports_atomic_batch(&self) -> bool {
@@ -465,7 +465,7 @@ pub trait Store: Send + Sync {
     /// lexicographic byte order, and each batch resumes strictly past
     /// the previous batch's last key (`Bound::Excluded`) — every
     /// implementor MUST uphold this (see `storage_in_memory.rs`,
-    /// `storage_fjall.rs`, `storage_cached.rs`, `storage_membuffer.rs`
+    /// `storage_fjall.rs`, `storage_membuffer.rs`
     /// for the reference pattern). Callers rely on this for
     /// correctness, not just performance — e.g.
     /// `IndexManager::lookup_by_index`'s posting-list cache

@@ -66,7 +66,6 @@ mod numeric {
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorUserDirectoryEntry {
         pub name: String,
         pub principal64: u64,
@@ -80,14 +79,12 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorFunctionDirectoryEntry {
         pub name: String,
         pub kind: String,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorValidatorDirectoryEntry {
         pub id: String,
         pub name: String,
@@ -96,14 +93,12 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorListValidators {
         pub validators: Vec<super::ValidatorBindingRow>,
         pub table: String,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorValidatorBindingRow {
         pub validator_id: String,
         pub priority: u16,
@@ -184,6 +179,10 @@ impl<'de> Visitor<'de> for ListDirectoryVisitor {
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut tag: Option<u8> = None;
         let mut payload: Option<ListDirectoryPayload> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if tag.is_none() => tag = Some(map.next_value::<StrictU8>()?.0),
@@ -198,6 +197,12 @@ impl<'de> Visitor<'de> for ListDirectoryVisitor {
                         7 => ListDirectoryPayload::FunctionFolders(map.next_value()?),
                         _ => return Err(de::Error::custom("unknown list directory target")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1}; the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(de::Error::custom(

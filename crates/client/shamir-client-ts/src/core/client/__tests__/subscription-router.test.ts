@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { SubscriptionRouter } from '../subscription-router.js';
 import { SubscriptionHandle } from '../subscription-handle.js';
 import type { PushEnvelope, SubId } from '../../types/stream/subscribe.js';
@@ -300,5 +301,59 @@ describe('SubscriptionRouter, late events and the early budget', () => {
     router.route({ push: 'event', sub: 3, seq: 1, data: new Uint8Array(1) });
     expect(sizeOf(router)).toBe(2);
     expect(router.earlyDropped).toBe(1);
+  });
+});
+
+const SRC = new URL('../../../', import.meta.url);
+
+const readSrc = (rel: string): string => readFileSync(new URL(rel, SRC), 'utf8');
+
+/**
+ * Audit 5 item 36.5: the five surface names the Node binding reaches stay
+ * exported but are documented `@internal`. This drift-guard pins both
+ * halves: the export must exist, and every public declaration of the five
+ * names must carry the `@internal` TSDoc tag.
+ */
+describe('internal-marked surface', () => {
+  it('SubscriptionRouter stays exported and is @internal on the class', () => {
+    expect(SubscriptionRouter).toBeTypeOf('function');
+    expect(readSrc('index.ts')).toContain(
+      "export { SubscriptionRouter } from './core/client/subscription-router.js';",
+    );
+    const source = readSrc('core/client/subscription-router.ts');
+    const at = source.indexOf('export class SubscriptionRouter');
+    expect(at, 'class declaration found').toBeGreaterThan(-1);
+    const docStart = source.lastIndexOf('/**', at);
+    expect(docStart).toBeGreaterThan(-1);
+    expect(source.slice(docStart, at), 'doc directly above the class').toContain(
+      '@internal',
+    );
+    expect(source.slice(0, docStart), 'file doc carries no @internal').not.toContain(
+      '@internal',
+    );
+  });
+
+  it('ShamirClient.executeWithTouch / probeCursorOp / pushNamer / hmacTagHex are @internal', () => {
+    const source = readSrc('core/client/client.ts');
+    for (const [name, signature] of [
+      ['executeWithTouch', 'executeWithTouch(db: string'],
+      ['probeCursorOp', 'async probeCursorOp('],
+      ['pushNamer', 'pushNamer(db: string, op: object)'],
+      ['hmacTagHex', 'hmacTagHex(canonical: Uint8Array): string'],
+    ] as const) {
+      const at = source.indexOf(signature);
+      expect(at, `${name} declaration found`).toBeGreaterThan(-1);
+      const docStart = source.lastIndexOf('/**', at);
+      expect(source.slice(docStart, at), `${name} doc`).toContain('@internal');
+    }
+  });
+
+  it('the inner pushNamer relays are @internal too', () => {
+    expect(readSrc('core/client/api/channel.ts')).toMatch(
+      /@internal[^*]*See `NumericSession\.pushNamer`/,
+    );
+    expect(readSrc('core/support/dictionary/numeric/session.ts')).toMatch(
+      /@internal[\s\S]*?\*\/\s*\n\s*pushNamer\(/,
+    );
   });
 });

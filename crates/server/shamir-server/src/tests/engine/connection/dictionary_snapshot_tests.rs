@@ -302,6 +302,7 @@ fn budgeted_dictionaries_fit_the_largest_grant_envelope() {
             connection_nonce: ConnectionNonce::from_bytes([8; 32]),
             expires_at_ns: u64::MAX,
             server_query_version: u8::MAX,
+            server_min_query_version: Some(u8::MAX),
             dictionaries: Vec::new(),
         },
     };

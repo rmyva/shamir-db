@@ -186,11 +186,11 @@ async fn in_doubt_fences_name_token_ddl_and_retry_converges() {
     ));
     assert!(matches!(
         repo.table_by_token(source_id).await.unwrap().unwrap().insert(&InnerValue::Str("stale".into())).await,
-        Err(crate::DbError::MigrationFrozen { table }) if table == "a"
+        Err(crate::DbError::RenameFrozen { table }) if table == "a"
     ));
     assert!(matches!(
         source.create_index("stale-index", &["name"]).await,
-        Err(crate::DbError::MigrationFrozen { table }) if table == "a"
+        Err(crate::DbError::RenameFrozen { table }) if table == "a"
     ));
     let mut expected_catalogue_id = None;
     for name in ["a", "b"] {
@@ -247,7 +247,7 @@ async fn recovery_durability_failure_retains_fence_until_retry() {
         }
         assert!(matches!(
             source.create_index("stale-index", &["name"]).await,
-            Err(crate::DbError::MigrationFrozen { table }) if table == "a"
+            Err(crate::DbError::RenameFrozen { table }) if table == "a"
         ));
 
         db.rename_table_as("recovery-durability", "main", "a", "b", Actor::System)

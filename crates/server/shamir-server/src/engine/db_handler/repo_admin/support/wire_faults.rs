@@ -75,7 +75,6 @@ pub(crate) fn decided_fault_code(code: &str) -> Option<WireFaultCode> {
         | "tx_cross_repo_not_supported"
         | "cursor_with_version_not_supported"
         | "unsupported_field"
-        | "experimental_feature_disabled"
         | "online_export_unsupported"
         | "nested_path_transform_not_supported"
         | "self_referential_cascade_not_supported" => WireFaultCode::UnsupportedOperation,
@@ -87,8 +86,6 @@ pub(crate) fn decided_fault_code(code: &str) -> Option<WireFaultCode> {
         | "cascade_drop_failed"
         | "seed_upstream_unavailable"
         | "seed_storage_failure"
-        | "migration_start_error"
-        | "migration_cutover_error"
         | "subscription_catalogue_invalid"
         | "cursor_error"
         | "tx_error"
@@ -106,8 +103,8 @@ pub(crate) fn decided_fault_code(code: &str) -> Option<WireFaultCode> {
         "wal_retention_exceeded" => WireFaultCode::WalRetentionExceeded,
         "commit_admission_refused" => WireFaultCode::CommitAdmissionRefused,
         "cancelled" => WireFaultCode::Cancelled,
-        // The table freeze only; schema migrations have their own codes.
-        "table_migrating" => WireFaultCode::MigrationFrozen,
+        // The table rename freeze only; schema migrations have their own codes.
+        "table_rename_in_progress" => WireFaultCode::TableRenameInProgress,
         "schema_migration_in_progress" => WireFaultCode::SchemaMigrationInProgress,
         "schema_migration_in_doubt" => WireFaultCode::SchemaMigrationInDoubt,
         "schema_migration_checksum_mismatch" => WireFaultCode::SchemaMigrationChecksumMismatch,
@@ -186,9 +183,6 @@ pub(crate) fn decided_fault_code(code: &str) -> Option<WireFaultCode> {
         "online_export_scope_unavailable" => WireFaultCode::OnlineExportScopeUnavailable,
         "backup_already_running" => WireFaultCode::BackupAlreadyRunning,
         "backup_unavailable" => WireFaultCode::BackupUnavailable,
-        "migration_restart_required" => WireFaultCode::MigrationRestartRequired,
-        "migration_state_changed" => WireFaultCode::MigrationStateChanged,
-        "migration_residual_lag" => WireFaultCode::MigrationResidualLag,
         "replication_destination_bound" => WireFaultCode::ReplicationDestinationBound,
         "replication_destination_quarantined" => WireFaultCode::ReplicationDestinationQuarantined,
         "pending_creation_barrier" => WireFaultCode::PendingCreationBarrier,
@@ -242,7 +236,7 @@ pub fn db_fault_label(fault: &WireFault) -> String {
         WireFaultCode::WalRetentionExceeded => "wal_retention_exceeded".to_string(),
         WireFaultCode::CommitAdmissionRefused => "commit_admission_refused".to_string(),
         WireFaultCode::Cancelled => "cancelled".to_string(),
-        WireFaultCode::MigrationFrozen => "table_migrating".to_string(),
+        WireFaultCode::TableRenameInProgress => "table_rename_in_progress".to_string(),
         WireFaultCode::CallInTxNotSupported => "call_in_tx_not_supported".to_string(),
         WireFaultCode::UnboundParam => "unbound_param".to_string(),
         WireFaultCode::TxExpired => "tx_expired".to_string(),
@@ -276,9 +270,6 @@ pub fn db_fault_label(fault: &WireFault) -> String {
         }
         WireFaultCode::BackupAlreadyRunning => "backup_already_running".to_string(),
         WireFaultCode::BackupUnavailable => "backup_unavailable".to_string(),
-        WireFaultCode::MigrationRestartRequired => "migration_restart_required".to_string(),
-        WireFaultCode::MigrationStateChanged => "migration_state_changed".to_string(),
-        WireFaultCode::MigrationResidualLag => "migration_residual_lag".to_string(),
         WireFaultCode::ReplicationDestinationBound => "replication_destination_bound".to_string(),
         WireFaultCode::ReplicationDestinationQuarantined => {
             "replication_destination_quarantined".to_string()

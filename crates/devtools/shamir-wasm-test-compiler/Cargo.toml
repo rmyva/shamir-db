@@ -1,0 +1,20 @@
+[package]
+name = "shamir-wasm-test-compiler"
+version = "0.1.0-alpha.1"
+publish = false
+edition = "2021"
+description = "Test-only Rust-fixture-to-WASM compiler extracted from shamir-wasm-host; no production crate may depend on it."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# Bounded process-tree teardown for the guest `cargo build` child.
+shamir-proc-tree = { path = "../shamir-proc-tree" }
+log = "0.4"
+tempfile = "3.10.1"
+thiserror = "2.0"
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

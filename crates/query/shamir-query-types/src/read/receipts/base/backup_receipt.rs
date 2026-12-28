@@ -125,14 +125,12 @@ mod numeric {
     };
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorStartBackup {
         pub backup_id: String,
         pub destination: String,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorStatusBackup {
         pub backup_id: String,
         pub destination: String,
@@ -165,13 +163,11 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorCancelBackup {
         pub cancelled: bool,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBackupProgress {
         pub stage: String,
         #[serde(
@@ -191,7 +187,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBackupRepoProgress {
         pub repo: String,
         pub bytes_hashed: u64,
@@ -199,7 +194,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBackupSchedule {
         pub enabled: bool,
         pub interval_seconds: u64,
@@ -227,7 +221,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBackupScheduleLastRun {
         pub started_at_unix_ns: String,
         pub result: String,
@@ -241,7 +234,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorBackupScheduleRuns {
         pub scheduled_started: u64,
         pub scheduled_skipped_busy: u64,
@@ -380,6 +372,10 @@ impl<'de> Visitor<'de> for BackupReceiptVisitor {
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut op_kind: Option<u8> = None;
         let mut payload: Option<BackupReceiptPayload> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if op_kind.is_none() => op_kind = Some(map.next_value::<StrictU8>()?.0),
@@ -393,6 +389,13 @@ impl<'de> Visitor<'de> for BackupReceiptVisitor {
                         2 => BackupReceiptPayload::Cancel(map.next_value()?),
                         _ => return Err(de::Error::custom("unknown backup receipt op-kind")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Member ids are only 0 and 1; the op-kind VALUES 0, 1
+                    // and 2 live inside member 0. The compatibility contract
+                    // skips an unknown member's value while still refusing a
+                    // repeated id.
+                    let _: serde::de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(de::Error::custom(

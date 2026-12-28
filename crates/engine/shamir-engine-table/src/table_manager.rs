@@ -53,9 +53,8 @@ mod write_domain_rename_admitted;
 // `table_manager/<name>/mod.rs` — and were dropped.)
 pub(crate) mod accessors;
 mod barriers;
-pub use barriers::MigrationFreezeError;
+pub use barriers::RenameFreezeError;
 pub mod diagnostics;
-pub mod migration;
 pub(crate) mod operations;
 pub(crate) mod transactions;
 

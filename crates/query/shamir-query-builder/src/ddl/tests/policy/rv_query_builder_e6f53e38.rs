@@ -40,15 +40,6 @@ fn rv_query_builder_e6f53e38_no_tag_rejected_for_all_required_policy_builders() 
             "remove_group_member",
         ),
         (
-            ddl::start_migration("events", "archive", "fjall").build(),
-            "start_migration",
-        ),
-        (ddl::commit_migration("mig-1").build(), "commit_migration"),
-        (
-            ddl::rollback_migration("mig-1").build(),
-            "rollback_migration",
-        ),
-        (
             ddl::set_retention("users", Retention::default()).build(),
             "set_retention",
         ),

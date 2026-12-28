@@ -105,7 +105,7 @@ fn ddl_create_function_matches_op() {
             b.create_function(
                 "fn",
                 ddl::create_function("my_fn")
-                    .source("fn main(){}")
+                    .source("shamir", "fn main(){}")
                     .build()
                     .unwrap(),
             );
@@ -114,7 +114,7 @@ fn ddl_create_function_matches_op() {
             b.op(
                 "fn",
                 ddl::create_function("my_fn")
-                    .source("fn main(){}")
+                    .source("shamir", "fn main(){}")
                     .build()
                     .unwrap(),
             );
@@ -283,35 +283,7 @@ fn ddl_add_group_member_matches_op() {
 }
 
 // ============================================================================
-// 8. start_migration
-// ============================================================================
-
-#[test]
-fn ddl_start_migration_matches_op() {
-    assert_same_wire(
-        |b| {
-            b.start_migration(
-                "mig",
-                ddl::start_migration("events", "archive", "fjall")
-                    .hmac("d00d")
-                    .build()
-                    .unwrap(),
-            );
-        },
-        |b| {
-            b.op(
-                "mig",
-                ddl::start_migration("events", "archive", "fjall")
-                    .hmac("d00d")
-                    .build()
-                    .unwrap(),
-            );
-        },
-    );
-}
-
-// ============================================================================
-// 9. access_tree
+// 8. access_tree
 // ============================================================================
 
 #[test]
@@ -327,7 +299,7 @@ fn ddl_access_tree_matches_op() {
 }
 
 // ============================================================================
-// 10. list_databases
+// 9. list_databases
 // ============================================================================
 
 #[test]

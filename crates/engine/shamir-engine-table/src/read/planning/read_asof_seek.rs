@@ -153,6 +153,17 @@ async fn fire_seek_loop_pre_iter_test_hook() {
     }
 }
 
+/// #2610: cfg(test)-only wrapper so `read_temporal.rs`'s pinned AsOf
+/// AGGREGATE scan path can park on the same seam without widening the
+/// private hook's visibility to production callers. The pause must land
+/// AFTER `pin_as_of` but BEFORE any row is read; `read_temporal.rs` only
+/// invokes this when `exec::has_aggregates(&query.select)`, so the seek arm
+/// (with its own F-58 hook deeper in) is never hijacked.
+#[cfg(test)]
+pub(crate) async fn fire_asof_aggregate_pause_test_hook() {
+    fire_seek_loop_pre_iter_test_hook().await;
+}
+
 impl TableManager {
     /// F-53b Step 2 (#878): AsOf-aware sorted-index keyset seek.
     ///

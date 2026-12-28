@@ -1,15 +1,18 @@
 //! HTTP egress and per-function `net_grants` capability end-to-end tests.
 
-use shamir_db::shamir_db::FunctionSource;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use shamir_db::ShamirDb;
 use shamir_engine::function::{CreateFunctionOptions, Params, Security, Visibility};
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::CreateFunctionOp;
 use shamir_query_types::batch::BatchOp;
-use shamir_storage::error::DbError;
 use shamir_types::types::value::QueryValue;
 
-use super::support::{compile_or_skip, curl_available, start_mock_http_server};
+use super::support::{
+    compile_fixture_with_opts, compile_or_skip, curl_available, fixture_wasm_or_skip,
+    start_mock_http_server,
+};
 
 // ── Slice 8c: HTTP egress tests ──────────────────────────────────────
 
@@ -99,19 +102,8 @@ async fn wasm_function_http_fetch_allowed() {
         net_grants: vec!["127.0.0.1".to_string()],
         ..CreateFunctionOptions::default()
     };
-    match db
-        .create_function_with_opts("fetcher", FunctionSource::Source(HTTP_FETCH_SRC), opts)
-        .await
-    {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!("SKIP wasm_function_http_fetch_allowed — toolchain unavailable: {msg}");
-            return;
-        }
-        Err(e) => panic!("compile fetcher failed: {e}"),
+    if !compile_fixture_with_opts(&db, "fetcher", HTTP_FETCH_SRC, opts).await {
+        return;
     }
 
     let mut params = Params::new();
@@ -220,25 +212,8 @@ async fn net_grants_narrower_than_db_allowlist_denies_outside_host() {
         net_grants: vec!["allowed.example.com".to_string()],
         ..CreateFunctionOptions::default()
     };
-    match db
-        .create_function_with_opts(
-            "scoped_fetcher",
-            FunctionSource::Source(NET_GRANTS_FETCH_SRC),
-            opts,
-        )
-        .await
-    {
-        Ok(()) => {}
-        Err(DbError::Function(msg))
-            if msg.contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!(
-                "SKIP net_grants_narrower_than_db_allowlist_denies_outside_host — toolchain unavailable: {msg}"
-            );
-            return;
-        }
-        Err(e) => panic!("compile scoped_fetcher failed: {e}"),
+    if !compile_fixture_with_opts(&db, "scoped_fetcher", NET_GRANTS_FETCH_SRC, opts).await {
+        return;
     }
 
     // Request the host that's DB-allowed but OUTSIDE this function's own
@@ -279,6 +254,9 @@ async fn create_function_with_empty_net_grants_via_wire_gets_no_egress() {
     let mut db = ShamirDb::init_memory().await.unwrap();
     db.create_db("testdb").await.expect("create_db");
     db.set_net_allowlist(vec!["allowed.example.com".to_string()]);
+    let Some(wasm) = fixture_wasm_or_skip("wire_fetcher", HTTP_FETCH_SRC).await else {
+        return;
+    };
 
     let mut b = Batch::new();
     b.id(0);
@@ -286,8 +264,8 @@ async fn create_function_with_empty_net_grants_via_wire_gets_no_egress() {
         "op",
         BatchOp::CreateFunction(CreateFunctionOp {
             create_function: "wire_fetcher".to_string(),
-            source: Some(HTTP_FETCH_SRC.to_string()),
-            wasm: None,
+            source: None,
+            wasm: Some(BASE64.encode(wasm)),
             replace: false,
             visibility: None,
             security: None,
@@ -299,18 +277,8 @@ async fn create_function_with_empty_net_grants_via_wire_gets_no_egress() {
         }),
     );
     let req = b.try_build().expect("batch request encoding");
-    match db.execute("testdb", &req).await {
-        Ok(_) => {}
-        Err(e)
-            if e.to_string().contains("toolchain unavailable")
-                && std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
-        {
-            eprintln!(
-                "SKIP create_function_with_empty_net_grants_via_wire_gets_no_egress — toolchain unavailable: {e}"
-            );
-            return;
-        }
-        Err(e) => panic!("create_function via wire failed: {e}"),
+    if let Err(e) = db.execute("testdb", &req).await {
+        panic!("create_function via wire failed: {e}");
     }
 
     let mut params = Params::new();

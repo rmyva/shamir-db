@@ -1,14 +1,13 @@
-//! Operator tools: shape statistics, journal holds, DDL operation status, the
-//! change journal, visibility waits and online engine migration.
+//! Operator tools: shape statistics, journal holds, DDL operation status,
+//! the change journal and visibility waits.
 
 use serde_json::{json, Value};
 use shamir_client::VisibilityWait;
-use shamir_query_builder::ddl;
 use shamir_query_types::admin::shape_stats::{ListShapeStatsReq, ResetShapeStatsReq};
 use shamir_query_types::admin::JournalHoldInfo;
 use shamir_types::types::record_id::RecordId;
 
-use super::plan::{routing, Guard, Plan, Refusal, Reply, Work};
+use super::plan::{routing, Guard, Plan, Refusal, Work};
 use crate::shell::commands::data::visibility_value;
 use crate::shell::connect::{request_error, SessionClient};
 use crate::shell::output::{self, ShellError};
@@ -55,38 +54,6 @@ pub(in crate::shell) enum DdlCli {
         repo: String,
         table: String,
         op_id: String,
-    },
-}
-
-#[derive(clap::Subcommand)]
-pub(in crate::shell) enum EngineMigrationCli {
-    /// Start moving a table to another engine while it stays live.
-    Start {
-        repo: String,
-        table: String,
-        #[arg(long, value_name = "REPO")]
-        to_repo: String,
-        #[arg(long, value_name = "ENGINE")]
-        to_engine: String,
-        #[arg(long, value_name = "PATH")]
-        to_path: Option<String>,
-        #[arg(long)]
-        yes: bool,
-    },
-    Status {
-        id: String,
-    },
-    /// Switch the table to the destination.
-    Commit {
-        id: String,
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Drop the destination copy.
-    Rollback {
-        id: String,
-        #[arg(long)]
-        yes: bool,
     },
 }
 
@@ -245,85 +212,6 @@ impl DdlCli {
                 Ok(operate_plan(id, "GetDdlOpStatus", Guard::Read, work))
             }
         }
-    }
-}
-
-impl EngineMigrationCli {
-    pub(in crate::shell) fn id(&self) -> &'static str {
-        match self {
-            Self::Start { .. } => "engine-migration start",
-            Self::Status { .. } => "engine-migration status",
-            Self::Commit { .. } => "engine-migration commit",
-            Self::Rollback { .. } => "engine-migration rollback",
-        }
-    }
-
-    pub(in crate::shell) fn plan(self) -> Result<Plan, Refusal> {
-        let id = self.id();
-        Ok(match self {
-            Self::Start {
-                repo,
-                table,
-                to_repo,
-                to_engine,
-                to_path,
-                yes,
-            } => {
-                let mut start = ddl::start_migration(table, to_repo, to_engine).repo(repo);
-                if let Some(path) = to_path {
-                    start = start.dst_path(path);
-                }
-                let op = start
-                    .hmac(String::new())
-                    .build()
-                    .map_err(|_| ShellError::Usage)?;
-                Plan::admin(
-                    id,
-                    "StartMigration",
-                    Guard::Change { yes },
-                    op,
-                    Reply::Fields("start_migration"),
-                )
-            }
-            Self::Status { id: migration } => Plan::admin(
-                id,
-                "MigrationStatus",
-                Guard::Read,
-                ddl::migration_status(migration),
-                Reply::Fields("migration_status"),
-            ),
-            Self::Commit { id: migration, yes } => {
-                let loss = format!(
-                    "the source copy of the table moved by the migration {migration}: reads and \
-                     writes switch to the destination"
-                );
-                let op = ddl::commit_migration(migration)
-                    .hmac(String::new())
-                    .build()
-                    .map_err(|_| ShellError::Usage)?;
-                Plan::admin(
-                    id,
-                    "CommitMigration",
-                    Guard::Destroy { yes, loss },
-                    op,
-                    Reply::Fields("commit_migration"),
-                )
-            }
-            Self::Rollback { id: migration, yes } => {
-                let loss = format!("the destination copy made by the migration {migration}");
-                let op = ddl::rollback_migration(migration)
-                    .hmac(String::new())
-                    .build()
-                    .map_err(|_| ShellError::Usage)?;
-                Plan::admin(
-                    id,
-                    "RollbackMigration",
-                    Guard::Destroy { yes, loss },
-                    op,
-                    Reply::Fields("rollback_migration"),
-                )
-            }
-        })
     }
 }
 

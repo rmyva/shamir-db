@@ -30,6 +30,8 @@ use super::super::RestSessionVerifierImpl;
 const NOW: u64 = 1_000_000;
 const AUTHORITY: &str = "localhost:8443";
 const AUDIENCE: &str = "rest:localhost:8443";
+/// The range the control side announces, from `shamir_sync::version`.
+const QUERY_VERSION_RANGE: (u8, u8) = (5, 5);
 const PASSWORD: &[u8] = b"correct horse";
 const SIGNER_KEY: [u8; 32] = [0x5c; 32];
 const BODY: [u8; 32] = [0xab; 32];
@@ -122,7 +124,13 @@ fn build_with(limits: FamilyLimits) -> Fixture {
         ),
     );
     let grant = families
-        .open_rest_session(&opened.internal_identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &opened.internal_identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open rest session");
     let nonces = Arc::new(RestNonceStore::new());
     let verifier = RestSessionVerifierImpl::new(
@@ -490,7 +498,13 @@ fn a_user_missing_from_the_directory_is_rejected() {
     );
     let grant = fixture
         .families
-        .open_rest_session(&stranger.internal_identity, AUDIENCE, NOW)
+        .open_rest_session(
+            &stranger.internal_identity,
+            AUDIENCE,
+            NOW,
+            QUERY_VERSION_RANGE.0,
+            QUERY_VERSION_RANGE.1,
+        )
         .expect("open rest session");
     let mut request = head(&fixture);
     request.handle = grant.handle;

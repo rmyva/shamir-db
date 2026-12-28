@@ -67,7 +67,6 @@ pub(in crate::shell::parser) fn command_id(command: &Command) -> &'static str {
         Command::Shapes { action } => action.id(),
         Command::Holds { action } => action.id(),
         Command::Ddl { action } => action.id(),
-        Command::EngineMigration { action } => action.id(),
         Command::Backup { action } => match action {
             BackupCli::Start { .. } => "backup start",
             BackupCli::Status => "backup status",

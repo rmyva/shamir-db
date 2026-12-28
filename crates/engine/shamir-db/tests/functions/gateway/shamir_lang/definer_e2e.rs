@@ -607,8 +607,7 @@ async fn create_definer_by_batch(db: &ShamirDb, name: &str, function_owner: Acto
     create.create_function(
         "create",
         ddl::create_function(name)
-            .source(GET_SOURCE)
-            .lang("shamir")
+            .source("shamir", GET_SOURCE)
             .security("definer")
             .hmac("00")
             .build()

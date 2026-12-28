@@ -15,6 +15,7 @@ pub fn create_validator(name: impl Into<String>) -> CreateValidator {
         name: name.into(),
         source: None,
         wasm: None,
+        lang: None,
         replace: false,
         hmac: None,
     }
@@ -25,14 +26,19 @@ pub struct CreateValidator {
     name: String,
     source: Option<String>,
     wasm: Option<String>,
+    lang: Option<String>,
     replace: bool,
     hmac: Option<String>,
 }
 
 impl CreateValidator {
-    /// Set the Rust source code to compile.
-    pub fn source(mut self, source: impl Into<String>) -> Self {
+    /// Set the `shamir` source code to compile in-process. The first
+    /// argument is the source language; only `"shamir"` is accepted (other
+    /// values, e.g. `"rust"`, are refused server-side with guidance to
+    /// build the module as wasm and upload it via `.wasm(...)`).
+    pub fn source(mut self, lang: impl Into<String>, source: impl Into<String>) -> Self {
         self.source = Some(source.into());
+        self.lang = Some(lang.into());
         self
     }
 
@@ -55,13 +61,19 @@ impl CreateValidator {
     }
 
     /// Finalize into a [`BatchOp`]. Fails with [`BuilderError::MissingHmac`]
-    /// when `replace` is set without `.hmac(tag)`.
+    /// when `replace` is set without `.hmac(tag)`, and with
+    /// [`BuilderError::InvalidFunctionLang`] when `lang == "wasm"` is set
+    /// without `.wasm(..)` (mirrors the function builder).
     pub fn build(self) -> Result<BatchOp, BuilderError> {
         if self.replace && self.hmac.is_none() {
             return Err(BuilderError::MissingHmac);
         }
+        if self.lang.as_deref() == Some("wasm") && self.wasm.is_none() {
+            return Err(BuilderError::InvalidFunctionLang);
+        }
         Ok(BatchOp::CreateValidator(CreateValidatorOp {
             create_validator: self.name,
+            lang: self.lang,
             source: self.source,
             wasm: self.wasm,
             replace: self.replace,

@@ -131,12 +131,11 @@ async fn fresh_db_with(factory: BoxRepoFactory) -> Arc<ShamirDb> {
     shamir
 }
 
-// MemBuffer-wrapped variants — measure the wrapper overhead.
-// Today MemBufferStore is a passthrough proxy, so these should
-// produce numbers indistinguishable from the raw backend.
-pub(super) async fn fresh_db_membuffer_in_memory() -> Arc<ShamirDb> {
+// Read-cache variants — measure the wrapper overhead; every write
+// lands in the backend when it returns.
+pub(super) async fn fresh_db_read_cache_in_memory() -> Arc<ShamirDb> {
     use shamir_storage::storage_membuffer::MemBufferConfig;
-    fresh_db_with(BoxRepoFactory::membuffer(
+    fresh_db_with(BoxRepoFactory::read_cached(
         BoxRepoFactory::in_memory(),
         MemBufferConfig::default(),
     ))
@@ -144,13 +143,9 @@ pub(super) async fn fresh_db_membuffer_in_memory() -> Arc<ShamirDb> {
 }
 
 #[cfg(feature = "fjall")]
-pub(super) async fn fresh_db_membuffer_fjall(path: &std::path::Path) -> Arc<ShamirDb> {
-    use shamir_storage::storage_membuffer::MemBufferConfig;
-    fresh_db_with(BoxRepoFactory::membuffer(
-        BoxRepoFactory::fjall(path.to_path_buf()),
-        MemBufferConfig::default(),
-    ))
-    .await
+pub(super) async fn fresh_db_read_cache_fjall(path: &std::path::Path) -> Arc<ShamirDb> {
+    // The fjall factory carries its own read cache.
+    fresh_db_with(BoxRepoFactory::fjall(path.to_path_buf())).await
 }
 
 /// Seed `n` records via a single `insert_into` op (does NOT scan).

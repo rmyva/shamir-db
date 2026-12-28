@@ -62,6 +62,13 @@ impl ShamirDb {
             )
             .await?;
 
+        // Task #2630: hold the ownership gate SHARED across the record build
+        // and the owner-stamping catalogue save inside
+        // `add_table_prepared_admitted` (a concurrent `drop user` holds it
+        // EXCLUSIVE), re-validating that the owner principal still exists.
+        // Rare admin/DDL op, never a per-record hot path.
+        let _ownership_gate = self.ownership_gate().read().await;
+        self.ensure_owner_alive(&actor).await?;
         let mut record = crate::shamir_db::SystemStore::table_record(
             db_name,
             repo_name,

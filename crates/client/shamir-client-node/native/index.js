@@ -414,7 +414,7 @@ if (!nativeBinding || forceWasi) {
 if (!nativeBinding) {
   if (loadErrors.length > 0) {
     const error = new Error(
-      `Cannot find native binding of shamir-client for ${process.platform}-${process.arch}. ` +
+      `Cannot find native binding of @shamir/client-node for ${process.platform}-${process.arch}. ` +
         'This package carries no working file for this platform and none is published ' +
         'to the npm registry: build the binding from the sources of the project.',
     )

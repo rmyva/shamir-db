@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use shamir_query_types::admin::ChangesSinceResponse;
 use shamir_query_types::batch::{BatchRequest, BatchResponse, VisibilityState, VisibilityWait};
 use shamir_query_types::read::{OpSlot, QueryRecord, TypedReplyDto};
-use shamir_query_types::wire::{DbRequest, DbResponse, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::wire::{DbRequest, DbResponse};
 
 use super::alias_receipt::AliasReceipt;
 use super::extract::extract_receipts;
@@ -38,6 +38,7 @@ impl Client {
                 let reply = self.roundtrip_declaring(&mut req).await;
                 reply.map(|(response, _)| response)
             },
+            u32::from(self.server_query_version()),
             None,
             db,
             batch,
@@ -107,6 +108,7 @@ impl Client {
                 }
                 reply.map(|(response, _)| response)
             },
+            u32::from(self.server_query_version()),
             db,
             repo,
             cursor,
@@ -140,6 +142,7 @@ fn declared_dictionary(request: &DbRequest, repo: &str) -> Option<[u8; 16]> {
 /// is never retried or replayed), and extracts the receipts.
 pub(crate) async fn execute_with_receipts_via<F, Fut>(
     send: F,
+    query_version: u32,
     _interner: Option<&InternerCacheRegistry>,
     db: &str,
     mut batch: BatchRequest,
@@ -152,7 +155,7 @@ where
     batch.visibility_wait = visibility_wait;
     let request = batch.clone();
     let response = send(DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
+        query_version,
         db: db.to_string(),
         batch,
     })
@@ -173,6 +176,7 @@ where
 /// once, and decodes the typed response.
 pub(crate) async fn changes_since_via<F, Fut>(
     send: F,
+    query_version: u32,
     db: &str,
     repo: &str,
     cursor: u64,
@@ -195,7 +199,7 @@ where
     // numeric slot, so carry the exact slot through send and decode.
     let slot = OpSlot(handle.slot());
     let response = send(DbRequest::Execute {
-        query_version: CURRENT_QUERY_LANG_VERSION,
+        query_version,
         db: db.to_string(),
         batch: batch.try_build().map_err(client_batch_error)?,
     })
@@ -212,6 +216,7 @@ where
 /// `DbRequest::WaitForVisibility` and validates one observation.
 pub(crate) async fn wait_for_visibility_via<F, Fut>(
     send: F,
+    query_version: u32,
     db: &str,
     repo: &str,
     version: u64,
@@ -222,7 +227,7 @@ where
     Fut: Future<Output = Result<DbResponse, ClientError>>,
 {
     let request = DbRequest::WaitForVisibility {
-        query_version: CURRENT_QUERY_LANG_VERSION,
+        query_version,
         db: db.to_string(),
         repo: repo.to_string(),
         version,

@@ -342,22 +342,12 @@ jobs:
           echo "OK: all crates declare ${CRATE_VERSION}, matching tag ${GITHUB_REF_NAME}"
 
           # ── Scope note (F-52) ──────────────────────────────────────────
-          # This check intentionally does NOT cover shamir-client-node's
-          # package.json "version" field. That crate is excluded from the Cargo
-          # workspace (root Cargo.toml `exclude` — napi-rs cdylib, MSVC-only,
-          # built separately per CLAUDE.md), uses a different manifest format
-          # (Node package.json, not Cargo.toml — never matched by the
-          # `crates/*/*/Cargo.toml` grep above), and is versioned/released on its
-          # own cadence. Its "version": "0.1.0" therefore legitimately differs
-          # from the workspace's 0.1.0-alpha.1 and is OUT OF SCOPE here by
-          # design — do NOT "fix" it by bumping the package.json version. There
-          # is currently NO separate npm-publish workflow for it either: only
-          # ts-e2e-nightly.yml's node-e2e job and this workflow's own node-e2e
-          # job touch it (build + test the .node binding locally; no npm
-          # publish step exists yet). Bringing the
-          # node package into this consistency contract, or adding a real
-          # publish pipeline, is a separate, larger task — see the matching note
-          # in CHANGELOG.md's "Versioning scheme" section.
+          # shamir-client-node's package.json "version" is a Node manifest
+          # version, not a Cargo version — it stays "0.1.0" and is out of
+          # scope for this Cargo-version consistency check (the crate is a
+          # regular workspace member; do NOT bump package.json to match).
+          # Release smoke runs via package-artifacts.yml; there is no npm
+          # registry publishing step.
       - name: Check CHANGELOG.md has appropriate content
         # The exact `## [<version>]` heading of this tag at the start of a line
         # (F-31/#824), compared as fixed text: no regex, nothing to escape.

@@ -214,6 +214,18 @@ jobs:
       - name: enable sccache
         uses: ./.github/actions/enable-sccache
       - run: cargo fmt --all -- --check
+      # Audit 5 §37.6: keep the workspace free of unused dependencies. Pinned
+      # tool version — the `taiki-e/install-action@cargo-machete` shorthand
+      # cannot pin (same reasoning as the nextest install below). Scoped to
+      # `crates/` so the excluded tools (tools/fuzz with its own lock) and
+      # vendor/ stay out of the gate. Known-safe
+      # exceptions live in `[package.metadata.cargo-machete]` of
+      # `shamir-engine` (dev-deps used only through `#[path]`-included
+      # foreign test suites that cargo-machete cannot see.).
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
+        with:
+          tool: cargo-machete@0.8.0
+      - run: cargo machete crates
       - name: matrix helper unit tests
         run: |
           python3 -I -m unittest discover -s scripts/ci/tests
@@ -319,6 +331,18 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      # Audit 5 §37.6: keep the workspace free of unused dependencies. Pinned
+      # tool version — the `taiki-e/install-action@cargo-machete` shorthand
+      # cannot pin (same reasoning as the nextest install above). Scoped to
+      # `crates/` so the excluded tools (tools/fuzz with its own lock) and
+      # vendor/ stay out of the gate. Known-safe
+      # exceptions live in `[package.metadata.cargo-machete]` of
+      # `shamir-engine` (dev-deps used only through `#[path]`-included
+      # foreign test suites that cargo-machete cannot see.).
+      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
+        with:
+          tool: cargo-machete@0.8.0
+      - run: cargo machete crates
       - name: matrix helper unit tests
         run: |
           python3 -I -m unittest discover -s scripts/ci/tests
@@ -1553,7 +1577,7 @@ jobs:
       - run: cargo fmt --manifest-path tools/rust-guard/Cargo.toml -- --check
       - run: cargo clippy --manifest-path tools/rust-guard/Cargo.toml --all-targets --locked -- -D warnings
 
-  # DEC-3 Q2-b: the Node native binding (`shamir-client`, napi-rs cdylib in
+  # DEC-3 Q2-b: the Node native binding (`@shamir/client-node`, napi-rs cdylib in
   # crates/client/shamir-client-node). Proves the package BUILD is reproducible and
   # CONSUMABLE: `npm ci` + `npm run build:debug` (napi build --platform
   # --output-dir native --js index.js --dts index.d.ts) must not
@@ -1568,7 +1592,7 @@ jobs:
   # that EXERCISE the binding against a live server are the `node-e2e` job
   # below.
   node-binding:
-    name: node binding (shamir-client)
+    name: node binding (@shamir/client-node)
     runs-on: windows-latest
     timeout-minutes: 30
     needs: [plan, affected]
@@ -1636,7 +1660,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tarball="$RUNNER_TEMP/shamir-client-0.1.0.tgz"
+          tarball="$RUNNER_TEMP/shamir-client-node-0.1.0.tgz"
           npm pack --pack-destination "$RUNNER_TEMP"
           python3 -I "$GITHUB_WORKSPACE/packaging/licenses/collect.py" --profile binding --output THIRD-PARTY-LICENSES
           python3 -I "$GITHUB_WORKSPACE/packaging/licenses/verify_package.py" npm "$tarball" THIRD-PARTY-LICENSES
@@ -1645,9 +1669,9 @@ jobs:
       # typescript + @types/node are installed INTO THE CONSUMER DIRECTORY
       # (pinned, like the binding's own devDeps): a tarball consumer never
       # gets devDependencies, so the binding's `npm ci` tree cannot provide
-      # a tsc binary here — and the typecheck must resolve 'shamir-client'
-      # from THIS node_modules, which only an install beside the sources
-      # achieves (see the tsc step below).
+      # a tsc binary here — and the typecheck must resolve
+      # '@shamir/client-node' from THIS node_modules, which only an install
+      # beside the sources achieves (see the tsc step below).
       - name: install tarball + consumer smoke
         if: needs.affected.outputs.run_node == 'true'
         shell: bash
@@ -1655,8 +1679,8 @@ jobs:
           set -euo pipefail
           mkdir "$RUNNER_TEMP/consumer"
           cd "$RUNNER_TEMP/consumer"
-          npm install "$RUNNER_TEMP/shamir-client-0.1.0.tgz" typescript@7.0.2 @types/node@22.20.4
-          node -e "const m = require('shamir-client'); if (typeof m.ShamirClient !== 'function') { throw new Error('ShamirClient is not a function'); } if (typeof m.ShamirDbError !== 'function') { throw new Error('ShamirDbError is not a function'); } console.log('consumer smoke OK');"
+          npm install "$RUNNER_TEMP/shamir-client-node-0.1.0.tgz" typescript@7.0.2 @types/node@22.20.4
+          node -e "const m = require('@shamir/client-node'); if (typeof m.ShamirClient !== 'function') { throw new Error('ShamirClient is not a function'); } if (typeof m.ShamirDbError !== 'function') { throw new Error('ShamirDbError is not a function'); } console.log('consumer smoke OK');"
           cp "$GITHUB_WORKSPACE/tests/e2e/packaging/execute-smoke.js" .
           node execute-smoke.js without-peer
       # `execute` needs the optional peer: add its tarball to the same consumer.
@@ -1672,7 +1696,7 @@ jobs:
           node execute-smoke.js with-peer
       # Copy the consumer source + tsconfig next to the consumer's
       # node_modules so Node16 module resolution finds the installed
-      # 'shamir-client' — then typecheck with `tsc --noEmit`.
+      # '@shamir/client-node' — then typecheck with `tsc --noEmit`.
       - name: tsc --noEmit (packaging consumer)
         if: needs.affected.outputs.run_node == 'true'
         shell: bash
@@ -1772,6 +1796,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: ./.github/actions/live-node
+
+      # #2594: `sc.exe`, `icacls` and the virtual account on a real machine.
+      # The node-e2e lane has just built `target\release\shamir-server.exe`
+      # (live-node `build:server`). That binary is installed as a Windows
+      # service through its own CLI, answers /healthz over HTTP, stops and is
+      # removed; a failure still cleans up.
+      - name: Windows service smoke
+        uses: ./.github/actions/gates/windows-service-smoke
 
   # Evidence that admitted `shamir` recursion and call chains fit the Wasm
   # stack in the release profile (fat LTO, as shipped); macOS runs it in macos.yml.

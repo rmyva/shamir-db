@@ -13,7 +13,6 @@ thiserror = "2.0"
 [dev-dependencies]
 wat = "=1.254.2"
 wasmparser = "=0.254.2"
-wasmprinter = "=0.254.2"
 # Coverage-ledger integration tests (tests/coverage_ledger_tests.rs) tie the
 # language to the OQL/DDL `BatchOp` enum via the pure DTO crate.
 shamir-query-types = { path = "../../query/shamir-query-types" }

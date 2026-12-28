@@ -99,9 +99,9 @@ async fn synced_batch_survives_immediate_drop() {
 /// A non-transactional insert batch with `durability` absent (i.e.
 /// `"buffered"`, the default) executes successfully and returns the
 /// inserted records. Whether the data survives an immediate drop
-/// depends on the MemBuffer's background flusher, which is notified
-/// on every write and may drain before the owning `ShamirDb` is
-/// dropped — making a loss-on-drop assertion non-deterministic.
+/// depends on the storage layer's own persistence, which may reach
+/// disk before the owning `ShamirDb` is dropped — making a
+/// loss-on-drop assertion non-deterministic.
 /// The synced test above is the deterministic guarantee; this test
 /// verifies the default path is accepted and produces correct results.
 #[cfg(feature = "fjall")]

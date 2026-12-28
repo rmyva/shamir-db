@@ -83,10 +83,12 @@ export function readGrantResultSlot(
   expectation: GrantExpectation,
 ): CheckedGrant {
   const count = reader.readMapHeader();
+  const seenIds = new Set<number | bigint>();
   let checked: CheckedGrant | undefined;
   for (let i = 0; i < count; i += 1) {
     const id = reader.readIdentifier('QueryResult member id');
-    if (typeof id !== 'number') throw slotError(`QueryResult member id ${id} out of range`);
+    if (seenIds.has(id)) throw slotError(`duplicate QueryResult member id ${String(id)}`);
+    seenIds.add(id);
     if (id === 1) {
       const rows = reader.readArrayHeader();
       for (let r = 0; r < rows; r += 1) reader.skipValue(64, 'grant slot records row');
@@ -233,10 +235,13 @@ function readBatchBody(
   expectations: ReadonlyMap<string, GrantExpectation>,
 ): Map<string, CheckedGrant> {
   const count = reader.readMapHeader();
+  const seenIds = new Set<number | bigint>();
   let resultsSeen = false;
   const checked = new Map<string, CheckedGrant>();
   for (let i = 0; i < count; i += 1) {
     const id = reader.readIdentifier('BatchResponse member id');
+    if (seenIds.has(id)) throw slotError(`duplicate BatchResponse member id ${String(id)}`);
+    seenIds.add(id);
     if (typeof id !== 'number' || id < 0 || id > 6) {
       reader.skipValue(64, 'BatchResponse unknown member');
       continue;
@@ -244,7 +249,6 @@ function readBatchBody(
     if (id === 0) {
       QUERY_VALUE_ADAPTER.read(reader, 64);
     } else if (id === 1) {
-      if (resultsSeen) throw slotError('duplicate BatchResponse results member');
       resultsSeen = true;
       readResultsMap(reader, expectations, checked);
     } else {

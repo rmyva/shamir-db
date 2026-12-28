@@ -152,7 +152,7 @@ resp.transaction?.commit_version;  // bigint
 `resp.transaction?.abort_code` — числовой код того же отказа. Метки отказов на
 этапе плана — например `call_in_tx_not_supported` или `skip_aborted`; отказов на
 этапе коммита — `tx_conflict`, `unique_violation`, `version_conflict`,
-`table_migrating`, `wal_retention_exceeded`, `commit_admission_refused`,
+`table_rename_in_progress`, `wal_retention_exceeded`, `commit_admission_refused`,
 `wal_requires_reopen`, `tx_expired`
 (`crates/engine/shamir-engine-tx/src/commit/pipeline/phase/commit/entry.rs`).
 Для `committed` и `indeterminate` исходов `reason` и `abort_code` отсутствуют
@@ -282,7 +282,7 @@ client.signOp('default', { drop_function: 'old_fn', if_exists: true });
 удаления публикаций, подписок и профилей репликации, для `set_retention` и
 `purge_history`, для операций доступа (`chmod`/`chown`/`chgrp`, группы,
 `grantRole`/`revokeRole`, `createUser`, `createScramUser`, `setSuperuser`,
-`setReplicator`, `kickSessions`) и миграций движка, а у `createFunction` и
+`setReplicator`, `kickSessions`), а у `createFunction` и
 `createValidator` — при `replace`, `security: 'definer'` или `secret_grants`.
 
 В TS- и Node-билдерах подписант — первый аргумент `client`, у `dropFunction`,

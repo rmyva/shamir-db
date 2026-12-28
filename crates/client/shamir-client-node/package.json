@@ -1,6 +1,7 @@
 {
-  "name": "shamir-client",
+  "name": "@shamir/client-node",
   "version": "0.1.0",
+  "private": true,
   "description": "Native Node.js client for ShamirDB.",
   "main": "js/wrapper.js",
   "types": "js/wrapper.d.ts",

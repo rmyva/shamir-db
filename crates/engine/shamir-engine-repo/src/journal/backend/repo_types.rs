@@ -8,11 +8,10 @@
 
 use super::read_cache_repo::ReadCacheRepo;
 use shamir_storage::error::{DbError, DbResult};
-use shamir_storage::storage_cached::{CachedStore, WriteMode};
 #[cfg(feature = "fjall")]
 use shamir_storage::storage_fjall::FjallRepo;
 use shamir_storage::storage_in_memory::InMemoryRepo;
-use shamir_storage::storage_membuffer::{MemBufferConfig, MemBufferStore};
+use shamir_storage::storage_membuffer::MemBufferConfig;
 #[cfg(feature = "fjall")]
 use shamir_storage::storage_mirrored::{is_durable_table_config, MirroredStore};
 
@@ -37,18 +36,9 @@ pub enum BoxRepo {
     InMemory(Arc<InMemoryRepo>),
     #[cfg(feature = "fjall")]
     Fjall(Arc<FjallRepo>),
-    /// Bounded LRU + write-back wrapper. See `MemBufferStore`.
-    MemBuffer(Arc<MemBufferRepoComposite>),
     /// Read cache with every write going straight through: what disk
     /// repositories are opened with. See [`ReadCacheRepo`].
     ReadCached(Arc<ReadCacheRepo>),
-    /// Full-mirror cache wrapper. Loads every record from inner on
-    /// open; subsequent reads are pure-memory; writes go to cache
-    /// + inner (Sync or Async per `WriteMode`). Useful for small
-    ///   hot datasets where the working set fits in RAM and every
-    ///   read should be free of disk latency. Stacks on top of
-    ///   MemBuffer or any other backend.
-    Cached(Arc<CachedRepoComposite>),
     /// F-33 (#836): in-memory-primary repo whose `__info__`/`__interner__`
     /// stores are additionally mirrored to a durable `fjall` backing repo.
     /// Everything else (`__data__`, `__history__`, `__tx__`,
@@ -56,16 +46,6 @@ pub enum BoxRepo {
     /// [`HybridRepoComposite`] for the per-store routing table.
     #[cfg(feature = "fjall")]
     Hybrid(Arc<HybridRepoComposite>),
-}
-
-pub struct MemBufferRepoComposite {
-    pub inner: BoxRepo,
-    pub config: MemBufferConfig,
-}
-
-pub struct CachedRepoComposite {
-    pub inner: BoxRepo,
-    pub mode: WriteMode,
 }
 
 /// F-33 Step 2 (#836): composes an ephemeral in-memory repo (table DATA)
@@ -271,19 +251,7 @@ impl Repo for BoxRepo {
             BoxRepo::InMemory(repo) => repo.store_get(name).await,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.store_get(name).await,
-            BoxRepo::MemBuffer(c) => {
-                let inner_store = c.inner.store_get(name).await?;
-                Ok(Arc::new(MemBufferStore::new(inner_store, c.config.clone())))
-            }
             BoxRepo::ReadCached(c) => Ok(c.view(name.as_ref()).await? as Arc<dyn Store>),
-            BoxRepo::Cached(c) => {
-                let inner_store = c.inner.store_get(name).await?;
-                let cached = match c.mode {
-                    WriteMode::Sync => CachedStore::new_sync(inner_store).await?,
-                    WriteMode::Async => CachedStore::new_async(inner_store).await?,
-                };
-                Ok(Arc::new(cached))
-            }
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(c) => c.store_get_routed(name.as_ref()).await,
         }
@@ -297,9 +265,7 @@ impl Repo for BoxRepo {
             BoxRepo::InMemory(repo) => repo.store_get_existing(name).await,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.store_get_existing(name).await,
-            BoxRepo::MemBuffer(c) => c.inner.store_get_existing(name).await,
             BoxRepo::ReadCached(c) => c.inner.store_get_existing(name).await,
-            BoxRepo::Cached(c) => c.inner.store_get_existing(name).await,
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(c) => c.store_get_existing_routed(name).await,
         }
@@ -310,9 +276,7 @@ impl Repo for BoxRepo {
             BoxRepo::InMemory(repo) => repo.store_delete(name).await,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.store_delete(name).await,
-            BoxRepo::MemBuffer(c) => c.inner.store_delete(name).await,
             BoxRepo::ReadCached(c) => c.delete(name.as_ref()).await,
-            BoxRepo::Cached(c) => c.inner.store_delete(name).await,
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(c) => c.store_delete_routed(name.as_ref()).await,
         }
@@ -323,9 +287,7 @@ impl Repo for BoxRepo {
             BoxRepo::InMemory(repo) => repo.stores_list().await,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.stores_list().await,
-            BoxRepo::MemBuffer(c) => c.inner.stores_list().await,
             BoxRepo::ReadCached(c) => c.inner.stores_list().await,
-            BoxRepo::Cached(c) => c.inner.stores_list().await,
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(c) => c.stores_list_routed().await,
         }
@@ -339,9 +301,7 @@ impl Repo for BoxRepo {
             BoxRepo::InMemory(repo) => repo.persist_once().await,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.persist_once().await,
-            BoxRepo::MemBuffer(c) => c.inner.persist_once().await,
             BoxRepo::ReadCached(c) => c.inner.persist_once().await,
-            BoxRepo::Cached(c) => c.inner.persist_once().await,
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(c) => c.disk.persist_once().await,
         }
@@ -352,7 +312,6 @@ impl Repo for BoxRepo {
             BoxRepo::InMemory(repo) => repo.supports_atomic_batch(),
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.supports_atomic_batch(),
-            BoxRepo::MemBuffer(_) | BoxRepo::Cached(_) => false,
             BoxRepo::ReadCached(c) => c.inner.supports_atomic_batch(),
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(_) => false,
@@ -365,9 +324,6 @@ impl Repo for BoxRepo {
             BoxRepo::ReadCached(c) => c.begin_atomic_batch().await,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => repo.begin_atomic_batch().await,
-            BoxRepo::MemBuffer(_) | BoxRepo::Cached(_) => Err(DbError::AtomicBatchUnsupported(
-                "repository-wide atomic batches are unsupported; use an in_memory or fjall repository".into(),
-            )),
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(_) => Err(DbError::AtomicBatchUnsupported(
                 "repository-wide atomic batches are unsupported for hybrid repositories; use an in_memory or fjall repository".into(),
@@ -383,9 +339,7 @@ impl BoxRepo {
             BoxRepo::InMemory(_) => None,
             #[cfg(feature = "fjall")]
             BoxRepo::Fjall(repo) => Some(repo.release_probe()),
-            BoxRepo::MemBuffer(c) => c.inner.release_probe(),
             BoxRepo::ReadCached(c) => c.inner.release_probe(),
-            BoxRepo::Cached(c) => c.inner.release_probe(),
             #[cfg(feature = "fjall")]
             BoxRepo::Hybrid(c) => Some(c.disk.release_probe()),
         }
@@ -400,6 +354,14 @@ impl BoxRepo {
                 "repository {destination} does not support repository-wide atomic batches; use an in_memory or fjall repository"
             )))
         }
+    }
+
+    /// Read cache over an existing repository; every write is in `inner`
+    /// when it returns. The repository-side counterpart of
+    /// [`BoxRepoFactory::read_cached`], for callers that already hold the
+    /// inner repository.
+    pub fn read_cached_over(inner: BoxRepo, config: MemBufferConfig) -> Self {
+        BoxRepo::ReadCached(Arc::new(ReadCacheRepo::new(inner, config)))
     }
 }
 
@@ -460,7 +422,7 @@ impl RepoFactory for FjallRepoFactory {
 }
 
 /// F-33 Step 2 (#836): builds a [`HybridRepoComposite`] — an in-memory
-/// repo for ephemeral table data plus a DIRECT (not `MemBuffer`-wrapped)
+/// repo for ephemeral table data plus a DIRECT (not read-cached)
 /// fjall repo for the durable config mirror. Unlike
 /// [`BoxRepoFactory::fjall`]'s default-wrapped convenience constructor,
 /// the disk side here is deliberately unwrapped: config writes are rare
@@ -496,13 +458,8 @@ pub enum BoxRepoFactory {
     InMemory(InMemoryRepoFactory),
     #[cfg(feature = "fjall")]
     Fjall(FjallRepoFactory),
-    /// MemBuffer wrapper factory.
-    MemBuffer(Box<MemBufferRepoFactory>),
     /// Read-cache wrapper factory: no delayed write.
     ReadCached(Box<MemBufferRepoFactory>),
-    /// Full-mirror cache wrapper factory. Stacks on top of any
-    /// other factory.
-    Cached(Box<CachedRepoFactory>),
     /// F-33 (#836): hybrid backend — ephemeral in-memory data, durable
     /// fjall config mirror. See [`HybridRepoComposite`].
     #[cfg(feature = "fjall")]
@@ -512,11 +469,6 @@ pub enum BoxRepoFactory {
 pub struct MemBufferRepoFactory {
     pub inner: BoxRepoFactory,
     pub config: MemBufferConfig,
-}
-
-pub struct CachedRepoFactory {
-    pub inner: BoxRepoFactory,
-    pub mode: WriteMode,
 }
 
 impl BoxRepoFactory {
@@ -547,7 +499,7 @@ impl BoxRepoFactory {
         Self::read_cached(raw, Self::default_membuffer_config())
     }
 
-    /// In-memory factory. NOT wrapped in MemBuffer — the underlying
+    /// In-memory factory. NOT wrapped in a read cache — the underlying
     /// `InMemoryStore` is already memory-resident, the wrapper
     /// would just add a second cache layer with no perf gain and
     /// real read-after-write semantics confusion.
@@ -576,7 +528,7 @@ impl BoxRepoFactory {
 
     /// Hybrid backend: ephemeral in-memory table data, durable fjall
     /// mirror (at `info_path`) for `__info__`/`__interner__`. NOT
-    /// `MemBuffer`-wrapped — see [`HybridRepoFactory`]'s doc comment.
+    /// read-cached — see [`HybridRepoFactory`]'s doc comment.
     #[cfg(feature = "fjall")]
     pub fn hybrid(info_path: impl Into<PathBuf>) -> Self {
         BoxRepoFactory::Hybrid(HybridRepoFactory {
@@ -584,26 +536,9 @@ impl BoxRepoFactory {
         })
     }
 
-    /// Wrap a factory in a write-back MemBuffer layer. Writes other than
-    /// `transact` reach `inner` only later: a killed process loses them.
-    pub fn membuffer(inner: BoxRepoFactory, config: MemBufferConfig) -> Self {
-        BoxRepoFactory::MemBuffer(Box::new(MemBufferRepoFactory { inner, config }))
-    }
-
     /// Read cache over `inner`; every write is in `inner` when it returns.
     pub fn read_cached(inner: BoxRepoFactory, config: MemBufferConfig) -> Self {
         BoxRepoFactory::ReadCached(Box::new(MemBufferRepoFactory { inner, config }))
-    }
-
-    /// Stack a full-mirror cache on top of `inner`. Sync mode
-    /// writes through synchronously; Async mode write-behind via
-    /// background tasks. Best for small hot datasets where the
-    /// working set fits in RAM.
-    ///
-    /// Composable: `cached(fjall(path))` gives
-    /// `Cached → ReadCached → fjall`.
-    pub fn cached(inner: BoxRepoFactory, mode: WriteMode) -> Self {
-        BoxRepoFactory::Cached(Box::new(CachedRepoFactory { inner, mode }))
     }
 
     /// The on-disk directory this factory ultimately writes to, if any.
@@ -619,8 +554,7 @@ impl BoxRepoFactory {
             BoxRepoFactory::InMemory(_) => None,
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Fjall(f) => Some(f.path.clone()),
-            BoxRepoFactory::MemBuffer(f) | BoxRepoFactory::ReadCached(f) => f.inner.backing_dir(),
-            BoxRepoFactory::Cached(f) => f.inner.backing_dir(),
+            BoxRepoFactory::ReadCached(f) => f.inner.backing_dir(),
             // A hybrid repo's actual DATA (`__history__`/`__data__`) is
             // ephemeral in-memory, same disposition as `InMemory`. A
             // file-backed WAL would durably record inflight write markers
@@ -642,26 +576,12 @@ impl RepoFactory for BoxRepoFactory {
             BoxRepoFactory::InMemory(f) => f.create().await,
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Fjall(f) => f.create().await,
-            BoxRepoFactory::MemBuffer(f) => {
-                let inner_repo = f.inner.create().await?;
-                Ok(BoxRepo::MemBuffer(Arc::new(MemBufferRepoComposite {
-                    inner: inner_repo,
-                    config: f.config.clone(),
-                })))
-            }
             BoxRepoFactory::ReadCached(f) => {
                 let inner_repo = f.inner.create().await?;
                 Ok(BoxRepo::ReadCached(Arc::new(ReadCacheRepo::new(
                     inner_repo,
                     f.config.clone(),
                 ))))
-            }
-            BoxRepoFactory::Cached(f) => {
-                let inner_repo = f.inner.create().await?;
-                Ok(BoxRepo::Cached(Arc::new(CachedRepoComposite {
-                    inner: inner_repo,
-                    mode: f.mode,
-                })))
             }
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(f) => f.create().await,
@@ -675,13 +595,9 @@ impl Clone for BoxRepoFactory {
             BoxRepoFactory::InMemory(_) => BoxRepoFactory::in_memory(),
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Fjall(f) => BoxRepoFactory::fjall_raw(f.path.clone()),
-            BoxRepoFactory::MemBuffer(f) => {
-                BoxRepoFactory::membuffer(f.inner.clone(), f.config.clone())
-            }
             BoxRepoFactory::ReadCached(f) => {
                 BoxRepoFactory::read_cached(f.inner.clone(), f.config.clone())
             }
-            BoxRepoFactory::Cached(f) => BoxRepoFactory::cached(f.inner.clone(), f.mode),
             #[cfg(feature = "fjall")]
             BoxRepoFactory::Hybrid(f) => BoxRepoFactory::hybrid(f.info_path.clone()),
         }

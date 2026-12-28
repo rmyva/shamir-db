@@ -654,6 +654,7 @@ pub(crate) async fn scram_login(peer: &mut PeerHandle, password: &[u8]) -> Clien
     peer.send_frame(confirm).await;
     let grant_frame =
         ActivationGrantFrame::decode(&recv_frame(peer).await).expect("activation grant");
+    assert_grant_announces_query_range(&grant_frame.session);
     let holder = HolderSigner::Mac(
         derive_activation_holder_key(
             &derived.client_key,
@@ -789,6 +790,7 @@ pub(crate) async fn key_login(
     .expect("encode key login proofs");
     peer.send_frame(proofs_frame).await;
     let grant_frame = KeyLoginGrantFrame::decode(&recv_frame(peer).await).expect("key login grant");
+    assert_grant_announces_query_range(&grant_frame.session);
     let receipt_transcript = build_key_login_receipt_transcript(
         &grant_frame.challenge_transcript_hash,
         &grant_frame.session.handle,
@@ -808,6 +810,19 @@ pub(crate) async fn key_login(
         grant: grant_frame.session,
         holder: HolderSigner::Ed25519(Ed25519Keypair::from_seed(&session_seed)),
     }
+}
+
+/// Every session grant must announce the supported query-language range:
+/// the scalar slot is the announced maximum, `server_min_query_version`
+/// the announced minimum, both from `version::query_version_range`.
+pub(crate) fn assert_grant_announces_query_range(grant: &SessionGrant) {
+    let (min, max) = crate::version::query_version_range();
+    assert_eq!(grant.server_query_version, max, "grant announces the max");
+    assert_eq!(
+        grant.server_min_query_version,
+        Some(min),
+        "grant announces the min"
+    );
 }
 
 /// Sign and encode one role-4 request frame.

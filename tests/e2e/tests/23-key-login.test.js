@@ -10,7 +10,7 @@
 
 const crypto = require('crypto');
 const { connectLocal, Ed25519Keypair } = require('@shamir/client');
-const { ShamirClient } = require('shamir-client');
+const { ShamirClient } = require('@shamir/client-node');
 const { startMatrixServer } = require('../helpers/matrix-server');
 
 module.exports = async function ({ test, assertEq }) {

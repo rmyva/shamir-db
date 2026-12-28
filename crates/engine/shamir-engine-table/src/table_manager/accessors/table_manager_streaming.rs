@@ -389,7 +389,7 @@ impl TableManager {
                     // Fallbacks (serial): counter error → 0 rows; small
                     // estimate; or a history backend that does NOT scan
                     // ranges NATIVELY (a default-range backend such as
-                    // `CachedStore` would make every chunk re-read all
+                    // `MemBufferStore` would make every chunk re-read all
                     // earlier keys — ordering alone is not a perf proof).
                     // The raw counter: an estimate must not count the table.
                     let estimate = self.counter.get().await.unwrap_or(0);

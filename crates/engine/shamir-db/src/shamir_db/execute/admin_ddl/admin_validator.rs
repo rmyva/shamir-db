@@ -16,6 +16,7 @@ use shamir_types::mpack;
 use super::admin_dispatch::{explicit_migration_target, ShamirAdminExecutor};
 use super::helpers::{admin_result, admin_typed_result};
 use super::scope_pin::NameHeld;
+use crate::shamir_db::execute::admin_function_wire::validate_lang;
 use shamir_query_types::read::receipts::{
     FunctionValidatorReceiptDto, ListValidatorsReceipt, TypedReplyDto, ValidatorBindingRow,
 };
@@ -73,11 +74,24 @@ impl ShamirAdminExecutor {
         // target reservations and the persist + registry swap — no
         // per-target ACL is invented; the registration ACL above precedes
         // admission.
+        // Lang-aware dispatch, mirroring the function wire (`validate_lang`):
+        // the explicit `lang` must name the supplied payload field.
+        let payload_kind = if op.source.is_some() {
+            Some("source")
+        } else if op.wasm.is_some() {
+            Some("wasm")
+        } else {
+            None
+        };
+        if let Some(bad_lang) = validate_lang(op.lang.as_deref(), payload_kind).err() {
+            return Err(err_code("invalid_request", bad_lang));
+        }
         let id = if let Some(ref source) = op.source {
+            debug_assert_eq!(op.lang.as_deref(), Some("shamir"));
             on_heap(|| {
                 self.shamir.create_validator_admitted(
                     &op.create_validator,
-                    FunctionSource::Source(source),
+                    FunctionSource::Shamir(source),
                     op.replace,
                     self.actor.clone(),
                     admission,

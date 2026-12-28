@@ -19,7 +19,7 @@ import {
   TRANSIENT_STATUSES,
 } from '../../support/errors.js';
 import { responseError } from '../../visibility/errors.js';
-import { CURRENT_QUERY_LANG_VERSION } from '../scram.js';
+import { negotiateQueryVersion } from '../scram.js';
 import { RestClient, type RestFetch } from './client.js';
 import { requestDeadline } from '../../client/api/deadline.js';
 import { isRepeatable, refusedRequest } from '../../client/api/repeatable.js';
@@ -37,9 +37,14 @@ export interface RestSessionHost {
   control(request: object): Promise<Reply>;
   /**
    * Lower names to ids, encode, hand the bytes to `transport`, and decode and
-   * name the reply bytes.
+   * name the reply bytes. The REST session's negotiated major is stamped over
+   * the builder-embedded `query_version` constant.
    */
-  carry(request: object, transport: (body: Uint8Array) => Promise<Uint8Array>): Promise<Reply>;
+  carry(
+    request: object,
+    transport: (body: Uint8Array) => Promise<Uint8Array>,
+    queryVersion: number,
+  ): Promise<Reply>;
 }
 
 /** Options of `ShamirClient.openRestSession`. */
@@ -97,6 +102,8 @@ export class RestSession {
   readonly authority: string;
   /** Absolute session expiry (unix nanoseconds). */
   readonly expiresAtNs: bigint;
+  /** Query-language major negotiated from the `rest_session_opened` range. */
+  readonly queryVersion: number;
 
   private constructor(
     host: RestSessionHost,
@@ -105,6 +112,7 @@ export class RestSession {
     authority: string,
     expiresAtNs: bigint,
     pinned: boolean,
+    queryVersion: number,
   ) {
     this.#pinned = pinned;
     this.#host = host;
@@ -112,6 +120,7 @@ export class RestSession {
     this.#requestTimeoutMs = requestTimeoutMs;
     this.authority = authority;
     this.expiresAtNs = expiresAtNs;
+    this.queryVersion = queryVersion;
   }
 
   static async open(
@@ -143,7 +152,17 @@ export class RestSession {
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
     });
     const expiresAtNs = u64(opened['expires_at_ns'], 'expiry');
-    return new RestSession(host, client, requestTimeoutMs, authority, expiresAtNs, pinnedFetch !== undefined);
+    // The REST reply announces the listener's query-version range (the two
+    // appended members of `RestSessionOpened`). They are decoder-optional
+    // `Option<u8>` — a grant without them decodes both members as `null`, and
+    // the open refuses with the typed error here, before the first request.
+    const serverMin = typeof opened['query_version_min'] === 'number' ? opened['query_version_min'] : null;
+    const serverMax = typeof opened['query_version_max'] === 'number' ? opened['query_version_max'] : null;
+    const queryVersion = negotiateQueryVersion(serverMin, serverMax);
+    return new RestSession(
+      host, client, requestTimeoutMs, authority, expiresAtNs,
+      pinnedFetch !== undefined, queryVersion,
+    );
   }
 
   /** `GET /shamir/v1/ping`. */
@@ -170,7 +189,7 @@ export class RestSession {
         requestNonce: nonces.slice(0, REST_NONCE_BYTES),
         requestTimeoutMs: requestDeadline(this.#requestTimeoutMs, request),
       });
-    });
+    }, this.queryVersion);
     const reply = await carried.catch((error: unknown) => {
       const refused = this.#pinned && error instanceof RestHttpError && TRANSIENT_STATUSES.has(error.status);
       if ((error instanceof RestUnknownOutcomeError || error instanceof RestHttpError)
@@ -188,7 +207,7 @@ export class RestSession {
   /** A stateless batch, as `ShamirClient.execute`. */
   async execute(db: string, batch: object): Promise<BatchResponse> {
     const reply = expectKind(
-      await this.request({ op: 'execute', query_version: CURRENT_QUERY_LANG_VERSION, db, batch }),
+      await this.request({ op: 'execute', query_version: this.queryVersion, db, batch }),
       'batch',
     );
     return reply['response'] as BatchResponse;

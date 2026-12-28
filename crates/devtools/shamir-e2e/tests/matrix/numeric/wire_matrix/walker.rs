@@ -32,7 +32,9 @@ fn walker_drains_production_auth_ok_hinted_frame() {
 }
 
 /// First 8 slots of a well-formed `auth_ok` (signature/pubkey/ids as
-/// BIN, expiry + ticket + query-version scalars).
+/// BIN, expiry + ticket scalars). The version slot is built as the
+/// announced `[min, max]` fixarray (0x92) a server emits once it
+/// announces its supported query-language range.
 fn auth_ok_head() -> Vec<u8> {
     let mut bytes = vec![0x9b]; // fixarray(11)
     bytes.extend_from_slice(&[0xc4, 0x20]); // bin8, 32
@@ -46,8 +48,21 @@ fn auth_ok_head() -> Vec<u8> {
     bytes.push(0x01); // expires_at_ns
     bytes.extend_from_slice(&[0xc4, 0x00]); // bin8, 0: resumption_ticket
     bytes.push(0x00); // resumption_expires_at_ns
-    bytes.push(0x00); // server_query_version
+    bytes.extend_from_slice(&[0x92, 0x05, 0x05]); // [min, max] = [5, 5]
     bytes
+}
+
+/// The legacy shape: a scalar version slot must still drain (a server
+/// that does not announce, or the committed production vectors).
+#[test]
+fn walker_drains_scalar_query_version_slot() {
+    let mut bytes = auth_ok_head();
+    // Replace the announced [min, max] pair with the legacy scalar.
+    let head_len = bytes.len();
+    bytes.truncate(head_len - 3);
+    bytes.push(0x00); // server_query_version scalar
+    bytes.extend_from_slice(&[0xc0; 3]); // rotation, KDF hint, dictionaries
+    decode_auth_ok_frame(&bytes).expect("scalar version slot drains");
 }
 
 /// The tail slots may carry the full marker set the server can emit:

@@ -1,6 +1,6 @@
 use crate::repo::RepoInstance;
 use crate::repo::RepoWritePermit;
-use crate::table::{MigrationFreezeError, MigrationFreezeGuard, TableManager};
+use crate::table::{RenameFreezeError, RenameFreezeGuard, TableManager};
 use crate::tx::CommitError;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_tx::repo_tx_gate::VisibleOutcome;
@@ -16,7 +16,7 @@ const RENAME_VISIBILITY_WAIT: Duration = Duration::from_millis(200);
 /// drops first on return or cancellation and can safely restore attachment.
 pub(crate) struct RenameFreeze {
     source: TableManager,
-    freeze: Option<MigrationFreezeGuard>,
+    freeze: Option<RenameFreezeGuard>,
 }
 
 impl RenameFreeze {
@@ -24,13 +24,11 @@ impl RenameFreeze {
     /// then mark its manager detached for the duration of this attempt.
     pub(crate) async fn begin(source: TableManager, permit: &RepoWritePermit) -> DbResult<Self> {
         let freeze = source
-            .begin_migration_freeze_admitted_impl(permit)
+            .begin_rename_freeze_admitted_impl(permit)
             .await
             .map_err(|error| match error {
-                MigrationFreezeError::Storage(error) => error,
-                MigrationFreezeError::MigrationFrozen { table } => {
-                    DbError::MigrationFrozen { table }
-                }
+                RenameFreezeError::Storage(error) => error,
+                RenameFreezeError::RenameFrozen { table } => DbError::RenameFrozen { table },
             })?;
         source.detach_for_rename();
         Ok(Self {
@@ -92,35 +90,29 @@ impl Drop for RenameFreeze {
 }
 
 /// Facade twin of the table-internal freeze entry points: maps the
-/// table-local `MigrationFreezeError` into the public `CommitError`
+/// table-local `RenameFreezeError` into the public `CommitError`
 /// contract for shamir-db.
-pub async fn begin_migration_freeze(
-    table: &TableManager,
-) -> Result<MigrationFreezeGuard, CommitError> {
+pub async fn begin_rename_freeze(table: &TableManager) -> Result<RenameFreezeGuard, CommitError> {
     table
-        .begin_migration_freeze_impl()
+        .begin_rename_freeze_impl()
         .await
         .map_err(|error| match error {
-            MigrationFreezeError::Storage(error) => CommitError::Storage(error),
-            MigrationFreezeError::MigrationFrozen { table } => {
-                CommitError::MigrationFrozen { table }
-            }
+            RenameFreezeError::Storage(error) => CommitError::Storage(error),
+            RenameFreezeError::RenameFrozen { table } => CommitError::RenameFrozen { table },
         })
 }
 
-/// Admitted variant of [`begin_migration_freeze`]; the caller holds the
+/// Admitted variant of [`begin_rename_freeze`]; the caller holds the
 /// repository write permit.
-pub async fn begin_migration_freeze_admitted(
+pub async fn begin_rename_freeze_admitted(
     table: &TableManager,
     permit: &RepoWritePermit,
-) -> Result<MigrationFreezeGuard, CommitError> {
+) -> Result<RenameFreezeGuard, CommitError> {
     table
-        .begin_migration_freeze_admitted_impl(permit)
+        .begin_rename_freeze_admitted_impl(permit)
         .await
         .map_err(|error| match error {
-            MigrationFreezeError::Storage(error) => CommitError::Storage(error),
-            MigrationFreezeError::MigrationFrozen { table } => {
-                CommitError::MigrationFrozen { table }
-            }
+            RenameFreezeError::Storage(error) => CommitError::Storage(error),
+            RenameFreezeError::RenameFrozen { table } => CommitError::RenameFrozen { table },
         })
 }

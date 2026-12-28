@@ -1,7 +1,6 @@
 #![allow(deprecated)]
 
 use crate::error::DbError;
-use crate::storage_cached::CachedStore;
 use crate::storage_in_memory::{InMemoryRepo, InMemoryStore};
 use crate::storage_membuffer::{MemBufferConfig, MemBufferStore};
 use crate::tests::types_tests::run_batch_store_tests;
@@ -391,13 +390,16 @@ async fn fully_unwrap_drills_through_chain() {
     let seed_key = RecordKey::from_slice(b"chain-key");
     let seed_val = Bytes::from_static(b"chain-val");
 
-    // Build Cached → MemBuffer → InMemory
+    // Build ReadCache → MemBuffer → InMemory
     let raw: Arc<dyn Store> = Arc::new(InMemoryStore::new());
     let mb: Arc<dyn Store> = Arc::new(MemBufferStore::new(
         Arc::clone(&raw),
         MemBufferConfig::default(),
     ));
-    let cached: Arc<dyn Store> = Arc::new(CachedStore::new_sync(mb.clone()).await.unwrap());
+    let cached: Arc<dyn Store> = Arc::new(crate::storage_membuffer::ReadCacheStore::new(
+        mb.clone(),
+        MemBufferConfig::default(),
+    ));
 
     let unwrapped = fully_unwrap_store(&cached).await;
 

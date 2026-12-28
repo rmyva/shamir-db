@@ -19,9 +19,7 @@ mod users;
 pub(in crate::shell) use catalogue::{DbCli, IndexCli, RepoCli, SchemaCli, TableCli};
 pub(in crate::shell) use code::{FunctionCli, ValidatorCli};
 pub(in crate::shell) use migrate::{plan_migration, MigrationStep};
-pub(in crate::shell) use operate::{
-    plan_changes, plan_wait, DdlCli, EngineMigrationCli, HoldsCli, ShapesCli,
-};
+pub(in crate::shell) use operate::{plan_changes, plan_wait, DdlCli, HoldsCli, ShapesCli};
 pub(in crate::shell) use plan::{Guard, Plan, Refusal, Work};
 pub(in crate::shell) use replication::ReplicationCli;
 pub(in crate::shell) use users::{GroupCli, RoleCli, UserCli};

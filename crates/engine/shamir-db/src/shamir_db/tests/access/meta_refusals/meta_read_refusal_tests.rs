@@ -225,8 +225,6 @@ async fn get_buffer_config_owner_sees_seeded_config() {
         max_bytes: 123456,
         max_entries: 321,
         ttl_ms: Some(987),
-        flush_interval_ms: 456,
-        flush_batch_size: 23,
     };
     // Seeded through the engine: the DDL op refuses a table with no write
     // buffer, and this test is about the read.
@@ -236,8 +234,7 @@ async fn get_buffer_config_owner_sees_seeded_config() {
             max_bytes: cfg.max_bytes,
             max_entries: cfg.max_entries,
             ttl_ms: cfg.ttl_ms,
-            flush_interval_ms: cfg.flush_interval_ms,
-            flush_batch_size: cfg.flush_batch_size,
+            ..MemBufferConfig::default()
         })
         .await
         .unwrap();

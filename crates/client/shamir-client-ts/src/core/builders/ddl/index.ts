@@ -22,9 +22,6 @@ import {
   removeSchemaRule,
   getTableSchema,
   describeTable,
-  startMigration,
-  commitMigration,
-  rollbackMigration,
 } from './ddl-schema.js';
 import {
   currentOnly,
@@ -33,7 +30,6 @@ import {
   setBufferConfig,
   getBufferConfig,
   alterBufferConfig,
-  migrationStatus,
   setRetention,
   purgeHistory,
   changesSince,
@@ -108,9 +104,6 @@ export {
   removeSchemaRule,
   getTableSchema,
   describeTable,
-  startMigration,
-  commitMigration,
-  rollbackMigration,
 } from './ddl-schema.js';
 
 export {
@@ -141,7 +134,6 @@ export {
   setBufferConfig,
   getBufferConfig,
   alterBufferConfig,
-  migrationStatus,
   setRetention,
   purgeHistory,
   changesSince,
@@ -185,7 +177,6 @@ export const ddl = {
   setBufferConfig,
   getBufferConfig,
   alterBufferConfig,
-  migrationStatus,
   createFunction,
   dropFunction,
   renameFunction,
@@ -222,9 +213,6 @@ export const ddl = {
   renameRepo,
   renameDb,
   renameIndex,
-  startMigration,
-  commitMigration,
-  rollbackMigration,
   startBackup,
   backupStatus,
   cancelBackup,

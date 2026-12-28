@@ -13,7 +13,7 @@ import type { Platform } from '../support/platform.js';
 import { Point } from '@noble/ed25519';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
-import { ChallengeLayoutError, ServerIdentityChangedError } from '../support/errors.js';
+import { ChallengeLayoutError, QueryVersionIncompatibleError, ServerIdentityChangedError } from '../support/errors.js';
 
 /** 14-byte ASCII header — must equal `AUTH_V1` in domain_tags.rs. */
 const AUTH_V1 = new TextEncoder().encode('SHAMIR-AUTH-v1');
@@ -55,6 +55,28 @@ export const SUPPORTED_VERSION = 0x02;
  * scope request grammar; the server accepts no older version.
  */
 export const CURRENT_QUERY_LANG_VERSION = 5;
+
+/**
+ * Pick the HIGHEST query-language major both sides support, mirroring the
+ * Rust client (`client/handshake/version.rs`): this client supports exactly
+ * `CURRENT_QUERY_LANG_VERSION`; a peer that announces no range (legacy scalar
+ * or fully absent) is refused, as is any peer whose range misses it. Throws
+ * {@link QueryVersionIncompatibleError} naming both ranges before the first
+ * request.
+ */
+export function negotiateQueryVersion(serverMin: number | null, serverMax: number | null): number {
+  const clientMin = CURRENT_QUERY_LANG_VERSION;
+  const clientMax = CURRENT_QUERY_LANG_VERSION;
+  if (serverMin === null || serverMax === null || serverMax === 0) {
+    throw new QueryVersionIncompatibleError(clientMin, clientMax, serverMin, serverMax);
+  }
+  const lo = Math.max(clientMin, serverMin);
+  const hi = Math.min(clientMax, serverMax);
+  if (lo > hi) {
+    throw new QueryVersionIncompatibleError(clientMin, clientMax, serverMin, serverMax);
+  }
+  return hi;
+}
 
 /** KDF parameters as carried in the server `challenge`. */
 export interface KdfParams {

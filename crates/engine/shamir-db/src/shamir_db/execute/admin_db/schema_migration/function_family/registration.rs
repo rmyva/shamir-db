@@ -134,9 +134,17 @@ impl Registration {
         lang: Option<&str>,
     ) -> Result<bool, BatchError> {
         match (source, wasm, lang) {
-            (Some(source), None, lang @ (None | Some("rust" | "shamir"))) => {
-                Ok(self.lang == lang.unwrap_or("rust") && self.source.as_deref() == Some(source))
+            // No default-to-rust: the op must name its source lang explicitly,
+            // same rule (and same messages) as the direct create path. The
+            // stored row's lang — including legacy "rust" rows — is compared
+            // by exact equality on the read side.
+            (Some(source), None, Some(lang)) => {
+                Ok(self.lang == lang && self.source.as_deref() == Some(source))
             }
+            (Some(_), None, None) => Err(coded(
+                "invalid_request",
+                "lang is required for source; accepted value: \"shamir\"".to_string(),
+            )),
             (None, Some(wasm), None | Some("wasm")) => {
                 let bytes = STANDARD.decode(wasm).map_err(|_| invalid_request())?;
                 Ok(self.lang == "wasm" && self.bytes == bytes)

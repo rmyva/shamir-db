@@ -61,6 +61,10 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  /** Canonical re-encode of a lane #2618(b) flipped accept row whose `hex`
+   * still carries the unknown member the TS client skips (the adapter
+   * re-encode drops it); absent when the row is already canonical. */
+  readonly canonicalHex?: string;
   readonly error?: string;
   /** Wire name of the sampled root variant (root-family accept vectors). */
   readonly variant?: string;
@@ -190,7 +194,6 @@ describe('shared numeric vectors: fixture integrity', () => {
       'queryrecord-reject-full-bin-trailing',
       'queryrecord-reject-full-duplicate-member',
       'queryrecord-reject-full-named-slot',
-      'queryrecord-reject-full-unknown-member',
       'queryrecord-reject-infinity',
       'queryrecord-reject-named-tag22',
       'queryrecord-reject-named-tag23',
@@ -199,24 +202,32 @@ describe('shared numeric vectors: fixture integrity', () => {
       'queryrecord-reject-negative-infinity',
       'queryrecord-reject-projection-duplicate-member',
       'queryrecord-reject-projection-scalar',
-      'queryrecord-reject-projection-unknown-member',
       'queryrecord-reject-raw-outer-bin',
       'queryrecord-reject-reserved-id-3',
       'queryrecord-reject-result-duplicate-member',
       'queryrecord-reject-result-map',
       'queryrecord-reject-result-trailing',
-      'queryrecord-reject-result-unknown-member',
       'queryrecord-reject-tag22-raw-bin-value',
       'queryrecord-reject-tag23-bin-value',
       'queryrecord-reject-tag24-binary-map-row',
       'queryrecord-reject-typed-plan-empty-map',
       'queryrecord-reject-unknown-id-8',
     ]);
-    // The shared Rust JSON now carries 435 rejects (11 token accepts
-    // reclassified, two key-choice refusals added, the eight
-    // `*-network-refused` artifact rows are accept rows again, two REST
-    // session rows).
-    expect(rejects.length).toBe(435);
+    // The shared Rust JSON now carries 419 rejects: the lane #2618(b)
+    // reclassification flipped 16 rows to accept now — the 13
+    // `typed-reply-*-unknown-member` rows plus the 3
+    // `queryrecord-reject-{full,projection,result}-unknown-member` rows —
+    // each re-encoded canonically with the unknown member dropped,
+    // alongside the earlier reclassifications; the #2618 nested-extension
+    // lane added one `typed-reply-*-nested-duplicate-member` reject beside
+    // each of the 10 new NESTED `typed-reply-*-nested-unknown-member`
+    // accept rows (BufferConfigDto in id 20 and DESCRIBE TABLE, Retention,
+    // FieldRuleDto, CompareDto and ForeignKeyDto at field-rule members
+    // 16/17, SchemaMigrationMetadata, SchemaMigrationPredecessor,
+    // SchemaMigrationTarget, ResourceRef); the #2618 round-2 lane adds the
+    // `reject-dbresponse-batch-tombstone-member6` reject (the tombstoned
+    // `BatchResponse` member 6 stays refused inside a success reply).
+    expect(rejects.length).toBe(430);
   });
 
   it('every vector name is unique', () => {
@@ -283,7 +294,9 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       // Regenerated from the shared JSON against the committed SLICE_ADAPTERS
       // table (round C4m adapter membership + the serde_bytes::ByteBuf spell +
       // `batch-request-minimal`, the three `DVal` rows and the nine
-      // `WireFault` rows).
+      // `WireFault` rows), plus the three lane #2618(b) flipped
+      // `queryrecord-reject-*-unknown-member` rows (type `QueryRecord`;
+      // canonical re-encode drops the skipped unknown member).
       'batch-op-cancel-cursor-admin',
       'batch-op-cancel-journal-hold',
       'batch-op-cancel-request',
@@ -366,7 +379,9 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'queryrecord-projection-nested-reflective-key',
       'queryrecord-projection-present-id',
       'queryrecord-projection-present-nil',
-      'typed-reply-status-error',
+      'queryrecord-reject-full-unknown-member',
+      'queryrecord-reject-projection-unknown-member',
+      'queryrecord-reject-result-unknown-member',
       'queryrecord-result-binary-scalar',
       'queryrecord-result-nested-reflective-key',
       'queryrecord-result-scalar-absent-id',
@@ -392,10 +407,10 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'schema-migration-metadata-canonical',
       'subscribeop-full',
       'subscribeop-minimal',
+      'subscription-source-events-put',
       // Round fkts5: `SubscriptionSource` is the adapter-owned custom numeric
       // codec (numeric-keyed map 0/2/4), so its JSON accept rows are adapter
       // vectors (source.rs 74-120; subscription_tests.rs SOURCE_MINIMAL etc.).
-      'subscription-source-events-put',
       'subscription-source-minimal',
       'subscription-source-with-filter',
       'table-ref-main',
@@ -405,24 +420,32 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'transaction-info-indeterminate',
       'transaction-info-minimal',
       'transaction-info-populated',
-      'wire-fault-as_of_future_version',
+      'typed-reply-status-error',
       'wire-fault-as_of_below_history_floor',
+      'wire-fault-as_of_future_version',
       'wire-fault-as_of_reopen_required',
       'wire-fault-as_of_visibility_timeout',
       'wire-fault-backup_invalid_destination',
       'wire-fault-backup_io_error',
+      'wire-fault-buffer_config_no_effect',
+      'wire-fault-cross_family_collision',
+      'wire-fault-cursor_id_conflict',
+      'wire-fault-gateway_op_disallowed',
       'wire-fault-hmac_mismatch',
       'wire-fault-hmac_required',
       'wire-fault-internal',
       'wire-fault-invalid_owner',
+      'wire-fault-invalid_username',
       'wire-fault-leaf-faults',
       'wire-fault-lock_timeout',
+      'wire-fault-missing_required',
       'wire-fault-nesting_too_deep',
       'wire-fault-nesting_too_deep-limit',
-      'wire-fault-missing_required',
       'wire-fault-online_backup_follower_read_only',
       'wire-fault-permission_denied',
       'wire-fault-read_only_replica',
+      'wire-fault-rename_index_failed',
+      'wire-fault-repository_replaced',
       'wire-fault-resync_required',
       'wire-fault-schema-leaf-faults',
       'wire-fault-schema_migration_checksum_mismatch',
@@ -437,30 +460,23 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
       'wire-fault-schema_migration_predecessor_mismatch',
       'wire-fault-server_busy',
       'wire-fault-timeout',
+      'wire-fault-transaction_aborted',
+      'wire-fault-tx_already_open',
       'wire-fault-tx_handle_conflict',
       'wire-fault-tx_not_found',
+      'wire-fault-tx_rollback_only',
       'wire-fault-tx_too_large',
-      'wire-fault-unique_requires_index',
-      'wire-fault-rename_index_failed',
-      'wire-fault-cross_family_collision',
-      'wire-fault-repository_replaced',
-      'wire-fault-gateway_op_disallowed',
-      'wire-fault-invalid_username',
-      'wire-fault-tx_already_open',
       'wire-fault-tx_wrong_db',
       'wire-fault-tx_wrong_repo',
+      'wire-fault-unique_requires_index',
       'wire-fault-unknown_repo_scope',
-      'wire-fault-buffer_config_no_effect',
-      'wire-fault-cursor_id_conflict',
-      'wire-fault-unsupported_query_version',
-      'wire-fault-transaction_aborted',
-      'wire-fault-tx_rollback_only',
       'wire-fault-unknown_repo_scope-op',
+      'wire-fault-unsupported_query_version',
       'wire-fault-user_exists',
       'wire-fault-visibility_future_version',
       'wire-fault-visibility_wait_invalid',
       'wire-fault-write_committed_visibility_pending',
-    ].sort());
+    ]);
     const failures: string[] = [];
     const budget = sliceDepthBudget();
     for (const vector of adapterAccepts) {
@@ -474,8 +490,12 @@ describe('shared numeric vectors: accept vectors round trip byte for byte', () =
         const writer = new WireWriter();
         adapter.write(writer, decoded, budget);
         const actual = hexOf(writer.finish());
-        if (actual !== vector.hex) {
-          failures.push(`${vector.name}: adapter re-encoded ${actual} != ${vector.hex}`);
+        // A lane #2618(b) flipped row carries the unknown member its client
+        // skips, so its canonical re-encode drops it: compare against the
+        // row's `canonicalHex` when the row carries one.
+        const expected = vector.canonicalHex ?? vector.hex;
+        if (actual !== expected) {
+          failures.push(`${vector.name}: adapter re-encoded ${actual} != ${expected}`);
         }
       } catch (error) {
         failures.push(`${vector.name} (${vector.type}): ${String(error)}`);
@@ -633,6 +653,10 @@ describe('shared numeric vectors: reject vectors throw the typed error', () => {
   }
 
   it('every reject vector throws WireStrictError with the JSON error kind', () => {
+    // No exclusions since lane #2618(b): the Rust JSON pins EVERY current
+    // reject row (the formerly legacy extensible payload rows are accept
+    // rows now, exercised by the accept tests above and by
+    // typed-reply-families.test.ts).
     const failures: string[] = [];
     for (const vector of rejects) {
       const observed = observeReject(vector);

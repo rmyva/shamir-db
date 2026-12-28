@@ -641,7 +641,7 @@ impl MvccStore {
     /// Used ONLY by `TableManager::list_stream_with_tombstones`, in turn used
     /// ONLY by `read_as_of`'s enumeration. Every other caller of the
     /// tombstone-suppressing `current_stream` (`table_manager_sorted_index.rs`,
-    /// `table_manager_replication.rs`, `migration/coordinator.rs`, the normal
+    /// the normal
     /// `Latest` read path) is unaffected — they keep calling `current_stream`
     /// unchanged.
     ///

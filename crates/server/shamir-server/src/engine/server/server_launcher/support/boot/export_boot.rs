@@ -55,8 +55,7 @@ pub(super) fn maybe_online_export(
             sessions: Some(sessions),
         },
     );
-    let enabled =
-        node_mode == NodeMode::ReadWrite && !config.security.enable_experimental_migration_api;
+    let enabled = node_mode == NodeMode::ReadWrite;
     let service = if enabled { service.enable() } else { service };
     Ok(Some(Arc::new(service)))
 }

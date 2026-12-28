@@ -382,7 +382,8 @@ function setup(socket: FakeSocket, authOk: Uint8Array, dictionaries: DictionaryS
         generationNonce: new Uint8Array(32).fill(0x33),
         connectionNonce: new Uint8Array(32).fill(0x44),
         expiresAtNs: EXPIRES,
-        serverQueryVersion: 2,
+        serverQueryVersion: 6,
+        serverQueryVersionMin: 2,
         dictionaries,
       },
     }));

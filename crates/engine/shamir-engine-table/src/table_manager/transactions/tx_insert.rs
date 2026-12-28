@@ -150,14 +150,11 @@ impl TableManager {
             let tx_id = Some(tx.tx_id);
             index_ops = self.plan_insert_ops(rid, value, tx_id).await?;
             index_ops.extend(self.plan_base_index_insert_ops(rid, value).await?);
-
-            // Staging is ensured before vector staging; if `stage_mutation` below fails, the
-            // empty staging stays in the write set and this tx loses the read-only commit fast path.
-            tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
-            // HIGH-6: stage HNSW vectors tx-locally (not into the live graph).
-            self.stage_vectors(rid, value, tx).await;
         }
 
+        // #2601: the row is staged (with the index ops) by the fallible
+        // `stage_mutation` below; the HNSW vectors are routed AFTER it, so a
+        // refusal there leaves neither the row nor its vector in the tx.
         self.stage_mutation(
             StagedMutation {
                 data_op: KvOp::Set(RecordKey::from_slice(rid.as_bytes()), bytes),
@@ -167,6 +164,10 @@ impl TableManager {
             tx,
         )
         .await?;
+        if self.has_any_index() {
+            // HIGH-6: stage HNSW vectors tx-locally (not into the live graph).
+            self.stage_vectors(rid, value, tx).await;
+        }
 
         // F-50 (#869) + F-50 Step 2 (#870) + P0-2 (#958): capture this table's
         // index2 / sorted / base_index generation (values read ABOVE, before the
@@ -323,6 +324,11 @@ impl TableManager {
         // empty staging stays in the write set and this tx loses the read-only commit fast path.
         tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
         let mut index_ops: Vec<shamir_tx::IndexWriteOp> = Vec::new();
+        // #2601: vectors extracted during the fallible per-row loop below are
+        // COLLECTED here and staged only after the last fallible step, so a
+        // statement refused at a later row leaves neither its rows nor its
+        // vectors.
+        let mut pending_vectors: Vec<(RecordId, Vec<f32>)> = Vec::new();
         if self.has_any_index() {
             // 4. Take the index2 backend snapshot ONCE, then drive both
             //    plan_insert_tx (stateless ops → index_write_set) and
@@ -350,7 +356,7 @@ impl TableManager {
                     self.stamp_index2_provenance(backend, &mut ops).await;
                     index_ops.extend(ops);
                     if let Some(vec) = backend.staged_vector(*rid, v).await {
-                        tx.stage_vector(token, *rid, vec);
+                        pending_vectors.push((*rid, vec));
                     }
                 }
             }
@@ -395,6 +401,15 @@ impl TableManager {
                 .zip(staged_bytes)
                 .map(|(k, v)| (k.into(), v)),
         );
+
+        // #2601: the rows are staged above; stage the collected vectors now —
+        // AFTER the last fallible step of the statement (the per-row
+        // `plan_insert_tx` / batch planners above and the `to_bytes`
+        // serialization) — so a refusal at a later row leaves neither the
+        // refused statement's rows nor its vectors in the tx.
+        for (rid, vec) in pending_vectors {
+            tx.stage_vector(token, rid, vec);
+        }
 
         // 7. Merge index_ops + counter delta in one go.
         tx.index_write_set
@@ -548,6 +563,11 @@ impl TableManager {
         // empty staging stays in the write set and this tx loses the read-only commit fast path.
         tx.ensure_table_staging(token, &self.name, self.table.data_store().clone());
         let mut index_ops: Vec<shamir_tx::IndexWriteOp> = Vec::new();
+        // #2601: vectors extracted during the fallible per-row loop below are
+        // COLLECTED here and staged only after the last fallible step, so a
+        // statement refused at a later row leaves neither its rows nor its
+        // vectors.
+        let mut pending_vectors: Vec<(RecordId, Vec<f32>)> = Vec::new();
         if self.has_any_index() {
             // 4. Take the index2 backend snapshot ONCE, then drive both
             //    plan_insert_tx (stateless ops → index_write_set) and
@@ -573,7 +593,7 @@ impl TableManager {
                     self.stamp_index2_provenance(backend, &mut ops).await;
                     index_ops.extend(ops);
                     if let Some(vec) = backend.staged_vector(*rid, view).await {
-                        tx.stage_vector(token, *rid, vec);
+                        pending_vectors.push((*rid, vec));
                     }
                 }
             }
@@ -604,6 +624,14 @@ impl TableManager {
                 .zip(staged.iter().cloned())
                 .map(|(k, v)| (k.into(), v)),
         );
+
+        // #2601: the rows are staged above; stage the collected vectors now —
+        // AFTER the last fallible step of the statement (the per-row
+        // `plan_insert_tx` / batch planners above) — so a refusal at a later
+        // row leaves neither the refused statement's rows nor its vectors.
+        for (rid, vec) in pending_vectors {
+            tx.stage_vector(token, rid, vec);
+        }
 
         // 7. Merge index_ops + counter delta in one go.
         tx.index_write_set

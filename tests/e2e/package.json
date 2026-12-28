@@ -2,7 +2,7 @@
   "name": "shamir-e2e",
   "private": true,
   "version": "0.1.0",
-  "description": "End-to-end test harness for ShamirDB — uses the shamir-client native binding to drive a real server subprocess through the full TLS+SCRAM+Batch flow.",
+  "description": "End-to-end test harness for ShamirDB — uses the @shamir/client-node native binding to drive a real server subprocess through the full TLS+SCRAM+Batch flow.",
   "engines": {
     "node": ">=22.12"
   },
@@ -16,6 +16,6 @@
   "dependencies": {
     "@msgpack/msgpack": "3.1.3",
     "@shamir/client": "file:../../crates/client/shamir-client-ts",
-    "shamir-client": "file:../../crates/client/shamir-client-node"
+    "@shamir/client-node": "file:../../crates/client/shamir-client-node"
   }
 }

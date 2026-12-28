@@ -174,6 +174,14 @@ fn query_record_numeric_result_roundtrips_scalar_and_nested_reflective_key() {
     assert_eq!(wire_encode(&absent).unwrap(), absent_golden);
     assert_eq!(wire_decode::<QueryRecord>(&absent_golden).unwrap(), absent);
 
+    // An unknown payload member id is skipped (success replies gain optional
+    // members): payload map 2 entries ((0 -> 7), (2 -> 1)) decodes as the
+    // canonical tag-24 row holding 7 with no record id.
+    let skipped_unknown = [0x81, 0x18, 0x82, 0x00, 0x07, 0x02, 0x01];
+    let decoded = wire_decode::<QueryRecord>(&skipped_unknown).unwrap();
+    assert_eq!(decoded, QueryRecord::Result(DVal::Int(7), None));
+    assert_eq!(wire_encode(&decoded).unwrap(), absent_golden);
+
     let id = RecordId::try_from_bytes(&[0; 16]).unwrap();
     let present = QueryRecord::Result(DVal::Int(7), Some(id));
     let mut present_golden = vec![0x81, 0x18, 0x82, 0x00, 0x07, 0x01, 0xb0];
@@ -217,7 +225,7 @@ fn query_record_numeric_envelopes_reject_invalid_shapes_and_members() {
         &[0x81, 0x17, 0x81, 0x00, 0x81, 0xa1, b'x', 1], // named slot
         &[0x81, 0x18, 0x81, 0x00, 0x07, 0x07],       // trailing byte
         &[0x81, 0x18, 0x82, 0x00, 0x07, 0x01, 0xc0], // nil ID
-        &[0x81, 0x18, 0x82, 0x00, 0x07, 0x02, 0x01], // unknown member
+        &[0x81, 0x18, 0x83, 0x00, 0x07, 0x02, 0x01, 0x02, 0xc2], // duplicate unknown member
         &[0x81, 0x18, 0x82, 0x00, 0x07, 0x00, 0x08], // duplicate member
     ];
     // Tag 31 is assigned to no row variant (the TypedReply reply types and

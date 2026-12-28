@@ -29,6 +29,49 @@ import type {
 import { repoOrDefault } from './ddl-schema.js';
 import { canonicalBatchOp } from '../../protocol/hmac.js';
 
+const RUST_LANG_GUIDANCE =
+  "build with `cargo build --target wasm32-unknown-unknown --release` and upload the wasm module";
+
+/**
+ * Caller-side `lang` requirement (canonical defaults are UNCHANGED):
+ * a `source` spec REQUIRES `lang: 'shamir'` (the only accepted value);
+ * a `wasm` module keeps `lang` optional (`'wasm'` when present).
+ * `'rust'` is refused with wasm-build guidance.
+ */
+function requireLangForSource(
+  api: string,
+  lang: FunctionLang | undefined,
+  hasSource: boolean,
+  hasWasm: boolean,
+): void {
+  if (hasSource) {
+    if (lang === undefined) {
+      throw new TypeError(
+        `${api}: lang is required when source is set — the only accepted value is 'shamir'`,
+      );
+    }
+    if (lang === 'rust') {
+      throw new TypeError(
+        `${api}: lang 'rust' is not accepted for source — the only accepted value is 'shamir'; ${RUST_LANG_GUIDANCE}`,
+      );
+    }
+    if (lang !== 'shamir') {
+      throw new TypeError(
+        `${api}: lang '${lang}' is not accepted for source — the only accepted value is 'shamir'`,
+      );
+    }
+  } else if (hasWasm && lang !== undefined && lang !== 'wasm') {
+    if (lang === 'rust') {
+      throw new TypeError(
+        `${api}: lang 'rust' is not accepted for wasm — the only accepted value is 'wasm'; ${RUST_LANG_GUIDANCE}`,
+      );
+    }
+    throw new TypeError(
+      `${api}: lang '${lang}' is not accepted for wasm — the only accepted value is 'wasm'`,
+    );
+  }
+}
+
 
 /** Create (or replace) a stored function. */
 export function createFunction(
@@ -36,7 +79,10 @@ export function createFunction(
   opts?: {
     source?: string;
     wasm?: string;
-    /** Source language; set on the op only when defined. */
+    /**
+     * Source language; REQUIRED (must be `'shamir'`) when `source` is set,
+     * optional (`'wasm'`) for `wasm`. Set on the op only when defined.
+     */
     lang?: FunctionLang;
     /** Optimization policy; set on the op only when defined. */
     optimize?: FunctionOptimize;
@@ -55,6 +101,7 @@ export function createFunction(
     signer?: HmacSigner;
   },
 ): CreateFunctionOp {
+  requireLangForSource('create_function', opts?.lang, opts?.source !== undefined, opts?.wasm !== undefined);
   const op: CreateFunctionOp = {
     create_function: name,
     replace: opts?.replace ?? false,
@@ -108,6 +155,10 @@ export function exportFunction(name: string): ExportFunctionOp {
 
 /** Validate a function without storing it; exactly one of `wasm` or `source`. */
 export function checkFunction(opts: {
+  /**
+   * Source language; REQUIRED (must be `'shamir'`) when `source` is set,
+   * optional (`'wasm'`) for `wasm`.
+   */
   lang?: FunctionLang;
   /** Base64-encoded wasm module. */
   wasm?: string;
@@ -120,6 +171,7 @@ export function checkFunction(opts: {
   if (opts.wasm !== undefined && opts.source !== undefined) {
     throw new TypeError('check_function requires exactly one of wasm or source');
   }
+  requireLangForSource('check_function', opts.lang, opts.source !== undefined, opts.wasm !== undefined);
   const check: CheckFunctionOp['check_function'] = {};
   if (opts.lang !== undefined) check.lang = opts.lang;
   if (opts.wasm !== undefined) check.wasm = opts.wasm;
@@ -142,18 +194,25 @@ export function createValidator(
   opts?: {
     source?: string;
     wasm?: string;
+    /**
+     * Source language; REQUIRED (must be `'shamir'`) when `source` is set,
+     * optional (`'wasm'`) for `wasm`.
+     */
+    lang?: FunctionLang;
     replace?: boolean;
     hmac?: string;
     /** The connected client: it tags the op when `hmac` is absent. */
     signer?: HmacSigner;
   },
 ): CreateValidatorOp {
+  requireLangForSource('create_validator', opts?.lang, opts?.source !== undefined, opts?.wasm !== undefined);
   const op: CreateValidatorOp = {
     create_validator: name,
     replace: opts?.replace ?? false,
   };
   if (opts?.source !== undefined) op.source = opts.source;
   if (opts?.wasm !== undefined) op.wasm = opts.wasm;
+  if (opts?.lang !== undefined) op.lang = opts.lang;
   if (opts?.hmac !== undefined) op.hmac = opts.hmac;
   else if (opts?.signer !== undefined) op.hmac = opts.signer.hmacTagHex(canonicalBatchOp('', op));
   if (opts?.replace && !op.hmac) throw new TypeError('HMAC required for validator replacement: pass { signer: client }');

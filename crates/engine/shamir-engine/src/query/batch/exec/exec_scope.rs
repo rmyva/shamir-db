@@ -423,7 +423,11 @@ impl ExecScope {
     pub fn check(&self) -> Result<(), BatchError> {
         self.deadline.check()?;
         if let Some((deadline, budget)) = self.deadline_cap {
-            if Instant::now() >= deadline {
+            // #2596: `deadline_now()` is the std monotonic clock in every
+            // production build and in every unarmed task — the original
+            // `std::time::Instant::now()` baseline byte-for-byte. Only inside
+            // the test-util scope below does it read the TOKIO clock instead.
+            if deadline_now() >= deadline {
                 return Err(BatchError::ExecutionTimedOut {
                     budget_secs: budget.as_secs(),
                 });
@@ -494,4 +498,54 @@ pub(in crate::query::batch) fn is_request_cancelled(error: &DbError) -> bool {
             .is_some_and(|source| source.is::<shamir_tx::RequestCancelled>()),
         _ => false,
     }
+}
+
+// ============================================================================
+// #2596 test-util deadline clock: the caller-cap deadline (minted in
+// `Authorized::with_deadline_cap`, consulted in `ExecScope::check`) reads ONE
+// clock, `deadline_now`, below. Production and any unarmed task read the std
+// monotonic clock — the untouched baseline. The interactive-tx budget tests
+// arm the scope (via the server's `tx_execute`, which wraps the batch future
+// so the arm travels with it into the detached mutation worker) and then
+// advance a PAUSED tokio clock: both the cap mint and the check now follow
+// that advance, deterministically, with no wall-clock sleep anywhere.
+// ============================================================================
+
+#[cfg(any(test, feature = "test-util"))]
+tokio::task_local! {
+    /// Armed by the interactive-tx budget tests: when `true`, deadline
+    /// reads follow the tokio clock. Outside the scope this is unset.
+    static DEADLINE_FOLLOWS_TOKIO_FOR_TEST: bool;
+}
+
+/// "Now" for the caller-cap deadline: the std monotonic clock unless the
+/// test-util scope above arms the tokio clock.
+#[cfg(any(test, feature = "test-util"))]
+pub(in crate::query::batch) fn deadline_now() -> Instant {
+    if DEADLINE_FOLLOWS_TOKIO_FOR_TEST
+        .try_with(|follows| *follows)
+        .unwrap_or(false)
+    {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
+    }
+}
+
+/// Unarmed builds: the original std baseline, verbatim.
+#[cfg(not(any(test, feature = "test-util")))]
+pub(in crate::query::batch) fn deadline_now() -> Instant {
+    Instant::now()
+}
+
+/// #2596 test-util scope: run `fut` with the caller-cap deadline reading the
+/// tokio clock (`follows_tokio`) or the std clock (`false`, the baseline).
+#[cfg(any(test, feature = "test-util"))]
+pub async fn in_tokio_deadline_clock_scope<F: std::future::Future>(
+    follows_tokio: bool,
+    fut: F,
+) -> F::Output {
+    DEADLINE_FOLLOWS_TOKIO_FOR_TEST
+        .scope(follows_tokio, fut)
+        .await
 }

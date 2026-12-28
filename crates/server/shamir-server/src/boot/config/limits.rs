@@ -38,7 +38,7 @@ fn default_max_tx_bytes() -> usize {
 /// FG-5b — server-side hard caps on result cursors.
 ///
 /// Without this block, the defaults in
-/// `crate::db_handler::config::CursorLimitsCap::DEFAULT` apply: 16 cursors
+/// `crate::db_handler::CursorLimitsCap::DEFAULT` apply: 16 cursors
 /// per session, 60 s idle-timeout eviction. Each open cursor pins an MVCC
 /// snapshot (via `shamir_tx::SnapshotGuard`), so an unbounded per-session
 /// count or lifetime would let one client block GC indefinitely. The idle
@@ -95,6 +95,21 @@ fn default_cursor_max_lifetime_secs() -> u64 {
 
 fn default_max_cursor_page_size() -> u32 {
     10_000
+}
+
+/// Single production mapping from the parsed `security.cursors` config
+/// block to the engine cap. `server_launcher/launch.rs` and the
+/// example-config `lifetime_expiry_tests` both go through this `From` impl
+/// so the field-by-field wiring exists in exactly one place.
+impl From<&CursorLimitsConfig> for crate::db_handler::CursorLimitsCap {
+    fn from(c: &CursorLimitsConfig) -> Self {
+        Self {
+            max_cursors_per_session: c.max_cursors_per_session,
+            idle_timeout_secs: c.idle_timeout_secs,
+            max_lifetime_secs: c.max_lifetime_secs,
+            max_cursor_page_size: c.max_cursor_page_size,
+        }
+    }
 }
 
 /// Server-side hard caps on `BatchRequest.limits`.

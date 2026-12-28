@@ -55,9 +55,6 @@ mod rule_admission;
 #[path = "admin_db/admin_db_repo.rs"]
 mod admin_db_repo;
 
-#[path = "admin_db/admin_migration.rs"]
-mod admin_migration;
-
 #[path = "admin_db/admin_retention.rs"]
 mod admin_retention;
 

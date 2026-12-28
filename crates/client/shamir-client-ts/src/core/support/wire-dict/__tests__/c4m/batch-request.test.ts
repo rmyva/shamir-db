@@ -107,12 +107,14 @@ describe('round C4m: the BatchRequest / QueryEntry / BatchOp components', () => 
     const read = readSlice([0x81, 0x00, ...READ_QUERY_PLAIN], 'BatchOp') as Record<string, unknown>;
     expect(read['variant']).toBe('from');
     expect(writeSlice('BatchOp', read)).toBe(hexOf(bytes([0x81, 0x00, ...READ_QUERY_PLAIN])));
-    // Unknown variant id 95 (0x5f): invalid-identifier.
-    try {
-      readSlice([0x81, 0x5f, 0xc0], 'BatchOp');
-      expect.unreachable();
-    } catch (error) {
-      expect((error as WireStrictError).kind).toBe('invalid-identifier');
+    // Retired ids 22–25 and the unknown id 95 all fail closed.
+    for (const id of [22, 23, 24, 25, 95]) {
+      try {
+        readSlice([0x81, id, 0xc0], 'BatchOp');
+        expect.unreachable();
+      } catch (error) {
+        expect((error as WireStrictError).kind).toBe('invalid-identifier');
+      }
     }
     // A multi-entry enum map: multiple-entries.
     try {

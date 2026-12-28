@@ -561,17 +561,27 @@ tombstones grows, which degrades recall and inflates the memory footprint.
 
 ### When it runs
 
-The engine does **not** invoke the compaction check anywhere: only the snapshot
-path is wired. The description below is the conditional design — the thresholds
-and the procedure apply if compaction is ever enabled, not a behaviour you can
-observe today. A full rebuild clears tombstones; restoring a snapshot or running
-`repair()` does not guarantee this.
+The commit path invokes the compaction check on every mutation ack: the
+snapshot trigger (`trigger_snapshot_check`) calls `trigger_compaction_check`
+first, so both jobs share the commit-ack hook. A triggered compaction runs
+after the ack path of a mutation if:
 
-A triggered compaction runs after the ack path of a mutation if:
-
+* the index is **not configured for SQ8**: a quantized graph is skipped
+  unconditionally (a #2636 data-loss guard — the deferred SQ8 fit can race
+  the live-set scan of the compaction and lose vectors). On an SQ8 index
+  tombstones therefore accumulate until you drop and recreate the index;
+  on high-churn workloads prefer plain HNSW (see
+  `KNOWN_LIMITATIONS.md`);
+* at least one vector was deleted (`deleted_count() > 0`);
 * `deleted_ratio() >= VECTOR_COMPACTION_RATIO_THRESHOLD` (**0.30**), AND
-* `live_count() >= VECTOR_COMPACTION_MIN_LIVE` (**1000**): tiny indexes are not
-  compacted (the overhead is not justified).
+* `live_count() >= VECTOR_COMPACTION_MIN_LIVE` (**1000**) or
+  `deleted_count() >= 1000`: tiny indexes are not compacted (the overhead
+  is not justified).
+
+A full rebuild clears tombstones; this happens when the snapshot is
+missing or damaged at open. An ordinary restart restores the valid snapshot
+**with** its tombstones (the snapshot sidecar captures them and the replayed
+delta log re-marks the deletions), so a restart is not a cleanup.
 
 ### What happens
 
@@ -586,8 +596,10 @@ A triggered compaction runs after the ack path of a mutation if:
    live without blocking readers.
 5. A forced snapshot from the new adapter + reset of `delta_count`.
 
-The `compaction_in_flight` / `snapshot_in_flight` flags are independent
-`AtomicBool`s; they do not guarantee mutual exclusion.
+The jobs do not overlap: the compaction reserves `snapshot_in_flight` for its
+whole run (CAS before the rebuild task is spawned), and the snapshot trigger
+skips while `compaction_in_flight` is set or the single-flight CAS on
+`snapshot_in_flight` fails.
 
 ## 12. A full example: FTS + vector together
 
@@ -687,10 +699,9 @@ one) and compares the result with `"alice@foo.com"`.
   rebuild fallback (§9). **A `ranked` FTS index reads all rows on every table
   open** (it counts documents and their lengths; a restart costs
   O(rows × indexes)). A functional index is not rebuilt at open: its records are
-  on disk. Background tombstone compaction (§11) is not wired into any
-  production path yet: deletions accumulate until the next restart rebuilds the
-  index, which drops them — and that rebuild is not guaranteed (§11). A
-  non-quantized index stores every vector twice (in the graph and in a map):
+  on disk. Plain HNSW can compact tombstones automatically (§11); SQ8 retains
+  them until a rebuild. Restoring a valid snapshot on restart does not reclaim
+  them. A non-quantized index stores every vector twice (in the graph and in a map):
   roughly 8 × `dim` bytes per live vector plus 4 × `dim` bytes per tombstone,
   excluding graph, map and allocator overhead (`KNOWN_LIMITATIONS.md`,
   section 3).

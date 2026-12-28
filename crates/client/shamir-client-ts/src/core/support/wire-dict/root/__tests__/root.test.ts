@@ -21,6 +21,7 @@ interface VectorRecord {
   readonly type: string;
   readonly kind: 'accept' | 'reject';
   readonly hex: string;
+  readonly canonicalHex?: string;
   readonly error?: string;
   readonly variant?: string;
   readonly nilForm?: boolean;
@@ -148,8 +149,12 @@ describe('root codec slice: accept vectors', () => {
         continue;
       }
       const reEncoded = encodeOf(vector.type)(decoded);
-      if (hexOf(reEncoded) !== vector.hex) {
-        failures.push(`${vector.name}: re-encoded ${hexOf(reEncoded)} != ${vector.hex}`);
+      // A lane #2618 row carries the unknown member its reply codec SKIPS,
+      // so the canonical re-encode drops it: compare against the row's
+      // `canonicalHex` when the row carries one.
+      const expected = vector.canonicalHex ?? vector.hex;
+      if (hexOf(reEncoded) !== expected) {
+        failures.push(`${vector.name}: re-encoded ${hexOf(reEncoded)} != ${expected}`);
       }
     }
     expect(failures).toEqual([]);
@@ -375,7 +380,7 @@ describe('root codec slice: exhaustive unit variants', () => {
       { wire: 'auth_key_enrollment_challenge', id: 29, value: { kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce: new Uint8Array([7, 8, 9]), expires_at_ns: 5000 } },
       { wire: 'auth_key_added', id: 30, value: { kind: 'auth_key_added', key: { ...authKeyView, revoked_at_ns: 42 } } },
       { wire: 'auth_key_revoked', id: 31, value: { kind: 'auth_key_revoked', kid: 'k-1' } },
-      { wire: 'rest_session_opened', id: 33, value: { kind: 'rest_session_opened', handle: new Uint8Array(32).fill(1), generation: 2, generation_nonce: new Uint8Array(32).fill(3), certificate_sha256: new Uint8Array(32).fill(4), expires_at_ns: 5000 } },
+      { wire: 'rest_session_opened', id: 33, value: { kind: 'rest_session_opened', handle: new Uint8Array(32).fill(1), generation: 2, generation_nonce: new Uint8Array(32).fill(3), certificate_sha256: new Uint8Array(32).fill(4), expires_at_ns: 5000, query_version_min: 2, query_version_max: 7 } },
       { wire: 'rest_nonces_issued', id: 34, value: { kind: 'rest_nonces_issued', nonces: new Uint8Array(64).fill(9), ttl_ms: 30000 } },
     ];
     for (const sample of [...requests, ...responses]) {
@@ -387,6 +392,54 @@ describe('root codec slice: exhaustive unit variants', () => {
       expect(JSON.stringify(decoded)).toBe(JSON.stringify(sample.value));
       expect(hexOf(encodeOf(type)(decoded))).toBe(hexOf(bytes));
     }
+  });
+
+  it('the optional query-version members of rest_session_opened are not required on decode', () => {
+    // The encoder cannot produce a five-member grant: it writes these
+    // absent plain Option members as nil, so write the legacy frame directly.
+    const writer = new WireWriter();
+    writer.writeMapHeader(1);
+    writer.writeUnsigned(RESPONSE_TABLE['rest_session_opened']!.id);
+    writer.writeMapHeader(5);
+    writer.writeUnsigned(0); writer.writeBin(new Uint8Array(32).fill(1)); // handle
+    writer.writeUnsigned(1); writer.writeUnsigned(2); // generation
+    writer.writeUnsigned(2); writer.writeBin(new Uint8Array(32).fill(3)); // generation_nonce
+    writer.writeUnsigned(3); writer.writeBin(new Uint8Array(32).fill(4)); // certificate_sha256
+    writer.writeUnsigned(4); writer.writeUnsigned(5000); // expires_at_ns
+    const bytes = writer.finish();
+    expect(bytes[2]).toBe(0x85); // The range members are absent.
+    const decoded = decodeOf('DbResponse')(bytes);
+    expect(decoded['query_version_min']).toBe(null);
+    expect(decoded['query_version_max']).toBe(null);
+    const recoded = encodeOf('DbResponse')(decoded);
+    expect(recoded[2]).toBe(0x87); // canonical seven-member form
+    expect(JSON.stringify(decodeOf('DbResponse')(recoded))).toBe(JSON.stringify(decoded));
+  });
+
+  it('a repeated member id is refused whether the payload knows it or not', () => {
+    const decode = decodeOf('DbResponse');
+    const nonces = new Uint8Array([1, 2, 3, 4]);
+    const frame = (ids: readonly number[]) => {
+      const writer = new WireWriter();
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(RESPONSE_TABLE['rest_nonces_issued']!.id);
+      writer.writeMapHeader(ids.length);
+      for (const id of ids) {
+        writer.writeUnsigned(id);
+        if (id === 0) writer.writeBin(nonces);
+        else if (id === 1) writer.writeUnsigned(42);
+        else writer.writeNil();
+      }
+      return writer.finish();
+    };
+    const expected = { kind: 'rest_nonces_issued', nonces, ttl_ms: 42 };
+    expect(decode(frame([0, 1]))).toEqual(expected);
+    for (const ids of [[0, 0, 1], [0, 1, 200, 200]]) {
+      expect(() => decode(frame(ids))).toThrowError(
+        expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),
+      );
+    }
+    expect(decode(frame([0, 1, 200]))).toEqual(expected);
   });
 });
 
@@ -506,6 +559,7 @@ describe('root codec slice: struct payload members (Rust parity)', () => {
 
   it('every shared fault-code label round-trips an error reply', () => {
     for (const label of WIRE_FAULT_CODE_LABELS) {
+      if (label === undefined) continue;
       // `ambiguous_output` (code 13) requires an op trace and a column.
       const payload = label === 'ambiguous_output'
         ? { kind: 'error', code: label, op_trace: [], column: 0 }

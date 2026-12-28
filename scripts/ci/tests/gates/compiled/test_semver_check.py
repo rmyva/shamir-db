@@ -161,7 +161,26 @@ class BaselineTests(unittest.TestCase):
 
 
 class CrateListTests(unittest.TestCase):
+    def test_connect_selection_includes_only_shamir_client(self):
+        # `shamir-connect` is `publish = false`: it is not a semver-gated
+        # public API crate even when the matrix selects it, because the
+        # native Rust client consumes `server::rest_nonce` internally and
+        # the shared-only API stays reachable via `shamir-client` re-exports.
+        self.assertEqual(
+            sc.selected_crates("-p shamir-connect -p shamir-client"),
+            ["shamir-client"],
+        )
+
     def test_list_covers_every_reexported_library_crate(self):
+        # The only `shamir-connect` re-exports intentionally outside the
+        # semver gate: three targeted paths in `shamir-client` (key login
+        # authority rule, user public key, push envelope). Coverage for all
+        # other reexports is unchanged.
+        client_connect_reexports = {
+            "shamir_connect::common::key_login::canonical_authority",
+            "shamir_connect::common::credential::UserPublicKey",
+            "shamir_connect::common::push_envelope::{PushEnvelope, PushKind}",
+        }
         manifests = {}
         for path in ROOT.glob("crates/*/*/Cargo.toml"):
             data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -171,8 +190,12 @@ class CrateListTests(unittest.TestCase):
             directory, proc_macro = manifests[name]
             self.assertFalse(proc_macro, name)
             for source in directory.glob("src/**/*.rs"):
-                for found in re.findall(r"(?m)^\s*pub use (?:::)?(shamir_\w+)", source.read_text(encoding="utf-8")):
-                    target = found.replace("_", "-")
+                for crate, tail in re.findall(
+                    r"(?m)^\s*pub use (?:::)?(shamir_\w+)([^\r\n;]*)", source.read_text(encoding="utf-8")
+                ):
+                    if source == manifests["shamir-client"][0] / "src" / "lib.rs" and crate + tail.strip() in client_connect_reexports:
+                        continue
+                    target = crate.replace("_", "-")
                     if not manifests[target][1]:
                         self.assertIn(target, sc.PUBLIC_API_CRATES, "%s re-exports it" % source)
 

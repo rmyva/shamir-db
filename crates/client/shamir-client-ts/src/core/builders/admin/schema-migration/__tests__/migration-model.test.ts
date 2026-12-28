@@ -390,11 +390,62 @@ describe('follow-up — provenance precedes semantic reads at both boundaries', 
   });
 
   it('a GENUINE checkFunction with its check_function spec deleted fails invalid_set with the zero-based index', () => {
-    const minted = migrationDdl.checkFunction({ source: 'fn main() {}' });
+    const minted = migrationDdl.checkFunction({ source: 'fn main() {}', lang: 'shamir' });
     Reflect.deleteProperty(minted.payload, 'check_function');
 
     expectInvalidSet(() => schemaMigration('ck', 1n, 'deleted spec', [minted]), /operation 0/);
     expectInvalidSet(() => new ApplicationMigrationSet([rawBody([minted])]), /operation 0/);
+  });
+});
+
+// ── lane 2657: wrapper-level lang requirement (source ⇒ shamir) ─────
+
+describe('lane 2657 — migrationDdl lang requirement at the wrapper', () => {
+  it('createFunction refuses missing lang for source with a typed invalid_set', () => {
+    expectInvalidSet(
+      () => migrationDdl.createFunction('f', { source: 'fn f() {}' } as never),
+      /lang is required when source is set.*'shamir'/,
+    );
+  });
+
+  it('createFunction refuses lang rust for source with wasm-build guidance', () => {
+    expectInvalidSet(
+      () => migrationDdl.createFunction('f', { source: 'fn f() {}', lang: 'rust' }),
+      /lang 'rust' is not accepted for source.*cargo build --target wasm32-unknown-unknown --release/,
+    );
+  });
+
+  it('createFunction accepts lang shamir for source and keeps wasm lang optional', () => {
+    expect(migrationDdl.createFunction('f', { source: 'fn f() {}', lang: 'shamir' }).payload).toHaveProperty('lang', 'shamir');
+    expect(migrationDdl.createFunction('f', { wasm: 'AAEC' }).payload).not.toHaveProperty('lang');
+    expectInvalidSet(
+      () => migrationDdl.createFunction('f', { wasm: 'AAEC', lang: 'rust' }),
+      /lang 'rust' is not accepted for wasm.*'wasm'/,
+    );
+  });
+
+  it('createValidator refuses missing/rust lang for source', () => {
+    expectInvalidSet(
+      () => migrationDdl.createValidator('v', { source: 'fn v() {}' } as never),
+      /lang is required when source is set.*'shamir'/,
+    );
+    expectInvalidSet(
+      () => migrationDdl.createValidator('v', { source: 'fn v() {}', lang: 'rust' }),
+      /lang 'rust' is not accepted for source.*cargo build --target wasm32-unknown-unknown --release/,
+    );
+    expect(migrationDdl.createValidator('v', { source: 'fn v() {}', lang: 'shamir' }).payload).toHaveProperty('lang', 'shamir');
+  });
+
+  it('checkFunction refuses missing/rust lang for source', () => {
+    expectInvalidSet(
+      () => migrationDdl.checkFunction({ source: 'fn f() {}' } as never),
+      /lang is required when source is set.*'shamir'/,
+    );
+    expectInvalidSet(
+      () => migrationDdl.checkFunction({ source: 'fn f() {}', lang: 'rust' }),
+      /lang 'rust' is not accepted for source.*cargo build --target wasm32-unknown-unknown --release/,
+    );
+    expect(migrationDdl.checkFunction({ wasm: 'AAEC' }).payload).not.toHaveProperty('lang');
   });
 });
 

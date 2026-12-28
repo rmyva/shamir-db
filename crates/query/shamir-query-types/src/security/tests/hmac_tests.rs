@@ -489,6 +489,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
             vec![
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: None,
                     wasm: None,
                     replace: false,
@@ -496,6 +497,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
                 }),
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: Some("src".into()),
                     wasm: None,
                     replace: false,
@@ -503,6 +505,7 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
                 }),
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: None,
                     wasm: Some("wasm".into()),
                     replace: false,
@@ -510,30 +513,10 @@ fn rv_query_types_9cde03ef_required_schema_flag_list_option_flips() {
                 }),
                 BatchOp::CreateValidator(crate::admin::CreateValidatorOp {
                     create_validator: "v".into(),
+                    lang: None,
                     source: None,
                     wasm: None,
                     replace: true,
-                    hmac: None,
-                }),
-            ],
-        ),
-        (
-            "start_migration",
-            vec![
-                BatchOp::StartMigration(crate::admin::StartMigrationOp {
-                    start_migration: "t".into(),
-                    repo: "r".into(),
-                    dst_repo: "r2".into(),
-                    dst_engine: "e".into(),
-                    dst_path: None,
-                    hmac: None,
-                }),
-                BatchOp::StartMigration(crate::admin::StartMigrationOp {
-                    start_migration: "t".into(),
-                    repo: "r".into(),
-                    dst_repo: "r2".into(),
-                    dst_engine: "e".into(),
-                    dst_path: Some("path".into()),
                     hmac: None,
                 }),
             ],

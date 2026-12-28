@@ -159,9 +159,29 @@ export type WireValue =
 export class StrictReader {
   private readonly bytes: Uint8Array;
   private pos = 0;
+  private replyScope = false;
+  /** Set after the whole-frame physical depth ledger was validated once. */
+  private totalDepthValidated = false;
 
   constructor(bytes: Uint8Array) {
     this.bytes = bytes;
+  }
+
+  /** True inside a success-reply payload; nested reads default their
+   * reply tolerance from this flag (unknown members skip, repeats refuse). */
+  get tolerant(): boolean {
+    return this.replyScope;
+  }
+
+  /** Run `body` with the reply context established, restored afterwards. */
+  inReplyScope<T>(body: (reader: StrictReader) => T): T {
+    const saved = this.replyScope;
+    this.replyScope = true;
+    try {
+      return body(this);
+    } finally {
+      this.replyScope = saved;
+    }
   }
 
   /** A second cursor at the same position, for looking ahead. */
@@ -268,6 +288,23 @@ export class StrictReader {
         remainingSlots.push(childSlots);
       }
     }
+  }
+
+  /**
+   * Lane #2618: skip one unknown member's whole value under the TOTAL
+   * physical ledger — the Rust raw cursor charges EVERY container of the
+   * frame, enclosing ones included, against `MAX_RAW_WIRE_DEPTH`, never a
+   * local graph budget. The FIRST skip validates the whole frame ONCE (a
+   * fresh cursor re-walks all bytes; the frame is exactly one root value)
+   * and refuses when any container sits past `MAX_SKIP_DEPTH`; later skips
+   * are already covered and the local bound is never derived from input.
+   */
+  skipUnknownValue(what: string): void {
+    if (!this.totalDepthValidated) {
+      this.totalDepthValidated = true;
+      new StrictReader(this.bytes).skipValue(MAX_SKIP_DEPTH, what);
+    }
+    this.skipValue(MAX_SKIP_DEPTH, what);
   }
 
   /** Next byte without consuming it; `undefined` when the input is exhausted. */
@@ -944,4 +981,20 @@ export function readExternalEnum<T>(
   // Any other wrong shape is fully consumed/validated by `skipValue` first: truncated → `decode`, complete → plain `decode` / non-plain `invalid-shape`.
   reader.skipValue(MAX_SKIP_DEPTH, what);
   wrongEnumMapShape('wire enum must be an unsigned unit index or map');
+}
+
+/** Lane #2618 shared unknown-member arm: skip the whole value under the
+ * TOTAL physical ledger (`StrictReader.skipUnknownValue`); a REPEAT of the
+ * same unknown id stays `decode`. */
+export function skipUnknownMember(
+  reader: StrictReader,
+  key: number | bigint,
+  what: string,
+  seen: Set<number | bigint>,
+): void {
+  if (seen.has(key)) {
+    fail('decode', `${what}: duplicate unknown member id ${String(key)}`);
+  }
+  seen.add(key);
+  reader.skipUnknownValue(what);
 }

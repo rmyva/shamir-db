@@ -113,7 +113,6 @@ mod numeric {
     use super::{AccessGroup, AccessPrincipal, AccessPrincipals, AccessTreeNode};
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAccessTree {
         pub resources: AccessTreeNode,
         pub functions: Vec<AccessTreeNode>,
@@ -121,7 +120,6 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAccessTreeNode {
         pub name: String,
         pub kind: String,
@@ -161,21 +159,18 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAccessPrincipals {
         pub users: Vec<AccessPrincipal>,
         pub groups: Vec<AccessGroup>,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAccessPrincipal {
         pub id: u64,
         pub name: String,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorAccessGroup {
         pub id: u64,
         pub name: String,
@@ -183,21 +178,18 @@ mod numeric {
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorChmodAck {
         pub resource: ResourceRef,
         pub mode: u16,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorChownAck {
         pub resource: ResourceRef,
         pub owner: u64,
     }
 
     #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
     pub(super) struct MirrorChgrpAck {
         pub resource: ResourceRef,
         pub group: Option<u64>,
@@ -271,6 +263,10 @@ impl<'de> Visitor<'de> for AccessReceiptVisitor {
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut op_kind: Option<u8> = None;
         let mut payload: Option<AccessReceiptPayload> = None;
+        // Unconditional seen-set (#2618): a repeated member id is refused,
+        // known or unknown; an UNKNOWN id's whole value is drained with
+        // IgnoredAny and skipped (success replies only gain optional members).
+        let mut seen: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<StrictU8>()? {
             match key.0 {
                 0 if op_kind.is_none() => op_kind = Some(map.next_value::<StrictU8>()?.0),
@@ -285,6 +281,12 @@ impl<'de> Visitor<'de> for AccessReceiptVisitor {
                         3 => AccessReceiptPayload::Chgrp(map.next_value()?),
                         _ => return Err(de::Error::custom("unknown access receipt op-kind")),
                     });
+                }
+                other if other != 0 && other != 1 && seen.insert(other) => {
+                    // Old code refused any id outside {0, 1}; the
+                    // compatibility contract now skips an unknown member's
+                    // value while still refusing a repeated id.
+                    let _: de::IgnoredAny = map.next_value()?;
                 }
                 _ => {
                     return Err(de::Error::custom(

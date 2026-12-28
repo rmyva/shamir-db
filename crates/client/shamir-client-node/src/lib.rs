@@ -13,7 +13,7 @@
 //! JavaScript sees:
 //!
 //! ```js
-//! const { ShamirClient } = require('shamir-client');
+//! const { ShamirClient } = require('@shamir/client-node');
 //!
 //! const client = await ShamirClient.connect({
 //!   host: '127.0.0.1',
@@ -281,6 +281,18 @@ fn infra_error(e: core::ClientError) -> Error {
         }
         timeout @ core::ClientError::ConnectTimeout(_) => format!("connect_timeout:{timeout}"),
         timeout @ core::ClientError::HandshakeTimeout(..) => format!("handshake_timeout:{timeout}"),
+        core::ClientError::QueryVersionIncompatible {
+            client_min,
+            client_max,
+            server_min,
+            server_max,
+        } => format!(
+            "query_version_incompatible:{}:{}:{}:{}",
+            client_min,
+            client_max,
+            server_min.map_or_else(|| String::from("none"), |v| v.to_string()),
+            server_max.map_or_else(|| String::from("none"), |v| v.to_string()),
+        ),
         other => other.to_string(),
     };
     Error::from_reason(reason)
@@ -375,7 +387,7 @@ fn fault_code(code: &str) -> Option<WireFaultCode> {
         "wal_retention_exceeded" => WireFaultCode::WalRetentionExceeded,
         "commit_admission_refused" => WireFaultCode::CommitAdmissionRefused,
         "cancelled" => WireFaultCode::Cancelled,
-        "table_migrating" => WireFaultCode::MigrationFrozen,
+        "table_rename_in_progress" => WireFaultCode::TableRenameInProgress,
         "call_in_tx_not_supported" => WireFaultCode::CallInTxNotSupported,
         "unbound_param" => WireFaultCode::UnboundParam,
         "tx_expired" => WireFaultCode::TxExpired,
@@ -404,9 +416,6 @@ fn fault_code(code: &str) -> Option<WireFaultCode> {
         "online_export_scope_unavailable" => WireFaultCode::OnlineExportScopeUnavailable,
         "backup_already_running" => WireFaultCode::BackupAlreadyRunning,
         "backup_unavailable" => WireFaultCode::BackupUnavailable,
-        "migration_restart_required" => WireFaultCode::MigrationRestartRequired,
-        "migration_state_changed" => WireFaultCode::MigrationStateChanged,
-        "migration_residual_lag" => WireFaultCode::MigrationResidualLag,
         "replication_destination_bound" => WireFaultCode::ReplicationDestinationBound,
         "replication_destination_quarantined" => WireFaultCode::ReplicationDestinationQuarantined,
         "pending_creation_barrier" => WireFaultCode::PendingCreationBarrier,

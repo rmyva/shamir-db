@@ -16,9 +16,8 @@
  *   `deny_unknown_fields`: an unknown id is SKIPPED (its value still fully
  *   parsed) and decode succeeds (oracle lines 141-149: `{9: nil}` decodes to
  *   `minimal()`);
- * - a repeated KNOWN id is serde's `duplicate_field` — the `decode` class
- *   (oracle lines 118-120); a repeated unknown id is harmless (no field owns
- *   it);
+ * - a repeated id, known or unknown, is a `decode` error: Rust StrictIds
+ *   records every id before the visitor can skip its value;
  * - `tx_id` (id 0) and `status` (id 1) are REQUIRED: absence is
  *   `missing_field` — the `decode` class (oracle `missing_status` lines
  *   117-131); every other member resolves a missing entry to its Rust
@@ -64,7 +63,7 @@
  */
 
 import { WireStrictError } from '../../../primitives/errors.js';
-import { MAX_SKIP_DEPTH, type StrictReader } from '../../../primitives/reader.js';
+import { type StrictReader } from '../../../primitives/reader.js';
 import { type WireWriter } from '../../../primitives/writer.js';
 import { sliceCodec } from '../../slice-codec.js';
 import type { WireDictAdapter } from '../../adapter.js';
@@ -196,7 +195,7 @@ function checkU64(raw: unknown, name: string): bigint {
 export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
   typeName: 'TransactionInfo',
 
-  read(reader, budget) {
+  read(reader, budget, tolerant = reader.tolerant) {
     if (budget <= 0) {
       throw new WireStrictError('decode', 'TransactionInfo: nested slice depth budget exceeded');
     }
@@ -226,9 +225,8 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
       materialized: true,
       visibility: null,
     };
-    // Permissive unknown ids: only KNOWN ids participate in duplicate
-    // detection and requiredness (the generated `Fields` visitor).
     const seen: boolean[] = [false, false, false, false, false, false, false, false, false];
+    const unknownSeen = new Set<number | bigint>();
     let requiredSeen = 0;
     // Iterate EXACTLY the declared entry count: an unknown id consumes one
     // entry too, so counting only emitted known ids would re-enter the loop
@@ -236,9 +234,15 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
     for (let entry = 0; entry < count; entry += 1) {
       const id = reader.readIdentifier('TransactionInfo member id');
       if (typeof id !== 'number' || id >= MEMBER_COUNT) {
-        // NO `deny_unknown_fields`: fully parse (skip) the value and go on
-        // (oracle lines 141-149). A repeated unknown id stays harmless.
-        reader.skipValue(MAX_SKIP_DEPTH, 'TransactionInfo unknown member');
+        // Unknown ids are skipped, but StrictIds still refuses duplicates.
+        if (unknownSeen.has(id)) {
+          throw new WireStrictError('decode', 'TransactionInfo: duplicate member id ' + String(id));
+        }
+        unknownSeen.add(id);
+        // The skip bound is the TOTAL physical ledger (every enclosing
+        // container charges MAX_RAW_WIRE_DEPTH), independent of the slice
+        // graph budget.
+        reader.skipUnknownValue('TransactionInfo unknown member');
         continue;
       }
       if (seen[id]!) {
@@ -278,7 +282,10 @@ export const TRANSACTION_INFO_ADAPTER: WireDictAdapter = {
             reader.readNil();
             value.visibility = null;
           } else {
-            value.visibility = sliceCodec().read(reader, 'VisibilityState', budget);
+            // Lane #2618: the reply context rides into the visibility, so
+            // an unknown member inside `VisibilityState::Pending` is
+            // skipped by the slice codec instead of refused.
+            value.visibility = sliceCodec().read(reader, 'VisibilityState', budget, tolerant);
           }
           break;
       }

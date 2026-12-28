@@ -12,15 +12,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import pathlib
 import re
 import tarfile
 
 NODE_LOADER = "package/native/index.js"
+NODE_PACKAGE_NAME = "@shamir/client-node"
 REQUIRED_MEMBERS = {
     "rust-bundle": ("Cargo.toml", "Cargo.lock", "crates/client/shamir-client/src/lib.rs"),
     "ts": ("package/dist/index.js", "package/dist/index.d.ts", "package/dist/browser.js"),
-    "node": ("package/js/wrapper.js", "package/js/wrapper.d.ts", NODE_LOADER),
+    "node": ("package/package.json", "package/js/wrapper.js", "package/js/wrapper.d.ts", NODE_LOADER),
 }
 FILENAME_EXTENSION = {
     "rust-bundle": ".tar.gz",
@@ -117,6 +119,17 @@ def verify(kind: str, file: pathlib.Path, tag: str, revision: str,
         if manifest["tag"] != tag or manifest["revision"] != revision:
             raise PackageError(f"{file.name}: internal RELEASE-MANIFEST disagrees with the release being verified")
     if kind == "node":
+        try:
+            manifest = json.loads(members["package/package.json"].decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("package.json is not a JSON object")
+        except (UnicodeDecodeError, ValueError) as err:
+            raise PackageError(f"{file.name}: packaged package.json is not readable JSON: {err}") from err
+        if manifest.get("name") != NODE_PACKAGE_NAME:
+            raise PackageError(
+                f"{file.name}: packaged package.json declares the binding as "
+                f"{manifest.get('name')!r}, not {NODE_PACKAGE_NAME!r}"
+            )
         if isinstance(node_loader_reference, pathlib.Path):
             trusted_loader = node_loader_reference.read_bytes()
         else:

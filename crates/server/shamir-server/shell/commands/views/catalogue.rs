@@ -653,14 +653,6 @@ fn buffer_value(buffer: &BufferConfigDto) -> Result<QueryValue, ShellError> {
     if let Some(ttl) = buffer.ttl_ms {
         fields.insert("ttl_ms".to_string(), u64_int(ttl)?);
     }
-    fields.insert(
-        "flush_interval_ms".to_string(),
-        u64_int(buffer.flush_interval_ms)?,
-    );
-    fields.insert(
-        "flush_batch_size".to_string(),
-        number_int(buffer.flush_batch_size)?,
-    );
     Ok(QueryValue::Map(fields))
 }
 

@@ -186,17 +186,20 @@ describe('root skip depth budget', () => {
     );
   });
 
-  it('skips an unknown field at 256 containers and resumes at the following known member', () => {
+  it('skips an unknown field within the 256-container TOTAL ledger and resumes at the following known member', () => {
     const variant = REQUEST_IDS['create_scram_user'];
     const fields = REQUEST_FIELDS['create_scram_user'];
     if (variant === undefined || fields === undefined) throw new Error('generated request tables changed');
+    // The ledger counts EVERY container of the frame (Rust `push_frame`):
+    // the root variant map and the payload map are levels 1-2, so the
+    // unknown member may carry 254 containers; one more refuses.
     const frame = (depth: number): Uint8Array => rootPayload(variant.id, payloadMap(
       [4, deepArrays(depth)], [0, new Uint8Array([0xa1, 0x61])], [1, new Uint8Array([0xa1, 0x70])],
       [2, new Uint8Array([0x90])], [3, new Uint8Array([0xc0])],
     ));
-    expect(decodeDbRequest(frame(MAX_SKIP_DEPTH))).toMatchObject({ op: 'create_scram_user', name: 'a', password: 'p' });
+    expect(decodeDbRequest(frame(MAX_SKIP_DEPTH - 2))).toMatchObject({ op: 'create_scram_user', name: 'a', password: 'p' });
     expect(fields[0]?.wire).toBe('name');
-    assertDepthError(() => decodeDbRequest(frame(MAX_SKIP_DEPTH + 1)), 'create_scram_user');
+    assertDepthError(() => decodeDbRequest(frame(MAX_SKIP_DEPTH - 1)), 'create_scram_user');
   });
 
   it('a supported payload variant with deep arrays fails as a BOUNDED typed decode, not the unsupported path', () => {

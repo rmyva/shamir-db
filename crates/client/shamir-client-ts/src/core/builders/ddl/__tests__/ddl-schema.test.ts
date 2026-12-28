@@ -541,46 +541,6 @@ describe('HMAC-gated ops', () => {
     });
   });
 
-  it('startMigration — hmac from canonical v2 DTO', () => {
-    const canonical = canonicalBatchOp('mydb', { start_migration: 'users', repo: 'main', dst_repo: 'archive', dst_engine: 'log' });
-    const op = ddl.startMigration(
-      fakeSigner, 'mydb', 'main', 'users', 'archive', 'log',
-    );
-    expect(op).toEqual({
-      start_migration: 'users',
-      repo: 'main',
-      dst_repo: 'archive',
-      dst_engine: 'log',
-      hmac: fakeSigner.hmacTagHex(canonical),
-    });
-    expect(op).not.toHaveProperty('dst_path');
-  });
-
-  it('startMigration with dst_path', () => {
-    const op = ddl.startMigration(
-      fakeSigner, 'mydb', 'main', 'users', 'archive', 'log',
-      { dst_path: '/data/archive' },
-    );
-    expect(op.dst_path).toBe('/data/archive');
-  });
-
-  it('commitMigration — hmac from canonical v2 DTO', () => {
-    const canonical = canonicalBatchOp('mydb', { commit_migration: 'm123' });
-    const op = ddl.commitMigration(fakeSigner, 'mydb', 'm123');
-    expect(op).toEqual({
-      commit_migration: 'm123',
-      hmac: fakeSigner.hmacTagHex(canonical),
-    });
-  });
-
-  it('rollbackMigration — hmac from canonical v2 DTO', () => {
-    const canonical = canonicalBatchOp('mydb', { rollback_migration: 'm123' });
-    const op = ddl.rollbackMigration(fakeSigner, 'mydb', 'm123');
-    expect(op).toEqual({
-      rollback_migration: 'm123',
-      hmac: fakeSigner.hmacTagHex(canonical),
-    });
-  });
 });
 
 // ── if_exists on drop ops ──────────────────────────────────────────

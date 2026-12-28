@@ -49,6 +49,13 @@ impl RestSession {
         BigInt::from(self.session.expires_at_ns())
     }
 
+    /// The query-language major negotiated from the REST grant's announced
+    /// range (#2618); stamped into every request body of this session.
+    #[napi]
+    pub fn query_version(&self) -> u32 {
+        u32::from(self.session.query_version())
+    }
+
     /// `GET /shamir/v1/ping` on the REST listener.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn ping<'env>(&self, env: &'env Env) -> Result<PromiseRaw<'env, ()>> {

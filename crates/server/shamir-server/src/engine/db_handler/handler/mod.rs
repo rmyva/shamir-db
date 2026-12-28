@@ -5,6 +5,10 @@ mod export_activity;
 mod mutation_tracker;
 #[cfg(test)]
 mod test_seams;
+#[cfg(test)]
+pub(in crate::engine::db_handler) use test_seams::DecodeProbe;
+#[cfg(test)]
+pub(in crate::engine::db_handler) use test_seams::TxBudgetSeams;
 
 pub(in crate::engine::db_handler) use super::cursor_handlers::error_code;
 pub(in crate::engine::db_handler) use attach::*;

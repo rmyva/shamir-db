@@ -62,7 +62,7 @@
 //! |--------|------------------|----------------------|----------------|
 //! | regular (hash) | `IndexInfo` (RCU `ArcSwap<Vec>`) | `iter_indexes_ready` (filters `state == Ready`) | `info_store` prefix `IndexRecordKey(false, id)` |
 //! | unique (hash)  | `IndexInfo` (RCU `ArcSwap<Vec>`) | `iter_unique_indexes` (membership) + `write_barrier` bit | `info_store` prefix `IndexRecordKey(true, id)` |
-//! | sorted         | `NodeReplicated<Vec>` (RCU) | `find_by_field` over the Vec (membership) | `info_store` sorted-prefix |
+//! | sorted         | `ArcSwap<Vec>` (RCU) | `find_by_field` over the Vec (membership) | `info_store` sorted-prefix |
 //! | index2 (fts/functional/vector) | `IndexRegistry` (`scc::HashMap` tuple) | `find_by_field_and_kind` (filters `state == Ready`) | per-backend (`drop_all`) |
 //!
 //! ---

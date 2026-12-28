@@ -1,19 +1,37 @@
-use std::sync::Arc;
-
 use super::IndexInfo;
 use crate::base_index::index_definition::IndexDefinition;
 
+/// `Clone` splits the registry: the clone starts from the same snapshot Arc
+/// (so it sees every pre-clone write), but from then on each instance has
+/// its own `ArcSwap` cell and writes through one never reach the other. The
+/// decode round-trip is likewise an independent cell seeded from the
+/// persisted bytes.
 #[test]
-fn constructors_deserializers_and_clone_share_cached_topology() {
-    let expected = shamir_numa::detect_cached();
-    let empty = IndexInfo::new();
+fn clone_and_decode_split_cells_after_the_snapshot() {
     let from = IndexInfo::from_definitions([IndexDefinition::new(7, Vec::new())]);
     let cloned = from.clone();
+    assert!(
+        cloned.contains(7),
+        "clone must start from the pre-clone snapshot"
+    );
+    let extra = IndexDefinition::new(9, Vec::new());
+    from.add_index(extra.clone());
+    assert!(from.contains(9));
+    assert!(
+        !cloned.contains(9),
+        "a post-clone write must stay in its own cell"
+    );
+
     let bytes = from.encode_bytes().expect("crate encoder");
     let decoded = IndexInfo::decode_bytes(&bytes).expect("crate encoder round-trip");
-    for info in [&empty, &from, &cloned, &decoded] {
-        assert!(Arc::ptr_eq(info.indexes.topology(), &expected));
-    }
+    assert!(decoded.contains(9));
+    assert_eq!(decoded.get_index(9), Some(extra.clone()));
+    let late = IndexDefinition::new(11, Vec::new());
+    decoded.add_index(late.clone());
+    assert!(
+        !from.contains(11),
+        "a write via the decoded handle must stay in its own cell"
+    );
 }
 
 /// A pre-migration record (no family frame) must be refused, not lifted to
@@ -32,21 +50,14 @@ fn decode_bytes_refuses_state_less_legacy_blob() {
     );
 }
 
+/// The current encoder's bytes decode cleanly, keep every definition, and a
+/// single appended byte is refused (strict full-consumption decode).
 #[test]
 fn decode_bytes_refuses_trailing_byte() {
     let from = IndexInfo::from_definitions([IndexDefinition::new(7, Vec::new())]);
-    // Valid current control: the current encoder's bytes decode cleanly.
     let bytes = from.encode_bytes().expect("crate encoder");
     let decoded = IndexInfo::decode_bytes(&bytes).expect("current bytes decode");
-    for info in [&decoded, &from] {
-        assert!(Arc::ptr_eq(
-            info.indexes.topology(),
-            from.indexes.topology()
-        ));
-    }
     assert_eq!(decoded.len(), 1);
-    // Hostile: appending exactly one byte to the valid persisted bytes must
-    // be refused (strict full-consumption decode; no silent suffix ignore).
     let mut hostile = bytes.to_vec();
     hostile.push(0xa5);
     assert_eq!(hostile.len(), bytes.len() + 1);

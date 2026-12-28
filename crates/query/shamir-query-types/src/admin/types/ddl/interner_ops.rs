@@ -12,8 +12,10 @@
 //!   ascending, kind 61 carries freshly minted ids in exact request order.
 //!
 //! `Inc` is the opaque 16-byte dictionary-instance token (BIN16); `F` is a
-//! nonzero published field id. Both directions refuse duplicate, unknown
-//! or missing members and noncanonical widths.
+//! nonzero published field id. Duplicate and missing members are refused
+//! in both directions and noncanonical widths are refused; an unknown
+//! member id is skipped in the REPLY (record 21) and refused in the
+//! request ops (60/61).
 
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
@@ -375,6 +377,10 @@ impl<'de> Visitor<'de> for DictionaryReceiptVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut state = self;
+        // Success replies gain optional members within one query-version
+        // major: an unknown member id is skipped (its whole value drained)
+        // while a repeated id, known or unknown, is refused.
+        let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         while let Some(key) = map.next_key::<UnsignedMember>()? {
             if key.0 == 3 && state.kind.is_none() {
                 return Err(invalid(
@@ -409,11 +415,12 @@ impl<'de> Visitor<'de> for DictionaryReceiptVisitor {
                         return Err(invalid("dictionary reply member 0 must be 60 or 61"));
                     }
                 },
-                _ => {
-                    return Err(invalid(
-                        "invalid or duplicate dictionary reply member (0..=3)",
-                    ))
+                other if !matches!(other, 0..=3) && seen.insert(other) => {
+                    // Success reply gains optional members: drain the whole
+                    // nested value and skip.
+                    let _: serde::de::IgnoredAny = map.next_value()?;
                 }
+                _ => return Err(invalid("duplicate dictionary reply member id")),
             }
         }
         let kind = state

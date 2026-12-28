@@ -55,13 +55,6 @@ export const ADMIN_MEMBERS: Readonly<Record<string, readonly (readonly string[])
   alter_function: [['altered_function', 'optimize']],
   export_function: [['wasm', 'source', 'hash']],
   check_function: [['ok', 'size', 'abi', 'origin', 'hash', 'functions', 'imports', 'exports']],
-  start_migration: [['migration_id', 'phase', 'table', 'src_repo', 'dst_repo', 'dst_engine']],
-  commit_migration: [['migration_id', 'phase', 'tail_drained', 'src_records', 'dst_records', 'records_copied']],
-  rollback_migration: [['migration_id', 'phase']],
-  migration_status: [[
-    'migration_id', 'phase', 'table', 'src_repo', 'dst_repo', 'dst_engine',
-    'snapshot_lsn', 'last_lsn_applied', 'records_copied', 'shadow_lag',
-  ]],
   create_replication_profile: [['created_replication_profile']],
   drop_replication_profile: [['dropped_replication_profile', 'existed']],
   create_publication: [['created_publication']],

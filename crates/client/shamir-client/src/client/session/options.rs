@@ -45,8 +45,6 @@ pub fn is_long_operation(op: &BatchOp) -> bool {
         | BatchOp::SetTableSchema(_)
         | BatchOp::AddSchemaRule(_)
         | BatchOp::RemoveSchemaRule(_)
-        | BatchOp::StartMigration(_)
-        | BatchOp::CommitMigration(_)
         | BatchOp::PurgeHistory(_)
         | BatchOp::CreateFunction(_)
         | BatchOp::AlterFunction(_)

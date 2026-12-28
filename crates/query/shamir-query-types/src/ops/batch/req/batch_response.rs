@@ -253,10 +253,20 @@ impl<'de> Visitor<'de> for ResponseVisitor {
                         "BatchResponse member 6 (interner_delta) is tombstoned and is not accepted on the wire",
                     ));
                 }
-                _ => {
-                    return Err(de::Error::custom(format!(
-                        "unknown BatchResponse member {member}"
-                    )));
+                n => {
+                    // #2618: inside a success reply an unknown optional
+                    // member is skipped with its whole value (the nesting
+                    // budget still counts its containers); the tombstone
+                    // above stays refused in both modes. A standalone
+                    // (strict) decode keeps refusing, so the hostile-input
+                    // contract on the bare type is unchanged.
+                    if crate::wire::codec::strict_ids::tolerant_reply_scope() {
+                        let _: de::IgnoredAny = map.next_value()?;
+                    } else {
+                        return Err(de::Error::custom(format!(
+                            "unknown BatchResponse member {n}"
+                        )));
+                    }
                 }
             }
         }

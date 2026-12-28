@@ -219,9 +219,8 @@ pub struct ServerHandle {
     /// Periodic reconcile-tick task driving [`Self::repl_supervisor`]. Cancelled
     /// by the root `shutdown_token` and joined on shutdown.
     pub(in crate::engine::server) repl_supervisor_task: Option<ReplSupervisorTask>,
-    /// ShamirDb reference — needed on shutdown to drain all repo
-    /// MemBuffers to durable backing, closing the ~500 ms buffered-
-    /// commit loss window on graceful stop.
+    /// ShamirDb reference — needed on shutdown to persist all repos,
+    /// closing the unsynced-commit loss window on graceful stop.
     pub(in crate::engine::server) shamir: Arc<ShamirDb>,
     /// Data dir the stores live under — scanned by the shutdown barrier that
     /// waits for their directory locks to be released.
@@ -711,9 +710,9 @@ impl ServerHandle {
             .worst(settle_background_jobs(jobs, jobs_deadline, jobs_budget, report).await);
         settlement = settlement
             .worst(settle_removals(&self.shamir, jobs_deadline, jobs_budget, report).await);
-        // 4. Flush all repo MemBuffers to durable backing so buffered
-        //    commits in the last ~500 ms window are not lost on graceful
-        //    stop. Must happen AFTER accept loops have stopped (no new
+        // 4. Flush all repos to durable backing so commits that did not
+        //    request `durability: synced` are not lost on graceful stop.
+        //    Must happen AFTER accept loops have stopped (no new
         //    writes can arrive) and BEFORE store locks are released.
         if !quiesced {
             report.add_error(
@@ -910,15 +909,5 @@ impl ServerHandle {
     /// First bound local-IPC path; see [`Self::first_tls_exporter_addr`].
     pub fn first_ipc_path(&self) -> Option<&str> {
         self.bound_ipc_paths.iter().find_map(|p| p.as_deref())
-    }
-
-    /// Whether the experimental online storage-migration API
-    /// (`StartMigration`/`CommitMigration`/`RollbackMigration`/`MigrationStatus`)
-    /// is enabled on this server. `true` only when
-    /// `security.enable_experimental_migration_api` was set at boot (default `false`).
-    /// Primarily exposed to test that `server_launcher/launch.rs` wired the toggle
-    /// read by every `StartMigration` handler.
-    pub fn experimental_migration_enabled(&self) -> bool {
-        self.shamir.experimental_migration_enabled()
     }
 }

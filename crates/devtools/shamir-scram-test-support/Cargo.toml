@@ -20,3 +20,7 @@ doctest = false
 
 [lints]
 workspace = true
+
+# Used only through `#[serde(with = "serde_bytes")]`, which cargo-machete cannot see.
+[package.metadata.cargo-machete]
+ignored = ["serde_bytes"]

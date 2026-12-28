@@ -1,9 +1,9 @@
 use super::compile_tests::DOUBLE_SOURCE;
-use crate::compile::{manifest_path, resolve_sdk_dir};
 use crate::wasm::run_compile_blocking;
-use crate::{
-    compile_rust_source_blocking, compile_rust_source_blocking_with_options,
-    compile_rust_source_with_options, FunctionError, RustCompileOptions, WASM_COMPILE_TIMEOUT,
+use crate::FunctionError;
+use shamir_wasm_test_compiler::{
+    compile_rust_source, compile_rust_source_with_options, manifest_path, resolve_sdk_dir,
+    RustCompileOptions, TestCompileError, WASM_COMPILE_TIMEOUT,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,7 +101,7 @@ fn copied_sdk_bundle_compiles_without_checkout() {
     let wasm = match compile_rust_source_with_options(DOUBLE_SOURCE, WASM_COMPILE_TIMEOUT, &options)
     {
         Ok(wasm) => wasm,
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP copied_sdk_bundle_compiles_without_checkout: {msg}");
@@ -132,7 +132,7 @@ fn copied_sdk_version_mismatch_is_actionable() {
         WASM_COMPILE_TIMEOUT,
         &RustCompileOptions { sdk_dir: Some(sdk) },
     ) {
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             eprintln!("SKIP copied_sdk_version_mismatch_is_actionable: {msg}");
@@ -159,20 +159,18 @@ fn sdk_manifest_path_escapes_special_characters() {
     assert_eq!(manifest_path(path).unwrap(), "\"foo\\\"bar\\nxyz\"");
 }
 
-#[tokio::test]
-async fn async_options_reject_missing_explicit_sdk() {
+#[test]
+fn options_reject_missing_explicit_sdk() {
     let options = RustCompileOptions {
         sdk_dir: Some(std::path::PathBuf::from("missing-sdk-directory")),
     };
-    let error =
-        compile_rust_source_blocking_with_options(DOUBLE_SOURCE, Duration::from_secs(1), options)
-            .await
-            .unwrap_err();
+    let error = compile_rust_source_with_options(DOUBLE_SOURCE, Duration::from_secs(1), &options)
+        .unwrap_err();
     assert!(error.to_string().contains("SDK directory"));
 }
 
 // ============================================================================
-// RV-DB-B40771A1 — compile_rust_source_blocking (spawn_blocking wrapper)
+// RV-DB-B40771A1 — fixture compile must offload (spawn_blocking wrapper)
 // ============================================================================
 
 /// Shared ticker helper: increments `counter` every 1 ms while `run` is set.
@@ -185,11 +183,20 @@ async fn ticker_task(run: Arc<AtomicBool>, counter: Arc<AtomicU64>) {
     }
 }
 
-/// `compile_rust_source_blocking` must offload the (up to 120 s) cargo build
-/// via `spawn_blocking` instead of running it inline on the async caller's
-/// thread. On a `current_thread` runtime, an inline call would freeze the
-/// ticker task at its pre-compile snapshot; the spawn_blocking wrapper lets
-/// it keep ticking.
+/// The fixture compiler is sync-only: async host tests must wrap it in
+/// `tokio::task::spawn_blocking`. This helper is the canonical wrapper;
+/// the starvation regression below proves the wrapper really offloads.
+async fn compile_fixture(source: &str) -> Result<Vec<u8>, TestCompileError> {
+    let source = source.to_string();
+    tokio::task::spawn_blocking(move || compile_rust_source(&source))
+        .await
+        .expect("fixture compile join")
+}
+
+/// Compiling a fixture through the `spawn_blocking` wrapper must not
+/// starve the async caller's thread. On a `current_thread` runtime, an
+/// inline call would freeze the ticker task at its pre-compile snapshot;
+/// the wrapper lets it keep ticking.
 #[tokio::test(flavor = "current_thread")]
 async fn rv_db_b40771a1_blocking_compile_does_not_starve_current_thread_runtime() {
     let run = Arc::new(AtomicBool::new(true));
@@ -197,7 +204,7 @@ async fn rv_db_b40771a1_blocking_compile_does_not_starve_current_thread_runtime(
     let ticker = tokio::spawn(ticker_task(Arc::clone(&run), Arc::clone(&counter)));
 
     let snapshot = counter.load(Ordering::Relaxed);
-    let res = compile_rust_source_blocking(DOUBLE_SOURCE).await;
+    let res = compile_fixture(DOUBLE_SOURCE).await;
 
     match res {
         Ok(_wasm) => {
@@ -207,7 +214,7 @@ async fn rv_db_b40771a1_blocking_compile_does_not_starve_current_thread_runtime(
                  compile ran inline on the async thread (no spawn_blocking)"
             );
         }
-        Err(FunctionError::ToolchainUnavailable(msg))
+        Err(TestCompileError::ToolchainUnavailable(msg))
             if std::env::var_os("SHAMIR_REQUIRE_WASM_TOOLCHAIN").is_none() =>
         {
             run.store(false, Ordering::Relaxed);

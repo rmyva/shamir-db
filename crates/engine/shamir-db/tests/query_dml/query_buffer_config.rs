@@ -63,9 +63,9 @@ async fn setup_with(factory: BoxRepoFactory) -> ShamirDb {
     shamir
 }
 
-/// A repository whose records pass through a write buffer.
+/// A repository whose records go through a read cache.
 async fn setup_shamir() -> ShamirDb {
-    setup_with(BoxRepoFactory::membuffer(
+    setup_with(BoxRepoFactory::read_cached(
         BoxRepoFactory::in_memory(),
         MemBufferConfig::default(),
     ))
@@ -102,8 +102,6 @@ fn full_cfg() -> BufConfig {
         max_bytes: 1_048_576,
         max_entries: 500,
         ttl_ms: Some(7000),
-        flush_interval_ms: 500,
-        flush_batch_size: 256,
     }
 }
 
@@ -171,40 +169,6 @@ async fn a_repository_made_by_create_repo_has_a_buffer_also_after_a_restart() {
     };
     accept(&shamir, alter_batch(patch)).await;
     assert_eq!(persisted_cfg(&shamir).await.max_entries, 10);
-}
-
-#[tokio::test]
-async fn write_back_members_cannot_be_changed() {
-    let shamir = setup_shamir().await;
-    let expected = Some("buffer_config_no_effect".to_string());
-
-    let slow = BufConfig {
-        flush_interval_ms: 1000,
-        ..full_cfg()
-    };
-    assert_eq!(refusal_code(&shamir, set_batch(slow)).await, expected);
-    let patch = BufPatch {
-        flush_batch_size: Some(8),
-        ..Default::default()
-    };
-    assert_eq!(refusal_code(&shamir, alter_batch(patch)).await, expected);
-    let table = shamir.get_table("testdb", "main", "users").await.unwrap();
-    assert!(table.get_buffer_config().await.unwrap().is_none());
-
-    // Naming the value in force changes nothing and is accepted.
-    let mut b = alter_batch(BufPatch {
-        flush_interval_ms: Some(500),
-        ..Default::default()
-    });
-    b.id(10);
-    let receipt = buffer_receipt(
-        shamir
-            .execute("testdb", &b.try_build().expect("batch request encoding"))
-            .await
-            .unwrap_or_else(|e| panic!("the default value must be accepted: {e}")),
-        0,
-    );
-    assert_eq!(receipt.op_kind, BufferConfigOpKind::Alter);
 }
 
 #[tokio::test]
@@ -339,8 +303,6 @@ async fn alter_buffer_config_partial_update_via_ddl() {
         max_bytes: 1_048_576,
         max_entries: 1000,
         ttl_ms: None,
-        flush_interval_ms: 500,
-        flush_batch_size: 256,
     };
     assert_eq!(alter_receipt.config, Some(Some(patched.clone())));
     assert_eq!(get_receipt.config, Some(Some(patched)));
@@ -407,8 +369,6 @@ async fn alter_with_omitted_ttl_keeps_existing_ttl() {
             max_bytes: 1_048_576,
             max_entries: 9999,
             ttl_ms: Some(7000),
-            flush_interval_ms: 500,
-            flush_batch_size: 256,
         }))
     );
     assert_cfg_eq(
@@ -457,8 +417,6 @@ async fn alter_starts_from_default_when_no_prior_config() {
             max_bytes: defaults.max_bytes,
             max_entries: 42,
             ttl_ms: defaults.ttl_ms,
-            flush_interval_ms: defaults.flush_interval_ms,
-            flush_batch_size: defaults.flush_batch_size,
         }))
     );
     assert_cfg_eq(

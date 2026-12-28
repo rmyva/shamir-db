@@ -22,7 +22,7 @@ pub(super) const INTERACTIVE_HELP: &str = r#"commands:
   function drop NAME [--if-exists] [--yes] | function rename NAME TO [--yes] | function alter NAME --optimize MODE [--yes]
   function folders | function folder-create PATH [--yes] | function folder-rename PATH TO [--yes]
   function call NAME [--repo REPO] [--file PATH] [--yes]
-  validator create NAME --file PATH [--replace] [--yes] | validator check --file PATH [--lang LANG] [--optimize MODE] | validator drop NAME [--if-exists] [--yes] | validator rename NAME TO [--yes]
+  validator create NAME --file PATH [--lang LANG] [--replace] [--yes] | validator check --file PATH [--lang LANG] [--optimize MODE] | validator drop NAME [--if-exists] [--yes] | validator rename NAME TO [--yes]
   validator bind NAME REPO TABLE --on insert,update,upsert,delete [--priority N] [--yes] | validator unbind NAME REPO TABLE [--yes] | validator list [REPO TABLE]
   status
   version show | version stamp | version migrate
@@ -47,7 +47,6 @@ pub(super) const INTERACTIVE_HELP: &str = r#"commands:
   activity transactions [--all] [--limit N] | activity cursors [--all] [--limit N] | activity cancel-tx HANDLE [--yes] | activity cancel-cursor CURSOR_ID [--yes]
   shapes list REPO [--limit N] | shapes reset REPO [--yes] | ddl status REPO TABLE OP_ID
   holds list REPO | holds cancel REPO ID [--yes]
-  engine-migration start REPO TABLE --to-repo REPO --to-engine ENGINE [--to-path PATH] [--yes] | engine-migration status ID | engine-migration commit ID [--yes] | engine-migration rollback ID [--yes]
   logout [--others] [--yes] | kick USER [--session HANDLE] [--yes]
   backup start --to DIR [--yes] | backup status | backup cancel [--yes]
   backup verify SNAPSHOT | backup restore | backup snapshot | backup schedule show

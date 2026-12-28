@@ -848,8 +848,8 @@ pub(in crate::sync::replication::follower_loop) async fn run_follower_loop_inter
                 });
             }
             Err(e) => {
-                // PR6b-3 R7-2(ii): an unsupported backend (MemBuffer-wrapped
-                // destination) is TERMINAL — the receipt pipeline can never
+                // PR6b-3 R7-2(ii): an unsupported backend (no repository-wide
+                // atomic batches, e.g. a Hybrid destination) is TERMINAL — the receipt pipeline can never
                 // activate, so retrying is an infinite spin. Check BEFORE any
                 // backoff classification.
                 if let shamir_db::storage::error::DbError::AtomicBatchUnsupported(_) = &e {

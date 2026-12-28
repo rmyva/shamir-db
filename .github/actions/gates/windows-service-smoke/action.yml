@@ -1,0 +1,10 @@
+name: Windows service smoke
+description: >-
+  Installs the already built release server as a Windows service through its own CLI, probes it
+  over HTTP, stops and removes it; a failure still cleans up.
+
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: ./scripts/ci/gates/compiled/windows_service_smoke.ps1

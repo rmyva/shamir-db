@@ -42,6 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::query::batch::exec::batch_validate::tables_created_in_batch;
+use crate::query::batch::exec::exec_scope::deadline_now;
 use crate::query::batch::ExecScope;
 use async_trait::async_trait;
 use shamir_collections::TFxSet;
@@ -312,8 +313,14 @@ impl<'a> Authorized<'a> {
     /// Attach an exact caller-owned budget independently of wire limits.
     /// The clock starts here, not when the root scope is later constructed.
     /// Repeated caps can only tighten the deadline; zero expires immediately.
+    ///
+    /// #2596: the attachment instant comes from the same `deadline_now()`
+    /// clock `ExecScope::check` consults — the std monotonic clock in
+    /// production (untouched baseline), the tokio clock inside the test-util
+    /// scope armed by the interactive-tx budget tests — so the mint and the
+    /// check can never straddle two clocks.
     pub fn with_deadline_cap(self, cap: Duration) -> Self {
-        self.with_deadline_cap_at(Instant::now(), cap)
+        self.with_deadline_cap_at(deadline_now(), cap)
     }
 
     fn with_deadline_cap_at(mut self, now: Instant, cap: Duration) -> Self {

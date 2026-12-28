@@ -132,7 +132,7 @@ pub(in crate::shell) enum TableCli {
         #[arg(long)]
         yes: bool,
     },
-    /// Change part of it; the `flush_*` members keep their defaults.
+    /// Change part of it; config files with removed `flush_*` keys are refused as unknown.
     BufferAlter {
         repo: String,
         table: String,

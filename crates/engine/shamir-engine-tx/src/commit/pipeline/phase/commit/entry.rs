@@ -346,8 +346,8 @@ pub enum TxError {
         materialization: MaterializationState,
         visibility: shamir_query_types::batch::VisibilityState,
     },
-    #[error("table '{table}' is frozen for migration")]
-    MigrationFrozen { table: String },
+    #[error("table '{table}' is frozen for rename")]
+    RenameFrozen { table: String },
     #[error("storage: {0}")]
     Storage(#[from] DbError),
     #[error("ssi conflict on key {key:?}")]
@@ -416,7 +416,7 @@ impl TxError {
                 WireFault::code(WireFaultCode::WalDurability),
             )
             .with_visibility(visibility),
-            Self::MigrationFrozen { .. } => abort(WireFaultCode::MigrationFrozen),
+            Self::RenameFrozen { .. } => abort(WireFaultCode::TableRenameInProgress),
             Self::SsiConflict { .. } | Self::PhantomConflict { .. } | Self::Wounded { .. } => {
                 abort(WireFaultCode::TxConflict)
             }
@@ -453,8 +453,9 @@ impl TxError {
                 DbError::VersionConflict(_) => WireFaultCode::VersionConflict,
                 DbError::Storage(_) | DbError::Io(_) => WireFaultCode::WalDurability,
                 DbError::RepoRequiresReopen(_) => WireFaultCode::WalRequiresReopen,
-                DbError::MigrationFrozen { .. } | DbError::SchemaMigrationJournalUnreadable(_) => {
-                    WireFaultCode::MigrationFrozen
+                DbError::RenameFrozen { .. } => WireFaultCode::TableRenameInProgress,
+                DbError::SchemaMigrationJournalUnreadable(_) => {
+                    WireFaultCode::SchemaMigrationDurabilityUnavailable
                 }
                 DbError::InternerQuotaExceeded { .. } => WireFaultCode::InternerQuotaExceeded,
                 DbError::AsOfFutureVersion { .. } => WireFaultCode::AsOfFutureVersion,
@@ -500,7 +501,7 @@ impl From<TxError> for DbError {
             | TxError::CommitAdmissionRefused
             | TxError::WalDurability { .. }) => DbError::Storage(error.to_string()),
             TxError::Storage(error) => error,
-            TxError::MigrationFrozen { table } => DbError::MigrationFrozen { table },
+            TxError::RenameFrozen { table } => DbError::RenameFrozen { table },
             error @ (TxError::SsiConflict { .. }
             | TxError::PhantomConflict { .. }
             | TxError::Wounded { .. }) => DbError::Conflict(error.to_string()),

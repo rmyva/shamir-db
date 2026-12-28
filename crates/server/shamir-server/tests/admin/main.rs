@@ -24,8 +24,6 @@ mod doctor_e2e;
 mod logical_dump;
 #[path = "logical_import/mod.rs"]
 mod logical_import;
-#[path = "ops/migration_api_gating.rs"]
-mod migration_api_gating;
 #[path = "identity/permission_e2e/mod.rs"]
 mod permission_e2e;
 #[path = "shell/mod.rs"]

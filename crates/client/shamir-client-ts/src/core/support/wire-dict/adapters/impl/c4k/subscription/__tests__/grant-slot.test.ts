@@ -103,6 +103,41 @@ function bareBatchRoot(payload: WireValue, variant = 3): Uint8Array {
   return bytesOfValue({ entries: [{ key: variant, value: payload }] });
 }
 
+/** Concatenate byte arrays (hostile frames the canonical encoder never emits). */
+function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+/** One unknown BatchResponse member on the wire: key 9 + nil value. */
+const UNKNOWN_MEMBER_FIXINT = Uint8Array.from([0x09, 0xc0]);
+/** The SAME member id 9 encoded at uint16 width (`cd 00 09`). */
+const UNKNOWN_MEMBER_U16 = Uint8Array.from([0xcd, 0x00, 0x09, 0xc0]);
+/** An unknown member whose id (2^53) is past the safe integers: key uint64 + nil. */
+const UNKNOWN_MEMBER_U64 = Uint8Array.from([0xcf, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0]);
+
+/**
+ * Wrap a canonical batch body's bytes with `extra` unknown members: the
+ * body's own single-byte map header is widened to fit them. Exercises the
+ * duplicate/width paths the canonical encoder cannot produce.
+ */
+function bodyWithUnknownMembers(bodyBytes: Uint8Array, extra: readonly Uint8Array[]): Uint8Array {
+  const header = bodyBytes[0]!;
+  if ((header & 0xf0) !== 0x80 || (header & 0x0f) + extra.length > 15) {
+    throw new Error('fixture expects a single-byte fixmap header with room for extras');
+  }
+  return concatBytes(
+    Uint8Array.from([(header & 0xf0) | ((header & 0x0f) + extra.length)]),
+    bodyBytes.slice(1),
+    ...extra,
+  );
+}
+
 describe('grant slot reader (context_tests.rs)', () => {
   it('granted_subscribe_slot_passes', () => {
     const checked = readGrantResultSlot(
@@ -272,5 +307,76 @@ describe('BatchResponse adapter hook (c4l) — the demux receive path', () => {
     } finally {
       clearBatchGrantSlots();
     }
+  });
+});
+
+describe('repeated unknown members are refused before the skip (#2618 finding 10)', () => {
+  const activeGrant = () => vectorValue('subresultvalue-grant-active');
+
+  it('BatchResponse adapter: one unknown member still decodes', () => {
+    const body = bodyWithUnknownMembers(bytesOfValue(batchBodyWithGrantSlot(activeGrant())), [UNKNOWN_MEMBER_FIXINT]);
+    bindBatchGrantSlots(new Map([[String(GRANT_SLOT), { type: 'subscribe', sourcesCount: 1 }]]));
+    try {
+      const reader = new StrictReader(body);
+      const decoded = BATCH_RESPONSE_ADAPTER.read(reader, 16) as { results: Record<string, unknown> };
+      expect((decoded.results['0'] as { kind?: string }).kind).toBe('subscribe');
+      reader.finish();
+    } finally {
+      clearBatchGrantSlots();
+    }
+  });
+
+  it('BatchResponse adapter: a repeated unknown member is refused', () => {
+    const body = bodyWithUnknownMembers(bytesOfValue(batchBodyWithGrantSlot(activeGrant())), [
+      UNKNOWN_MEMBER_FIXINT,
+      UNKNOWN_MEMBER_FIXINT,
+    ]);
+    expect(() => BATCH_RESPONSE_ADAPTER.read(new StrictReader(body), 16))
+      .toThrow(/duplicate member index/);
+  });
+
+  it('BatchResponse adapter: the same unknown id at two integer widths is refused', () => {
+    // `readIdentifier` normalizes widths, so `09` and `cd 00 09` are ONE id.
+    const body = bodyWithUnknownMembers(bytesOfValue(batchBodyWithGrantSlot(activeGrant())), [
+      UNKNOWN_MEMBER_FIXINT,
+      UNKNOWN_MEMBER_U16,
+    ]);
+    expect(() => BATCH_RESPONSE_ADAPTER.read(new StrictReader(body), 16))
+      .toThrow(/duplicate member index/);
+  });
+
+  it('grant DB-root reader: one unknown member decodes, a repeated one is refused', () => {
+    const base = bytesOfValue({ entries: [{ key: 1, value: { entries: [{ key: 0, value: grantSlotValue(activeGrant()) }] } }] });
+    const rootBytes = (payload: Uint8Array): Uint8Array => {
+      const writer = new WireWriter();
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(3);
+      writer.writeMapHeader(1);
+      writer.writeUnsigned(0);
+      return concatBytes(writer.finish(), payload);
+    };
+    const oneUnknown = rootBytes(bodyWithUnknownMembers(base, [UNKNOWN_MEMBER_FIXINT]));
+    expect(decodeBatchGrantRoot(oneUnknown, new Map([['0', { type: 'subscribe', sourcesCount: 1 }]])).get('0'))
+      .toBeDefined();
+    const repeated = rootBytes(bodyWithUnknownMembers(base, [UNKNOWN_MEMBER_FIXINT, UNKNOWN_MEMBER_U16]));
+    expect(() => decodeBatchGrantRoot(repeated, new Map())).toThrow(/duplicate BatchResponse member id/);
+  });
+
+  it('grant slot reader: an unknown id past the safe integers is skipped once, refused twice', () => {
+    const carrier = bytesOfValue(grantSlotValue(activeGrant()));
+    const one = bodyWithUnknownMembers(carrier, [UNKNOWN_MEMBER_U64]);
+    expect(() => readGrantResultSlot(new StrictReader(one), { type: 'subscribe', sourcesCount: 1 }))
+      .not.toThrow();
+    const twice = bodyWithUnknownMembers(carrier, [UNKNOWN_MEMBER_U64, UNKNOWN_MEMBER_U64]);
+    expect(() => readGrantResultSlot(new StrictReader(twice), { type: 'subscribe', sourcesCount: 1 }))
+      .toThrow(/duplicate QueryResult member id/);
+  });
+
+  it('grant slot reader: repeated unknown QueryResult members are refused at mixed widths', () => {
+    const carrier = bytesOfValue(grantSlotValue(activeGrant()));
+    // QueryResult carrier {1: [], 4: union} plus unknown 9 twice, widths mixed.
+    const mixed = bodyWithUnknownMembers(carrier, [UNKNOWN_MEMBER_FIXINT, UNKNOWN_MEMBER_U16]);
+    expect(() => readGrantResultSlot(new StrictReader(mixed), { type: 'subscribe', sourcesCount: 1 }))
+      .toThrow(/duplicate QueryResult member id/);
   });
 });

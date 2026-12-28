@@ -14,9 +14,13 @@ use shamir_query_builder::query::Query;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::preflight::raw_cursor::MAX_REQUEST_VALUES;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFault, WireFaultCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::task::yield_now;
 
+use crate::db_handler::handler::DecodeProbe;
 use crate::db_handler::handler::ShamirDbHandler;
+use crate::db_handler::native_handler::decode_request_gated;
 use crate::db_handler::{db_fault_label, fault_code};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -649,7 +653,6 @@ fn db_error_response_carries_numeric_code_and_member_hint() {
 #[test]
 fn a_newer_language_is_named_before_the_strict_decode() {
     use crate::db_handler::db_error_response;
-    use crate::db_handler::native_handler::decode_request_gated;
     // `Execute` of language 6 with a member this build does not know.
     let body = [0x81, 0x02, 0x82, 0x00, 0x06, 0x09, 0x01];
     let Err(refused) = decode_request_gated(&body) else {
@@ -670,7 +673,6 @@ fn a_newer_language_is_named_before_the_strict_decode() {
 #[test]
 fn a_request_with_too_many_values_is_a_limit_refusal() {
     use crate::db_handler::db_error_response;
-    use crate::db_handler::native_handler::decode_request_gated;
     // `{Execute: [nil, ...]}`
     let count = MAX_REQUEST_VALUES as u32;
     let mut body = vec![0x81, 0x02, 0xdd];
@@ -684,4 +686,165 @@ fn a_request_with_too_many_values_is_a_limit_refusal() {
         panic!("expected an Error response");
     };
     assert_eq!(fault.code, WireFaultCode::Validation);
+}
+
+// --------------------------------------------------------------------------
+// `off_worker_if_large` (handler/core.rs) — large bodies decode through the
+// `block_in_place` offload branch.
+// --------------------------------------------------------------------------
+
+/// A syntactically valid `Execute` request whose encoded body exceeds
+/// `OFF_WORKER_BODY_BYTES` (1 MiB), built from ADMITTED content: exactly
+/// `BatchLimits::CEILING.max_queries` (1 000) plain `items` read query
+/// slots — the admission cap itself — each carrying a ~2 KiB table name so
+/// the encoded body clears the threshold deterministically (aliases are
+/// client-side and never emitted, so the table names are the payload). The
+/// fixture asserts its own admission by decoding cleanly; dispatch later
+/// refuses it with `unknown_db` (`prod` does not exist), which is exactly
+/// the decode-succeeded signal these tests assert on.
+fn large_valid_request_bytes() -> Vec<u8> {
+    // The admission cap itself: `BatchLimits::CEILING.max_queries`. The old
+    // doubling fixture grew to 20 000+ slots, past this cap, and was refused
+    // at decode — so the expected successful decode + `unknown_db` could
+    // never be observed.
+    const QUERY_SLOTS: u64 = 1_000;
+    let mut b = Batch::new();
+    b.id(0);
+    for i in 0..QUERY_SLOTS {
+        // A ~2 KiB table name per query: ~2 MiB of ADMITTED wire payload
+        // (plain read queries; aliases are client-side and never emitted, so
+        // the table names are the payload).
+        b.try_query(
+            format!("q{i}"),
+            Query::from(format!("items{}", "t".repeat(2 * 1024))),
+        )
+        .expect("query registers");
+    }
+    let req = DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "prod".into(),
+        batch: b.build(),
+    };
+    let bytes = wire_encode(&req).expect("encode valid request");
+    assert!(
+        bytes.len() > 1024 * 1024,
+        "fixture must exceed `OFF_WORKER_BODY_BYTES` (1 MiB), got {} bytes",
+        bytes.len()
+    );
+    // The fixture asserts its own admission: it must decode cleanly before
+    // any test relies on the decode-succeeded (`unknown_db`) signal.
+    if let Err(refused) = decode_request_gated(&bytes) {
+        panic!(
+            "an admitted fixture must decode — refused: label={} message={}",
+            refused.label, refused.message
+        );
+    }
+    bytes
+}
+
+async fn assert_large_body_reached_db_layer(handler: &ShamirDbHandler, bytes: &[u8]) {
+    let res = handler
+        .handle(&session(), bytes, &ConnectionServices::without_push(0))
+        .await
+        .expect("large valid request must handle");
+    let res: DbResponse = wire_decode(&res).expect("decode response");
+    assert!(
+        matches!(&res, DbResponse::Error { ref fault }
+            if fault.code == WireFaultCode::UnknownDb),
+        "a >1 MiB body must DECODE (reaching the db layer's unknown_db), got {res:?}"
+    );
+    assert_eq!(
+        handler.decoded_request_count(),
+        1,
+        "the body must have passed through the decode entry (off_worker_if_large)"
+    );
+}
+
+/// On a multi-thread runtime with a SINGLE worker thread, a >1 MiB body
+/// decodes through the `block_in_place` branch (`off_worker_if_large`) and
+/// the runtime keeps scheduling other tasks INSIDE that closure, before the
+/// actual decode call. NARROW CLAIM: the handshake proves exactly that —
+/// not that the decode moved to the dedicated blocking pool. `block_in_place`
+/// keeps the task on its own converted worker; it never switches pools.
+///
+/// Determinism (no wall-clock, no tick threshold): the decode runs through
+/// the per-handler `DecodeProbe` seam. The decode caller inside the closure
+/// marks the offload branch and then WAITS on the probe's condvar until the
+/// probe task has ticked at least once AFTER entering the closure and BEFORE
+/// the decode runs; the probe releases it. The handshaked tick snapshot is
+/// therefore >= 1 by construction whenever the runtime kept scheduling inside
+/// the offload closure before the actual decode.
+///
+/// Red-reason: on synchronous decoding (the mutation this test must reject)
+/// the offload branch is never entered, the witness stays unset, and the
+/// test fails on `entered_offload` — it neither hangs nor depends on
+/// machine speed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn large_body_decode_schedules_inside_the_offload_closure() {
+    let db = ShamirDb::init_memory().await.expect("init shamir");
+    let probe = Arc::new(DecodeProbe::default());
+    let handler = ShamirDbHandler::new(Arc::new(db)).with_decode_offload_probe(Arc::clone(&probe));
+    let bytes = large_valid_request_bytes();
+
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Probe FIRST, so it is parked on the worker before the handle task
+    // monopolises (or, inside the offload closure, shares) it.
+    let probe_task = {
+        let probe = Arc::clone(&probe);
+        let done = Arc::clone(&done);
+        tokio::spawn(async move {
+            while !done.load(Ordering::Acquire) {
+                probe.tick();
+                yield_now().await;
+            }
+        })
+    };
+
+    let result = tokio::spawn(async move {
+        let conn = ConnectionServices::without_push(0);
+        let res = handler.handle(&session(), &bytes, &conn).await;
+        done.store(true, Ordering::Release);
+        (handler, res)
+    })
+    .await
+    .expect("handle task must not panic");
+    probe_task.await.expect("probe task must not panic");
+
+    let (handler, res) = result;
+    let res = res.expect("large valid request must handle");
+    let res: DbResponse = wire_decode(&res).expect("decode response");
+    assert!(
+        matches!(&res, DbResponse::Error { ref fault }
+            if fault.code == WireFaultCode::UnknownDb),
+        "a >1 MiB body must DECODE (reaching the db layer's unknown_db), got {res:?}"
+    );
+    assert_eq!(
+        handler.decoded_request_count(),
+        1,
+        "the body must have passed through the decode entry (off_worker_if_large)"
+    );
+    assert!(
+        probe.entered_offload(),
+        "the >1 MiB body must decode through the offload branch (block_in_place), not the plain-decode branch"
+    );
+    assert!(
+        probe.ticks_during_decode() >= 1,
+        "the probe must tick inside the offload closure before the decode runs (handshaked snapshot), got {}",
+        probe.ticks_during_decode()
+    );
+}
+
+/// Control: on a `current_thread` runtime the same >1 MiB body still decodes
+/// through the guard's plain-decode branch — a `block_in_place` there panics
+/// ("can call blocking only on a multi-threaded runtime"), so this test pins
+/// the `RuntimeFlavor::MultiThread` flavour guard in `off_worker_if_large`.
+/// (The fixture is an admitted batch of 1 000 padded read queries sized to
+/// clear the 1 MiB threshold.)
+#[tokio::test]
+async fn control_large_body_decodes_on_current_thread_runtime() {
+    let db = ShamirDb::init_memory().await.expect("init shamir");
+    let handler = ShamirDbHandler::new(Arc::new(db));
+    let bytes = large_valid_request_bytes();
+    assert_large_body_reached_db_layer(&handler, &bytes).await;
 }

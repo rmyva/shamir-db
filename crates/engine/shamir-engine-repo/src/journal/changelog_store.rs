@@ -155,7 +155,7 @@ impl shamir_tx::ChangelogStore for StoreChangelog {
         // `Store::iter_stream` is a workspace-wide MUST-ascending contract
         // (`shamir-storage/src/types.rs` doc on `iter_stream`), and every
         // `iter_range_stream` this crate can be handed upholds it too: the
-        // TreeIndex-backed seek in storage_in_memory.rs / storage_cached.rs,
+        // TreeIndex-backed seek in storage_in_memory.rs,
         // fjall's native B-tree range in storage_fjall.rs, and the sorted
         // overlay merge in storage_membuffer.rs. `ChangelogStore::range_from`
         // itself documents "ascending" as part of its contract

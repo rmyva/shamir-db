@@ -4,7 +4,7 @@ use shamir_query_types::wire::WireFaultCode;
 
 /// The entire closed `WireFaultCode` namespace: numeric id, canonical label,
 /// and the code both must agree on.
-pub(super) const CLOSED_SET: [(u64, &str, WireFaultCode); 113] = [
+pub(super) const CLOSED_SET: [(u64, &str, WireFaultCode); 110] = [
     (0, "invalid_request", WireFaultCode::InvalidRequest),
     (1, "unknown_field_id", WireFaultCode::UnknownFieldId),
     (2, "dictionary_mismatch", WireFaultCode::DictionaryMismatch),
@@ -43,7 +43,6 @@ pub(super) const CLOSED_SET: [(u64, &str, WireFaultCode); 113] = [
         WireFaultCode::CommitAdmissionRefused,
     ),
     (21, "cancelled", WireFaultCode::Cancelled),
-    (22, "table_migrating", WireFaultCode::MigrationFrozen),
     (
         23,
         "call_in_tx_not_supported",
@@ -128,21 +127,6 @@ pub(super) const CLOSED_SET: [(u64, &str, WireFaultCode); 113] = [
         WireFaultCode::BackupAlreadyRunning,
     ),
     (50, "backup_unavailable", WireFaultCode::BackupUnavailable),
-    (
-        51,
-        "migration_restart_required",
-        WireFaultCode::MigrationRestartRequired,
-    ),
-    (
-        52,
-        "migration_state_changed",
-        WireFaultCode::MigrationStateChanged,
-    ),
-    (
-        53,
-        "migration_residual_lag",
-        WireFaultCode::MigrationResidualLag,
-    ),
     (
         54,
         "replication_destination_bound",
@@ -301,5 +285,10 @@ pub(super) const CLOSED_SET: [(u64, &str, WireFaultCode); 113] = [
         112,
         "as_of_below_history_floor",
         WireFaultCode::AsOfBelowHistoryFloor,
+    ),
+    (
+        113,
+        "table_rename_in_progress",
+        WireFaultCode::TableRenameInProgress,
     ),
 ];

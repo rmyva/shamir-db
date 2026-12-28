@@ -51,11 +51,6 @@ fn wrongly_tagged() -> Vec<BatchOp> {
             .hmac(WRONG)
             .build(),
         ddl::drop_user("ghost").if_exists().hmac(WRONG).build(),
-        ddl::start_migration("ghost", "ghost_repo", "fjall")
-            .hmac(WRONG)
-            .build(),
-        ddl::commit_migration("ghost").hmac(WRONG).build(),
-        ddl::rollback_migration("ghost").hmac(WRONG).build(),
         ddl::grant_role("reader", "ghost").hmac(WRONG).build(),
         ddl::revoke_role("reader", "ghost").hmac(WRONG).build(),
         ddl::chmod(items(), 0o640).hmac(WRONG).build(),
@@ -109,7 +104,7 @@ async fn every_signed_operation_passes_the_gate_and_a_wrong_tag_does_not() {
     create_db_and_items(&client, DB).await;
 
     let ops = wrongly_tagged();
-    assert_eq!(ops.len(), 29, "28 gated operations and a sub-batch");
+    assert_eq!(ops.len(), 26, "25 gated operations and a sub-batch");
     for op in ops {
         let refused = send(&client, op.clone()).await;
         assert!(

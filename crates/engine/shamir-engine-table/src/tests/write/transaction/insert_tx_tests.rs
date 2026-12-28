@@ -14,6 +14,7 @@ use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
 use shamir_tx::{IsolationLevel, TxContext, TxId};
+use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
@@ -666,10 +667,10 @@ async fn w2d_dec_big_invariant_index_key_parity() {
     }
 }
 
-/// `insert_tx_many` must retain vectors staged for earlier rows if a later
-/// row's index planner fails.
+/// A second-row index-planner failure must abort the whole `insert_tx_many`
+/// batch: no rows and no vectors may remain staged for the transaction.
 #[tokio::test]
-async fn insert_tx_many_vector_planner_error_preserves_prior_staging() {
+async fn insert_tx_many_vector_planner_error_stages_nothing() {
     let tbl = make_table().await;
     let descriptor = shamir_index::descriptor::IndexDescriptor::new(
         1,
@@ -703,8 +704,121 @@ async fn insert_tx_many_vector_planner_error_preserves_prior_staging() {
     ));
 
     let token = tbl.table_token();
-    assert_eq!(tx.staged_vectors_for(token).unwrap().len(), 1);
-    assert!(tx.write_set.contains_key(&token));
+    assert!(
+        tx.staged_vectors_for(token).is_none_or(|v| v.is_empty()),
+        "no vectors may be staged after the second-row planner failure"
+    );
+    // #2641: `insert_tx_many` ensures the table's StagingStore (via
+    // `ensure_table_staging`) BEFORE the fallible per-row planning loop, so
+    // on failure the entry itself remains — assert the staged ROWS are empty
+    // via the verified `StagingStore` API instead of write-set membership.
+    assert!(
+        tx.write_set
+            .get(&token)
+            .is_none_or(|staging| staging.is_empty()),
+        "no rows may be staged after the second-row planner failure"
+    );
+}
+
+/// #2601 (bytes path): `insert_tx_many_bytes` — the path every transactional
+/// wire INSERT/UPSERT takes — must obey the same refusal-and-preservation
+/// invariant as the tree-path sibling above. A later row's planner failure
+/// refuses the whole statement: neither the earlier rows nor the vectors
+/// collected during the fallible loop may stay staged, and a row already
+/// lying in the table is preserved untouched.
+#[tokio::test]
+async fn insert_tx_many_bytes_planner_error_refuses_and_preserves() {
+    let tbl = make_table().await;
+
+    // A row committed BEFORE the refused statement must survive it.
+    let mut kept_map = new_map();
+    kept_map.insert(InternerKey::new(1), InnerValue::Str("kept".into()));
+    let kept = tbl
+        .insert(&InnerValue::Map(kept_map))
+        .await
+        .expect("pre-existing row commits");
+
+    // Staged by an EARLIER statement of the same transaction, before the
+    // failing index exists: it must survive the refused statement.
+    let mut tx = TxContext::new(TxId::new(71), 0, u64::MAX, IsolationLevel::Snapshot);
+    let mut earlier_map = new_map();
+    earlier_map.insert(InternerKey::new(1), InnerValue::Str("earlier".into()));
+    let earlier = tbl
+        .insert_tx_many_bytes(&[InnerValue::Map(earlier_map).to_bytes().unwrap()], &mut tx)
+        .await
+        .expect("the earlier statement stages");
+
+    let descriptor = shamir_index::descriptor::IndexDescriptor::new(
+        1,
+        "failing_vector",
+        1,
+        smallvec::smallvec![],
+        shamir_index::kind::IndexKind::Vector(Box::new(shamir_index::kind::VectorConfig {
+            dim: 2,
+            metric: shamir_index::kind::VectorMetric::L2,
+            backend: shamir_index::kind::VectorBackendRef::InProcessHnsw {
+                ef_construct: 16,
+                m: 4,
+            },
+            quantization: None,
+        })),
+    );
+    let backend = Arc::new(FailSecondVectorPlan {
+        descriptor,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    tbl.index2_registry().insert(backend).await.unwrap();
+
+    let mut row_map = new_map();
+    row_map.insert(InternerKey::new(1), InnerValue::Str("staged".into()));
+    let bytes_row = InnerValue::Map(row_map).to_bytes().unwrap();
+
+    let result = tbl
+        .insert_tx_many_bytes(&[bytes_row.clone(), bytes_row], &mut tx)
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(shamir_storage::error::DbError::Internal(message))
+                if message.contains("injected second-row planner failure")
+        ),
+        "the second row's planner failure must refuse the bytes statement"
+    );
+
+    let token = tbl.table_token();
+    assert!(
+        tx.staged_vectors_for(token).is_none_or(|v| v.is_empty()),
+        "#2601: the vector collected from row 1 of the refused bytes \
+         statement must not stay staged"
+    );
+    let staging = tx
+        .write_set
+        .get(&token)
+        .expect("the earlier statement's staging");
+    assert_eq!(
+        staging.len(),
+        1,
+        "#2601: no row of the refused bytes statement may stay staged, and the \
+         earlier statement's row must"
+    );
+    assert!(
+        staging.staged_op(&earlier[0].to_bytes()).is_some(),
+        "the staged row is the earlier statement's"
+    );
+
+    // Preservation: the pre-existing row is untouched by the refusal.
+    let kept_after = tbl
+        .get(kept)
+        .await
+        .expect("the pre-existing row must survive the refused statement");
+    let mut expected = new_map();
+    expected.insert(InternerKey::new(1), InnerValue::Str("kept".into()));
+    assert_eq!(
+        kept_after,
+        InnerValue::Map(expected),
+        "the preserved row must still read back unchanged"
+    );
+    drop(tx);
 }
 
 /// RV-FUNCLIB-5FA455F7: inside one tx, `insert_tx_many`'s batch-local

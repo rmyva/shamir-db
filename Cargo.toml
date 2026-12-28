@@ -31,7 +31,7 @@ exclude = ["crates/client/shamir-client-ts", "tools/fuzz", "tools/rust-guard"]
 # Published on crates.io (https://crates.io/crates/bench-scale-tool, repo
 # https://github.com/PHPCraftdream/bench-scale-tool). Was a non-reproducible
 # workstation-local bench-scale-tool path dependency — broke every CI runner, which
-# never has that absolute path (numa.yml, supply-chain.yml).
+# never has that absolute path (supply-chain.yml).
 bench-scale-tool = { version = "0.1.0" }
 
 [workspace.lints.clippy]

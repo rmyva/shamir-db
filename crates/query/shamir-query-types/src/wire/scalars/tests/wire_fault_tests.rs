@@ -51,7 +51,7 @@ fn member_ten_and_fault_maps_refuse_invalid_forms() {
         &[0x82, 0x00, 0x0a, 0x00, 0x00, 0x06][..],
         &[0x81, 0x00, 0x0a, 0x00][..],
         // first unassigned fault code (FK1 §15 pins the closed namespace)
-        &[0x81, 0x00, 113][..],
+        &[0x81, 0x00, 114][..],
         &[0x82, 0x00, 0x0a, 0x0a, 0x90][..],
     ] {
         assert!(wire_decode::<WireFault>(bytes).is_err(), "{bytes:02x?}");
@@ -117,7 +117,6 @@ fn every_code_round_trips_number_label_and_serde() {
             WireFaultCode::CommitAdmissionRefused,
         ),
         (21, "cancelled", WireFaultCode::Cancelled),
-        (22, "table_migrating", WireFaultCode::MigrationFrozen),
         (
             23,
             "call_in_tx_not_supported",
@@ -202,21 +201,6 @@ fn every_code_round_trips_number_label_and_serde() {
             WireFaultCode::BackupAlreadyRunning,
         ),
         (50, "backup_unavailable", WireFaultCode::BackupUnavailable),
-        (
-            51,
-            "migration_restart_required",
-            WireFaultCode::MigrationRestartRequired,
-        ),
-        (
-            52,
-            "migration_state_changed",
-            WireFaultCode::MigrationStateChanged,
-        ),
-        (
-            53,
-            "migration_residual_lag",
-            WireFaultCode::MigrationResidualLag,
-        ),
         (
             54,
             "replication_destination_bound",
@@ -376,6 +360,11 @@ fn every_code_round_trips_number_label_and_serde() {
             "as_of_below_history_floor",
             WireFaultCode::AsOfBelowHistoryFloor,
         ),
+        (
+            113,
+            "table_rename_in_progress",
+            WireFaultCode::TableRenameInProgress,
+        ),
     ];
     for &(n, label, code) in TABLE {
         assert_eq!(code as u64, n, "code {label}");
@@ -396,9 +385,55 @@ fn every_code_round_trips_number_label_and_serde() {
         assert_eq!(bytes, expected, "encoding {label}");
         assert_eq!(wire_decode::<WireFault>(&bytes).unwrap(), fault);
     }
-    assert_eq!(WireFaultCode::from_number(113), None);
-    assert!(wire_decode::<WireFault>(&[0x81, 0x00, 113]).is_err());
+    // Retired numbers (FK1 §15: never reused) and the first unassigned
+    // code name nothing.
+    for retired in [22u64, 51, 52, 53, 114] {
+        assert_eq!(WireFaultCode::from_number(retired), None);
+        assert!(wire_decode::<WireFault>(&[0x81, 0x00, retired as u8]).is_err());
+    }
     assert_eq!(WireFaultCode::all().count(), TABLE.len());
+}
+
+/// The retired table-migration numbers classify nothing (FK1 §15: an
+/// unknown code reads as unregistered, never as a named code).
+#[test]
+fn retired_migration_codes_name_no_code() {
+    for n in [22u64, 51, 52, 53] {
+        assert_eq!(WireFaultCode::from_number(n), None, "code {n}");
+        assert!(
+            wire_decode::<WireFault>(&[0x81, 0x00, n as u8]).is_err(),
+            "{n}"
+        );
+    }
+    assert_eq!(WireFaultCode::from_label("table_migrating"), None);
+    assert_eq!(
+        WireFaultCode::from_label("migration_restart_required"),
+        None
+    );
+    assert_eq!(WireFaultCode::from_label("migration_state_changed"), None);
+    assert_eq!(WireFaultCode::from_label("migration_residual_lag"), None);
+}
+
+/// The appended rename-freeze code (FK1 §15: numbers only ever append).
+#[test]
+fn table_rename_in_progress_is_the_new_highest_code() {
+    assert_eq!(WireFaultCode::TableRenameInProgress as u64, 113);
+    assert_eq!(WireFaultCode::MAX_NUMBER, 113);
+    assert_eq!(
+        WireFaultCode::TableRenameInProgress.label(),
+        "table_rename_in_progress"
+    );
+    assert_eq!(
+        WireFaultCode::from_number(113),
+        Some(WireFaultCode::TableRenameInProgress)
+    );
+    assert_eq!(
+        WireFaultCode::from_label("table_rename_in_progress"),
+        Some(WireFaultCode::TableRenameInProgress)
+    );
+    let fault = WireFault::code(WireFaultCode::TableRenameInProgress);
+    assert_eq!(wire_encode(&fault).unwrap(), [0x81, 0x00, 113]);
+    assert_eq!(wire_decode::<WireFault>(&[0x81, 0x00, 113]).unwrap(), fault);
 }
 
 #[test]

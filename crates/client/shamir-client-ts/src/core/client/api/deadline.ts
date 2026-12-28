@@ -16,7 +16,7 @@ type Rec = Record<string, unknown>;
 
 const LONG_OPS: readonly string[] = [
   'create_index', 'rename_index', 'rename_table', 'set_table_schema', 'add_schema_rule',
-  'remove_schema_rule', 'start_migration', 'commit_migration', 'purge_history',
+  'remove_schema_rule', 'purge_history',
   'create_function', 'alter_function', 'check_function', 'create_validator',
 ];
 

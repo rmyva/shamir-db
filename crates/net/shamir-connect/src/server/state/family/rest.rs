@@ -18,6 +18,8 @@ impl SessionFamilyStore {
         identity: &SessionIdentity,
         audience: &str,
         now_ns: u64,
+        query_version_min: u8,
+        query_version_max: u8,
     ) -> Result<RestSessionGrant, FamilyError> {
         let cell = self.cell(identity).ok_or(FamilyError::UnknownHandle)?;
         if cell.is_revoked() {
@@ -55,6 +57,8 @@ impl SessionFamilyStore {
             generation: primary.generation,
             generation_nonce,
             created_at_ns: primary.created_at_ns,
+            query_version_min,
+            query_version_max,
         })
     }
 

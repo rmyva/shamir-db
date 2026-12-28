@@ -184,23 +184,19 @@ fn export_import_round_trip_preserves_records_definitions_and_ownership() {
     assert!(artifact.exists(), "source artifact untouched");
 }
 
-/// Every member of a stored buffer configuration, in declaration order.
-fn members(config: Option<MemBufferConfig>) -> Option<(usize, usize, Option<u64>, u64, usize)> {
-    config.map(|c| {
-        (
-            c.max_bytes,
-            c.max_entries,
-            c.ttl_ms,
-            c.flush_interval_ms,
-            c.flush_batch_size,
-        )
-    })
+/// The three live members of a stored buffer configuration, in declaration
+/// order; the write-back flush knobs are construction-time settings of an
+/// embedded store and do not travel in a dump.
+fn members(config: Option<MemBufferConfig>) -> Option<(usize, usize, Option<u64>)> {
+    config.map(|c| (c.max_bytes, c.max_entries, c.ttl_ms))
 }
 
-/// A table's stored buffer configuration survives the round trip whole, and a
-/// stored default configuration stays stored.
+/// A table's stored buffer configuration survives the round trip in its
+/// three live members, and a stored default configuration stays stored. The
+/// `sized` table is staged with non-default flush knobs to prove that such
+/// an (older-release) stored row still round-trips without them.
 #[test]
-fn every_buffer_setting_survives_the_round_trip() {
+fn every_live_buffer_setting_survives_the_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let rt = runtime();

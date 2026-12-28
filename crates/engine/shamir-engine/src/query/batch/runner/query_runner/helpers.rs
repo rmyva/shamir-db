@@ -350,7 +350,7 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 "version_conflict" => Some(TransactionAbortReason::VersionConflict),
                 "tx_conflict" => Some(TransactionAbortReason::TxConflict),
                 "cancelled" => Some(TransactionAbortReason::Cancelled),
-                "table_migrating" => Some(TransactionAbortReason::MigrationFrozen),
+                "table_rename_in_progress" => Some(TransactionAbortReason::RenameFrozen),
                 "tx_expired" => Some(TransactionAbortReason::TxExpired),
                 "as_of_future_version" => Some(TransactionAbortReason::AsOfFutureVersion),
                 "as_of_below_history_floor" => Some(TransactionAbortReason::AsOfBelowHistoryFloor),
@@ -431,11 +431,6 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 }
                 "backup_already_running" => Some(TransactionAbortReason::BackupAlreadyRunning),
                 "backup_unavailable" => Some(TransactionAbortReason::BackupUnavailable),
-                "migration_restart_required" => {
-                    Some(TransactionAbortReason::MigrationRestartRequired)
-                }
-                "migration_state_changed" => Some(TransactionAbortReason::MigrationStateChanged),
-                "migration_residual_lag" => Some(TransactionAbortReason::MigrationResidualLag),
                 "replication_destination_bound" => {
                     Some(TransactionAbortReason::ReplicationDestinationBound)
                 }
@@ -496,7 +491,6 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 | "online_export_not_configured"
                 | "atomic_batch_unsupported"
                 | "unsupported_field"
-                | "experimental_feature_disabled"
                 | "online_export_unsupported" => Some(TransactionAbortReason::UnsupportedOperation),
                 "internal"
                 | "internal_error"
@@ -505,8 +499,6 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 | "cascade_drop_failed"
                 | "seed_upstream_unavailable"
                 | "seed_storage_failure"
-                | "migration_start_error"
-                | "migration_cutover_error"
                 | "subscription_catalogue_invalid" => Some(TransactionAbortReason::Internal),
                 "server_shutting_down" => Some(TransactionAbortReason::ServerShuttingDown),
                 "server_busy" => Some(TransactionAbortReason::ServerBusy),
@@ -557,7 +549,7 @@ fn db_error_abort_reason(error: &shamir_storage::error::DbError) -> Option<Trans
         DbError::VersionConflict(_) => Some(TransactionAbortReason::VersionConflict),
         DbError::Storage(_) | DbError::Io(_) => Some(TransactionAbortReason::WalDurability),
         DbError::RepoRequiresReopen(_) => Some(TransactionAbortReason::WalRequiresReopen),
-        DbError::MigrationFrozen { .. } => Some(TransactionAbortReason::MigrationFrozen),
+        DbError::RenameFrozen { .. } => Some(TransactionAbortReason::RenameFrozen),
         DbError::InternerQuotaExceeded { .. } => {
             Some(TransactionAbortReason::InternerQuotaExceeded)
         }

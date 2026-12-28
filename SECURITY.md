@@ -52,10 +52,11 @@ clients, or the host it runs on. In scope (non-exhaustive):
 - **WASM sandbox escape** — the `shamir-wasm-host` executes guest code via
   `wasmtime`; any path that lets guest code read/write host memory, escape
   fuel/epoch limits, or reach host APIs is critical.
-- **Compile-time / build-script exfiltration** — `shamir-wasm-host/src/compile.rs`
-  compiles guest Rust on the host; paths that let guest source reach host
-  environment / filesystem at compile time (`env!`, `include_str!`,
-  `include_bytes!`) are in scope.
+- **Source compilation** — the server compiles only `shamir` source, inside the
+  process, on the `compiler://` right; Rust source is not accepted and no
+  compiler is run for it. Paths that let source text reach the host
+  environment / filesystem at compile time, or that bypass the `compiler://`
+  right, are in scope.
 - **Authentication / authorization bypass** — SCRAM auth, identity rotation,
   ACL enforcement, session resumption binding, channel binding.
 - **Memory-safety issues in `unsafe` code** — the workspace contains
