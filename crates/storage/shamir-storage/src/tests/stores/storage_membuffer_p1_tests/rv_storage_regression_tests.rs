@@ -384,7 +384,7 @@ async fn rv_storage_707bd4fd_drop_reports_dirty_loss() {
     drop(s);
     assert_eq!(telemetry.load(Ordering::Acquire), 1);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rv_storage_995fd07d_exposes_flush_error_counter() {
     let r = InMemoryRepo::new();
     let inner = r.store_get("errors").await.unwrap();
@@ -408,7 +408,7 @@ async fn rv_storage_995fd07d_exposes_flush_error_counter() {
     release_tx.send(()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while s.flush_errors() == 0 {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await

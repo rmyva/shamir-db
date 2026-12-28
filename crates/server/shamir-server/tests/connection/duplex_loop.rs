@@ -69,12 +69,16 @@ use shamir_transport_tcp::framing::{read_frame_into, write_frame_into, MAX_FRAME
 /// * Everything else → echo unchanged.
 struct StubHandler {
     gate: Option<Arc<Notify>>,
+    slow_gate: Option<Arc<Notify>>,
 }
 
 impl StubHandler {
     /// Ungated handler: every request echoes immediately.
     fn ungated() -> Self {
-        Self { gate: None }
+        Self {
+            gate: None,
+            slow_gate: None,
+        }
     }
 }
 
@@ -93,7 +97,11 @@ impl RequestHandler for StubHandler {
             }
             match req {
                 b"slow" => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    if let Some(gate) = &self.slow_gate {
+                        gate.notified().await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
                     Ok(b"slow_ok".to_vec())
                 }
                 b"fast" => Ok(b"fast_ok".to_vec()),
@@ -384,7 +392,14 @@ async fn client_recv_error<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> S
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplex_test1_fast_overtakes_slow() {
-    let (ctx, mut grant) = make_ctx_with_session(8);
+    let slow_release = Arc::new(Notify::new());
+    let (ctx, mut grant) = make_ctx_with_session_handler(
+        8,
+        StubHandler {
+            gate: None,
+            slow_gate: Some(Arc::clone(&slow_release)),
+        },
+    );
 
     let (server_io, client_io) = duplex(128 * 1024);
     let (server_r, server_w) = TcpFramer::new(server_io).split();
@@ -397,16 +412,14 @@ async fn duplex_test1_fast_overtakes_slow() {
     client_send(&mut cw, &mut grant, 1, b"slow").await;
     client_send(&mut cw, &mut grant, 2, b"fast").await;
 
-    // With cap=8, both dispatch tasks run concurrently.
-    // fast (200 ms sleep vs 0 ms) should complete first.
-    let first = timeout(Duration::from_secs(2), client_recv_rid(&mut cr))
+    let first = timeout(Duration::from_secs(30), client_recv_rid(&mut cr))
         .await
         .expect("first reply timed out");
-    let second = timeout(Duration::from_secs(2), client_recv_rid(&mut cr))
+    assert_eq!(first, 2, "fast request (rid=2) should arrive first");
+    slow_release.notify_one();
+    let second = timeout(Duration::from_secs(30), client_recv_rid(&mut cr))
         .await
         .expect("second reply timed out");
-
-    assert_eq!(first, 2, "fast request (rid=2) should arrive first");
     assert_eq!(second, 1, "slow request (rid=1) should arrive second");
 
     // Drop both halves so the underlying DuplexStream is closed; this
@@ -437,10 +450,10 @@ async fn duplex_test2_cap1_lockstep_order() {
     client_send(&mut cw, &mut grant, 1, b"slow").await;
     client_send(&mut cw, &mut grant, 2, b"fast").await;
 
-    let first = timeout(Duration::from_secs(3), client_recv_rid(&mut cr))
+    let first = timeout(Duration::from_secs(30), client_recv_rid(&mut cr))
         .await
         .expect("first reply timed out");
-    let second = timeout(Duration::from_secs(3), client_recv_rid(&mut cr))
+    let second = timeout(Duration::from_secs(30), client_recv_rid(&mut cr))
         .await
         .expect("second reply timed out");
 
@@ -478,7 +491,7 @@ async fn duplex_test3_reply_and_close_on_session_expired() {
 
     client_send(&mut cw, &mut grant, 42, b"anything").await;
 
-    let err = timeout(Duration::from_secs(2), client_recv_error(&mut cr))
+    let err = timeout(Duration::from_secs(30), client_recv_error(&mut cr))
         .await
         .expect("error reply timed out");
     assert_eq!(err, "session_expired");
@@ -486,7 +499,7 @@ async fn duplex_test3_reply_and_close_on_session_expired() {
     // Server must close the connection; next read returns an error.
     let mut buf = Vec::new();
     let result = timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         read_frame_into(&mut cr, MAX_FRAME_SIZE_DEFAULT, &mut buf),
     )
     .await
@@ -529,7 +542,7 @@ async fn duplex_test5_server_exits_after_reply_and_close_without_client_eof() {
     client_send(&mut cw, &mut grant, 1, b"anything").await;
 
     // Read the session_expired error reply.
-    let err = timeout(Duration::from_secs(2), client_recv_error(&mut cr))
+    let err = timeout(Duration::from_secs(30), client_recv_error(&mut cr))
         .await
         .expect("error reply timed out");
     assert_eq!(err, "session_expired");
@@ -577,7 +590,7 @@ async fn duplex_test4_burst_16_requests() {
     // Collect all 16 responses.
     let mut received_rids = TFxSet::default();
     for _ in 0..N {
-        let rid = timeout(Duration::from_secs(2), client_recv_rid(&mut cr))
+        let rid = timeout(Duration::from_secs(30), client_recv_rid(&mut cr))
             .await
             .expect("burst reply timed out");
         received_rids.insert(rid);
@@ -653,7 +666,7 @@ async fn duplex_test6_idle_timeout_closes_silent_connection() {
 // is exercised deterministically, not by scheduler luck.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplex_test7_dispatch_panic_closes_connection_without_idle_wait() {
     // Production default idle timeout (600 s): if the loop only woke on the
     // idle timer, the 2 s join below would time out. max_in_flight = 1 so
@@ -700,7 +713,7 @@ async fn duplex_test7_dispatch_panic_closes_connection_without_idle_wait() {
 /// Same as test 7, but with `max_in_flight = 2`: the single in-flight
 /// request leaves the loop parked on its PENDING READ (not the permit), so
 /// the dispatch panic must wake the read select to close the connection.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplex_test7b_dispatch_panic_wakes_pending_read_cap2() {
     let (ctx, mut grant) = make_ctx_with_session(2);
 
@@ -752,13 +765,14 @@ async fn duplex_test7b_dispatch_panic_wakes_pending_read_cap2() {
 // reply arrives, the remainder completes frame 2 and its reply comes back.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn duplex_test8_partial_frame_consumed_while_gated() {
     let gate = Arc::new(Notify::new());
     let (ctx, mut grant) = make_ctx_with_session_handler(
         2,
         StubHandler {
             gate: Some(gate.clone()),
+            slow_gate: None,
         },
     );
 

@@ -41,6 +41,7 @@ impl TableManager {
     /// record stays bounded. Snapshot REGISTRATION reads the contiguous
     /// watermark, not this eager floor, so no snapshot can open at the
     /// batch maximum before the guards commit (#2665).
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn record_nontx_ssi_footprint_deferred(
         &self,
         commit_version: u64,

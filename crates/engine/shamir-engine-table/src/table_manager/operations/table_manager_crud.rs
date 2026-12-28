@@ -1,6 +1,9 @@
-use crate::write::write_helpers::{stored_form, stored_forms};
+use crate::write::write_helpers::stored_form;
+#[cfg(any(test, feature = "test-util"))]
+use crate::write::write_helpers::stored_forms;
 use bytes::Bytes;
 use futures::StreamExt;
+#[cfg(any(test, feature = "test-util"))]
 use shamir_collections::TFxSet;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_storage::error::{DbError, DbResult};
@@ -8,16 +11,19 @@ use shamir_storage::types::RecordKey;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use crate::support::test_seams::write_barrier_hooks::fire_post_barrier_pre_write_test_hook;
+#[cfg(any(test, feature = "test-util"))]
 use crate::support::test_seams::write_barrier_hooks::{
-    fire_post_barrier_pre_write_test_hook, fire_ssi_post_postings_pre_last_commit_test_hook,
-    fire_ssi_pre_completion_test_hook,
+    fire_ssi_post_postings_pre_last_commit_test_hook, fire_ssi_pre_completion_test_hook,
 };
 use crate::table_manager::TableManager;
 #[cfg(any(test, feature = "test-util"))]
 use crate::TEST_READ_ONE_TX_BYTES_FAILURE;
+#[cfg(any(test, feature = "test-util"))]
 use shamir_index::base_index::index_definition::IndexDefinition;
 use shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE;
 use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
+#[cfg(any(test, feature = "test-util"))]
 use shamir_tx::DeferredBatchWrite;
 
 impl TableManager {
@@ -232,6 +238,12 @@ impl TableManager {
     /// Atomicity matches `Store::insert_many` for the chosen backend
     /// (transactional all-or-nothing on nebari / persy / redb;
     /// per-record on backends using the default loop impl).
+    ///
+    /// Index maintenance can fail after the data write, and writer
+    /// cancellation can interrupt the subsequent index updates. Either
+    /// can leave rows visible without index entries; do not promote this
+    /// path to production until that gap is repaired.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn insert_many(&self, values: &[InnerValue]) -> DbResult<Vec<RecordId>> {
         let (ids, _version) = self.insert_many_returning_version(values).await?;
         Ok(ids)
@@ -241,6 +253,12 @@ impl TableManager {
     /// maximum MVCC version assigned across the batch (for changefeed
     /// version alignment). Returns `0` when no `MvccStore` is attached
     /// or the batch is empty.
+    ///
+    /// Index maintenance can fail after the data write, and writer
+    /// cancellation can interrupt the subsequent index updates. Either
+    /// can leave rows visible without index entries; do not promote this
+    /// path to production until that gap is repaired.
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) async fn insert_many_unacknowledged(
         &self,
         values: &[InnerValue],

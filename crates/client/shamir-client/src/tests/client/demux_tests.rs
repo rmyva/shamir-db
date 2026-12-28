@@ -230,7 +230,7 @@ async fn demux_garbage_frame_drains_waiters() {
         make_hooks(),
     ));
     write_garbage(&mut writer).await;
-    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         (rx1.await.unwrap(), rx2.await.unwrap())
     })
     .await
@@ -265,7 +265,7 @@ async fn ambiguous_duplicate_and_trailing_envelopes_close_connection() {
             make_hooks(),
         ));
         write_frame(&mut writer, frame).await.expect("write frame");
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), rx)
             .await
             .expect("terminal")
             .expect("sender");

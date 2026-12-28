@@ -19,8 +19,11 @@ impl TableManager {
         Ok(self.write_receipt(value, version, wait).await)
     }
 
-    /// Direct best-effort/no-WAL batch; does not upgrade backend atomicity.
-    /// cancel-safe: NO mid-sequence; only acknowledgement is cancel-safe.
+    /// Test-only direct batch insert. Index maintenance can fail after the
+    /// data write, and writer cancellation can interrupt index updates;
+    /// either can leave rows visible without index entries. Do not promote
+    /// this path to production until that gap is repaired.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn insert_many_with_receipt(
         &self,
         values: &[InnerValue],
@@ -109,6 +112,7 @@ impl TableManager {
         Ok((receipt.into_strict_value()?, version))
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub(crate) async fn insert_many_returning_version(
         &self,
         values: &[InnerValue],

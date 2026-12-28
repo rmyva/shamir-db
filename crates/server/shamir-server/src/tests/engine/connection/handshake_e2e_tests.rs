@@ -181,7 +181,7 @@ fn handshake_ctx(auth_init_timeout: Duration) -> Arc<crate::connection::Connecti
     heartbeat_test_context(auth_init_timeout)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rv_transport_ws_b0f1151c_preauth_close_codes() {
     use tokio::io::duplex;
     use tokio_tungstenite::tungstenite::protocol::Role;
@@ -235,7 +235,7 @@ async fn rv_transport_ws_b0f1151c_preauth_close_codes() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rv_transport_ws_b0f1151c_codec_overflow_lifecycle_close_1009() {
     use tokio::io::duplex;
     use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};

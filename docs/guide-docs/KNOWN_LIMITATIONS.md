@@ -39,6 +39,10 @@ Once a rename attempt ends in doubt, the rename fence stays raised and there is 
 
 See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
+## HTTP egress (`ctx.http_fetch`)
+
+`ctx.http_fetch` depends on the system `curl` binary being available in `PATH`. If it is missing, the gateway returns `NetGatewayError::Io` with operation `"egress unavailable: curl not found"` (`crates/engine/shamir-db/src/shamir_db/gateway/curl_gateway.rs`).
+
 ## 1. Transactions
 
 - **One `update` or `delete` cannot change more rows than a transaction holds.**

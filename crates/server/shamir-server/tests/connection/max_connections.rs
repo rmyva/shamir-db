@@ -62,9 +62,10 @@ fn make_config(temp: &TempDir, max_conns: usize) -> Config {
         },
         security: SecurityConfig {
             connection: ConnectionSecurity {
-                // Long enough that the first two clients HOLD their TLS
-                // session (no slow-loris drop) while we attempt the third.
-                auth_init_timeout_ms: 30_000,
+                // Longer than the window in which a freed slot is retried: the
+                // admission below must come from the dropped client, never
+                // from this timeout ending the other one.
+                auth_init_timeout_ms: 300_000,
                 max_active_connections: max_conns,
                 max_active_connections_per_ip: 0,
             },
@@ -125,11 +126,6 @@ async fn cap_two_refuses_third_concurrent_client() {
             .expect("tls 2")
     };
 
-    // Give the server a moment to register both into the limiter — the
-    // accept loop runs `try_acquire` synchronously per accept, but the
-    // increment is observable only after the spawn-await scheduling.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     // Third — the server should refuse via `try_acquire == None`. Since
     // the limiter check happens BEFORE TLS, the server kernel-closes the
     // socket immediately. Different OSes surface this differently:
@@ -159,19 +155,27 @@ async fn cap_two_refuses_third_concurrent_client() {
         }
     }
 
-    // Sanity: drop one of the open sessions, give the server a moment,
-    // a new client should be accepted again.
     drop(s1);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let _s3 = {
-        let tcp = TcpStream::connect(addr).await.expect("tcp 3 after release");
-        let r = tokio::time::timeout(Duration::from_secs(3), connector.connect(server_name, tcp))
-            .await
-            .expect("tls 3 within timeout")
-            .expect("tls 3 should succeed after slot frees");
-        r
-    };
+    let s3 = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(tcp) = TcpStream::connect(addr).await {
+                if let Ok(Ok(stream)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    connector.connect(server_name.clone(), tcp),
+                )
+                .await
+                {
+                    break stream;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TLS must succeed after a connection slot is released");
 
-    let _ = s2;
+    // The held clients go first, so that the shutdown does not wait for them.
+    drop(s2);
+    drop(s3);
     handle.shutdown().await;
 }

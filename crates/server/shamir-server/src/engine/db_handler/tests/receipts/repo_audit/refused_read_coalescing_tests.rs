@@ -488,7 +488,7 @@ async fn refused_read_key_table_evicts_lru_and_contention_does_not_block() {
             );
         });
         assert_eq!(
-            done_rx.recv_timeout(Duration::from_secs(1)).ok(),
+            done_rx.recv_timeout(TIMEOUT).ok(),
             Some(false),
             "same-principal contention must be refused nonblocking while its lock is held"
         );

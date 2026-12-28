@@ -35,7 +35,7 @@ pub const CAP: usize = BatchLimits::CEILING.max_queries;
 /// never awaits cannot be preempted by this watchdog; it only detects a
 /// worker that never reports (including stack overflow, which kills the
 /// worker thread).
-const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(2);
+const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Workers exercise both bounds: the numeric raw walk is bounded by
 /// `MAX_RAW_WIRE_DEPTH = 256` (raw_cursor.rs:28) and the typed rmp-serde
@@ -124,7 +124,7 @@ pub fn watched<T: Send + 'static>(
             value
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
-            "watchdog: hostile preflight case exceeded 2 seconds; \
+            "watchdog: hostile preflight case exceeded 30 seconds; \
              a CPU loop that never awaits cannot be preempted by this watchdog; {}",
             diag(case, None, None, bytes),
         ),

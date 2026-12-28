@@ -87,7 +87,7 @@ log = "0.4"
 # rmp-serde covers the client-wire path used in shamir-client.
 rmp-serde = "1"
 tempfile = "3.10.1"
-tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "test-util"] }
 bench-scale-tool = { workspace = true, features = ["async"] }
 
 [[bench]]

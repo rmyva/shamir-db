@@ -60,8 +60,8 @@ pub static TEST_SSI_PRE_COMPLETION_HOOK: std::sync::OnceLock<
 
 /// Parks on `TEST_SSI_PRE_COMPLETION_HOOK` if a test installed one; a true
 /// no-op otherwise.
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) async fn fire_ssi_pre_completion_test_hook() {
-    #[cfg(any(test, feature = "test-util"))]
     if let Some(hook) = TEST_SSI_PRE_COMPLETION_HOOK.get() {
         fire_pause(hook).await;
     }
@@ -81,8 +81,8 @@ pub static TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK: std::sync::OnceLock<
 
 /// Parks on `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK` if a test
 /// installed one; a true no-op otherwise.
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) async fn fire_ssi_post_postings_pre_last_commit_test_hook() {
-    #[cfg(any(test, feature = "test-util"))]
     if let Some(hook) = TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK.get() {
         fire_pause(hook).await;
     }

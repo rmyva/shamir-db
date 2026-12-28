@@ -39,7 +39,7 @@ async fn unbounded_budget_never_blocks_and_tracks_nothing() {
 }
 
 /// Acquiring over budget blocks until a release frees enough bytes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn acquire_over_budget_blocks_until_release() {
     let budget = ByteBudget::new(Some(100));
     let g1 = budget.acquire(80).await;
@@ -79,7 +79,7 @@ async fn acquire_over_budget_blocks_until_release() {
 /// waiter eventually acquires as bytes are released one at a time, none
 /// starve forever. Each waiter task drops its own guard immediately after
 /// acquiring, so releases cascade until all three have made progress.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn multiple_waiters_all_eventually_acquire() {
     let budget = ByteBudget::new(Some(10));
     let g0 = budget.acquire(10).await;
@@ -133,7 +133,7 @@ async fn multiple_waiters_all_eventually_acquire() {
 
 /// Shrinking a guard releases exactly the delta back to the budget and wakes
 /// a parked waiter that can now fit.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn shrink_to_releases_delta_and_wakes_waiter() {
     let budget = ByteBudget::new(Some(100));
     // Reserve a pessimistic 80-byte estimate.
@@ -310,7 +310,7 @@ async fn acquire_oversized_request_admitted_via_current_eq_zero_escape_hatch() {
 /// GENUINELY empty (`current == 0`) — an oversized request arriving while
 /// ANY bytes are already reserved must still wait its turn like any other
 /// over-cap acquire, rather than jumping the queue.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn acquire_oversized_request_still_waits_when_budget_is_not_empty() {
     let budget = ByteBudget::new(Some(100));
 

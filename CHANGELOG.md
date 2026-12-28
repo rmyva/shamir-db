@@ -17,6 +17,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Breaking
+- `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
+  them exist only under `cfg(test)` or the `test-util` feature: an index error or a
+  cancelled writer could leave their rows visible without index entries, and no
+  shipped code called them.
 - Public growth surface fenced with `#[non_exhaustive]` ahead of 0.1.0:
   `shamir-query-types` (`BatchRequest`, `BatchResponse`, `QueryResult`,
   `DbRequest`, `DbResponse`, `BatchOp`, `TypedReplyDto`), `shamir-types`
@@ -39,6 +43,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Node binding: a batch reply with a skipped result carrying the
+  `visibility_dependency_pending` marker on an unplanned slot failed with an
+  encoding error instead of reaching the caller.
 - HTTP server: after an early response the linger phase could discard up to
   1 023 bytes more than the promised 64 KiB limit, because the last read
   before the limit check was not clamped to the remaining budget. The drain

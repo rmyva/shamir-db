@@ -345,8 +345,53 @@ fn replayed_replies_are_what_this_side_encodes() {
     );
 }
 
-/// A client hands the values of `call`, sub-batch and `for_each` results over
-/// raw; without resolving them the success reply cannot be encoded.
+#[test]
+fn skipped_visibility_dependency_marker_survives_planned_read_roundtrip() {
+    let request = request("r");
+    let marker = QueryResult::with_value(QueryResultValue::Call(DVal::Array(vec![
+        DVal::String("visibility_dependency_pending".to_owned()),
+        DVal::Binary(vec![0x5a; 16]),
+    ])))
+    .with_skipped(true);
+    let expected = wire_encode(&DbResponse::Batch {
+        response: response(vec![marker]),
+    })
+    .expect("encode the marker reply");
+    let DbResponse::Batch { response: decoded } =
+        wire_decode::<DbResponse>(&expected).expect("decode the marker reply")
+    else {
+        panic!("expected a batch reply")
+    };
+    let encoded = encode_batch_reply(decoded, &value_plans(&request))
+        .expect("the exact skipped marker is not resolved as a read value");
+    assert_eq!(encoded, expected);
+}
+
+#[test]
+fn skipped_nonmarker_raw_value_still_refuses_planned_read_resolution() {
+    let request = request("r");
+    let nonmarker = QueryResult::with_value(QueryResultValue::Call(DVal::Array(vec![
+        DVal::String("visibility_dependency_pending".to_owned()),
+        DVal::Binary(vec![0x5a; 15]),
+    ])))
+    .with_skipped(true);
+    let encoded = wire_encode(&DbResponse::Batch {
+        response: response(vec![nonmarker]),
+    })
+    .expect("encode the nonmarker reply");
+    let DbResponse::Batch { response: decoded } =
+        wire_decode::<DbResponse>(&encoded).expect("decode the nonmarker reply")
+    else {
+        panic!("expected a batch reply")
+    };
+    assert!(
+        encode_batch_reply(decoded, &value_plans(&request)).is_err(),
+        "a similarly shaped but invalid marker must not bypass planned resolution"
+    );
+}
+
+/// The client leaves `call`, sub-batch and `for_each` result values raw, and
+/// a raw value cannot be encoded again: the request says what each one holds.
 #[test]
 fn raw_result_values_are_resolved_by_the_request_and_encoded() {
     let inner = || {

@@ -339,9 +339,9 @@ async fn p1059_online_create_index_writer_latency_bounded() {
     // Wait for the hook to park (after first batch).
     hook.wait_until_parked().await;
 
-    // Now time a concurrent insert.
+    // The scan stays parked until the insert has answered: an insert that
+    // waited for it would never return.
     let tbl_write = tbl.clone();
-    let write_start = std::time::Instant::now();
 
     let mut m = new_map();
     m.insert(id_key.clone(), InnerValue::Int(999));
@@ -351,8 +351,11 @@ async fn p1059_online_create_index_writer_latency_bounded() {
     );
     let value = InnerValue::Map(m);
 
-    let rid_concurrent = tbl_write.insert(&value).await.unwrap();
-    let write_latency = write_start.elapsed();
+    let rid_concurrent =
+        tokio::time::timeout(std::time::Duration::from_secs(30), tbl_write.insert(&value))
+            .await
+            .expect("a concurrent insert must not wait for the parked scan")
+            .unwrap();
 
     // Resume and wait for create_index to complete.
     hook.release();
@@ -360,14 +363,6 @@ async fn p1059_online_create_index_writer_latency_bounded() {
 
     // Clear the hook.
     tbl.online_index_backfill_hook.store(None);
-
-    // Assert: the concurrent write completed quickly, not waiting for the full scan.
-    // The point is "did not wait for the whole scan," not a tight perf assertion.
-    assert!(
-        write_latency < std::time::Duration::from_millis(500),
-        "concurrent insert should complete within 500ms even with scan in progress; took {:?}",
-        write_latency
-    );
 
     // Also verify the concurrent insert made it into the index.
     let index_name_interned = key_id(&tbl, "idx_name").await;

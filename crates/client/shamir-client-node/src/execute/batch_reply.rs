@@ -10,6 +10,9 @@ use shamir_query_types::read::query_result::{QueryResult, QueryResultValue, Quer
 use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbResponse;
+use shamir_query_types::write::DVal;
+
+const PENDING_MARKER: &str = "visibility_dependency_pending";
 
 /// What the `value` of one operation's result holds.
 pub(crate) enum ValuePlan {
@@ -51,12 +54,40 @@ pub(crate) fn resolve_batch_values(
     response: &mut BatchResponse,
     plans: &[(OpSlot, ValuePlan)],
 ) -> Result<(), String> {
+    for result in response.results.values_mut() {
+        promote_visibility_dependency_pending(result);
+    }
     for (slot, plan) in plans {
         if let Some(result) = response.results.get_mut(slot) {
-            resolve(result, plan)?;
+            if !promote_visibility_dependency_pending(result) {
+                resolve(result, plan)?;
+            }
         }
     }
     Ok(())
+}
+
+fn promote_visibility_dependency_pending(result: &mut QueryResult) -> bool {
+    if !result.skipped {
+        return false;
+    }
+    let Some(raw) = result.value.as_ref() else {
+        return false;
+    };
+    let Ok(QueryResultValue::Call(DVal::Array(items))) =
+        raw.clone().resolve(QueryResultValueKind::Call)
+    else {
+        return false;
+    };
+    if !matches!(
+        items.as_slice(),
+        [DVal::String(tag), DVal::Binary(bytes)]
+            if tag.as_str() == PENDING_MARKER && bytes.len() == 16
+    ) {
+        return false;
+    }
+    result.value = Some(QueryResultValue::Call(DVal::Array(items)));
+    true
 }
 
 fn resolve(result: &mut QueryResult, plan: &ValuePlan) -> Result<(), String> {
@@ -82,9 +113,14 @@ fn resolve_children(
     children: &mut BTreeMap<OpSlot, QueryResult>,
     plans: &[(OpSlot, ValuePlan)],
 ) -> Result<(), String> {
+    for child in children.values_mut() {
+        promote_visibility_dependency_pending(child);
+    }
     for (slot, plan) in plans {
         if let Some(child) = children.get_mut(slot) {
-            resolve(child, plan)?;
+            if !promote_visibility_dependency_pending(child) {
+                resolve(child, plan)?;
+            }
         }
     }
     Ok(())

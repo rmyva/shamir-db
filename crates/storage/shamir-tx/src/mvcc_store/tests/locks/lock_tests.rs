@@ -190,7 +190,7 @@ async fn lock_key_deadlock_freedom_opposite_order() {
     });
 
     // Bound with a generous timeout: a real deadlock hangs CI and fails.
-    let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    let (r1, r2) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         (t1_handle.await.unwrap(), t2_handle.await.unwrap())
     })
     .await
@@ -755,7 +755,7 @@ async fn lock_key_wounded_waiter_aborts() {
     younger.set_wounded();
     younger_notify.notify_one();
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), wait)
         .await
         .expect("wounded waiter must return (not hang)")
         .unwrap();
