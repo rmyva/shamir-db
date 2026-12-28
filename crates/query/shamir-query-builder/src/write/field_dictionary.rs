@@ -245,14 +245,13 @@ impl LocalFieldDictionary {
     }
 }
 
-/// Anything that can lower a textual field spelling to a published
-/// [`FieldId`] in its repo scope.
+/// Anything that can lower a textual field spelling to a [`FieldId`] in
+/// its repo scope.
 ///
-/// Implementors: [`LocalFieldDictionary`], or the SDK's per-repo interner
-/// cache wrapper. Lookup only — no allocation, no network, no hashing
-/// fallback: a miss is [`DictError::UnknownField`].
+/// `Ok` supplies an id for this build, not proof of publication. Named builders may return temporary probe ids or synthetic ids for absent read fields. Do not retain those ids across passes. Resolution may allocate. [`LocalFieldDictionary`] instead returns [`DictError::UnknownField`] on a miss.
 pub trait FieldResolver {
-    /// Resolve one spelling.
+    /// Resolve one spelling. Per-build `Ok` only — see the trait-level
+    /// contract above.
     fn field(&self, name: &str) -> Result<FieldId, DictError>;
 
     /// Repo scope table entries owned by this dictionary scope (FK1 §B.6).

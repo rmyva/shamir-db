@@ -390,6 +390,11 @@ pub(super) async fn load_record(
     caches: &mut LoadCaches,
     cancel: &CancellationToken,
     context: &mut LoadContext<'_>,
+    // 1-based position of the record over the WHOLE artifact's record
+    // stream, so typed refusals and stored commit positions are global even
+    // when several workers split the stream (the serial path passes
+    // `context.stats.records + 1`, which is the same ordinal).
+    position: u64,
 ) -> Result<(), LogicalImportError> {
     let key: [u8; 16] = record
         .raw_key
@@ -484,7 +489,6 @@ pub(super) async fn load_record(
         .cloned()
         .unwrap_or_default();
     row_tables.insert(table_token, record.table.clone());
-    let position = context.stats.records + 1;
     let (mut tx, mut guard, mut pending, mut ops_len, mut staged, _) =
         match caches.txs.remove(&record.repository) {
             Some(v) => v,
@@ -522,10 +526,12 @@ pub(super) async fn load_record(
         false
     };
 
+    // The encoded body moves into the WAL op by handle (`bytes::Bytes`), so
+    // this is a cheap ownership transfer, not a payload copy.
     let put = WalOpV2::Put {
         table_id_interned: table_token,
         rid: RecordId(key),
-        body: bytes.clone(),
+        body: bytes,
     };
     let row_charge = put.encoded_len() as u64;
     let mut retry = 0;

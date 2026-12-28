@@ -60,7 +60,7 @@ impl Tables {
         .unwrap();
         let registry = Arc::new(ValidatorRegistry::new());
         for (number, key) in keys.iter().enumerate() {
-            let ids = intern_field_ids(&db, key.child, &[key.field, key.key]);
+            let ids = intern_field_ids(&db, key.child, &[key.field, key.key]).await;
             let mut target = ForeignKeyRef::new(key.parent, ids[1]);
             target.on_delete = key.on_delete;
             target.on_update = key.on_update;

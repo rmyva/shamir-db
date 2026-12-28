@@ -636,7 +636,12 @@ impl Interner {
         for (index, slot) in reverse.iter().enumerate().skip(1) {
             match slot.get() {
                 Some(name) => {
-                    entries.push((InternerKey::new(index as u64), UserKey::from_str(name)));
+                    // #2694: filter BEFORE building the owned `UserKey`, so
+                    // the copy cost depends on the delta, not the whole
+                    // dictionary. The watermark still scans every slot.
+                    if index as u64 > since {
+                        entries.push((InternerKey::new(index as u64), UserKey::from_str(name)));
+                    }
                     if !gap {
                         watermark = index as u64;
                     }
@@ -646,9 +651,6 @@ impl Interner {
         }
         if since > watermark {
             return Err(InternerError::IdCollision { id: since });
-        }
-        if since > 0 {
-            entries.retain(|(key, _)| key.id() > since);
         }
         Ok(DictionarySnapshot { entries, watermark })
     }

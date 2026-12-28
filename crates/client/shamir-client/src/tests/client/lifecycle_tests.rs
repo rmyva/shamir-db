@@ -934,3 +934,30 @@ async fn rv_client_b80c0d09_real_roundtrip_register_after_shutdown_fails_with_ca
     drop(client);
     assert_no_bytes_written(&mut ends.server_in).await;
 }
+
+/// F3: at the terminal transition (server EOF) the transport write half is
+/// RELEASED even while the live `Client` object still exists — the old code
+/// kept the TCP stream owned by the client object for as long as it lived.
+#[tokio::test]
+async fn eof_releases_the_transport_while_the_client_lives() {
+    let (client, ends) = setup(LifecycleHooks::default());
+    drop(ends.server_out); // the server half is gone: EOF on the client's read side
+                           // The terminal transition (reader sees EOF) drops the client's write
+                           // half while the `Client` object still lives. No accessor into client
+                           // internals: the observable fact is that the client→server duplex ends,
+                           // so `server_in` reaches EOF. Read to EOF under a timeout while the
+                           // client is still alive.
+    let mut server_in = ends.server_in;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match server_in.read(&mut [0u8; 256]).await {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(e) => panic!("read from server_in failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("EOF must reach server_in in time while the client lives");
+    drop(client);
+}

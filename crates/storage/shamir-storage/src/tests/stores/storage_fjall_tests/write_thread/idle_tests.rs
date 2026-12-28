@@ -1,8 +1,8 @@
 //! A store's write thread ends when idle and comes back with the next job
 //! (#2552). A zero idle time ends it as soon as its queue is empty.
 
-use super::worker::{EndPoint, WorkerSettings, WriteJob, QUEUE_DEPTH};
-use super::{FjallRepo, FjallStore};
+use super::worker::{EndPoint, WorkerSettings, WriteJob};
+use super::{write_worker_test_seam, FjallRepo, FjallStore};
 use crate::error::DbError;
 use crate::types::{KvOp, RecordKey, Repo, Store};
 use bytes::Bytes;
@@ -110,7 +110,10 @@ async fn a_store_that_keeps_writing_keeps_its_thread() {
 }
 
 /// A job sent while the thread is ending, before and after its last look at
-/// the queue.
+/// the queue. The pause is released only after `submit` has PUBLISHED the
+/// late job (`permit.send`, #2712): reserved capacity alone means the job
+/// may not exist yet, and a resumed `Deciding` thread would see an empty
+/// queue and end without ever running the `Ok(job)` branch.
 #[test]
 fn a_job_sent_while_the_thread_ends_is_answered() {
     for (point, threads_needed) in [(EndPoint::Deciding, 1), (EndPoint::Decided, 2)] {
@@ -124,11 +127,21 @@ fn a_job_sent_while_the_thread_ends_is_answered() {
         block_on(store.insert(Bytes::from_static(b"first"))).unwrap();
         entered.recv().unwrap();
         std::thread::scope(|scope| {
-            let late = scope.spawn(|| block_on(store.insert(Bytes::from_static(b"late"))));
-            while store.worker().sender().capacity() == QUEUE_DEPTH {
-                std::thread::yield_now();
-            }
+            // The signal is armed on the LATE thread (thread-local, so no
+            // parallel test can fire it) and its receiver handed back here.
+            let (deliver, delivered) = std::sync::mpsc::channel();
+            let store = &store;
+            let late = scope.spawn(move || {
+                let (_guard, published) = write_worker_test_seam::arm_job_published_signal();
+                deliver.send(published).unwrap();
+                block_on(store.insert(Bytes::from_static(b"late")))
+            });
+            let published = delivered.recv().unwrap();
+            let got = published.blocking_recv();
+            // Release even on an early `late` exit: never leave the worker
+            // thread parked past the end of the scope.
             release.send(()).unwrap();
+            got.expect("late submit published its job before release");
             late.join().unwrap().unwrap();
         });
         let started = settings.probe.threads.borrow().started;

@@ -249,7 +249,8 @@ impl OwnerOnlySecurityDescriptor {
     /// The raw `SECURITY_ATTRIBUTES` pointer for Win32 create calls.
     /// Returning a raw pointer from a safe fn is deliberate: dereferencing
     /// (and keeping the borrow alive across the call) stays the
-    /// consumer's `unsafe` obligation.
+    /// consumer's `unsafe` obligation. Read only: neither the structure nor
+    /// the descriptor behind it may be modified.
     pub fn as_security_attributes(&self) -> *const SECURITY_ATTRIBUTES {
         &self.attrs
     }

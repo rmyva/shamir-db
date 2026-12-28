@@ -18,9 +18,9 @@ use shamir_query_types::wire::repl::{ReplRequest, ReplResponse};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 
 use crate::client::api::{decode_db_response_checked, encode_stamped_request_into};
-use crate::client::subscription::{SubscriptionHandle, CLIENT_SUB_CHANNEL_CAP};
+use crate::client::subscription::{note_send, SubscriptionHandle, CLIENT_SUB_CHANNEL_CAP};
 use crate::client::transport::{await_pending_response, Lifecycle};
-use crate::client::{request_deadline, Client};
+use crate::client::{deadline_from_now, request_deadline, Client};
 use crate::error::{ClientError, CloseCause};
 use crate::interner_cache::ops::retired_by;
 use crate::LostOutcome;
@@ -70,84 +70,6 @@ impl Drop for ScratchReturn {
             }
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn request_scratch_len_for_test() -> usize {
-    REQ_BUF.with(|cell| cell.borrow().len())
-}
-
-#[cfg(test)]
-pub(crate) fn fill_request_scratch_capacity_for_test() -> usize {
-    REQ_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let len = buf.len();
-        let capacity = buf.capacity();
-        buf.resize(capacity, 0xA5);
-        buf.fill(0xA5);
-        buf.truncate(len);
-        capacity
-    })
-}
-
-/// Reads the entire allocation after its bytes have been initialized by the
-/// test fill helper.
-///
-/// # Safety
-/// The caller must have initialized every byte up to capacity with
-/// `fill_request_scratch_capacity_for_test`, and must ensure no operation has
-/// written beyond the original capacity (which could reallocate the buffer).
-#[cfg(test)]
-pub(crate) unsafe fn request_scratch_capacity_bytes_for_test(expected_capacity: usize) -> Vec<u8> {
-    REQ_BUF.with(|cell| {
-        let buf = cell.borrow();
-        assert_eq!(
-            buf.capacity(),
-            expected_capacity,
-            "scratch capacity changed"
-        );
-        // SAFETY: upheld by this function's caller: every byte in this allocation
-        // was initialized, and no operation wrote beyond its original capacity.
-        unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.capacity()) }.to_vec()
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn request_body_scratch_len_for_test() -> usize {
-    REQ_BODY_BUF.with(|cell| cell.borrow().len())
-}
-
-#[cfg(test)]
-pub(crate) fn request_body_scratch_capacity_for_test() -> usize {
-    REQ_BODY_BUF.with(|cell| cell.borrow().capacity())
-}
-
-/// Reads the entire BODY-slot allocation (see `REQ_BODY_BUF`) after the
-/// [`ScratchReturn`] guard has handed it back: the `zeroize` impl on
-/// `Vec` writes every capacity byte (via a full-capacity `set_len`), so the
-/// whole allocation is initialized.
-///
-/// # Safety
-/// The caller must have captured the slot's capacity beforehand and must
-/// ensure no operation has grown/reallocated the buffer since (the helper
-/// asserts the capacity still matches), and that every byte up to capacity
-/// is initialized (guaranteed once the slot was written to and returned
-/// zeroized by [`ScratchReturn`]).
-#[cfg(test)]
-pub(crate) unsafe fn request_body_scratch_capacity_bytes_for_test(
-    expected_capacity: usize,
-) -> Vec<u8> {
-    REQ_BODY_BUF.with(|cell| {
-        let buf = cell.borrow();
-        assert_eq!(
-            buf.capacity(),
-            expected_capacity,
-            "body scratch capacity changed"
-        );
-        // SAFETY: upheld by this function's caller: every byte in this allocation
-        // was initialized, and no operation wrote beyond its original capacity.
-        unsafe { std::slice::from_raw_parts(buf.as_ptr(), buf.capacity()) }.to_vec()
-    })
 }
 
 /// Cancellation-safety guard for a registered pending entry (P0 write-phase):
@@ -203,57 +125,6 @@ impl Drop for WriteCancelGuard {
 }
 
 impl Client {
-    #[cfg(test)]
-    pub(crate) fn request_scratch_len_for_test(&self) -> usize {
-        request_scratch_len_for_test()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fill_request_scratch_capacity_for_test(&self) -> usize {
-        fill_request_scratch_capacity_for_test()
-    }
-
-    /// Reads request scratch allocation bytes after the test fill helper ran.
-    ///
-    /// # Safety
-    /// The caller must have initialized all capacity bytes with
-    /// `fill_request_scratch_capacity_for_test` and prevent writes past the
-    /// original capacity until this read.
-    #[cfg(test)]
-    pub(crate) unsafe fn request_scratch_capacity_bytes_for_test(
-        &self,
-        expected_capacity: usize,
-    ) -> Vec<u8> {
-        // SAFETY: forwarded caller obligations are the helper's safety contract.
-        unsafe { request_scratch_capacity_bytes_for_test(expected_capacity) }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn request_body_scratch_len_for_test(&self) -> usize {
-        request_body_scratch_len_for_test()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn request_body_scratch_capacity_for_test(&self) -> usize {
-        request_body_scratch_capacity_for_test()
-    }
-
-    /// Reads the BODY scratch slot's whole allocation (zeroized on the fixed
-    /// code path).
-    ///
-    /// # Safety
-    /// Same contract as [`request_body_scratch_capacity_bytes_for_test`]: the
-    /// caller captured the capacity beforehand and every capacity byte is
-    /// initialized (see the free function's `# Safety` section).
-    #[cfg(test)]
-    pub(crate) unsafe fn request_body_scratch_capacity_bytes_for_test(
-        &self,
-        expected_capacity: usize,
-    ) -> Vec<u8> {
-        // SAFETY: forwarded caller obligations are the helper's safety contract.
-        unsafe { request_body_scratch_capacity_bytes_for_test(expected_capacity) }
-    }
-
     #[cfg(test)]
     pub(crate) fn set_next_request_id_for_test(&self, id: u32) {
         self.next_request_id.store(id, Ordering::Relaxed);
@@ -421,7 +292,7 @@ impl Client {
     #[cfg(test)]
     pub(crate) async fn hold_writer_for_test(
         &self,
-    ) -> tokio::sync::MutexGuard<'_, crate::client::transport::WriteSink> {
+    ) -> tokio::sync::MutexGuard<'_, Option<crate::client::transport::WriteSink>> {
         self.write.lock().await
     }
 
@@ -495,6 +366,22 @@ impl Client {
         if let Some(hook) = &self.hooks.after_fast_check {
             hook.fire().await;
         }
+
+        // B27: the request budget is ONE absolute deadline covering queueing
+        // for the writer, sending and the reply wait — not a fresh budget per
+        // phase. An unrepresentable far-future limit is refused, never turned
+        // into an unlimited wait.
+        let deadline_dur = request_deadline(self.request_timeout, req);
+        let deadline_at = deadline_from_now(deadline_dur).map_err(|_| {
+            ClientError::Protocol("request_timeout is beyond the monotonic clock range".into())
+        })?;
+        // Absolute sleeps: safe to re-create per phase, the timer never re-arms.
+        let deadline_wait = || async {
+            match deadline_at {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending().await,
+            }
+        };
 
         // T-cl-1 + RV-CLIENT-E16A04E5 + RV-CLIENT-35A189A9 +
         // RV-TRANSPORT-TCP-79910BA5: thread-local ZEROIZING scratch slots for
@@ -598,6 +485,21 @@ impl Client {
                 cause = self.state.closed_wait() => {
                     return Err(ClientError::ConnectionClosed(cause, LostOutcome::NothingApplied));
                 }
+                // B27: queueing for the writer spends the request budget.
+                _ = deadline_wait() => {
+                    return Err(ClientError::RequestTimeout(
+                        deadline_dur.unwrap_or_default(),
+                        LostOutcome::NothingApplied,
+                    ));
+                }
+            };
+            // The terminal transition may have released the transport (F3):
+            // without a sink the connection cannot carry the request.
+            let Some(write) = write.as_mut() else {
+                return Err(ClientError::ConnectionClosed(
+                    self.state.cause().unwrap_or(CloseCause::ReaderCancelled),
+                    LostOutcome::NothingApplied,
+                ));
             };
             // Authoritative recheck AFTER acquiring the writer: the fast
             // path above is only a hint.
@@ -686,14 +588,27 @@ impl Client {
                 biased;
                 cause = self.state.closed_wait() => {
                     cancel_guard.defuse();
-                    drop(write);
                     // The frame may be partly out.
                     return Err(ClientError::ConnectionClosed(cause, LostOutcome::Unknown));
                 }
-                r = write_frame_prereserved(&mut *write, framed) => {
+                // B27: a stalled write spends the request budget too; a
+                // partial frame may be out — the outcome is unknown. The
+                // cancel guard stays ARMED: an interrupted frame must close
+                // the connection, not leave it reusable.
+                _ = deadline_wait() => {
+                    return Err(ClientError::RequestTimeout(
+                        deadline_dur.unwrap_or_default(),
+                        LostOutcome::Unknown,
+                    ));
+                }
+                r = write_frame_prereserved(write, framed) => {
                     // On Err the shared shutdown(Io) below runs with the real
                     // transport cause — the guard must not double-close.
                     cancel_guard.defuse();
+                    // A successful send moves the keepalive quiet-period
+                    // clock (B15) while the write lock is still held: the
+                    // quiet period cannot start before the bytes are out.
+                    note_send(&self.last_send);
                     r.map(|_| ())
                 }
             }
@@ -727,12 +642,24 @@ impl Client {
             }
             return Err(ClientError::transport("send", e));
         }
-
         // Await our oneshot.  The reader task delivers Ok(payload) or Err.
-        // Bound the wait: a server that accepts the connection but never
-        // answers this rid must not hang the caller forever.
-        let deadline = request_deadline(self.request_timeout, req);
-        let payload = await_pending_response(rx, deadline, &self.state, rid).await?;
+        // Bound the wait by the REMAINDER of the same absolute deadline that
+        // already covered queueing and sending (B27).
+        let remaining = deadline_at.map(|dl| {
+            dl.checked_duration_since(tokio::time::Instant::now())
+                .unwrap_or_default()
+        });
+        let payload = await_pending_response(rx, remaining, &self.state, rid)
+            .await
+            .map_err(|error| match error {
+                // B27: the reply wait spends only the REMAINDER of the one
+                // absolute deadline, but the error must report the FULL
+                // configured request budget — not the leftover slice.
+                ClientError::RequestTimeout(_, outcome) => {
+                    ClientError::RequestTimeout(deadline_dur.unwrap_or_default(), outcome)
+                }
+                error => error,
+            })?;
 
         drop(registration_guard);
         if let DbRequest::Execute { batch, .. } | DbRequest::TxExecute { batch, .. } = req {
@@ -983,6 +910,10 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/client/requests/request_scratch_accessors.rs"]
+mod scratch_accessors;
 
 mod call_result;
 mod execute;

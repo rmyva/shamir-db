@@ -24,12 +24,19 @@
 //! `condition: Filter`.
 
 use regex::{Regex, RegexBuilder};
-use shamir_collections::TSet;
+use shamir_collections::{TMap, TSet};
 
 use crate::query::filter::{Filter, FilterValue};
 
 /// Build a regex after enforcing the shared pattern-size cap.
 pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
+    // #2727: reuse the program a prior validation built, before counting a
+    // builder invocation.
+    if let Some(built) = cached_pattern_program(PatternKind::Regex, pattern) {
+        return Ok(built);
+    }
+    #[cfg(test)]
+    TEST_PATTERN_BUILDS.with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     if pattern.len() > MAX_FILTER_PATTERN_LENGTH {
         return Err(format!(
             "regex pattern length {} exceeds the {} byte cap",
@@ -45,6 +52,16 @@ pub(crate) fn build_regex(pattern: &str) -> Result<Regex, String> {
 
 /// Build a LIKE/ILIKE regex after enforcing the shared pattern-size cap.
 pub(crate) fn build_like_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, String> {
+    let kind = if case_insensitive {
+        PatternKind::ILike
+    } else {
+        PatternKind::Like
+    };
+    if let Some(built) = cached_pattern_program(kind, pattern) {
+        return Ok(built);
+    }
+    #[cfg(test)]
+    TEST_PATTERN_BUILDS.with(|count| count.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     if pattern.len() > MAX_FILTER_PATTERN_LENGTH {
         return Err(format!(
             "LIKE/ILIKE pattern length {} exceeds the {} byte cap",
@@ -89,9 +106,9 @@ pub const MAX_FILTER_PATTERNS_BYTES: usize = 128 * 1024;
 /// Kind of a pattern: equal text compiles to another program for each.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PatternKind {
-    Regex,
-    Like,
-    ILike,
+    Regex = 0,
+    Like = 1,
+    ILike = 2,
 }
 
 /// Patterns seen so far in one request; equal ones count and compile once.
@@ -104,7 +121,9 @@ pub struct PatternBudget {
 impl PatternBudget {
     fn admit(&mut self, kind: PatternKind, pattern: &str) -> Result<(), String> {
         if pattern.len() > MAX_FILTER_PATTERN_LENGTH {
-            return compile_pattern(kind, pattern);
+            // Validate the oversized pattern still compiles, then discard
+            // the program: oversized patterns are never cached.
+            return compile_pattern(kind, pattern).map(drop);
         }
         let key = (kind, pattern.to_string());
         if self.seen.contains(&key) {
@@ -120,11 +139,77 @@ impl PatternBudget {
                 "the patterns of a request exceed the {MAX_FILTER_PATTERNS_BYTES} byte cap"
             ));
         }
-        compile_pattern(kind, pattern)?;
+        let built = compile_pattern(kind, pattern)?;
         self.bytes += pattern.len();
+        // #2727: publish the program built during validation so the
+        // compile stage (`compile_filter`'s pattern arms) can reuse it
+        // instead of building the same regex a second time.
+        publish_pattern_program(kind, pattern, built);
         self.seen.insert(key);
         Ok(())
     }
+}
+
+// #2727: request-scoped (not global) validated-program cache.
+tokio::task_local! {
+    // Programs built by successful, budgeted admission, keyed by
+    // `(kind, pattern)`: the compile stage (`compile_filter`'s pattern
+    // arms) and the batch-read scan stage would otherwise rebuild every
+    // program a second time. Scoped per request via `PatternBudget::scope`;
+    // a lookup outside a scope is simply a miss (standalone paths build
+    // locally).
+    static PATTERN_PROGRAMS: std::cell::RefCell<TMap<(PatternKind, String), Regex>>;
+}
+
+impl PatternBudget {
+    /// Run `fut` — the batch executor future — with a per-request
+    /// validated-program cache. Every pattern admitted by the budgeted
+    /// validation inside `fut` publishes its compiled program here, and
+    /// `build_regex`/`build_like_regex` consult it before building.
+    pub async fn scope<F: std::future::Future>(fut: F) -> F::Output {
+        PATTERN_PROGRAMS
+            .scope(std::cell::RefCell::new(TMap::default()), fut)
+            .await
+    }
+}
+
+fn publish_pattern_program(kind: PatternKind, pattern: &str, regex: Regex) {
+    // Admission-time publish: a no-op outside a `PatternBudget::scope`.
+    // The cache is capped at one request's own pattern-count budget, so
+    // its footprint stays within that request's cap.
+    let _ = PATTERN_PROGRAMS.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_FILTER_PATTERNS {
+            cache.clear();
+        }
+        cache.insert((kind, pattern.to_string()), regex);
+    });
+}
+
+/// Shared program for `(kind, pattern)` if a prior validation built it.
+pub(crate) fn cached_pattern_program(kind: PatternKind, pattern: &str) -> Option<Regex> {
+    PATTERN_PROGRAMS
+        .try_with(|cache| cache.borrow().get(&(kind, pattern.to_string())).cloned())
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PATTERN_BUILDS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// Zero the builder-call oracle (call at the start of a regression test).
+#[cfg(test)]
+pub(crate) fn reset_pattern_builds() {
+    TEST_PATTERN_BUILDS.with(|count| count.store(0, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Builder calls since the last reset (test oracle only).
+#[cfg(test)]
+pub(crate) fn pattern_builds() -> usize {
+    TEST_PATTERN_BUILDS.with(|count| count.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// One entry of the combined `Filter`/`FilterValue` pattern-walk stack.
@@ -305,11 +390,10 @@ fn push_select_expr_children<'a>(
 
 /// Validate one pattern with the SAME builder `compile_filter` uses, so
 /// "validates" and "will compile at execution time" cannot drift apart.
-fn compile_pattern(kind: PatternKind, pattern: &str) -> Result<(), String> {
+fn compile_pattern(kind: PatternKind, pattern: &str) -> Result<Regex, String> {
     match kind {
         PatternKind::Regex => build_regex(pattern),
         PatternKind::Like => build_like_regex(pattern, false),
         PatternKind::ILike => build_like_regex(pattern, true),
     }
-    .map(|_| ())
 }

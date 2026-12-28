@@ -48,11 +48,11 @@ impl MvccStore {
         // from this table for the ENTIRE duration of this force-drain — see
         // `drain_exclusive`'s field doc (`mvcc_store/store.rs`) for why two
         // concurrent history-store writers can hang, not just race on data.
-        let _drain_guard = self.drain_exclusive.lock().await;
+        let _drain_guard = self.inner.drain_exclusive.lock().await;
         log::debug!("drain_to_history: acquired drain_exclusive");
         // Snapshot the visibility watermark ONCE. New writes landing after this
         // point are NOT drained (they belong to the next drain pass / drainer).
-        let visibility = self.gate.last_committed();
+        let visibility = self.inner.gate.last_committed();
         log::debug!("drain_to_history: visibility={visibility}");
         if visibility == 0 {
             // No commits ever — overlay is empty by construction.
@@ -63,7 +63,7 @@ impl MvccStore {
         // Unlike `snapshot_le` (which collapses to per-key winners), this
         // returns ALL version entries — each distinct version is a distinct
         // row in the timeline and must land in history independently.
-        let entries = self.overlay.iter_all_le(visibility);
+        let entries = self.inner.overlay.iter_all_le(visibility);
         log::debug!(
             "drain_to_history: iter_all_le returned {} entries",
             entries.len()
@@ -79,7 +79,7 @@ impl MvccStore {
         // contract (versions must be written in commit order so the
         // durable watermark advances contiguously).
         let mut by_version: BTreeMap<u64, Vec<KvOp>> = BTreeMap::new();
-        let durable = self.gate.durable_watermark();
+        let durable = self.inner.gate.durable_watermark();
         // A durable version is in history; rewriting what is left of it in the
         // overlay would miscount the rows of its commit time.
         for (key, version, value) in entries.into_iter().filter(|e| e.1 > durable) {
@@ -118,7 +118,7 @@ impl MvccStore {
 
         // Reclaim only entries already globally durable. This call must not
         // discard this table's undrained overlay entries.
-        self.gc_overlay_to(self.gate.durable_watermark());
+        self.gc_overlay_to(self.inner.gate.durable_watermark());
 
         Ok(())
     }
@@ -139,7 +139,7 @@ impl MvccStore {
     /// gates this on `wal.has_truncatable(durable)`, so it fires only on a
     /// segment boundary, never per-commit (no `fsync`-on-commit regression).
     pub async fn flush_history(&self) -> DbResult<()> {
-        self.history.flush().await
+        self.inner.history.flush().await
     }
 
     /// Drain this store's `history` into its backend write path WITHOUT the
@@ -147,6 +147,6 @@ impl MvccStore {
     /// drains many stores of one repository issues ONE `Repo::persist_once`
     /// afterwards instead of one full-database fsync per store.
     pub async fn flush_history_drain(&self) -> DbResult<()> {
-        self.history.flush_drain().await
+        self.inner.history.flush_drain().await
     }
 }

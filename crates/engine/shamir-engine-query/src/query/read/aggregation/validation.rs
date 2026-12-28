@@ -69,13 +69,19 @@ pub fn validate_aggregate_select(select: &Select) -> shamir_storage::error::DbRe
                 }
             },
             SelectItem::Aggregate { func, distinct, .. } if *distinct => {
-                if matches!(func, AggFunc::Sum | AggFunc::Avg | AggFunc::Count) {
-                    return Err(shamir_storage::error::DbError::Validation(format!(
-                        "distinct_not_supported_for_fast_path_agg: {func:?}"
-                    )));
+                // Exhaustive on purpose: a new `AggFunc` variant must pick a
+                // DISTINCT semantics here, it cannot default to allowed.
+                match func {
+                    AggFunc::Min | AggFunc::Max => {
+                        // distinct is a correct no-op (min/max of a set ==
+                        // min/max of its distinct subset). Allow silently.
+                    }
+                    AggFunc::Sum | AggFunc::Avg | AggFunc::Count => {
+                        return Err(shamir_storage::error::DbError::Validation(format!(
+                            "distinct_not_supported_for_fast_path_agg: {func:?}"
+                        )));
+                    }
                 }
-                // Min/Max: distinct is a correct no-op (min/max of a set ==
-                // min/max of its distinct subset). Allow silently.
             }
             // #1024: `SelectItem::Expression` in an aggregate context is no
             // longer rejected — the group state now evaluates it via

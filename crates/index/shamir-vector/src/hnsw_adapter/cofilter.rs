@@ -7,6 +7,7 @@ use crate::quantized_dist::RescoreCtx;
 use hnsw_rs::anndists::dist::distances::Distance;
 use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -60,16 +61,34 @@ impl HnswAdapter {
     /// distance (ascending). Result is EXACT (no approximation).
     ///
     /// Returns `Ok(vec![])` if none of the candidate RIDs have vectors.
+    ///
+    /// #2693 — the O(candidates × dim) distance computation and the final
+    /// sort are CPU-bound, so they run on the blocking pool
+    /// (`spawn_blocking`), NOT inline on the polled async worker: inline
+    /// execution stalls the polled task and, on a `current_thread` runtime,
+    /// every other ready task and timer. The query and candidate RIDs are
+    /// copied once into the blocking task; vector rows are read by shared
+    /// reference from adapter state, never cloned here.
     pub async fn search_prefilter(
         &self,
         query: &[f32],
         k: u32,
         candidates: &[RecordId],
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
-        // Production passes a no-op hook; the test seam (fit_recall.rs)
-        // passes a stateful closure that mutates adapter state at the race
-        // point to make the two fit-transition retry arms deterministic.
-        self.search_prefilter_impl(query, k, candidates, |_| {})
+        // Cheap validation stays on the async thread.
+        VectorError::validate_query(self.dim, query)?;
+        if k == 0 {
+            return Ok(vec![]);
+        }
+        let k = k.min(MAX_TOPK);
+        let adapter = self.clone_for_fit();
+        let query = query.to_vec();
+        let candidates = candidates.to_vec();
+        tokio::task::spawn_blocking(move || {
+            adapter.search_prefilter_impl(&query, k, &candidates, |_| {})
+        })
+        .await
+        .map_err(|e| VectorError::Internal(e.to_string()))?
     }
 
     /// Synchronous core of [`Self::search_prefilter`]. `on_typed_miss` is
@@ -237,14 +256,57 @@ impl HnswAdapter {
         k: u32,
         staged: &[(RecordId, Vec<f32>)],
     ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        self.score_staged_candidates_impl(query, k, Cow::Borrowed(staged))
+            .await
+    }
+
+    /// #2693 — owned fast path for [`Self::score_staged_candidates`]: callers
+    /// that already own the staged rows pass them by value and skip the
+    /// matrix copy the borrowed signature needs for `spawn_blocking`.
+    pub async fn score_staged_candidates_owned(
+        &self,
+        query: &[f32],
+        k: u32,
+        staged: Vec<(RecordId, Vec<f32>)>,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
+        self.score_staged_candidates_impl(query, k, Cow::Owned(staged))
+            .await
+    }
+
+    /// #2693 — shared core of [`Self::score_staged_candidates`] and
+    /// [`Self::score_staged_candidates_owned`]: validation and the early
+    /// exits run once for both wrappers; the staged rows are converted to
+    /// owned only after them, so the owned wrapper keeps its zero-copy fast
+    /// path and the borrowed wrapper copies at most once.
+    async fn score_staged_candidates_impl(
+        &self,
+        query: &[f32],
+        k: u32,
+        staged: Cow<'_, [(RecordId, Vec<f32>)]>,
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
         VectorError::validate_query(self.dim, query)?;
-        if staged.is_empty() {
-            return Ok(vec![]);
-        }
-        if k == 0 {
+        if staged.is_empty() || k == 0 {
             return Ok(vec![]);
         }
         let k = k.min(MAX_TOPK);
+        // #2693 — the O(staged × dim) scoring loop plus the final sort are
+        // CPU-bound, so they run on the blocking pool, not inline on the
+        // polled async worker (which would stall a current_thread runtime).
+        let adapter = self.clone_for_fit();
+        let query = query.to_vec();
+        let staged = staged.into_owned();
+        tokio::task::spawn_blocking(move || adapter.score_staged_sync(&query, k, &staged))
+            .await
+            .map_err(|e| VectorError::Internal(e.to_string()))?
+    }
+
+    /// Synchronous core of [`Self::score_staged_candidates_owned`].
+    fn score_staged_sync(
+        &self,
+        query: &[f32],
+        k: u32,
+        staged: &[(RecordId, Vec<f32>)],
+    ) -> Result<Vec<(RecordId, f32)>, VectorError> {
         let dist = ShamirDist {
             metric: self.metric,
         };

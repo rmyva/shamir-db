@@ -87,29 +87,18 @@ if ! command -v cargo-nextest >/dev/null 2>&1 && ! cargo nextest --version >/dev
 fi
 
 # ---------------------------------------------------------------------------
-# Reap stray test/bench binaries from a previously-wedged run (Windows).
+# Windows stray-process handling: NAME-BASED REAPING REMOVED (audit D5 2.4).
+# The old reaper selected PIDs by a substring of the binary NAME of hashed
+# test binaries, with no path or ownership check: it could hit same-named
+# processes from other checkouts and missed plain integration targets
+# (`crash_recovery-<hash>.exe` has no `shamir_` prefix). Hang protection now
+# lives entirely in the per-test timeouts (.config/nextest.toml) and in the
+# crash-child parent's own bounded deadline + explicit kill
+# (shamir-engine-tx crash_subprocess_tests). We never kill processes we
+# cannot positively attribute to this run.
 #
-# A test that hangs hits the per-test slow-timeout (.config/nextest.toml) and
-# nextest kills the test thread — but on Windows the test PROCESS can linger
-# (orphaned blocking thread / held file handle) still holding its own `.exe`.
-# That zombie then wedges the NEXT run's link step (LNK1104: cannot open file
-# ...exe), turning one flaky hang into a cascade that looks like "tests run
-# for 20 minutes". We reap such strays up front so a prior hang never blocks
-# the next run.
-#
-# Targets ONLY hashed cargo/nextest binaries `shamir_<crate>-<hex>.exe`
-# (note the underscore + hash), never the plain `shamir-server` / `shamir-db`
-# runtime binary (dash, no hash). No-op off Windows (no `tasklist`).
-# NOTE: do not run two `test.sh` concurrently — the reaper would kill the
-# other run's binaries (sequential is the contract anyway).
+# NOTE: do not run two `test.sh` concurrently (sequential is the contract).
 # ---------------------------------------------------------------------------
-if command -v tasklist >/dev/null 2>&1; then
-    tasklist //FO CSV //NH 2>/dev/null \
-        | awk -F'","' '$1 ~ /shamir_[a-z_]+-[0-9a-f]/ { gsub(/"/, "", $2); print $2 }' \
-        | while read -r _pid; do
-            [ -n "$_pid" ] && taskkill //F //PID "$_pid" >/dev/null 2>&1 || true
-        done
-fi
 
 # ---------------------------------------------------------------------------
 # Scope dictionary — short names → list of -p <crate> args.

@@ -1,7 +1,9 @@
 use shamir_collections::TSet;
 
 use crate::index2::expr::IndexExpr;
-use crate::query::filter::evaluation::filter_node::{CompactPath, CompareOp, FilterNode};
+use crate::query::filter::evaluation::filter_node::{
+    dec_big_positions as dec_big_members, CompactPath, CompareOp, FilterNode,
+};
 use crate::query::filter::evaluation::semantics::pattern_guard::{build_like_regex, build_regex};
 use crate::query::filter::evaluation::semantics::resolve::{filter_value_to_query, id_path_keys};
 use crate::query::filter::{Filter, FilterValue};
@@ -10,6 +12,7 @@ use shamir_collections::TMap;
 use shamir_query_types::filter::ValueCompareOp;
 use shamir_query_types::read::{FieldTarget, IdPath, OutputSlot};
 use shamir_types::core::interner::Interner;
+use shamir_types::types::value::QueryValue;
 
 /// Convert the DTO-level `ValueCompareOp` (defined in `shamir-query-types`,
 /// which does not depend on `shamir-engine`) into the engine's `CompareOp`
@@ -417,17 +420,23 @@ fn build_index_expr(
 /// optimisation.
 fn compile_in_node(path: CompactPath, values: &[FilterValue], negate: bool) -> FilterNode {
     // Attempt to resolve every value to a literal.
-    let resolved: Vec<Option<shamir_types::types::value::QueryValue>> =
-        values.iter().map(filter_value_to_query).collect();
+    let resolved: Vec<Option<QueryValue>> = values.iter().map(filter_value_to_query).collect();
 
     if resolved.iter().all(Option::is_some) {
         // Fast path: all literals → HashSet.
-        let set: TSet<shamir_types::types::value::QueryValue> =
-            resolved.into_iter().flatten().collect();
+        let set: TSet<QueryValue> = resolved.into_iter().flatten().collect();
+        // Prepartition once (#2724): does the set contain a Dec/Big member?
+        // Only then can a missed Int/F64 probe still match via the exact
+        // numeric fallback at eval time; without one the fallback scan is
+        // skipped on every fast miss.
+        let has_dec_big = set
+            .iter()
+            .any(|v| matches!(v, QueryValue::Dec(_) | QueryValue::Big(_)));
         FilterNode::InSet {
             field_path: path,
             values: set,
             negate,
+            has_dec_big,
         }
     } else {
         // Fallback: mixed literals + dynamic values → linear scan.
@@ -447,14 +456,17 @@ fn compile_in_node(path: CompactPath, values: &[FilterValue], negate: bool) -> F
 /// and emit `FilterNode::ContainsAnySet` for O(1) per-element membership checks
 /// instead of the O(N×M) nested scan in `ContainsAny`.
 fn compile_contains_any_node(path: CompactPath, values: &[FilterValue]) -> FilterNode {
-    let resolved: Vec<Option<shamir_types::types::value::QueryValue>> =
-        values.iter().map(filter_value_to_query).collect();
+    let resolved: Vec<Option<QueryValue>> = values.iter().map(filter_value_to_query).collect();
     if resolved.iter().all(Option::is_some) {
-        let set: TSet<shamir_types::types::value::QueryValue> =
-            resolved.into_iter().flatten().collect();
+        let set: TSet<QueryValue> = resolved.into_iter().flatten().collect();
+        // Prepartition once (#2724) — see `compile_in_node`.
+        let has_dec_big = set
+            .iter()
+            .any(|v| matches!(v, QueryValue::Dec(_) | QueryValue::Big(_)));
         FilterNode::ContainsAnySet {
             field_path: path,
             values: set,
+            has_dec_big,
         }
     } else {
         FilterNode::ContainsAny {
@@ -470,14 +482,17 @@ fn compile_contains_any_node(path: CompactPath, values: &[FilterValue]) -> Filte
 /// and emit `FilterNode::ContainsAllSet` for O(field_len) counting instead of
 /// the O(N×M) nested scan in `ContainsAll`.
 fn compile_contains_all_node(path: CompactPath, values: &[FilterValue]) -> FilterNode {
-    let resolved: Vec<Option<shamir_types::types::value::QueryValue>> =
-        values.iter().map(filter_value_to_query).collect();
+    let resolved: Vec<Option<QueryValue>> = values.iter().map(filter_value_to_query).collect();
     if resolved.iter().all(Option::is_some) {
-        let set: TSet<shamir_types::types::value::QueryValue> =
-            resolved.into_iter().flatten().collect();
+        let set: TSet<QueryValue> = resolved.into_iter().flatten().collect();
+        // Prepartition once (#2724): hoist the Dec/Big member positions out
+        // of the per-record scan — `contains_all_scan` used to rebuild them
+        // from all M requirements on every row.
+        let dec_big_positions = dec_big_members(&set);
         FilterNode::ContainsAllSet {
             field_path: path,
             values: set,
+            dec_big_positions,
         }
     } else {
         FilterNode::ContainsAll {

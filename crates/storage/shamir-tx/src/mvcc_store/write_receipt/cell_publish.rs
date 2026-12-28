@@ -20,7 +20,7 @@ impl MvccStore {
         removed: bool,
     ) {
         let row = key.clone();
-        let has_older = match self.cells.entry_sync(key) {
+        let has_older = match self.inner.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 let known = e.get().version;
                 if version > known {
@@ -83,6 +83,7 @@ impl MvccStore {
         // `gc_overlay_to` once the version is durable (A14: the drain paths
         // READ this non-destructively, so they no longer remove it here).
         let _ = self
+            .inner
             .pending_ts
             .insert_sync(commit_version, self.now_millis());
 
@@ -92,8 +93,15 @@ impl MvccStore {
             match op {
                 // KvOp keys and the overlay are both `RecordKey`-keyed
                 // (task #532) — clone straight through, no conversion.
-                KvOp::Set(k, v) => self.overlay.insert(k.clone(), commit_version, v.clone()),
-                KvOp::Remove(k) => self.overlay.insert(k.clone(), commit_version, Bytes::new()),
+                KvOp::Set(k, v) => self
+                    .inner
+                    .overlay
+                    .insert(k.clone(), commit_version, v.clone()),
+                KvOp::Remove(k) => {
+                    self.inner
+                        .overlay
+                        .insert(k.clone(), commit_version, Bytes::new())
+                }
             }
         }
 
@@ -135,7 +143,7 @@ impl MvccStore {
         // `current_stream` see the materialized version. In the tx commit path
         // the caller (`commit_tx`) ALSO publishes via the watermark; this
         // monotonic fetch_max is safe to call redundantly.
-        self.gate.raise_published(commit_version);
+        self.inner.gate.raise_published(commit_version);
         uncounted
     }
 }

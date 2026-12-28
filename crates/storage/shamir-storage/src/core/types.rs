@@ -182,6 +182,30 @@ pub trait Store: Send + Sync {
         Ok(out)
     }
 
+    /// Vectored existence probe — ordered one result per key, up to and
+    /// including the first error. `true` for present keys, `false` for
+    /// `NotFound` (a missing key is NOT an error); the first other error
+    /// truncates the vector — nothing after it is reported.
+    ///
+    /// Default impl: ordered, bounded (`buffered(16)`) stream over
+    /// `self.get`. Disk backends override with a single `spawn_blocking`
+    /// loop (mirroring `get_many`).
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        let mut out = Vec::with_capacity(keys.len());
+        let mut reads = futures::stream::iter(keys.into_iter().map(|k| self.get(k))).buffered(16);
+        while let Some(result) = reads.next().await {
+            match result {
+                Ok(_) => out.push(Ok(true)),
+                Err(DbError::NotFound(_)) => out.push(Ok(false)),
+                Err(e) => {
+                    out.push(Err(e));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Removes a record by its `RecordKey`; returns whether it existed.
     /// Exactness is subject to the same concurrent-backend limitation as
     /// [`Self::set`].

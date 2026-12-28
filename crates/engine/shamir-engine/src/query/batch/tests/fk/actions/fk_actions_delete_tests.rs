@@ -51,7 +51,8 @@ async fn cascade_deletes_child_when_parent_deleted() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -152,7 +153,8 @@ async fn cascade_chain_a_to_b_to_c() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     bind_fk_validator(
         &db,
         &registry,
@@ -163,7 +165,8 @@ async fn cascade_chain_a_to_b_to_c() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -261,7 +264,8 @@ async fn cascade_cycle_triggers_depth_guard() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     bind_fk_validator(
         &db,
         &registry,
@@ -272,7 +276,8 @@ async fn cascade_cycle_triggers_depth_guard() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -371,7 +376,8 @@ async fn cascade_diamond_topology_succeeds() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     bind_fk_validator(
         &db,
         &registry,
@@ -382,7 +388,8 @@ async fn cascade_diamond_topology_succeeds() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     // D.b_id CASCADE→B, D.c_id CASCADE→C — D is reachable from A via BOTH
     // branches, forming a diamond: A ← B ← D and A ← C ← D.
     bind_fk_validator(
@@ -395,7 +402,8 @@ async fn cascade_diamond_topology_succeeds() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     bind_fk_validator(
         &db,
         &registry,
@@ -406,7 +414,8 @@ async fn cascade_diamond_topology_succeeds() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -529,7 +538,8 @@ async fn set_null_nulls_child_field_when_parent_deleted() {
         "id",
         FkAction::SetNull,
         true, // nullable
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -628,7 +638,8 @@ async fn set_null_on_non_nullable_field_errors() {
         "id",
         FkAction::SetNull,
         false, // NOT nullable
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -733,7 +744,8 @@ async fn cascade_int_parent_f64_child_coercion() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -817,7 +829,8 @@ async fn cascade_f64_parent_int_child_coercion() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -902,7 +915,8 @@ async fn set_null_int_parent_f64_child_coercion() {
         "id",
         FkAction::SetNull,
         true, // nullable
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

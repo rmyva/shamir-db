@@ -16,6 +16,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+### Fixed
+- HTTP server: after an early response the linger phase could discard up to
+  1 023 bytes more than the promised 64 KiB limit, because the last read
+  before the limit check was not clamped to the remaining budget. The drain
+  now reads at most `limit - discarded` bytes per call and stops exactly at
+  64 KiB (#2689).
+- TCP session end: after an `Ended` detach cancelled a frame read mid-frame,
+  the close-linger re-entered frame parsing on the leftover bytes, so a body
+  fragment starting with four zero octets was accepted as the graceful-close
+  sentinel and ended the wait before the client actually closed. The linger
+  now drains raw bytes without parsing frames; WebSocket transports keep the
+  frame-based fallback (#2690).
+
 ### Breaking
 - The delayed-write repository wrappers `BoxRepoFactory::membuffer` and
   `BoxRepoFactory::cached` (and the matching `BoxRepo::MemBuffer` /
@@ -28,6 +41,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   with them. The read cache (`BoxRepoFactory::read_cached` over
   `ReadCacheStore`, the default of every disk repository) is unchanged:
   it never delayed a write
+
+- `shamir-tx`: `MvccStore` no longer implements `Deref`; its internal
+  `MvccState` is private to the `mvcc_store` module. Code using
+  `<MvccStore as Deref>::Target` or `&*store` must call `MvccStore`'s methods
+  instead (#2745).
 - The server no longer builds Rust source into WASM functions or validators: a
   production server no longer starts a `cargo` process, so it works unchanged
   in release archives and images where that build never worked. A request
@@ -107,6 +125,38 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   typed newtype edge to the `RefStep` register row, so the reply-numbering
   gate covers the query-reference navigation too.
   Wire-format only; no API changed.
+
+- The offline logical import's validate stage reuses the per-table record
+  summary preflight already distilled instead of reading the input
+  artifact again; the whole-file digest computed at preflight is compared
+  again after validation, before the receipt is written and the target is
+  published, on the first import and on the idempotent-retry path alike.
+  The record loader moves the encoded record body into the WAL op as a
+  `bytes::Bytes` handle instead of cloning the body. The record load runs
+  on a fixed pool of workers, each fed through a bounded chunk queue:
+  records carry a global ordinal, at most two blocks per repository are
+  in flight, active names are unique, and the aggregate projected
+  preflush is bounded by the unsent-bytes budget except for a single
+  oversized row. On a worker failure the load stops, the `record_load`
+  line reports the counters as unavailable, one global import error is
+  surfaced, and nothing is published. A budget-timeout failure now names
+  the import phase that was running, and the budget test's elapsed-time
+  assertion names the slowest completed import phase.
+
+- The test wrapper no longer kills Windows processes by executable name (#2711).
+
+- `MemBufferStore::set_many`/`remove_many` resolve the existence of all unique
+  keys with one batched backing read (`get_many_existence`) taken before the
+  batch opens its write epochs, instead of one sequential `get` per key under
+  the write lock. Flags, duplicate handling, dirty/cache revision checks and
+  the failure behaviour (earlier keys stay published, the same error is
+  returned) are unchanged (#2726).
+- Write selection no longer re-reads rows that were not written since the
+  transaction snapshot: the bytes the selection found are the newest in that
+  case (#2721).
+- Row-commit locks allocate each stripe on its first use instead of all 1024
+  at once, and the transaction commit takes row stripes by borrow, cloning a
+  stripe only when it actually takes the lock (#2728, #2729).
 - Breaking: the native Node.js package is now `@shamir/client-node` instead of `shamir-client`. Update imports; release tarballs remain private artifacts (#2658). The compatibility promise made in 0.1.0 covers `@shamir/client` only, not the experimental `@shamir/client-node`.
 - CI: dropped `shamir-connect` from the semver gate's public-API crate list.
   The crate is `publish = false`, the native Rust client consumes
@@ -135,6 +185,16 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   Rust, TypeScript and Node clients refuse such a grant with the typed
   `query_version_incompatible` error before the first REST request.
 
+### Fixed
+- Exact HNSW prefilter and staged scoring run on the blocking pool (#2693).
+- Dictionary snapshots copy only names above the requested cursor (#2694).
+- Clarified that field resolution can allocate and return build-local ids. Repeated probes borrow the repository key (#2746, #2747).
+
+### Guest builder dependency graph
+- A consumer of `shamir-query-builder` with `default-features = false` no
+  longer pulls `zeroize` through `shamir-types`; default builds are unchanged
+  (#2741-44).
+
 ### Clients: closed subscriptions, early events, server text
 - Events arriving for a closed subscription were held until the connection
   ended and used up the room for early events, so later subscriptions lost
@@ -158,6 +218,61 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   tears down the handle that now owns the route: a detached handle whose
   id was already taken over finishes its own stream only, and the
   replacement keeps receiving events (#2588).
+
+### Clients: audit repairs (subscriptions, keepalive, deadlines, REST)
+- The Rust and Node clients could wait for ever on a finished subscription:
+  when its 256-event queue was full, the arriving `closed` frame was dropped
+  like an ordinary event. Now the terminal frame is kept separately and
+  delivered after the buffered events, exactly once, while the shared
+  connection reader never waits for a slow subscriber.
+- The Rust client (and the Node package on it) could wait for ever on a
+  subscription whose `closed` frame arrived before the application
+  registered it: the frame was buffered like an event, and after the flush
+  the route stayed live, so the stream never ended. Now the registration
+  flushes the buffered frames in order and then retires the route exactly
+  like a `closed` frame on a live route; frames buffered behind the
+  `closed` one are discarded at the flush and the early budget is fully
+  released.
+- Rust client: `CursorStream::close()` could report success while the server
+  cursor was still open (closed before the first page arrived). An explicit
+  close of an opening stream now finishes the opening request, cancels the
+  created cursor, and reports an error when the outcome is unknown instead of
+  confirming a release that did not happen.
+- The TypeScript and Node clients sent nothing to the server when
+  `unsubscribe()` was called after a local `close()` or the stop function of
+  `on()`: the subscription stayed alive server-side. Now the explicit server
+  unsubscribe is still sent then, concurrent calls share one request, and a
+  failed request can be retried. After a server-side end (`closed` or
+  `slow_consumer`) or a confirmed unsubscribe nothing more is sent; a lost
+  connection is not treated as a server end — the request fails and stays
+  retryable.
+- The Rust client (and the Node package on it) could miss its keepalive
+  deadline: the ping timer restarted on any request counter change and on
+  re-applying an unchanged period, so silence longer than two periods was
+  possible and the server could close the connection. The ping now counts
+  from the last actual send.
+- The TypeScript client (and the Node package on it) could miss its keepalive
+  deadline the way the Rust one did: the ping timer restarted on any request
+  counter change and on re-applying an unchanged period, so silence longer
+  than two periods was possible and the server could close the connection.
+  The ping is now anchored on the monotonic time of the last frame that
+  actually left the channel — a request that was queued, dropped or failed
+  to send is not activity — and re-applying the period already in force does
+  nothing instead of restarting the interval (#2666).
+- The Rust client's `request_timeout` did not cover queueing for the writer
+  or the send itself, so a request could exceed its budget; a deadline that
+  could not be represented (`Duration::MAX`) panicked at connect. One
+  deadline now covers send and reply, and an unrepresentable deadline is
+  refused with an error.
+- The Rust client no longer keeps the keepalive task and the TCP write half
+  alive after the connection ended by EOF while a background ping write was
+  blocked; the task ends with the connection as documented.
+- Rust client: `shamir_client::subscription::decode_subscription_data` and
+  its four types were only importable in tests, not by a normal consumer of
+  the crate. The re-export is public now.
+- The size limit for a REST reply head in the Rust client no longer depends
+  on how the TCP stream split the bytes: heads at the 16 KiB limit parse the
+  same way at every split, and an over-limit head is always refused.
 
 ### TypeScript client: certificate check and WebSocket limits
 - Breaking (Node): on the default transport `ws-browser`,
@@ -210,6 +325,19 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   version-1 buffer-config rows remain readable and retain their stored flush
   settings. Embedded write-back buffers still honor both settings (#2656).
 
+### Fixed
+- Derive `WireCodec`: `Self` in a named field type is replaced with the enum's own name
+  before the type is copied into the generated payload structs, so `Wrap { inner:
+  Box<Self> }` compiles; newtype payloads are inferred instead of copied, so
+  `Branch(Vec<Self>)` works. Direct self-recursion in an unnamed newtype payload is still
+  refused (#2738).
+- Derive `WireCodec`: a variant field named `serializer` no longer shadows the serializer
+  parameter, and the decoder's numeric-key helper is renamed so a module-local `Id` no
+  longer changes the payload type a variant decodes (#2739).
+- Derive `WireCodec`: the recursion check only rejects a bare path naming the enum, so
+  `enum Event { Imported(other::Event) }` with an unrelated same-named type is accepted,
+  and the error is reported at the field type instead of the enum name (#2740).
+
 ### Added
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
@@ -220,6 +348,105 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   from the `backup` block are unaffected (#2630).
 
 ### Fixed
+- A batched non-transactional insert (`insert_many`) could let a Serializable
+  transaction miss a phantom conflict: the batch's MVCC versions became
+  visible inside the storage layer before the write's predicate footprint was
+  recorded, so a Serializable snapshot could open at the batch maximum (or
+  between two versions of the batch) without the batch in its conflict
+  window — the transaction then serialized as if the rows were written after
+  it read them. The batch's versions are now published only after its index
+  postings and its serializability footprint have landed, and the footprint
+  is visible no later than the versions (#2665).
+
+- A panic in a dispatched request now closes the affected connection at once.
+  Before, the panic released its in-flight slot without waking the
+  connection's request loop, so a client waiting for that one answer could
+  hang until the idle timeout closed the connection, and the recorded panic
+  reason was discarded. The loop now watches its in-flight tasks while
+  waiting for a slot and while reading the next frame (a task that ends
+  normally never interrupts a partly read frame), and teardown no longer
+  mistakes a panic for a quiet cancellation (#2667).
+- `AVG(field)` no longer loses a representable answer before dividing.
+  Previously two integers whose exact sum is 1 averaged to `0.0` instead of
+  `0.5` (each value was rounded while accumulating), and two equal finite
+  `1e308` values averaged to `Null` instead of `1e308` (the intermediate sum
+  overflowed, looking the same as no rows at all). The mean is now computed
+  exactly over all numeric inputs — integers, floats and decimals share one
+  exact unit total, so a cancelling float pair no longer swallows a
+  neighbouring value — and the quotient is rounded ONCE, to nearest with
+  ties to even, staying finite whenever it is representable. Grouped
+  averages behave the same; `AVG` over no rows is still `Null` (#2667).
+- Full-text search now finds words written with a titlecase letter. A letter
+  such as `ǅ` (U+01C5) is not an uppercase letter, so the tokenizer's fast
+  path left a word containing only such letters unfolded: a document written
+  `ǅungla` was not found by the query `ǆungla`, although `ǄUNGLA` was. Every
+  word tokenizer (`whitespace`, `unicode`, `stemmed_*`) now folds titlecase
+  letters like any other letter. **Indexes filled by an earlier build can
+  still hold the old titlecase tokens and must be dropped and created again**
+  to become consistent; nothing marks such an index
+  as old. N-gram indexes were unaffected (#2667).
+- A removed repository's subscription caches are no longer kept for the life
+  of the server process. The static decode and deliver caches held the last
+  entries, dictionary views and serialised payloads of a repository whose
+  instance was gone, because only per-event eviction ever reached them; and
+  a subscription resuming from an older version could put already evicted
+  history back, where it stayed. The shared cache state is now released when
+  the repository's last subscription ends, and an insert at or below a
+  version already evicted is refused instead of stored (#2667).
+
+- A repository's group-commit flush no longer hangs forever after its leader
+  task is destroyed while holding leadership (for example when the Tokio
+  runtime that spawned it shuts down and the same `GroupCommit` is used from
+  another runtime). The leader now owns a lifetime watch whose closure
+  signals its death; the next caller detects it, reclaims leadership, and
+  runs a fresh flush for itself, while waiters queued for the dead leader
+  are answered with an error instead of a fake success (the interrupted
+  flush's durability outcome is unknown) (#2692).
+
+- The shell `data query` / `data apply` aggregate document accepts `count`
+  given as a segment list (`"count": ["price.net"]`) exactly like `sum`,
+  `avg`, `min` and `max`; previously only a dotted string was accepted, which
+  cannot name a field whose name contains a dot. The raw string is checked
+  before the path is normalized, so `"*"` stays count-all while the list
+  `["*"]` keeps the star as a literal field name. An aggregate argument
+  written as an explicit `null` now refuses the document instead of being
+  silently treated as an absent key, so `{"sum": "price", "max": null}` no
+  longer parses as a plain sum (#2695, #2696).
+- The native Rust client no longer walks a batch to classify long operations
+  when the caller set an explicit `request_timeout`: the explicit limit
+  applies as given and only an unset option triggers the batch walk. The
+  chosen deadline is unchanged in every case (#2736).
+- Aggregate validation in the query engine is exhaustive on purpose:
+  `is_execution_constant` now names every `FilterValue` variant instead of a
+  wildcard default, and the `DISTINCT` check matches every `AggFunc` instead
+  of `matches!` with an implicit allow, so a future variant must pick its
+  semantics at compile time. Behaviour for existing variants is unchanged
+  (#2748).
+
+- `logical-export` and `logical-import`: a failed final stdout write or flush
+  (closed pipe, full volume) is now exit code 1 with a best-effort stderr
+  note that the operation already completed and its result is published,
+  instead of a `println!` panic misreported as exit 70 (#2697). The
+  diagnostic stderr writes on the ordinary error and panic paths are also
+  best-effort now (#2698).
+- Scheduled-backup adoption bookkeeping: `retire_adopted` no longer clones
+  two strings per adopted provenance record under the record lock; it
+  compares the recorded fields by reference (#2737).
+- Subscription log correlation: every bridge event line (`delivering journal
+  event`, `bridge exited`, the four change-delivery sites, and the snapshot
+  and teardown paths) carries `sub_id` as an explicit event field, so a
+  bridge task started before a `warn → debug` level raise still logs a
+  correct `sub_id` without a reconnect (#2702).
+
+- Replication status checks no longer perform a separate unfiltered
+  pre-read of the subscription catalogue and no longer take the
+  process-wide status mutex (#2701).
+
+- Repeated `IN` keys against a sorted index no longer re-scan the same key
+  ranges: a sorted probe's duplicate lookups are now collapsed by the key
+  ranges the scan actually expands to, so `Int(7)` and `Float(7.0)` (which
+  expand to identical ranges) issue one lookup, as they already do on hash
+  and unique indexes (#2725).
 - `DROP USER` no longer deletes from the directory when the target's
   ownership cannot be resolved. Previously, with a user-administration port
   installed but no principal resolver (or a resolver that did not know the
@@ -307,6 +534,22 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   staged together with the rows after the last fallible step, so a refused
   statement leaves neither; earlier statements of the same transaction keep
   their staged rows and vectors (#2601).
+- A direct multi-row insert that succeeds no longer bypasses serializable
+  isolation: a concurrent serializable transaction now detects the
+  conflicting inserts at commit and aborts with the serialization error.
+- When a direct commit fails after a repository rename, it now releases
+  record locks in the original repository.
+- On Unix, an error syncing the parent directory of the WAL file is no
+  longer swallowed at open or during WAL rotation retry: the directory
+  fsync's result propagates to the caller instead of reporting a WAL a
+  power loss could take with the unsynced directory entry.
+- The vendored HNSW library's full iterator reuses the graph guard it
+  already holds instead of reacquiring it, so it no longer deadlocks
+  against a writer queued for the graph lock.
+- A retention vacuum no longer drops a guaranteed old version when a
+  failed write left a phantom version number in the row's cell.
+- A snapshot opened while the eager vacuum's fast path was mid-check no
+  longer loses the history version it needs at its floor.
 
 ### Vector search during a quantization transition no longer stalls the runtime
 - Fixed: while an SQ8 quantization fit was settling, filtered and unfiltered

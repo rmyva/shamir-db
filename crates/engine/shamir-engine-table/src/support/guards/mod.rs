@@ -5,5 +5,5 @@ pub(crate) mod rename_freeze_guard;
 pub mod row_commit_locks;
 pub mod writer_drain_barrier;
 
-#[cfg(all(loom, test))]
+#[cfg(test)]
 mod tests;

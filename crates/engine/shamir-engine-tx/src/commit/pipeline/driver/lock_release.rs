@@ -6,19 +6,21 @@ use std::sync::Arc;
 
 use shamir_collections::TFxMap;
 use shamir_storage::types::RecordKey;
-use shamir_tx::{IsolationLevel, MvccStore, TxContext};
+use shamir_tx::{IsolationLevel, MvccStore, RepoMvccStores, TxContext};
 use shamir_types::types::common::THasher;
 use tokio::runtime::Handle;
 
 use crate::tx::commit::core::RepoCore;
-use crate::tx::commit::release_pessimistic_locks;
 
 /// Borrows a transaction and releases its record locks on a detached task if
 /// dropped while armed. Free when no key is locked.
 #[must_use = "dropping the guard releases the locks"]
 pub struct TxLockGuard<'a> {
     tx: &'a mut TxContext,
-    repo: &'a RepoCore,
+    /// The ORIGINAL store binding of the transaction (captured at
+    /// `begin_tx`): a rename re-keys the repo but shares the map, and the
+    /// binding's `Arc`s keep the stores alive past any name change.
+    stores: Option<RepoMvccStores>,
     /// Taken at arming for Level-3 only: a drop may run off the runtime.
     runtime: Option<Handle>,
     armed: bool,
@@ -26,13 +28,26 @@ pub struct TxLockGuard<'a> {
 
 impl<'a> TxLockGuard<'a> {
     pub fn new(tx: &'a mut TxContext, repo: &'a RepoCore) -> Self {
+        Self::from_binding_stores(tx, Some(repo.per_table_mvcc().clone()))
+    }
+
+    /// Arms the guard over the transaction's OWN origin binding, so the
+    /// release stays possible when the repo no longer resolves by name (or
+    /// resolves to a different repo). Free when the tx has no binding.
+    pub fn from_binding(tx: &'a mut TxContext) -> Self {
+        // Clone the binding BEFORE the tx is mutably borrowed.
+        let stores = tx.lock_stores().cloned();
+        Self::from_binding_stores(tx, stores)
+    }
+
+    fn from_binding_stores(tx: &'a mut TxContext, stores: Option<RepoMvccStores>) -> Self {
         let runtime = match tx.isolation {
             IsolationLevel::Pessimistic => Handle::try_current().ok(),
             _ => None,
         };
         Self {
             tx,
-            repo,
+            stores,
             runtime,
             armed: true,
         }
@@ -40,7 +55,11 @@ impl<'a> TxLockGuard<'a> {
 
     /// Releases the locks inline; stays armed until the release finished.
     pub async fn release(mut self) {
-        release_pessimistic_locks(self.tx, self.repo).await;
+        if let Some(stores) = self.stores.as_ref() {
+            if let Some(locks) = LockSnapshot::capture(self.tx, stores) {
+                locks.release().await;
+            }
+        }
         self.armed = false;
     }
 
@@ -69,7 +88,10 @@ impl Drop for TxLockGuard<'_> {
         if !self.armed || self.tx.locked_keys.is_empty() {
             return;
         }
-        let Some(locks) = LockSnapshot::capture(self.tx, self.repo) else {
+        let Some(stores) = self.stores.as_ref() else {
+            return;
+        };
+        let Some(locks) = LockSnapshot::capture(self.tx, stores) else {
             return;
         };
         match self.runtime.take().or_else(|| Handle::try_current().ok()) {
@@ -93,7 +115,7 @@ pub(crate) struct LockSnapshot {
 }
 
 impl LockSnapshot {
-    pub(crate) fn capture(tx: &TxContext, repo: &RepoCore) -> Option<Self> {
+    pub(crate) fn capture(tx: &TxContext, stores: &RepoMvccStores) -> Option<Self> {
         if tx.isolation != IsolationLevel::Pessimistic {
             return None;
         }
@@ -106,9 +128,7 @@ impl LockSnapshot {
         });
         let mut tables = Vec::with_capacity(by_table.len());
         for (token, keys) in by_table {
-            let mvcc = repo
-                .per_table_mvcc()
-                .read_sync(&token, |_, mvcc| Arc::clone(mvcc));
+            let mvcc = stores.read_sync(&token, |_, mvcc| Arc::clone(mvcc));
             if let Some(mvcc) = mvcc {
                 tables.push((mvcc, keys));
             }

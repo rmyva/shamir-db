@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 shamir-collections = { path = "../../foundation/shamir-collections" }
-shamir-types = { path = "../../foundation/shamir-types" }
+shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 shamir-wire-derive = { path = "../shamir-wire-derive" }
 
 # Pure data dependencies — DTOs serialize to msgpack and use

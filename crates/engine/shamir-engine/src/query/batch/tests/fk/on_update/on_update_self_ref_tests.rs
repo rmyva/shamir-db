@@ -29,14 +29,14 @@ use crate::validator::{ValidatorBinding, ValidatorRegistry, WriteOp};
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// Bind a self-referential on_update FK to a single-table hierarchy.
-fn bind_self_ref_on_update(
+async fn bind_self_ref_on_update(
     db: &DbInstance,
     registry: &Arc<ValidatorRegistry>,
     validator_id: u64,
     validator_name: &str,
     on_update: FkAction,
 ) {
-    let ids = intern_field_ids(db, "employees", &["manager_id", "id"]);
+    let ids = intern_field_ids(db, "employees", &["manager_id", "id"]).await;
     let schema = SchemaValidator::new(vec![FieldRule {
         path: IdPath::new(vec![ids[0]]).expect("nonempty field path"),
         ty: TypeTag::Int,
@@ -64,25 +64,25 @@ fn bind_self_ref_on_update(
         priority: 1000,
     };
 
-    let mut table = futures::executor::block_on(db.get_table("default", "employees")).unwrap();
+    let mut table = db.get_table("default", "employees").await.unwrap();
     table.set_validator_registry(Arc::clone(registry));
-    futures::executor::block_on(table.add_validator_binding(binding)).unwrap();
+    table.add_validator_binding(binding).await.unwrap();
 }
 
-fn setup_self_ref_db() -> DbInstance {
+async fn setup_self_ref_db() -> DbInstance {
     let repo_config = RepoConfig {
         name: "default".to_string(),
         factory: BoxRepoFactory::in_memory(),
         tables: vec![TableConfig::new("employees")],
     };
-    futures::executor::block_on(DbInstance::with_repos(vec![repo_config])).unwrap()
+    DbInstance::with_repos(vec![repo_config]).await.unwrap()
 }
 
 /// Self-ref ON UPDATE CASCADE: re-keying a manager's `id` cascades the new
 /// value to all subordinates' `manager_id`.
 #[tokio::test]
 async fn self_ref_on_update_cascade_rekeys_subordinates() {
-    let db = setup_self_ref_db();
+    let db = setup_self_ref_db().await;
     let registry = Arc::new(ValidatorRegistry::new());
     bind_self_ref_on_update(
         &db,
@@ -90,7 +90,8 @@ async fn self_ref_on_update_cascade_rekeys_subordinates() {
         9321,
         "self_ref_cascade_upd",
         FkAction::Cascade,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -184,7 +185,7 @@ async fn self_ref_on_update_cascade_rekeys_subordinates() {
 /// subordinate still references the old value.
 #[tokio::test]
 async fn self_ref_on_update_restrict_blocks_rekey() {
-    let db = setup_self_ref_db();
+    let db = setup_self_ref_db().await;
     let registry = Arc::new(ValidatorRegistry::new());
     bind_self_ref_on_update(
         &db,
@@ -192,7 +193,8 @@ async fn self_ref_on_update_restrict_blocks_rekey() {
         9322,
         "self_ref_restrict_upd",
         FkAction::Restrict,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -278,7 +280,7 @@ async fn self_ref_on_update_restrict_blocks_rekey() {
 /// subordinates' `manager_id`.
 #[tokio::test]
 async fn self_ref_on_update_set_null_nulls_subordinates() {
-    let db = setup_self_ref_db();
+    let db = setup_self_ref_db().await;
     let registry = Arc::new(ValidatorRegistry::new());
     bind_self_ref_on_update(
         &db,
@@ -286,7 +288,8 @@ async fn self_ref_on_update_set_null_nulls_subordinates() {
         9323,
         "self_ref_setnull_upd",
         FkAction::SetNull,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -373,9 +376,9 @@ async fn self_ref_on_update_set_null_nulls_subordinates() {
 ///   • R3.manager_id=10 → matched (genuine child of R1) → cascade to 99 ✓
 #[tokio::test]
 async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
-    let db = setup_self_ref_db();
+    let db = setup_self_ref_db().await;
     let registry = Arc::new(ValidatorRegistry::new());
-    bind_self_ref_on_update(&db, &registry, 9324, "self_ref_loop_upd", FkAction::Cascade);
+    bind_self_ref_on_update(&db, &registry, 9324, "self_ref_loop_upd", FkAction::Cascade).await;
 
     let resolver = FkTestResolver {
         db,
@@ -509,9 +512,9 @@ async fn self_ref_on_update_self_loop_overlapping_parent_and_child() {
 /// field that the cascade changes still finds them.
 #[tokio::test]
 async fn self_ref_condition_is_judged_before_its_own_cascade() {
-    let db = setup_self_ref_db();
+    let db = setup_self_ref_db().await;
     let registry = Arc::new(ValidatorRegistry::new());
-    bind_self_ref_on_update(&db, &registry, 9325, "self_ref_own_cond", FkAction::Cascade);
+    bind_self_ref_on_update(&db, &registry, 9325, "self_ref_own_cond", FkAction::Cascade).await;
     let resolver = FkTestResolver {
         db,
         repo: "default".to_string(),

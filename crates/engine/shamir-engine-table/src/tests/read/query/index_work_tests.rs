@@ -19,6 +19,7 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 use tokio::sync::Barrier;
 
+use crate::read::execution::eq_index::LOOKUPS;
 use crate::support::test_seams::read_lock_pause::{ReadLockPause, READ_LOCK_PAUSE};
 use crate::support::test_seams::test_support::filter_field_target::field_target;
 use crate::validator_bound::validator_db::{self_full_scans, ValidatorDb};
@@ -400,6 +401,71 @@ async fn a_later_snapshot_page_starts_after_the_previous_one() {
         // The last row of a batch is complete only when the next batch is read,
         // so the stream hands out just under two of them at once.
         assert!(fetched < 2 * FULL_SCAN_BATCH as u64, "{n} rows: {fetched}");
+    }
+}
+
+// #2725: repeated IN keys re-search the index and re-walk the same id list;
+// the plan must keep one lookup per distinct physical key, in first-seen
+// order. Hash/unique probes dedup by canonical key, so `Int(7)` and
+// `Float(7.0)` (same canonical numeric key) collapse to one lookup; a sorted
+// probe dedups by the ranges its scan expands to (`comparison_ranges`), and
+// those ranges are also identical for the two numeric forms.
+#[tokio::test]
+async fn a_duplicate_in_list_plans_one_lookup_per_distinct_key() {
+    for index in [Index::Hash, Index::Unique, Index::Sorted] {
+        let tbl = table(100, index).await;
+        let interner = tbl.interner().get().await.unwrap();
+        let duplicated = vec![
+            FilterValue::Int(7),
+            FilterValue::Float(7.0), // same effective key as Int(7): dropped
+            FilterValue::Int(7),
+            FilterValue::Int(9),
+            FilterValue::Int(7),
+        ];
+
+        // Standalone In.
+        let standalone = Filter::In {
+            field: field_target(interner, "k"),
+            values: duplicated.clone(),
+        };
+        let (_, sets, residual) = tbl.try_plan_index_scan(&standalone, interner).unwrap();
+        assert_eq!(
+            sets,
+            vec![vec![InnerValue::Int(7)], vec![InnerValue::Int(9)]]
+        );
+        assert!(residual.is_none());
+
+        // In inside an And (the other condition has no index, so the In
+        // drives the scan).
+        let and = Filter::And {
+            filters: vec![
+                Filter::In {
+                    field: field_target(interner, "k"),
+                    values: duplicated,
+                },
+                Filter::Like {
+                    field: field_target(interner, "group"),
+                    pattern: "a%".into(),
+                },
+            ],
+        };
+        let (_, sets, residual) = tbl.try_plan_index_scan(&and, interner).unwrap();
+        assert_eq!(
+            sets,
+            vec![vec![InnerValue::Int(7)], vec![InnerValue::Int(9)]]
+        );
+        // The non-indexed And child stays in the residual filter.
+        assert!(matches!(residual, Some(Filter::Like { .. })));
+
+        // The plan issues exactly one physical lookup per distinct key, for
+        // both the standalone and the And-driven scan.
+        for filter in [standalone, and] {
+            LOOKUPS.with(|lookups| lookups.set(0));
+            let query = ReadQuery::new("t").filter(filter);
+            let (result, _) = read(&tbl, &query).await;
+            assert_eq!(result.records.len(), 2);
+            assert_eq!(LOOKUPS.with(std::cell::Cell::get), 2);
+        }
     }
 }
 

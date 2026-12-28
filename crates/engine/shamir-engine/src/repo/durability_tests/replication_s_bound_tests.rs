@@ -129,7 +129,10 @@ async fn concurrent_held_back_pulls_coalesce_into_one_sync() {
 
 /// A stalled disk is bounded by the pull budget, not an unbounded sync await.
 /// Paused Tokio time advances to the deadline while the File sync remains
-/// parked; finishing the demander cannot cancel the worker's fsync.
+/// parked; finishing the demander cannot cancel the worker's fsync. The
+/// actual File sync ENTRY is counted right before the pause; the retry after
+/// the deadline registers as a waiter and neither enters the sink again nor
+/// completes until the original pause is released.
 #[tokio::test(start_paused = true)]
 async fn pull_deadline_does_not_cancel_shared_sync() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -143,6 +146,12 @@ async fn pull_deadline_does_not_cancel_shared_sync() {
         tokio::spawn(async move { replication_bound(&group, 1, Duration::from_millis(200)).await })
     };
     WalSink::wait_file_sync_paused().await;
+    // Exactly one actual File sync entry, counted right before the pause.
+    assert_eq!(
+        WalSink::file_sync_pause_entries(),
+        1,
+        "one File sync entry for the pre-deadline demand"
+    );
     tokio::time::advance(Duration::from_millis(200)).await;
     assert_eq!(pull.await.unwrap(), 0);
     assert_eq!(group.sync_waiters(), 0);
@@ -150,9 +159,21 @@ async fn pull_deadline_does_not_cancel_shared_sync() {
         let group = Arc::clone(&group);
         tokio::spawn(async move { group.sync_now().await })
     };
+    // The retry registers as a pending waiter for the SAME unchanged target.
     group.wait_sync_waiters(1).await;
+    assert_eq!(
+        WalSink::file_sync_pause_entries(),
+        1,
+        "pending retry enters no second File sync"
+    );
+    assert!(
+        !remaining.is_finished(),
+        "retry must not complete while the original fsync is parked"
+    );
     WalSink::resume_file_sync();
     remaining.await.unwrap().unwrap();
+    // Still exactly one entry: the retry was served by the original sync.
+    assert_eq!(WalSink::file_sync_pause_entries(), 1);
 }
 
 #[test]

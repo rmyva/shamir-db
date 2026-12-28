@@ -174,7 +174,7 @@ pub(in crate::mvcc_store::tests) mod failing_store {
         async fn transact(&self, ops: Vec<KvOp>) -> DbResult<()> {
             // Honour per-op fault flags so batched paths
             // (set_versioned_many, apply_committed_ops) also hit the
-            // injection when they call `self.history.set(...)` (log write).
+            // injection when they call `self.inner.history.set(...)` (log write).
             for op in ops {
                 match op {
                     KvOp::Set(k, v) => {

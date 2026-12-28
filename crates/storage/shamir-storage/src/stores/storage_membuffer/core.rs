@@ -325,6 +325,57 @@ impl MemBufferState {
         }
     }
 
+    /// Batch existence for `set_many`/`remove_many` and the lock-free
+    /// `Store::get_many_existence` override (#2726): dirty → validated cache
+    /// → dirty re-probe → one batched `inner.get_many_existence` (no fills).
+    pub(super) async fn existed_many(
+        &self,
+        inner: &dyn Store,
+        keys: &[RecordKey],
+    ) -> Vec<DbResult<bool>> {
+        let mut existed = Vec::with_capacity(keys.len());
+        let mut miss_idxs: Vec<usize> = Vec::new();
+        let mut miss_keys: Vec<RecordKey> = Vec::new();
+        for key in keys {
+            let s0 = self.revisions.stamp(key);
+            match self
+                .dirty
+                .get(key)
+                .map(|entry| entry.value().as_ref().clone())
+            {
+                Some(slot) => existed.push(Ok(matches!(slot, Slot::Live(_)))),
+                None => match self.validated_cache_get(key, s0).await {
+                    Some(slot) => existed.push(Ok(matches!(slot, Slot::Live(_)))),
+                    // Authoritative dirty re-probe after a validated cache
+                    // miss — mirrors `get_many`'s unlocked read order.
+                    None => match self.dirty_probe(key) {
+                        Some(slot) => existed.push(Ok(matches!(slot, Slot::Live(_)))),
+                        None => {
+                            miss_idxs.push(existed.len());
+                            miss_keys.push(key.clone());
+                            existed.push(Ok(false)); // placeholder, filled below
+                        }
+                    },
+                },
+            }
+        }
+        if miss_keys.is_empty() {
+            return existed;
+        }
+        for (idx, answer) in miss_idxs
+            .into_iter()
+            .zip(inner.get_many_existence(miss_keys).await)
+        {
+            let failed = answer.is_err();
+            existed[idx] = answer;
+            if failed {
+                existed.truncate(idx + 1);
+                break;
+            }
+        }
+        existed
+    }
+
     /// Authoritative dirty lookup — returns the slot if `key` is dirty.
     /// (RV-STORAGE-98f6650d: the read path always probes `dirty` directly;
     /// `dirty_count` is never correctness evidence.)

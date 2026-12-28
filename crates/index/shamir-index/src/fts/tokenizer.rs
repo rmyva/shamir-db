@@ -156,11 +156,23 @@ impl Tokenizer for UnicodeTokenizer {
     }
 }
 
+/// Fold a word to lower case, borrowing it when it is already lower case.
+///
+/// The fast path asks `char::to_lowercase` per character: a `char` that is not
+/// `is_uppercase()` can still change under folding (titlecase letters such as
+/// U+01C5 `ǅ` fold to `ǆ`), so only a fold-identity check is sound. When any
+/// character changes, `str::to_lowercase` runs on the whole word to keep its
+/// context-sensitive rules.
 fn lowercase_cow(word: &str) -> Cow<'_, str> {
-    if word.chars().all(|c| !c.is_uppercase()) {
-        Cow::Borrowed(word)
-    } else {
+    let changes = word.chars().any(|c| {
+        let mut lower = c.to_lowercase();
+        let first = lower.next().unwrap_or(c);
+        first != c || lower.next().is_some()
+    });
+    if changes {
         Cow::Owned(word.to_lowercase())
+    } else {
+        Cow::Borrowed(word)
     }
 }
 

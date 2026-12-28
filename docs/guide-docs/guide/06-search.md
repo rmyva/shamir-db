@@ -151,7 +151,12 @@ The FTS index uses the **Okapi BM25** algorithm for ranking:
 > inside a word instead of splitting the word there; n-gram indexes still split
 > a word at the mark, and the whitespace and `stemmed_*` tokenizers are
 > unchanged. `unicode` indexes created before this behaviour must be dropped
-> and created again — nothing marks an old index as such. The Turkish dotted
+> and created again — nothing marks an old index as such. Titlecase letters
+> (category Lt, e.g. `ǅ` U+01C5, which lower-cases to `ǆ` U+01C6) now fold
+> like any other letter in every word tokenizer; a `whitespace`, `unicode` or
+> `stemmed_*` index filled by an earlier build can keep titlecase spellings as
+> separate tokens — drop and create it again to fold the
+> old entries. The Turkish dotted
 > capital `İ` does not lower-case to what `istanbul`
 > matches, and the Greek final sigma is a different token than the mid-word
 > sigma in n-gram indexes. See `KNOWN_LIMITATIONS.md`, section 3 (Indexes).

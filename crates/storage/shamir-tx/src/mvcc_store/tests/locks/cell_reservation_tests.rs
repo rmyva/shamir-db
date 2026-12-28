@@ -25,8 +25,10 @@ fn cell_state(mvcc: &MvccStore, key: &[u8]) -> Option<(u64, u64)> {
     // `current_version` only exposes `version`; the reservation marker lives
     // on `RecordCell`, so probe the map directly (the live path never reads
     // the marker — asserting it is the whole point here). Other mvcc_store
-    // tests probe `mvcc.cells` the same way (see `version_tests.rs`).
-    mvcc.cells.read_sync(key, |_, c| (c.version, c.reserved_by))
+    // tests probe `mvcc.inner.cells` the same way (see `version_tests.rs`).
+    mvcc.inner
+        .cells
+        .read_sync(key, |_, c| (c.version, c.reserved_by))
 }
 
 #[tokio::test]
@@ -34,11 +36,11 @@ async fn rv_tx_acff61d3_prune_preserves_reserved_zero_version_cell() {
     let mvcc = make_mvcc();
     let key = Bytes::from_static(b"reserved-prune");
     assert!(mvcc.try_reserve(RecordKey::from(key.clone()), 0, 41));
-    let version = mvcc.gate.assign_next_version_guarded();
+    let version = mvcc.inner.gate.assign_next_version_guarded();
     let floor = version.version();
     version.commit();
-    mvcc.gate.mark_durable(floor);
-    assert!(mvcc.gate.min_alive() > 0);
+    mvcc.inner.gate.mark_durable(floor);
+    assert!(mvcc.inner.gate.min_alive() > 0);
     assert!(floor > 0);
     mvcc.prune_version_cache().await;
 

@@ -661,21 +661,22 @@ impl<'b, T: Clone + Send + Sync> Iterator for IterPoint<'_, 'b, T> {
         } else {
             self.slot_in_layer = 0;
             self.layer += 1;
-            // must reach a non empty layer if possible
+            // must reach a non empty layer if possible. Use the guard held since
+            // IterPoint::new: re-taking points_by_layer.read() here could deadlock behind
+            // a writer queued while this read guard is still held (parking_lot fairness).
             let entry_point_ref = self.point_indexation.entry_point.read();
-            let points_by_layer = self.point_indexation.points_by_layer.read();
             let entry_point_level = entry_point_ref.as_ref().unwrap().p_id.0;
             while (self.layer as u8) <= entry_point_level
-                && points_by_layer[self.layer as usize].is_empty()
+                && self.pi_guard[self.layer as usize].is_empty()
             {
                 self.layer += 1;
             }
             // now here either  (self.layer as u8) > self.point_indexation.max_level_observed
-            // or self.point_indexation.points_by_layer[self.layer as usize ].len() > 0
+            // or self.pi_guard[self.layer as usize ].len() > 0
             if (self.layer as u8) <= entry_point_level {
                 let slot = self.slot_in_layer as usize;
                 self.slot_in_layer += 1;
-                Some(points_by_layer[self.layer as usize][slot].clone())
+                Some(self.pi_guard[self.layer as usize][slot].clone())
             } else {
                 None
             }
@@ -1964,5 +1965,84 @@ mod shamir_lock_order_tests {
             rx.recv_timeout(DEADLINE)
                 .expect("reverse update deadlock: a read guard was held across a write lock");
         }
+    }
+
+    // Full iteration (`IterPoint`) must not re-take `points_by_layer.read()` on a layer
+    // transition while it already holds the read guard from `IterPoint::new`: a writer
+    // queued in between makes the second read park behind it and the iterator can never
+    // finish to release the first read (parking_lot writer fairness).
+    #[test]
+    fn iter_point_finishes_behind_queued_insert() {
+        let hnsw = Arc::new(Hnsw::<f32, dist::DistL2>::new(
+            16,
+            100,
+            16,
+            16,
+            dist::DistL2 {},
+        ));
+        for i in 0..4u32 {
+            hnsw.insert((&[i as f32, 0.0], i as usize));
+        }
+        // Non-empty graph: several points in layer 0 force at least one layer
+        // transition inside `IterPoint::next`. The iterator borrows the Hnsw, so it is
+        // created and drained inside a detached thread that owns a cloned Arc: it reads
+        // the first point (no transition yet), signals ready, waits for the drain signal
+        // so a queued writer is proven before the layer transition, then counts the rest.
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        // Go signal for the iterator thread: the outer thread fires it only after
+        // the queued writer is proven, so `drain_rx` below carries the final count
+        // alone.
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (drain_tx, drain_rx) = mpsc::channel::<usize>();
+        {
+            let hnsw = Arc::clone(&hnsw);
+            thread::spawn(move || {
+                let mut iter = hnsw.get_point_indexation().into_iter();
+                assert!(iter.next().is_some());
+                let _ = ready_tx.send(());
+                // Bounded wait: if the outer thread never signals, the worker fails at
+                // the deadline instead of hanging the binary.
+                go_rx
+                    .recv_timeout(DEADLINE)
+                    .expect("outer test thread did not signal the drain");
+                let nb_dumped = 1 + iter.count();
+                let _ = drain_tx.send(nb_dumped);
+            });
+        }
+        ready_rx
+            .recv_timeout(DEADLINE)
+            .expect("iterator thread did not become ready");
+
+        // Queue a writer on points_by_layer while the iterator holds its read guard.
+        let (tx, rx) = mpsc::channel();
+        {
+            let (hnsw, tx) = (Arc::clone(&hnsw), tx.clone());
+            thread::spawn(move || {
+                hnsw.insert((&[9.0f32, 0.0], 100));
+                let _ = tx.send(());
+            });
+        }
+        // A reader cannot get in behind a pending writer, so a failed `try_read` proves
+        // the insert has queued on points_by_layer (see parking_lot 0.13, same probe as
+        // reverse_update_never_holds_read_across_write).
+        let pbl = hnsw.get_point_indexation().points_by_layer.clone();
+        wait_until("the insert to queue a writer on points_by_layer", || {
+            pbl.try_read().is_none()
+        });
+        go_tx.send(()).unwrap();
+
+        // Draining the iterator requires layer transitions; with the nested re-read of
+        // the old code this deadlocked while the writer was queued. The queued insert
+        // cannot push while the snapshot guard is held, so the iterator yields exactly
+        // the 4 points present at creation.
+        assert_eq!(
+            drain_rx
+                .recv_timeout(DEADLINE)
+                .expect("full iteration deadlocked behind a queued writer"),
+            4
+        );
+        // The queued insert completes within the deadline (bounded wait, no sleep).
+        rx.recv_timeout(DEADLINE)
+            .expect("insert never completed: full iteration deadlocked behind a queued writer");
     }
 }

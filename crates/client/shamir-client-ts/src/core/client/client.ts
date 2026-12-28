@@ -172,7 +172,9 @@ export class ShamirClient {
   private readonly _kdfUpgradeRequired: boolean;
   /** Whether `close` ends the session: not once what a reconnect needs was taken. */
   private _endsOnClose = true;
-  private _keepalive: ReturnType<typeof setInterval> | undefined;
+  private _keepalive: ReturnType<typeof setTimeout> | undefined;
+  /** The quiet period in force (`null`/`0` = off); an unchanged value is a no-op. */
+  private _keepaliveQuietMs: number | null = null;
 
   /**
    * Optional hook called for decoded response/error frames that carry
@@ -837,22 +839,45 @@ export class ShamirClient {
    * (milliseconds), so that a session which only holds subscriptions is not
    * dropped as idle; `null` or `0` switches it off. On by default, at three
    * minutes. The timer never keeps a Node process running.
+   *
+   * Re-applying the period already in force does nothing: restarting the
+   * schedule would re-anchor the quiet clock and could push the next ping
+   * past the server's idle limit. The schedule is a chain of one-shot
+   * timeouts anchored on the monotonic time of the last frame that actually
+   * left the channel: traffic mid-period reschedules only the remainder, so
+   * the ping fires exactly one quiet period after the last real send — a
+   * request that was queued, dropped or failed to send is not activity.
    */
   setKeepalive(quietMs: number | null): void {
-    if (this._keepalive !== undefined) clearInterval(this._keepalive);
+    const next = quietMs !== null && quietMs > 0 ? quietMs : null;
+    if (next === this._keepaliveQuietMs) return;
+    this._keepaliveQuietMs = next;
+    if (this._keepalive !== undefined) clearTimeout(this._keepalive);
     this._keepalive = undefined;
-    if (quietMs === null || quietMs <= 0) return;
-    let seen = this.channel.requestsSent;
-    this._keepalive = setInterval(() => {
+    if (next === null) return;
+    const arm = (delay: number): void => {
+      this._keepalive = setTimeout(tick, delay);
+      (this._keepalive as { unref?: () => void }).unref?.();
+    };
+    const tick = (): void => {
+      // A stale callback of a schedule that was replaced or switched off.
+      if (this._keepaliveQuietMs !== next) return;
       if (this.channel.isClosed) {
-        this.setKeepalive(null);
+        this._keepaliveQuietMs = null;
         return;
       }
-      // A lost ping is not an error of anyone's call.
-      if (this.channel.requestsSent === seen) void this.channel.send({ op: 'ping' }).catch(() => undefined);
-      seen = this.channel.requestsSent;
-    }, quietMs);
-    (this._keepalive as { unref?: () => void }).unref?.();
+      const remaining = next - this.channel.msSinceLastSend();
+      if (remaining > 0) {
+        // Traffic mid-period: wait only the rest of the quiet period.
+        arm(remaining);
+        return;
+      }
+      // The ping is deferred only by real traffic; a lost ping is not an
+      // error of anyone's call.
+      void this.channel.send({ op: 'ping' }).catch(() => undefined);
+      arm(next);
+    };
+    arm(Math.max(0, next - this.channel.msSinceLastSend()));
   }
 
   /**

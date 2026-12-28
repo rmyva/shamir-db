@@ -5,6 +5,7 @@ use crate::error::{DbError, DbResult};
 use crate::types::{merge_overlay_stream, RecordKey, RecordStream, Store};
 use async_trait::async_trait;
 use bytes::Bytes;
+use shamir_collections::{TFxMap, TSet};
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -413,10 +414,22 @@ impl Store for MemBufferStore {
         }
         // Batch outcome flags are derived atomically against wrapper mutations.
         let mut flags = Vec::with_capacity(items.len());
+        // #2726: unique keys in FIRST INPUT order (drives probe/error order).
+        let mut unique: Vec<RecordKey> = items
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect::<TSet<_>>()
+            .into_iter()
+            .collect();
         let _mutation = self.state.mutation_lock.lock().await;
-        let mut unique: Vec<RecordKey> = items.iter().map(|(k, _)| k.clone()).collect();
-        unique.sort();
-        unique.dedup();
+        // #2726: one existence pass under `mutation_lock`, before the stripe
+        // epochs; first occurrence uses pre-batch existence, duplicates see
+        // dirty. Errors ride per item — `?` stops at the failing key and
+        // earlier mutations stay published.
+        let existed = self.state.existed_many(self.inner.as_ref(), &unique).await;
+        let mut first_existed: TFxMap<RecordKey, DbResult<bool>> =
+            unique.iter().cloned().zip(existed).collect();
+        let repeat_existed = true;
         unique.sort_by(|a, b| {
             self.state
                 .revisions
@@ -425,7 +438,8 @@ impl Store for MemBufferStore {
         });
         let guards: Vec<StripeGuard<'_>> = unique.iter().map(|k| self.guard_for(k)).collect();
         for (k, v) in items {
-            let existed = self.state.existed_hint(self.inner.as_ref(), &k).await?;
+            let existed = first_existed.remove(&k).transpose()?;
+            let existed = existed.unwrap_or(repeat_existed);
             // Task #539 — increment inline, only on a genuinely-new key.
             // A duplicate key within the same batch correctly increments at
             // most once.
@@ -449,10 +463,22 @@ impl Store for MemBufferStore {
             return Ok(Vec::new());
         }
         let mut flags = Vec::with_capacity(keys.len());
+        // #2726: unique keys in FIRST INPUT order — see `set_many` above.
+        let mut unique: Vec<RecordKey> = keys
+            .iter()
+            .cloned()
+            .collect::<TSet<_>>()
+            .into_iter()
+            .collect();
         let _mutation = self.state.mutation_lock.lock().await;
-        let mut unique: Vec<RecordKey> = keys.clone();
-        unique.sort();
-        unique.dedup();
+        // #2726: one batched existence pass under `mutation_lock`, BEFORE
+        // this batch's stripe epochs — see `set_many` above.
+        let existed = self.state.existed_many(self.inner.as_ref(), &unique).await;
+        let mut first_existed: TFxMap<RecordKey, DbResult<bool>> =
+            unique.iter().cloned().zip(existed).collect();
+        // Duplicates after the first occurrence: dirty holds `Tombstone`, so
+        // the old per-key hint read `false` — flag `false`.
+        let repeat_existed = false;
         unique.sort_by(|a, b| {
             self.state
                 .revisions
@@ -461,7 +487,8 @@ impl Store for MemBufferStore {
         });
         let guards: Vec<StripeGuard<'_>> = unique.iter().map(|k| self.guard_for(k)).collect();
         for k in keys {
-            let existed = self.state.existed_hint(self.inner.as_ref(), &k).await?;
+            let existed = first_existed.remove(&k).transpose()?;
+            let existed = existed.unwrap_or(repeat_existed);
             // Task #539 — increment inline, only on a genuinely-new key.
             if self
                 .state
@@ -549,5 +576,16 @@ impl Store for MemBufferStore {
             }
         }
         Ok(out)
+    }
+
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        // #2726: batched existence WITHOUT the mutation lock — `existed_many`
+        // re-probes dirty after each validated cache miss, so unlocked
+        // probes are authoritative. No fills: negative results are not
+        // cached on this path.
+        self.state.existed_many(self.inner.as_ref(), &keys).await
     }
 }

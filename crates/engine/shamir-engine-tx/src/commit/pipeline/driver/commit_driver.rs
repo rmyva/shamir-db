@@ -32,7 +32,7 @@ impl CommitDriver {
         Make: FnOnce(TxContext, RepoCore) -> F,
     {
         let handle = Handle::current();
-        let locked_keys = LockSnapshot::capture(&tx, repo);
+        let locked_keys = LockSnapshot::capture(&tx, repo.per_table_mvcc());
         let future = make(tx, repo.clone());
         Self {
             future: Some(Box::pin(future)),

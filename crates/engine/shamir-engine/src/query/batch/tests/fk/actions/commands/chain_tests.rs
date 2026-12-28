@@ -93,7 +93,7 @@ async fn a_ring_of_keys_is_followed_once() {
         on_update: FkAction::Cascade,
     };
     let ring = Tables::new(&["a", "b"], &[key("b", "a"), key("a", "b")]).await;
-    let field = intern_field_ids(&ring.resolver.db, "a", &["k"])[0];
+    let field = intern_field_ids(&ring.resolver.db, "a", &["k"]).await[0];
     for name in ["a", "b"] {
         // Past the checks: neither row can come first.
         let mut row = new_map();

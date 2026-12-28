@@ -29,6 +29,33 @@ impl EqIndex {
         Self { planned, kind }
     }
 
+    /// #2725: drop duplicate lookup sets, keeping the first-occurrence
+    /// order. Hash and unique probes are deduped by canonical key, so
+    /// distinct numeric forms of one value (`Int(7)` vs `F64(7.0)`) collapse
+    /// into one lookup; a sorted probe is deduped by the key ranges its scan
+    /// actually expands to (`sort_codec::comparison_ranges`). A set with no
+    /// key is kept (the lookup itself answers `None`).
+    pub(crate) fn dedup(self, mut sets: Vec<Vec<InnerValue>>) -> Vec<Vec<InnerValue>> {
+        match self.kind {
+            EqIndexKind::Hash | EqIndexKind::Unique => {
+                let mut seen = shamir_collections::TSet::<Vec<u8>>::default();
+                sets.retain(|values| {
+                    shamir_index::base_index::index_keys::canonical_from_values(values)
+                        .is_none_or(|key| seen.insert(key))
+                });
+            }
+            EqIndexKind::Sorted => {
+                let mut seen = shamir_collections::TSet::default();
+                sets.retain(|values| {
+                    values.first().and_then(sort_key).is_none_or(|key| {
+                        seen.insert(sort_codec::comparison_ranges(Some(&key), Some(&key)))
+                    })
+                });
+            }
+        }
+        sets
+    }
+
     pub fn name_interned(&self) -> u64 {
         self.planned.name_interned
     }
@@ -36,6 +63,12 @@ impl EqIndex {
     pub fn kind(&self) -> EqIndexKind {
         self.kind
     }
+}
+
+// Test oracle (#2725): physical index lookups issued on this thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl TableManager {
@@ -83,6 +116,8 @@ impl TableManager {
         index: EqIndex,
         values: &[InnerValue],
     ) -> DbResult<Option<Arc<[RecordId]>>> {
+        #[cfg(test)]
+        LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
         let manager = self.index_manager_ref();
         match index.kind {
             EqIndexKind::Hash => manager.lookup_planned(index.planned, values).await,

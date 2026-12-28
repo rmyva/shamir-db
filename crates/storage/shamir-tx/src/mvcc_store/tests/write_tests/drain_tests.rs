@@ -201,7 +201,7 @@ async fn drain_advances_durable_watermark() {
     .await
     .unwrap();
 
-    let visibility = mvcc.gate.last_committed();
+    let visibility = mvcc.inner.gate.last_committed();
     assert!(
         visibility > 0,
         "visibility watermark must be > 0 after write"
@@ -210,7 +210,7 @@ async fn drain_advances_durable_watermark() {
     // Drain should advance durable watermark to visibility.
     mvcc.drain_to_history().await.unwrap();
 
-    let durable = mvcc.gate.durable_watermark();
+    let durable = mvcc.inner.gate.durable_watermark();
     assert_eq!(
         durable, visibility,
         "durable watermark must equal visibility after drain"
@@ -219,7 +219,7 @@ async fn drain_advances_durable_watermark() {
 
 /// CRIT-3 (#437): `drain_to_history` on ONE table must NOT advance the
 /// (repo-shared) durable watermark past a DIFFERENT table's still-undrained
-/// version. `self.gate` is a single `Arc<RepoTxGate>` shared across every
+/// version. `self.inner.gate` is a single `Arc<RepoTxGate>` shared across every
 /// table in a repo (mirrors production: `per_table_mvcc` stores share one
 /// gate) — pre-fix, `drain_to_history` called `gate.mark_durable(visibility)`
 /// where `visibility` is the repo-GLOBAL last_committed, not this table's own
@@ -247,7 +247,7 @@ async fn drain_on_one_table_does_not_advance_watermark_past_another_undrained_ta
     // mark durable).
     //
     // Table A commits first (version 1) — visible, NOT durable.
-    let guard_a = table_a.gate.assign_next_version_guarded();
+    let guard_a = table_a.inner.gate.assign_next_version_guarded();
     let v_a = guard_a.version();
     table_a.apply_committed_visible(
         &[KvOp::Set(
@@ -261,7 +261,7 @@ async fn drain_on_one_table_does_not_advance_watermark_past_another_undrained_ta
     // Table B commits second (version 2) — visible, NOT durable. This is
     // the version drain_to_history on A must NOT mark durable, since A
     // never touched B's overlay.
-    let guard_b = table_b.gate.assign_next_version_guarded();
+    let guard_b = table_b.inner.gate.assign_next_version_guarded();
     let v_b = guard_b.version();
     table_b.apply_committed_visible(
         &[KvOp::Set(
@@ -404,7 +404,7 @@ async fn rv_tx_e5e0cc50_same_version_other_table_remains_undurable() {
 /// #1032: `drain_to_history` holds `drain_exclusive` for its ENTIRE
 /// duration, so a concurrent `write_committed_batch_to_history` (the
 /// background Drainer's periodic path) for the SAME table serializes with it
-/// rather than racing `self.history.transact(...)` against it (see
+/// rather than racing `self.inner.history.transact(...)` against it (see
 /// `batched_write_waits_for_drain_exclusive_instead_of_skipping` for the
 /// other direction).
 ///
@@ -536,7 +536,7 @@ async fn rv_tx_d54d3ee5_failed_drain_releases_drain_exclusive() {
 
     // Commit a visible-but-undurable overlay entry (the real tx-ack shape):
     // this gives the drain real work to do.
-    let guard = mvcc.gate.assign_next_version_guarded();
+    let guard = mvcc.inner.gate.assign_next_version_guarded();
     let v = guard.version();
     mvcc.apply_committed_visible(
         &[KvOp::Set(

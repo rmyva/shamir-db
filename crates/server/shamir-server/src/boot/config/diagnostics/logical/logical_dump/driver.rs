@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display};
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -57,19 +58,26 @@ pub(crate) trait ExportObserver: Send + Sync {
     fn on_export_progress(&self, event: ExportProgress);
 }
 
-/// Offline stderr reporter: unchanged behavior for the CLI.
+/// Offline stderr reporter: best-effort, never panics on a closed stderr.
 struct StderrObserver;
 
 impl ExportObserver for StderrObserver {
     fn on_export_progress(&self, event: ExportProgress) {
-        match event {
-            ExportProgress::ItemWritten { .. } => eprintln!("logical-export item frame written"),
-            ExportProgress::SectionFinished(section) => {
-                eprintln!("logical-export section {section:?} complete");
+        let _ = match event {
+            ExportProgress::ItemWritten { .. } => {
+                writeln!(std::io::stderr(), "logical-export item frame written")
             }
-            ExportProgress::Verifying => eprintln!("logical-export verifying artifact"),
-            ExportProgress::LeftOut(what) => eprintln!("logical-export {what}"),
-        }
+            ExportProgress::SectionFinished(section) => {
+                writeln!(
+                    std::io::stderr(),
+                    "logical-export section {section:?} complete"
+                )
+            }
+            ExportProgress::Verifying => {
+                writeln!(std::io::stderr(), "logical-export verifying artifact")
+            }
+            ExportProgress::LeftOut(what) => writeln!(std::io::stderr(), "logical-export {what}"),
+        };
     }
 }
 

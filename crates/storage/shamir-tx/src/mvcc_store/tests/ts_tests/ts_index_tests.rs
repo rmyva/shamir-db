@@ -145,6 +145,7 @@ async fn rv_tx_e59fb9ac_rebuild_failure_leaves_index_unready_for_retry() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(mvcc.ts_index_rebuild().await.is_err());
     assert!(!mvcc
+        .inner
         .ts_index_ready
         .load(std::sync::atomic::Ordering::Acquire));
     history
@@ -152,6 +153,7 @@ async fn rv_tx_e59fb9ac_rebuild_failure_leaves_index_unready_for_retry() {
         .store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(mvcc.version_at_or_before_ts(10).await.is_err());
     assert!(!mvcc
+        .inner
         .ts_index_ready
         .load(std::sync::atomic::Ordering::Acquire));
     assert_eq!(
@@ -159,6 +161,7 @@ async fn rv_tx_e59fb9ac_rebuild_failure_leaves_index_unready_for_retry() {
         Some(version)
     );
     assert!(mvcc
+        .inner
         .ts_index_ready
         .load(std::sync::atomic::Ordering::Acquire));
 }

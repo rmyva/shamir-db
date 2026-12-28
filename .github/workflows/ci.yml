@@ -231,6 +231,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s .github/diagnostics
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
@@ -348,6 +349,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s .github/diagnostics
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
       - name: Run fixture collector tests
         run: python3 -I -m unittest discover -s packaging/licenses -p test_collect.py
@@ -446,6 +448,24 @@ jobs:
             cp Cargo.lock "${manifest%Cargo.toml}Cargo.lock"
             CARGO_TARGET_DIR=target cargo check --manifest-path "$manifest" --target wasm32-unknown-unknown
           done
+      - name: isolated builder guest graph (cargo tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          minimal=$(cargo tree --locked -e normal --format '{p}|{f}' --prefix none --target wasm32-unknown-unknown -p shamir-query-builder --no-default-features)
+          defaults=$(cargo tree --locked -e normal --format '{p}|{f}' --prefix none --target wasm32-unknown-unknown -p shamir-query-builder)
+          if ! grep -q '^shamir-types ' <<< "$minimal" || ! grep -q '^shamir-types ' <<< "$defaults"; then
+            echo "shamir-types missing from builder graph" >&2
+            exit 1
+          fi
+          if grep -q 'zeroize' <<< "$minimal" || grep -Eq '^shamir-types .*\|crypto' <<< "$minimal"; then
+            echo "minimal guest builder graph pulled shamir-types crypto/zeroize" >&2
+            exit 1
+          fi
+          if ! grep -Eq '^shamir-types .*\|crypto' <<< "$defaults" || ! grep -q 'zeroize' <<< "$defaults"; then
+            echo "default builder graph lost shamir-types crypto/zeroize" >&2
+            exit 1
+          fi
       # The guest dictionary and the import seam exist with this feature only;
       # the lib test job builds the default features.
       - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b  # v2.89.0
@@ -1853,6 +1873,7 @@ jobs:
           python3 -I -m unittest discover -s scripts/ci/tests
           python3 -I -m unittest discover -s scripts/ci/tests/matrix
           python3 -I -m unittest discover -s .github/actions/docs/examples
+          python3 -I -m unittest discover -s .github/diagnostics
           python3 -I -m unittest discover -s scripts/bench -p 'test_bench_ab.py'
           python3 -I scripts/ci/matrix/test_matrix.py --check --metadata cargo-metadata.json
           # Every Rust test runs in some job, also when only its file changed.

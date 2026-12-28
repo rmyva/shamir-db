@@ -85,6 +85,34 @@ jobs:
         if: matrix.archive == 'zip'
         shell: bash
         run: sha256sum 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip' > 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.zip.sha256'
+      # The other targets are started by the live client lanes and the Docker smoke.
+      - name: Start the packaged server (macOS)
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          run="$RUNNER_TEMP/archive-smoke"
+          mkdir -p "$run/unpacked"
+          tar -C "$run/unpacked" -xzf 'shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.tar.gz'
+          cat > "$run/server.ktav" <<KTAV
+          data_dir: $run/data
+          kdf_defaults: { memory_kb: 19456, time: 2, parallelism: 1, argon2_version: 19 }
+          listeners: [{ kind: tcp, addr: 127.0.0.1:7331, profile: tls_exporter }]
+          tls: { cert_path: $run/data/cert.pem, key_path: $run/data/key.pem }
+          observability: { addr: 127.0.0.1:9090 }
+          KTAV
+          "$run/unpacked/shamir-server" --config "$run/server.ktav" > "$run/server.log" 2>&1 &
+          server=$!
+          trap 'cat "$run/server.log"; kill -9 "$server" 2>/dev/null || true' ERR
+          ok=0
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9090/healthz >/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          test "$ok" = 1
+          # `/healthz` answers during the start: the stop must be kept until its end.
+          kill -TERM "$server"
+          wait "$server"
       - name: Upload archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

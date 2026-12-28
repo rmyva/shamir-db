@@ -97,7 +97,8 @@ impl ShamirAdminExecutor {
                 entries: snapshot
                     .entries
                     .into_iter()
-                    .map(|(key, name)| (key.id(), name.as_str().to_owned()))
+                    // #2694: move the owned spelling instead of copying it.
+                    .map(|(key, name)| (key.id(), name.0))
                     .collect(),
             }),
         )))?

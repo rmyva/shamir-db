@@ -114,7 +114,7 @@ async fn gc_evicts_stale_version_cache_entries() {
     assert!(v_fresh > v_old_a && v_fresh > v_old_b);
 
     // Cache currently holds all three.
-    assert_eq!(mvcc.cells.len(), 3);
+    assert_eq!(mvcc.inner.cells.len(), 3);
 
     // Advance min_alive to sit strictly above the old keys but at/below
     // the fresh key. With the snapshot still open at version 0, min_alive
@@ -148,7 +148,7 @@ async fn gc_evicts_stale_version_cache_entries() {
         v_fresh,
         "fresh key (cv >= min_alive) must NOT be evicted"
     );
-    assert_eq!(mvcc.cells.len(), 1, "cache should have shrunk to 1");
+    assert_eq!(mvcc.inner.cells.len(), 1, "cache should have shrunk to 1");
 
     // Current values remain readable from the log after eviction. With the
     // cache entries gone, get_at uses the direct-read path (cur_v=0 ≤ snap).
@@ -404,7 +404,7 @@ async fn commit_rows(mvcc: &MvccStore, rows: &[(&'static str, Option<&'static st
             None => KvOp::Remove(RecordKey::from(Bytes::from(*key))),
         })
         .collect();
-    let guard = mvcc.gate.assign_next_version_guarded();
+    let guard = mvcc.inner.gate.assign_next_version_guarded();
     let version = guard.version();
     mvcc.apply_committed_ops(ops, version).await.unwrap();
     guard.commit();
@@ -426,7 +426,7 @@ async fn a_sweep_leaves_the_current_version_of_updated_and_deleted_rows() {
     commit_rows(&mvcc, &[("a", Some("a2"))]).await;
     let last = commit_rows(&mvcc, &[("a", Some("a3")), ("b", None)]).await;
     for version in 1..=last {
-        mvcc.gate.mark_durable(version);
+        mvcc.inner.gate.mark_durable(version);
     }
     assert_eq!(count_history_entries(&mvcc).await, 5);
 
@@ -439,7 +439,10 @@ async fn a_sweep_leaves_the_current_version_of_updated_and_deleted_rows() {
     let current = mvcc.get_current_bytes(b"a").await.unwrap();
     assert_eq!(current, Some(Bytes::from("a3")));
     assert_eq!(mvcc.get_current_bytes(b"b").await.unwrap(), None);
-    assert!(mvcc.superseded.is_empty(), "nothing is left to look at");
+    assert!(
+        mvcc.inner.superseded.is_empty(),
+        "nothing is left to look at"
+    );
 }
 
 #[tokio::test]
@@ -447,14 +450,14 @@ async fn a_sweep_waits_until_the_new_version_is_durable() {
     let mvcc = make_mvcc();
     mvcc.set_test_now(1);
     let first = commit_rows(&mvcc, &[("a", Some("a1"))]).await;
-    mvcc.gate.mark_durable(first);
+    mvcc.inner.gate.mark_durable(first);
     let second = commit_rows(&mvcc, &[("a", Some("a2"))]).await;
 
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
     assert_eq!(count_history_entries(&mvcc).await, 2);
 
-    mvcc.gate.mark_durable(second);
+    mvcc.inner.gate.mark_durable(second);
     mvcc.set_test_now(80_000);
     sweep(&mvcc).await;
     assert_eq!(count_history_entries(&mvcc).await, 1);
@@ -465,10 +468,10 @@ async fn a_sweep_keeps_what_a_snapshot_reads_until_it_closes() {
     let mvcc = make_mvcc();
     mvcc.set_test_now(1);
     let first = commit_rows(&mvcc, &[("a", Some("a1"))]).await;
-    let snapshot = mvcc.gate.open_snapshot().await;
+    let snapshot = mvcc.inner.gate.open_snapshot().await;
     let second = commit_rows(&mvcc, &[("a", None)]).await;
-    mvcc.gate.mark_durable(first);
-    mvcc.gate.mark_durable(second);
+    mvcc.inner.gate.mark_durable(first);
+    mvcc.inner.gate.mark_durable(second);
 
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
@@ -498,7 +501,7 @@ async fn a_sweep_obeys_the_count_and_the_age_of_the_retention() {
         for value in ["1", "2", "3", "4"] {
             // Two rows share each commit, and with it the commit time.
             let version = commit_rows(mvcc, &[("a", Some(value)), ("b", Some(value))]).await;
-            mvcc.gate.mark_durable(version);
+            mvcc.inner.gate.mark_durable(version);
         }
         mvcc.set_test_now(40_000);
         sweep(mvcc).await;
@@ -524,7 +527,7 @@ async fn a_table_that_keeps_its_history_is_not_swept() {
     mvcc.set_test_now(1);
     for value in ["1", "2", "3"] {
         let version = commit_rows(&mvcc, &[("a", Some(value))]).await;
-        mvcc.gate.mark_durable(version);
+        mvcc.inner.gate.mark_durable(version);
     }
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
@@ -538,7 +541,7 @@ async fn a_cell_stays_until_its_version_is_in_history() {
     let mvcc = make_mvcc();
     let mut ops = Vec::new();
     for (key, value) in [("k", "old"), ("k", "new"), ("other", "x")] {
-        let guard = mvcc.gate.assign_next_version_guarded();
+        let guard = mvcc.inner.gate.assign_next_version_guarded();
         let version = guard.version();
         let op = vec![KvOp::Set(Bytes::from(key).into(), Bytes::from(value))];
         mvcc.apply_committed_visible(&op, version);
@@ -571,7 +574,7 @@ async fn six_rows(mvcc: &MvccStore) {
         ("f", Some("f1")),
     ];
     let version = commit_rows(mvcc, &rows).await;
-    mvcc.gate.mark_durable(version);
+    mvcc.inner.gate.mark_durable(version);
 }
 
 async fn read_to_end(
@@ -593,7 +596,7 @@ async fn a_sweep_keeps_what_a_running_scan_reads() {
     assert_eq!(scan.next().await.unwrap().unwrap().len(), 2);
 
     let update = commit_rows(&mvcc, &[("f", Some("f2"))]).await;
-    mvcc.gate.mark_durable(update);
+    mvcc.inner.gate.mark_durable(update);
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
 
@@ -612,12 +615,12 @@ async fn a_sweep_keeps_what_a_scan_as_of_an_older_version_reads() {
     let mvcc = make_mvcc();
     mvcc.set_test_now(1);
     six_rows(&mvcc).await;
-    let first = mvcc.gate.last_committed();
+    let first = mvcc.inner.gate.last_committed();
     let mut scan = mvcc.snapshot_stream(2, first);
     assert_eq!(scan.next().await.unwrap().unwrap().len(), 2);
 
     let update = commit_rows(&mvcc, &[("f", Some("f2"))]).await;
-    mvcc.gate.mark_durable(update);
+    mvcc.inner.gate.mark_durable(update);
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
 
@@ -632,14 +635,17 @@ async fn a_scan_dropped_half_way_releases_its_floor() {
     six_rows(&mvcc).await;
     let mut scan = mvcc.current_stream(2);
     scan.next().await.unwrap().unwrap();
-    let floor = mvcc.gate.last_committed();
+    let floor = mvcc.inner.gate.last_committed();
     let update = commit_rows(&mvcc, &[("f", Some("f2"))]).await;
-    mvcc.gate.mark_durable(update);
-    assert_eq!(mvcc.gate.min_alive(), floor);
-    assert!(mvcc.gate.active_snapshots_empty(), "not a transaction");
+    mvcc.inner.gate.mark_durable(update);
+    assert_eq!(mvcc.inner.gate.min_alive(), floor);
+    assert!(
+        mvcc.inner.gate.active_snapshots_empty(),
+        "not a transaction"
+    );
 
     drop(scan);
-    assert_eq!(mvcc.gate.min_alive(), update);
+    assert_eq!(mvcc.inner.gate.min_alive(), update);
     mvcc.set_test_now(40_000);
     sweep(&mvcc).await;
     assert_eq!(count_history_entries(&mvcc).await, 6);
@@ -651,7 +657,7 @@ async fn set(mvcc: &MvccStore, key: &'static str, value: &'static str) {
         .set_versioned(RecordKey::from(Bytes::from(key)), Bytes::from(value))
         .await
         .unwrap();
-    mvcc.gate.publish_committed_max(version);
+    mvcc.inner.gate.publish_committed_max(version);
 }
 
 #[tokio::test]
@@ -669,5 +675,5 @@ async fn writes_during_a_scan_keep_what_it_reads_and_stay_targeted() {
 
     let rest = read_to_end(&mut scan).await;
     assert_eq!(rest.last(), Some(&(Bytes::from("f"), Bytes::from("old"))));
-    assert!(!mvcc.vacuum_needs_scan.load(Ordering::Acquire));
+    assert!(!mvcc.inner.vacuum_needs_scan.load(Ordering::Acquire));
 }

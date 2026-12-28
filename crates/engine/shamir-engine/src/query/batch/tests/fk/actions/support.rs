@@ -71,9 +71,13 @@ impl BatchResolver for FkTestResolver {
 /// used by the FK fixtures (child field + referenced parent field) live in
 /// the same per-repo interner, so interning through any table of the repo is
 /// sufficient.
-pub(super) fn intern_field_ids(db: &DbInstance, table_name: &str, names: &[&str]) -> Vec<FieldId> {
-    let table = futures::executor::block_on(db.get_table("default", table_name)).unwrap();
-    let interner = futures::executor::block_on(table.interner().get()).unwrap();
+pub(super) async fn intern_field_ids(
+    db: &DbInstance,
+    table_name: &str,
+    names: &[&str],
+) -> Vec<FieldId> {
+    let table = db.get_table("default", table_name).await.unwrap();
+    let interner = table.interner().get().await.unwrap();
     let ids = names
         .iter()
         .map(|name| {
@@ -83,13 +87,13 @@ pub(super) fn intern_field_ids(db: &DbInstance, table_name: &str, names: &[&str]
             FieldId::new(id).expect("nonzero field id")
         })
         .collect();
-    futures::executor::block_on(table.interner().persist()).unwrap();
+    table.interner().persist().await.unwrap();
     ids
 }
 
 /// Bind a SchemaValidator with a single FK field to a child table.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn bind_fk_validator(
+pub(super) async fn bind_fk_validator(
     db: &DbInstance,
     registry: &Arc<ValidatorRegistry>,
     table_name: &str,
@@ -100,7 +104,7 @@ pub(super) fn bind_fk_validator(
     on_delete: FkAction,
     nullable: bool,
 ) {
-    let ids = intern_field_ids(db, table_name, &[field, ref_field]);
+    let ids = intern_field_ids(db, table_name, &[field, ref_field]).await;
     let schema = SchemaValidator::new(vec![FieldRule {
         path: IdPath::new(vec![ids[0]]).expect("nonempty field path"),
         ty: TypeTag::Int,
@@ -124,9 +128,9 @@ pub(super) fn bind_fk_validator(
         priority: 1000,
     };
 
-    let mut table = futures::executor::block_on(db.get_table("default", table_name)).unwrap();
+    let mut table = db.get_table("default", table_name).await.unwrap();
     table.set_validator_registry(Arc::clone(registry));
-    futures::executor::block_on(table.add_validator_binding(binding)).unwrap();
+    table.add_validator_binding(binding).await.unwrap();
 }
 
 /// Touch `fields` into the repo interner (idempotent) and build a
@@ -343,7 +347,8 @@ pub(super) async fn build_cascade_index_scenario(with_index: bool) -> FkTestReso
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

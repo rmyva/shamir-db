@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_collections::THasher;
-use shamir_connect::common::push_envelope::PushEnvelope;
+use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use tokio::sync::{mpsc, oneshot};
 
-use super::PushSender;
+use super::{PushSender, SubEnd};
 use crate::client::transport::ClosedState;
 #[cfg(test)]
 use crate::client::transport::HookPoint;
@@ -46,7 +46,7 @@ enum RouteState {
     /// Registered route and its single-shot termination channel.
     Live {
         sender: PushSender,
-        terminal: oneshot::Sender<CloseCause>,
+        terminal: oneshot::Sender<SubEnd>,
     },
     /// The handle was dropped: late pushes are discarded, outside the budget.
     /// The field is the ring slot of the id's mark in `marks`, so a later
@@ -172,12 +172,64 @@ impl SubscriptionRegistry {
         }
     }
 
+    /// Route one push to a live route. Returns eviction info when the route
+    /// was ended here by a `Closed` frame: the route is retired regardless of
+    /// queue room (with room the frame flows through the channel; when full
+    /// it is preserved on the terminal channel — the app sees it after the
+    /// buffered events), the sender is dropped so the stream ends after the
+    /// drain instead of waiting for ever, and the shared reader never waits
+    /// for room.
+    fn send_live(
+        &self,
+        id: u64,
+        state: &mut RouteState,
+        env: PushEnvelope,
+    ) -> Option<(usize, u64)> {
+        let RouteState::Live { sender, terminal } = state else {
+            return None;
+        };
+        if env.push != PushKind::Closed {
+            self.send(sender, env);
+            return None;
+        }
+        let preserved = match sender.try_send(env) {
+            // The frame flows through the channel; retiring the route drops
+            // the registry's strong sender, so the stream ends right behind
+            // the delivered frame (`next()` → `None`).
+            Ok(()) => None,
+            // Consumer dropped: the handle is gone, nothing to preserve.
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+            // The queue could not take the terminal frame. The frame is
+            // final: no further pushes of this subscription follow it, so
+            // instead of dropping it (the app would wait for ever on a
+            // drained queue) it is preserved on the terminal channel. This
+            // local overflow is independent of the server-side
+            // `slow_consumer` push.
+            Err(mpsc::error::TrySendError::Full(env)) => Some(env),
+        };
+        let (dummy, _) = oneshot::channel();
+        let terminal = std::mem::replace(terminal, dummy);
+        if let Some(env) = preserved {
+            let _ = terminal.send(SubEnd::ServerClosed(env));
+        }
+        // Claim the mark slot while the entry guard is still held (same
+        // protocol as `remove_owned` without a cause).
+        let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
+        let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
+        Some((slot, evicted))
+    }
+
     /// Route one push: to the live sender, or into the early buffer when the
     /// subscription has not registered yet.
     pub(crate) fn route(&self, env: PushEnvelope) {
         if self.route_precheck() {
             let id = env.sub;
-            self.route_apply(env);
+            let evicted = self.route_apply(env);
+            if let Some((slot, displaced)) = evicted {
+                // The entry guard must be released before the ring eviction
+                // touches the map again (same ordering as `remove_owned`).
+                self.evict_displaced(slot, displaced);
+            }
             self.route_cleanup(id);
         }
     }
@@ -186,13 +238,18 @@ impl SubscriptionRegistry {
         !self.closed.is_closed()
     }
 
-    fn route_apply(&self, env: PushEnvelope) {
+    fn route_apply(&self, env: PushEnvelope) -> Option<(usize, u64)> {
         let id = env.sub;
         let bytes = data_len(&env);
+        let mut evicted = None;
         match self.map.entry_sync(id) {
-            scc::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
-                RouteState::Live { sender, .. } => self.send(sender, env),
-                RouteState::Early(items) => {
+            scc::hash_map::Entry::Occupied(mut entry) => {
+                if matches!(entry.get(), RouteState::Live { .. }) {
+                    if let Some((slot, displaced)) = self.send_live(id, entry.get_mut(), env) {
+                        *entry.get_mut() = RouteState::Closed(slot);
+                        evicted = Some((slot, displaced));
+                    }
+                } else if let RouteState::Early(items) = entry.get_mut() {
                     if items.len() >= EARLY_BUFFER_CAP {
                         tracing::debug!(
                             "reader_task: early buffer full for sub {id}; push dropped"
@@ -205,8 +262,7 @@ impl SubscriptionRegistry {
                         );
                     }
                 }
-                RouteState::Closed(_) => {}
-            },
+            }
             scc::hash_map::Entry::Vacant(entry) => {
                 if self.reserve(bytes) {
                     entry.insert_entry(RouteState::Early(VecDeque::from([env])));
@@ -217,6 +273,7 @@ impl SubscriptionRegistry {
                 }
             }
         }
+        evicted
     }
 
     /// After a close, a buffer created or extended after the drain passed
@@ -240,7 +297,7 @@ impl SubscriptionRegistry {
         &self,
         id: u64,
         sender: PushSender,
-        terminal: oneshot::Sender<CloseCause>,
+        terminal: oneshot::Sender<SubEnd>,
     ) -> Result<(), CloseCause> {
         let terminal = self.register_precheck(terminal)?;
         self.register_insert(id, &sender, terminal);
@@ -249,18 +306,18 @@ impl SubscriptionRegistry {
 
     fn register_precheck(
         &self,
-        terminal: oneshot::Sender<CloseCause>,
-    ) -> Result<oneshot::Sender<CloseCause>, CloseCause> {
+        terminal: oneshot::Sender<SubEnd>,
+    ) -> Result<oneshot::Sender<SubEnd>, CloseCause> {
         match self.closed.cause() {
             Some(cause) => {
-                let _ = terminal.send(cause.clone());
+                let _ = terminal.send(SubEnd::Connection(cause.clone()));
                 Err(cause)
             }
             None => Ok(terminal),
         }
     }
 
-    fn register_insert(&self, id: u64, sender: &PushSender, terminal: oneshot::Sender<CloseCause>) {
+    fn register_insert(&self, id: u64, sender: &PushSender, terminal: oneshot::Sender<SubEnd>) {
         match self.map.entry_sync(id) {
             scc::hash_map::Entry::Vacant(entry) => {
                 entry.insert_entry(RouteState::Live {
@@ -269,18 +326,33 @@ impl SubscriptionRegistry {
                 });
             }
             scc::hash_map::Entry::Occupied(mut entry) => {
+                let mut evicted = None;
                 let live = RouteState::Live {
                     sender: sender.clone(),
                     terminal,
                 };
                 // The flush runs under the entry guard: a concurrent `route`
                 // for this id waits for the guard, so buffered pushes always
-                // precede later live pushes.
+                // precede later live pushes. A buffered `closed` frame (one
+                // that arrived before registration) retires the route here
+                // exactly like `send_live` does for a live route; the frames
+                // buffered behind it are discarded.
                 if let RouteState::Early(buffered) = std::mem::replace(entry.get_mut(), live) {
                     self.release(&buffered);
                     for env in buffered {
-                        self.send(sender, env);
+                        if let Some((slot, displaced)) = self.send_live(id, entry.get_mut(), env) {
+                            *entry.get_mut() = RouteState::Closed(slot);
+                            evicted = Some((slot, displaced));
+                            break;
+                        }
                     }
+                }
+                drop(entry);
+                if let Some((slot, displaced)) = evicted {
+                    // The entry guard must be released before the ring
+                    // eviction touches the map again (same ordering as
+                    // `route` and `remove_owned`).
+                    self.evict_displaced(slot, displaced);
                 }
             }
         }
@@ -314,7 +386,7 @@ impl SubscriptionRegistry {
         match cause {
             Some(cause) => {
                 if let (_, RouteState::Live { terminal, .. }) = entry.remove_entry() {
-                    let _ = terminal.send(cause);
+                    let _ = terminal.send(SubEnd::Connection(cause));
                 }
             }
             None => {
@@ -346,7 +418,8 @@ impl SubscriptionRegistry {
                     // leave a throwaway channel behind — the entry is
                     // removed anyway.
                     let (dummy, _) = oneshot::channel();
-                    let _ = std::mem::replace(terminal, dummy).send(cause.clone());
+                    let _ =
+                        std::mem::replace(terminal, dummy).send(SubEnd::Connection(cause.clone()));
                 }
                 RouteState::Early(items) => self.release(items),
                 RouteState::Closed(_) => {}
@@ -367,9 +440,12 @@ impl SubscriptionRegistry {
             if let Some(hook) = after_precheck {
                 hook.fire().await;
             }
-            self.route_apply(env);
+            let evicted = self.route_apply(env);
             if let Some(hook) = after_apply {
                 hook.fire().await;
+            }
+            if let Some((slot, displaced)) = evicted {
+                self.evict_displaced(slot, displaced);
             }
             self.route_cleanup(id);
         }
@@ -380,7 +456,7 @@ impl SubscriptionRegistry {
         &self,
         id: u64,
         sender: PushSender,
-        terminal: oneshot::Sender<CloseCause>,
+        terminal: oneshot::Sender<SubEnd>,
         before_insert: Option<&HookPoint>,
         after_insert: Option<&HookPoint>,
     ) -> Result<(), CloseCause> {

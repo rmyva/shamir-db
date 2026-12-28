@@ -70,8 +70,8 @@ compare it with `compare_values`, whose `Big`↔`Str` arm compares numerically
 when the string operand parses as an integer. Sorted indexes encode it with the
 unsigned sort tag, after every signed integer.
 
-ORDER BY (`apply_order_by_qv`) has a `Big` sort-key variant with
-`Int`/`F64`/`Dec` cross-type arms (f64-fallback, mirroring `compare_values`).
+ORDER BY (`apply_order_by_qv`) has a `Big` sort-key variant; its `Int`, `F64`
+and `Dec` cross-type comparisons are exact, as in `compare_values`.
 A row that still holds the integer as a string sorts and compares as a string
 against another string.
 

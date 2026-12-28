@@ -18,6 +18,12 @@ use shamir_types::types::common::TMap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
+mod targets;
+
+use targets::{
+    prepare_order_targets, resolve_qv_order_keys, resolve_qv_order_keys_moving, PreparedTarget,
+};
+
 pub const PREALLOC_CAP: usize = 1024;
 
 // ============================================================================
@@ -222,13 +228,16 @@ fn qv_sort_permutation(
 ) -> Option<Vec<usize>> {
     let items = sort_items(records.len(), order_by, slot_keys, ids.is_some())?;
 
+    // Path spellings are prepared once for the whole sort, not per row.
+    let prepared = prepare_order_targets(items, interner, overlay, slot_keys);
+
     // Phase 1: pre-resolve canonical sort keys per record.
     let keys: Vec<QvPreResolvedKeys> = records
         .iter()
         .enumerate()
         .map(|(at, r)| {
             let row = stored.and_then(|stored| stored.get(at));
-            resolve_qv_order_keys(r, items, interner, overlay, slot_keys, row)
+            resolve_qv_order_keys(r, &prepared, row)
         })
         .collect();
 
@@ -311,13 +320,13 @@ pub async fn apply_order_by_qv_yielding(
             records, order_by, interner, overlay, slot_keys, stored, row_ids,
         )
     } else if let Some(items) = sort_items(records.len(), order_by, slot_keys, row_ids.is_some()) {
+        // Prepared once for the whole sort, not per row.
+        let prepared = prepare_order_targets(items, interner, overlay, slot_keys);
         let mut keys: Vec<QvPreResolvedKeys> = Vec::with_capacity(records.len());
         for chunk in records.chunks(YIELD_ROWS) {
             for record in chunk {
                 let row = stored.and_then(|stored| stored.get(keys.len()));
-                keys.push(resolve_qv_order_keys(
-                    record, items, interner, overlay, slot_keys, row,
-                ));
+                keys.push(resolve_qv_order_keys(record, &prepared, row));
             }
             tokio::task::yield_now().await;
         }
@@ -486,11 +495,9 @@ impl<'ob> Ord for HeapItem<'ob> {
 pub struct TopKHeap<'ob> {
     heap: BinaryHeap<HeapItem<'ob>>,
     items: &'ob [OrderByItem],
-    interner: &'ob Interner,
-    /// Overlay-only field-id spellings for source targets (see
-    /// [`apply_order_by_qv_with_overlay`]).
-    overlay: Option<&'ob shamir_collections::TFxMap<u64, String>>,
-    slot_keys: &'ob TMap<u64, String>,
+    /// Per-item path spellings, prepared once for the heap's lifetime
+    /// instead of per pushed row.
+    prepared: Vec<PreparedTarget<'ob>>,
     k: usize,
     skip: usize,
     take: usize,
@@ -535,9 +542,12 @@ impl<'ob> TopKHeap<'ob> {
         Self {
             heap: BinaryHeap::with_capacity(k.min(PREALLOC_CAP)),
             items: deciding_items(&order_by.items),
-            interner,
-            overlay,
-            slot_keys,
+            prepared: prepare_order_targets(
+                deciding_items(&order_by.items),
+                interner,
+                overlay,
+                slot_keys,
+            ),
             k,
             skip,
             take,
@@ -563,16 +573,9 @@ impl<'ob> TopKHeap<'ob> {
         &mut self,
         value: QueryValue,
         id: Option<RecordId>,
-        stored: Option<StoredKeys>,
+        mut stored: Option<StoredKeys>,
     ) -> Option<QueryValue> {
-        let keys = resolve_qv_order_keys(
-            &value,
-            self.items,
-            self.interner,
-            self.overlay,
-            self.slot_keys,
-            stored.as_ref(),
-        );
+        let keys = resolve_qv_order_keys_moving(&value, &self.prepared, stored.as_mut());
         let idx = self.next_idx;
         self.next_idx += 1;
         if self.heap.len() < self.k {
@@ -749,97 +752,6 @@ impl QvSortKey {
 }
 
 type QvPreResolvedKeys = SmallVec<[QvSortKey; 4]>;
-
-/// Get a field from a `QueryValue::Map` by path spellings.
-fn get_query_value_field<'a>(
-    value: &'a QueryValue,
-    spellings: &[String],
-) -> Option<&'a QueryValue> {
-    let mut current = value;
-    for part in spellings {
-        match current {
-            QueryValue::Map(m) => {
-                current = m.get(part.as_str())?;
-            }
-            _ => return None,
-        }
-    }
-    Some(current)
-}
-
-/// Resolve one ORDER BY target against a projected row. Source targets walk
-/// the row by the registered spellings of their field ids (presentation
-/// lookup); a visible output slot resolves through the derived-label map;
-/// the record-identity target is not sortable and resolves to absent.
-fn resolve_order_target<'a>(
-    record: &'a QueryValue,
-    target: &FieldTarget,
-    interner: &Interner,
-    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
-    slot_keys: &TMap<u64, String>,
-) -> Option<&'a QueryValue> {
-    match target {
-        FieldTarget::Source(path) => {
-            let spellings = id_path_spellings(interner, overlay, path)?;
-            get_query_value_field(record, &spellings)
-        }
-        FieldTarget::Output(slot) => {
-            let label = slot_keys.get(&slot.0)?;
-            match record {
-                QueryValue::Map(map) => map.get(label.as_str()),
-                _ => None,
-            }
-        }
-        FieldTarget::RecordIdentity => None,
-    }
-}
-
-/// Presentation spellings of a path (registered interner lookups only).
-/// Overlay-only field ids (`>= OVERLAY_ID_BASE`) resolve through the
-/// transaction overlay snapshot, never through the base interner.
-fn id_path_spellings(
-    interner: &Interner,
-    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
-    path: &IdPath,
-) -> Option<Vec<String>> {
-    path.segments()
-        .iter()
-        .map(|&id| {
-            if id.get() >= shamir_tx::OVERLAY_ID_BASE {
-                overlay.and_then(|o| o.get(&id.get()).cloned())
-            } else {
-                interner
-                    .get_str(&shamir_types::core::interner::InternerKey::new(id.get()))
-                    .map(|spelling| spelling.to_string())
-            }
-        })
-        .collect()
-}
-
-/// Pre-resolve all ORDER BY field values from a single QueryValue record.
-fn resolve_qv_order_keys(
-    record: &QueryValue,
-    items: &[OrderByItem],
-    interner: &Interner,
-    overlay: Option<&shamir_collections::TFxMap<u64, String>>,
-    slot_keys: &TMap<u64, String>,
-    stored: Option<&StoredKeys>,
-) -> QvPreResolvedKeys {
-    items
-        .iter()
-        .enumerate()
-        .map(|(at, item)| {
-            if let Some(Some(key)) = stored.map(|keys| keys.0.get(at).and_then(Option::as_ref)) {
-                return key.clone();
-            }
-            let field = resolve_order_target(record, &item.field, interner, overlay, slot_keys);
-            match field {
-                Some(v) => QvSortKey::from_query_value(v),
-                None => QvSortKey::Null,
-            }
-        })
-        .collect()
-}
 
 /// Compare two pre-resolved QvSortKey vectors.
 fn compare_qv_preresolved(

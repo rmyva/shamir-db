@@ -12,6 +12,10 @@
 mod api;
 mod handshake;
 mod session;
+pub(crate) use session::deadline_from_now;
+
+#[cfg(test)]
+pub(crate) use session::{long_batch_walks, reset_long_batch_walks};
 pub(crate) mod transport;
 
 pub mod cursor_stream;

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use shamir_client::{NameScopes, NamedBuildError};
 use shamir_query_builder::dict::FieldResolver;
 use shamir_query_builder::query::{PendingSelectItem, Query};
@@ -74,14 +74,45 @@ enum Function {
     Max(FieldPath),
 }
 
-/// `{"count": "*"}` or `{"sum": "price", "as": "total"}`.
+/// Absent stays `None`; an explicit `null` is refused instead of silently
+/// dropped.
+fn present<'de, T, D>(de: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    match Option::<T>::deserialize(de)? {
+        Some(value) => Ok(Some(value)),
+        None => Err(serde::de::Error::custom(
+            "null is not an aggregate argument",
+        )),
+    }
+}
+
+/// A raw `count` argument: the string form keeps `"*"` count-all (checked
+/// before the dotted path is normalized), a segment list keeps `*` a literal
+/// field name.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CountArg {
+    Dotted(String),
+    Segments(FieldPath),
+}
+
+/// `{"count": "*"}`, `{"count": ["price.net"]}` or `{"sum": "price", "as":
+/// "total"}`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AggregateSpec {
-    count: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    count: Option<CountArg>,
+    #[serde(default, deserialize_with = "present")]
     sum: Option<FieldPath>,
+    #[serde(default, deserialize_with = "present")]
     avg: Option<FieldPath>,
+    #[serde(default, deserialize_with = "present")]
     min: Option<FieldPath>,
+    #[serde(default, deserialize_with = "present")]
     max: Option<FieldPath>,
     #[serde(rename = "as")]
     label: Option<String>,
@@ -92,10 +123,11 @@ impl TryFrom<AggregateSpec> for Aggregate {
 
     fn try_from(spec: AggregateSpec) -> Result<Self, String> {
         let count = match spec.count {
-            Some(text) if text == "*" => Some(Function::CountAll),
-            Some(text) => Some(Function::Count(FieldPath(super::filter::field_path(
-                &text,
-            )?))),
+            Some(CountArg::Dotted(text)) if text == "*" => Some(Function::CountAll),
+            Some(CountArg::Dotted(text)) => Some(Function::Count(FieldPath(
+                super::filter::field_path(&text)?,
+            ))),
+            Some(CountArg::Segments(path)) => Some(Function::Count(path)),
             None => None,
         };
         let mut named = [

@@ -351,6 +351,15 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   earlier build keeps its split entries until it is dropped and created again.
   Tokens are compared as written, without Unicode normalisation: composed and
   decomposed forms of the same word are different tokens.
+- **Titlecase letters did not fold in word tokenizers.** A letter such as
+  `ǅ` (U+01C5, category Lt) is not `is_uppercase()` but lower-cases to `ǆ`
+  (U+01C6); earlier builds left a word holding only such letters unchanged,
+  so a document written as `ǅungla` was not found by the query `ǆungla`.
+  Word tokenizers now fold through `char::to_lowercase` per character.
+  Nothing marks an affected index as such: a `whitespace`, `unicode` or
+  `stemmed_*` index filled by an earlier build keeps the old titlecase
+  tokens until it is dropped and created again. N-gram indexes were
+  unaffected.
 - **A vector index with SQ8 compression skips online compaction: deleted and
   replaced nodes are invisible to search but keep occupying graph memory.**
   A restart does not reclaim those nodes if it restores a valid snapshot; an

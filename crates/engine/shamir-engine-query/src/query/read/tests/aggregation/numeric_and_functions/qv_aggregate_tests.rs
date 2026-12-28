@@ -602,8 +602,7 @@ fn order_by_mixed_int_and_big_sorts_numerically() {
 
 /// FG-6: DESC direction + Big/Big exact comparison (not just cross-type
 /// against Int) — two Big values that are close in magnitude but not equal
-/// must still sort correctly (BigInt: Ord is exact, unlike the f64 fallback
-/// used for cross-type comparisons).
+/// must still sort correctly (BigInt: Ord is exact, like the cross-type arms).
 #[test]
 fn order_by_big_vs_big_desc_exact() {
     use num_bigint::BigInt;
@@ -626,4 +625,28 @@ fn order_by_big_vs_big_desc_exact() {
 
     assert_eq!(qvs[0]["v"], QueryValue::Big(bigger));
     assert_eq!(qvs[1]["v"], QueryValue::Big(huge));
+}
+
+/// The neighbours across the `i64` boundary stay distinct: an `f64` comparison
+/// would call them equal and keep the input order.
+#[test]
+fn order_by_int_and_neighbouring_big_is_exact() {
+    use num_bigint::BigInt;
+
+    let big = QueryValue::Big(BigInt::from(i64::MAX as u64 + 1));
+    let mut qvs = vec![
+        qv_map(&[("v", big.clone())]),
+        qv_map(&[("v", QueryValue::Int(i64::MAX))]),
+    ];
+
+    let interner = Interner::default();
+    apply_order_by_qv(
+        &mut qvs,
+        &order_asc(&interner, "v"),
+        &interner,
+        &empty_slot_keys(),
+    );
+
+    assert_eq!(qvs[0]["v"], QueryValue::Int(i64::MAX));
+    assert_eq!(qvs[1]["v"], big);
 }

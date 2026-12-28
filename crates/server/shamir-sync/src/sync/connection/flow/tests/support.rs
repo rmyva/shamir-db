@@ -541,7 +541,7 @@ impl FixtureCores {
     /// Spawn [`handle_connection`] over the server half of `framer`.
     pub(crate) fn spawn(
         ctx: Arc<ConnectionContext>,
-        framer: PeerFramer,
+        framer: impl Framer + 'static,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(handle_connection(
             ctx,

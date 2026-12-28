@@ -43,7 +43,8 @@ async fn on_update_restrict_rejects_when_child_references_old() {
         "id",
         FkAction::Restrict,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -140,7 +141,8 @@ async fn on_update_restrict_passes_when_no_child_references_old() {
         "id",
         FkAction::Restrict,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -212,7 +214,8 @@ async fn on_update_cascade_rekeys_child_fk() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -308,7 +311,8 @@ async fn on_update_cascade_rekeys_multiple_children_and_rows() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -437,7 +441,8 @@ async fn on_update_set_null_nulls_child_fk() {
         "id",
         FkAction::SetNull,
         true, // nullable
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -525,7 +530,8 @@ async fn on_update_set_null_on_non_nullable_errors() {
         "id",
         FkAction::SetNull,
         false, // NOT nullable
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -618,7 +624,8 @@ async fn on_update_noop_when_set_does_not_touch_ref_field() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -713,7 +720,8 @@ async fn on_update_no_action_no_fanout() {
         "id",
         FkAction::NoAction,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -808,7 +816,8 @@ async fn on_update_cascade_skips_when_old_equals_new() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

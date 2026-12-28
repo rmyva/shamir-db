@@ -52,7 +52,8 @@ async fn on_update_cascade_two_child_tables_same_ref_field() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     // sessions.user_id → users.id ON UPDATE CASCADE
     bind_fk_validator(
         &db,
@@ -65,7 +66,8 @@ async fn on_update_cascade_two_child_tables_same_ref_field() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -180,7 +182,8 @@ async fn on_update_cascade_two_fk_fields_same_ref_field() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     // messages.receiver_id → users.id ON UPDATE CASCADE
     bind_fk_validator(
         &db,
@@ -193,7 +196,8 @@ async fn on_update_cascade_two_fk_fields_same_ref_field() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -298,7 +302,8 @@ async fn on_update_restrict_fires_even_when_sharing_ref_field_with_cascade() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     bind_fk_validator(
         &db,
         &registry,
@@ -310,7 +315,8 @@ async fn on_update_restrict_fires_even_when_sharing_ref_field_with_cascade() {
         "id",
         FkAction::Restrict,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -414,7 +420,8 @@ async fn on_update_cascade_single_fk_non_regression() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -535,7 +542,8 @@ async fn on_update_cascade_int_parent_f64_child_coercion() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

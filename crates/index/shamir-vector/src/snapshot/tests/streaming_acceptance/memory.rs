@@ -1,4 +1,4 @@
-use super::allocation_counter::LargestWindow;
+use super::allocation_counter::{measured_bytes, LargestWindow};
 use crate::adapter::VectorAdapter;
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig, ShamirDist};
 use crate::snapshot::codec::{chunk_key, decode_chunk_record, manifest_key, sidecar_key};
@@ -198,5 +198,37 @@ async fn load_largest_allocation_is_bounded_and_old_read_exceeds_it() {
     assert!(
         largest <= bound,
         "largest successful allocation {largest} exceeds {bound}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn staged_scoring_avoids_unnecessary_matrix_copies() {
+    let dim = 384;
+    let adapter = HnswAdapter::new(dim as u32, VectorMetric::L2, HnswConfig::default());
+    let staged = vec![(RecordId([0; 16]), vec![1.0_f32; dim]); 256];
+    let query = vec![1.0_f32; dim];
+    // Full staged matrix size: 256 rows x 384 dims x 4 bytes.
+    let matrix = staged.len() * dim * std::mem::size_of::<f32>();
+    let half_matrix = matrix / 2;
+
+    // Invalid (empty) query must error.
+    let (invalid, bytes) = measured_bytes(adapter.score_staged_candidates(&[], 0, &staged)).await;
+    assert!(invalid.is_err());
+    assert!(bytes < half_matrix, "invalid query allocated {bytes}");
+
+    // Valid query with k == 0 returns an empty result.
+    let (k0, bytes) = measured_bytes(adapter.score_staged_candidates(&query, 0, &staged)).await;
+    assert!(k0.unwrap().is_empty());
+    assert!(bytes < half_matrix, "zero k allocated {bytes}");
+
+    // Owned fast path returns the top-1 scored candidate without copying the
+    // whole matrix.
+    let (scored, allocated) =
+        measured_bytes(adapter.score_staged_candidates_owned(&query, 1, staged)).await;
+    let scored = scored.unwrap();
+    assert_eq!(scored.len(), 1);
+    assert!(
+        allocated < half_matrix,
+        "owned staged scoring allocated {allocated}, expected < {half_matrix} (half of {matrix})"
     );
 }

@@ -412,10 +412,10 @@ async fn write_frame_into_round_trip_reuses_buffer() {
 //   cargo +nightly miri test -p shamir-transport-tcp read_frame_into_miri
 //
 // They vet the buffer-fill path in `read_frame_into`:
-//   • happy path  — fully-initialized bytes reach the caller.
+//   • happy path  — the caller sees exactly the payload.
 //   • error path  — truncated payload → `UnexpectedEof` → buf left empty.
 
-/// Happy-path: bytes read into the zero-filled buffer are initialized.
+/// Happy-path: the buffer holds exactly the payload.
 #[test]
 fn read_frame_into_miri_roundtrip_no_io_driver() {
     // Current-thread runtime WITHOUT .enable_io() — mio Selector never created.
@@ -432,7 +432,6 @@ fn read_frame_into_miri_roundtrip_no_io_driver() {
         let mut buf = Vec::new();
         read_frame_into(&mut cursor, 1024, &mut buf).await.unwrap();
 
-        // Proves every byte in the set_len region was overwritten.
         assert_eq!(&buf[..], payload);
     });
 }
@@ -444,7 +443,7 @@ fn read_frame_into_miri_partial_read_clears_buf() {
         .build()
         .unwrap();
     rt.block_on(async {
-        // Claim 32 bytes but only supply 4 — `read_exact` will hit EOF.
+        // Claim 32 bytes but supply 4: the read hits EOF.
         let mut framed: Vec<u8> = Vec::new();
         framed.extend_from_slice(&32u32.to_be_bytes());
         framed.extend_from_slice(&[0xffu8; 4]); // only 4 bytes instead of 32

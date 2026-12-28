@@ -89,7 +89,7 @@ impl MvccStore {
         cancel: Option<&CancelHandle>,
     ) -> Result<(), LockError> {
         // The lease is acquired under the registry entry lock before any await.
-        let lease = LockLease::acquire(&self.locks, key, true)
+        let lease = LockLease::acquire(&self.inner.locks, key, true)
             .expect("inserting a lock always returns a lease");
         let lock = &lease.lock;
 
@@ -250,7 +250,7 @@ impl MvccStore {
     /// recomputes the mode, wakes waiters, and retires unused entries.
     pub async fn release_locks(&self, tx_version: u64, keys: &[RecordKey]) {
         for key in keys {
-            let Some(lease) = LockLease::acquire(&self.locks, key.clone(), false) else {
+            let Some(lease) = LockLease::acquire(&self.inner.locks, key.clone(), false) else {
                 continue;
             };
             let lock = &lease.lock;
@@ -264,6 +264,25 @@ impl MvccStore {
                 lock.notify.notify_waiters();
             }
         }
+    }
+
+    /// Test seam (cancellation regressions): hold ONE key's lock-state mutex
+    /// (the same registry lease `release_locks` takes) while `done` runs, so
+    /// a test can suspend `release_locks` at a deterministic point and drop
+    /// the future that owns the release mid-await.
+    #[doc(hidden)]
+    pub async fn test_hold_key_state_while(
+        &self,
+        key: RecordKey,
+        done: impl std::future::Future<Output = ()>,
+    ) {
+        let Some(lease) = LockLease::acquire(&self.inner.locks, key, false) else {
+            done.await;
+            return;
+        };
+        let state = lease.lock.state.lock().await;
+        done.await;
+        drop(state);
     }
 }
 
@@ -322,7 +341,7 @@ impl MvccStore {
     pub(crate) fn swap_vacuum_anchor(&self, key: &[u8], new_anchor: u64) -> Option<u64> {
         // Inline-cheap for the 16-byte `RecordId` shape; builds the cell map's
         // `RecordKey` entry key without the prior `Bytes` heap copy.
-        match self.cells.entry_sync(RecordKey::from_slice(key)) {
+        match self.inner.cells.entry_sync(RecordKey::from_slice(key)) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 let cell = e.get_mut();
                 let prev = cell.vacuum_anchor;
@@ -384,7 +403,7 @@ impl MvccStore {
     /// explicit serialization point that makes "exactly one committer wins" hold
     /// for non-unique tables under true parallelism.
     pub fn try_reserve(&self, key: RecordKey, snapshot_version: u64, txn_id: u64) -> bool {
-        match self.cells.entry_sync(key) {
+        match self.inner.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 let cell = e.get_mut();
                 if cell.version <= snapshot_version && cell.reserved_by == 0 {
@@ -437,7 +456,7 @@ impl MvccStore {
         snapshot_version: u64,
     ) -> bool {
         let row = key.clone();
-        let (uncounted, has_older) = match self.cells.entry_sync(key) {
+        let (uncounted, has_older) = match self.inner.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 let cell = e.get_mut();
                 cell.reserved_by = 0;
@@ -479,7 +498,7 @@ impl MvccStore {
     /// already `0`). This makes the RAII guard's `Drop` safe to fire after a
     /// successful `finalize_reservation`.
     pub(crate) fn release_reservation(&self, key: RecordKey, txn_id: u64) {
-        if let scc::hash_map::Entry::Occupied(mut e) = self.cells.entry_sync(key) {
+        if let scc::hash_map::Entry::Occupied(mut e) = self.inner.cells.entry_sync(key) {
             let cell = e.get_mut();
             if cell.reserved_by == txn_id {
                 cell.reserved_by = 0;
@@ -501,6 +520,6 @@ impl MvccStore {
     /// populate `locks`).
     #[allow(clippy::disallowed_methods)] // O(N) ack: telemetry/test accessor, off hot path
     pub fn locks_len(&self) -> usize {
-        self.locks.len()
+        self.inner.locks.len()
     }
 }

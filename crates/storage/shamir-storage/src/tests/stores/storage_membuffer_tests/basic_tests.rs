@@ -59,18 +59,11 @@ async fn read_after_write_returns_buffered_value() {
 
 #[tokio::test]
 async fn eviction_with_dirty_eventually_flushes_evictee() {
-    // moka's eviction is eventually consistent — the eviction
-    // listener fires from the maintenance task. We wait for
-    // the flusher / pending tasks to propagate.
-    //
-    // max_bytes=80 (~ one 21-byte slot fits but two don't —
-    // each Slot::Live(b"first"/b"second") weighs
-    // 16 key + 5/6 value = 21/22).
     let cfg = MemBufferConfig {
         max_bytes: 30,
         max_entries: 1_000_000,
         ttl_ms: None,
-        flush_interval_ms: 25,
+        flush_interval_ms: 600_000,
         flush_batch_size: 1,
     };
     let inner_repo = InMemoryRepo::new();
@@ -83,22 +76,26 @@ async fn eviction_with_dirty_eventually_flushes_evictee() {
         .await
         .unwrap();
 
-    // Wait for the eviction listener + flusher.
-    let mut got1 = None;
-    for _ in 0..50 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        if let Ok(v) = inner_store.get(k1.clone()).await {
-            got1 = Some(v);
-            break;
-        }
-    }
-    let got1 = got1.expect("evicted dirty entry must eventually reach inner");
-    assert_eq!(got1.as_ref(), b"first");
-
-    // After explicit flush k2 also lands.
     buffered.flush().await.unwrap();
-    let got2 = inner_store.get(k2).await.unwrap();
-    assert_eq!(got2.as_ref(), b"second");
+    assert_eq!(
+        inner_store.get(k1.clone()).await.unwrap().as_ref(),
+        b"first"
+    );
+    assert_eq!(
+        inner_store.get(k2.clone()).await.unwrap().as_ref(),
+        b"second"
+    );
+
+    let v1 = buffered.get(k1.clone()).await.unwrap();
+    let v2 = buffered.get(k2.clone()).await.unwrap();
+    buffered.run_pending_cache_tasks().await;
+    let resident = buffered.cache_bytes();
+    assert!(
+        resident > 0 && resident <= 30,
+        "byte cap not enforced on the resident cache: cache_bytes={resident}"
+    );
+    assert_eq!(buffered.get(k1).await.unwrap(), v1);
+    assert_eq!(buffered.get(k2).await.unwrap(), v2);
 }
 
 #[tokio::test]
@@ -164,10 +161,6 @@ async fn background_flusher_eventually_drains() {
 
 #[tokio::test]
 async fn bytes_eviction_caps_resident_size() {
-    // max_bytes=256, each value ~64 bytes. After inserts, the
-    // moka cache should hold at most a couple entries (cap
-    // enforced via weigher). Records still reachable via the
-    // dirty-flush + inner path.
     let cfg = MemBufferConfig {
         max_bytes: 256,
         max_entries: 1_000_000,
@@ -190,58 +183,85 @@ async fn bytes_eviction_caps_resident_size() {
         keys.push(key);
     }
 
-    // Force any pending maintenance.
-    buffered.run_pending_cache_tasks().await;
-
-    // All ten records visible end-to-end. Eviction listener +
-    // flusher push evictees to inner; cache holds the rest.
-    // Wait for propagation.
-    let mut found = 0;
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        found = 0;
-        for k in &keys {
-            if buffered.get(k.clone()).await.is_ok() {
-                found += 1;
-            }
-        }
-        if found == keys.len() {
-            break;
-        }
+    // #2703 (rust-intel D1): dirty entries never enter the cache, so mere
+    // reachability cannot distinguish a working byte cap from no cap at
+    // all. Flush first, then WARM the cache with reads: ten entries of
+    // key + 48-byte value weigh far above the 256 cap and far below the
+    // default budget. After maintenance the resident weight must be
+    // non-zero and within the cap.
+    buffered.flush().await.unwrap();
+    assert!(
+        buffered.is_dirty_empty(),
+        "dirty must be drained before reads"
+    );
+    let value = Bytes::from_static(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    for k in &keys {
+        assert_eq!(buffered.get(k.clone()).await.unwrap(), value);
     }
-    assert_eq!(found, 10, "all written records must be reachable");
+    buffered.run_pending_cache_tasks().await;
+    let resident = buffered.cache_bytes();
+    assert!(
+        resident > 0 && resident <= 256,
+        "byte cap not enforced: cache_bytes={resident}"
+    );
+    for k in &keys {
+        assert_eq!(buffered.get(k.clone()).await.unwrap(), value);
+    }
 }
 
 #[tokio::test]
 async fn ttl_eviction_drops_old_entries() {
-    let cfg = MemBufferConfig {
+    // #2704 (rust-intel D1): the flusher test above already covers dirty
+    // propagation; this test must observe TTL eviction OF THE CACHE, not a
+    // background write. Two stores, same writes and reads: the no-TTL
+    // control proves the fills populate the cache; the TTL=0 store must
+    // end empty after maintenance. moka treats a TTL of zero as immediate
+    // expiry, so no sleeps are needed.
+    let mut cfg = MemBufferConfig {
         max_bytes: 64 * 1024,
         max_entries: 100,
-        ttl_ms: Some(80),
-        flush_interval_ms: 30,
+        ttl_ms: None,
+        flush_interval_ms: 60_000,
         flush_batch_size: 16,
     };
-    let inner_repo = InMemoryRepo::new();
-    let inner_store = inner_repo.store_get("t").await.unwrap();
-    let buffered = Arc::new(MemBufferStore::new(inner_store.clone(), cfg));
+    let repo_a = InMemoryRepo::new();
+    let no_ttl = Arc::new(MemBufferStore::new(
+        repo_a.store_get("t").await.unwrap(),
+        cfg.clone(),
+    ));
+    let k1 = no_ttl.insert(Bytes::from_static(b"a")).await.unwrap();
+    let k2 = no_ttl.insert(Bytes::from_static(b"b")).await.unwrap();
+    no_ttl.flush().await.unwrap();
+    let _ = no_ttl.get(k1.clone()).await.unwrap();
+    let _ = no_ttl.get(k2.clone()).await.unwrap();
+    no_ttl.run_pending_cache_tasks().await;
+    assert!(
+        no_ttl.cache_bytes() > 0,
+        "control: clean fills must populate the no-TTL cache"
+    );
+    assert_eq!(no_ttl.get(k1).await.unwrap(), Bytes::from_static(b"a"));
 
-    let _k1 = buffered.insert(Bytes::from_static(b"a")).await.unwrap();
-    let _k2 = buffered.insert(Bytes::from_static(b"b")).await.unwrap();
-    // Until the flusher or the TTL eviction has written both down.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while std::time::Instant::now() < deadline
-        && (inner_store.get(_k1.clone()).await.is_err()
-            || inner_store.get(_k2.clone()).await.is_err())
-    {
-        buffered.run_pending_cache_tasks().await;
-        tokio::task::yield_now().await;
-    }
-
-    // Records still readable from inner (eviction listener flushed them).
-    let v1 = inner_store.get(_k1).await.unwrap();
-    let v2 = inner_store.get(_k2).await.unwrap();
-    assert_eq!(v1.as_ref(), b"a");
-    assert_eq!(v2.as_ref(), b"b");
+    // Same traffic into a TTL=0 cache: every entry is expired by the next
+    // maintenance pass, while the records stay readable from the backing.
+    cfg.ttl_ms = Some(0);
+    let repo_b = InMemoryRepo::new();
+    let ttl = Arc::new(MemBufferStore::new(
+        repo_b.store_get("t").await.unwrap(),
+        cfg,
+    ));
+    let k1 = ttl.insert(Bytes::from_static(b"a")).await.unwrap();
+    let k2 = ttl.insert(Bytes::from_static(b"b")).await.unwrap();
+    ttl.flush().await.unwrap();
+    let _ = ttl.get(k1.clone()).await.unwrap();
+    let _ = ttl.get(k2.clone()).await.unwrap();
+    ttl.run_pending_cache_tasks().await;
+    assert_eq!(
+        ttl.cache_bytes(),
+        0,
+        "TTL eviction must drop cached entries"
+    );
+    assert_eq!(ttl.get(k1).await.unwrap(), Bytes::from_static(b"a"));
+    assert_eq!(ttl.get(k2).await.unwrap(), Bytes::from_static(b"b"));
 }
 
 #[tokio::test]
@@ -257,16 +277,32 @@ async fn apply_config_shrinks_max_bytes_and_triggers_eviction() {
     let inner_store = inner_repo.store_get("t").await.unwrap();
     let buffered = Arc::new(MemBufferStore::new(inner_store, cfg));
 
+    let value = Bytes::from_static(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let mut keys = Vec::new();
     for _ in 0..16u8 {
-        let _ = buffered
-            .insert(Bytes::from_static(
-                b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            ))
-            .await
-            .unwrap();
+        keys.push(buffered.insert(value.clone()).await.unwrap());
     }
     // Flush so dirty is empty; subsequent reads come from cache or inner.
     buffered.flush().await.unwrap();
+    assert!(
+        buffered.is_dirty_empty(),
+        "dirty must be drained before reads"
+    );
+
+    // #2703 (rust-intel D1): warm the OLD cache with reads before the swap,
+    // so the shrink actually has resident weight to evict (16 entries of
+    // 16-byte key + 48-byte value = 1024 weight). Without the warm-up the
+    // post-swap assertion is satisfied by an empty cache even if the
+    // resize is a no-op.
+    for k in &keys {
+        assert_eq!(buffered.get(k.clone()).await.unwrap(), value);
+    }
+    buffered.run_pending_cache_tasks().await;
+    let before = buffered.cache_bytes();
+    assert!(
+        before > 128,
+        "resident weight must exceed the new cap: {before}"
+    );
 
     let smaller = MemBufferConfig {
         max_bytes: 128,
@@ -277,19 +313,17 @@ async fn apply_config_shrinks_max_bytes_and_triggers_eviction() {
     };
     buffered.apply_config(&smaller).await.unwrap();
 
-    // After config swap the new cache is empty (rebuilt).
-    // Insert ONE more entry; the new cache should hold at most
-    // its capacity. The 16 prior entries reside in inner only.
-    let _ = buffered
-        .insert(Bytes::from_static(b"trigger"))
-        .await
-        .unwrap();
-    // run_pending_tasks fires any synchronous eviction.
+    // Re-read the same set into the rebuilt cache and require a NON-ZERO
+    // weight within the new cap: zero would satisfy a no-op resize, so it
+    // must fail.
+    for k in &keys {
+        assert_eq!(buffered.get(k.clone()).await.unwrap(), value);
+    }
     buffered.run_pending_cache_tasks().await;
+    let after = buffered.cache_bytes();
     assert!(
-        buffered.cache_bytes() <= 200,
-        "new cap not honoured: cache_bytes={}",
-        buffered.cache_bytes()
+        after > 0 && after <= 128,
+        "new cap not honoured after resize: cache_bytes={after}"
     );
 }
 

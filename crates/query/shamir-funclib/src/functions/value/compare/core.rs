@@ -90,6 +90,15 @@ fn type_rank(v: &QueryValue) -> u8 {
 fn compare_numeric(a: &QueryValue, b: &QueryValue) -> Ordering {
     match (a, b) {
         (QueryValue::Int(x), QueryValue::Int(y)) => x.cmp(y),
+        // Homogeneous F64 pair: compare directly instead of building two
+        // exact BigInt fractions. NaN stays equal and last, signed zeros
+        // stay equal — identical to the `ExactNumber` path.
+        (QueryValue::F64(x), QueryValue::F64(y)) => match (x.is_nan(), y.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        },
         (QueryValue::Dec(x), QueryValue::Dec(y)) => x.cmp(y),
         (QueryValue::Big(x), QueryValue::Big(y)) => x.cmp(y),
         _ => ExactNumber::from_value(a).compare(&ExactNumber::from_value(b)),

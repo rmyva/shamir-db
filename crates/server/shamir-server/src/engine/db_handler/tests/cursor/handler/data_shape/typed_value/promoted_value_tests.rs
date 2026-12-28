@@ -387,14 +387,13 @@ async fn bin_order_by_value_now_forces_offset_mode_no_silent_drop() {
 
     drain_seqs(&handler, &session, cursor_id, 2, &mut seqs).await;
 
-    seqs.sort_unstable();
+    // Pages keep the byte order of `score`: 10, 20, 30, 40, 50.
     assert_eq!(
         seqs,
-        vec![0, 1, 2, 3, 4],
-        "every row must appear exactly once via offset-mode pagination -- before W-2's fix \
-         every row past page 1 was silently dropped with a clean has_more: false, the exact \
-         CR-D2 failure shape; the gate-level exclusion (F-18) preserves that no-loss guarantee \
-         by a different mechanism"
+        vec![2, 4, 1, 3, 0],
+        "every row must appear exactly once, in ORDER BY order, via offset-mode pagination -- \
+         before W-2's fix every row past page 1 was silently dropped with a clean has_more: \
+         false, the exact CR-D2 failure shape"
     );
 }
 

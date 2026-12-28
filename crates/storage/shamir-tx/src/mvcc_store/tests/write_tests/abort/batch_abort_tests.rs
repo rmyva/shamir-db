@@ -26,7 +26,7 @@ use crate::mvcc_store::tests::gc::test_stores::make_failing_history_mvcc;
 ///
 /// FAILS ON HEAD if the batch error path never settles the guards as
 /// Aborted — e.g. `mem::forget`-ing the guard vector or committing them in
-/// `set_versioned_many_inner`'s `if let Err(e) = self.history.transact(...)`
+/// `set_versioned_many_inner`'s `if let Err(e) = self.inner.history.transact(...)`
 /// arm: the contiguous watermark wedges below the failed versions, so the
 /// `last_committed() >= failed_max` and `next == failed_max + 1`
 /// assertions fail (the follow-up write hangs in strict_ack instead).

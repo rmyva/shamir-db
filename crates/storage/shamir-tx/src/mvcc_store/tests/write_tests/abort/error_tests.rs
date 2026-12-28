@@ -380,7 +380,7 @@ async fn rv_tx_2cb455a7_failed_write_keeps_prior_version_visible() {
         .is_err());
     history.fail_set.store(false, Ordering::Relaxed);
 
-    let floor = mvcc.gate.last_committed();
+    let floor = mvcc.inner.gate.last_committed();
     assert_eq!(
         mvcc.get_current(k.clone()).await.unwrap().as_deref(),
         Some(&b"v5"[..])
@@ -435,7 +435,7 @@ async fn rv_tx_2cb455a7_two_failed_writes_keep_prior_version_visible() {
         Some(&b"v5"[..])
     );
     assert_eq!(
-        mvcc.get_at(b"k", mvcc.gate.last_committed())
+        mvcc.get_at(b"k", mvcc.inner.gate.last_committed())
             .await
             .unwrap()
             .as_deref(),
@@ -573,7 +573,7 @@ async fn rv_tx_2cb455a7_failed_writer_does_not_mask_concurrent_commit() {
         Some(&b"w2"[..])
     );
     assert_eq!(
-        mvcc.get_at(b"k", mvcc.gate.last_committed())
+        mvcc.get_at(b"k", mvcc.inner.gate.last_committed())
             .await
             .unwrap()
             .as_deref(),
@@ -665,13 +665,13 @@ async fn rv_tx_2cb455a7_failed_cleanup_requires_reopen_and_refuses_writes() {
         .is_err());
 
     assert!(
-        mvcc.gate.requires_reopen(),
+        mvcc.inner.gate.requires_reopen(),
         "cleanup failure must set requires_reopen"
     );
     assert!(
-        mvcc.gate.last_committed() < 6,
+        mvcc.inner.gate.last_committed() < 6,
         "floor must stall below the unsettled v6, got {}",
-        mvcc.gate.last_committed()
+        mvcc.inner.gate.last_committed()
     );
     match mvcc
         .set_versioned(k.clone(), Bytes::from_static(b"v7"))
@@ -768,7 +768,7 @@ async fn rv_tx_d54d3ee5_late_op_failure_rolls_back_and_keeps_prior_value() {
         "prior value must stay visible after a late-op failure"
     );
     assert_eq!(
-        mvcc.get_at(b"k", mvcc.gate.last_committed())
+        mvcc.get_at(b"k", mvcc.inner.gate.last_committed())
             .await
             .unwrap()
             .as_deref(),
@@ -798,12 +798,12 @@ async fn rv_tx_d54d3ee5_late_op_failure_rolls_back_and_keeps_prior_value() {
 /// never silently collapsed to `None`.
 ///
 /// Overlay-hit short-circuit confirmed in code: both vectored paths probe
-/// `self.overlay.get(key, cur_v)` first (version_entry.rs Phase 1 /
+/// `self.inner.overlay.get(key, cur_v)` first (version_entry.rs Phase 1 /
 /// mvcc_history.rs Phase 1) and only call `history.get_many` on an overlay
 /// miss, so the sweep below is what forces the faulting read.
 ///
 /// FAILS ON HEAD if the vectored read paths swallow history errors — e.g.
-/// replacing the `?` on `self.history.get_many(miss_keys).await?`
+/// replacing the `?` on `self.inner.history.get_many(miss_keys).await?`
 /// (version_entry.rs Phase 2 / mvcc_history.rs Phase 2) with an
 /// `unwrap_or_default()`-style collapse to `None`: both `is_err`
 /// assertions fail.
@@ -818,7 +818,7 @@ async fn rv_tx_d54d3ee5_vectored_reads_propagate_history_get_faults() {
         .unwrap();
     // The inline write marked its version durable — sweep the overlay so
     // the value lives ONLY in history (the read must go to history).
-    mvcc.gc_overlay_to(mvcc.gate.durable_watermark());
+    mvcc.gc_overlay_to(mvcc.inner.gate.durable_watermark());
     assert_eq!(
         mvcc.overlay_len(),
         0,
@@ -834,9 +834,12 @@ async fn rv_tx_d54d3ee5_vectored_reads_propagate_history_get_faults() {
         "get_current_many must propagate the history get fault"
     );
     assert!(
-        mvcc.get_at_many(&[Bytes::from_static(b"k")], mvcc.gate.last_committed())
-            .await
-            .is_err(),
+        mvcc.get_at_many(
+            &[Bytes::from_static(b"k")],
+            mvcc.inner.gate.last_committed()
+        )
+        .await
+        .is_err(),
         "get_at_many must propagate the history get fault"
     );
     history.fail_get.store(false, Ordering::Relaxed);

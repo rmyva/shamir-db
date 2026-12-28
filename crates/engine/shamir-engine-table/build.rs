@@ -10,6 +10,7 @@
 //   cargo test -p shamir-engine-table --features loom --lib \
 //       support::guards::loom_model -- --nocapture
 fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
     if std::env::var("CARGO_FEATURE_LOOM").is_ok() {
         println!("cargo::rustc-cfg=loom");
     }

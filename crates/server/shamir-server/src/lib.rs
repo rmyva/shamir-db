@@ -14,6 +14,9 @@
 //! - [`scheduler`] — background tasks (gc, checkpoint, identity finalize).
 //! - [`db_handler`] — `RequestHandler` bridge to `ShamirDb` query layer.
 
+// The `Send` check of the request futures nests deeper than the default limit.
+#![recursion_limit = "256"]
+
 mod boot;
 pub mod durability;
 mod engine;

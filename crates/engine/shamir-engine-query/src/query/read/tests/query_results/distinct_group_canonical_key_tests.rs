@@ -290,6 +290,43 @@ fn rv_funclib_5fa455f7_distinct_nested_nan_per_occurrence() {
 }
 
 #[test]
+fn rv_funclib_5fa455f7_distinct_nested_nan_payload_mixed_duplicates() {
+    let mk = |f: f64| {
+        let mut inner = new_map();
+        inner.insert("x".to_string(), QueryValue::F64(f));
+        QueryValue::Map(inner)
+    };
+    let quiet_nan = f64::NAN;
+    let payload_nan = f64::from_bits(0xfff8_0000_0000_0001);
+    let out = apply_distinct_qv(vec![
+        mk(quiet_nan),
+        mk(1.0),
+        mk(payload_nan),
+        mk(1.0),
+        mk(quiet_nan),
+        mk(payload_nan),
+    ]);
+    let bits = |v: &QueryValue| match v {
+        QueryValue::Map(m) => match &m["x"] {
+            QueryValue::F64(f) => f.to_bits(),
+            other => panic!("expected F64 leaf, got {other:?}"),
+        },
+        other => panic!("expected Map, got {other:?}"),
+    };
+    let got: Vec<u64> = out.iter().map(bits).collect();
+    assert_eq!(
+        got,
+        vec![
+            quiet_nan.to_bits(),
+            1.0f64.to_bits(),
+            payload_nan.to_bits(),
+            quiet_nan.to_bits(),
+            payload_nan.to_bits(),
+        ]
+    );
+}
+
+#[test]
 fn group_key_ignores_map_key_order_and_keeps_bytes_apart() {
     let interner = Interner::default();
     let a = intern(&interner, "a");

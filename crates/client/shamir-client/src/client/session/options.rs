@@ -34,6 +34,23 @@ pub fn effective_timeout(option: Option<Duration>, default: Option<Duration>) ->
     }
 }
 
+/// Absolute deadline for a timeout limit, measured from now; `None` is no
+/// deadline. A limit beyond the monotonic clock's range (e.g.
+/// `Duration::MAX` as a "very long" budget) is REFUSED with an error instead
+/// of panicking on the unrepresentable `Instant + Duration` — it is never
+/// silently turned into an unlimited wait.
+pub(crate) fn deadline_from_now(
+    limit: Option<Duration>,
+) -> Result<Option<tokio::time::Instant>, ClientError> {
+    match limit {
+        None => Ok(None),
+        Some(d) => tokio::time::Instant::now()
+            .checked_add(d)
+            .map(Some)
+            .ok_or_else(|| ClientError::handshake("timeout is beyond the monotonic clock range")),
+    }
+}
+
 /// Whether the server's work for `op` grows with the stored data or compiles
 /// code. It replies only when done, so a request that carries it has no default
 /// deadline, in every SDK.
@@ -61,10 +78,29 @@ pub fn is_long_operation(op: &BatchOp) -> bool {
 }
 
 fn long_batch(batch: &BatchRequest) -> bool {
+    #[cfg(test)]
+    LONG_BATCH_WALKS.with(|walks| walks.set(walks.get() + 1));
     batch
         .queries
         .values()
         .any(|entry| is_long_operation(&entry.op))
+}
+
+/// Test seam: how many times `long_batch` walked a batch. An explicit
+/// request timeout must keep this at zero.
+#[cfg(test)]
+pub(crate) fn long_batch_walks() -> u32 {
+    LONG_BATCH_WALKS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_long_batch_walks() {
+    LONG_BATCH_WALKS.with(|walks| walks.set(0));
+}
+
+#[cfg(test)]
+thread_local! {
+    static LONG_BATCH_WALKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The deadline of one request under a `request_timeout` option: a given value
@@ -81,10 +117,13 @@ pub fn request_deadline(option: Option<Duration>, request: &DbRequest) -> Option
 
 /// [`request_deadline`] of a request that carries `batch`.
 pub fn batch_deadline(option: Option<Duration>, batch: &BatchRequest) -> Option<Duration> {
-    effective_timeout(
-        option,
-        (!long_batch(batch)).then_some(DEFAULT_REQUEST_TIMEOUT),
-    )
+    match option {
+        // An explicit limit applies as given (zero is none): no need to walk
+        // the batch to choose a default.
+        Some(limit) => effective_timeout(Some(limit), None),
+        // Unset: only then is the batch classified.
+        None => (!long_batch(batch)).then_some(DEFAULT_REQUEST_TIMEOUT),
+    }
 }
 
 /// Connection parameters.

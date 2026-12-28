@@ -19,13 +19,15 @@ use zeroize::Zeroizing;
 use super::super::request::{row_is_still_admitted, RequestSequence};
 use super::support::{
     duplex, enroll_key, expect_close, expect_response, recv_frame, request_frame, scram_login,
-    EchoHandler, FixtureCores, PeerHandle, CREDENTIAL_SEED,
+    EchoHandler, FixtureCores, PeerFramer, PeerHandle, CREDENTIAL_SEED,
 };
 use crate::byte_budget::ByteBudget;
 use crate::connection::{RequestBudget, UNCHARGED_REQUEST_BYTES};
-use crate::framer::{CloseIntent, Framer};
+use crate::framer::{CloseIntent, Framer, FramerError, TcpFramer};
 use crate::sync::connection::request_loop::WriterMsg;
 use crate::sync::connection::session::writer_task::run_writer_task;
+use shamir_transport_tcp::framing::write_frame;
+use tokio::io::AsyncWriteExt;
 
 /// Open a stored-key fixture, spawn a connection and complete a full
 /// SCRAM login; returns the peer, the grant and the echo handler log.
@@ -786,4 +788,99 @@ async fn charged_frames_bound_to_the_account_share() {
     // budget, empty share ledger) then admits the same charged frame.
     drop(filler);
     charged_frame_is_admitted_and_echoed(&cores, &budget, account).await;
+}
+
+/// Authenticate over channels, then read real TCP frames while replies
+/// stay on the channel.
+struct TcpAfterLogin(PeerFramer, TcpFramer<tokio::io::DuplexStream>);
+
+impl Framer for TcpAfterLogin {
+    type Reader = <TcpFramer<tokio::io::DuplexStream> as Framer>::Reader;
+    type Writer = <PeerFramer as Framer>::Writer;
+
+    async fn read_frame_into(&mut self, max: usize, buf: &mut Vec<u8>) -> Result<(), FramerError> {
+        self.0.read_frame_into(max, buf).await
+    }
+
+    async fn write_frame_into(
+        &mut self,
+        payload: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), FramerError> {
+        self.0.write_frame_into(payload, scratch).await
+    }
+
+    async fn shutdown(&mut self) {
+        self.0.shutdown().await
+    }
+
+    fn split(self) -> (Self::Reader, Self::Writer) {
+        (self.1.split().0, self.0.split().1)
+    }
+}
+
+/// §B23 regression: `Detach::Ended` landing while a TCP frame body is
+/// still being read must never re-parse the leftover bytes. The teardown
+/// raw drain must accept trailing bytes until the client's EOF, and the
+/// partial frame must never reach the handler.
+#[tokio::test]
+async fn ended_mid_frame_drains_tcp_zeros_until_client_eof() {
+    let (cores, _derived) = FixtureCores::open_with_stored_key();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctx = cores.connection(Arc::new(EchoHandler::new(Arc::clone(&seen))));
+    let (framer, mut peer) = duplex();
+    let (mut wire, server) = tokio::io::duplex(64);
+    let handle = FixtureCores::spawn(ctx, TcpAfterLogin(framer, TcpFramer::new(server)));
+    let grant = scram_login(&mut peer, super::support::FIXTURE_PASSWORD.as_bytes()).await;
+
+    // One round trip proves the request loop is parked at its frame read.
+    write_frame(
+        &mut wire,
+        &request_frame(&grant.grant, &grant.holder, 0, 1, &[0x0a]),
+    )
+    .await
+    .expect("control frame write");
+    match expect_response(&mut peer).await {
+        SessionFrame::Response(response) => assert_eq!(response.request_id, Some(1)),
+        other => panic!("expected a response frame, got {other:?}"),
+    }
+
+    // Victim frame: declares a 512-byte body but delivers only the header
+    // plus 65 body bytes; the 64-byte duplex forces the server to consume
+    // the header, so the read is deterministically mid-frame.
+    wire.write_all(&512u32.to_be_bytes())
+        .await
+        .expect("header write");
+    wire.write_all(&[0u8; 65])
+        .await
+        .expect("partial body write");
+
+    // Fire the real `Detach::Ended` through the family store.
+    assert!(cores
+        .family_store
+        .end_family(&grant.grant.internal_identity));
+
+    // 200 trailing zeros exceed the duplex capacity and stay far below the
+    // declared 512: only the raw drain can accept them; the old loop
+    // dropped the reader and this write failed.
+    wire.write_all(&[0u8; 200])
+        .await
+        .expect("drain must accept the trailing zeros");
+
+    // The linger stays parked until the client's EOF.
+    assert!(
+        !handle.is_finished(),
+        "the ended connection must linger on the raw drain, not end early"
+    );
+    // The client EOF is what ends the linger.
+    drop(wire);
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("the ended connection's task must end within the bound")
+        .expect("the connection task must not panic");
+    assert_eq!(
+        seen.lock().expect("seen lock").len(),
+        1,
+        "the partial frame must never reach the handler"
+    );
 }

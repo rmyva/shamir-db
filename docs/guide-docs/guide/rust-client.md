@@ -382,7 +382,7 @@ let CommitResult::Committed { visibility, .. } = tx.commit(None).await?;
 | изоляция: `Snapshot` (по умолчанию), `Serializable`, `Pessimistic` | `transaction` / `tx_begin` |
 | ожидание видимости (`VisibilityWait`) | `commit` / `tx_commit`; в пакете внутри транзакции сервер его отклоняет |
 | лимиты и предельное время выполнения | `limits` пакета, переданного в `execute` |
-| таймаут ответа на клиенте | `ConnectOptions::request_timeout` (по умолчанию 35 с, у долгой операции — нет; `Some(Duration::ZERO)` — без ограничения) |
+| таймаут одного запроса (очередь к писателю, отправка и ожидание ответа — один бюджет) | `ConnectOptions::request_timeout` (по умолчанию 35 с, у долгой операции — нет; `Some(Duration::ZERO)` — без ограничения) |
 | `durability` | поля у интерактивной транзакции в протоколе нет: значение `durability` пакета внутри неё сервер не применяет; действует настройка репозитория |
 
 Транзакция из одного пакета без интерактивности — `execute_transactional`.

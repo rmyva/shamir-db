@@ -14,7 +14,8 @@ use crate::client::session::entry::{
     bound_handshake, phase_name, PHASE_QUIC, PHASE_RECONNECT, PHASE_TCP,
 };
 use crate::client::session::options::{
-    effective_timeout, ReconnectLocalOptions, ReconnectOptions, DEFAULT_HANDSHAKE_TIMEOUT,
+    deadline_from_now, effective_timeout, ReconnectLocalOptions, ReconnectOptions,
+    DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use crate::client::transport::{
     dial_ipc, dial_quic, dial_tcp_plain, dial_tcp_tls, dial_ws_browser, dial_ws_native, Dialed,
@@ -57,7 +58,7 @@ impl ReconnectState {
         let _ = default_provider().install_default();
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
-        let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline_from_now(limit)?;
         let phase = Arc::new(AtomicU8::new(PHASE_TCP));
         let fut = async {
             let dialed = on_heap(|| {
@@ -91,7 +92,7 @@ impl ReconnectState {
         }
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
-        let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline_from_now(limit)?;
         let phase = Arc::new(AtomicU8::new(PHASE_TCP));
         let fut = async {
             let dialed = on_heap(|| dial_tcp_plain(opts.addr, opts.connect_timeout)).await?;

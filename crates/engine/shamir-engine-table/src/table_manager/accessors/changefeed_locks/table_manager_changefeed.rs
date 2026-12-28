@@ -22,6 +22,39 @@ impl TableManager {
         commit_version: u64,
         index_ops: &[shamir_tx::IndexWriteOp],
     ) {
+        self.record_nontx_ssi_footprint_inner(commit_version, index_ops, true);
+    }
+
+    /// #2665 deferred-completion variant: record the footprint AND raise
+    /// `last_committed` to the batch maximum BEFORE any of the batch's
+    /// version guards commits, but WITHOUT the serializable-count gate. The
+    /// guards commit one-by-one inside `DeferredBatchWrite::complete`, so
+    /// `last_committed` passes through intermediate values while the batch
+    /// settles — the footprint (and its eager publication) must already be
+    /// in place, or a Phase 2-bis validation running in one of those
+    /// intermediate windows would walk `(snapshot, last_committed]` and
+    /// miss the batch maximum. The count gate is dropped because a
+    /// Serializable transaction may OPEN its snapshot inside the pending
+    /// window and its commit window will then include this batch — a
+    /// skipped record would hide exactly that conflict. The commit-write
+    /// log is pruned below `min_alive` by the GC tick, so the unconditional
+    /// record stays bounded. Snapshot REGISTRATION reads the contiguous
+    /// watermark, not this eager floor, so no snapshot can open at the
+    /// batch maximum before the guards commit (#2665).
+    pub(crate) fn record_nontx_ssi_footprint_deferred(
+        &self,
+        commit_version: u64,
+        index_ops: &[shamir_tx::IndexWriteOp],
+    ) {
+        self.record_nontx_ssi_footprint_inner(commit_version, index_ops, false);
+    }
+
+    fn record_nontx_ssi_footprint_inner(
+        &self,
+        commit_version: u64,
+        index_ops: &[shamir_tx::IndexWriteOp],
+        gate_on_serializable_count: bool,
+    ) {
         // No gate wired → system table or test without SSI wiring.
         // commit_version == 0 → no MvccStore (pure in-memory test without MVCC).
         let Some(cf) = &self.changefeed else {
@@ -40,7 +73,10 @@ impl TableManager {
         // write (no read-validate): the missed snapshot's serial order
         // relative to the write stays valid, and a snapshot that cannot
         // see the write cannot conflict with its predicate footprint.
-        if cf.gate.active_serializable_count() == 0 {
+        // The deferred (#2665) variant deliberately SKIPS this gate — see
+        // its doc: a Serializable tx may open its snapshot inside the
+        // pending completion window.
+        if gate_on_serializable_count && cf.gate.active_serializable_count() == 0 {
             return;
         }
 

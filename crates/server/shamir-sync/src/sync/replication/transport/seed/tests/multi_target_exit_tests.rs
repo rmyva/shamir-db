@@ -17,6 +17,7 @@ use shamir_query_builder::write::Insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use shamir_query_types::wire::repl::ReplResponse;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::replication::error::ReplError;
 use crate::replication::follower_loop::test_support::field_scope;
@@ -25,7 +26,8 @@ use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
 use crate::replication::supervisor::{ReplSourceFactory, Subscription, SubscriptionSupervisor};
 
-use super::lease_gate_tests::{build_db, write_rows};
+use super::super::terminal::clear_stopped_note;
+use super::lease_gate_tests::{build_db, sub_generation, write_rows};
 
 /// Two-stream profile `prof_ab` (pull `app/main` + `app/other`) + ACTIVE
 /// subscription `sub_a` bound to it — the row's durable binding covers BOTH
@@ -923,4 +925,55 @@ async fn a_healthy_target_keeps_the_note_of_a_stopped_one() {
     assert!(main_pulls.load(Ordering::SeqCst) >= target);
     wait_for_note(&sup, "app/other stopped").await;
     sup.stop_all().await;
+}
+
+/// Round B2 — status writers of INDEPENDENT `ShamirDb` instances must not
+/// serialize on a process-wide lock: A parks on ITS OWN replication control
+/// lock while B's `clear_stopped_note` completes. The pre-fix path held the
+/// process-wide `STATUS_NOTES` mutex across the write, so the B timeout
+/// below fails there.
+#[tokio::test]
+async fn independent_instances_do_not_serialize_on_status_writes() {
+    let (a, b) = (build_db().await, build_db().await);
+    create_two_target_subscription(&a).await;
+    create_two_target_subscription(&b).await;
+    let generation_a = sub_generation(&a, "sub_a").await;
+    let generation_b = sub_generation(&b, "sub_a").await;
+    a.set_subscription_status_message(
+        "sub_a",
+        "follower of app/main stopped: reason",
+        generation_a,
+    )
+    .await
+    .unwrap();
+    // Park A on its OWN instance control lock, held by this task.
+    let guard = a.lock_replication_control().await;
+    let token = CancellationToken::new();
+    let writer = clear_stopped_note(
+        (&a, None, &token),
+        Some("sub_a"),
+        ("app", "main"),
+        1,
+        generation_a,
+        None,
+    );
+    tokio::pin!(writer);
+    assert!(poll!(&mut writer).is_pending());
+    // B, an INDEPENDENT instance, completes without waiting for A.
+    let cleared = tokio::time::timeout(
+        Duration::from_secs(5),
+        clear_stopped_note(
+            (&b, None, &token),
+            Some("sub_a"),
+            ("app", "main"),
+            1,
+            generation_b,
+            None,
+        ),
+    )
+    .await
+    .expect("instance B's status write must not wait on instance A");
+    assert!(cleared, "instance B's write succeeds");
+    drop(guard);
+    assert!(writer.await, "instance A's check succeeds after release");
 }

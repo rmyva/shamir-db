@@ -35,7 +35,7 @@ async fn eager_vacuum_currentonly_bounds_history() {
     );
 
     // The current value is still readable at the floor.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     let result = mvcc.get_at(&key, last_committed).await.unwrap();
     assert_eq!(
         result,
@@ -89,7 +89,7 @@ async fn eager_vacuum_keeps_versions_pinned_by_live_snapshot() {
     // After reclaim, a read at the OLD snapshot version (v1) should no
     // longer find the reclaimed entry (it was < min_alive). The current
     // value is still correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     let current = mvcc.get_at(&key, last_committed).await.unwrap();
     assert_eq!(current, Some(Bytes::from("v3")));
 }
@@ -203,7 +203,7 @@ async fn keephistory_no_eager_vacuum() {
     );
 
     // Current value still correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     let result = mvcc.get_at(&key, last_committed).await.unwrap();
     assert_eq!(result, Some(Bytes::from("v5")));
 }
@@ -251,7 +251,7 @@ async fn retention_count_only_keeps_last_n() {
         assert!(result.is_some(), "kept version {v} must be reachable");
     }
     // Current value is correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     assert_eq!(
         mvcc.get_at(&key, last_committed).await.unwrap(),
         Some(Bytes::from("v6"))
@@ -279,7 +279,7 @@ async fn retention_current_only_is_max_count_zero() {
         "C1+A10: max_count=0 + deferred anchor = current + previous = 2"
     );
 
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     assert_eq!(
         mvcc.get_at(&key, last_committed).await.unwrap(),
         Some(Bytes::from("v4"))
@@ -661,7 +661,7 @@ async fn max_age_reclaims_old_versions() {
     assert!(stale.is_none(), "reclaimed v1 must not be reachable");
 
     // The kept v2 is reachable; current is correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     assert_eq!(
         mvcc.get_at(&key, last_committed).await.unwrap(),
         Some(Bytes::from("new2"))

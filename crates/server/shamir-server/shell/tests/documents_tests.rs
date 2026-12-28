@@ -40,6 +40,65 @@ fn refused(text: &str) -> String {
 }
 
 #[test]
+fn a_count_accepts_a_segment_list_like_the_other_aggregates() {
+    // The string `price.net` is two segments; the one-element list keeps the
+    // dot inside the name. Both, and the explicit two-segment list, parse.
+    for spec in [r#""price.net""#, r#"["price", "net"]"#, r#"["price.net"]"#] {
+        let document: BatchDoc = serde_json::from_str(&format!(
+            r#"{{
+                "ops": [
+                    {{"query": {{"table": "orders", "select": [{{"count": {spec}}}]}}}}
+                ]
+            }}"#
+        ))
+        .expect("a segmented count must be accepted");
+        assert!(!document.writes(), "{spec}");
+    }
+    // The string `*` is count-all; the list form keeps the star as a field
+    // name (the raw string is checked before the path is normalized).
+    for spec in [r#""*""#, r#"["*"]"#] {
+        serde_json::from_str::<BatchDoc>(&format!(
+            r#"{{
+                "ops": [
+                    {{"query": {{"table": "orders", "select": [{{"count": {spec}}}]}}}}
+                ]
+            }}"#
+        ))
+        .unwrap_or_else(|error| panic!("{spec}: {error}"));
+    }
+}
+
+#[test]
+fn an_explicit_null_aggregate_argument_is_refused_not_dropped() {
+    // A second aggregate key holding null must not turn the document into a
+    // plain sum: the aggregate form is refused outright.
+    refused(
+        r#"{
+            "ops": [
+                {
+                    "query": {
+                        "table": "orders",
+                        "select": [{"sum": "price", "max": null}]
+                    }
+                }
+            ]
+        }"#,
+    );
+    refused(
+        r#"{
+            "ops": [
+                {
+                    "query": {
+                        "table": "orders",
+                        "select": [{"sum": null}]
+                    }
+                }
+            ]
+        }"#,
+    );
+}
+
+#[test]
 fn a_misspelt_key_is_refused_and_named() {
     let error = refused(
         r#"{

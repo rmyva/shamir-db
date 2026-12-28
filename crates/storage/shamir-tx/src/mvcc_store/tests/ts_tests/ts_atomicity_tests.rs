@@ -228,7 +228,7 @@ async fn write_committed_to_history_ts_atomic() {
         1,
         "pending_ts stamp survives the drain (non-destructive read)"
     );
-    mvcc.gate.mark_durable(commit_version);
+    mvcc.inner.gate.mark_durable(commit_version);
     mvcc.gc_overlay_to(commit_version);
     assert_eq!(
         mvcc.pending_ts_len(),

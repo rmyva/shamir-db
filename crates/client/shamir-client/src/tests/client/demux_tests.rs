@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_transport_tcp::framing::write_frame;
 
-use crate::client::subscription::EARLY_BUFFER_TOTAL_CAP;
+use crate::client::subscription::{SubEnd, EARLY_BUFFER_TOTAL_CAP};
 use crate::client::transport::await_pending_response;
 use crate::client::{reader_task, Lifecycle, LifecycleHooks, ShutdownGuard};
 use crate::error::{ClientError, CloseCause};
@@ -629,7 +629,10 @@ fn rv_client_b80c0d09_stale_handle_drop_preserves_reregistered_route() {
     });
     assert_eq!(new_rx.try_recv().expect("new channel retained").seq, 1);
     lifecycle.shutdown(CloseCause::PeerEof);
-    assert_eq!(new_term_rx.try_recv(), Ok(CloseCause::PeerEof));
+    assert_eq!(
+        new_term_rx.try_recv(),
+        Ok(SubEnd::Connection(CloseCause::PeerEof))
+    );
 }
 
 /// Dropping a handle removes only its own route.
@@ -637,7 +640,7 @@ fn rv_client_b80c0d09_stale_handle_drop_preserves_reregistered_route() {
 async fn subscription_handle_drop_removes_from_registry() {
     let lifecycle = Lifecycle::new();
     let (tx, rx) = tokio::sync::mpsc::channel::<PushEnvelope>(16);
-    let (term_tx, term_rx) = oneshot::channel::<CloseCause>();
+    let (term_tx, term_rx) = oneshot::channel::<SubEnd>();
     lifecycle
         .subs
         .register(7, tx.clone(), term_tx)

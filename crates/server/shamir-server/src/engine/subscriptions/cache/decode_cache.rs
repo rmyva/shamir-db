@@ -83,11 +83,21 @@ pub(crate) fn cache_insert(
 ) -> CachedBytes {
     let key = (repo_instance, commit_version, change_idx);
     let arc = Arc::new(value);
-    // Insert-once semantics on TreeIndex: if the key already exists, the
-    // returned Err carries (key, value). The first writer wins; subsequent
-    // identical inserts succeed at the user-observable layer because the
-    // first one's bytes are deterministic-equal to ours.
-    let _ = GLOBAL.inner.insert_sync(key, Arc::clone(&arc));
+    // Refill guard (B10-2): the mark entry lock is held while inserting, so
+    // the insert is serialized with eviction — either it lands before the
+    // range removal (and is evicted with the rest) or it sees the raised
+    // mark and is dropped. Without this, a slow subscriber replaying history
+    // below the mark would park evicted entries in the cache with no later
+    // eviction reaching them.
+    let mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
+    if commit_version > *mark.get() {
+        // Insert-once semantics on TreeIndex: if the key already exists, the
+        // returned Err carries (key, value). The first writer wins; subsequent
+        // identical inserts succeed at the user-observable layer because the
+        // first one's bytes are deterministic-equal to ours.
+        let _ = GLOBAL.inner.insert_sync(key, Arc::clone(&arc));
+    }
+    drop(mark);
     arc
 }
 
@@ -95,14 +105,25 @@ pub(crate) fn cache_insert(
 /// O(evicted + log N). Best-effort: a call that does not raise the
 /// repository's mark is a no-op.
 pub(crate) fn cache_evict_up_to(repo_instance: u64, up_to: u64) {
-    {
-        let mut mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
-        if up_to <= *mark.get() {
-            return;
-        }
-        *mark.get_mut() = up_to;
+    // The mark entry lock spans the removal (B10-2): a concurrent insert
+    // cannot slip a version <= the raised mark in between the mark raise and
+    // the range removal, so no evicted version is ever parked.
+    let mut mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
+    if up_to <= *mark.get() {
+        return;
     }
+    *mark.get_mut() = up_to;
     let lo = (repo_instance, 0, 0);
     let hi = (repo_instance, up_to, usize::MAX);
     GLOBAL.inner.remove_range_sync(lo..=hi);
+}
+
+/// Remove every entry of one repository instance and its eviction mark
+/// (B10-1): the last active bridge of the instance is gone, so its record
+/// bytes and interner views must not outlive it in the process-global cache.
+pub(crate) fn cache_purge(repo_instance: u64) {
+    let lo = (repo_instance, 0, 0);
+    let hi = (repo_instance, u64::MAX, usize::MAX);
+    GLOBAL.inner.remove_range_sync(lo..=hi);
+    GLOBAL.evicted_up_to.remove_sync(&repo_instance);
 }

@@ -23,14 +23,27 @@ pub(in crate::query::read::aggregation) fn is_literal(fv: &FilterValue) -> bool 
 /// Factory configuration may depend on this execution, but never on a row.
 /// Conditionals and function calls are conservatively excluded: they can carry
 /// implicit row inputs. AggregateFn.args is not the aggregate's row expression.
+/// The match is exhaustive on purpose: a new [`FilterValue`] variant must be
+/// classified here, it cannot slip through a wildcard as execution-constant.
 pub(in crate::query::read::aggregation) fn is_execution_constant(fv: &FilterValue) -> bool {
     match fv {
+        FilterValue::Null => true,
+        FilterValue::Bool(_) => true,
+        FilterValue::Int(_) => true,
+        FilterValue::Float(_) => true,
+        FilterValue::Binary(_) => true,
+        FilterValue::String(_) => true,
+        FilterValue::Array(values) => values.iter().all(is_execution_constant),
+        FilterValue::Expr { expr } => expr.args.iter().all(is_execution_constant),
         FilterValue::FieldRef { .. } | FilterValue::Cond { .. } | FilterValue::FnCall { .. } => {
             false
         }
-        FilterValue::Array(values) => values.iter().all(is_execution_constant),
-        FilterValue::Expr { expr } => expr.args.iter().all(is_execution_constant),
-        _ => true,
+        FilterValue::QueryRef { .. }
+        | FilterValue::Param { .. }
+        | FilterValue::LiteralKey { .. }
+        | FilterValue::Navigation { .. }
+        | FilterValue::LiteralDocument { .. }
+        | FilterValue::Reactive { .. } => true,
     }
 }
 
@@ -41,6 +54,9 @@ pub(in crate::query::read::aggregation) fn resolve_aggregate_param(
     ctx: &FilterContext<'_>,
 ) -> DbResult<QueryValue> {
     match fv {
+        // Preflight the container children; everything else resolves at the
+        // call site. Exhaustive on purpose: a new variant must decide whether
+        // its children need preflighting.
         FilterValue::Expr { expr } => {
             for arg in &expr.args {
                 resolve_aggregate_param(arg, ctx)?;
@@ -51,7 +67,21 @@ pub(in crate::query::read::aggregation) fn resolve_aggregate_param(
                 resolve_aggregate_param(value, ctx)?;
             }
         }
-        _ => {}
+        FilterValue::Null
+        | FilterValue::Bool(_)
+        | FilterValue::Int(_)
+        | FilterValue::Float(_)
+        | FilterValue::Binary(_)
+        | FilterValue::String(_)
+        | FilterValue::FieldRef { .. }
+        | FilterValue::QueryRef { .. }
+        | FilterValue::FnCall { .. }
+        | FilterValue::Cond { .. }
+        | FilterValue::Param { .. }
+        | FilterValue::LiteralKey { .. }
+        | FilterValue::Navigation { .. }
+        | FilterValue::LiteralDocument { .. }
+        | FilterValue::Reactive { .. } => {}
     }
     let fresh = FilterContext::new(ctx.interner, ctx.resolved_refs)
         .with_params(ctx.params)

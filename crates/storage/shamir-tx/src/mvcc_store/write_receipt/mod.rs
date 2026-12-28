@@ -8,6 +8,7 @@ mod writes;
 pub(crate) use observation::observe;
 pub use observation::{VisibilityPendingReason, VisibilityState, VisibilityWait};
 pub use outcome::WriteOutcome;
+pub use writes::DeferredBatchWrite;
 
 #[cfg(test)]
 #[path = "tests/mod.rs"]

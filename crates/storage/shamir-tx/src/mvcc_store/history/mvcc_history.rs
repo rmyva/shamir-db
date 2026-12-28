@@ -43,9 +43,10 @@ impl MvccStore {
     async fn newest_in_history(&self, key: &[u8], ceiling: u64) -> DbResult<Option<(u64, Bytes)>> {
         let lo = encode_version_key(key, 0);
         let hi = encode_version_key(key, ceiling);
-        let stream = self
-            .history
-            .iter_range_stream_reverse(Some(lo), Some(hi), NEWEST_SEEK_BATCH);
+        let stream =
+            self.inner
+                .history
+                .iter_range_stream_reverse(Some(lo), Some(hi), NEWEST_SEEK_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             for (phys_key, val) in batch? {
@@ -95,13 +96,13 @@ impl MvccStore {
     pub async fn version_at_or_before_ts(&self, ts_millis: u64) -> DbResult<Option<u64>> {
         // Before the index: a stamp is dropped only once the index has it.
         let mut pending: Option<u64> = None;
-        self.pending_ts.iter_sync(|&version, &ts| {
+        self.inner.pending_ts.iter_sync(|&version, &ts| {
             if ts <= ts_millis {
                 pending = pending.max(Some(version));
             }
             true
         });
-        if !self.ts_index_ready.load(Ordering::Acquire) {
+        if !self.inner.ts_index_ready.load(Ordering::Acquire) {
             self.ts_index_rebuild().await?;
         }
         Ok(self.ts_index_query(ts_millis).max(pending))
@@ -110,7 +111,7 @@ impl MvccStore {
     /// Not used on the production hot path (replaced by ts_index_query).
     #[cfg(test)]
     pub(crate) async fn version_at_or_before_ts_scan(&self, ts_millis: u64) -> Option<u64> {
-        let stream = self.history.iter_stream(MAINT_SCAN_BATCH);
+        let stream = self.inner.history.iter_stream(MAINT_SCAN_BATCH);
         futures::pin_mut!(stream);
 
         let mut best: Option<u64> = None;
@@ -177,7 +178,7 @@ impl MvccStore {
         // so one missing from this snapshot is either not committed yet or
         // already visible to the scan below; the reverse order could lose a
         // version drained+GC'd between the two reads.
-        let overlay_entries = self.overlay.versions_of(key);
+        let overlay_entries = self.inner.overlay.versions_of(key);
 
         // Phase 1: scan this key's version range in `history`.
         // `encode_version_key(key, 0)` is the lexically smallest key in
@@ -186,6 +187,7 @@ impl MvccStore {
         // and cannot collide (see the module-level comment above).
         let lo = encode_version_key(key, 0);
         let stream = self
+            .inner
             .history
             .iter_range_stream(Some(lo), None, HISTORY_SCAN_BATCH);
         futures::pin_mut!(stream);
@@ -222,7 +224,7 @@ impl MvccStore {
         entries.dedup_by_key(|(v, _)| *v);
         let mut stamps: Vec<Option<u64>> = entries
             .iter()
-            .map(|(version, _)| self.pending_ts.get_sync(version).map(|e| *e.get()))
+            .map(|(version, _)| self.inner.pending_ts.get_sync(version).map(|e| *e.get()))
             .collect();
         let misses: Vec<usize> = stamps
             .iter()
@@ -231,7 +233,7 @@ impl MvccStore {
             .collect();
         for chunk in misses.chunks(HISTORY_SCAN_BATCH) {
             let keys = chunk.iter().map(|&i| ts_key(entries[i].0).into()).collect();
-            match self.history.get_many(keys).await {
+            match self.inner.history.get_many(keys).await {
                 Ok(values) => {
                     for (&i, value) in chunk.iter().zip(values) {
                         stamps[i] = value.and_then(|value| decode_commit_time(&value));
@@ -304,7 +306,7 @@ impl MvccStore {
     /// fn stays `async` to keep its call sites unchanged; it no longer
     /// suspends.
     pub async fn seed_version(&self, key: RecordKey, version: u64) {
-        match self.cells.entry_sync(key) {
+        match self.inner.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
                 if version > e.get().version {
                     e.get_mut().version = version;
@@ -334,7 +336,7 @@ impl MvccStore {
     ///  - For each `(v, ops)`: `KvOp::Set(encode_version_key(k, v), val|tombstone)`
     ///  - For each unique `v`: `KvOp::Set(ts_key(v), ts_val)` (L2-style fold)
     ///
-    /// Then: ONE `self.history.transact(history_ops)`.
+    /// Then: ONE `self.inner.history.transact(history_ops)`.
     /// Then: per-(key,v) `publish_cell` (idempotent -- needed for cold recovery).
     /// Then: `gate.raise_published(max_v)`.
     pub async fn write_committed_batch_to_history(
@@ -352,7 +354,7 @@ impl MvccStore {
         // goes on to `mark_durable`, commit the WAL marker and GC the overlay,
         // so an `Ok` without a write leaves the commit in neither overlay nor
         // history until (and unless) the other writer lands it.
-        let _drain_guard = self.drain_exclusive.lock().await;
+        let _drain_guard = self.inner.drain_exclusive.lock().await;
 
         // Pre-size: each (v, ops) contributes ops.len() data entries + 1 ts entry.
         let total_ops: usize = pass.iter().map(|(_, ops)| ops.len()).sum();
@@ -383,6 +385,7 @@ impl MvccStore {
             // consumed by a racing caller" — preserving the fallback
             // distinction exactly.
             let ts_ms = self
+                .inner
                 .pending_ts
                 .get_sync(&v)
                 .map(|e| *e.get())
@@ -405,7 +408,7 @@ impl MvccStore {
 
         // ONE batched write to history (all versions, all ops, atomic).
         if !history_ops.is_empty() {
-            self.history.transact(history_ops).await?;
+            self.inner.history.transact(history_ops).await?;
         }
 
         // Phase 3: maintain the in-memory ts-index for every version in the batch.
@@ -431,7 +434,7 @@ impl MvccStore {
 
         // R3: advance the reader-visible floor to the max version in the batch.
         if let Some((max_v, _)) = pass.last() {
-            self.gate.raise_published(*max_v);
+            self.inner.gate.raise_published(*max_v);
         }
 
         Ok(())
@@ -446,18 +449,21 @@ impl MvccStore {
         commit_version: u64,
         committed_at_ms: Option<u64>,
     ) -> DbResult<()> {
-        let stored = match self.history.get(ts_key(commit_version).into()).await {
+        let stored = match self.inner.history.get(ts_key(commit_version).into()).await {
             Ok(value) => decode_commit_time(&value),
             Err(DbError::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
         // A stamp of this process, if there is one, stays.
-        let stamped = stored
-            .or(committed_at_ms)
-            .is_some_and(|ts| self.pending_ts.insert_sync(commit_version, ts).is_ok());
+        let stamped = stored.or(committed_at_ms).is_some_and(|ts| {
+            self.inner
+                .pending_ts
+                .insert_sync(commit_version, ts)
+                .is_ok()
+        });
         let written = self.write_committed_to_history(ops, commit_version).await;
         if stamped {
-            self.pending_ts.remove_sync(&commit_version);
+            self.inner.pending_ts.remove_sync(&commit_version);
         }
         written
     }
@@ -564,6 +570,7 @@ impl MvccStore {
         // durable (no leak). `None` now means "never stamped" (cold
         // recovery), NOT "already consumed by a racer".
         let ts_ms = self
+            .inner
             .pending_ts
             .get_sync(&commit_version)
             .map(|e| *e.get())
@@ -608,7 +615,7 @@ impl MvccStore {
                 "write_committed_to_history: history.transact start version={commit_version} ops={}",
                 history_ops.len()
             );
-            self.history.transact(history_ops).await?;
+            self.inner.history.transact(history_ops).await?;
             log::debug!(
                 "write_committed_to_history: history.transact done version={commit_version}"
             );
@@ -628,8 +635,8 @@ impl MvccStore {
         // the version guard already advanced the counter.
         // The receipt path enables this gate flag before materialization;
         // legacy materialization leaves its allocator watermark untouched.
-        if self.gate.receipt_native_visibility_enabled() {
-            self.gate.observe_materialized_version(commit_version);
+        if self.inner.gate.receipt_native_visibility_enabled() {
+            self.inner.gate.observe_materialized_version(commit_version);
         }
         Ok(())
     }
@@ -653,7 +660,7 @@ impl MvccStore {
         // R3: advance the reader-visible floor (monotonic fetch_max). On the
         // ack-driven flow the floor is already at/above this; on cold recovery
         // this lifts it.
-        self.gate.raise_published(commit_version);
+        self.inner.gate.raise_published(commit_version);
     }
 }
 
@@ -677,7 +684,7 @@ impl MvccStore {
         include_tombstones: bool,
         bounds: crate::mvcc_store::history::version_entry::ChunkBounds,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        let history = Arc::clone(&self.history);
+        let history = Arc::clone(&self.inner.history);
         let floor = pin.version();
         // P1b: materialise the overlay's per-key winner ≤ floor at open. The
         // overlay is the SMALL side of the merge (bounded window), so loading
@@ -690,6 +697,7 @@ impl MvccStore {
         // overlay side ONCE here at stream-open (byte-identical) — it is the
         // small, bounded side of the merge, not a per-row hot-path cost.
         let overlay: crate::mvcc_store::history::version_entry::OverlayWinners = self
+            .inner
             .overlay
             .snapshot_le(floor)
             .into_iter()
@@ -890,7 +898,7 @@ impl MvccStore {
                 continue;
             }
             // Direct path — overlay probe first (in-memory, no I/O).
-            if let Some(val) = self.overlay.get(key, cur_v) {
+            if let Some(val) = self.inner.overlay.get(key, cur_v) {
                 let resolved = if val.is_empty() { None } else { Some(val) };
                 slots.push(Slot::Resolved(resolved));
                 continue;
@@ -907,7 +915,7 @@ impl MvccStore {
         let miss_results = if miss_keys.is_empty() {
             Vec::new()
         } else {
-            self.history.get_many(miss_keys).await?
+            self.inner.history.get_many(miss_keys).await?
         };
 
         // Ordered buffering overlaps independent reads while returning the first
@@ -941,7 +949,7 @@ impl MvccStore {
     /// T1c: look up a recorded commit timestamp, distinguishing missing or
     /// malformed stamps from storage failures for reporting callers.
     pub(crate) async fn try_lookup_ts(&self, version: u64) -> DbResult<Option<u64>> {
-        match self.history.get(ts_key(version).into()).await {
+        match self.inner.history.get(ts_key(version).into()).await {
             Ok(val) => Ok(decode_commit_time(&val)),
             Err(DbError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),

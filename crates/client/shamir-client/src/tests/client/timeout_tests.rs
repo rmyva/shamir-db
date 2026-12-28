@@ -13,16 +13,19 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::{ddl, query::Query};
 use shamir_query_types::batch::BatchRequest;
+use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::client::transport::connect_with_timeout;
 use crate::client::{await_pending_response, ConnectOptions, Lifecycle, LifecycleHooks};
+use crate::client::{long_batch_walks, reset_long_batch_walks};
 use crate::error::ClientError;
 use crate::{
     batch_deadline, effective_timeout, Client, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT,
@@ -354,4 +357,212 @@ fn a_long_operation_has_no_deadline_unless_the_caller_sets_one() {
     let five = Duration::from_secs(5);
     assert_eq!(batch_deadline(Some(five), &long), Some(five));
     assert_eq!(batch_deadline(Some(Duration::ZERO), &quick), None);
+}
+
+// ─── B27: one absolute budget covers queueing, sending and the reply ────────
+
+/// `request_timeout` must cover waiting for the WRITER too: with the write
+/// mutex held, `ping` gives up at the client's own budget with
+/// `RequestTimeout(.., NothingApplied)` — the old code started its budget
+/// only after the send, so the queueing wait was unbounded.
+#[tokio::test(start_paused = true)]
+async fn request_timeout_covers_waiting_for_the_writer() {
+    let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+    let (c_r, c_w) = tokio::io::split(client_io);
+    let client = Client::for_test_with_timeout(
+        c_r,
+        c_w,
+        LifecycleHooks::default(),
+        Some(Duration::from_secs(30)),
+    );
+    // Park the writer: queueing for it must spend the request budget.
+    let guard = client.hold_writer_for_test().await;
+    let raced = tokio::time::timeout(Duration::from_secs(120), client.ping()).await;
+    drop(guard);
+    match raced.expect("the writer wait must resolve at the request budget") {
+        Err(ClientError::RequestTimeout(d, crate::LostOutcome::NothingApplied)) => {
+            assert_eq!(d, Duration::from_secs(30));
+        }
+        other => panic!("expected RequestTimeout while queueing, got {other:?}"),
+    }
+}
+
+/// B27, deterministic under `start_paused` with NO spawned task and NO
+/// borrowed guard across a sleep: the writer is held, `ping` is polled to
+/// prove it parks on the writer lock, the paused clock is advanced 10 s,
+/// the guard is dropped, and the frame is verified on the SERVER side of
+/// the duplex before the reply wait consumes the REMAINING 20 s. The total
+/// wait ends at the one absolute 30 s deadline (not 10 + a fresh 30 s), and
+/// the error still reports the FULL configured budget.
+#[tokio::test(start_paused = true)]
+async fn a_late_successful_send_leaves_only_the_remaining_budget_for_the_reply() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (mut srv_r, _srv_w) = tokio::io::split(server_io);
+    let (c_r, c_w) = tokio::io::split(client_io);
+    let client = Client::for_test_with_timeout(
+        c_r,
+        c_w,
+        LifecycleHooks::default(),
+        Some(Duration::from_secs(30)),
+    );
+    // Park the writer — held by THIS task, released below after the clock
+    // advance (no spawn, no guard moved into a sleeping task).
+    let guard = client.hold_writer_for_test().await;
+
+    let start = tokio::time::Instant::now();
+    let mut ping = std::pin::pin!(client.ping());
+    // 1) While the writer is held, the request parks on writer acquisition
+    //    (queueing spends the request budget — B27).
+    assert!(
+        matches!(futures::poll!(&mut ping), Poll::Pending),
+        "ping must park while the writer is held"
+    );
+
+    // 2) Advance the PAUSED clock 10 s into the 30 s budget, then release
+    //    the writer — the send now proceeds with 20 s left on the deadline.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    drop(guard);
+    assert!(
+        matches!(futures::poll!(&mut ping), Poll::Pending),
+        "after the send, ping waits on the (never-coming) reply"
+    );
+
+    // 3) The send DID succeed late: the request frame is on the wire —
+    //    read it back from the server half (4-byte length prefix + body).
+    let mut len_bytes = [0u8; 4];
+    srv_r
+        .read_exact(&mut len_bytes)
+        .await
+        .expect("length prefix of the late-sent frame");
+    let frame_len = u32::from_be_bytes(len_bytes) as usize;
+    assert!(frame_len > 0, "a real request frame was sent");
+    let mut frame = vec![0u8; frame_len];
+    srv_r
+        .read_exact(&mut frame)
+        .await
+        .expect("body of the late-sent frame");
+
+    // 4) The peer never answers: the reply wait spends only the REMAINING
+    //    20 s and the shared deadline fires at 30 s total.
+    let res = ping.await;
+    match res {
+        Err(ClientError::RequestTimeout(d, crate::LostOutcome::NothingApplied)) => {
+            assert_eq!(d, Duration::from_secs(30), "the FULL budget is reported");
+        }
+        other => panic!("expected RequestTimeout after the late send, got {other:?}"),
+    }
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(30),
+        "the reply wait must be bounded by the REMAINING budget (20 s after the \
+         10 s send), not by a fresh request_timeout"
+    );
+}
+
+/// A STALLED WRITE (1-byte duplex buffer, peer never reads) spends the
+/// client's own `request_timeout` — without any external `bound_until`
+/// wrapper, as the old-code test needed — yields
+/// `RequestTimeout(.., Unknown)`: a partial frame may be out, which only
+/// makes sense for a NON-repeatable operation (a timed-out `ping()` is
+/// `NothingApplied` by design — see
+/// `request_timeout_covers_waiting_for_the_writer`) — and CLOSES the
+/// connection through the armed mid-frame cancellation guard.
+#[tokio::test(start_paused = true)]
+async fn request_timeout_covers_a_stalled_write() {
+    let (client_io, server_io) = tokio::io::duplex(1);
+    let (_srv_r, _srv_w) = tokio::io::split(server_io); // peer never reads
+    let (c_r, c_w) = tokio::io::split(client_io);
+    let client = Client::for_test_with_timeout(
+        c_r,
+        c_w,
+        LifecycleHooks::default(),
+        Some(Duration::from_secs(30)),
+    );
+
+    // A non-repeatable operation (a DDL rename): the `Unknown` outcome
+    // means the server may have applied it, so the caller cannot retry
+    // blindly — exactly the situation a stalled write on a write creates.
+    let mut rename = Batch::new();
+    rename.op("rename", ddl::rename_table("a", "b").build());
+    let raced = tokio::time::timeout(
+        Duration::from_secs(120),
+        client.execute("timeout-db", built(rename)),
+    )
+    .await;
+    match raced.expect("the stalled write must resolve at the request budget") {
+        Err(ClientError::RequestTimeout(d, crate::LostOutcome::Unknown)) => {
+            assert_eq!(d, Duration::from_secs(30));
+        }
+        other => panic!("expected RequestTimeout on a stalled write, got {other:?}"),
+    }
+    assert!(
+        client.lifecycle_for_test().cause().is_some(),
+        "an interrupted frame must close the connection"
+    );
+}
+
+/// A `handshake_timeout` beyond the monotonic clock's range (e.g.
+/// `Duration::MAX`) is REFUSED with an error — the old code panicked on the
+/// unrepresentable `Instant::now() + d`.
+#[test]
+fn an_unrepresentable_handshake_timeout_is_refused_not_panicking() {
+    let err = crate::client::deadline_from_now(Some(Duration::MAX))
+        .expect_err("an unrepresentable deadline must be refused");
+    assert!(matches!(err, ClientError::Handshake { .. }), "got {err:?}");
+    // A plain limit stays representable; unset stays unbounded.
+    assert!(
+        crate::client::deadline_from_now(Some(Duration::from_secs(30)))
+            .unwrap()
+            .is_some()
+    );
+    assert!(crate::client::deadline_from_now(None).unwrap().is_none());
+}
+
+/// The SAME refusal must hold on the PUBLIC connection path: `Client::connect`
+/// with an unrepresentable `handshake_timeout` (e.g. `Duration::MAX`) must
+/// return the typed handshake error instead of panicking on
+/// `Instant::now() + d` — and refuse BEFORE dialing (the peer below is never
+/// contacted).
+#[tokio::test]
+async fn an_unrepresentable_handshake_timeout_is_refused_on_the_public_connect_path() {
+    // The listener only proves the error is raised before any dial attempt.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral listener");
+    let addr: SocketAddr = listener.local_addr().expect("listener addr");
+    let opts = ConnectOptions {
+        addr,
+        server_name: "localhost".into(),
+        username: "timeout-probe".into(),
+        password: Zeroizing::new(b"unused".to_vec()),
+        accept_new_host: true,
+        trusted_pin: None,
+        connect_timeout: None,
+        handshake_timeout: Some(Duration::MAX),
+        request_timeout: None,
+    };
+    assert!(
+        matches!(
+            Client::connect(opts).await,
+            Err(ClientError::Handshake { .. })
+        ),
+        "an unrepresentable handshake_timeout must be refused on connect"
+    );
+}
+
+#[test]
+fn an_explicit_deadline_is_kept_without_classifying_the_batch() {
+    let mut long = Batch::new();
+    long.op("rename", ddl::rename_table("a", "b").build());
+    let long = built(long);
+    let five = Duration::from_secs(5);
+    reset_long_batch_walks();
+    assert_eq!(batch_deadline(Some(five), &long), Some(five));
+    // An explicit limit answers without walking the batch for a default.
+    assert_eq!(long_batch_walks(), 0);
+    assert_eq!(batch_deadline(Some(Duration::ZERO), &long), None);
+    assert_eq!(long_batch_walks(), 0);
+    // Unset still classifies.
+    assert_eq!(batch_deadline(None, &long), None);
+    assert_eq!(long_batch_walks(), 1);
 }

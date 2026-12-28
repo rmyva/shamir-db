@@ -93,17 +93,56 @@ struct PauseAfterManifest {
     resume: Mutex<mpsc::Receiver<()>>,
 }
 
+/// Blocks until the parent resumes the verifier. A DROPPED resume sender
+/// ends the pause too (#2713): it means the parent inside `thread::scope`
+/// failed and is unwinding — the reader must not then sit out the full
+/// `VERIFY_TIMEOUT` while the scope join waits for it.
+fn wait_for_resume(resume: &Mutex<mpsc::Receiver<()>>) {
+    match resume
+        .lock()
+        .expect("resume receiver")
+        .recv_timeout(VERIFY_TIMEOUT)
+    {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("resume verifier after prune: timed out"),
+    }
+}
+
 impl<S: Subscriber> Layer<S> for PauseAfterManifest {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         if event.metadata().target() == "shamir_sync::snapshot_verify" {
             self.loaded.try_send(()).expect("signal manifest loaded");
-            self.resume
-                .lock()
-                .expect("resume receiver")
-                .recv_timeout(VERIFY_TIMEOUT)
-                .expect("resume verifier after prune");
+            wait_for_resume(&self.resume);
         }
     }
+}
+
+/// The reader must end promptly when the resume sender is dropped (#2713):
+/// before this, a parent failure before `on_staged` left the reader waiting
+/// out the whole `VERIFY_TIMEOUT` during the scope's unwind.
+#[test]
+fn a_dropped_resume_sender_ends_the_pause() {
+    let (_temp, root) = private_root();
+    let snapshot = copy(&root, "20200101_000001", 1, Some(OWNER));
+    let (loaded_tx, loaded_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    drop(resume_tx);
+    thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let subscriber = tracing_subscriber::registry().with(PauseAfterManifest {
+                loaded: loaded_tx,
+                resume: Mutex::new(resume_rx),
+            });
+            tracing::subscriber::with_default(subscriber, || verify_manifest(&snapshot))
+        });
+        loaded_rx
+            .recv_timeout(VERIFY_TIMEOUT)
+            .expect("verifier loaded the manifest");
+        reader
+            .join()
+            .expect("reader ends on a closed resume channel")
+            .expect("snapshot verifies");
+    });
 }
 
 #[test]
@@ -550,11 +589,14 @@ fn tagging_under_held_read_lease_completes_without_visible_staged_file() {
     crate::sync::durability::backup::provision_snapshot_lease(&root).expect("provision the marker");
 
     let (loaded_tx, loaded_rx) = mpsc::sync_channel(1);
-    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
-    let (verified_tx, verified_rx) = mpsc::sync_channel::<bool>(1);
 
     let reader_snapshot = fresh.clone();
     thread::scope(|scope| {
+        // Senders/receivers paired with the reader live INSIDE the scope
+        // (#2713): if the parent fails before `on_staged`, they drop during
+        // the unwind and unblock the reader instead of hanging the join.
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let (verified_tx, verified_rx) = mpsc::sync_channel::<bool>(1);
         let reader = scope.spawn(move || {
             let subscriber = tracing_subscriber::registry().with(PauseAfterManifest {
                 loaded: loaded_tx,
@@ -562,9 +604,9 @@ fn tagging_under_held_read_lease_completes_without_visible_staged_file() {
             });
             let report =
                 tracing::subscriber::with_default(subscriber, || verify_manifest(&reader_snapshot));
-            verified_tx
-                .send(report.is_ok())
-                .expect("report the verifier verdict");
+            // The parent may already have failed: never let the verdict
+            // report panic during unwind.
+            let _ = verified_tx.send(report.is_ok());
         });
 
         // The verifier has loaded the manifest: its shared lease is held

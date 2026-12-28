@@ -17,6 +17,8 @@ use crate::subscriptions::decode_cache::{cache_evict_up_to, cache_get, cache_ins
 use crate::subscriptions::deliver_cache::{
     deliver_cache_evict_up_to, deliver_cache_get, deliver_cache_insert,
 };
+use crate::subscriptions::instance_guard::acquire_instance_guard;
+use std::sync::Arc;
 
 /// The repository instance the decode-cache tests key by.
 const DB: u64 = 0xD1;
@@ -92,49 +94,47 @@ fn deliver_cache_survivor_set_after_eviction_matches_retain_semantics() {
 
 /// Eviction idempotency + CAS gate: a second call with the same `up_to`
 /// is a no-op. Locks in the `evicted_up_to` CAS behavior so a future
-/// rewrite cannot drop it accidentally.
+/// rewrite cannot drop it accidentally. Its own instance token: the test
+/// asserts survivors at versions a parallel test's mark could exceed.
 #[test]
 fn decode_cache_evict_is_idempotent_for_same_threshold() {
+    let instance: u64 = 0xB10_0D01;
     for cv in 1..=5u64 {
-        cache_insert(DB, cv, 0, None);
+        cache_insert(instance, cv, 0, None);
     }
-    cache_evict_up_to(DB, 3);
+    cache_evict_up_to(instance, 3);
     // Survivors: cv=4, 5.
-    assert!(cache_get(DB, 4, 0).is_some());
-    assert!(cache_get(DB, 5, 0).is_some());
-    assert!(cache_get(DB, 1, 0).is_none());
+    assert!(cache_get(instance, 4, 0).is_some());
+    assert!(cache_get(instance, 5, 0).is_some());
+    assert!(cache_get(instance, 1, 0).is_none());
 
     // Second evict at the same threshold: no-op, no panic, survivors unchanged.
-    cache_evict_up_to(DB, 3);
-    assert!(cache_get(DB, 4, 0).is_some());
-    assert!(cache_get(DB, 5, 0).is_some());
+    cache_evict_up_to(instance, 3);
+    assert!(cache_get(instance, 4, 0).is_some());
+    assert!(cache_get(instance, 5, 0).is_some());
 
     // Lower threshold: no-op (CAS gate prevents regression).
-    cache_evict_up_to(DB, 2);
-    assert!(cache_get(DB, 4, 0).is_some());
-    assert!(cache_get(DB, 5, 0).is_some());
+    cache_evict_up_to(instance, 2);
+    assert!(cache_get(instance, 4, 0).is_some());
+    assert!(cache_get(instance, 5, 0).is_some());
 
     // Higher threshold evicts further.
-    cache_evict_up_to(DB, 4);
-    assert!(cache_get(DB, 4, 0).is_none());
-    assert!(cache_get(DB, 5, 0).is_some());
+    cache_evict_up_to(instance, 4);
+    assert!(cache_get(instance, 4, 0).is_none());
+    assert!(cache_get(instance, 5, 0).is_some());
 }
 
-/// Insert overwrite semantics: a second insert at the same key returns
-/// a fresh Arc and overwrites the cached value. Documents the behavior
-/// the migration must preserve.
+/// Insert semantics: a second insert at the same key returns a fresh Arc
+/// and does not panic. Identity of the kept value is asserted by
+/// `b10_duplicate_insert_keeps_first_cached_arc_identity` below.
 #[test]
-fn decode_cache_insert_overwrites_existing_key() {
-    let _ = cache_insert(DB, 100, 0, None);
-    let first = cache_get(DB, 100, 0);
-    assert!(first.is_some());
+fn decode_cache_insert_at_the_same_key_twice_is_safe() {
+    let instance: u64 = 0xB10_0D02;
+    let _ = cache_insert(instance, 100, 0, None);
+    assert!(cache_get(instance, 100, 0).is_some());
 
-    // Re-insert at the same key: must succeed and the cached Arc must
-    // resolve to the new value (None in both cases here, but the
-    // important thing is no panic on double-insert).
-    let _ = cache_insert(DB, 100, 0, None);
-    let second = cache_get(DB, 100, 0);
-    assert!(second.is_some());
+    let _ = cache_insert(instance, 100, 0, None);
+    assert!(cache_get(instance, 100, 0).is_some());
 }
 
 /// Reads on cache miss return None — both before and after the
@@ -255,4 +255,209 @@ fn eviction_of_one_repository_leaves_and_reaches_the_others() {
     deliver_cache_evict_up_to(quiet, 500);
     assert!(cache_get(quiet, 500, 0).is_none());
     assert!(deliver_cache_get(quiet, 500, 0, 0, 0).is_none());
+}
+
+// ===========================================================================
+// B10 (#2667): caches must not outlive their repository instance, and a
+// replay below the eviction mark must not refill them.
+// ===========================================================================
+
+/// B10-2: an insert at or below the instance's eviction mark is refused —
+/// a resumed subscription replaying already-evicted history must not park
+/// the evicted versions back into either cache. Insert above the mark
+/// still works, and the returned value is produced regardless (the caller
+/// delivers it, it just is not cached).
+#[test]
+fn b10_insert_below_eviction_mark_is_refused_in_both_caches() {
+    let db: u64 = 0xB10_0001;
+    cache_insert(db, 1, 0, None);
+    cache_insert(db, 5, 0, None);
+    cache_evict_up_to(db, 5);
+    assert!(cache_get(db, 1, 0).is_none());
+
+    // Replayed version 3 (<= mark 5): delivered but NOT cached.
+    let replayed = cache_insert(db, 3, 0, None);
+    assert!(
+        cache_get(db, 3, 0).is_none(),
+        "replay below the mark must not refill"
+    );
+    assert!(Arc::strong_count(&replayed) == 1);
+
+    // A live version above the mark still caches.
+    cache_insert(db, 6, 0, None);
+    assert!(cache_get(db, 6, 0).is_some());
+
+    let ddb: u64 = 0xB10_0002;
+    deliver_cache_insert(ddb, 1, 0, 0, 0, vec![1]);
+    deliver_cache_evict_up_to(ddb, 1);
+    let replayed_bytes = deliver_cache_insert(ddb, 1, 0, 0, 0, vec![9]);
+    assert!(deliver_cache_get(ddb, 1, 0, 0, 0).is_none());
+    assert_eq!(replayed_bytes.as_slice(), &[9]);
+    deliver_cache_insert(ddb, 2, 0, 0, 0, vec![2]);
+    assert!(deliver_cache_get(ddb, 2, 0, 0, 0).is_some());
+}
+
+/// B10-2 edge: a duplicate insert at an UNevicted key keeps the FIRST
+/// writer's Arc (TreeIndex insert-once); the caller's own value is still
+/// returned. Identity is compared with `Arc::ptr_eq`, not `is_some()`.
+#[test]
+fn b10_duplicate_insert_keeps_first_cached_arc_identity() {
+    let db: u64 = 0xB10_0003;
+    let first = cache_insert(db, 10, 0, None);
+    let got = cache_get(db, 10, 0).expect("entry cached");
+    assert!(Arc::ptr_eq(&first, &got), "first writer must win");
+
+    let second = cache_insert(db, 10, 0, None);
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "the caller gets its own Arc back"
+    );
+    let got_after = cache_get(db, 10, 0).expect("entry still cached");
+    assert!(
+        Arc::ptr_eq(&first, &got_after),
+        "cache keeps the first value"
+    );
+}
+
+/// B10-1: dropping the LAST guard of an instance purges every entry and
+/// the eviction mark of that instance from both caches; entries of another
+/// instance stay. After the purge the mark is gone, so even an old version
+/// caches again for a fresh instance under the same token.
+#[test]
+fn b10_last_guard_drop_purges_instance_entries_and_mark() {
+    let db: u64 = 0xB10_0004;
+    let other: u64 = 0xB10_0005;
+    let guard = acquire_instance_guard(db);
+    cache_insert(db, 1, 0, None);
+    cache_insert(db, 2, 0, None);
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![1]);
+    cache_evict_up_to(db, 1);
+    deliver_cache_evict_up_to(db, 1);
+    cache_insert(other, 1, 0, None);
+
+    // Before the drop: the deliver mark (1) blocks version 1 in the deliver
+    // cache, while the never-evicted version 2 stays live in both caches.
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![0xDE, 0xAD]);
+    assert!(deliver_cache_get(db, 1, 0, 0, 0).is_none());
+    assert!(cache_get(db, 2, 0).is_some());
+    deliver_cache_insert(db, 2, 0, 0, 0, vec![2]);
+    assert!(deliver_cache_get(db, 2, 0, 0, 0).is_some());
+
+    drop(guard);
+    assert!(cache_get(db, 1, 0).is_none());
+    assert!(cache_get(db, 2, 0).is_none());
+    assert!(deliver_cache_get(db, 1, 0, 0, 0).is_none());
+    // The live version 2 is purged with the instance as well.
+    assert!(deliver_cache_get(db, 2, 0, 0, 0).is_none());
+    // The neighbour instance is untouched.
+    assert!(cache_get(other, 1, 0).is_some());
+
+    // The mark was removed with the entries: an insert at the formerly
+    // evicted version caches again, with its own distinctive bytes.
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![0xBE, 0xEF]);
+    let got = deliver_cache_get(db, 1, 0, 0, 0).expect("mark gone: version 1 caches again");
+    assert_eq!(got.as_slice(), &[0xBE, 0xEF]);
+    cache_insert(db, 1, 0, None);
+    assert!(cache_get(db, 1, 0).is_some());
+}
+
+/// B10-1: closing ONE of two subscribers must not clear what the other
+/// still uses; the purge happens exactly when the last guard drops.
+#[test]
+fn b10_purge_happens_only_when_the_last_subscriber_leaves() {
+    let db: u64 = 0xB10_0006;
+    let first = acquire_instance_guard(db);
+    let second = acquire_instance_guard(db);
+    cache_insert(db, 1, 0, None);
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![1]);
+
+    drop(first);
+    assert!(
+        cache_get(db, 1, 0).is_some(),
+        "one subscriber left — entries stay"
+    );
+    assert!(deliver_cache_get(db, 1, 0, 0, 0).is_some());
+
+    drop(second);
+    assert!(
+        cache_get(db, 1, 0).is_none(),
+        "last subscriber gone — purged"
+    );
+    assert!(deliver_cache_get(db, 1, 0, 0, 0).is_none());
+}
+
+/// B10-2, edge: commit version zero sits at the mark floor (`evicted_up_to`
+/// defaults to 0, and journal versions start at 1). The refill guard refuses
+/// it in both caches; the per-event eviction would never reach it.
+#[test]
+fn b10_version_zero_is_never_cached() {
+    let db: u64 = 0xB10_0008;
+    cache_insert(db, 0, 0, None);
+    deliver_cache_insert(db, 0, 0, 0, 0, vec![0]);
+    assert!(cache_get(db, 0, 0).is_none());
+    assert!(deliver_cache_get(db, 0, 0, 0, 0).is_none());
+    // Version 1, the real journal floor, is cached normally.
+    cache_insert(db, 1, 0, None);
+    deliver_cache_insert(db, 1, 0, 0, 0, vec![1]);
+    assert!(cache_get(db, 1, 0).is_some());
+    assert!(deliver_cache_get(db, 1, 0, 0, 0).is_some());
+}
+
+/// B10-2, replay after eviction, signal-driven: the replayer runs exactly
+/// between two evictions, so each assertion has one deterministic outcome —
+/// no unsignalled loop. A version at or below the current mark is refused;
+/// a version above it is cached and then removed by the next eviction, so
+/// nothing at or below the final mark is ever parked. Red on the code
+/// before the B10 repair: the refill guard did not exist, so the replayed
+/// inserts stayed cached with no later eviction reaching them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b10_replay_between_evictions_is_never_parked() {
+    let db: u64 = 0xB10_0007;
+    for cv in 1..=10 {
+        cache_insert(db, cv, 0, None);
+        deliver_cache_insert(db, cv, 0, 0, 0, vec![cv as u8]);
+    }
+    cache_evict_up_to(db, 5);
+    deliver_cache_evict_up_to(db, 5);
+
+    // The replayer runs exactly after the eviction of version 6 (its task is
+    // spawned only once that eviction has returned) and is joined before the
+    // eviction of 7 — the order is fully deterministic.
+    cache_evict_up_to(db, 6);
+    deliver_cache_evict_up_to(db, 6);
+    let replay = tokio::task::spawn(async move {
+        cache_insert(db, 3, 2, None);
+        deliver_cache_insert(db, 3, 0, 0, 0, vec![3]);
+        cache_insert(db, 7, 2, None);
+        deliver_cache_insert(db, 7, 0, 0, 0, vec![7]);
+    });
+    replay.await.expect("replay task");
+
+    // Version 3 is at or below the mark 6: refused, not parked.
+    assert!(cache_get(db, 3, 2).is_none());
+    assert!(deliver_cache_get(db, 3, 0, 0, 0).is_none());
+    // Version 7 was above the mark when replayed: cached…
+    assert!(cache_get(db, 7, 2).is_some());
+    assert!(deliver_cache_get(db, 7, 0, 0, 0).is_some());
+    // …and removed by the next eviction, never parked.
+    cache_evict_up_to(db, 7);
+    deliver_cache_evict_up_to(db, 7);
+    assert!(cache_get(db, 7, 2).is_none());
+    assert!(deliver_cache_get(db, 7, 0, 0, 0).is_none());
+
+    cache_evict_up_to(db, 8);
+    deliver_cache_evict_up_to(db, 8);
+    for cv in 1..=8 {
+        assert!(
+            cache_get(db, cv, 2).is_none() && cache_get(db, cv, 0).is_none(),
+            "decode: cv={cv} is at or below the mark and must not be parked"
+        );
+        assert!(
+            deliver_cache_get(db, cv, 0, 0, 0).is_none(),
+            "deliver: cv={cv} is at or below the mark and must not be parked"
+        );
+    }
+    // Versions above the mark survive.
+    assert!(cache_get(db, 9, 0).is_some());
+    assert!(deliver_cache_get(db, 9, 0, 0, 0).is_some());
 }

@@ -4,9 +4,9 @@
 //! Same structural class as the #589 fix for the `cells` map
 //! (`crates/storage/shamir-tx/src/mvcc_store/mod.rs::publish_cell`, commit
 //! `7a4abf62`). The per-table `locks` scc map previously mixed:
-//! * `lock_key`      — `self.locks.entry_async(key).await`  (every Level-3
+//! * `lock_key`      — `self.inner.locks.entry_async(key).await`  (every Level-3
 //!   pessimistic lock acquisition).
-//! * `release_locks` — `self.locks.get_sync(key)`           (every Level-3
+//! * `release_locks` — `self.inner.locks.get_sync(key)`           (every Level-3
 //!   commit AND abort, via `release_pessimistic_locks`, called from
 //!   `crates/engine/shamir-engine/src/tx/commit.rs:825-826`).
 //!

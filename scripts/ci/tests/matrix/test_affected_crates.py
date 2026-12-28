@@ -407,5 +407,26 @@ class ValidateArgsTest(unittest.TestCase):
                 ac.validate_args(line)
 
 
+class TestTestShNoNameBasedReaper(unittest.TestCase):
+    """Regression (audit D5 2.4): scripts/test.sh must not kill processes
+    selected by NAME.
+
+    The removed Windows reaper matched `shamir_[a-z_]+-[0-9a-f]` substrings
+    of binary names via tasklist/taskkill with no path or ownership check,
+    so it could kill same-named binaries from other checkouts while missing
+    real integration targets (`crash_recovery-<hash>.exe` has no `shamir_`
+    prefix). Process lifetime now belongs to the run itself (nextest
+    per-test timeouts + the crash-child parent's bounded deadline).
+    """
+
+    def test_no_taskkill_or_tasklist(self):
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[4]
+        text = (root / "scripts" / "test.sh").read_text(encoding="utf-8")
+        for banned in ("taskkill", "tasklist", "shamir_[a-z_]+-[0-9a-f]"):
+            self.assertNotIn(banned, text, f"test.sh must not contain {banned!r}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -362,3 +362,15 @@ async fn admin_replies_come_back_with_their_member_names() {
         })]
     );
 }
+
+#[test]
+fn probing_reuses_the_repo_key_for_a_repeated_field_call() {
+    let names = NameScopes::probing(Box::new(|_| None));
+    let scope = names.repo("main");
+    let first = scope.field("missing").expect("placeholder id");
+    let second = scope.field("missing").expect("placeholder id");
+    assert_eq!(first, second);
+    assert_eq!(Some(first), FieldId::new(1 << 62));
+    assert!(names.resolved().is_none());
+    assert_eq!(names.repo_key_copies(), 1);
+}

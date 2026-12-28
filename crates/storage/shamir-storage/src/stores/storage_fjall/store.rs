@@ -394,6 +394,35 @@ impl Store for FjallStore {
         .map_err(|e| DbError::Internal(e.to_string()))?
     }
 
+    /// Vectored existence probe (#2726 prefix semantics): one
+    /// `spawn_blocking` loop over `keyspace.get`, like `get_many` above.
+    /// Ordered one result per key up to and including the first error;
+    /// `NotFound` maps to `Ok(false)`.
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let keyspace = self.keyspace.clone();
+        task::spawn_blocking(move || -> Vec<DbResult<bool>> {
+            let mut out = Vec::with_capacity(keys.len());
+            for k in keys {
+                match keyspace.get(&k[..]) {
+                    // §1.1: zero-copy conversion (see `get`).
+                    Ok(Some(_)) => out.push(Ok(true)),
+                    Ok(None) => out.push(Ok(false)),
+                    Err(e) => {
+                        out.push(Err(DbError::Storage(e.to_string())));
+                        // Stop at the first error; nothing after it.
+                        break;
+                    }
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_else(|e| vec![Err(DbError::Internal(e.to_string()))])
+    }
+
     async fn remove(&self, key: RecordKey) -> DbResult<bool> {
         let keyspace = self.keyspace.clone();
         task::spawn_blocking(move || -> DbResult<bool> {

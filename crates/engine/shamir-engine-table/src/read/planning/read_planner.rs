@@ -76,6 +76,19 @@ fn equality_lookups(value: &FilterValue) -> Option<Vec<Vec<InnerValue>>> {
     )
 }
 
+/// #2725: drop duplicate physical lookup forms, keeping the FIRST occurrence
+/// order. `lookup_equal` unions the ids each form returns anyway, so a
+/// repeated form only re-searches the index and re-walks the same id list —
+/// D repeats of a key with P rows under it cost D×P visits instead of P.
+/// Distinct numeric representations of one value (`Int(7)` vs `Float(7.0)`)
+/// are different physical keys and are all kept.
+fn dedup_lookup_sets(sets: Vec<Vec<InnerValue>>) -> Vec<Vec<InnerValue>> {
+    sets.into_iter()
+        .collect::<shamir_collections::TSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// Whether nulls, absent fields among them, come first under this item.
 pub(in crate::read) fn nulls_come_first(item: &OrderByItem) -> bool {
     let default = match item.direction {
@@ -255,6 +268,9 @@ impl TableManager {
                 for v in values {
                     sets.extend(equality_lookups(v)?);
                 }
+                // #2725: dedup physical keys before the lookups, keeping the
+                // first-occurrence order.
+                let sets = idx.dedup(sets);
                 if sets.is_empty() {
                     return None;
                 }
@@ -332,10 +348,16 @@ impl TableManager {
                             }
                         }
                         if all_literal && !sets.is_empty() {
+                            // #2725: dedup physical keys before the lookups,
+                            // keeping the first-occurrence order and every
+                            // distinct numeric form (the chosen index dedups
+                            // again by its own effective keys at point of
+                            // use).
+                            let lookup_sets = dedup_lookup_sets(sets);
                             items.push(IndexableItem {
                                 filter_idx: i,
                                 field_path: fp,
-                                lookup_sets: sets,
+                                lookup_sets,
                             });
                         }
                     }
@@ -391,8 +413,11 @@ impl TableManager {
         let (index, item) = [EqIndexKind::Unique, EqIndexKind::Hash, EqIndexKind::Sorted]
             .iter()
             .find_map(|kind| planned.iter().find(|(index, _)| index.kind() == *kind))?;
+        // #2725: dedup only here, at the point of use — the exact sets above
+        // keep the And compound (composite) eligibility checks unchanged.
+        let lookup_sets = index.dedup(item.lookup_sets.clone());
         let residual = Self::build_residual(filters, &[item.filter_idx]);
-        Some((*index, item.lookup_sets.clone(), residual))
+        Some((*index, lookup_sets, residual))
     }
 
     /// Build residual filter from And children, excluding consumed indices.

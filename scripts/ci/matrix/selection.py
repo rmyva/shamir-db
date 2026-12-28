@@ -155,6 +155,9 @@ def role(pkg: dict, path: str, root: str, content_provider=None,
         if local == source:
             return "integration", name
     if "src" in parts and ("tests" in parts or PurePosixPath(local).name.endswith("_tests.rs")):
+        # Without lib tests only the integration targets can read this file.
+        if targets and not _has_test_targets(pkg, root)[0]:
+            return "integration_all", None
         return "unit", None
     if parts and parts[0] in {"benches", "examples"}:
         return "check", None

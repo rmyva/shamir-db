@@ -143,6 +143,10 @@ impl Store for ReadCacheStore {
         self.cache.get_many(keys).await
     }
 
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        self.cache.get_many_existence(keys).await
+    }
+
     fn iter_stream(&self, batch_size: usize) -> RecordStream {
         self.backing().iter_stream(batch_size)
     }

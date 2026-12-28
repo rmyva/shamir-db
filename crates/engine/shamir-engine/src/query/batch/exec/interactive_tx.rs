@@ -98,7 +98,13 @@ pub async fn execute_in_open_tx(
     tx: &mut shamir_tx::TxContext,
 ) -> Result<BatchResponse, BatchError> {
     let scope = auth.root_scope();
-    on_heap(|| execute_in_open_tx_with_scope(auth, resolver, admin, invoker, tx, &scope)).await
+    on_heap(|| {
+        // #2727: per-request validated-program cache for this whole future.
+        crate::query::filter::PatternBudget::scope(execute_in_open_tx_with_scope(
+            auth, resolver, admin, invoker, tx, &scope,
+        ))
+    })
+    .await
 }
 
 // Share the entire entry implementation so tests can inject an already-expired

@@ -89,6 +89,25 @@ fn encode_prereserved<T: Serialize>(val: &T) -> Result<Vec<u8>, rmp_serde::encod
     Ok(buf)
 }
 
+/// Dispatch tasks run in a `JoinSet`: `join_next` yields `None` when the
+/// set is empty, `Some(Ok(()))` for a normal completion (which just frees
+/// a slot) and `Some(Err(e))` for a failed task. A dispatch panic is fatal
+/// for the connection; report it here (other completions are not panics
+/// and need no action).
+fn dispatch_task_panicked(
+    joined: Option<Result<(), tokio::task::JoinError>>,
+    context: &str,
+) -> bool {
+    let Some(Err(e)) = joined else {
+        return false;
+    };
+    if !e.is_panic() {
+        return false;
+    }
+    tracing::error!("dispatch task panicked while {context}: {:?}", e);
+    true
+}
+
 /// Wrap an already-serialized payload into a length-prefixed buffer.
 /// `None` when the payload does not fit the wire's `u32` prefix.
 pub(crate) fn prereserve_frame(payload: &[u8]) -> Option<Vec<u8>> {
@@ -349,19 +368,38 @@ async fn run_request_loop<R, W>(
         // Acquire a semaphore permit (back-pressure gate).
         // When all max_in_flight slots are taken this awaits the release of
         // an existing permit by a completing dispatch task.
+        //
+        // §B8/B21: a dispatch panic releases its permit without producing a
+        // frame or an EOF, so `acquire_owned` alone may not observe it and
+        // the loop could wait until the idle timeout. Observe the JoinSet
+        // while waiting (never polling an empty set): a normal completion
+        // just frees a slot and we keep waiting; a panic closes the
+        // connection immediately.
         reader.set_reader_parked(true);
-        let permit = tokio::select! {
-            biased;
-            _ = &mut drain => break,
-            _ = &mut superseded => break,
-            _ = &mut ended_signal => break,
-            result = semaphore.clone().acquire_owned() => match result {
-                Ok(permit) => permit,
-                Err(_) => break,
-            },
-            _ = &mut writer_handle => { writer_done = true; break; }
+        let permit = loop {
+            tokio::select! {
+                biased;
+                _ = &mut drain => break None,
+                _ = &mut superseded => break None,
+                _ = &mut ended_signal => break None,
+                joined = join_set.join_next(), if !join_set.is_empty() => {
+                    if dispatch_task_panicked(joined, "a permit was awaited") {
+                        break None;
+                    }
+                    // Normal completion: a slot is free, keep waiting.
+                    continue;
+                }
+                result = semaphore.clone().acquire_owned() => match result {
+                    Ok(permit) => break Some(permit),
+                    Err(_) => break None,
+                },
+                _ = &mut writer_handle => { writer_done = true; break None; }
+            }
         };
         reader.set_reader_parked(false);
+        let Some(permit) = permit else {
+            break;
+        };
         // A ReplyAndClose dispatch task may have completed while admission waited.
         if close_requested.load(Ordering::Relaxed) {
             drop(permit);
@@ -372,47 +410,75 @@ async fn run_request_loop<R, W>(
         // the writer task exits (e.g. after ReplyAndClose or a write error)
         // the reader does not block forever waiting for data from a client
         // that is intentionally holding the TCP connection open.
-        // Cancel-safety of the read branch is not required — when the writer
-        // branch fires we discard the partial read and tear down immediately.
+        //
+        // §B8/B21: the read future is pinned ONCE and must not be dropped and
+        // restarted — dropping it mid-frame would lose the already-read
+        // bytes. The JoinSet is observed in the same select! (never polling
+        // an empty set): a dispatch completing normally keeps waiting on the
+        // SAME pinned read; a dispatch panic is fatal for the connection and
+        // wakes this wait immediately instead of idling to the idle timeout.
         let mut frame_buf = Vec::new();
         let body_bytes;
-        tokio::select! {
-            read_res = reader.read_frame_admitted(MAX_FRAME_SIZE_DEFAULT, &mut frame_buf, &request_budget) => {
-                match read_res {
-                    Ok(guard) => body_bytes = guard,
-                    Err(e) => {
-                        close_intent.set(&e);
+        {
+            let read_fut =
+                reader.read_frame_admitted(MAX_FRAME_SIZE_DEFAULT, &mut frame_buf, &request_budget);
+            tokio::pin!(read_fut);
+            'await_frame: loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut drain => {
+                        // Teardown path is protected by the outer ConnScope.
                         drop(permit);
-                        break;
+                        break 'conn;
+                    }
+                    _ = &mut superseded => {
+                        drop(permit);
+                        break 'conn;
+                    }
+                    _ = &mut ended_signal => {
+                        drop(permit);
+                        break 'conn;
+                    }
+                    joined = join_set.join_next(), if !join_set.is_empty() => {
+                        if dispatch_task_panicked(joined, "a frame was being read") {
+                            drop(permit);
+                            break 'conn;
+                        }
+                        // Normal completion: keep the SAME pinned read —
+                        // its already-received bytes stay valid.
+                        continue 'await_frame;
+                    }
+                    _ = &mut writer_handle => {
+                        // Writer task exited (ReplyAndClose sent, or write
+                        // error). Tear down immediately; do not block on a
+                        // lingering client. Cancel-safety of the read branch
+                        // is not required here — the connection ends now.
+                        drop(permit);
+                        writer_done = true;
+                        break 'conn;
+                    }
+                    _ = &mut idle_timer => {
+                        // Timer is pinned and reset after each complete
+                        // application frame; control-only WS traffic never
+                        // reaches this branch.
+                        tracing::info!(idle_timeout_secs = ctx.idle_timeout.as_secs(), "connection idle timeout");
+                        drop(permit);
+                        break 'conn;
+                    }
+                    read_res = &mut read_fut => {
+                        match read_res {
+                            Ok(guard) => {
+                                body_bytes = guard;
+                                break 'await_frame;
+                            }
+                            Err(e) => {
+                                close_intent.set(&e);
+                                drop(permit);
+                                break 'conn;
+                            }
+                        }
                     }
                 }
-            }
-            _ = &mut writer_handle => {
-                // Writer task exited (ReplyAndClose sent, or write error).
-                // Tear down immediately; do not block on a lingering client.
-                drop(permit);
-                writer_done = true;
-                break;
-            }
-            _ = &mut idle_timer => {
-                // Timer is pinned and reset after each complete application
-                // frame; control-only WS traffic never reaches this branch.
-                tracing::info!(idle_timeout_secs = ctx.idle_timeout.as_secs(), "connection idle timeout");
-                drop(permit);
-                break;
-            }
-            _ = &mut drain => {
-                // Teardown path is protected by the outer ConnScope.
-                drop(permit);
-                break;
-            }
-            _ = &mut superseded => {
-                drop(permit);
-                break;
-            }
-            _ = &mut ended_signal => {
-                drop(permit);
-                break;
             }
         }
 
@@ -648,27 +714,39 @@ async fn run_request_loop<R, W>(
     registry.close_all();
     drop(_close_subscriptions_on_drop);
     if ended.is_cancelled() {
-        let answered = async { while join_set.join_next().await.is_some() {} };
+        // Session-ended drain: admit the already-dispatched requests, but
+        // do not swallow a panic as a quiet cancellation (§B8/B21).
+        let answered = async {
+            while let Some(result) = join_set.join_next().await {
+                // A panic must be recorded, not swallowed as a quiet
+                // cancellation (§B8/B21); any other completion needs no
+                // action in this drain.
+                dispatch_task_panicked(Some(result), "the ended-session drain ran");
+            }
+        };
         let _ = tokio::time::timeout(ENDED_WORK_TIMEOUT, answered).await;
         // The caller of the change closes once it has read its answer; a close
         // from this side would race that as a lost connection. Whatever it
         // still sends is dropped unread.
         reader.set_reader_parked(false);
-        let peer_closed = async {
-            let mut discard = Vec::new();
-            while reader
-                .read_frame_into(MAX_FRAME_SIZE_DEFAULT, &mut discard)
-                .await
-                .is_ok()
-            {}
-        };
+        // §B23: drain raw bytes, never re-parse frames. The reader may have
+        // been cancelled mid-frame; its leftover bytes (e.g. a run of zeros
+        // inside a body) would parse as the graceful-close sentinel and end
+        // this wait before the client actually closes.
+        let peer_closed = reader.drain_until_eof(MAX_FRAME_SIZE_DEFAULT);
         let _ = tokio::time::timeout(ENDED_CLOSE_LINGER, peer_closed).await;
     }
     // Cancel all in-flight dispatch tasks (they hold Arc<conn> + tx clones).
     join_set.abort_all();
     // Drain the JoinSet so aborted tasks drop their Arc<conn>/tx clones
-    // (and their admission permits).
-    while join_set.join_next().await.is_some() {}
+    // (and their admission permits). Aborted tasks end as cancellations;
+    // a panic here must still be recorded, not treated as success (§B21).
+    while let Some(result) = join_set.join_next().await {
+        // Aborted tasks end as cancellations; a panic here must still be
+        // recorded, not treated as success (§B21). Anything else needs no
+        // action in this drain.
+        dispatch_task_panicked(Some(result), "the teardown drain ran");
+    }
     // The session-family slot for this connection is transient: once the
     // connection is gone the family snapshot (matched by connection nonce)
     // must not survive a later reconnect with the same handle.

@@ -10,7 +10,7 @@
  * authenticated proof request frame so the test can pin its wire fields.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { Socket, Platform, Argon2Params } from '../../support/platform.js';
 import { encode, decode } from '../../protocol/framing.js';
 import { serverChallenge } from '../../support/__tests__/challenge-fixtures.js';
@@ -30,7 +30,7 @@ import {
 import { encodeSessionResponseFrame } from '../../../session-wire/session.js';
 import { decodeDbRequest } from '../../support/wire-dict/root/request.js';
 import { encodeDbResponse } from '../../support/wire-dict/root/response.js';
-import { waitFor } from '../../../__tests__/connection/session-wire/session-peer.js';
+import { waitFor, openFakeSessionClient, type FakeClientSession } from '../../../__tests__/connection/session-wire/session-peer.js';
 import { openIpcSocket } from '../../../platform/node.js';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha512';
@@ -59,6 +59,7 @@ describe('openIpcSocket endpoint validation', () => {
 
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (openedClients.length > 0) {
     const c = openedClients.pop()!;
     try {
@@ -251,6 +252,113 @@ function computeServerSignature(platform: Platform, clientNonce: Uint8Array): Ui
   const serverKey = platform.hmacSha256(salted, new TextEncoder().encode('Server Key'));
   return platform.hmacSha256(serverKey, authMessage);
 }
+
+// ─── keepalive timing (real channel, fake timers) ──────────────────────────
+
+/** Quiet period used by the keepalive tests below. */
+const PERIOD = 1_000;
+
+/**
+ * A live session over the fake peer; every ping frame that leaves is
+ * timestamped and answered with a pong. The send timestamps come from the
+ * peer side, so they observe the real `RequestChannel` send (its
+ * `lastSendAt` anchor is set only after a successful `framer.send`) — no
+ * test ever touches the channel's clock by hand.
+ */
+async function keepaliveSession(): Promise<{ s: FakeClientSession; sends: number[] }> {
+  const s = await openFakeSessionClient({ requestTimeoutMs: 0 });
+  openedClients.push(s.client);
+  keepaliveSessions.push(s);
+  const sends: number[] = [];
+  // The handshake is already over: every later frame is a ping request.
+  s.socket.onSend = (body: Uint8Array): void => {
+    sends.push(performance.now());
+    const frame = decodeProofRequestFrame(body);
+    expect(decodeDbRequest(frame.envelope.body)['op']).toBe('ping');
+    s.socket.pushFrame(encodeSessionResponseFrame({
+      requestId: frame.envelope.requestId,
+      res: encodeDbResponse({ kind: 'pong' }),
+    }));
+  };
+  return { s, sends };
+}
+
+/** Keepalive sessions, torn down by the describe's own `afterEach` below. */
+const keepaliveSessions: FakeClientSession[] = [];
+
+/** One real request over the channel: moves the send anchor for the keepalive. */
+async function traffic(s: FakeClientSession): Promise<void> {
+  await s.client.ping();
+}
+
+describe('ShamirClient keepalive timing (fake timers, real channel)', () => {
+  // The schedule's timer must go while the fake clock still owns it; real
+  // timers come back only afterwards (the file's `afterEach` closes up).
+  afterEach(() => {
+    for (const s of keepaliveSessions) s.client.setKeepalive(null);
+    vi.useRealTimers();
+  });
+
+  /** Kill the default keepalive, switch clocks, re-anchor, arm the schedule. */
+  async function armed(): Promise<{ s: FakeClientSession; sends: number[] }> {
+    const { s, sends } = await keepaliveSession();
+    s.client.setKeepalive(null); // the constructor's default: no real timer leaks
+    // The schedule reads the monotonic clock: it has to be faked as well.
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'],
+    });
+    // Real traffic first: the channel anchor was set with the real clock at
+    // dial time; this send re-anchors it on the fake clock.
+    await traffic(s);
+    s.client.setKeepalive(PERIOD);
+    return { s, sends };
+  }
+
+  it('a mid-period send defers the ping exactly one full quiet period', async () => {
+    const { s, sends } = await armed();
+    const t0 = sends[0]!;
+
+    // Traffic at t=500, mid-period.
+    await vi.advanceTimersByTimeAsync(500);
+    await traffic(s);
+
+    // t=1499: only 999 ms of silence since the send — nothing yet.
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sends).toEqual([t0, t0 + 500]);
+
+    // t=1500: exactly one full quiet period after the send — one keepalive ping.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sends).toEqual([t0, t0 + 500, t0 + 1_500]);
+  });
+
+  it('traffic at t=600 pings at t=1600: one quiet period after the send', async () => {
+    const { s, sends } = await armed();
+    const t0 = sends[0]!;
+
+    await vi.advanceTimersByTimeAsync(600);
+    await traffic(s);
+
+    await vi.advanceTimersByTimeAsync(999); // t=1599
+    expect(sends).toEqual([t0, t0 + 600]);
+
+    await vi.advanceTimersByTimeAsync(1); // t=1600
+    expect(sends).toEqual([t0, t0 + 600, t0 + 1_600]);
+  });
+
+  it('re-applying the period in force does not restart the schedule', async () => {
+    const { s, sends } = await armed();
+    const t0 = sends[0]!;
+    // Advance 600 ms, then re-apply the same period twice: the schedule must
+    // keep its phase, so the ping stays at t=1000, not 1600.
+    await vi.advanceTimersByTimeAsync(600);
+    s.client.setKeepalive(PERIOD);
+    s.client.setKeepalive(PERIOD);
+    await vi.advanceTimersByTimeAsync(399); // t=999
+    expect(sends).toEqual([t0]);
+    await vi.advanceTimersByTimeAsync(1); // t=1000
+    expect(sends).toEqual([t0, t0 + 1_000]);
+  });
+});
 
 // ─── tests ──────────────────────────────────────────────────────────────────
 

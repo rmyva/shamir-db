@@ -303,3 +303,102 @@ describe('the Node package: subscriptions of db(name).runLive', () => {
     }
   });
 });
+
+describe('unsubscribe after a local close (report b25)', () => {
+  interface SentBatch { db: string; batch: unknown }
+
+  /** A client that records every unsubscribe batch it is asked to send. */
+  function recordingClient(sent: SentBatch[], failFirst = false) {
+    let first = true;
+    return {
+      executeWithTouch: async (db: string, batch: object) => {
+        if (failFirst && first) {
+          first = false;
+          throw new Error('connection lost');
+        }
+        sent.push({ db, batch });
+        return { results: {} };
+      },
+    } as unknown as import('../client.js').ShamirClient;
+  }
+
+  it('return() before unsubscribe() still sends exactly one op', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(21, router, recordingClient(sent), 'shop');
+    await expect(handle.return()).resolves.toMatchObject({ done: true });
+    expect(router.has(21)).toBe(false); // the local route is gone ...
+    await handle.unsubscribe(); // ... the server side is not
+    expect(sent).toHaveLength(1);
+    expect(sent[0].db).toBe('shop');
+    // A repeated unsubscribe after the confirmed success sends nothing.
+    await handle.unsubscribe();
+    expect(sent).toHaveLength(1);
+  });
+
+  it('concurrent unsubscribe calls share one request', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(22, router, recordingClient(sent), 'shop');
+    await Promise.all([handle.unsubscribe(), handle.unsubscribe()]);
+    expect(sent).toHaveLength(1);
+    expect(router.has(22)).toBe(false);
+  });
+
+  it('after a server `closed` the unsubscribe sends nothing', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(23, router, recordingClient(sent), 'shop');
+    router.route({ push: 'closed', sub: 23, seq: 1 });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
+    await handle.unsubscribe();
+    expect(sent).toHaveLength(0);
+    expect((await handle.next()).done).toBe(true);
+  });
+
+  it('a failed request propagates and a retry sends again', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(24, router, recordingClient(sent, true), 'shop');
+    await expect(handle.unsubscribe()).rejects.toThrow('connection lost');
+    // The failed attempt left the route intact: a retry can go out.
+    expect(router.has(24)).toBe(true);
+    await handle.unsubscribe();
+    expect(sent).toHaveLength(1);
+    expect(router.has(24)).toBe(false);
+  });
+
+  it('the stop function of on() before unsubscribe() sends the op', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(25, router, recordingClient(sent), 'shop');
+    const stop = handle.on(() => {});
+    stop();
+    await handle.unsubscribe();
+    expect(sent).toHaveLength(1);
+    expect(router.has(25)).toBe(false);
+  });
+
+  it('a handle without client context closes locally as before', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(26, router);
+    await expect(handle.return()).resolves.toMatchObject({ done: true });
+    await expect(handle.unsubscribe()).resolves.toBeUndefined();
+    expect((await handle.next()).done).toBe(true);
+  });
+
+  it('the local close sequence resolves the waiter, unregisters, and still unsubscribes', async () => {
+    const router = new SubscriptionRouter();
+    const sent: SentBatch[] = [];
+    const handle = new SubscriptionHandle(27, router, recordingClient(sent), 'shop');
+    const waiting = handle.next(); // a waiter is parked
+    await expect(handle.return()).resolves.toMatchObject({ done: true });
+    // The waiter wakes done (no hang), and the local close unregisters the id.
+    await expect(waiting).resolves.toMatchObject({ done: true });
+    expect(router.has(27)).toBe(false);
+    // The route is gone locally but the server side is not: exactly one op.
+    await handle.unsubscribe();
+    expect(sent).toHaveLength(1);
+    expect(sent[0].db).toBe('shop');
+  });
+});

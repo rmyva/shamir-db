@@ -150,6 +150,35 @@ fn token_identity_is_encoded_once_per_distinct_token() {
     );
 }
 
+// RV-INDEX-TITLECASE: a titlecase letter (U+01C5 `ǅ`, category Lt) is not
+// `is_uppercase()`, yet it folds (`ǅ` → `ǆ`). The old fast path left such a
+// word unchanged, so an inserted `ǅungla` was not found by `ǆungla`.
+#[test]
+fn rv_index_titlecase_folds_in_whitespace_and_unicode() {
+    let ws = WhitespaceTokenizer.tokenize("\u{01C5}ungla \u{01C6}ungla \u{01C4}UNGLA");
+    assert_eq!(
+        ws,
+        vec!["\u{01C6}ungla"; 3],
+        "titlecase, lowercase and uppercase spellings must fold to one token"
+    );
+    let uni = UnicodeTokenizer.tokenize("\u{01C5}ungla,\u{01C6}ungla");
+    assert_eq!(uni, vec!["\u{01C6}ungla", "\u{01C6}ungla"]);
+
+    let borrowed = WhitespaceTokenizer.tokenize("plain 123");
+    assert!(
+        borrowed.iter().all(|t| matches!(t, Cow::Borrowed(_))),
+        "already-lowercase words must stay borrowed"
+    );
+}
+
+#[test]
+fn rv_index_titlecase_folds_in_full_pipeline() {
+    let t = FullTokenizer::new(StemLanguage::Russian, false, false);
+    let doc = t.tokenize("\u{01C5}ungla");
+    let query = t.tokenize("\u{01C6}ungla");
+    assert_eq!(doc, query, "full pipeline must fold titlecase like queries");
+}
+
 // ----- Full tokenizer: stemming -----
 
 #[test]

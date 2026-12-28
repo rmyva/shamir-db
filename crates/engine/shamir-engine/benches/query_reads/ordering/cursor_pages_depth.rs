@@ -19,6 +19,12 @@
 //!   * `pages_deep/10`  — 10 consecutive pages walked from the start.
 //!   * `pages_deep/100` — 100 consecutive pages walked from the start.
 //!
+//! Preflight (e6 #4): before timing, EXPLAIN the page query (planner-only
+//! dry run) and require the `KeysetSeek` plan over a sorted index (`EXPLAIN`
+//! reports `sorted_idx_{name_interned}` numerically — see
+//! `read/dispatch/explain.rs`); walk the full deepest sequence once with
+//! every row's `y` checked.
+//!
 //! Because each page's seek key depends on the previous page's result, the
 //! whole `depth`-page walk is one indivisible unit of work per iteration —
 //! there is no shared-fixture split point inside a single cell the way
@@ -39,7 +45,7 @@ use shamir_engine::query::filter::eval_context::FilterContext;
 use shamir_engine::table::table_manager::TableManager;
 use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::query::Query;
-use shamir_query_types::read::FieldId;
+use shamir_query_types::read::{FieldId, PlanType};
 use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::Store;
@@ -106,12 +112,16 @@ async fn dict_scope(table: &TableManager) -> Rc<dyn FieldResolver> {
     Rc::new(dict)
 }
 
-/// Walk `depth` consecutive keyset pages starting from the very beginning
-/// of the `y` range, deriving each page's seek key from the last row of the
-/// previous page (the "next cursor" a real client would resend). Returns
-/// the total row count actually seen, purely so `black_box` has something
-/// real to hold onto and the loop can't be trivially optimized away.
-async fn walk_pages(mgr: &TableManager, depth: usize) -> usize {
+/// Walk `depth` consecutive keyset pages from the start of the `y` range,
+/// deriving each seek key from the previous page's last row. Returns the
+/// total rows seen.
+///
+/// Completeness gate (e6 #2720): with dense unique `y`, page `p` MUST
+/// return exactly `PAGE_SIZE` rows ending at `y = (p+1) * PAGE_SIZE - 1`.
+/// With `check_every_y`, every row's `y` must equal `p * PAGE_SIZE + j` —
+/// the preflight uses this to prove a full non-repeating sequence. Any
+/// violation aborts the bench instead of timing a truncated walk.
+async fn walk_pages(mgr: &TableManager, depth: usize, check_every_y: bool) -> usize {
     // Start below the smallest `y` (0) so the first page's seek is
     // exclusive-start and picks up row 0.
     let mut seek = DVal::Int(-1);
@@ -119,7 +129,7 @@ async fn walk_pages(mgr: &TableManager, depth: usize) -> usize {
 
     let scope = dict_scope(mgr).await;
 
-    for _ in 0..depth {
+    for p in 0..depth {
         let q = Query::from("bench_table")
             .with_scope(Rc::clone(&scope))
             .order_by_asc("y")
@@ -134,21 +144,97 @@ async fn walk_pages(mgr: &TableManager, depth: usize) -> usize {
 
         total_rows += result.records.len();
 
+        // Completeness gate: a short page must fail the bench.
+        assert_eq!(
+            result.records.len() as u64,
+            PAGE_SIZE,
+            "page {p} of depth-{depth} walk returned {} rows, expected {PAGE_SIZE}",
+            result.records.len()
+        );
+
+        if check_every_y {
+            // Preflight-only pin: every page must take the sorted-index keyset path.
+            let used = result
+                .stats
+                .as_ref()
+                .expect("keyset page stats")
+                .index_used
+                .as_deref()
+                .expect("keyset page index_used");
+            assert!(
+                used.starts_with("sorted_idx_") && used.ends_with("_keyset"),
+                "page {p} of depth-{depth} walk must take the sorted-index keyset path, got `{used}`"
+            );
+            for (j, r) in result.records.iter().enumerate() {
+                let y = r
+                    .get_value_i64("y")
+                    .unwrap_or_else(|| panic!("page {p} row {j}: no `y`"));
+                let expected_y = (p as u64 * PAGE_SIZE + j as u64) as i64;
+                assert_eq!(
+                    y, expected_y,
+                    "page {p} row {j}: y={y}, expected {expected_y}"
+                );
+            }
+        }
+
         // Advance the seek to the last row's `y` value for the next page.
         // `get_value_i64` reads through either `QueryRecord` variant the
         // read path may return (`Direct` for a plain projection, `Inserted`
         // when the planner's fast keyset-seek path attaches the record via
-        // the write-result shape) — an empty page (walked past the end of
-        // the fixture) simply stops advancing. depth=100 stays well inside
-        // TABLE_ROWS so this is not expected to trigger in practice, but a
-        // truncated tail must not panic.
-        match result.records.last().and_then(|r| r.get_value_i64("y")) {
-            Some(y) => seek = DVal::Int(y),
-            None => break,
-        }
+        // the write-result shape).
+        let last_y = result
+            .records
+            .last()
+            .and_then(|r| r.get_value_i64("y"))
+            .unwrap_or_else(|| panic!("page {p} of depth-{depth} walk: last record has no `y`"));
+        let expected_last_y = ((p as u64 + 1) * PAGE_SIZE - 1) as i64;
+        assert_eq!(
+            last_y, expected_last_y,
+            "page {p} of depth-{depth} walk ended at y={last_y}, expected {expected_last_y}"
+        );
+        seek = DVal::Int(last_y);
     }
 
     total_rows
+}
+
+/// Index-plan gate (e6 #2720): EXPLAIN the first keyset page (planner-only
+/// dry run) and require `PlanType::KeysetSeek` via a sorted index. EXPLAIN
+/// reports `sorted_idx_{name_interned}` (numeric interner id), not the
+/// textual index name — the fixture has exactly one index, so the prefix
+/// plus KeysetSeek pins the indexed read.
+async fn assert_index_plan(mgr: &TableManager) {
+    let scope = dict_scope(mgr).await;
+    let q = Query::from("bench_table")
+        .with_scope(Rc::clone(&scope))
+        .order_by_asc("y")
+        .after(vec![DVal::Int(-1)], Some(PAGE_SIZE))
+        .explain()
+        .build()
+        .unwrap();
+
+    let interner = mgr.interner_for_test().get().await.unwrap();
+    let refs = new_map();
+    let ctx = FilterContext::new(interner, &refs);
+    let result = mgr.read(&q, &ctx).await.unwrap();
+
+    let plan = result
+        .explain
+        .as_ref()
+        .expect("EXPLAIN read must return a plan");
+    assert_eq!(
+        plan.plan_type,
+        PlanType::KeysetSeek,
+        "keyset page query is not planned as KeysetSeek (plan: {:?})",
+        plan.plan_type
+    );
+    assert!(
+        plan.index_used
+            .as_deref()
+            .is_some_and(|idx| idx.starts_with("sorted_idx_")),
+        "keyset page query does not use a sorted index (used: {:?})",
+        plan.index_used
+    );
 }
 
 fn main() {
@@ -157,12 +243,27 @@ fn main() {
 
     let mgr = rt.block_on(build_table(TABLE_ROWS));
 
+    // ── Preflight (e6 #2720) ─────────────────────────────────────────
+    // Index plan + full deepest walk with every row's y verified.
+    rt.block_on(assert_index_plan(&mgr));
+    {
+        let deepest = *DEPTHS.iter().max().expect("DEPTHS is nonempty");
+        let mgr = mgr.clone();
+        let total = rt.block_on(async move { walk_pages(&mgr, deepest, true).await });
+        assert_eq!(
+            total as u64,
+            deepest as u64 * PAGE_SIZE,
+            "preflight deepest walk ({deepest} pages) delivered {total} rows, \
+             expected {deepest} * {PAGE_SIZE}"
+        );
+    }
+
     for &depth in DEPTHS {
         let mgr = mgr.clone();
         h.bench_async(&format!("pages_deep/{depth}"), move || {
             let mgr = mgr.clone();
             async move {
-                std::hint::black_box(walk_pages(&mgr, depth).await);
+                std::hint::black_box(walk_pages(&mgr, depth, false).await);
             }
         });
     }

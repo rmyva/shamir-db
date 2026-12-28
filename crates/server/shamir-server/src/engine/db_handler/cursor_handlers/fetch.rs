@@ -557,7 +557,7 @@ impl ShamirDbHandler {
             }
         };
 
-        let base_query = state.query.clone();
+        let base_query = &state.query;
 
         // CR-A4 (#764): `state.mode` was pinned once at `create_cursor`
         // time and never re-derived here — see `PaginationMode`'s doc
@@ -692,7 +692,7 @@ impl ShamirDbHandler {
                         result
                             .records
                             .last()
-                            .and_then(|r| order_by_field_value(&base_query, r, &interner))
+                            .and_then(|r| order_by_field_value(base_query, r, &interner))
                     } else {
                         None
                     };
@@ -714,7 +714,7 @@ impl ShamirDbHandler {
                     let offset_outcome = match fetch_offset_page(
                         &table,
                         &ctx,
-                        &base_query,
+                        base_query,
                         state.offset,
                         effective_page_size,
                         cursor.pinned_version(),
@@ -741,7 +741,7 @@ impl ShamirDbHandler {
                 let outcome = match fetch_keyset_page(
                     &table,
                     &ctx,
-                    &base_query,
+                    base_query,
                     &seek_key,
                     state.tie_skip,
                     effective_page_size,
@@ -776,7 +776,7 @@ impl ShamirDbHandler {
                         let offset_outcome = match fetch_offset_page(
                             &table,
                             &ctx,
-                            &base_query,
+                            base_query,
                             state.offset,
                             effective_page_size,
                             cursor.pinned_version(),
@@ -801,11 +801,11 @@ impl ShamirDbHandler {
                 }
             }
             _ => {
-                let resumes = resumes_by_id(&base_query);
+                let resumes = resumes_by_id(base_query);
                 let outcome = match fetch_offset_page(
                     &table,
                     &ctx,
-                    &base_query,
+                    base_query,
                     state.offset,
                     effective_page_size,
                     cursor.pinned_version(),

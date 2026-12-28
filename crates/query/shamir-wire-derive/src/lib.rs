@@ -103,9 +103,21 @@ fn expand(model: analyze::Model) -> proc_macro2::TokenStream {
                         .iter()
                         .map(|field| field.ident.as_ref().expect("named field"))
                         .collect();
+                    // Independent bindings: a field named `serializer` must not shadow the
+                    // method's serializer parameter.
+                    let bindings: Vec<_> = fields
+                        .named
+                        .iter()
+                        .map(|field| {
+                            format_ident!(
+                                "__wire_codec_binding_{}",
+                                field.ident.as_ref().expect("named field")
+                            )
+                        })
+                        .collect();
                     quote! {
-                        Self::#variant_name { #(#names),* } => {
-                            let payload = #payload { #(#names),* };
+                        Self::#variant_name { #(#names: #bindings),* } => {
+                            let payload = #payload { #(#names: #bindings),* };
                             let mut map = serializer.serialize_map(Some(1))?;
                             map.serialize_entry(&#id, &payload)?;
                             map.end()
@@ -134,13 +146,14 @@ fn expand(model: analyze::Model) -> proc_macro2::TokenStream {
             match &variant.fields {
                 Fields::Unit => quote!(#id => map.next_value::<()>().map(|()| #name::#variant_name)#wrap),
                 Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                    let payload_type = &fields.unnamed[0].ty;
-                    quote!(#id => map.next_value::<#payload_type>().map(#name::#variant_name)#wrap)
+                    // The payload type is inferred from the constructor, so user-local
+                    // names never reach the visitor method.
+                    quote!(#id => map.next_value().map(#name::#variant_name)#wrap)
                 }
                 Fields::Named(fields) => {
                     let payload = format_ident!("__WireCodec{}{}Payload", name, variant_name);
                     let names: Vec<_> = fields.named.iter().map(|field| field.ident.as_ref().expect("named field")).collect();
-                    quote!(#id => map.next_value::<#payload>().map(|payload| #name::#variant_name { #(#names: payload.#names),* })#wrap)
+                    quote!(#id => map.next_value::<#payload>().map(|__wire_codec_payload| #name::#variant_name { #(#names: __wire_codec_payload.#names),* })#wrap)
                 }
                 Fields::Unnamed(_) => unreachable!("tuple variants rejected by analysis"),
             }
@@ -191,23 +204,23 @@ fn expand(model: analyze::Model) -> proc_macro2::TokenStream {
         }
         impl<'de> ::serde::Deserialize<'de> for #name {
             fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct Id(u64);
-                impl<'de> ::serde::Deserialize<'de> for Id {
+                struct __WireCodecId(u64);
+                impl<'de> ::serde::Deserialize<'de> for __WireCodecId {
                     fn deserialize<D: ::serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                        struct V;
-                        impl<'de> ::serde::de::Visitor<'de> for V {
-                            type Value = Id;
+                        struct __WireCodecIdVisitor;
+                        impl<'de> ::serde::de::Visitor<'de> for __WireCodecIdVisitor {
+                            type Value = __WireCodecId;
                             fn expecting(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result { f.write_str("unsigned enum identifier") }
-                            fn visit_u8<E: ::serde::de::Error>(self, id:u8)->Result<Id,E>{Ok(Id(u64::from(id)))}
-                            fn visit_u16<E: ::serde::de::Error>(self, id:u16)->Result<Id,E>{Ok(Id(u64::from(id)))}
-                            fn visit_u32<E: ::serde::de::Error>(self, id:u32)->Result<Id,E>{Ok(Id(u64::from(id)))}
-                            fn visit_u64<E: ::serde::de::Error>(self, id:u64)->Result<Id,E>{Ok(Id(id))}
+                            fn visit_u8<E: ::serde::de::Error>(self, id:u8)->Result<__WireCodecId,E>{Ok(__WireCodecId(u64::from(id)))}
+                            fn visit_u16<E: ::serde::de::Error>(self, id:u16)->Result<__WireCodecId,E>{Ok(__WireCodecId(u64::from(id)))}
+                            fn visit_u32<E: ::serde::de::Error>(self, id:u32)->Result<__WireCodecId,E>{Ok(__WireCodecId(u64::from(id)))}
+                            fn visit_u64<E: ::serde::de::Error>(self, id:u64)->Result<__WireCodecId,E>{Ok(__WireCodecId(id))}
                         }
-                        ::serde::Deserializer::deserialize_identifier(d,V)
+                        ::serde::Deserializer::deserialize_identifier(d,__WireCodecIdVisitor)
                     }
                 }
-                struct V;
-                impl<'de> ::serde::de::Visitor<'de> for V {
+                struct __WireCodecVisitor;
+                impl<'de> ::serde::de::Visitor<'de> for __WireCodecVisitor {
                     type Value = #name;
                     fn expecting(&self,f:&mut ::core::fmt::Formatter<'_>)->::core::fmt::Result{f.write_str("unsigned enum id or one-entry map")}
                     fn visit_u8<E: ::serde::de::Error>(self,id:u8)->Result<Self::Value,E>{self.visit_u64(u64::from(id))}
@@ -229,7 +242,7 @@ fn expand(model: analyze::Model) -> proc_macro2::TokenStream {
                     fn visit_i64<E: ::serde::de::Error>(self,_:i64)->Result<Self::Value,E>{Err(E::custom(#crate_path::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_IDENTIFIER))}
                     fn visit_i128<E: ::serde::de::Error>(self,_:i128)->Result<Self::Value,E>{Err(E::custom(#crate_path::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_IDENTIFIER))}
                     fn visit_map<A: ::serde::de::MapAccess<'de>>(self,mut map:A)->Result<Self::Value,A::Error>{
-                        let id=map.next_key::<Id>()?.ok_or_else(||::serde::de::Error::custom(#crate_path::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_SHAPE))?.0;
+                        let id=map.next_key::<__WireCodecId>()?.ok_or_else(||::serde::de::Error::custom(#crate_path::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_SHAPE))?.0;
                         let value=match id{#(#decode_arms,)* _=>Err(#crate_path::wire::codec::entry::context_member_error(
                             #name_lit,
                             id,
@@ -257,7 +270,7 @@ fn expand(model: analyze::Model) -> proc_macro2::TokenStream {
                     fn visit_unit<E: ::serde::de::Error>(self)->Result<Self::Value,E>{Err(E::custom(#crate_path::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_SHAPE))}
                     fn visit_none<E: ::serde::de::Error>(self)->Result<Self::Value,E>{Err(E::custom(#crate_path::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_SHAPE))}
                 }
-                ::serde::Deserializer::deserialize_any(deserializer,V)
+                ::serde::Deserializer::deserialize_any(deserializer,__WireCodecVisitor)
             }
         }
     }

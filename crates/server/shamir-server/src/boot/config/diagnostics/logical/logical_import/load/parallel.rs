@@ -9,16 +9,21 @@
 //! order. Each worker runs the exact serial per-repo path
 //! ([`super::record::load_record`] plus the tail commit) over per-repo
 //! `LoadCaches`, so the transaction, interner and duplicate/order invariants
-//! of one repository are unchanged. Each repository may run ahead by at most
-//! [`CHUNKS_IN_FLIGHT`] chunks of [`CHUNK_RECORDS`] records / [`CHUNK_BYTES`];
-//! aggregate producer buffers are bounded by [`MAX_UNSENT_BYTES`]. Any worker
+//! of one repository are unchanged. The at-most-[`CHUNKS_IN_FLIGHT`] chunk
+//! run-ahead per repository (of [`CHUNK_RECORDS`] records / [`CHUNK_BYTES`])
+//! is ENFORCED with an owned semaphore permit that travels inside each
+//! chunk and is released when the worker finishes (or loses) the chunk; the
+//! demultiplexer acquires a permit before every send. Aggregate producer
+//! buffers are additionally bounded by [`MAX_UNSENT_BYTES`]. Any worker
 //! failure (or the injected test fault) stops the demultiplexer,
 //! joins every worker and fails the whole import — nothing is published, the
 //! driver discards the stage.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Instant;
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use shamir_db::engine::db_instance::db_instance::DbInstance;
 use shamir_db::engine::table::InternerManager;
@@ -26,6 +31,7 @@ use shamir_db::ShamirDb;
 use shamir_sync::backup::open_source_file;
 use shamir_sync::replication_seed::{DumpReader, LogicalValue, PortableItem, RecordItem};
 use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -43,8 +49,12 @@ const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// leaving slack to batch remainders from the fixed worker pool.
 const MAX_UNSENT_BYTES: usize = 4 * CHUNK_BYTES;
 
-/// Channel chunks a repository may run ahead of its worker (bounded
-/// run-ahead).
+/// Channel chunks a repository may hold unprocessed at its worker. The
+/// demultiplexer acquires one of the repository's [`CHUNKS_IN_FLIGHT`]
+/// permits before sending a chunk; the worker releases the permit by dropping
+/// the finished chunk, so no repository can occupy more queue slots than
+/// this — and a dead worker releases its permits by task teardown, so the
+/// bound can never deadlock the demultiplexer.
 const CHUNKS_IN_FLIGHT: usize = 2;
 
 /// Fixed upper bound on the number of live loader tasks. The previous design
@@ -56,10 +66,76 @@ const CHUNKS_IN_FLIGHT: usize = 2;
 /// split across workers, which is what keeps its chunk order serial).
 const MAX_LOADER_WORKERS: usize = 4;
 
-/// Capacity of each worker's inbound chunk queue: enough slack that every
-/// repository the worker owns can keep a full run-ahead in flight without
-/// the demultiplexer starving the other workers.
+/// Capacity of each worker's inbound chunk queue: enough slack that a
+/// worker owning several repositories can hold one full run-ahead per
+/// repository without the demultiplexer starving the other workers. The
+/// per-repository bound is [`CHUNKS_IN_FLIGHT`]; a worker owning many
+/// repositories may transiently fill the whole queue.
 const WORKER_QUEUE_CHUNKS: usize = MAX_LOADER_WORKERS * CHUNKS_IN_FLIGHT;
+
+/// Per-run regression counters of the demultiplexer, threaded through the
+/// attempt so tests can assert flush behaviour of one actual import without
+/// process-global state. Production never reads them.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RunCounters {
+    /// Peak length of the active-name list during the run.
+    pub(super) active_names_peak: AtomicU64,
+    /// Non-empty buffers visited by shared-budget flushes.
+    pub(super) flush_visits: AtomicU64,
+    /// Peak live chunks of one repository during the run, counted by the
+    /// independent per-repository lifecycle counters (never from the
+    /// run-ahead semaphore, which cannot see a released permit held by a
+    /// still-processing chunk).
+    pub(super) in_flight_peak: AtomicU64,
+    /// Chunks actually sent into a closed worker queue.
+    pub(super) closed_sends: AtomicU64,
+    /// `(projected bytes, row count)` of every chunk actually dispatched,
+    /// in dispatch order.
+    pub(super) chunk_trace: std::sync::Mutex<Vec<(usize, usize)>>,
+}
+
+#[cfg(not(test))]
+#[derive(Default)]
+pub(super) struct RunCounters {}
+
+/// Names of the repositories whose producer buffer currently holds records:
+/// at most one entry per repository, and the entry is removed as soon as the
+/// buffer is sent, so the list is bounded by the repository count — never by
+/// the number of blocks already sent.
+#[derive(Default)]
+pub(super) struct ActiveNames {
+    names: BTreeSet<String>,
+}
+
+impl ActiveNames {
+    pub(super) fn mark(&mut self, repository: &str) {
+        self.names.insert(repository.to_owned());
+    }
+
+    pub(super) fn clear(&mut self, repository: &str) {
+        self.names.remove(repository);
+    }
+
+    pub(super) fn take(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.names)
+    }
+}
+
+#[cfg(test)]
+impl ActiveNames {
+    pub(super) fn for_test() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub(super) fn contains(&self, repository: &str) -> bool {
+        self.names.contains(repository)
+    }
+}
 
 /// Aggregated counters of one parallel record-load attempt.
 pub(super) struct ParallelLoad {
@@ -70,18 +146,34 @@ pub(super) struct ParallelLoad {
     pub(super) peak_unsent_bytes: u64,
 }
 
-/// One worker-bound chunk of a single repository's record stream.
+/// One worker-bound chunk of a single repository's record stream. Each item
+/// carries its GLOBAL artifact position (1-based ordinal over all record
+/// items of the dump), so a worker's typed refusal reports where in the
+/// whole artifact the record sits, not where it sits inside one worker. The
+/// permit is the chunk's slot of the repository's run-ahead bound; dropping
+/// the chunk releases it. The test-only lifecycle guard is declared BEFORE
+/// the permit so the counted slot drops first, and it counts the chunk from
+/// its dispatch until the worker drops it — including every early return.
 struct Chunk {
     repository: String,
-    items: Vec<RecordItem>,
+    items: Vec<(u64, RecordItem)>,
+    #[cfg(test)]
+    _lifecycle: ChunkGuard,
+    _permit: OwnedSemaphorePermit,
 }
 
 /// Per-repository outbound chunk accumulator.
 struct RepoChannel {
     /// Index into the fixed worker pool; fixed at first sight of the repo.
     worker: usize,
-    pending: Vec<RecordItem>,
+    pending: Vec<(u64, RecordItem)>,
     pending_bytes: usize,
+    /// Run-ahead slots of the repository: one acquired per sent chunk.
+    permits: std::sync::Arc<Semaphore>,
+    /// Test-only per-repository live-chunk counter driving the independent
+    /// in-flight peak; production never touches it.
+    #[cfg(test)]
+    lifecycle: std::sync::Arc<AtomicU64>,
 }
 
 /// Read the artifact serially, demultiplex the record items to the fixed
@@ -97,19 +189,20 @@ pub(super) async fn run(
     cap_bytes: u64,
     fault: Option<String>,
 ) -> Result<ParallelLoad, LogicalImportError> {
-    let started = Instant::now();
-    let result = run_inner(home, db_name, artifact, cancel, cap_bytes, fault).await;
-    let outcome = match &result {
-        Ok(_) => "ok",
-        Err(LogicalImportError::Cancelled) => "cancelled",
-        Err(_) => "error",
-    };
-    super::super::driver::phase(
-        "record_load",
-        started,
-        &format!("outcome={outcome} mode=parallel"),
-    );
-    result
+    // The `record_load` phase line (start captured by the register, end
+    // printed with the outcome and counters) belongs to the stage driver
+    // (`stage_load::load_records`); printing it here too duplicated the
+    // line and released the active-phase register mid-phase.
+    run_inner(
+        home,
+        db_name,
+        artifact,
+        cancel,
+        cap_bytes,
+        fault,
+        &RunCounters::default(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -120,13 +213,19 @@ pub(super) async fn run_inner_for_test(
     cancel: &CancellationToken,
     cap_bytes: u64,
     fault: Option<String>,
+    counters: &RunCounters,
 ) -> Result<ParallelLoad, LogicalImportError> {
-    run_inner(home, db_name, artifact, cancel, cap_bytes, fault).await
+    run_inner(home, db_name, artifact, cancel, cap_bytes, fault, counters).await
 }
 
 #[cfg(test)]
 pub(super) const fn max_unsent_bytes_for_test() -> usize {
     MAX_UNSENT_BYTES
+}
+
+#[cfg(test)]
+pub(super) const fn chunks_in_flight_for_test() -> usize {
+    CHUNKS_IN_FLIGHT
 }
 
 async fn run_inner(
@@ -136,6 +235,7 @@ async fn run_inner(
     cancel: &CancellationToken,
     cap_bytes: u64,
     fault: Option<String>,
+    counters: &RunCounters,
 ) -> Result<ParallelLoad, LogicalImportError> {
     if cancel.is_cancelled() {
         return Err(LogicalImportError::Cancelled);
@@ -163,92 +263,140 @@ async fn run_inner(
             fault.clone(),
         )));
     }
+    let mut outcome = DemuxOutcome::default();
     let mut unsent_bytes = 0usize;
-    // Repositories whose buffer went from empty to non-empty since the last
-    // budget flush (may hold stale entries already emptied by a chunk send).
-    let mut nonempty: Vec<String> = Vec::new();
+    let mut active = ActiveNames::default();
     let mut peak_unsent_bytes = 0u64;
-    let mut failure: Option<LogicalImportError> = None;
-    let mut queue_closed: Option<String> = None;
-    loop {
-        let item = match reader
-            .next_item()
-            .map_err(|e| record::artifact_err(e, cancel))
-        {
-            Ok(item) => item,
-            Err(error) => {
-                failure.get_or_insert(error);
-                break;
-            }
+    let mut position = 0u64;
+    // Scoped so the demultiplexer's borrows end before the queues close.
+    {
+        let mut demux = Demux {
+            worker_txs: &worker_txs,
+            cancel,
+            _counters: counters,
         };
-        let Some(item) = item else {
-            break;
-        };
-        let PortableItem::Record(item) = item else {
-            continue;
-        };
-        let repo = item.repository.clone();
-        let worker = channels
-            .get(&repo)
-            .map_or(channels.len() % MAX_LOADER_WORKERS, |slot| slot.worker);
-        let slot = channels.entry(repo.clone()).or_insert_with(|| RepoChannel {
-            worker,
-            pending: Vec::new(),
-            pending_bytes: 0,
-        });
-        let item_bytes = record_item_bytes(&item);
-        if slot.pending.is_empty() {
-            nonempty.push(repo.clone());
-        }
-        slot.pending.push(item);
-        slot.pending_bytes = slot.pending_bytes.saturating_add(item_bytes);
-        unsent_bytes = unsent_bytes.saturating_add(item_bytes);
-        peak_unsent_bytes = peak_unsent_bytes.max(u64::try_from(unsent_bytes).unwrap_or(u64::MAX));
-        if slot.pending.len() >= CHUNK_RECORDS || slot.pending_bytes >= CHUNK_BYTES {
-            if let Err(message) = send_pending(&repo, slot, &worker_txs, &mut unsent_bytes).await {
-                queue_closed.get_or_insert(message);
-            }
-        }
-        // Over the shared budget: flush every non-empty buffer once. Each
-        // listed repository became non-empty by receiving a record, so the
-        // flush work is amortized O(1) per record — never a rescan of all
-        // repositories seen so far.
-        if queue_closed.is_none() && unsent_bytes > MAX_UNSENT_BYTES {
-            for target in std::mem::take(&mut nonempty) {
-                let Some(slot) = channels.get_mut(&target) else {
-                    continue;
-                };
-                if slot.pending.is_empty() {
-                    continue;
+        loop {
+            let item = match reader
+                .next_item()
+                .map_err(|e| record::artifact_err(e, cancel))
+            {
+                Ok(item) => item,
+                Err(error) => {
+                    outcome.failure.get_or_insert(error);
+                    break;
                 }
-                if let Err(message) =
-                    send_pending(&target, slot, &worker_txs, &mut unsent_bytes).await
-                {
-                    queue_closed.get_or_insert(message);
+            };
+            let Some(item) = item else {
+                break;
+            };
+            let PortableItem::Record(item) = item else {
+                continue;
+            };
+            position += 1;
+            let repo = item.repository.clone();
+            let item_bytes = record_item_bytes(&item);
+            // Projected AGGREGATE budget, enforced BEFORE the row joins any
+            // buffer: flush every non-empty active buffer first. Each listed
+            // repository became non-empty by receiving a record, so the flush
+            // work is amortized O(1) per record; no stale (already sent) name
+            // is revisited because sent buffers leave the active list.
+            if unsent_bytes.saturating_add(item_bytes) > MAX_UNSENT_BYTES {
+                flush_active(
+                    &mut demux,
+                    &mut active,
+                    &mut channels,
+                    &mut unsent_bytes,
+                    &mut outcome,
+                    counters,
+                )
+                .await;
+                if outcome.stopped() {
                     break;
                 }
             }
-        }
-        if queue_closed.is_some() {
-            break;
-        }
-    }
-    // Flush every repository's final (sub-threshold) chunk, then close the
-    // worker queues (the workers finish their tails) and join all of them so
-    // no loader outlives the attempt even on the failure path.
-    if failure.is_none() && queue_closed.is_none() {
-        let pending_repositories: Vec<String> = channels
-            .iter()
-            .filter(|(_, slot)| !slot.pending.is_empty())
-            .map(|(repo, _)| repo.clone())
-            .collect();
-        for repo in pending_repositories {
-            let slot = channels
-                .get_mut(&repo)
-                .expect("pending repository remains present");
-            if let Err(message) = send_pending(&repo, slot, &worker_txs, &mut unsent_bytes).await {
-                queue_closed.get_or_insert(message);
+            let worker = channels
+                .get(&repo)
+                .map_or(channels.len() % MAX_LOADER_WORKERS, |slot| slot.worker);
+            let slot = channels.entry(repo.clone()).or_insert_with(|| RepoChannel {
+                worker,
+                pending: Vec::new(),
+                pending_bytes: 0,
+                permits: std::sync::Arc::new(Semaphore::new(CHUNKS_IN_FLIGHT)),
+                #[cfg(test)]
+                lifecycle: std::sync::Arc::new(AtomicU64::new(0)),
+            });
+            // Preflush BEFORE the projected byte threshold: the buffer leaves
+            // as a full chunk and the incoming row starts a fresh one, so a
+            // single oversized row forms its own chunk directly and valid
+            // (sub-chunk) inputs are never split or refused.
+            if !slot.pending.is_empty()
+                && slot.pending_bytes.saturating_add(item_bytes) > CHUNK_BYTES
+            {
+                demux
+                    .send(&repo, slot, &mut unsent_bytes, &mut outcome)
+                    .await;
+                if outcome.stopped() {
+                    break;
+                }
+            }
+            if slot.pending.is_empty() {
+                active.mark(&repo);
+                #[cfg(test)]
+                counters
+                    .active_names_peak
+                    .fetch_max(active.names.len() as u64, Ordering::Relaxed);
+            }
+            slot.pending.push((position, item));
+            slot.pending_bytes = slot.pending_bytes.saturating_add(item_bytes);
+            unsent_bytes = unsent_bytes.saturating_add(item_bytes);
+            peak_unsent_bytes =
+                peak_unsent_bytes.max(u64::try_from(unsent_bytes).unwrap_or(u64::MAX));
+            if slot.pending.len() >= CHUNK_RECORDS || slot.pending_bytes >= CHUNK_BYTES {
+                demux
+                    .send(&repo, slot, &mut unsent_bytes, &mut outcome)
+                    .await;
+                if outcome.stopped() {
+                    break;
+                }
+                active.clear(&repo);
+            }
+            // Backstop: the pre-add flush above should have kept the
+            // aggregate under budget; only an exempt oversized row held
+            // unsent can still cross it here.
+            if unsent_bytes > MAX_UNSENT_BYTES {
+                flush_active(
+                    &mut demux,
+                    &mut active,
+                    &mut channels,
+                    &mut unsent_bytes,
+                    &mut outcome,
+                    counters,
+                )
+                .await;
+            }
+            if outcome.stopped() {
                 break;
+            }
+        }
+        // Flush every repository's final (sub-threshold) chunk, then close
+        // the worker queues (the workers finish their tails) and join all of
+        // them so no loader outlives the attempt even on the failure path.
+        if !outcome.stopped() {
+            let pending_repositories: Vec<String> = channels
+                .iter()
+                .filter(|(_, slot)| !slot.pending.is_empty())
+                .map(|(repo, _)| repo.clone())
+                .collect();
+            for repo in pending_repositories {
+                let slot = channels
+                    .get_mut(&repo)
+                    .expect("pending repository remains present");
+                demux
+                    .send(&repo, slot, &mut unsent_bytes, &mut outcome)
+                    .await;
+                if outcome.stopped() {
+                    break;
+                }
             }
         }
     }
@@ -271,10 +419,14 @@ async fn run_inner(
             }
         }
     }
-    if failure.is_none() {
-        failure = worker_failure.or_else(|| queue_closed.map(record::load));
+    if outcome.failure.is_none() {
+        // Worker failures take precedence over the demultiplexer's
+        // closed-queue observation, which only says that a loader stopped,
+        // not why.
+        let queue_closed = outcome.queue_closed.take();
+        outcome.failure = worker_failure.or_else(|| queue_closed.map(record::load));
     }
-    if let Some(error) = failure {
+    if let Some(error) = outcome.failure {
         return Err(error);
     }
     Ok(ParallelLoad {
@@ -286,26 +438,169 @@ async fn run_inner(
     })
 }
 
-async fn send_pending(
-    repository: &str,
-    slot: &mut RepoChannel,
-    worker_txs: &[mpsc::Sender<Chunk>],
+/// The demultiplexer's loop-exit observations. A reader error (or
+/// cancellation) is terminal; a closed queue only says that a loader
+/// stopped, and is subordinated to the worker failure found at join.
+#[derive(Default)]
+struct DemuxOutcome {
+    failure: Option<LogicalImportError>,
+    queue_closed: Option<String>,
+}
+
+impl DemuxOutcome {
+    fn stopped(&self) -> bool {
+        self.failure.is_some() || self.queue_closed.is_some()
+    }
+}
+
+/// The demultiplexer's send side: enforce the per-repository run-ahead bound,
+/// then send the buffer as one chunk.
+struct Demux<'a> {
+    worker_txs: &'a [mpsc::Sender<Chunk>],
+    cancel: &'a CancellationToken,
+    _counters: &'a RunCounters,
+}
+
+impl Demux<'_> {
+    /// Send the buffer as one chunk. Acquires one of the repository's
+    /// [`CHUNKS_IN_FLIGHT`] run-ahead permits first; the permit travels
+    /// inside the chunk and is released when the worker finishes it, so the
+    /// wait always progresses — a dead worker releases its permits by task
+    /// teardown, and a worker always drains its own queue.
+    async fn send(
+        &mut self,
+        repository: &str,
+        slot: &mut RepoChannel,
+        unsent_bytes: &mut usize,
+        outcome: &mut DemuxOutcome,
+    ) -> bool {
+        let permit = tokio::select! {
+            _ = self.cancel.cancelled() => {
+                outcome.failure.get_or_insert(LogicalImportError::Cancelled);
+                return false;
+            }
+            // The semaphore is never closed, so this can only resolve with a
+            // permit or keep waiting.
+            permit = std::sync::Arc::clone(&slot.permits).acquire_owned() => {
+                match permit {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        outcome.failure.get_or_insert(record::load(
+                            "record loader run-ahead permits closed".into(),
+                        ));
+                        return false;
+                    }
+                }
+            }
+        };
+        // Dispatch: the lifecycle guard counts this chunk from here until
+        // the worker drops it — including every early return — and feeds
+        // the per-run peak. It is independent of the semaphore above, so a
+        // released permit under a still-processing chunk stays counted.
+        #[cfg(test)]
+        let lifecycle = ChunkGuard::acquire(&slot.lifecycle, self._counters);
+        let chunk_bytes = slot.pending_bytes;
+        #[cfg(test)]
+        let chunk_rows = slot.pending.len();
+        let chunk = std::mem::take(&mut slot.pending);
+        slot.pending_bytes = 0;
+        // A full worker queue only backpressures the demultiplexer — the
+        // worker keeps draining its own queue, so this await cannot deadlock.
+        match self.worker_txs[slot.worker]
+            .send(Chunk {
+                repository: repository.to_owned(),
+                items: chunk,
+                #[cfg(test)]
+                _lifecycle: lifecycle,
+                _permit: permit,
+            })
+            .await
+        {
+            Ok(()) => {
+                *unsent_bytes = unsent_bytes.saturating_sub(chunk_bytes);
+                #[cfg(test)]
+                self._counters
+                    .chunk_trace
+                    .lock()
+                    .expect("chunk trace poisoned")
+                    .push((chunk_bytes, chunk_rows));
+                true
+            }
+            Err(_) => {
+                // The undeliverable chunk is dropped here, releasing the
+                // lifecycle guard and the run-ahead permit with it.
+                #[cfg(test)]
+                self._counters.closed_sends.fetch_add(1, Ordering::Relaxed);
+                outcome.queue_closed.get_or_insert(format!(
+                    "record loader for '{repository}' stopped accepting chunks"
+                ));
+                false
+            }
+        }
+    }
+}
+
+/// Test-only RAII guard carried inside a [`Chunk`]: it holds one unit of the
+/// repository's independent live-chunk counter from dispatch until the
+/// chunk is dropped by the worker (or by a failed send), whatever the
+/// worker's control flow. Declared before the permit field so it drops
+/// first. Never compiled into production.
+#[cfg(test)]
+struct ChunkGuard {
+    live: std::sync::Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl ChunkGuard {
+    fn acquire(live: &std::sync::Arc<AtomicU64>, counters: &RunCounters) -> Self {
+        let now = live.fetch_add(1, Ordering::Relaxed) + 1;
+        counters.in_flight_peak.fetch_max(now, Ordering::Relaxed);
+        Self {
+            live: std::sync::Arc::clone(live),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ChunkGuard {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Flush every non-empty active buffer once, under the demultiplexer's
+/// in-flight bound. Shared by the pre-add aggregate-budget flush and its
+/// backstop; each listed repository became non-empty by receiving a record,
+/// so the work is amortized O(1) per record, and no stale (already sent)
+/// name is revisited because sent buffers leave the active list.
+async fn flush_active(
+    demux: &mut Demux<'_>,
+    active: &mut ActiveNames,
+    channels: &mut BTreeMap<String, RepoChannel>,
     unsent_bytes: &mut usize,
-) -> Result<(), String> {
-    let chunk_bytes = slot.pending_bytes;
-    let chunk = std::mem::take(&mut slot.pending);
-    slot.pending_bytes = 0;
-    // A full worker queue only backpressures the demultiplexer — the worker
-    // keeps draining its own queue, so this await cannot deadlock.
-    worker_txs[slot.worker]
-        .send(Chunk {
-            repository: repository.to_owned(),
-            items: chunk,
-        })
-        .await
-        .map_err(|_| format!("record loader for '{repository}' stopped accepting chunks"))?;
-    *unsent_bytes = unsent_bytes.saturating_sub(chunk_bytes);
-    Ok(())
+    outcome: &mut DemuxOutcome,
+    _counters: &RunCounters,
+) {
+    let mut remaining = Vec::new();
+    for target in active.take() {
+        let Some(slot) = channels.get_mut(&target) else {
+            continue;
+        };
+        if slot.pending.is_empty() {
+            continue;
+        }
+        #[cfg(test)]
+        _counters.flush_visits.fetch_add(1, Ordering::Relaxed);
+        if !demux.send(&target, slot, unsent_bytes, outcome).await {
+            remaining.push(target);
+        }
+        if outcome.stopped() {
+            break;
+        }
+    }
+    for name in remaining {
+        active.mark(&name);
+    }
 }
 
 /// One repository's completed load: its interner (final persist runs in the
@@ -396,15 +691,17 @@ async fn loader_worker(
         let before_records = context.stats.records;
         let before_tx = context.stats.tx_commits;
         let owned = repos.entry(chunk.repository.clone()).or_default();
-        for item in chunk.items {
+        for (position, item) in chunk.items {
             if cancel.is_cancelled() {
                 return Err(LogicalImportError::Cancelled);
             }
-            record::load_record(&db, item, &mut caches, &cancel, &mut context).await?;
+            record::load_record(&db, item, &mut caches, &cancel, &mut context, position).await?;
         }
         owned.0 += context.stats.records - before_records;
         owned.1 += context.stats.tx_commits - before_tx;
         owned.2 = owned.2.max(context.stats.peak_staged_bytes);
+        // The chunk (and with it the repository's run-ahead permit) is
+        // dropped here, after the whole chunk is processed.
     }
     if cancel.is_cancelled() {
         return Err(LogicalImportError::Cancelled);

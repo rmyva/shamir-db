@@ -70,45 +70,125 @@ fn is_transient_open_denial(e: &std::io::Error) -> bool {
 /// the file does NOT guarantee the directory entry survives power loss — a
 /// newly-created segment can vanish from the listing, losing every acked
 /// write in it. Unix-only; a no-op stub on Windows (where directory fsync
-/// is not required for this durability guarantee). Failures are logged but
-/// do NOT fail the open: a missing dir-fsync degrades the power-loss window
-/// but does not corrupt data (the file's own `sync_all` still applies), and
-/// refusing to open a perfectly good segment over a non-fatal dir-fsync
-/// would be worse than the degraded window.
+/// is not required for this durability guarantee).
+///
+/// F2 #1: called on EVERY [`WalSegment::open`] (new OR reopened file — the
+/// barrier is a property of the directory listing, not of this handle) and
+/// its error PROPAGATES: an open whose directory entry cannot be confirmed
+/// must fail, so no `synced` ack can follow an unconfirmed name. A missing
+/// or empty parent is treated as "." (a path with no directory component
+/// still has a directory entry to sync). Precedent: `wal_sink.rs` seams.
 #[cfg(unix)]
-fn fsync_parent_dir(path: &std::path::Path) -> DbResult<()> {
+fn fsync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        _ => return Ok(()), // no parent (root) — nothing to fsync
+        // Empty / missing parent component: the entry lives in the cwd.
+        _ => std::path::Path::new("."),
     };
-    match std::fs::File::open(parent) {
-        Ok(dir_f) => {
-            if let Err(e) = dir_f.sync_all() {
-                log::warn!(
-                    "WalSegment dir fsync of {parent:?} failed ({e}); \
-                     directory entry durability is not guaranteed on power loss \
-                     (audit §1.9) — file data fsync still applies",
-                    parent = parent
-                );
-            }
-        }
-        Err(e) => {
-            log::warn!(
-                "WalSegment dir open for fsync of {parent:?} failed ({e}); \
-                 directory entry durability is not guaranteed on power loss \
-                 (audit §1.9)",
-                parent = parent
-            );
-        }
+    // Test-only path-specific fault seams live INSIDE the two helpers below:
+    // each returns the result of the real syscall, or of an injected
+    // io::Error, so both flow through the SAME `?` propagation — no cfg(test)
+    // branches here. Path-keyed, so tests that use distinct temp dirs never
+    // steal each other's faults; nothing arms them outside tests (no local /
+    // production use).
+    let dir_f = open_parent_dir(parent, path)?;
+    sync_parent_dir(&dir_f, path)
+}
+
+/// Open the directory holding the barrier target. Test-only seam: a
+/// remaining budget for THIS path injects `PermissionDenied` instead of the
+/// real `File::open` result — same `io::Result<File>` shape, same caller.
+#[cfg(unix)]
+fn open_parent_dir(parent: &std::path::Path, _path: &std::path::Path) -> std::io::Result<File> {
+    #[cfg(test)]
+    if take_dir_open_fault_for_test(_path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected WAL dir open failure",
+        ));
     }
-    Ok(())
+    std::fs::File::open(parent)
+}
+
+/// fsync an already-opened directory handle. Test-only seam: a remaining
+/// budget for THIS path injects `ErrorKind::Other` instead of the real
+/// `sync_all` result — same `io::Result<()>` shape, same caller.
+#[cfg(unix)]
+fn sync_parent_dir(dir_f: &File, _path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if take_dir_sync_fault_for_test(_path) {
+        return Err(std::io::Error::other("injected WAL dir sync failure"));
+    }
+    dir_f.sync_all()
 }
 
 #[cfg(not(unix))]
-fn fsync_parent_dir(_path: &std::path::Path) -> DbResult<()> {
+fn fsync_parent_dir(_path: &std::path::Path) -> std::io::Result<()> {
     // Windows / non-unix: directory fsync is not required for the durability
     // guarantee that matters here. No-op.
     Ok(())
+}
+
+/// Remaining injected dir-OPEN failure budget per segment path (test-only;
+/// unix tests only — the barrier itself is unix-only). Fails the directory
+/// `File::open` inside [`open_parent_dir`] with `PermissionDenied`.
+/// BTreeMap: a static needs a const initializer.
+#[cfg(all(test, unix))]
+static DIR_OPEN_FAILURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Remaining injected dir-SYNC failure budget per segment path (test-only;
+/// unix tests only). Fails the `sync_all()` of the directory handle inside
+/// [`sync_parent_dir`] — AFTER the directory `File::open` has succeeded —
+/// with `ErrorKind::Other`, distinct from the open seam's kind.
+#[cfg(all(test, unix))]
+static DIR_SYNC_FAILURES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Consume one armed dir-OPEN failure for `path` if any remains.
+#[cfg(all(test, unix))]
+fn take_dir_open_fault_for_test(path: &std::path::Path) -> bool {
+    take_dir_fault_for_test(&DIR_OPEN_FAILURES, path)
+}
+
+/// Consume one armed dir-SYNC failure for `path` if any remains.
+#[cfg(all(test, unix))]
+fn take_dir_sync_fault_for_test(path: &std::path::Path) -> bool {
+    take_dir_fault_for_test(&DIR_SYNC_FAILURES, path)
+}
+
+/// Shared budget consumer for the two dir-barrier fault maps.
+#[cfg(all(test, unix))]
+fn take_dir_fault_for_test(
+    map: &std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, u32>>,
+    path: &std::path::Path,
+) -> bool {
+    let mut map = map.lock().unwrap();
+    match map.get_mut(path) {
+        Some(budget) if *budget > 0 => {
+            *budget -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Arm `times` dir-OPEN failures for the EXACT segment `path` (test-only).
+#[cfg(all(test, unix))]
+pub(crate) fn arm_dir_open_failure_for_test(path: &std::path::Path, times: u32) {
+    DIR_OPEN_FAILURES
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), times);
+}
+
+/// Arm `times` dir-SYNC failures for the EXACT segment `path` (test-only).
+#[cfg(all(test, unix))]
+pub(crate) fn arm_dir_sync_failure_for_test(path: &std::path::Path, times: u32) {
+    DIR_SYNC_FAILURES
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), times);
 }
 
 /// Append-only, file-backed WAL segment. Splits durability:
@@ -204,20 +284,19 @@ impl WalSegment {
     /// `SegmentSet`; direct-open callers must not use [`Self::max_committed`]
     /// as a durable cross-segment watermark.
     ///
-    /// **Audit §1.9 (Linux directory fsync):** when the segment file is
-    /// NEWLY created (did not exist before this call), the parent directory
-    /// is fsync'd so the directory entry itself is durable. Without this, on
-    /// ext4/xfs a freshly-created segment can be missing from the directory
-    /// listing after power loss — even Synced-acked writes in it are lost and
-    /// replay won't see the file existed. `sync_all()` on the file does NOT
-    /// guarantee the directory entry is durable. On Windows this is a no-op
-    /// (directory fsync is not required for durability semantics there).
+    /// **Audit §1.9 / F2 #1 (Linux directory fsync):** the parent directory
+    /// is fsync'd on EVERY open — a newly-created segment OR a reopen of an
+    /// existing one — so the directory entry itself is durable. Without
+    /// this, on ext4/xfs a freshly-created segment can be missing from the
+    /// directory listing after power loss — even Synced-acked writes in it
+    /// are lost and replay won't see the file existed. `sync_all()` on the
+    /// file does NOT guarantee the directory entry is durable. A dir error
+    /// FAILS the open: a `synced` ack must never follow an unconfirmed
+    /// name. The barrier belongs to the open/recovery boundary, not to
+    /// `sync`. On Windows this is a no-op.
     pub async fn open(path: PathBuf) -> DbResult<Self> {
         let p = path.clone();
         let (file, existing_len) = spawn_blocking(move || -> DbResult<(File, u64)> {
-            // Detect NEW creation (file did not exist) so we can fsync the
-            // parent directory only when a new entry was actually added.
-            let existed_before = p.exists();
             let f = OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -227,14 +306,11 @@ impl WalSegment {
                 // (RV-WAL-5839FF0D): DbError::Io keeps the typed cause that
                 // DbError::Storage(format!) destroyed.
                 .map_err(|e| wal_io_error(format!("WalSegment open {p:?}"), e))?;
-            // Audit §1.9: on first creation, fsync the parent directory so the
-            // directory entry is durable. Without this, a power loss on
-            // ext4/xfs can lose the freshly-created segment entirely even
-            // though its data was fsync'd. Harmless on reopen (the entry is
-            // already durable). No-op on Windows (#[cfg(unix)] gate).
-            if !existed_before {
-                fsync_parent_dir(&p)?;
-            }
+            // Audit §1.9 (F2 #1): fsync the parent directory on EVERY open
+            // (new file or reopen) and fail the open on error — a dir entry
+            // that cannot be confirmed must never back a `synced` ack.
+            fsync_parent_dir(&p)
+                .map_err(|e| wal_io_error(format!("WalSegment open dir fsync {p:?}"), e))?;
             // Seed bytes_written from the on-disk size so a reopened (non-empty)
             // segment reports its true length for rotation decisions.
             let len = f
@@ -475,6 +551,10 @@ impl WalSegment {
     /// is durable, and a later "successful" fsync does not retroactively
     /// persist the in-flight window. The leader reacts to the returned error
     /// by rotating to a new segment rather than retrying on the same fd.
+    ///
+    /// No directory barrier here (F2 #1): the dir entry was already confirmed
+    /// by [`Self::open`] — the barrier lives at the open/recovery boundary,
+    /// not on every write.
     pub async fn sync(&self) -> DbResult<()> {
         let file = Arc::clone(&self.file);
         let poisoned = Arc::clone(&self.poisoned);

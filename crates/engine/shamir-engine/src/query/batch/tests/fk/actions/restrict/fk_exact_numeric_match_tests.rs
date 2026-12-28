@@ -146,7 +146,8 @@ async fn rv_funclib_5fa455f7_fk_restrict_parent_delete_with_exact_child() {
         "id",
         FkAction::Restrict,
         false,
-    );
+    )
+    .await;
     let resolver = FkTestResolver {
         db,
         repo: "default".to_string(),

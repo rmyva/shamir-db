@@ -56,7 +56,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::io::{split, AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{timeout_at, Instant};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
@@ -174,6 +174,17 @@ pub trait FrameReader: Send {
             let admitted = budget.admit(buf.len()).await;
             self.set_reader_parked(false);
             admitted
+        }
+    }
+    /// Drain the peer until EOF. The default re-enters framed reads, which
+    /// suits message-discrete transports (WS) that keep no partial frame
+    /// state across cancellation; the TCP impl drains raw bytes instead,
+    /// because a cancelled read can leave mid-frame bytes that must not be
+    /// re-parsed (four zero octets would parse as the close sentinel).
+    fn drain_until_eof<'a>(&'a mut self, max: usize) -> impl Future<Output = ()> + Send + 'a {
+        async move {
+            let mut scratch = Vec::new();
+            while self.read_frame_into(max, &mut scratch).await.is_ok() {}
         }
     }
 }
@@ -381,6 +392,17 @@ where
         }
         Ok(guard)
     }
+    async fn drain_until_eof(&mut self, _max: usize) {
+        // Raw byte drain: leftover bytes of a cancelled frame read must
+        // never be re-parsed as a frame header.
+        let mut buf = [0u8; 8192];
+        loop {
+            match self.0.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
 }
 
 impl<S> FrameWriter for TcpFrameWriter<S>
@@ -500,6 +522,10 @@ fn map_tcp_err(e: shamir_transport_tcp::framing::FrameError) -> FramerError {
         other => FramerError::Io(other.to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/framer/ended_linger_tests.rs"]
+mod ended_linger_tests;
 
 // --------------------------------------------------------------------------
 // WS impl

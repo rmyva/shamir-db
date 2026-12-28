@@ -126,14 +126,11 @@ checks (and does not check) before committing to keyset mode.
     values are perfectly comparable by the engine otherwise.
   - `Bin`/`List` values DO convert to a `FilterValue` (so a boundary filter
     LOOKS valid), but the engine's `compare_values` has no comparison arm for
-    them — the filter could never actually match any row, silently dropping
-    every subsequent page (the exact CR-D2 failure shape). This is a narrower
-    fix than fully solving "total-order a `Bin`/`List` column" (`ORDER BY`
-    itself does not sort these types today — they land in an explicit
-    "unsortable" bucket preserved in insertion order — so there is no existing
-    total order for the boundary filter to reuse; extending `compare_values`
-    alone would only be self-consistent with a matching `ORDER BY` sort change,
-    a larger undertaking left to a future task).
+    them — the filter could never match any row, silently dropping every
+    subsequent page (the exact CR-D2 failure shape). `ORDER BY` itself sorts
+    `Bin` by its bytes; `List` values land in the unsortable bucket preserved in
+    insertion order. Neither can be a keyset seek value, and a schema-typed
+    `Bin` column is refused keyset mode already at `CreateCursor`.
   - Either shape is now detected the moment a candidate bookmark value is
     extracted (both at `CreateCursor`'s first-page bookmark and at each
     `FetchNext`'s bookmark refresh) and treated exactly like the pre-existing
@@ -151,8 +148,8 @@ checks (and does not check) before committing to keyset mode.
   it would need either a new filter primitive or a full scan). Instead of a
   runtime probe, the server gates keyset eligibility on the table's **schema**
   when one is bound: at `CreateCursor` time, if the `ORDER BY` column has a
-  schema-enforced, fixed, non-container scalar type (`Int`, `Bool`, `String`,
-  or `Bin`), every row satisfying that schema is provably homogeneous by
+  schema-enforced, fixed, non-container scalar type (`Int`, `Bool` or `String`;
+  `Bin` is excluded, see above), every row satisfying that schema is provably homogeneous by
   construction — mixed-type is impossible — so keyset mode is safe from this
   angle. A column with no schema-enforced scalar type (schemaless documents,
   `Any`-typed fields, multiple bound schemas that disagree on the type for the

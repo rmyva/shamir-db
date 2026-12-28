@@ -65,15 +65,26 @@ struct Probe {
     lookup: Lookup,
     repos: RefCell<TMap<String, Probed>>,
     missed: Cell<bool>,
+    /// #2747 — test-only count of `repo` key allocations; a repeated lookup
+    /// of an already-probed repo must not allocate a new key.
+    #[cfg(test)]
+    key_copies: Cell<usize>,
 }
 
 impl Probe {
     fn require(&self, repo: &str, name: Option<&str>) -> Option<u64> {
         let mut repos = self.repos.borrow_mut();
-        let probed = repos.entry(repo.to_owned()).or_insert_with(|| Probed {
-            cached: (self.lookup)(repo),
-            names: shamir_collections::new_map(),
-        });
+        let probed = match repos.get_mut(repo) {
+            Some(probed) => probed,
+            None => {
+                #[cfg(test)]
+                self.key_copies.set(self.key_copies.get() + 1);
+                repos.entry(repo.to_owned()).or_insert_with(|| Probed {
+                    cached: (self.lookup)(repo),
+                    names: shamir_collections::new_map(),
+                })
+            }
+        };
         if probed.cached.is_none() {
             self.missed.set(true);
         }
@@ -110,6 +121,12 @@ struct State {
 /// Hand [`NameScopes::repo`] to every builder that takes a scope; see
 /// [`Client::execute_named`](crate::Client::execute_named).
 ///
+/// A scope is pass-scoped: it is valid for the one `execute_named` pass it
+/// was asked in and must not be kept across passes. `field` returns `Ok`
+/// for a name the cache does not know yet — a temporary first-pass id, or,
+/// on the resolving pass, an id of a never-written read name that matches
+/// nothing — so `Ok` does not prove the field is published.
+///
 /// These scopes declare no repository to the builder: the client declares
 /// every repository it lowered for, so a bare builder value is accepted.
 pub struct NameScopes {
@@ -131,7 +148,19 @@ impl NameScopes {
             lookup,
             repos: RefCell::new(shamir_collections::new_map()),
             missed: Cell::new(false),
+            #[cfg(test)]
+            key_copies: Cell::new(0),
         }))
+    }
+
+    /// #2747 — test-only: how many owned repo keys `require` allocated so
+    /// far. A repeated lookup of an already-probed repo must not add one.
+    #[cfg(test)]
+    pub(super) fn repo_key_copies(&self) -> usize {
+        match &self.state.repos {
+            Repos::Probe(probe) => probe.key_copies.get(),
+            Repos::Resolve(_) => 0,
+        }
     }
 
     /// Ask the first pass for `repo`, and for `name` in it, as a builder would.
@@ -171,7 +200,15 @@ impl NameScopes {
     }
 
     /// The scope of `repo` (tables without an explicit repository are in
-    /// `"main"`).
+    /// `"main"`); pass-scoped, see [`NameScopes`].
+    ///
+    /// #2746 — `field` on the returned scope lowers spellings FOR THIS
+    /// BUILD ONLY. In the first pass an unknown name yields a temporary
+    /// placeholder id (the batch is rebuilt once the names are learned);
+    /// in the second pass a never-written name may lower to a synthetic id
+    /// that matches nothing. `Ok(FieldId)` therefore does not certify that
+    /// the field is published, and ids must not be compared or kept
+    /// across passes.
     pub fn repo(&self, repo: &str) -> Rc<dyn FieldResolver> {
         Rc::new(RepoScope {
             state: Rc::clone(&self.state),

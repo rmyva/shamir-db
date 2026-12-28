@@ -3,7 +3,7 @@
 
 use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
-use crate::query::filter::filter_node::FilterNode;
+use crate::query::filter::filter_node::{dec_big_positions, FilterNode};
 use crate::query::filter::{Filter, FilterValue};
 use num_bigint::BigInt;
 use rust_decimal::Decimal;
@@ -373,6 +373,7 @@ fn public_contains_all_set_matches_big_and_decimal_requirements() {
             }
             let node = FilterNode::ContainsAllSet {
                 field_path: [key.clone()].into_iter().collect(),
+                dec_big_positions: dec_big_positions(&values),
                 values,
             };
             let mut record = new_map();
@@ -392,6 +393,7 @@ fn public_contains_all_set_rejects_container_requirement() {
     values.insert(QueryValue::List(vec![QueryValue::Int(1)]));
     let node = FilterNode::ContainsAllSet {
         field_path: [key.clone()].into_iter().collect(),
+        dec_big_positions: dec_big_positions(&values),
         values,
     };
     let mut record = new_map();

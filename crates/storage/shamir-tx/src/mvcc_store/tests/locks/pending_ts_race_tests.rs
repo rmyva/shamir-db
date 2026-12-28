@@ -226,7 +226,7 @@ async fn single_drain_consumes_then_gc_reclaims_stamp() {
 
     // After the version is marked durable and gc_overlay_to runs, the
     // pending_ts entry for v is reclaimed (no unbounded leak).
-    mvcc.gate.mark_durable(v);
+    mvcc.inner.gate.mark_durable(v);
     mvcc.gc_overlay_to(v);
     assert_eq!(
         mvcc.pending_ts_len(),
@@ -264,7 +264,7 @@ async fn race_then_gc_reclaims_stamp() {
     // Pre-fix the destructive remove would have already cleared the entry
     // on the first call; post-fix (non-destructive read) the entry survives
     // both calls and is reclaimed ONLY by gc_overlay_to. Verify that path.
-    mvcc.gate.mark_durable(v);
+    mvcc.inner.gate.mark_durable(v);
     mvcc.gc_overlay_to(v);
     assert_eq!(
         mvcc.pending_ts_len(),

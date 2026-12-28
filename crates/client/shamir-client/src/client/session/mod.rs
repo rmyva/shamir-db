@@ -5,12 +5,16 @@ mod client;
 pub(in crate::client) mod entry;
 pub(crate) mod mux;
 mod options;
+
+#[cfg(test)]
+pub(crate) use options::{long_batch_walks, reset_long_batch_walks};
 mod resume;
 
 #[cfg(test)]
 mod tests;
 
 pub use client::Client;
+pub(crate) use options::deadline_from_now;
 pub use options::{
     batch_deadline, bound_until, effective_timeout, is_long_operation, request_deadline,
     resolve_host, BrowserWsOptions, ConnectLocalOptions, ConnectOptions, KeyConnectOptions,

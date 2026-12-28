@@ -91,6 +91,19 @@ fn f64_f64_less() {
 }
 
 #[test]
+fn equality_is_by_bits_while_ordering_is_numeric() {
+    let (zero, negative) = (ScalarRef::F64(0.0), ScalarRef::F64(-0.0));
+    assert_ne!(zero, negative);
+    assert_eq!(
+        scalar_ref_cmp(negative, &InnerValue::F64(0.0)),
+        Some(Ordering::Equal),
+    );
+    let (nan, same_nan) = (ScalarRef::F64(f64::NAN), ScalarRef::F64(f64::NAN));
+    assert_eq!(nan, same_nan);
+    assert_eq!(scalar_ref_cmp(nan, &InnerValue::F64(f64::NAN)), None);
+}
+
+#[test]
 fn f64_nan_returns_none() {
     // NaN is not ordered — partial_cmp returns None, same as compare_values.
     assert_eq!(

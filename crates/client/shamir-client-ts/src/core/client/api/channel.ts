@@ -65,6 +65,9 @@ export interface ChannelSession {
 }
 
 type Reply = Record<string, unknown>;
+
+/** Monotonic milliseconds (process clock); unaffected by wall-clock changes. */
+const monotonicMs = (): number => performance.now();
 export type ExpectedResponse = 'activity_page';
 
 /** Pending request slot awaiting a server response. */
@@ -110,6 +113,8 @@ export class RequestChannel {
   private closing = false;
   /** Dictionary learning and reply naming around every request. */
   private readonly numeric: NumericSession;
+  /** Monotonic time the last frame actually left (the keepalive anchor). */
+  private lastSendAt = monotonicMs();
 
   constructor(
     private readonly platform: Platform,
@@ -156,6 +161,15 @@ export class RequestChannel {
   /** How many request frames were started; unchanged while the channel is quiet. */
   get requestsSent(): number {
     return this.nextRequestId;
+  }
+
+  /**
+   * Milliseconds since a frame actually left the channel: the anchor moves
+   * only on a successful `framer.send`, so a request that was queued, dropped
+   * or failed to send never counts as activity (a request id is not traffic).
+   */
+  msSinceLastSend(): number {
+    return monotonicMs() - this.lastSendAt;
   }
 
   /**
@@ -291,6 +305,8 @@ export class RequestChannel {
         } catch (err) {
           throw new ConnectionLostError(err, false);
         }
+        // A send that left is the keepalive anchor; a failed one is not.
+        this.lastSendAt = monotonicMs();
         // Back-pressure: the next request waits until this one was taken.
         const drained = this.framer.drained();
         if (drained !== undefined) await drained;

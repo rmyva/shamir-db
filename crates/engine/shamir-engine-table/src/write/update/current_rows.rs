@@ -8,8 +8,39 @@ use shamir_storage::error::DbResult;
 use shamir_storage::types::RecordKey;
 use shamir_tx::{IsolationLevel, TxContext};
 use shamir_types::types::record_id::RecordId;
+use std::future::Future;
 
 use crate::table_manager::TableManager;
+
+/// The shared `newest_row` loop: read the row's version, skip the storage
+/// read while it is not newer than `snapshot_version`, and load by version
+/// otherwise — retrying while the version keeps moving. `version_of` reads
+/// the current version, `load` fetches the bytes of one version.
+pub(crate) async fn newest_row_via<V, F, Fut>(
+    snapshot_version: u64,
+    version_of: V,
+    load: F,
+) -> DbResult<(u64, Option<Bytes>)>
+where
+    V: Fn() -> u64,
+    F: Fn(u64) -> Fut,
+    Fut: Future<Output = DbResult<Option<Bytes>>>,
+{
+    loop {
+        let version = version_of();
+        // Not written since the snapshot: the bytes already found are the
+        // newest, so the storage read is skipped. The caller keeps them.
+        if version <= snapshot_version {
+            return Ok((version, None));
+        }
+        // By version: the newest one may be committed and not yet be seen
+        // by ordinary reads.
+        let bytes = load(version).await?;
+        if version_of() == version {
+            return Ok((version, bytes));
+        }
+    }
+}
 
 impl TableManager {
     /// Replace the rows found with their newest values and drop those that do
@@ -38,7 +69,7 @@ impl TableManager {
                 self.acquire_pessimistic_write_lock(RecordKey::from_slice(id.as_bytes()), tx)
                     .await?;
             }
-            let (version, current) = self.newest_row(id).await?;
+            let (version, current) = self.newest_row(id, tx.snapshot_version).await?;
             // Not written since the snapshot, so what was found is the newest.
             if version <= tx.snapshot_version {
                 newest.push((id, bytes));
@@ -69,19 +100,20 @@ impl TableManager {
 
     /// The newest committed value of a row and its version; `None` when the
     /// row is deleted. The version of a row nobody wrote for long is 0.
-    async fn newest_row(&self, id: RecordId) -> DbResult<(u64, Option<Bytes>)> {
+    async fn newest_row(
+        &self,
+        id: RecordId,
+        snapshot_version: u64,
+    ) -> DbResult<(u64, Option<Bytes>)> {
         let Some(versions) = self.mvcc_store_ref() else {
             return Ok((0, None));
         };
         let key = id.as_bytes();
-        loop {
-            let version = versions.version_of(key);
-            // By version: the newest one may be committed and not yet be seen
-            // by ordinary reads.
-            let bytes = versions.get_at(key, version).await?;
-            if versions.version_of(key) == version {
-                return Ok((version, bytes));
-            }
-        }
+        newest_row_via(
+            snapshot_version,
+            || versions.version_of(key),
+            |version| versions.get_at(key, version),
+        )
+        .await
     }
 }

@@ -104,6 +104,7 @@ impl FunctionDdlLocks {
 pub(in crate::shamir_db::shamir_db) struct FunctionDdlGuard<'a> {
     guard: Option<OwnedMutexGuard<()>>,
     lease: Option<FunctionDdlLease>,
+    // Ties the value to the registry borrow until `into_owned`: a lifetime, not `Send`.
     _borrow: PhantomData<&'a FunctionDdlLocks>,
 }
 

@@ -1,27 +1,23 @@
 //! Post-load validation: re-read the staged content through the engine read
 //! facade (same MaintenanceGate freeze and system-repo capture as the export
 //! driver) and compare it against the artifact inventory: counts per table,
-//! key sets, value equality, access settings, ownership and modes.
+//! key sets, value equality, access settings, ownership and modes. The
+//! artifact side is the record inventory preflight distilled, so the input
+//! file is not read here again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
-use sha2::{Digest, Sha256};
 use shamir_db::access::{Actor, ResourceMeta};
 use shamir_db::engine::db_instance::logical_export::{LogicalExport, MaintenanceGate};
 use shamir_db::{DbError, ShamirDb};
 use shamir_query_types::admin::Retention;
-use shamir_sync::backup::open_source_file;
-use shamir_sync::replication_seed::{
-    encode_canonical, from_query_value, DumpReader, LogicalValue, PortableItem, TableBufferSettings,
-};
+use shamir_sync::replication_seed::{from_query_value, TableBufferSettings};
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 
 use super::super::super::buffer_settings;
 use super::super::error::LogicalImportError;
-use super::super::reader::CancelledRead;
-use super::preflight::Preflight;
+use super::preflight::{record_digest, Preflight, RecordSummary};
 
 /// Validate the staged database against the artifact. `home` stays open;
 /// the freeze admission is attempt-owned like the export driver's. Both
@@ -33,7 +29,6 @@ pub(crate) async fn run(
     pf: &Preflight,
     db_name: &str,
     owner_ids: &BTreeMap<String, u64>,
-    artifact: &Path,
     cancel: &CancellationToken,
 ) -> Result<(), LogicalImportError> {
     if cancel.is_cancelled() {
@@ -47,7 +42,6 @@ pub(crate) async fn run(
     // function, so opening every catalogue table here keeps the two read
     // paths from ever diverging again.
     open_catalogue_tables(&owned, pf, db_name).await?;
-    let artifact = artifact.to_owned();
     let cancel = cancel.clone();
     let gate = MaintenanceGate::default();
     gate.with_freeze(move |guard| {
@@ -62,7 +56,7 @@ pub(crate) async fn run(
                     .capture_logical_export(&db, guard)
                     .await?;
                 check_definitions(&reader, &expected).await?;
-                check_records(&reader, &expected, &artifact, &cancel).await?;
+                check_records(&reader, &expected, &cancel).await?;
                 Ok(())
             }
             .await;
@@ -86,6 +80,12 @@ struct Expected {
     tables: BTreeMap<String, TableExpectation>,
     /// Server-wide access entries by their settings-table key.
     access: BTreeMap<String, ResourceMeta>,
+    /// Per-table record summaries the preflight stream distilled from the
+    /// artifact. The artifact is proven unchanged between preflight and
+    /// here (full import: `input_reverify`; retry: the receipt digest),
+    /// so the Records section is compared from this inventory instead of
+    /// a fourth full read of the artifact.
+    records: BTreeMap<String, RecordSummary>,
 }
 
 #[derive(Clone)]
@@ -143,6 +143,7 @@ impl Expected {
             repos,
             tables,
             access,
+            records: pf.records.clone(),
         }
     }
 }
@@ -283,18 +284,22 @@ async fn check_definitions(
     Ok(())
 }
 
-/// Streaming comparison of staged records against the artifact. Each side is
-/// reduced to a per-table count and a commutative digest (sum of per-record
-/// hashes over raw key + canonical value), so no whole table is held in
-/// memory and record order does not matter.
+/// Streaming comparison of staged records against the artifact inventory
+/// that preflight distilled: each side is reduced to a per-table count and
+/// a commutative digest (sum of per-record hashes over raw key + canonical
+/// value), so no whole table is held in memory and record order does not
+/// matter. Only the staged side is read here; the artifact side is the
+/// preflight summary, valid because the input is proven unchanged.
 async fn check_records(
     reader: &LogicalExport<'_>,
     expected: &Expected,
-    artifact: &Path,
     cancel: &CancellationToken,
 ) -> Result<(), LogicalImportError> {
     let mut staged: BTreeMap<String, RecordSummary> = BTreeMap::new();
     for key in expected.tables.keys() {
+        if cancel.is_cancelled() {
+            return Err(LogicalImportError::Cancelled);
+        }
         let (repo, table) = key.split_once('/').expect("table key shape");
         let mut rows = reader.records(repo, table).await?;
         while let Some(page) = rows.next_page().await? {
@@ -309,8 +314,7 @@ async fn check_records(
             }
         }
     }
-    let artifact_side = artifact_summary(artifact, cancel)?;
-    for (table, summary) in &artifact_side {
+    for (table, summary) in &expected.records {
         let observed = staged.get(table).cloned().unwrap_or_default();
         if observed.count != summary.count || observed.digest != summary.digest {
             return Err(mismatch(format!(
@@ -318,50 +322,10 @@ async fn check_records(
             )));
         }
     }
-    if staged.len() != artifact_side.len() {
+    if staged.len() != expected.records.len() {
         return Err(mismatch(
             "staged record inventory differs from the artifact".into(),
         ));
     }
     Ok(())
-}
-
-#[derive(Default, Clone)]
-struct RecordSummary {
-    count: u64,
-    digest: u64,
-}
-
-fn record_digest(key: &[u8], value: &LogicalValue) -> Result<u64, LogicalImportError> {
-    let canonical = encode_canonical(value).map_err(|e| mismatch(format!("{e}")))?;
-    let mut hasher = Sha256::new();
-    hasher.update(key);
-    hasher.update(&canonical);
-    let digest: [u8; 8] = hasher.finalize()[..8]
-        .try_into()
-        .expect("sha256 yields at least 8 bytes");
-    Ok(u64::from_le_bytes(digest))
-}
-
-fn artifact_summary(
-    artifact: &Path,
-    cancel: &CancellationToken,
-) -> Result<BTreeMap<String, RecordSummary>, LogicalImportError> {
-    let file = open_source_file(artifact)?;
-    let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
-        .map_err(LogicalImportError::Artifact)?;
-    let mut summaries: BTreeMap<String, RecordSummary> = BTreeMap::new();
-    while let Some(item) = reader.next_item().map_err(LogicalImportError::Artifact)? {
-        let PortableItem::Record(record) = item else {
-            continue;
-        };
-        let summary = summaries
-            .entry(format!("{}/{}", record.repository, record.table))
-            .or_default();
-        summary.count += 1;
-        summary.digest = summary
-            .digest
-            .wrapping_add(record_digest(&record.raw_key, &record.value)?);
-    }
-    Ok(summaries)
 }

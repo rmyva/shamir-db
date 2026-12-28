@@ -70,7 +70,7 @@ fi
 #     proxy — see note below)
 #   FK cascade workload shamir-engine    fk_cascade_index        cascade_index_fast_path/5000
 #   cursor pages deep   shamir-engine    cursor_pages_depth      pages_deep/10
-#   startup/recovery    shamir-wal       wal_startup_open        with_sidecar/segs_64
+#   startup/recovery    shamir-wal       wal_startup_open        wal_startup_open/with_sidecar/segs_64
 #
 # NOTE on "commit percentiles": bench-scale-tool is a fixed-iteration
 # harness (see its own module docs) — it reports one ns/op per cell, not a
@@ -89,7 +89,7 @@ shamir-engine::order_by_pipeline::order_by_indexed_field_limit_100/score_asc_lim
 shamir-engine::tx_pipeline::commit_tx/phases/baseline_empty
 shamir-engine::fk_cascade_index::cascade_index_fast_path/5000
 shamir-engine::cursor_pages_depth::pages_deep/10
-shamir-wal::wal_startup_open::with_sidecar/segs_64
+shamir-wal::wal_startup_open::wal_startup_open/with_sidecar/segs_64
 "
 
 # ---------------------------------------------------------------------------

@@ -104,7 +104,7 @@ use crate::query::batch::tests::executor::common::default_repo_scope;
 /// file self-contained (test modules do not share private helpers across
 /// files).
 #[allow(clippy::too_many_arguments)]
-fn bind_fk_validator(
+async fn bind_fk_validator(
     db: &DbInstance,
     registry: &Arc<ValidatorRegistry>,
     table_name: &str,
@@ -115,7 +115,7 @@ fn bind_fk_validator(
     on_delete: FkAction,
     nullable: bool,
 ) {
-    let ids = intern_field_ids(db, table_name, &[field, ref_field]);
+    let ids = intern_field_ids(db, table_name, &[field, ref_field]).await;
     let schema = SchemaValidator::new(vec![FieldRule {
         path: IdPath::new(vec![ids[0]]).expect("nonempty field path"),
         ty: TypeTag::Int,
@@ -139,9 +139,9 @@ fn bind_fk_validator(
         priority: 1000,
     };
 
-    let mut table = futures::executor::block_on(db.get_table("default", table_name)).unwrap();
+    let mut table = db.get_table("default", table_name).await.unwrap();
     table.set_validator_registry(Arc::clone(registry));
-    futures::executor::block_on(table.add_validator_binding(binding)).unwrap();
+    table.add_validator_binding(binding).await.unwrap();
 }
 
 /// Same shape as `bind_fk_validator`, but sets `on_update` (via
@@ -154,7 +154,7 @@ fn bind_fk_validator(
 /// would go through unrelated to FK fan-out and the injected
 /// `read_one_tx_bytes` failure would never be reached.
 #[allow(clippy::too_many_arguments)]
-fn bind_fk_validator_on_update(
+async fn bind_fk_validator_on_update(
     db: &DbInstance,
     registry: &Arc<ValidatorRegistry>,
     table_name: &str,
@@ -165,7 +165,7 @@ fn bind_fk_validator_on_update(
     on_update: FkAction,
     nullable: bool,
 ) {
-    let ids = intern_field_ids(db, table_name, &[field, ref_field]);
+    let ids = intern_field_ids(db, table_name, &[field, ref_field]).await;
     let schema = SchemaValidator::new(vec![FieldRule {
         path: IdPath::new(vec![ids[0]]).expect("nonempty field path"),
         ty: TypeTag::Int,
@@ -189,9 +189,9 @@ fn bind_fk_validator_on_update(
         priority: 1000,
     };
 
-    let mut table = futures::executor::block_on(db.get_table("default", table_name)).unwrap();
+    let mut table = db.get_table("default", table_name).await.unwrap();
     table.set_validator_registry(Arc::clone(registry));
-    futures::executor::block_on(table.add_validator_binding(binding)).unwrap();
+    table.add_validator_binding(binding).await.unwrap();
 }
 
 async fn insert_helper(
@@ -267,7 +267,8 @@ async fn cascade_index_fast_path_propagates_read_error() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -376,7 +377,8 @@ async fn on_update_index_fast_path_propagates_read_error() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -549,7 +551,8 @@ async fn setup_grandchild_cascade_chain() -> FkTestResolver {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     // c.b_id -> b.id ON DELETE CASCADE.
     bind_fk_validator(
         &db,
@@ -561,7 +564,8 @@ async fn setup_grandchild_cascade_chain() -> FkTestResolver {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

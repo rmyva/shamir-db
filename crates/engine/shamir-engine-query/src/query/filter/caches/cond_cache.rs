@@ -30,30 +30,6 @@ use shamir_query_types::read::{FieldTarget, IdPath, NavStep};
 
 use crate::query::filter::{try_compile_filter, Filter, FilterValue};
 
-/// Content-keyed cache mapping a `$cond`'s `condition: Box<Filter>` to its
-/// pre-compiled `FilterNode`.
-///
-/// # Why content, not raw address (group 13 Defect 2 fix)
-///
-/// This cache used to be keyed on the raw pointer address of the boxed
-/// `Filter` (`&*cond.condition as *const Filter as usize`). That is sound
-/// ONLY as long as the cache never outlives the exact allocation it was
-/// built from — but nothing in the type system enforced that. A `CondCache`
-/// built from a `Filter` tree that is later dropped, followed by an
-/// UNRELATED, semantically different `Filter` tree happening to be
-/// allocated at the same (now-reused) address, would silently serve the
-/// FIRST query's stale compiled predicate for the SECOND query — a wrong
-/// answer, not merely a missed optimization. The key is now
-/// [`format!("{:?}", condition)`] (the `Filter`'s full recursive `Debug`
-/// representation): two conditions collide in this map if and only if they
-/// are equal in content, regardless of where either lives in memory or
-/// whether one was freed and reallocated over. This trades a per-lookup
-/// `Debug`-format allocation for the address-reuse hazard being eliminated
-/// outright — a good trade given the thing being cached (e.g. a compiled
-/// `Regex`) is far more expensive to rebuild than a string format. As a
-/// side effect, two independently-allocated but textually identical
-/// conditions now correctly share one cache entry (they used to silently
-/// miss each other under raw-address keying).
 /// Prepared, plan-local `$cond` condition cache (#643 + L3-RV-ENGINE-62C6F2B1).
 ///
 /// Structure:
@@ -212,10 +188,10 @@ pub(crate) fn new_local_cond_cache() -> LocalCondCache {
 /// function; every later evaluation of the same condition node sharing
 /// that SAME context (e.g. every row of one WHERE-clause scan) reuses the
 /// compiled `FilterNode` — see `resolve.rs`'s `Cond` arm, which
-/// calls this only when `ctx.cond_cache` is `None`.
+/// calls this when no prepared cache holds the condition.
 ///
-/// L3-RV-ENGINE-62C6F2B1: the lookup is address-keyed with a hash
-/// pre-filter + full `PartialEq` content re-check on hits — no
+/// L3-RV-ENGINE-62C6F2B1: the lookup is address-keyed with a full
+/// `PartialEq` content re-check on hits — no
 /// `format!("{:?}")` on any path. A stale entry left behind by a dropped
 /// condition whose address got reused is detected via the content check,
 /// evicted, and replaced by the freshly compiled node, so the cache stays

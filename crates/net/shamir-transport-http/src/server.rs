@@ -587,10 +587,17 @@ async fn drain_bounded<S: AsyncRead + Unpin>(stream: &mut S, limit: usize) {
     let mut discarded = 0usize;
     let mut buf = [0u8; 1024];
     while discarded < limit {
-        let read = match stream.read(&mut buf).await {
+        // Clamp to the remaining budget (§C4): a short read followed by
+        // full-buffer reads would otherwise overshoot `limit`.
+        let n = buf.len().min(limit - discarded);
+        let read = match stream.read(&mut buf[..n]).await {
             Ok(0) | Err(_) => return,
             Ok(read) => read,
         };
         discarded += read;
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/server/drain_bounded_tests.rs"]
+mod drain_bounded_tests;

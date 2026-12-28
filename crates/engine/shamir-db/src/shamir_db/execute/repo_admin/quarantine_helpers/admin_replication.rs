@@ -265,6 +265,26 @@ impl ShamirDb {
         message: &str,
         expected_binding_generation: u64,
     ) -> DbResult<()> {
+        self.set_subscription_status_message_if(name, message, expected_binding_generation, |_| {
+            true
+        })
+        .await
+    }
+
+    /// Conditional variant of [`Self::set_subscription_status_message`]:
+    /// the row is found by name under the replication control lock, and the
+    /// write happens only when `replaces` accepts the row's CURRENT
+    /// `status_message` (empty when absent/null). Otherwise `Ok(())` and the
+    /// row is untouched — this keeps "read the note, then replace it"
+    /// ATOMIC among the writers of one instance without any lock shared
+    /// across independent `ShamirDb` instances.
+    pub async fn set_subscription_status_message_if(
+        &self,
+        name: &str,
+        message: &str,
+        expected_binding_generation: u64,
+        replaces: impl Fn(&str) -> bool,
+    ) -> DbResult<()> {
         let _control = self.lock_replication_control().await;
         let table = self.system_store().subscriptions_table().await?;
         // Never-written catalogue: nothing to mark — absent, not an error.
@@ -300,6 +320,13 @@ impl ShamirDb {
                  {row_generation:?} != expected {expected_binding_generation}; ignoring stale \
                  status report (a replacement binding must never be marked by an old task)"
             );
+            return Ok(());
+        }
+        let old_message = record
+            .get("status_message")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !replaces(old_message) {
             return Ok(());
         }
         if let QueryValue::Map(ref mut m) = record {

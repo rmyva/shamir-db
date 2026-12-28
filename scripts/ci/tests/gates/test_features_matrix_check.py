@@ -12,7 +12,9 @@ import contextlib
 import io
 import os
 import sys
+import tomllib
 import unittest
+from pathlib import Path
 
 sys.path.insert(
     0,
@@ -469,6 +471,80 @@ class MainErrorTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("engine directory not found", err)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
+
+def read_manifest(rel):
+    with open(REPO_ROOT / rel, "rb") as fh:
+        return tomllib.load(fh)
+
+
+def read_text(rel):
+    with open(REPO_ROOT / rel, encoding="utf-8") as fh:
+        return fh.read()
+
+
+class BuilderGuestGraphContractTests(unittest.TestCase):
+    """Static manifest contract for the #2741-44 builder guest graph.
+
+    The live graph assertion is CI-only (``cargo tree --locked -e normal``
+    on the isolated ``shamir-query-builder`` consumer); these tests pin
+    the manifest edges that make it true.
+    """
+
+    def test_query_types_requests_shamir_types_without_defaults(self):
+        deps = read_manifest("crates/query/shamir-query-types/Cargo.toml")["dependencies"]
+        self.assertFalse(deps["shamir-types"].get("default-features", True))
+
+    def test_query_types_crypto_feature_still_forwards(self):
+        features = read_manifest("crates/query/shamir-query-types/Cargo.toml")["features"]
+        self.assertIn("shamir-types/crypto", features["crypto"])
+
+    def test_builder_edges_disable_defaults(self):
+        deps = read_manifest("crates/query/shamir-query-builder/Cargo.toml")["dependencies"]
+        for edge in ("shamir-query-types", "shamir-types"):
+            self.assertFalse(deps[edge].get("default-features", True))
+
+
+class TxTokioContractTests(unittest.TestCase):
+    """shamir-tx declares the tokio features its normal code uses."""
+
+    def test_normal_tokio_features_are_direct(self):
+        deps = read_manifest("crates/storage/shamir-tx/Cargo.toml")["dependencies"]
+        features = set(deps["tokio"]["features"])
+        for needed in ("rt", "sync", "time", "macros"):
+            self.assertIn(needed, features)
+        self.assertNotIn("test-util", features)
+
+    def test_test_util_stays_dev_only(self):
+        dev = read_manifest("crates/storage/shamir-tx/Cargo.toml")["dev-dependencies"]
+        self.assertIn("test-util", dev["tokio"]["features"])
+
+
+class LoomBuildScriptsContractTests(unittest.TestCase):
+    """Facade has no build script; the five real ones narrow their inputs."""
+
+    LOOM_SCRIPTS = (
+        "crates/engine/shamir-engine-table/build.rs",
+        "crates/foundation/shamir-metrics/build.rs",
+        "crates/index/shamir-index-core/build.rs",
+        "crates/server/shamir-server-security/build.rs",
+        "crates/storage/shamir-tx/build.rs",
+    )
+
+    def test_index_facade_has_no_build_script(self):
+        self.assertFalse((REPO_ROOT / "crates/index/shamir-index/build.rs").exists())
+        manifest = read_manifest("crates/index/shamir-index/Cargo.toml")
+        self.assertNotIn("build", manifest["package"])
+        self.assertEqual(manifest["features"]["loom"], ["shamir-index-core/loom"])
+
+    def test_remaining_scripts_emit_rerun_if_changed(self):
+        for rel in self.LOOM_SCRIPTS:
+            body = read_text(rel)
+            self.assertIn("CARGO_FEATURE_LOOM", body, rel)
+            self.assertIn("cargo::rerun-if-changed=build.rs", body, rel)
 
 
 if __name__ == "__main__":

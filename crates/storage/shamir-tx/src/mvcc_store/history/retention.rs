@@ -83,7 +83,7 @@ impl MvccStore {
     /// otherwise the real `SystemTime` since `UNIX_EPOCH` is used. Retention
     /// is calendar time, so `SystemTime` (not a monotonic clock) is correct.
     pub(crate) fn now_millis(&self) -> u64 {
-        let frozen = self.test_now_millis.load(Ordering::Acquire);
+        let frozen = self.inner.test_now_millis.load(Ordering::Acquire);
         if frozen != 0 {
             return frozen;
         }
@@ -96,7 +96,7 @@ impl MvccStore {
     /// T1c (tests): freeze the clock at `ms` millis for deterministic
     /// retention behaviour. Pass `0` to restore the real clock.
     pub fn set_test_now(&self, ms: u64) {
-        self.test_now_millis.store(ms, Ordering::Release);
+        self.inner.test_now_millis.store(ms, Ordering::Release);
     }
 
     /// Set the history-retention policy (lock-free `ArcSwap` swap).
@@ -104,12 +104,12 @@ impl MvccStore {
     /// kept (no panic). Returns `Err(message)` on validation failure.
     pub fn set_retention(&self, policy: Retention) -> Result<(), String> {
         policy.validate()?;
-        self.retention.store(Arc::new(policy));
+        self.inner.retention.store(Arc::new(policy));
         Ok(())
     }
 
     /// Load the current history-retention policy (RCU snapshot).
     pub fn retention(&self) -> arc_swap::Guard<Arc<Retention>> {
-        self.retention.load()
+        self.inner.retention.load()
     }
 }

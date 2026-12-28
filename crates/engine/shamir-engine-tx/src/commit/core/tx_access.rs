@@ -174,6 +174,11 @@ impl RepoCore {
         let tx_id = gate.fresh_tx_id();
         let mut tx =
             shamir_tx::TxContext::new(tx_id, repo_token(&self.name), snapshot_version, isolation);
+        // B4: bind the tx to THIS repo's per-table MVCC map so a failing
+        // direct COMMIT can release its Level-3 locks through the original
+        // stores even after a rename (the map is Arc-shared across a
+        // rename; a re-created repo gets a fresh map and fails the check).
+        tx.set_lock_stores(Arc::clone(self.catalog.mvcc_map_for_commit_pipeline()));
 
         // FG-7: attach the version provider UNCONDITIONALLY (every isolation
         // level), not just Serializable. `pre_commit_locked_validate`'s new

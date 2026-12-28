@@ -286,11 +286,12 @@ impl PendingAdoptions {
         self.items.retain(|item| {
             !(item.root == root
                 && item.owner == owner
-                && adopted.contains(&(
-                    item.name.clone(),
-                    item.created_at_unix_ns,
-                    item.manifest_digest.clone(),
-                )))
+                && adopted.iter().any(|(name, created_at, digest)| {
+                    // #2737: no clones under the lock
+                    item.name == *name
+                        && item.created_at_unix_ns == *created_at
+                        && item.manifest_digest == *digest
+                }))
         });
     }
 }

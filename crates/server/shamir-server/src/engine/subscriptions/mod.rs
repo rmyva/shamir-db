@@ -8,7 +8,7 @@ mod journal;
 // `crate::subscriptions::payload`, `crate::subscriptions::filter_eval`,
 // `crate::subscriptions::flow::reactive`, …) keep resolving for siblings,
 // tests and the benches.
-pub(crate) use cache::{decode_cache, deliver_cache};
+pub(crate) use cache::{decode_cache, deliver_cache, instance_guard};
 pub use core::payload;
 pub(crate) use core::{bridge, rights};
 pub use filter::{filter_eval, target_match};

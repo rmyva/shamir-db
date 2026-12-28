@@ -11,8 +11,8 @@ use tracing::{
 };
 
 use crate::client::subscription::{
-    logs_drop, SubscriptionHandle, CLOSED_MARKS_CAP, EARLY_BUFFER_BYTES_CAP, EARLY_BUFFER_CAP,
-    EARLY_BUFFER_TOTAL_CAP,
+    logs_drop, SubEnd, SubscriptionHandle, CLOSED_MARKS_CAP, EARLY_BUFFER_BYTES_CAP,
+    EARLY_BUFFER_CAP, EARLY_BUFFER_TOTAL_CAP,
 };
 use crate::client::transport::{HookPoint, Lifecycle};
 use crate::error::CloseCause;
@@ -137,7 +137,10 @@ async fn stale_handle_drop_does_not_remove_re_registered_route() {
     state.subs.route(envelope(9, 1));
     assert_eq!(new_rx.try_recv().expect("replacement route remains").seq, 1);
     state.shutdown(CloseCause::PeerEof);
-    assert_eq!(new_term_rx.try_recv(), Ok(CloseCause::PeerEof));
+    assert_eq!(
+        new_term_rx.try_recv(),
+        Ok(SubEnd::Connection(CloseCause::PeerEof))
+    );
 }
 
 #[tokio::test]
@@ -226,7 +229,10 @@ async fn registration_shutdown_before_insert_self_removes_and_terminates() {
         task.await.expect("registration task"),
         Err(CloseCause::PeerEof)
     ));
-    assert_eq!(term_rx.try_recv(), Ok(CloseCause::PeerEof));
+    assert_eq!(
+        term_rx.try_recv(),
+        Ok(SubEnd::Connection(CloseCause::PeerEof))
+    );
     assert_no_residue(&state);
 }
 
@@ -255,7 +261,10 @@ async fn registration_shutdown_after_insert_terminates_exactly_once() {
         task.await.expect("registration task"),
         Err(CloseCause::PeerEof)
     ));
-    assert_eq!(term_rx.try_recv(), Ok(CloseCause::PeerEof));
+    assert_eq!(
+        term_rx.try_recv(),
+        Ok(SubEnd::Connection(CloseCause::PeerEof))
+    );
     assert!(term_rx.try_recv().is_err(), "terminal resolved twice");
     assert_no_residue(&state);
 }
@@ -484,4 +493,130 @@ fn a_full_channel_is_logged_ever_more_rarely() {
         }
     });
     assert_eq!(warns.load(Ordering::SeqCst), 5);
+}
+
+fn closed_envelope(id: u64) -> PushEnvelope {
+    PushEnvelope {
+        push: PushKind::Closed,
+        sub: id,
+        seq: 0,
+        data: None,
+        gap_at: None,
+    }
+}
+
+/// b14/c8: a `closed` frame routed into a FULL subscription queue must not
+/// be dropped like an ordinary push. The buffered events drain first, then
+/// the actual preserved `closed` frame is delivered exactly once, and only
+/// then the stream ends (`None`) — while the connection stays open and a
+/// second subscription keeps flowing. The old code dropped the frame, so
+/// the `next()` call below waited for ever on the drained queue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_frame_on_full_queue_ends_the_stream_after_the_drain() {
+    let state = Lifecycle::new();
+    // Capacity 1, prefilled before registration: the live route starts full.
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(envelope(1, 0)).expect("prefill");
+    let (term_tx, term_rx) = oneshot::channel();
+    state
+        .subs
+        .register(1, tx.clone(), term_tx)
+        .expect("open registration");
+    // Only the registry may hold a strong sender, or the receiver never ends.
+    let owner = tx.downgrade();
+    drop(tx);
+    let mut first = SubscriptionHandle::new(1, rx, owner, state.subs.clone(), term_rx);
+    // The queue is full: a data push is lost, but the `closed` frame retires
+    // the route with the frame preserved.
+    state.subs.route(envelope(1, 1));
+    state.subs.route(closed_envelope(1));
+    // The entry stays as a closed mark, so late pushes are not buffered.
+    assert!(state.subs.contains(&1));
+    state.subs.route(envelope(1, 2));
+
+    // The connection is not closed: a second subscription still delivers.
+    let mut second = register(&state, 2);
+    state.subs.route(envelope(2, 7));
+    assert_eq!(second.next().await, Some(envelope(2, 7)));
+
+    // FIFO: the buffered event, then exactly one terminal frame, then the
+    // end of the stream.
+    assert_eq!(first.next().await, Some(envelope(1, 0)));
+    let end = tokio::time::timeout(std::time::Duration::from_millis(500), first.next())
+        .await
+        .expect("the preserved frame must arrive; old code waited for ever");
+    assert_eq!(end, Some(closed_envelope(1)));
+    let over = tokio::time::timeout(std::time::Duration::from_millis(500), first.next())
+        .await
+        .expect("the stream must end after the single terminal frame");
+    assert_eq!(over, None);
+    // The connection did not end: no connection cause is recorded.
+    assert_eq!(first.termination(), None);
+    assert_eq!(first.next().await, None);
+}
+
+/// A `closed` frame that arrives before registration must not leave the
+/// route live for ever: the registration flushes the buffered frames in
+/// FIFO order, then retires the route like `send_live`, so the stream ends
+/// (`next()` → `None`) with the budget fully released. Old code kept the
+/// route live after the flush, so the final `next()` waited for ever.
+#[tokio::test]
+async fn an_early_closed_frame_ends_the_stream_right_after_registration() {
+    let state = Lifecycle::new();
+    state.subs.route(envelope(7, 0));
+    state.subs.route(closed_envelope(7));
+    state.subs.route(envelope(7, 1));
+    // The frame after the Closed one is buffered too, but discarded at the
+    // flush (the route ends behind the terminal frame).
+    assert_eq!(state.subs.early_total(), 3);
+    let mut handle = register(&state, 7);
+    assert_eq!(
+        state.subs.early_total(),
+        0,
+        "flush releases the full budget"
+    );
+    assert_eq!(handle.next().await, Some(envelope(7, 0)));
+    assert_eq!(handle.next().await, Some(closed_envelope(7)));
+    assert_eq!(handle.termination(), None);
+    // Old code hung here: the registry held the sender for ever.
+    assert_eq!(handle.next().await, None);
+    assert_eq!(state.subs.marks_held(), 1, "the route was retired");
+    state.subs.route(envelope(7, 2));
+    assert_eq!(state.subs.early_total(), 0, "closed mark buffers nothing");
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+/// A lone early `closed` frame (no data frames buffered before it) ends the
+/// stream right behind itself.
+#[tokio::test]
+async fn a_lone_early_closed_frame_ends_the_stream_after_registration() {
+    let state = Lifecycle::new();
+    state.subs.route(closed_envelope(8));
+    assert_eq!(state.subs.early_total(), 1);
+    let mut handle = register(&state, 8);
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(handle.next().await, Some(closed_envelope(8)));
+    assert_eq!(handle.termination(), None);
+    // Old code hung here: the registry held the sender for ever.
+    assert_eq!(handle.next().await, None);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+/// The neighbouring path must not change: with room in the queue the
+/// `closed` frame still flows through the channel like any push, and the
+/// stream ends right behind it without touching the terminal channel.
+#[tokio::test]
+async fn a_closed_frame_with_queue_room_flows_through_the_channel() {
+    let state = Lifecycle::new();
+    let mut handle = register(&state, 3);
+    state.subs.route(envelope(3, 0));
+    state.subs.route(closed_envelope(3));
+    assert_eq!(handle.next().await, Some(envelope(3, 0)));
+    assert_eq!(handle.next().await, Some(closed_envelope(3)));
+    assert_eq!(handle.termination(), None);
+    // The route was retired behind the frame: the stream ends instead of
+    // waiting for ever (old code kept the route live for ever).
+    assert_eq!(handle.next().await, None);
 }

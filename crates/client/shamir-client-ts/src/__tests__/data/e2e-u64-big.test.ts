@@ -1,34 +1,34 @@
 /**
  * FG-1 e2e: u64 > i64::MAX round-trip + litU64 filter match.
  *
- * Writes a field whose value is the exact decimal string of `u64::MAX`
- * (the representation `Value::Big` serialises to on the wire), reads it
- * back losslessly, and confirms an `Eq` filter via `litU64(u64::MAX)`
- * matches it through the real server pipeline.
+ * Primary scenario: the app writes exact `bigint` values (`u64::MAX`,
+ * `i64::MAX + 1`). The TS lowerer keeps a `bigint` numeric, so the field
+ * is stored as MessagePack `uint64` (`0xcf`) as NUMERIC_WIRE_SEMANTICS
+ * prescribes. On read-back the value must come back as the same `bigint`
+ * (strict equality, no `String` coercion), and `filter.eq` with
+ * `litU64` must match through the real server pipeline.
  *
- * NOTE: values stored via the normal write path (as decimal strings, which
- * is how `QueryValue::Big` serialises) round-trip as `msgpack str` bytes.
- * On read-back the lens decodes these as `RecordValue::Str(Cow::Borrowed)`,
- * `scalar_at` returns `ScalarRef::Str`, and `scalar_ref_cmp_qv(Str, Str)`
- * succeeds. (The filter-match gap documented in the engine-level
- * `u64_big_filter_match_tests.rs` applies ONLY to raw `uint64` storage
- * bytes — the exotic case from external non-Rust/non-TS encoders.)
+ * Legacy scenario (kept for old data): values written as decimal strings
+ * round-trip as `msgpack str` bytes, in a separate table.
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 import type { ShamirClient } from '../../index.js';
-import { Batch, Query, filter, write } from '../../index.js';
+import { Batch, filter, write } from '../../index.js';
 import {
   SERVER_AVAILABLE,
   HOST,
   startServer,
   connectAdmin,
   br,
-  uniqueDbName,
   setupDb,
 } from '../e2e-harness.js';
 import type { ServerHandle } from '../e2e-harness.js';
+
+const U64_MAX = (1n << 64n) - 1n;
+const U64_MAX_MINUS_1 = U64_MAX - 1n;
+const I64_MAX_PLUS_1 = 1n << 63n;
 
 describe.skipIf(!SERVER_AVAILABLE)(
   'e2e u64>max round-trip + litU64 filter (requires release binary)',
@@ -37,13 +37,29 @@ describe.skipIf(!SERVER_AVAILABLE)(
     let client: ShamirClient | null = null;
     let dbName: string;
 
-    const U64_MAX_STR = '18446744073709551615';
-    const I64_MAX_PLUS_1_STR = '9223372036854775808';
-
     beforeAll(async () => {
       server = await startServer();
       client = await connectAdmin(HOST, server.port);
-      dbName = await setupDb(client!, 'u64big', ['vals']);
+      dbName = await setupDb(client!, 'u64big', ['vals', 'vals_legacy']);
+
+      // Numeric writes: bigint -> MessagePack uint64.
+      await br(await Batch.create('ins-big')
+        .add('ins-big1', write.insert('vals', { id: 'big1', n: U64_MAX }))
+        .add('ins-big2', write.insert('vals', { id: 'big2', n: I64_MAX_PLUS_1 }))
+        .add('ins-small', write.insert('vals', { id: 'small1', n: 42 }))
+        .execute(client!, dbName));
+
+      // Legacy writes: decimal strings -> msgpack str.
+      await br(await Batch.create('ins-big-str')
+        .add('ins-big1s', write.insert('vals_legacy', {
+          id: 'big1s',
+          n: U64_MAX.toString(),
+        }))
+        .add('ins-big2s', write.insert('vals_legacy', {
+          id: 'big2s',
+          n: I64_MAX_PLUS_1.toString(),
+        }))
+        .execute(client!, dbName));
     }, 60_000);
 
     afterAll(async () => {
@@ -51,70 +67,67 @@ describe.skipIf(!SERVER_AVAILABLE)(
       if (server) { await server.stop(); server = null; }
     }, 15_000);
 
-    it('writes u64::MAX as a decimal string and reads it back losslessly', async () => {
-      // Write the value as the exact decimal string — the same wire
-      // representation Rust's `Value::Big(u64::MAX)` produces.
-      await br(await Batch.create('ins-big')
-        .add('ins', write.insert('vals', {
-          id: 'big1',
-          n: U64_MAX_STR,
-        }))
-        .execute(client!, dbName));
-
+    it('reads u64::MAX back as the same bigint', async () => {
       const rows = await client!.db(dbName).query('vals')
         .where(filter.eq('id', 'big1')).rows();
       expect(rows.length).toBe(1);
-      // The value must survive the round-trip without corruption.
-      expect(String(rows[0].n)).toBe(U64_MAX_STR);
+      // Strict bigint equality: numeric, not a string with the same digits.
+      expect(rows[0]!.n).toBe(U64_MAX);
     });
 
-    it('Eq filter via litU64(u64::MAX) matches the stored value', async () => {
-      // litU64(u64::MAX) returns the decimal string — the same text the
-      // server stored. The Eq comparison is Str-vs-Str through the real
-      // filter-eval path.
+    it('Eq filter via litU64(u64::MAX) matches the stored number', async () => {
       const rows = await client!.db(dbName).query('vals')
-        .where(filter.eq('n', filter.litU64(BigInt(U64_MAX_STR))))
-        .rows();
-      expect(rows.length).toBe(1);
-      expect(String(rows[0].id)).toBe('big1');
+        .where(filter.eq('n', filter.litU64(U64_MAX))).rows();
+      expect(rows.map((r) => r.id)).toEqual(['big1']);
     });
 
-    it('Eq filter via litU64 for a different large value does NOT match', async () => {
+    it('Eq filter via litU64(u64::MAX - 1) does NOT match', async () => {
       const rows = await client!.db(dbName).query('vals')
-        .where(filter.eq('n', filter.litU64(BigInt(I64_MAX_PLUS_1_STR))))
-        .rows();
+        .where(filter.eq('n', filter.litU64(U64_MAX_MINUS_1))).rows();
       expect(rows.length).toBe(0);
     });
 
-    it('writes i64::MAX+1 and matches with litU64', async () => {
-      await br(await Batch.create('ins-i64max1')
-        .add('ins', write.insert('vals', {
-          id: 'big2',
-          n: I64_MAX_PLUS_1_STR,
-        }))
-        .execute(client!, dbName));
-
+    it('Eq filter via litU64 for i64::MAX+1 matches only that row', async () => {
       const rows = await client!.db(dbName).query('vals')
-        .where(filter.eq('n', filter.litU64(BigInt(I64_MAX_PLUS_1_STR))))
-        .rows();
+        .where(filter.eq('n', filter.litU64(I64_MAX_PLUS_1))).rows();
       expect(rows.length).toBe(1);
-      expect(String(rows[0].id)).toBe('big2');
-      expect(String(rows[0].n)).toBe(I64_MAX_PLUS_1_STR);
+      expect(rows[0]!.id).toBe('big2');
+      expect(rows[0]!.n).toBe(I64_MAX_PLUS_1);
     });
 
     it('litU64 with small value still works for normal Int fields', async () => {
-      await br(await Batch.create('ins-small')
-        .add('ins', write.insert('vals', {
-          id: 'small1',
-          n: 42,
-        }))
-        .execute(client!, dbName));
-
       const rows = await client!.db(dbName).query('vals')
-        .where(filter.eq('n', filter.litU64(42)))
-        .rows();
+        .where(filter.eq('n', filter.litU64(42))).rows();
+      expect(rows.map((r) => r.id)).toEqual(['small1']);
+    });
+
+    // --- Legacy: decimal-string writes (old data compatibility) ---
+
+    it('legacy: reads u64::MAX string back losslessly', async () => {
+      const rows = await client!.db(dbName).query('vals_legacy')
+        .where(filter.eq('id', 'big1s')).rows();
       expect(rows.length).toBe(1);
-      expect(String(rows[0].id)).toBe('small1');
+      // The text survives the round-trip without corruption.
+      expect(rows[0]!.n).toBe(U64_MAX.toString());
+    });
+
+    it('legacy: Eq filter via litU64 matches the stored decimal string', async () => {
+      // litU64 lowers to the decimal text; Str-vs-Str compares as text.
+      const rows = await client!.db(dbName).query('vals_legacy')
+        .where(filter.eq('n', filter.litU64(U64_MAX))).rows();
+      expect(rows.map((r) => r.id)).toEqual(['big1s']);
+    });
+
+    it('legacy: litU64 for the adjacent value does not match the string row', async () => {
+      const rows = await client!.db(dbName).query('vals_legacy')
+        .where(filter.eq('n', filter.litU64(U64_MAX_MINUS_1))).rows();
+      expect(rows.length).toBe(0);
+    });
+
+    it('legacy: litU64 for i64::MAX+1 matches only that string row', async () => {
+      const rows = await client!.db(dbName).query('vals_legacy')
+        .where(filter.eq('n', filter.litU64(I64_MAX_PLUS_1))).rows();
+      expect(rows.map((r) => r.id)).toEqual(['big2s']);
     });
   },
 );

@@ -74,21 +74,38 @@ pub(crate) fn deliver_cache_insert(
         source_ordinal,
     );
     let arc = Arc::new(data);
-    let _ = GLOBAL.inner.insert_sync(key, Arc::clone(&arc));
+    // Refill guard (B10-2): see `decode_cache::cache_insert` — serialized
+    // with eviction so a replay of history below the mark cannot park an
+    // evicted payload in the cache again.
+    let mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
+    if commit_version > *mark.get() {
+        let _ = GLOBAL.inner.insert_sync(key, Arc::clone(&arc));
+    }
+    drop(mark);
     arc
 }
 
 /// Evict one repository instance's entries with `commit_version <= up_to`.
 /// O(evicted + log N).
 pub(crate) fn deliver_cache_evict_up_to(repo_instance: u64, up_to: u64) {
-    {
-        let mut mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
-        if up_to <= *mark.get() {
-            return;
-        }
-        *mark.get_mut() = up_to;
+    // The mark entry lock spans the removal (B10-2): see
+    // `decode_cache::cache_evict_up_to`.
+    let mut mark = GLOBAL.evicted_up_to.entry_sync(repo_instance).or_insert(0);
+    if up_to <= *mark.get() {
+        return;
     }
+    *mark.get_mut() = up_to;
     let lo = (repo_instance, 0, 0, 0, 0);
     let hi = (repo_instance, up_to, usize::MAX, u8::MAX, u64::MAX);
     GLOBAL.inner.remove_range_sync(lo..=hi);
+}
+
+/// Remove every entry of one repository instance and its eviction mark
+/// (B10-1): the last active bridge of the instance is gone, so its payloads
+/// must not outlive it in the process-global cache.
+pub(crate) fn deliver_cache_purge(repo_instance: u64) {
+    let lo = (repo_instance, 0, 0, 0, 0);
+    let hi = (repo_instance, u64::MAX, usize::MAX, u8::MAX, u64::MAX);
+    GLOBAL.inner.remove_range_sync(lo..=hi);
+    GLOBAL.evicted_up_to.remove_sync(&repo_instance);
 }

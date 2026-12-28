@@ -1,4 +1,5 @@
-#![cfg(feature = "fjall")]
+// The injected abort exists only with debug assertions.
+#![cfg(all(feature = "fjall", debug_assertions))]
 //! Real crash-recovery harness — kill mid-commit at each phase, prove
 //! atomicity around the Phase-4 WAL commit point (Vector II.1). Unlike
 //! the in-process `drop(Arc<InMemoryRepo>)` "crash" tests, this

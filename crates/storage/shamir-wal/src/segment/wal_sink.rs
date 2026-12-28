@@ -23,8 +23,17 @@ static FILE_FAIL_NEXT_SYNC: AtomicBool = AtomicBool::new(false);
 static FILE_PAUSE_NEXT_SYNC: AtomicBool = AtomicBool::new(false);
 static FILE_SYNC_PAUSED: Notify = Notify::const_new();
 static FILE_SYNC_RESUME: Notify = Notify::const_new();
+// Test-only: actual File-sink sync entries reaching this pause point. The
+// guard flag is set when the pause is armed and stays set through resume, so
+// the count is scoped to one pause test; when disarmed the sink hot path is
+// one relaxed load, no increment.
+static FILE_SYNC_PAUSE_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static FILE_SYNC_PAUSE_COUNTING: AtomicBool = AtomicBool::new(false);
 
 async fn file_sync_pause_point() {
+    if FILE_SYNC_PAUSE_COUNTING.load(Ordering::Relaxed) {
+        FILE_SYNC_PAUSE_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    }
     if FILE_PAUSE_NEXT_SYNC.swap(false, Ordering::AcqRel) {
         FILE_SYNC_PAUSED.notify_one();
         FILE_SYNC_RESUME.notified().await;
@@ -53,7 +62,17 @@ impl WalSink {
     /// above for why this is not `cfg(test)`).
     #[doc(hidden)]
     pub fn arm_pause_next_file_sync() {
+        FILE_SYNC_PAUSE_ENTRIES.store(0, Ordering::Release);
+        FILE_SYNC_PAUSE_COUNTING.store(true, Ordering::Release);
         FILE_PAUSE_NEXT_SYNC.store(true, Ordering::Release);
+    }
+
+    /// Test-only: File-sink sync entries since the last
+    /// [`Self::arm_pause_next_file_sync`] (each entry counted once, right
+    /// before the pause point).
+    #[doc(hidden)]
+    pub fn file_sync_pause_entries() -> u64 {
+        FILE_SYNC_PAUSE_ENTRIES.load(Ordering::Relaxed)
     }
 
     /// Test-only: wait until a File-sink `sync()` is parked.

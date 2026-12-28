@@ -418,16 +418,34 @@ async fn keyset_heavy_duplication_no_loss_no_duplication_across_page_sizes() {
 #[tokio::test]
 async fn keyset_tie_run_larger_than_one_page_uses_bounded_retry() {
     // 10 rows tied at score=5, then 2 more distinct trailing rows so the
-    // cursor has something to report after the tie run clears.
+    // cursor has something to report after the tie run clears, then 3 rows
+    // at score=8 that the caller's own compound WHERE (see below) EXCLUDES
+    // — the keyset boundary `score >= seek_key` alone would happily admit
+    // them (8 >= any seek key in the scan), so their absence proves the
+    // caller WHERE survives the AND-combination on every retry.
     let mut scores = vec![5i64; 10];
     scores.push(6);
     scores.push(7);
+    scores.push(8);
+    scores.push(8);
+    scores.push(8);
 
     let handler = build_handler_with_scores(&scores, CursorLimitsCap::UNLIMITED).await;
     let seq = field_ids(&handler, &["seq"]).await.remove(0);
     let session = alice_session();
 
-    let query = ordered_query(&handler, &["score"]).await;
+    // Compound caller WHERE: `score >= 0 AND score < 8` — admits the 10-row
+    // tie run and the two trailing rows, excludes the three score=8 rows.
+    let (where_resolver, _where_scope) = repo_scope(handler.db(), &["score"]).await;
+    let mut query = ordered_query(&handler, &["score"]).await;
+    query.r#where = Some(shamir_query_types::filter::Filter::And {
+        filters: vec![
+            shamir_query_builder::filter::gte(where_resolver.as_ref(), "score", 0i64)
+                .expect("build gte"),
+            shamir_query_builder::filter::lt(where_resolver.as_ref(), "score", 8i64)
+                .expect("build lt"),
+        ],
+    });
     let resp = send(
         &handler,
         &session,
@@ -453,13 +471,15 @@ async fn keyset_tie_run_larger_than_one_page_uses_bounded_retry() {
 
     drain_seqs(&handler, &session, cursor_id, 2, &mut seqs).await;
 
-    seqs.sort_unstable();
-    assert_eq!(
-        seqs,
-        (0..12).collect::<Vec<i64>>(),
-        "the 10-row tie run plus 2 trailing rows must all surface exactly once, \
-         proving the growing-internal-limit retry clears a tie run bigger than one page"
+    // Before any sorting: the two trailing distinct rows (seqs 10, 11) must
+    // come out last and in ORDER BY order across the drained pages.
+    assert!(
+        seqs.ends_with(&[10, 11]),
+        "trailing rows must surface last, in seq order: {seqs:?}"
     );
+
+    seqs.sort_unstable();
+    assert_eq!(seqs, (0..12).collect::<Vec<i64>>());
 }
 
 /// CR-D1 (#782, release blocker): a tie run STRICTLY LARGER than
@@ -749,4 +769,39 @@ async fn keyset_no_ties_regression_every_row_returned_once_in_order() {
     // No ties -> insertion order == score order == seq order; must come
     // back in strict ascending order with no loss or duplication.
     assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6]);
+}
+
+// ---------------------------------------------------------------------------
+// Source guard (#2734): `fetch_keyset_page` must prepare the working query
+// ONCE before the retry loop, and the loop must never clone the base query
+// or caller filter.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fetch_keyset_page_prepares_query_once_before_loop() {
+    const FETCH: &str = include_str!("../../../../cursor_handlers/fetch.rs");
+    const KEYSET: &str = include_str!("../../../../cursor_handlers/keyset.rs");
+
+    assert!(
+        FETCH.contains("let base_query = &state.query;"),
+        "fetch.rs must borrow state.query, not clone it"
+    );
+
+    let start = KEYSET
+        .find("async fn fetch_keyset_page(")
+        .expect("fetch_keyset_page exists");
+    let body = &KEYSET[start..];
+    let loop_at = body.find("loop {").expect("fetch_keyset_page retry loop");
+    assert_eq!(
+        body[..loop_at].matches("prepare_keyset_query(").count(),
+        1,
+        "exactly one prepare_keyset_query call, before the retry loop"
+    );
+    let in_loop = &body[loop_at..];
+    assert!(
+        !in_loop.contains("prepare_keyset_query(")
+            && !in_loop.contains("base_query.clone()")
+            && !in_loop.contains("filter.clone()"),
+        "the retry loop must not re-prepare or clone the base query / filter"
+    );
 }

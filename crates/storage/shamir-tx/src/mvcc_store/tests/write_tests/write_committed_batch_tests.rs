@@ -216,7 +216,7 @@ async fn batch_multiple_versions_single_transact() {
         3,
         "pending_ts stamps survive the batched drain (non-destructive read)"
     );
-    mvcc.gate.mark_durable(v3);
+    mvcc.inner.gate.mark_durable(v3);
     mvcc.gc_overlay_to(v3);
     assert_eq!(
         mvcc.pending_ts_len(),

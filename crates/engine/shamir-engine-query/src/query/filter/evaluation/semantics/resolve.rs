@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use num_bigint::BigInt;
 use rust_decimal::prelude::ToPrimitive;
@@ -400,14 +399,14 @@ pub fn resolve_filter_query(
         FilterValue::Cond { cond } => {
             // Prepared plan-local cache first, then the context-local
             // cache; overlay mode used to recompile on every row (#2599).
-            let node = match ctx
+            let matched = match ctx
                 .cond_cache
                 .and_then(|cache| cond_cache_get(cache, &cond.condition))
             {
-                Some(node) => Some(Arc::clone(node)),
-                None => compile_cond_cached(&ctx.local_cond_cache, &cond.condition, ctx.interner),
-            }?;
-            let matched = node.matches(record, ctx);
+                Some(node) => node.matches(record, ctx),
+                None => compile_cond_cached(&ctx.local_cond_cache, &cond.condition, ctx.interner)?
+                    .matches(record, ctx),
+            };
             if matched {
                 resolve_filter_query(&cond.then, record, ctx)
             } else {

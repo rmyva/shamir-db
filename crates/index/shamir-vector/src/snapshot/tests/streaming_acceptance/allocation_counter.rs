@@ -118,3 +118,12 @@ impl Drop for LargestWindow {
         MEASURE_LARGEST.store(0, Ordering::SeqCst);
     }
 }
+
+/// Measure total bytes allocated on the current thread across an await span.
+pub(super) async fn measured_bytes<T>(future: impl std::future::Future<Output = T>) -> (T, usize) {
+    BYTES.set(0);
+    assert!(!ACTIVE.replace(true));
+    let result = future.await;
+    ACTIVE.set(false);
+    (result, BYTES.get())
+}

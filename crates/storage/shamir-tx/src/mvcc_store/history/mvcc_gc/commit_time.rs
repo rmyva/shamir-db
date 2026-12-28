@@ -92,7 +92,7 @@ impl MvccStore {
         let floor = self.raise_history_floor(replaced).await?;
         // The fence in `raise_history_floor` pairs with `pin_as_of`, so a
         // read pinned meanwhile keeps what it needs.
-        let pinned = self.gate.scan_floor();
+        let pinned = self.inner.gate.scan_floor();
         doomed.retain(|d| d.replaced_by <= pinned);
         let mut times: TFxMap<u64, Option<Bytes>> = TFxMap::default();
         for entry in &doomed {
@@ -122,11 +122,11 @@ impl MvccStore {
             {
                 // Test rendezvous: signal only when the poll came back
                 // PENDING — a queued worker, demonstrably behind another.
-                let mut lock = std::pin::pin!(self.shared_time_lock.lock());
+                let mut lock = std::pin::pin!(self.inner.shared_time_lock.lock());
                 let guard = std::future::poll_fn(|cx| match lock.as_mut().poll(cx) {
                     std::task::Poll::Ready(guard) => std::task::Poll::Ready(guard),
                     std::task::Poll::Pending => {
-                        self.shared_time_lock_contention.notify_one();
+                        self.inner.shared_time_lock_contention.notify_one();
                         std::task::Poll::Pending
                     }
                 })
@@ -135,7 +135,7 @@ impl MvccStore {
             }
             #[cfg(not(test))]
             {
-                Some(self.shared_time_lock.lock().await)
+                Some(self.inner.shared_time_lock.lock().await)
             }
         };
         // Rows of shared times that are still there: a second removal of the
@@ -151,7 +151,7 @@ impl MvccStore {
                 })
                 .map(|entry| entry.phys.clone().into())
                 .collect();
-            let present = self.history.get_many(keys.clone()).await?;
+            let present = self.inner.history.get_many(keys.clone()).await?;
             let mut seen: TFxSet<&[u8]> = TFxSet::default();
             for (key, value) in keys.iter().zip(present) {
                 if value.is_some() && seen.insert(key.as_ref()) {
@@ -198,21 +198,22 @@ impl MvccStore {
                 }
             }
         }
-        self.history.transact(ops).await?;
+        self.inner.history.transact(ops).await?;
         if let Some((target, _guard)) = &floor {
-            self.history_floor_ceiling
+            self.inner
+                .history_floor_ceiling
                 .fetch_max(*target, std::sync::atomic::Ordering::Release);
         }
 
         for (ts, version) in gone_times {
             self.ts_index_remove(ts, version);
         }
-        let durable = self.gate.durable_watermark();
+        let durable = self.inner.gate.durable_watermark();
         for entry in &doomed {
             // The overlay holds the only copy of an undrained version.
             if let Some((row, version)) = decode_version_key(&entry.phys) {
                 if version <= durable {
-                    self.overlay.remove(row, version);
+                    self.inner.overlay.remove(row, version);
                     if entry.forget {
                         self.forget_cell(row, version);
                     }
@@ -231,7 +232,7 @@ impl MvccStore {
             return Ok(());
         }
         let keys = versions.iter().map(|&v| ts_key(v).into()).collect();
-        let values = self.history.get_many(keys).await?;
+        let values = self.inner.history.get_many(keys).await?;
         for (&version, value) in versions.iter().zip(values) {
             times.insert(version, value);
         }

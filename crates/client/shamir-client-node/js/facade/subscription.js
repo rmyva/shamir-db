@@ -26,6 +26,11 @@ class Subscription {
   #expected = 0n;
   #dropped = 0n;
   #done = false;
+  // The subscription has ended on the server (`closed`, `slow_consumer` or a
+  // lost connection), so `unsubscribe` has nothing left to send.
+  #serverEnded = false;
+  // The one unsubscribe request in flight; concurrent calls share it.
+  #unsubscribing;
   #tail = Promise.resolve();
 
   constructor({ native, client, db, id, name }) {
@@ -75,7 +80,15 @@ class Subscription {
   async #pull() {
     if (this.#done) return DONE;
     const frame = await typed(this.#native.nextPush.call(this.#client, this.#id));
-    if (frame === null || frame.kind === 'closed') {
+    // `null` is also what a pending local `nextPush` answers after a local
+    // `close()`, so it must not count as a server end; a lost connection
+    // fails the unsubscribe request, which stays retryable.
+    if (frame === null) {
+      this.close();
+      return DONE;
+    }
+    if (frame.kind === 'closed') {
+      this.#serverEnded = true;
       this.close();
       return DONE;
     }
@@ -90,25 +103,44 @@ class Subscription {
     if (frame.gapAt != null) value.gapAt = publicNumbers(frame.gapAt);
     if (frame.data != null) value.data = publicNumbers(await this.#name(frame.data));
     // The server has ended a subscription it found too slow.
-    if (frame.kind === 'slow_consumer') this.close();
+    if (frame.kind === 'slow_consumer') {
+      this.#serverEnded = true;
+      this.close();
+    }
     return { done: false, value };
   }
 
   /** Stop taking pushes here; the server keeps sending until `unsubscribe`. */
   close() {
+    if (this.#done) return;
     this.#done = true;
     this.#native.closeSubscription.call(this.#client, this.#id);
   }
 
   /** End the subscription on the server, then here. */
   async unsubscribe() {
-    if (this.#done) return;
-    const { Batch, unsubscribeOp } = await loadSdk();
-    const batch = Batch.create('unsubscribe').add('unsubscribe', unsubscribeOp(this.#id)).build();
-    try {
-      await this.#client.execute(this.#db, batch);
-    } finally {
+    if (this.#unsubscribing !== undefined) return this.#unsubscribing;
+    if (this.#serverEnded) {
       this.close();
+      return;
+    }
+    // Local `close()` or the stop function of `on()` does not end this:
+    // the server still owns the subscription and waits for the op.
+    const request = async () => {
+      const { Batch, unsubscribeOp } = await loadSdk();
+      const batch = Batch.create('unsubscribe')
+        .add('unsubscribe', unsubscribeOp(this.#id)).build();
+      await this.#client.execute(this.#db, batch);
+      this.#serverEnded = true;
+      this.close();
+    };
+    this.#unsubscribing = request();
+    try {
+      await this.#unsubscribing;
+    } catch (error) {
+      // A failed request stays retryable: the stream stays open.
+      this.#unsubscribing = undefined;
+      throw error;
     }
   }
 

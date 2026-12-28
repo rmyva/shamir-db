@@ -335,6 +335,29 @@ fn format_date_accepts_rfc3339() {
 }
 
 #[test]
+fn format_date_accepts_either_case_of_t_and_z() {
+    let rule = rule_with(
+        "created_at",
+        TypeTag::String,
+        Constraints {
+            format: Some(FormatKind::Date),
+            ..Default::default()
+        },
+    );
+    for stamp in [
+        "2021-06-02T15:30:45Z",
+        "2021-06-02t15:30:45Z",
+        "2021-06-02T15:30:45z",
+        "2021-06-02t15:30:45z",
+        "2021-06-02t15:30:45.5+03:00",
+    ] {
+        let qv = fields_from(vec![("created_at", QueryValue::Str(stamp.into()))]);
+        let v = check_extended_no_ctx(&rule, &qv);
+        assert!(v.is_ok(), "{stamp} is RFC 3339: {:?}", v.errors);
+    }
+}
+
+#[test]
 fn format_date_accepts_bare_calendar_date() {
     let rule = rule_with(
         "dob",

@@ -21,8 +21,8 @@ use crate::client::handshake::{
 use crate::client::session::client::{Client, SessionMeta};
 use crate::client::session::entry::bound_handshake;
 use crate::client::session::options::{
-    effective_timeout, ConnectLocalOptions, ConnectOptions, KeyConnectOptions, KeyLocalOptions,
-    DEFAULT_HANDSHAKE_TIMEOUT,
+    deadline_from_now, effective_timeout, ConnectLocalOptions, ConnectOptions, KeyConnectOptions,
+    KeyLocalOptions, DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use crate::client::transport::{
     dial_ipc, dial_tcp_plain, dial_tcp_tls, ChannelBinding, Dialed, LifecycleHooks,
@@ -106,7 +106,7 @@ impl Client {
     pub async fn connect(opts: ConnectOptions) -> Result<Self, ClientError> {
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
-        let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline_from_now(limit)?;
         let phase = Arc::new(AtomicU8::new(PHASE_TCP));
         on_heap(|| Self::connect_until(opts, budget, deadline, phase)).await
     }
@@ -162,7 +162,7 @@ impl Client {
     ) -> Result<Self, ClientError> {
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
-        let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline_from_now(limit)?;
 
         // IP literal: no resolver involved.
         if let Ok(ip) = host.parse::<IpAddr>() {
@@ -405,7 +405,7 @@ impl Client {
             .map_err(|e| ClientError::InvalidUsername(e.to_string()))?;
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
-        let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline_from_now(limit)?;
         let phase = Arc::new(AtomicU8::new(PHASE_TCP));
         let fut = on_heap(|| Self::handshake_key(opts, username, phase.clone()));
         match deadline {
@@ -463,7 +463,7 @@ impl Client {
             .map_err(|e| ClientError::InvalidUsername(e.to_string()))?;
         let limit = effective_timeout(opts.handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
         let budget = limit.unwrap_or_default();
-        let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+        let deadline = deadline_from_now(limit)?;
         let phase = Arc::new(AtomicU8::new(PHASE_TCP));
         let fut = on_heap(|| Self::handshake_key_plain(opts, username, phase.clone()));
         match deadline {

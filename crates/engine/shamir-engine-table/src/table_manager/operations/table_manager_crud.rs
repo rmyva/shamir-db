@@ -8,12 +8,17 @@ use shamir_storage::types::RecordKey;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use crate::support::test_seams::write_barrier_hooks::{
+    fire_post_barrier_pre_write_test_hook, fire_ssi_post_postings_pre_last_commit_test_hook,
+    fire_ssi_pre_completion_test_hook,
+};
 use crate::table_manager::TableManager;
 #[cfg(any(test, feature = "test-util"))]
 use crate::TEST_READ_ONE_TX_BYTES_FAILURE;
 use shamir_index::base_index::index_definition::IndexDefinition;
 use shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE;
 use shamir_tunables::store_defaults::FULL_SCAN_BATCH;
+use shamir_tx::DeferredBatchWrite;
 
 impl TableManager {
     pub(crate) fn ensure_repo_readable(&self) -> DbResult<()> {
@@ -23,76 +28,6 @@ impl TableManager {
             return Err(DbError::RepoRequiresReopen(self.name().to_string()));
         }
         Ok(())
-    }
-}
-
-// ── F-48 (#859) test-only pause seam ────────────────────────────────────────
-//
-// Mirrors F-46's `TEST_POST_VALIDATE_PRE_PUBLISH_HOOK` (commit.rs, #857) and
-// F-47's `TEST_POST_GENCHECK_PRE_PUBLISH_HOOK` (fk_reverse_cache.rs, #858): a
-// `#[cfg(any(test, feature = "test-util"))]` `OnceLock<Arc<Hook>>` global, zero cost when unset. The seam
-// fires in each non-tx writer method strictly AFTER `needs_write_barrier()`
-// is read (so the test knows which path the writer took) and BEFORE the
-// data-store write. A test installs the hook, spawns a writer, busy-polls
-// `reached`, then drives the DDL's barrier + drain + count-proof while the
-// writer is parked, then `resume`s it — deterministically reproducing the
-// check-then-act interleaving the review's P0-3 finding describes.
-
-/// Test-only pause/resume handshake installed via
-/// [`TEST_POST_BARRIER_PRE_WRITE_HOOK`]. `reached` lets the harness detect
-/// (via polling, no sleeps) that the writer under test has actually parked at
-/// the seam; `resume` is the release signal; `armed` makes the pause one-shot
-/// (CAS true→false) so only the FIRST writer to reach the seam parks — every
-/// later arrival passes through immediately. Shape mirrors
-/// `commit.rs::PostValidatePrePublishHook` (F-46) exactly.
-#[cfg(any(test, feature = "test-util"))]
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct PostBarrierPreWriteHook {
-    pub reached: std::sync::atomic::AtomicUsize,
-    pub resume: tokio::sync::Notify,
-    pub armed: std::sync::atomic::AtomicBool,
-}
-
-/// Test-only pause seam. Fires in the non-tx writer methods immediately AFTER
-/// `needs_write_barrier()` returns (so the writer has committed to the fast
-/// or slow path) and BEFORE the data-store write. See
-/// [`PostBarrierPreWriteHook`]'s doc for the exact rationale.
-///
-/// `nextest` runs each test in its own process, so this global cannot leak
-/// across test files. Uninstalled (`None`, the default for every other test)
-/// this is a single `OnceLock::get()` read with no lock, no allocation, no
-/// await point taken.
-#[cfg(any(test, feature = "test-util"))]
-#[doc(hidden)]
-pub static TEST_POST_BARRIER_PRE_WRITE_HOOK: std::sync::OnceLock<
-    std::sync::Arc<PostBarrierPreWriteHook>,
-> = std::sync::OnceLock::new();
-
-/// Parks on `TEST_POST_BARRIER_PRE_WRITE_HOOK` if a test installed one;
-/// a true no-op otherwise.
-async fn fire_post_barrier_pre_write_test_hook() {
-    #[cfg(any(test, feature = "test-util"))]
-    if let Some(hook) = TEST_POST_BARRIER_PRE_WRITE_HOOK.get() {
-        hook.reached
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // One-shot: only the FIRST writer to reach this seam actually parks
-        // (CAS true→false). Every later arrival passes straight through — see
-        // `PostBarrierPreWriteHook::armed`'s doc for why this is
-        // load-bearing (the concurrent DDL-side writer or any other
-        // in-flight op must not deadlock here).
-        let should_pause = hook
-            .armed
-            .compare_exchange(
-                true,
-                false,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok();
-        if should_pause {
-            hook.resume.notified().await;
-        }
     }
 }
 
@@ -405,71 +340,124 @@ impl TableManager {
         //    avoids. Without an MvccStore we keep the legacy batched path
         //    (one transaction = one fsync on backends that override
         //    `insert_many`).
-        let (ids, batch_version): (Vec<RecordId>, u64) = if let Some(mvcc) = &self.mvcc_store {
-            let mut ids = Vec::with_capacity(values.len());
-            let mut items = Vec::with_capacity(values.len());
-            for v in values {
-                let rid = RecordId::new();
-                let bytes = v.to_bytes().map_err(|e| {
-                    shamir_storage::error::DbError::Codec(format!(
-                        "Failed to serialize InnerValue: {}",
-                        e
-                    ))
-                })?;
-                // task #532: `set_versioned_many_append_only` is keyed on
-                // `RecordKey` — build the key inline (alloc-free) rather than
-                // `rid.to_bytes()` → store-internal `Bytes`→`RecordKey`.
-                items.push((RecordKey::from_slice(rid.as_bytes()), bytes));
-                ids.push(rid);
+        //
+        //    #2665: the MVCC route now returns the batch DEFERRED — the
+        //    version guards stay armed (versions invisible) while the
+        //    counter / index postings and the SSI footprint land below, and
+        //    only `token.complete(...)` publishes them. Ordering guarantee:
+        //    footprint visible no later than the versions, and no snapshot
+        //    can open at the batch maximum before the postings exist.
+        let (ids, batch_version, mut deferred): (Vec<RecordId>, u64, Option<DeferredBatchWrite>) =
+            if let Some(mvcc) = &self.mvcc_store {
+                let mut ids = Vec::with_capacity(values.len());
+                let mut items = Vec::with_capacity(values.len());
+                for v in values {
+                    let rid = RecordId::new();
+                    let bytes = v.to_bytes().map_err(|e| {
+                        shamir_storage::error::DbError::Codec(format!(
+                            "Failed to serialize InnerValue: {}",
+                            e
+                        ))
+                    })?;
+                    // task #532: `set_versioned_many_append_only` is keyed on
+                    // `RecordKey` — build the key inline (alloc-free) rather than
+                    // `rid.to_bytes()` → store-internal `Bytes`→`RecordKey`.
+                    items.push((RecordKey::from_slice(rid.as_bytes()), bytes));
+                    ids.push(rid);
+                }
+                let token = mvcc.set_versioned_many_append_only_deferred(items).await?;
+                let ver = token.max_version();
+                (ids, ver, Some(token))
+            } else {
+                let ids = self.table.insert_many(values).await?;
+                (ids, 0, None)
+            };
+
+        // 3. Plan the sorted postings ONCE: the same op list drives the
+        //    physical apply AND the SSI footprint (single `note_row` pass,
+        //    one key build — no duplicate planning, #2665).
+        let pairs_iter = || ids.iter().zip(values.iter());
+        let sorted_ops = self
+            .sorted_indexes
+            .plan_records_created_batch(pairs_iter(), batch_version);
+        let sorted_ops = match sorted_ops {
+            Ok(ops) => ops,
+            Err(e) => {
+                // Nothing settled yet, and the real footprint would be lost
+                // with the plan: record a coarse touched-only footprint and
+                // complete the durable batch (never settle without a
+                // footprint, #2665), then propagate the error.
+                if batch_version != 0 {
+                    self.record_nontx_ssi_footprint_deferred(batch_version, &[]);
+                }
+                if let Some(token) = deferred.take() {
+                    let mvcc = self
+                        .mvcc_store
+                        .clone()
+                        .expect("mvcc_store present alongside a deferred token");
+                    token.complete(&mvcc).await;
+                }
+                return Err(e);
             }
-            let ver = mvcc.set_versioned_many_append_only_no_wait(items).await?;
-            (ids, ver)
-        } else {
-            let ids = self.table.insert_many(values).await?;
-            (ids, 0)
         };
 
-        // F4b-4: the V1 per-table WAL marker (`begin_with_delta`/`commit`)
-        // is GONE. This batched non-tx insert path is now reachable only via
-        // the query_runner's non-tx branch — which routes through the implicit
-        // Snapshot tx (`run_implicit_batch_tx` → `execute_insert_tx`) and emits
-        // ONE `WalEntryV2` to the repo file WAL — and from tests. Crash
-        // recoverability is therefore owned by the file WAL, not the V1 marker.
-        // (`shamir_wal::WalManager` + V1 codec removed in F5c.)
-
-        // 4. counter + indexes (all in info_store).
-        self.counter.increment(ids.len() as i64).await?;
-        let pairs_iter = || ids.iter().zip(values.iter());
-        self.index_manager
-            .on_records_created_batch(pairs_iter())
-            .await?;
-        self.index_manager
-            .on_records_created_unique_batch(pairs_iter())
-            .await?;
-        self.sorted_indexes
-            .on_records_created_batch(pairs_iter(), batch_version)
-            .await?;
-        // Hoist the `all_backends()` walk out of the per-record loop below —
-        // see `index2_on_insert_with_backends`'s doc: the backend set is
-        // stable for the duration of this batch, so re-walking the registry
-        // once per record (O(records × backends)) is pure waste versus
-        // walking it once and reusing the list (O(backends)).
-        let index2_backends = self.index2_registry.all_backends().await;
-        for (id, value) in pairs_iter() {
-            self.index2_on_insert_with_backends(&index2_backends, id, value)
-                .await?;
+        // 3b. SSI footprint BEFORE ANY version guard commits: record +
+        //     raise_published(batch_version) so a Phase 2-bis validation
+        //     running while the guards settle one-by-one inside
+        //     `token.complete` always sees the batch maximum in its
+        //     `(snapshot, last_committed]` window (#2665). Snapshot
+        //     REGISTRATION reads the contiguous watermark, which stays
+        //     below the batch until `token.complete` — no snapshot can open
+        //     at the batch maximum, nor between two versions of the batch,
+        //     before the postings have landed.
+        if batch_version != 0 {
+            self.record_nontx_ssi_footprint_deferred(batch_version, &sorted_ops);
         }
 
-        // 5. Bump the watchdog. Every AUTO_VERIFY_EVERY_N_WRITES
-        //    operations a background verify fires and logs any
-        //    inconsistency. Non-blocking, single-flight, best-
-        //    effort signal.
-        self.bump_write_counter(ids.len() as u64);
+        // #2665 test seam: parks strictly AFTER footprint + publication and
+        // BEFORE the counter/index awaits and version completion.
+        fire_ssi_pre_completion_test_hook().await;
 
-        // F4b-4: the SSI footprint for this batch is now recorded by the
-        // implicit-tx commit path (`gate.record_commit_writes`), since the only
-        // live caller (query_runner non-tx branch) routes through that tx. The
-        // redundant `record_nontx_ssi_footprint` call was removed here.
+        // 4. counter + indexes (all in info_store).
+        let post_write = async {
+            self.counter.increment(ids.len() as i64).await?;
+            self.index_manager
+                .on_records_created_batch(pairs_iter())
+                .await?;
+            self.index_manager
+                .on_records_created_unique_batch(pairs_iter())
+                .await?;
+            self.sorted_indexes
+                .apply_planned_created_ops(&sorted_ops, batch_version)
+                .await?;
+            // Hoist the `all_backends()` walk out of the per-record loop below —
+            // see `index2_on_insert_with_backends`'s doc: the backend set is
+            // stable for the duration of this batch, so re-walking the registry
+            // once per record (O(records × backends)) is pure waste versus
+            // walking it once and reusing the list (O(backends)).
+            let index2_backends = self.index2_registry.all_backends().await;
+            for (id, value) in pairs_iter() {
+                self.index2_on_insert_with_backends(&index2_backends, id, value)
+                    .await?;
+            }
+
+            // 5. Bump the watchdog. Every AUTO_VERIFY_EVERY_N_WRITES
+            //    operations a background verify fires and logs any
+            //    inconsistency. Non-blocking, single-flight, best-
+            //    effort signal.
+            self.bump_write_counter(ids.len() as u64);
+            Ok(())
+        };
+        let post_result: DbResult<()> = post_write.await;
+        if let (Some(mut token), Some(mvcc)) = (deferred, self.mvcc_store.as_ref()) {
+            // Commit every batch version except the highest, park the second
+            // #2665 test seam (watermark = max - 1, footprint recorded),
+            // then publish the batch maximum last.
+            token.commit_prefix();
+            fire_ssi_post_postings_pre_last_commit_test_hook().await;
+            token.complete(mvcc).await;
+        }
+        post_result?;
 
         drop(_guard);
         drop(drain_guard);

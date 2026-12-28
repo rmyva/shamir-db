@@ -1,4 +1,5 @@
 use syn::parse::Parser;
+use syn::visit_mut::VisitMut;
 use syn::{
     punctuated::Punctuated, Attribute, Data, DeriveInput, Fields, GenericArgument, Lit, Meta,
     PathArguments, Token, Type,
@@ -20,7 +21,7 @@ pub fn analyze(input: DeriveInput) -> syn::Result<Model> {
     if !input.generics.params.is_empty() {
         return Err(reject(&name, "<enum>", "generics/lifetimes"));
     }
-    let Data::Enum(data) = input.data else {
+    let Data::Enum(mut data) = input.data else {
         return Err(reject(&name, "<enum>", "non-enum input"));
     };
 
@@ -42,6 +43,18 @@ pub fn analyze(input: DeriveInput) -> syn::Result<Model> {
                 return Err(reject_named_only(&name, &key));
             }
             other => return Err(reject(&name, "<enum>", other)),
+        }
+    }
+
+    // `Self` in a named field type means this enum at the derive site, but the generated
+    // payload structs are separate types where `Self` means themselves. Unnamed payloads
+    // are inferred, never copied.
+    let mut normalize_self = NormalizeSelf { name: &name };
+    for variant in &mut data.variants {
+        if let Fields::Named(fields) = &mut variant.fields {
+            for field in &mut fields.named {
+                normalize_self.visit_type_mut(&mut field.ty);
+            }
         }
     }
 
@@ -121,10 +134,14 @@ pub fn analyze(input: DeriveInput) -> syn::Result<Model> {
                     ));
                 }
                 if directly_recursive(&fields.unnamed[0].ty, &name) {
-                    return Err(reject(
-                        &name,
-                        &variant.ident.to_string(),
-                        "newtype payload recursively references enum",
+                    // The error is attached to the offending field type, not to the enum name.
+                    return Err(syn::Error::new_spanned(
+                        &fields.unnamed[0].ty,
+                        format!(
+                            "WireCodec rejects enum `{name}`, variant `{}`: newtype payload \
+                             recursively references the enum",
+                            variant.ident
+                        ),
                     ));
                 }
             }
@@ -288,20 +305,53 @@ fn reject_named_only(name: &syn::Ident, attribute: &str) -> syn::Error {
     )
 }
 
+/// Replaces a bare `Self` path with the enum name; untouched tokens keep their spans.
+struct NormalizeSelf<'a> {
+    name: &'a syn::Ident,
+}
+
+impl VisitMut for NormalizeSelf<'_> {
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Type::Path(path) = ty {
+            if path.qself.is_none()
+                && path.path.segments.len() == 1
+                && path.path.segments[0].ident == "Self"
+                && path.path.segments[0].arguments.is_empty()
+            {
+                path.path.segments[0].ident = self.name.clone();
+                return;
+            }
+        }
+        syn::visit_mut::visit_type_mut(self, ty);
+    }
+}
+
+/// Recursion is judged syntactically: a bare path naming the enum (`Enum`, `Self` or
+/// `self::Enum`) is rejected, same-named types from other modules are accepted, and
+/// `Box`/`Option` wrappers are descended into.
 fn directly_recursive(ty: &Type, name: &syn::Ident) -> bool {
     let Type::Path(path) = ty else {
         return false;
     };
-    let Some(segment) = path.path.segments.last() else {
+    if path.qself.is_some() {
+        return false;
+    }
+    let segments = &path.path.segments;
+    let Some(last) = segments.last() else {
         return false;
     };
-    if segment.ident == *name || (path.path.segments.len() == 1 && segment.ident == "Self") {
+    let bare_match = match segments.len() {
+        1 => last.ident == *name || last.ident == "Self",
+        2 => last.ident == *name && segments[0].ident == "self",
+        _ => false,
+    };
+    if bare_match {
         return true;
     }
-    if !matches!(segment.ident.to_string().as_str(), "Box" | "Option") {
+    if !matches!(last.ident.to_string().as_str(), "Box" | "Option") {
         return false;
     }
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+    let PathArguments::AngleBracketed(arguments) = &last.arguments else {
         return false;
     };
     arguments.args.iter().any(

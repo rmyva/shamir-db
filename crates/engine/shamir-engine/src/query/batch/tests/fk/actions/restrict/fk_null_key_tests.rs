@@ -43,7 +43,8 @@ async fn delete_the_parent_without_a_key(on_delete: FkAction) -> (usize, usize) 
         "id",
         on_delete,
         true,
-    );
+    )
+    .await;
     let resolver = FkTestResolver {
         db,
         repo: "default".to_string(),

@@ -90,16 +90,20 @@ pub async fn execute_batch(
     let batch_sinks = QueryRunner::batch_sinks(resolver, &auth.metadata().repos);
     let (request, actor, db_name) = auth.into_parts();
     let started = Instant::now();
-    let result = crate::query::batch::receipts::scope(execute_batch_impl(
-        request,
-        resolver,
-        admin,
-        invoker,
-        actor,
-        db_name,
-        0,
-        &new_map(),
-        &scope,
+    // #2727: the whole executor future (validation + execution) runs inside
+    // a per-request validated-program cache populated at pattern admission.
+    let result = crate::query::filter::PatternBudget::scope(crate::query::batch::receipts::scope(
+        execute_batch_impl(
+            request,
+            resolver,
+            admin,
+            invoker,
+            actor,
+            db_name,
+            0,
+            &new_map(),
+            &scope,
+        ),
     ))
     .await;
     QueryRunner::observe_batch(batch_sinks, started.elapsed());

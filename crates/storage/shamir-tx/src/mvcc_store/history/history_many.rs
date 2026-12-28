@@ -21,7 +21,7 @@ pub(super) async fn history_of_many(
     for &key in keys {
         overlay
             .entry(key)
-            .or_insert_with(|| mvcc.overlay.versions_of(key));
+            .or_insert_with(|| mvcc.inner.overlay.versions_of(key));
     }
     let mut groups: TFxMap<&[u8], Vec<(u64, Bytes)>> =
         overlay.keys().map(|&key| (key, Vec::new())).collect();
@@ -36,6 +36,7 @@ pub(super) async fn history_of_many(
             .max()
             .expect("nonempty chunk");
         let stream = mvcc
+            .inner
             .history
             .iter_range_stream(Some(lo), Some(hi), HISTORY_SCAN_BATCH);
         futures::pin_mut!(stream);
@@ -81,7 +82,12 @@ pub(super) async fn history_of_many(
     versions.dedup();
     let mut stamps: TFxMap<u64, Option<u64>> = versions
         .iter()
-        .map(|&v| (v, mvcc.pending_ts.get_sync(&v).map(|entry| *entry.get())))
+        .map(|&v| {
+            (
+                v,
+                mvcc.inner.pending_ts.get_sync(&v).map(|entry| *entry.get()),
+            )
+        })
         .collect();
     let misses: Vec<u64> = versions
         .into_iter()
@@ -89,7 +95,7 @@ pub(super) async fn history_of_many(
         .collect();
     for chunk in misses.chunks(HISTORY_SCAN_BATCH) {
         let ts_keys = chunk.iter().map(|&v| ts_key(v).into()).collect();
-        match mvcc.history.get_many(ts_keys).await {
+        match mvcc.inner.history.get_many(ts_keys).await {
             Ok(values) => {
                 for (&version, value) in chunk.iter().zip(values) {
                     let ts = value.and_then(|value| decode_commit_time(&value));

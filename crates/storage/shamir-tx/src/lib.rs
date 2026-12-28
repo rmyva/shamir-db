@@ -77,6 +77,7 @@ pub use layered_interner::{
 };
 pub use metrics::{TxMetrics, TxMetricsSnapshot};
 pub use mvcc_store::mvcc_locks::LockError;
+pub use mvcc_store::write_receipt::DeferredBatchWrite;
 pub use mvcc_store::{KeyLock, LockMode, MvccStore, Retention, VersionEntry};
 pub use pending_commit::PendingCommit;
 pub use predicate_set::{
@@ -90,7 +91,7 @@ pub use repo_tx_gate::{
 pub use repo_wal_manager::RepoWalManager;
 pub use staging_store::StagingStore;
 pub use tx_context::{
-    CommitVisibility, ReleasedUniqueCache, TxContext, UniqueGuard, VectorDeltaAck,
+    CommitVisibility, ReleasedUniqueCache, RepoMvccStores, TxContext, UniqueGuard, VectorDeltaAck,
 };
 pub use types::{IsolationLevel, TxId};
 pub use version_codec::{decode_version_key, encode_version_key};

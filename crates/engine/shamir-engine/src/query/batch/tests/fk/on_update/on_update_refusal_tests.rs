@@ -45,7 +45,8 @@ async fn a_non_finite_parent_value_stages_no_cascade() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     let resolver = FkTestResolver {
         db,
         repo: "default".to_string(),
@@ -141,7 +142,8 @@ async fn a_parent_that_gets_its_first_key_claims_no_children() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
     let resolver = FkTestResolver {
         db,
         repo: "default".to_string(),

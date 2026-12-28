@@ -65,13 +65,14 @@ impl MvccStore {
     /// cancel-safe: yes — a cancelled read leaves the cell uninitialized
     /// and the disk get is simply retried by the next caller.
     pub async fn purge_through(&self) -> DbResult<u64> {
-        if let Some(cache) = self.purge_through_cache.get() {
+        if let Some(cache) = self.inner.purge_through_cache.get() {
             return Ok(cache.load(Ordering::Acquire));
         }
         let cache = self
+            .inner
             .purge_through_cache
             .get_or_try_init(|| async {
-                let version = match self.history.get(purge_through_key()).await {
+                let version = match self.inner.history.get(purge_through_key()).await {
                     Ok(value) => u64::from_le_bytes(value.as_ref().try_into().map_err(|_| {
                         DbError::Codec("purge-through marker is malformed".to_string())
                     })?),
@@ -100,7 +101,9 @@ impl MvccStore {
         if version == 0 {
             return Ok(());
         }
-        let guard = Arc::clone(&self.history_floor_lock).lock_owned().await;
+        let guard = Arc::clone(&self.inner.history_floor_lock)
+            .lock_owned()
+            .await;
         if version <= self.purge_through().await? {
             return Ok(());
         }
@@ -108,10 +111,12 @@ impl MvccStore {
             purge_through_key(),
             Bytes::copy_from_slice(&version.to_le_bytes()),
         )];
-        let cache =
-            self.purge_through_cache.get().cloned().ok_or_else(|| {
-                DbError::Internal("purge-through cache not initialized".to_string())
-            })?;
+        let cache = self
+            .inner
+            .purge_through_cache
+            .get()
+            .cloned()
+            .ok_or_else(|| DbError::Internal("purge-through cache not initialized".to_string()))?;
         self.persist_metadata(guard, ops, cache, version).await
     }
 
@@ -119,28 +124,32 @@ impl MvccStore {
     /// bound stands in for it (`0` while nothing was removed, also for a
     /// data directory written before the floor was kept).
     pub async fn history_floor(&self) -> DbResult<u64> {
-        if !self.history_floor_loaded.load(Ordering::Acquire) {
-            let _guard = self.history_floor_lock.lock().await;
-            if !self.history_floor_loaded.load(Ordering::Acquire) {
-                let stored = match self.history.get(floor_key()).await {
+        if !self.inner.history_floor_loaded.load(Ordering::Acquire) {
+            let _guard = self.inner.history_floor_lock.lock().await;
+            if !self.inner.history_floor_loaded.load(Ordering::Acquire) {
+                let stored = match self.inner.history.get(floor_key()).await {
                     Ok(value) => u64::from_le_bytes(value.as_ref().try_into().map_err(|_| {
                         DbError::Codec("history floor marker is malformed".to_string())
                     })?),
                     Err(DbError::NotFound(_)) => 0,
                     Err(error) => return Err(error),
                 };
-                self.history_floor_ceiling.store(stored, Ordering::Release);
+                self.inner
+                    .history_floor_ceiling
+                    .store(stored, Ordering::Release);
                 // The stored bound is recovered verbatim. A purge may have
                 // taken the newest keys, so what survives is NOT a lower
                 // bound, and a gate's version counter says nothing about
                 // what was ever committed on this log — neither may lower
                 // the floor. The stored value already covers every
                 // removal that landed before the restart.
-                self.history_floor.fetch_max(stored, Ordering::AcqRel);
-                self.history_floor_loaded.store(true, Ordering::Release);
+                self.inner.history_floor.fetch_max(stored, Ordering::AcqRel);
+                self.inner
+                    .history_floor_loaded
+                    .store(true, Ordering::Release);
             }
         }
-        Ok(self.history_floor.load(Ordering::Acquire))
+        Ok(self.inner.history_floor.load(Ordering::Acquire))
     }
 
     /// Raise the exact floor in memory before the removal becomes visible
@@ -163,28 +172,30 @@ impl MvccStore {
         }
         let before = self.history_floor().await?;
         if to > before {
-            self.history_floor.fetch_max(to, Ordering::AcqRel);
+            self.inner.history_floor.fetch_max(to, Ordering::AcqRel);
             // Pairs with the fence of `pin_as_of`; must be observed before
             // the caller decides what a running scan still needs.
             fence(Ordering::SeqCst);
         }
         let current_only = self.retention().is_current_only();
         let target = || {
-            let memory = self.history_floor.load(Ordering::Acquire);
+            let memory = self.inner.history_floor.load(Ordering::Acquire);
             if current_only {
                 ceiling_of(memory)
             } else {
                 memory
             }
         };
-        if target() <= self.history_floor_ceiling.load(Ordering::Acquire) {
+        if target() <= self.inner.history_floor_ceiling.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let guard = Arc::clone(&self.history_floor_lock).lock_owned().await;
+        let guard = Arc::clone(&self.inner.history_floor_lock)
+            .lock_owned()
+            .await;
         // Another remover may have crossed while we waited for the lock;
         // the memory floor only ever grows, so recompute from it as is.
         let target = target();
-        if target <= self.history_floor_ceiling.load(Ordering::Acquire) {
+        if target <= self.inner.history_floor_ceiling.load(Ordering::Acquire) {
             return Ok(None);
         }
         Ok(Some((target, guard)))
@@ -203,7 +214,7 @@ impl MvccStore {
         cache: Arc<AtomicU64>,
         target: u64,
     ) -> DbResult<()> {
-        let history = Arc::clone(&self.history);
+        let history = Arc::clone(&self.inner.history);
         tokio::spawn(async move {
             let _guard = guard;
             history.transact(ops).await?;
@@ -217,10 +228,10 @@ impl MvccStore {
     /// Keep what a read as of `version` needs for as long as the guard lives.
     /// Refused below the floor, unless a snapshot holds that version.
     pub async fn pin_as_of(&self, version: u64) -> DbResult<SnapshotGuard> {
-        let pin = self.gate.pin_scan(|| version);
+        let pin = self.inner.gate.pin_scan(|| version);
         fence(Ordering::SeqCst);
         let floor = self.history_floor().await?;
-        if version < floor && !self.gate.holds_snapshot(version) {
+        if version < floor && !self.inner.gate.holds_snapshot(version) {
             return Err(DbError::AsOfBelowHistoryFloor {
                 requested: version,
                 floor,

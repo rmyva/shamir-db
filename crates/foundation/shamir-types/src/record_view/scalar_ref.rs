@@ -31,14 +31,16 @@ use rust_decimal::Decimal;
 ///   returns `None` for these (the container fallback `materialize_at` is the
 ///   lens path for them). The comparison helpers (`scalar_ref_cmp` /
 ///   `scalar_ref_cmp_qv`) DO bridge `Int`/`F64` record fields against `Dec`/
-///   `Big` filter operands cross-type (exact for `Int`↔`Dec`, f64 fallback
-///   otherwise) so a `$fn` returning `Dec` matches numerically.
+///   `Big` filter operands cross-type (exact for `Int`↔`Dec` and both `Big`
+///   pairs, f64 fallback for `F64`↔`Dec`) so a `$fn` returning `Dec` matches
+///   numerically.
 /// * **List / Set / Map** — containers, not scalars. Mapped to `None`.
 ///
-/// # NaN caveat
+/// # NaN and signed zeros
 ///
-/// `PartialEq` for `F64` compares with `==`, so `NaN != NaN`. The parity
-/// tests use a helper that compares `f64` via `to_bits()` to handle this.
+/// `PartialEq` compares `F64` by bit pattern (so `Eq` holds): a NaN equals a NaN
+/// with the same bits and `-0.0 != 0.0`. The ordering helpers use
+/// `partial_cmp`: the zeros are equal and NaN is unordered.
 #[derive(Debug, Clone, Copy)]
 pub enum ScalarRef<'a> {
     /// Null / nil.
@@ -73,9 +75,10 @@ impl<'a> Eq for ScalarRef<'a> {}
 
 /// Exact `i64` vs `f64` comparison — F-2 (#791) follow-up.
 ///
-/// `scalar_ref_cmp`/`scalar_ref_cmp_qv` are the HOT comparison path for
-/// `FilterNode::Compare` (every ordinary `Eq`/`Gt`/`Gte`/`Lt`/`Lte` WHERE
-/// clause whose field resolves to a borrowed scalar) — more heavily hit
+/// `scalar_ref_cmp`/`scalar_ref_cmp_qv` are the HOT ordering path for
+/// `FilterNode::Compare` (every ordinary `Gt`/`Gte`/`Lt`/`Lte` WHERE clause
+/// whose field resolves to a borrowed scalar; `Eq`/`Ne` use the exact numeric
+/// predicate) — more heavily hit
 /// than any of the fast-path sites consolidated in
 /// `shamir-engine::query::filter::numeric_cmp`. This crate sits BELOW
 /// `shamir-engine` in the dependency graph, so it cannot reuse that

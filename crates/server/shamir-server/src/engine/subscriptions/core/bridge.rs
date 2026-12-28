@@ -418,6 +418,20 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
             // The shared caches are keyed by the repository instance.
             let repo_instances: Vec<Option<u64>> =
                 repos.iter().map(|repo| watch.repo_instance(repo)).collect();
+            // B10-1: tie the process-global decode/deliver caches to the
+            // bridge's lifetime. Each active bridge holds one guard per
+            // repository instance it reads; when the LAST guard of an
+            // instance drops (its last subscription ended), the instance's
+            // entries and eviction mark are purged from both caches, so a
+            // removed repository no longer parks record bytes, interner
+            // views and payloads for the rest of the process.
+            let _instance_guards: Vec<crate::subscriptions::instance_guard::InstanceGuard> =
+                repo_instances
+                    .iter()
+                    .filter_map(|instance| {
+                        instance.map(crate::subscriptions::instance_guard::acquire_instance_guard)
+                    })
+                    .collect();
             let deliver_event = |ri: usize, event: shamir_tx::ChangelogEvent| {
                 let liveness = liveness.clone();
                 let repo = &repos[ri];
@@ -444,12 +458,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             return false;
                         }
                     }
-                    tracing::debug!(
-                        repo = %repo,
-                        commit_version = event.commit_version,
-                        changes = event.changes.len(),
-                        "delivering journal event",
-                    );
+                    log_journal_delivery(sub_id, repo, event.commit_version, event.changes.len());
                     // Any page may have been read before quarantine. A closed gate
                     // aborts before examining or accepting page contents.
                     if gate.closed_now() {
@@ -474,6 +483,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             &change.op,
                         ) {
                             tracing::trace!(
+                                sub_id,
                                 repo = %repo,
                                 commit_version = event.commit_version,
                                 table = ?change.table,
@@ -560,6 +570,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             bytes_ref,
                         ) {
                             tracing::debug!(
+                                sub_id,
                                 repo = %repo,
                                 commit_version = event.commit_version,
                                 table = ?change.table,
@@ -594,6 +605,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         }
                         if !try_push_event_gated(gate, push, sub_id, seq, &data).await {
                             tracing::warn!(
+                                sub_id,
                                 repo = %repo,
                                 commit_version = event.commit_version,
                                 "event push failed; closing the subscription",
@@ -601,6 +613,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             return false;
                         }
                         tracing::debug!(
+                            sub_id,
                             repo = %repo,
                             commit_version = event.commit_version,
                             table = ?change.table,
@@ -872,10 +885,10 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
     let span = tracing::info_span!("sub_bridge", sub_id);
     run.instrument(span.clone()).await;
     span.in_scope(|| {
-        tracing::info!(
-            delivered_frames = seq.load(Ordering::Relaxed),
-            lifetime_ms = started.elapsed().as_millis() as u64,
-            "bridge exited",
+        log_bridge_exit(
+            sub_id,
+            seq.load(Ordering::Relaxed),
+            started.elapsed().as_millis() as u64,
         );
     });
 
@@ -894,4 +907,21 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
             let _ = push.try_push(frame);
         }
     }
+}
+
+/// Delivery line (report #2702): `sub_id` as an EVENT field — a span
+/// created while INFO was disabled never activates after a level raise.
+pub(crate) fn log_journal_delivery(sub_id: u64, repo: &str, commit_version: u64, changes: usize) {
+    tracing::debug!(
+        sub_id,
+        repo = %repo,
+        commit_version,
+        changes,
+        "delivering journal event",
+    );
+}
+
+/// Exit line: same explicit `sub_id` field.
+pub(crate) fn log_bridge_exit(sub_id: u64, delivered_frames: u64, lifetime_ms: u64) {
+    tracing::info!(sub_id, delivered_frames, lifetime_ms, "bridge exited");
 }

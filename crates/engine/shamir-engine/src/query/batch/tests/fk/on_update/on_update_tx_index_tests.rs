@@ -48,7 +48,8 @@ async fn cascade_and_direct_update_on_same_child_row_both_survive() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -251,7 +252,8 @@ async fn on_update_cascade_with_index_fast_path_rekeys_same_children() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -384,7 +386,8 @@ async fn on_update_set_null_with_index_fast_path_nulls_same_children() {
         "id",
         FkAction::SetNull,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -505,7 +508,8 @@ async fn on_update_restrict_blocks_on_middle_value_among_several_deduped_parents
         "id",
         FkAction::Restrict,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -716,7 +720,8 @@ async fn on_update_noop_after_cache_warm_skips_child_table_resolve() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let inner = FkTestResolver {
         db,
@@ -861,7 +866,8 @@ async fn on_update_cascade_fires_correctly_after_cache_warmed_by_prior_noop() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

@@ -43,7 +43,8 @@ async fn fixture() -> FkTestResolver {
         "id",
         FkAction::Restrict,
         true,
-    );
+    )
+    .await;
     FkTestResolver {
         db,
         repo: "default".to_string(),

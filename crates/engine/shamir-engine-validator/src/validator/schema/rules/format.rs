@@ -126,7 +126,7 @@ fn is_date_like(s: &str) -> bool {
     reason = "guard: these literals are fixed regex patterns; no runtime input is compiled"
 )]
 static RFC3339_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$").unwrap()
+    Regex::new(r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$").unwrap()
 });
 
 #[expect(

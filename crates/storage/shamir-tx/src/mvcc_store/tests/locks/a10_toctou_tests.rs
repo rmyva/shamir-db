@@ -26,6 +26,7 @@ use crate::mvcc_store::MvccStore;
 use bytes::Bytes;
 use shamir_storage::types::RecordKey;
 use shamir_storage::types::Store;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 // ================================================================
@@ -315,7 +316,7 @@ async fn a10_regression_common_case_bounds_history() {
     );
 
     // Current value is correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     let result = mvcc.get_at(&key, last_committed).await.unwrap();
     assert_eq!(result, Some(Bytes::from("v10")));
 }
@@ -458,7 +459,7 @@ async fn a10_barrier_multi_generation_stall() {
     );
 
     // The current value is correct.
-    let last_committed = mvcc.gate.last_committed();
+    let last_committed = mvcc.inner.gate.last_committed();
     assert_eq!(
         mvcc.get_at(&key, last_committed).await.unwrap(),
         Some(Bytes::from("v5"))
@@ -548,5 +549,76 @@ async fn a10_barrier_protects_gc_through_min_alive() {
     assert!(
         gate.min_alive() > 0,
         "barrier released: min_alive must return to normal"
+    );
+}
+
+// ================================================================
+// B13 — the fast path read the registration flags BEFORE the completion
+// watermark. A snapshot registering between the two observations is seen
+// by neither, and the resumed fast path deletes the deferred anchor the
+// fresh snapshot needs at its floor. The fixed order reads the watermark
+// first (like `min_alive`): `old_v <= watermark` then covers every opener
+// the checks miss.
+//
+// The test parks the fast path at the read point, registers a snapshot
+// at the stalled watermark and completes a stalled writer version while
+// it is parked, then lets it resume.
+// ================================================================
+
+#[tokio::test]
+async fn b13_snapshot_registered_between_fast_path_reads_keeps_its_anchor() {
+    let gate = make_gate();
+    let mvcc = Arc::new(make_mvcc_with_gate(gate.clone()));
+    let key = Bytes::from("b13_probe");
+    let k = RecordKey::from(key.clone());
+
+    // k@1 is committed and durable.
+    mvcc.set_versioned(k.clone(), Bytes::from("v1"))
+        .await
+        .unwrap();
+    let first = mvcc.version_of(&key);
+    // A second writer's version is assigned but never settles, so the
+    // contiguous completion watermark stalls at `first`.
+    let stalled = gate.assign_next_version_guarded();
+    // k@3 materializes; its vacuum defers `first` as the cell's anchor.
+    mvcc.set_versioned_no_wait(k.clone(), Bytes::from("v3"))
+        .await
+        .unwrap();
+    assert_eq!(mvcc.version_of(&key), stalled.version() + 1);
+
+    // The next write's fast path announces the read point and parks.
+    let writer_mvcc = Arc::clone(&mvcc);
+    let writer_key = k.clone();
+    let writer = tokio::spawn(async move {
+        writer_mvcc
+            .set_versioned_no_wait(writer_key, Bytes::from("v4"))
+            .await
+    });
+    mvcc.inner.vacuum_probe_armed.store(true, Ordering::Release);
+    mvcc.inner.vacuum_probe_arrived.notified().await;
+
+    // While the fast path is parked, a snapshot registers at the stalled
+    // watermark — exactly the anchor version — and the stalled version
+    // completes, so the watermark the fast path reads when it resumes is
+    // past the anchor.
+    let snapshot = gate.open_snapshot().await;
+    let snap_v = snapshot.version();
+    assert_eq!(
+        snap_v, first,
+        "the snapshot must register at the stalled watermark"
+    );
+    stalled.commit();
+    mvcc.inner.vacuum_probe_resume.notify_one();
+    writer.await.unwrap().unwrap();
+    mvcc.inner
+        .vacuum_probe_armed
+        .store(false, Ordering::Release);
+
+    // The snapshot still reads the value it was opened at: the anchor was
+    // not reclaimed by the parked fast path, through history or overlay.
+    assert_eq!(
+        mvcc.get_at(&key, snap_v).await.unwrap(),
+        Some(Bytes::from("v1")),
+        "the anchor registered during the fast path must stay readable"
     );
 }

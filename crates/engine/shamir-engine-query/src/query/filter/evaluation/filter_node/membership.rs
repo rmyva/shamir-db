@@ -13,7 +13,11 @@ use std::hash::{Hash, Hasher};
 use crate::query::filter::evaluation::semantics::numeric_cmp::cmp_i64_f64;
 
 #[inline]
-pub(super) fn set_contains_coercing(set: &TSet<QueryValue>, sr: ScalarRef<'_>) -> bool {
+pub(super) fn set_contains_coercing(
+    set: &TSet<QueryValue>,
+    sr: ScalarRef<'_>,
+    has_dec_big: bool,
+) -> bool {
     match sr {
         ScalarRef::Int(n) => {
             // Same-type probe.
@@ -36,8 +40,10 @@ pub(super) fn set_contains_coercing(set: &TSet<QueryValue>, sr: ScalarRef<'_>) -
             if cmp_i64_f64(n, f) == Some(Ordering::Equal) && set.contains(&QueryValue::F64(f)) {
                 return true;
             }
-            // Exact fallback: Dec/Big members equal to `n`.
-            exact_numeric_scan(set, &QueryValue::Int(n))
+            // Exact fallback: Dec/Big members equal to `n`. Prepartitioned
+            // (#2724): with no Dec/Big member compiled into the set the scan
+            // is provably useless — skip it entirely on the fast miss.
+            has_dec_big && exact_numeric_scan(set, &QueryValue::Int(n))
         }
         ScalarRef::F64(f) => {
             // NaN matches nothing (the ONE rule) — Value::PartialEq would
@@ -67,8 +73,9 @@ pub(super) fn set_contains_coercing(set: &TSet<QueryValue>, sr: ScalarRef<'_>) -
                 }
             }
             // Exact fallback: Dec/Big members with the exact same value;
-            // a NaN probe already returned above.
-            exact_numeric_scan(set, &QueryValue::F64(f))
+            // a NaN probe already returned above. Gated on the compiled
+            // `has_dec_big` flag (#2724) — see the `Int` arm.
+            has_dec_big && exact_numeric_scan(set, &QueryValue::F64(f))
         }
         ScalarRef::Null => set.contains(&QueryValue::Null),
         ScalarRef::Bool(b) => set.contains(&QueryValue::Bool(b)),
@@ -160,13 +167,37 @@ fn probe_needs_exact_scan(qv: &QueryValue) -> bool {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EXACT_NUMERIC_SCANS: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// `test-util`-free test oracle: counts every actual `exact_numeric_scan`
+/// call (the linear Dec/Big fallback) on this thread. Exposed to this
+/// crate's tests via a `#[cfg(test)]` reexport in `filter_node`.
+#[cfg(test)]
+pub(crate) fn reset_exact_numeric_scans() {
+    TEST_EXACT_NUMERIC_SCANS.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// `test-util`-free test oracle: exact-numeric fallback scans since the
+/// last reset, from this crate's tests.
+#[cfg(test)]
+pub(crate) fn exact_numeric_scans() -> usize {
+    TEST_EXACT_NUMERIC_SCANS.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Linear exact-numeric fallback for set membership (RV-FUNCLIB-5FA455F7
 /// S2): scans the set comparing every numeric member through
 /// `numeric_eq_values` (exact Int↔F64/Dec/Big, F64↔Dec exact binary value,
 /// NaN matches nothing). Callers run it only after the hashed fast probes
-/// missed, so small sets / rare cross-type misses pay the linear cost.
+/// missed AND only when the compiled set actually has a Dec/Big member
+/// (#2724) — otherwise the scan cannot match anything.
 #[inline]
 fn exact_numeric_scan(set: &TSet<QueryValue>, probe: &QueryValue) -> bool {
+    #[cfg(test)]
+    TEST_EXACT_NUMERIC_SCANS.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     probe_needs_exact_scan(probe)
         && set.iter().any(|m| {
             matches!(
@@ -217,7 +248,11 @@ fn exact_i64_equal_to_f64(f: f64) -> Option<i64> {
 /// elsewhere (`i64::MAX as f64` rounds up to the exact power of two `2^63`,
 /// so a naive `f <= i64::MAX as f64` clamp wrongly passes `f == 2^63.0`).
 #[inline]
-pub(super) fn set_contains_coercing_qv(set: &TSet<QueryValue>, qv: &QueryValue) -> bool {
+pub(super) fn set_contains_coercing_qv(
+    set: &TSet<QueryValue>,
+    qv: &QueryValue,
+    has_dec_big: bool,
+) -> bool {
     match qv {
         QueryValue::Int(n) => {
             // Same-type probe.
@@ -231,7 +266,8 @@ pub(super) fn set_contains_coercing_qv(set: &TSet<QueryValue>, qv: &QueryValue) 
             if cmp_i64_f64(*n, f) == Some(Ordering::Equal) && set.contains(&QueryValue::F64(f)) {
                 return true;
             }
-            exact_numeric_scan(set, qv)
+            // Gated fast miss (#2724) — see `set_contains_coercing`.
+            has_dec_big && exact_numeric_scan(set, qv)
         }
         QueryValue::F64(f) => {
             // NaN matches nothing (the ONE rule) — Value::PartialEq would
@@ -252,12 +288,15 @@ pub(super) fn set_contains_coercing_qv(set: &TSet<QueryValue>, qv: &QueryValue) 
                     }
                 }
             }
-            // Exact fallback (Dec/Big members); a NaN probe already
-            // returned above.
-            exact_numeric_scan(set, qv)
+            // Gated fast miss (#2724); a NaN probe already returned above.
+            has_dec_big && exact_numeric_scan(set, qv)
         }
         // Dec/Big probes: hashed probe first (exact same-variant), then the
         // exact numeric fallback for cross-variant members (Int/F64 equal).
+        // The fallback is NOT gated on `has_dec_big` (#2724): that flag only
+        // covers Int/F64 probes, whose equal members in another variant are
+        // necessarily Dec/Big. A Dec/Big probe's equal member can equally be
+        // an Int/F64 one, so the exact scan always runs on a hashed miss.
         QueryValue::Dec(_) | QueryValue::Big(_) => set.contains(qv) || exact_numeric_scan(set, qv),
         // All other types: exact match (no coercion in scalar_ref_cmp_qv).
         _ => set.contains(qv),
@@ -319,12 +358,29 @@ fn matching_indices(
 }
 
 #[inline]
-pub(super) fn contains_all_set_match(field_qv: &QueryValue, values: &TSet<QueryValue>) -> bool {
+pub(super) fn contains_all_set_match(
+    field_qv: &QueryValue,
+    values: &TSet<QueryValue>,
+    dec_big_positions: &[usize],
+) -> bool {
     match field_qv {
-        QueryValue::List(list) => contains_all_scan(list.iter(), values),
-        QueryValue::Set(set) => contains_all_scan(set.iter(), values),
+        QueryValue::List(list) => contains_all_scan(list.iter(), values, dec_big_positions),
+        QueryValue::Set(set) => contains_all_scan(set.iter(), values, dec_big_positions),
         _ => false,
     }
+}
+
+/// Dec/Big member positions in a compiled literal set, precomputed ONCE at
+/// compile time (#2724) instead of rebuilt from all M requirements on every
+/// row. Returned in set order, so the indices remain valid bitmask marks.
+pub(crate) fn dec_big_positions(values: &TSet<QueryValue>) -> Vec<usize> {
+    values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            matches!(value, QueryValue::Big(_) | QueryValue::Dec(_)).then_some(index)
+        })
+        .collect()
 }
 
 /// Single pass over `field_items`, marking each required value in `values`
@@ -339,23 +395,21 @@ pub(super) fn contains_all_set_match(field_qv: &QueryValue, values: &TSet<QueryV
 fn contains_all_scan<'a>(
     field_items: impl Iterator<Item = &'a QueryValue>,
     values: &TSet<QueryValue>,
+    dec_big_positions: &[usize],
 ) -> bool {
     let n = values.len();
     if n == 0 {
         return true;
     }
-    let numeric: smallvec::SmallVec<[usize; 4]> = values
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| {
-            matches!(value, QueryValue::Big(_) | QueryValue::Dec(_)).then_some(index)
-        })
-        .collect();
+    // #2724: the Dec/Big positions are precomputed at compile time and
+    // passed in — the old per-row rebuild visited all M requirements on
+    // every record before even looking at the field.
+    let numeric = dec_big_positions;
     if n <= 64 {
         let target: u64 = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         let mut seen: u64 = 0;
         for item in field_items {
-            matching_indices(values, &numeric, item, |idx| seen |= 1u64 << idx);
+            matching_indices(values, numeric, item, |idx| seen |= 1u64 << idx);
             if seen == target {
                 return true;
             }
@@ -365,7 +419,7 @@ fn contains_all_scan<'a>(
         let mut seen = vec![false; n];
         let mut remaining = n;
         for item in field_items {
-            matching_indices(values, &numeric, item, |idx| {
+            matching_indices(values, numeric, item, |idx| {
                 if !seen[idx] {
                     seen[idx] = true;
                     remaining -= 1;

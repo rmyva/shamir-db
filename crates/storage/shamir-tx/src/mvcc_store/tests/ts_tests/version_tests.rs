@@ -15,7 +15,7 @@ async fn version_cache_populated_on_set() {
         .await
         .unwrap();
 
-    let cached = mvcc.cells.read_sync(key.as_ref(), |_, c| c.version);
+    let cached = mvcc.inner.cells.read_sync(key.as_ref(), |_, c| c.version);
     assert!(
         cached.is_some(),
         "version_cache should contain key after set"
@@ -82,7 +82,7 @@ async fn apply_committed_ops_archives_old_value() {
     assert_eq!(via_seam, Some(Bytes::from("new")));
 
     // The log contains the new value at the commit version.
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut found = false;
     while let Some(batch) = stream.next().await {
@@ -120,7 +120,7 @@ async fn apply_committed_ops_remove_archives_and_deletes() {
     );
 
     // Remove writes a tombstone (empty value) into the log at commit version.
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut found = false;
     while let Some(batch) = stream.next().await {
@@ -156,7 +156,7 @@ async fn apply_committed_ops_no_snapshots_skips_history() {
 
     // Every committed op writes into the log unconditionally (sole write).
     // So 1 version-key entry.
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut count = 0usize;
     while let Some(batch) = stream.next().await {
@@ -227,7 +227,7 @@ async fn apply_committed_ops_archives_even_if_snapshot_opens_mid_call() {
 
     // The new value is written into the log at version 50
     // (single log append — the log is the universal timeline).
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut found = false;
     while let Some(batch) = stream.next().await {

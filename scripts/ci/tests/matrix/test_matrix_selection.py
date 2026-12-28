@@ -296,6 +296,19 @@ class DeclaredEdgeAndPathRuleTest(unittest.TestCase):
         self.assertEqual(prose["crates"], [])
         self.assertFalse(prose["flags"]["ts"])
 
+    def test_a_golden_file_of_a_package_without_lib_tests_selects_its_test_targets(self):
+        addon = addon_package()
+        directory = "crates/client/shamir-client-node/src/tests"
+        addon["targets"].append({"name": "golden_wire", "kind": ["test"], "test": True,
+                                 "src_path": f"{ROOT}/{directory}/golden_wire.rs"})
+        for golden in ("replies.txt", "requests.txt"):
+            result = select([f"{directory}/golden/{golden}"], [addon])
+            self.assertEqual(crate(result, "shamir-client-node")["integration"], "all")
+        both = select([f"{directory}/golden/replies.txt", f"{directory}/error_wire.rs"], [addon])
+        self.assertEqual(crate(both, "shamir-client-node")["integration"], "all")
+        root = select([f"{directory}/error_wire.rs"], [addon])
+        self.assertEqual(crate(root, "shamir-client-node")["integration"], ["error_wire"])
+
     def test_fuzz_tool_is_outside_the_workspace_and_its_seeds_run_the_seed_tests(self):
         packages = [pkg("shamir-fuzz-checks"), pkg("other")]
         tool = select(["tools/fuzz/Cargo.toml", "tools/fuzz/fuzz_targets/data/numbers.rs"],

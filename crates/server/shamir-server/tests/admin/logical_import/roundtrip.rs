@@ -894,3 +894,90 @@ fn export_import_carries_the_history_retention() {
         assert_eq!(users.retention_config().await.unwrap(), None);
     });
 }
+
+/// Flip the last byte of the artifact: the digest changes, everything else
+/// (nothing re-verifies after the input re-verification) is untouched.
+fn flipped_tail(bytes: &[u8]) -> Vec<u8> {
+    let mut changed = bytes.to_vec();
+    let last = changed.len() - 1;
+    changed[last] ^= 0xff;
+    changed
+}
+
+/// RED: an artifact swapped in AFTER the input re-verification that closes
+/// the load phase must refuse the whole import — the receipt hash rereads
+/// the artifact after validation and compares it with the digest the
+/// preflight stream computed, BEFORE the receipt is written and the target
+/// is published. The counterfactual (no comparison) would receipt and
+/// publish the new digest with the old preflight summaries.
+#[test]
+fn late_replaced_artifact_after_input_reverify_refuses_the_first_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let swapped = flipped_tail(&std::fs::read(&artifact).unwrap());
+    let target = root.join("target");
+    let artifact_for_hook = artifact.clone();
+    let error = stage_timeout(
+        &runtime(),
+        "late-replace first import",
+        logical_import::import_with_late_replace(
+            import_args(&artifact, &target),
+            CancellationToken::new(),
+            Box::new(move || {
+                std::fs::write(&artifact_for_hook, &swapped).unwrap();
+            }),
+        ),
+    )
+    .expect_err("an artifact replaced after the re-verification must refuse");
+    assert!(
+        matches!(error, LogicalImportError::InputChanged),
+        "{error:?}"
+    );
+    // Nothing was published: the target was never created.
+    assert!(!target.exists());
+}
+
+/// RED (retry path): the same late replacement during an idempotent retry —
+/// after the retry preflight, before the whole-artifact reread — refuses
+/// with the changed-input error (not a receipt mismatch) and leaves the
+/// published target and its receipt intact: the original artifact still
+/// retries idempotently afterwards.
+#[test]
+fn late_replaced_artifact_on_the_retry_path_refuses_and_keeps_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+    let original = std::fs::read(&artifact).unwrap();
+    let swapped = flipped_tail(&original);
+    let artifact_for_hook = artifact.clone();
+    let error = stage_timeout(
+        &runtime(),
+        "late-replace retry",
+        logical_import::import_with_late_replace(
+            import_args(&artifact, &target),
+            CancellationToken::new(),
+            Box::new(move || {
+                std::fs::write(&artifact_for_hook, &swapped).unwrap();
+            }),
+        ),
+    )
+    .expect_err("an artifact replaced after the retry preflight must refuse");
+    assert!(
+        matches!(error, LogicalImportError::InputChanged),
+        "{error:?}"
+    );
+    // The target and its receipt are untouched: with the ORIGINAL artifact
+    // written back, the retry is idempotent and publishes nothing.
+    std::fs::write(&artifact, &original).unwrap();
+    let retry = import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+    assert!(!retry.published);
+}

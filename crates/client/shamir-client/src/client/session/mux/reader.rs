@@ -207,8 +207,9 @@ pub(crate) async fn reader_task<R>(
         match read_frame_into(&mut reader, MAX_FRAME_SIZE_DEFAULT, &mut frame_buf).await {
             Ok(()) => {}
             Err(FrameError::PeerEof) => {
-                // Peer dropped the stream mid-header — same cause as a
-                // graceful close from the reader's point of view.
+                // EOF BEFORE the first header byte (an EOF inside a partial
+                // header is `Io(UnexpectedEof)`) — the same terminal cause as
+                // a graceful close, from the reader's point of view.
                 break CloseCause::PeerEof;
             }
             Err(FrameError::PeerClose) => {

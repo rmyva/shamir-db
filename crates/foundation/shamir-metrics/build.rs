@@ -9,6 +9,7 @@
 // Run the loom model with:
 //   cargo test -p shamir-metrics --features loom --lib tests::loom_model
 fn main() {
+    println!("cargo::rerun-if-changed=build.rs");
     if std::env::var("CARGO_FEATURE_LOOM").is_ok() {
         println!("cargo::rustc-cfg=loom");
     }

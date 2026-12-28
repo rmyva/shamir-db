@@ -32,7 +32,7 @@ mod bootstrap_stdin;
 mod shell;
 
 use shamir_types::core::own_frame::on_heap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -117,11 +117,60 @@ fn confirm_key_replacement(assumed: bool) -> bool {
     std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "yes"
 }
 
+/// Final stdout report for the offline commands: checked write AND flush,
+/// like the batch shell envelope. A failed delivery is exit 1 with a
+/// best-effort stderr note — never a panic, so the shutdown-drain handler
+/// cannot misreport a broken stdout pipe as exit 70 (report #2697).
+fn emit_final_report(line: &str, completed: &str) -> u8 {
+    emit_final_report_to(
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        line,
+        completed,
+    )
+}
+
+fn emit_final_report_to(
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    line: &str,
+    completed: &str,
+) -> u8 {
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => 0,
+        // Best-effort: a broken stderr must not panic either.
+        Err(_) => {
+            let _ = writeln!(
+                err,
+                "shamir-server: the final stdout write failed; {completed} \
+                 already completed and its result is published (exit 1)"
+            );
+            1
+        }
+    }
+}
+
+/// The shutdown-drain panic arm: one best-effort stderr line, then the
+/// abnormal report (report #2698).
+fn panic_exit(err: &mut dyn Write) -> (u8, bool) {
+    let _ = writeln!(
+        err,
+        "shamir-server: the shutdown drain panicked; exiting 70"
+    );
+    (shamir_server::runtime::PANIC_EXIT_CODE, true)
+}
+
+#[cfg(test)]
+#[path = "tests/observability/final_report_tests.rs"]
+mod final_report_tests;
+
 fn main() -> std::process::ExitCode {
     match run_main() {
         Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
-            eprintln!("{error:#}");
+            // Best-effort: a closed stderr must not turn the ordinary error
+            // path into a panic of its own.
+            let _ = writeln!(std::io::stderr(), "{error:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -226,12 +275,11 @@ fn run_main() -> anyhow::Result<u8> {
     })) {
         Ok(result) => result,
         Err(_panic) => {
-            eprintln!("shamir-server: the shutdown drain panicked; exiting 70");
             // The panic-mapped result flows through the SAME
             // `exits_through_bounded_shutdown` decision: the abnormal-report
             // flag (exit code 70) is what selects the bounded runtime
             // shutdown below.
-            Ok((shamir_server::runtime::PANIC_EXIT_CODE, true))
+            Ok(panic_exit(&mut std::io::stderr()))
         }
     };
     // A failed run — OR an abnormal shutdown report (exit code 70) — can leave
@@ -258,7 +306,8 @@ fn run_main() -> anyhow::Result<u8> {
 fn enter_data_dir(command: Option<&Subcmd>, config: &mut Config) -> anyhow::Result<OfflineAccess> {
     let access = shamir_server::offline_access::enter_for_command(command, &config.data_dir)?;
     if let Some(notice) = access.notice() {
-        eprintln!("{notice}");
+        // Best-effort: a closed stderr must not panic the notice away.
+        let _ = writeln!(std::io::stderr(), "{notice}");
     }
     // `logical-import` checked its `--target`, not the configured directory.
     let import = matches!(command, Some(Subcmd::LogicalImport(_)));
@@ -463,11 +512,12 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                     operation.await?
                 }
             };
-            println!(
+            let line = format!(
                 "logical-export verified: {} items, {} bytes",
                 report.items, report.bytes
             );
-            return Ok((0, false));
+            let code = emit_final_report(&line, "the logical export");
+            return Ok((code, false));
         }
         Some(Subcmd::LogicalImport(mut args)) => {
             if let Some(checked) = access.path() {
@@ -486,7 +536,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                 }
             };
             access.finish()?;
-            println!(
+            let line = format!(
                 "logical-import {} published: {} items, {} bytes, access settings [{}]{}",
                 report.database,
                 report.items,
@@ -498,7 +548,13 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                     " (idempotent retry)"
                 }
             );
-            return Ok((0, false));
+            let context = if report.published {
+                "the logical import"
+            } else {
+                "the logical import (idempotent retry)"
+            };
+            let code = emit_final_report(&line, context);
+            return Ok((code, false));
         }
         Some(Subcmd::ReplicationSeedExport {
             db,

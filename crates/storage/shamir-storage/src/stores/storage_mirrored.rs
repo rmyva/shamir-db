@@ -363,6 +363,10 @@ impl Store for MirroredStore {
         self.primary.get_many(keys).await
     }
 
+    async fn get_many_existence(&self, keys: Vec<RecordKey>) -> Vec<DbResult<bool>> {
+        self.primary.get_many_existence(keys).await
+    }
+
     /// **F-41 write-ordering — same mirror-first discipline as
     /// [`Self::set`], applied to removal.** For a CLASSIFIED key the
     /// mirror removal happens FIRST; only if it succeeds is the key

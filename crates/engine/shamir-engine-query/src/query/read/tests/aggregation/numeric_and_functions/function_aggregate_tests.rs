@@ -351,6 +351,56 @@ fn validate_rejects_dynamic_arg_to_percentile() {
 }
 
 #[test]
+fn validate_looks_inside_expr_args_for_percentile() {
+    // An $expr carrying a field reference is NOT execution-constant; the same
+    // $expr over literals is.
+    let interner = Interner::default();
+    let dynamic = Select {
+        items: vec![SelectItem::AggregateFn {
+            name: "percentile".into(),
+            field: agg_field(&interner, "score"),
+            input: None,
+            args: vec![FilterValue::Expr {
+                expr: shamir_query_types::filter::FilterExpr::new(
+                    shamir_query_types::filter::FilterExprOp::Add,
+                    vec![
+                        FilterValue::Float(0.1),
+                        fv_field_ref(&interner, &["jitter"]),
+                    ],
+                ),
+            }],
+            alias: OutputSlot(0),
+            distinct: false,
+        }],
+        distinct: false,
+    };
+    let err = validate_aggregate_select(&dynamic).unwrap_err();
+    match err {
+        DbError::Validation(msg) => {
+            assert!(msg.contains("agg_param_must_be_literal"), "got: {msg}")
+        }
+        other => panic!("expected Validation error, got {other:?}"),
+    }
+    let constant = Select {
+        items: vec![SelectItem::AggregateFn {
+            name: "percentile".into(),
+            field: agg_field(&interner, "score"),
+            input: None,
+            args: vec![FilterValue::Expr {
+                expr: shamir_query_types::filter::FilterExpr::new(
+                    shamir_query_types::filter::FilterExprOp::Add,
+                    vec![FilterValue::Float(0.1), FilterValue::Float(0.8)],
+                ),
+            }],
+            alias: OutputSlot(0),
+            distinct: false,
+        }],
+        distinct: false,
+    };
+    validate_aggregate_select(&constant).expect("a constant $expr arg is accepted");
+}
+
+#[test]
 fn validate_rejects_args_on_unsupported_aggregate() {
     // "median" does not accept params → rejected.
     let interner = Interner::default();

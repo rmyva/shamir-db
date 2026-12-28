@@ -31,6 +31,17 @@ use crate::read::vector::filtered_vector::{
     no_vector_index, resolve_oversample, FilteredVectorQuery,
 };
 
+fn passing_staged(
+    staged: Vec<(RecordId, Vec<f32>)>,
+    mut passes: impl FnMut(RecordId) -> bool,
+) -> Vec<(RecordId, Vec<f32>)> {
+    staged.into_iter().filter(|(id, _)| passes(*id)).collect()
+}
+
+#[cfg(test)]
+#[path = "../tests/staged_move_tests.rs"]
+mod staged_move_tests;
+
 impl TableManager {
     async fn validated_vector_lease(
         &self,
@@ -131,7 +142,13 @@ impl TableManager {
             // The adapter sorts with partial_cmp before truncation. Request
             // every candidate in bounded chunks so no nonfinite distance or
             // equal-distance id tie is lost before our total-order ranking.
-            for chunk in vectors.chunks(MAX_TOPK as usize) {
+            // #2693: consume `vectors` by value and hand each chunk to the
+            // owned scorer so the blocking-pool path does not copy the
+            // staged matrix again.
+            let mut iter = vectors.into_iter();
+            while !iter.as_slice().is_empty() {
+                let chunk: Vec<(RecordId, Vec<f32>)> =
+                    iter.by_ref().take(MAX_TOPK as usize).collect();
                 #[expect(
                     clippy::expect_used,
                     reason = "guard: each score chunk is bounded by MAX_TOPK, which fits u32"
@@ -139,7 +156,7 @@ impl TableManager {
                 let chunk_len =
                     u32::try_from(chunk.len()).expect("scoring chunks are bounded by MAX_TOPK");
                 let scores = hnsw
-                    .score_staged_candidates(&fvq.query, chunk_len, chunk)
+                    .score_staged_candidates_owned(&fvq.query, chunk_len, chunk)
                     .await
                     .map_err(|e| DbError::Internal(e.to_string()))?;
                 for (id, distance) in scores {
@@ -336,8 +353,6 @@ impl TableManager {
                         }
                     }
                 }
-                let written = (!written.is_empty()).then_some(written.as_slice());
-
                 // Downcast the vector backend to access HnswAdapter.
                 let vb_opt = backend.as_any().downcast_ref::<VectorBackend>();
                 if let Some(vb) = vb_opt {
@@ -614,8 +629,8 @@ impl TableManager {
     /// target the graph side, which the pre/co-filter paths already respect
     /// (candidates come from the secondary index over committed rows).
     ///
-    /// `staged` is `Option<&[(RecordId, Vec<f32>)]>` from
-    /// `TxContext::staged_vectors_for(table_token)`. `residual_cb` is the
+    /// `staged` is the tx's owned staged vectors (empty when there is
+    /// nothing to merge). `residual_cb` is the
     /// compiled residual predicate (None when the filtered-vector query has
     /// no residual — then every staged vector passes).
     ///
@@ -625,23 +640,22 @@ impl TableManager {
     /// `QueryResult::corrupt_records` now surfaces it instead of silently
     /// dropping it.
     #[allow(clippy::too_many_arguments)]
-    async fn merge_staged_filtered<'a>(
+    async fn merge_staged_filtered(
         &self,
-        hnsw: &'a shamir_index::vector::hnsw_adapter::HnswAdapter,
+        hnsw: &shamir_index::vector::hnsw_adapter::HnswAdapter,
         query: &[f32],
         k: u32,
         ranked: Vec<(RecordId, f32)>,
-        staged: Option<&'a [(RecordId, Vec<f32>)]>,
+        staged: Vec<(RecordId, Vec<f32>)>,
         residual_cb: Option<&FilterNode>,
         ctx: &FilterContext<'_>,
         tx: Option<&shamir_tx::TxContext>,
         corrupt: &mut Vec<CorruptRecordRef>,
     ) -> Vec<(RecordId, f32)> {
-        // No staged vectors or no tx → nothing to merge (committed-only path).
-        let staged = match (staged, tx) {
-            (Some(s), _) if !s.is_empty() => s,
-            _ => return ranked,
-        };
+        // No staged vectors → nothing to merge (committed-only path).
+        if staged.is_empty() {
+            return ranked;
+        }
 
         // #427 (VR-5, @sh adversarial-review finding) — an UPDATE-in-tx that
         // changes an ALREADY-committed row's embedding (without removing the
@@ -684,13 +698,12 @@ impl TableManager {
 
         // Apply the residual predicate to each staged record; collect the
         // vectors that pass into a residual-matching staged set.
-        let mut passing: Vec<(RecordId, Vec<f32>)> = Vec::with_capacity(staged.len());
-        for (entry, maybe_bytes) in staged.iter().zip(staged_bytes.iter()) {
-            let bytes = match maybe_bytes {
-                Some(b) => b,
-                None => continue, // staged remove / unreadable — skip
+        let mut rows = staged_bytes.iter();
+        let passing = passing_staged(staged, |id| {
+            let Some(Some(bytes)) = rows.next() else {
+                return false;
             };
-            let passes = match residual_cb {
+            match residual_cb {
                 None => true,
                 Some(cb) => match shamir_types::record_view::RecordView::new(bytes) {
                     Ok(view) => cb.matches(&view, ctx),
@@ -698,23 +711,22 @@ impl TableManager {
                         // malformed → skip, but report it.
                         corrupt.push(CorruptRecordRef {
                             table: self.name().to_string(),
-                            id: entry.0,
+                            id,
                         });
-                        continue;
+                        false
                     }
                 },
-            };
-            if passes {
-                passing.push(entry.clone());
             }
-        }
+        });
 
         if passing.is_empty() {
             return ranked;
         }
 
         // Score the residual-matching staged vectors brute-force and merge.
-        let scored = match hnsw.score_staged_candidates(query, k, &passing).await {
+        // #2693: `passing` is owned here — use the owned fast path so the
+        // blocking-pool scorer does not copy the staged matrix again.
+        let scored = match hnsw.score_staged_candidates_owned(query, k, passing).await {
             Ok(s) => s,
             Err(_) => return ranked,
         };

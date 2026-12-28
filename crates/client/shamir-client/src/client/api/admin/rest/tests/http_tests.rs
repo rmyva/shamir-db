@@ -12,7 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use crate::client::api::admin::rest::http::{exchange, parse_head, split_authority};
+use crate::client::api::admin::rest::http::{
+    exchange, parse_head, split_authority, HeadBuf, HeadScan,
+};
 use crate::client::api::admin::rest::trust::pinned_connector;
 
 #[test]
@@ -31,6 +33,76 @@ fn reply_heads_give_status_and_length() {
     );
     assert_eq!(parse_head(b"HTTP/1.0 200 OK\r\n\r\n"), None);
     assert_eq!(parse_head(b"HTTP/1.1 200 OK\r\n\r\n"), None);
+}
+
+/// A response head of exactly `total` bytes ending with the delimiter.
+fn head_of(total: usize) -> Vec<u8> {
+    let prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Pad: ";
+    let mut head = prefix.to_vec();
+    head.resize(total - 4, b'a');
+    head.extend_from_slice(b"\r\n\r\n");
+    head
+}
+
+fn push_all(head: &mut HeadBuf, splits: &[usize]) -> Result<HeadScan, crate::error::ClientError> {
+    let bytes = head_of(splits.iter().sum());
+    let mut at = 0;
+    let mut last = HeadScan::Partial;
+    for size in splits {
+        last = head.push(&bytes[at..at + size])?;
+        if matches!(last, HeadScan::Complete { .. }) {
+            return Ok(last);
+        }
+        at += size;
+    }
+    Ok(last)
+}
+
+/// The head-limit verdict must not depend on how the stream split the
+/// bytes: 16 384 bytes pass at any split, 16 385 fail at any split —
+/// including when the body rides in the same read.
+#[test]
+fn head_limit_is_split_independent() {
+    // A head at the limit passes at every split.
+    for splits in [
+        &[16_384][..],
+        &[4_096, 4_096, 4_096, 4_096][..],
+        &[8_192, 8_192][..],
+    ] {
+        let mut head = HeadBuf::default();
+        assert!(matches!(
+            push_all(&mut head, splits).unwrap(),
+            HeadScan::Complete { .. }
+        ));
+        assert_eq!(head.bytes().len(), 16_384);
+    }
+    // One byte over fails at every split — the old code accepted the
+    // `4096 × 4 + 2` split by checking the buffer size before the delimiter
+    // search on every read.
+    for splits in [
+        &[16_385][..],
+        &[4_096, 4_096, 4_096, 4_096, 1][..],
+        &[4_096, 4_096, 4_096, 4_095, 1, 1][..],
+    ] {
+        let mut head = HeadBuf::default();
+        assert!(push_all(&mut head, splits).is_err());
+    }
+    // A head over the limit with body bytes in the same read still fails.
+    let mut head = HeadBuf::default();
+    let mut bytes = head_of(16_385);
+    bytes.extend_from_slice(b"body");
+    assert!(head.push(&bytes).is_err());
+    // Body bytes of a legal head are handed back, not counted against it.
+    let mut head = HeadBuf::default();
+    let mut bytes = head_of(100);
+    bytes.extend_from_slice(b"body");
+    match head.push(&bytes).unwrap() {
+        HeadScan::Complete { body } => {
+            assert_eq!(head.bytes().len(), 100);
+            assert_eq!(body, b"body");
+        }
+        HeadScan::Partial => panic!("head should be complete"),
+    }
 }
 
 /// A server that takes the request and closes, and its certificate hash.

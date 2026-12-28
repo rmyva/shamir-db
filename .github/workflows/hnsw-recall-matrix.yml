@@ -92,46 +92,34 @@ jobs:
             sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "$PROCESSOR_IDENTIFIER"
           fi
       - name: Run recall_sq8_vs_f32_within_two_percent x N
-        if: ${{ (github.event.inputs.load_runs || '0') == '0' && (github.event.inputs.probe_runs || '0') == '0' && (github.event.inputs.int_runs || '0') == '0' }}
+        if: ${{ !cancelled() && (github.event.inputs.load_runs || '0') == '0' && (github.event.inputs.probe_runs || '0') == '0' && (github.event.inputs.int_runs || '0') == '0' }}
         shell: bash
         run: |
-          set -uo pipefail
-          N="$RUNS_PER_OS"
-          for i in $(seq 1 "$N"); do
-            echo "--- run $i/$N ---"
-            NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib \
+          NEXTEST=1 python3 -I .github/diagnostics/repeat_runs.py --runs "$RUNS_PER_OS" --log-prefix sq8 --echo --require 'recall_sq8_at_10=' -- \
+            cargo nextest run --locked -p shamir-vector --lib \
               -E 'test(recall_sq8_vs_f32_within_two_percent)' \
-              --success-output=immediate --no-fail-fast || true
-          done
+              --success-output=immediate --no-fail-fast
       # Build once — every repeated run below reuses the same test binary.
       # `--success-output=immediate` forces the `println!("#1070
       # recall_at_10=...")` line to appear in the log on a PASSING run too,
       # not just a failing one (nextest's default only shows captured output
       # on failure).
       - name: Run restart_preserves_recall_at_10_against_brute_force (3k vectors) x N
-        if: ${{ (github.event.inputs.load_runs || '0') == '0' && (github.event.inputs.probe_runs || '0') == '0' && (github.event.inputs.int_runs || '0') == '0' }}
+        if: ${{ !cancelled() && (github.event.inputs.load_runs || '0') == '0' && (github.event.inputs.probe_runs || '0') == '0' && (github.event.inputs.int_runs || '0') == '0' }}
         shell: bash
         run: |
-          set -euo pipefail
-          N="$RUNS_PER_OS"
-          for i in $(seq 1 "$N"); do
-            echo "--- run $i/$N ---"
-            NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib \
+          NEXTEST=1 python3 -I .github/diagnostics/repeat_runs.py --runs "$RUNS_PER_OS" --log-prefix restart --echo --require 'recall_at_10=' -- \
+            cargo nextest run --locked -p shamir-vector --lib \
               -E 'test(restart_preserves_recall_at_10_against_brute_force)' \
               --success-output=immediate --no-fail-fast
-          done
       - name: Run recall_at_10_on_1k_vectors x N
-        if: ${{ (github.event.inputs.load_runs || '0') == '0' && (github.event.inputs.probe_runs || '0') == '0' && (github.event.inputs.int_runs || '0') == '0' }}
+        if: ${{ !cancelled() && (github.event.inputs.load_runs || '0') == '0' && (github.event.inputs.probe_runs || '0') == '0' && (github.event.inputs.int_runs || '0') == '0' }}
         shell: bash
         run: |
-          set -euo pipefail
-          N="$RUNS_PER_OS"
-          for i in $(seq 1 "$N"); do
-            echo "--- run $i/$N ---"
-            NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib \
+          NEXTEST=1 python3 -I .github/diagnostics/repeat_runs.py --runs "$RUNS_PER_OS" --log-prefix recall1k --echo --require 'recall_at_10=' -- \
+            cargo nextest run --locked -p shamir-vector --lib \
               -E 'test(recall_at_10_on_1k_vectors)' \
               --success-output=immediate --no-fail-fast
-          done
       # #1232 load repro: the 0.844 read happened inside the full workspace
       # lib run (6082 tests across 4 vCPUs), never in the isolated loops above
       # (120 runs, min 0.956). Re-create that load and print the SQ8 recall of
@@ -142,21 +130,10 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: |
-          # The step shell runs with -e: a failing iteration must not end the loop.
-          set +e
-          N="$LOAD_RUNS"
-          for i in $(seq 1 "$N"); do
-            echo "--- load run $i/$N ---"
-            NEXTEST_SUCCESS_OUTPUT=immediate ./scripts/test.sh --locked > "load-$i.log" 2>&1
-            rc=$?
-            grep -a "recall_sq8_at_10=" "load-$i.log" || echo "no sq8 value"
-            echo "exit=$rc"
-            if [ "$rc" -ne 0 ]; then
-              grep -aE "FAIL|TIMEOUT" "load-$i.log" | sort -u | head -20
-              grep -a -m1 -A40 "FAIL" "load-$i.log" | cut -c1-300
-            fi
-          done
-          exit 0
+          NEXTEST_SUCCESS_OUTPUT=immediate python3 -I .github/diagnostics/repeat_runs.py --runs "$LOAD_RUNS" --log-prefix load \
+            --require 'recall_sq8_at_10=' --always 'recall_sq8_at_10=' \
+            --on-failure 'FAIL|TIMEOUT|SIGABRT|SQ8-PHASE' --context 'panicked at' --after 40 -- \
+            ./scripts/test.sh --locked
       # #1232 hang probe: the SQ8 fit-transition tests (concurrent_upsert_across_
       # threshold_no_loss, recall_sq8_vs_f32_within_two_percent) each timed out
       # once at 600s inside the full lib run with no output. Re-create CPU
@@ -170,11 +147,10 @@ jobs:
         run: |
           set +e
           sudo apt-get install -y gdb > /dev/null 2>&1
-          N="$PROBE_RUNS"
           for b in 1 2 3 4 5 6; do (while :; do :; done) & done
           (
             while :; do
-              for pid in $(pgrep -f 'shamir_index-.*(quantized_graph|recall_sq8|concurrent_upsert)'); do
+              for pid in $(pgrep -f 'shamir_vector-.*(quantized_graph|recall_sq8|concurrent_upsert)'); do
                 et=$(ps -o etimes= -p "$pid" | tr -d ' ')
                 if [ "${et:-0}" -gt 90 ] && [ ! -e "/tmp/dumped-$pid" ]; then
                   touch "/tmp/dumped-$pid"
@@ -187,18 +163,13 @@ jobs:
               sleep 10
             done
           ) &
-          for i in $(seq 1 "$N"); do
-            echo "--- probe run $i/$N ---"
-            NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib -E 'test(quantized_graph_tests)' --no-fail-fast --success-output=immediate > "probe-$i.log" 2>&1
-            rc=$?
-            grep -a "recall_sq8_at_10=" "probe-$i.log"
-            echo "exit=$rc"
-            if [ "$rc" -ne 0 ]; then
-              grep -aE "FAIL|TIMEOUT|SIGABRT|SQ8-PHASE" "probe-$i.log" | sort -u | head -20
-            fi
-          done
+          NEXTEST=1 python3 -I .github/diagnostics/repeat_runs.py --runs "$PROBE_RUNS" --log-prefix probe \
+            --require 'recall_sq8_at_10=' --always 'recall_sq8_at_10=' \
+            --on-failure 'FAIL|TIMEOUT|SLOW|SIGABRT|SQ8-PHASE' -- \
+            cargo nextest run --locked -p shamir-vector --lib -E 'test(quantized_graph_tests)' --no-fail-fast --success-output=immediate
+          rc=$?
           kill $(jobs -p) 2>/dev/null
-          exit 0
+          exit $rc
       # The 600 s kill also hit `recall_sq8_vs_f32_within_two_percent` on macOS
       # (run 38081733484), so the probe needs a macOS flavour: `sample` takes the
       # stacks of a process that has been alive for more than 90 s.
@@ -209,11 +180,10 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set +e
-          N="$PROBE_RUNS"
           for b in 1 2 3 4; do (while :; do :; done) & done
           (
             while :; do
-              for pid in $(pgrep -f 'shamir_index-.*(quantized_graph|recall_sq8|concurrent_upsert)'); do
+              for pid in $(pgrep -f 'shamir_vector-.*(quantized_graph|recall_sq8|concurrent_upsert)'); do
                 [ -e "/tmp/seen-$pid" ] || date +%s > "/tmp/seen-$pid"
                 age=$(( $(date +%s) - $(cat "/tmp/seen-$pid") ))
                 if [ "$age" -gt 90 ] && [ ! -e "/tmp/dumped-$pid" ]; then
@@ -227,18 +197,13 @@ jobs:
               sleep 10
             done
           ) &
-          for i in $(seq 1 "$N"); do
-            echo "--- probe run $i/$N ---"
-            NEXTEST=1 cargo nextest run --locked -p shamir-vector --lib -E 'test(quantized_graph_tests)' --no-fail-fast --success-output=immediate > "probe-$i.log" 2>&1
-            rc=$?
-            grep -a "recall_sq8_at_10=" "probe-$i.log"
-            echo "exit=$rc"
-            if [ "$rc" -ne 0 ]; then
-              grep -aE "FAIL|TIMEOUT|SIGABRT|SQ8-PHASE" "probe-$i.log" | sort -u | head -20
-            fi
-          done
+          NEXTEST=1 python3 -I .github/diagnostics/repeat_runs.py --runs "$PROBE_RUNS" --log-prefix probe \
+            --require 'recall_sq8_at_10=' --always 'recall_sq8_at_10=' \
+            --on-failure 'FAIL|TIMEOUT|SLOW|SIGABRT|SQ8-PHASE' -- \
+            cargo nextest run --locked -p shamir-vector --lib -E 'test(quantized_graph_tests)' --no-fail-fast --success-output=immediate
+          rc=$?
           kill $(jobs -p) 2>/dev/null
-          exit 0
+          exit $rc
       # Flake census: the integration suite is where most remaining one-off
       # failures surface (one sample per CI run). Loop it and print each
       # failing test with its panic message.
@@ -249,19 +214,17 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set +e
-          N="$INT_RUNS"
-          FILTER="$INT_FILTER"
           for b in $(seq 1 "$INT_BURNERS"); do (while :; do :; done) & done
-          for i in $(seq 1 "$N"); do
-            echo "--- integration run $i/$N ---"
-            ./scripts/test.sh --full --locked -E "$FILTER" > "int-$i.log" 2>&1
-            rc=$?
-            echo "exit=$rc"
-            if [ "$rc" -ne 0 ]; then
-              grep -aE "FAIL|TIMEOUT" "int-$i.log" | sort -u | head -10
-              grep -a -A4 "panicked at" "int-$i.log" | cut -c1-300 | head -60
-              grep -a "DEBUG shamir_\|WARN \|ERROR " "int-$i.log" | grep -avE "SKIP|PASS|lsm_tree|fjall::" | cut -c1-300 | head -500
-            fi
-          done
+          python3 -I .github/diagnostics/repeat_runs.py --runs "$INT_RUNS" --log-prefix int \
+            --on-failure 'FAIL|TIMEOUT|SLOW' --context 'panicked at' --after 4 -- \
+            ./scripts/test.sh --full --locked -E "$INT_FILTER"
+          rc=$?
           kill $(jobs -p) 2>/dev/null
-          exit 0
+          exit $rc
+      - name: Keep every full log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: hnsw-logs-${{ matrix.os }}
+          path: '*-*.log'
+          if-no-files-found: ignore

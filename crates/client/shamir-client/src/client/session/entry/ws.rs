@@ -21,7 +21,7 @@ use crate::client::session::client::Client;
 use crate::client::session::entry::native::KeyLoginInputs;
 use crate::client::session::entry::{phase_name, session_meta, PHASE_TCP};
 use crate::client::session::options::{
-    effective_timeout, BrowserWsOptions, ConnectOptions, KeyConnectOptions,
+    deadline_from_now, effective_timeout, BrowserWsOptions, ConnectOptions, KeyConnectOptions,
     DEFAULT_HANDSHAKE_TIMEOUT,
 };
 use crate::client::transport::{
@@ -35,11 +35,12 @@ pub(in crate::client) async fn bound_handshake<T>(
     phase: &AtomicU8,
     fut: impl Future<Output = Result<T, ClientError>>,
 ) -> Result<T, ClientError> {
-    match effective_timeout(handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT)) {
+    let limit = effective_timeout(handshake_timeout, Some(DEFAULT_HANDSHAKE_TIMEOUT));
+    match deadline_from_now(limit)? {
         None => fut.await,
-        Some(budget) => tokio::time::timeout(budget, fut).await.map_err(|_| {
+        Some(dl) => tokio::time::timeout_at(dl, fut).await.map_err(|_| {
             ClientError::HandshakeTimeout(
-                budget,
+                limit.unwrap_or_default(),
                 Arc::from(phase_name(phase.load(Ordering::Relaxed))),
             )
         })?,

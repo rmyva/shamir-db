@@ -349,3 +349,21 @@ paths = ["tools/fuzz/seeds/**"]
 crates = ["shamir-fuzz-checks"]
 propagate = "tests"
 reason = "the seed tests of shamir-fuzz-checks replay the fuzz corpus"
+
+[[edge]]
+paths = ["crates/net/shamir-transport-http/tests/server/drain_bounded_tests.rs"]
+crates = ["shamir-transport-http"]
+propagate = "tests"
+reason = "a lib test compiled from the tests folder through #[path]"
+
+[[edge]]
+paths = ["crates/server/shamir-sync/tests/framer/ended_linger_tests.rs"]
+crates = ["shamir-sync"]
+propagate = "tests"
+reason = "a lib test compiled from the tests folder through #[path]"
+
+[[edge]]
+paths = ["crates/server/shamir-server/src/tests/observability/final_report_tests.rs"]
+crates = ["shamir-server"]
+propagate = "tests"
+reason = "a test of the server binary: it runs with the integration targets, not with the lib"

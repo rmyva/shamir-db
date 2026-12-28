@@ -29,11 +29,11 @@ async fn commit(mvcc: &MvccStore, rows: &[(&str, Option<&'static str>)]) -> u64 
             None => KvOp::Remove(row(key)),
         })
         .collect();
-    let guard = mvcc.gate.assign_next_version_guarded();
+    let guard = mvcc.inner.gate.assign_next_version_guarded();
     let version = guard.version();
     mvcc.apply_committed_ops(ops, version).await.unwrap();
     guard.commit();
-    mvcc.gate.mark_durable(version);
+    mvcc.inner.gate.mark_durable(version);
     version
 }
 
@@ -112,7 +112,7 @@ async fn a_sweep_forgets_a_deleted_row_once_nothing_needs_it() {
     let mvcc = make_mvcc();
     mvcc.set_test_now(1);
     commit(&mvcc, &[("a", Some("a1"))]).await;
-    let snapshot = mvcc.gate.open_snapshot().await;
+    let snapshot = mvcc.inner.gate.open_snapshot().await;
     let removed = commit(&mvcc, &[("a", None)]).await;
 
     mvcc.set_test_now(40_000);
@@ -129,7 +129,7 @@ async fn a_sweep_forgets_a_deleted_row_once_nothing_needs_it() {
     assert_eq!(count_history_entries(&mvcc).await, 0);
     assert!(!time_is_stored(&mvcc, removed).await);
     assert_eq!(mvcc.cell_count(), 0);
-    assert!(mvcc.superseded.is_empty());
+    assert!(mvcc.inner.superseded.is_empty());
     assert_eq!(mvcc.get_current_bytes(b"a").await.unwrap(), None);
 }
 
@@ -242,7 +242,7 @@ async fn cancelled_shared_countdown_keeps_last_row_serialized() {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         assert!(
-            mvcc.shared_time_lock.try_lock().is_err(),
+            mvcc.inner.shared_time_lock.try_lock().is_err(),
             "the owned task keeps the shared-time lock while paused"
         );
 
@@ -257,7 +257,7 @@ async fn cancelled_shared_countdown_keeps_last_row_serialized() {
         });
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            mvcc.shared_time_lock_contention.notified(),
+            mvcc.inner.shared_time_lock_contention.notified(),
         )
         .await
         .expect("the second remover reached the contested countdown");
@@ -266,8 +266,8 @@ async fn cancelled_shared_countdown_keeps_last_row_serialized() {
         second.await.unwrap().unwrap();
 
         assert!(!time_is_stored(&mvcc, shared).await, "the last row took it");
-        assert!(mvcc.overlay.get(b"a", shared).is_none());
-        assert!(mvcc.overlay.get(b"b", shared).is_none());
+        assert!(mvcc.inner.overlay.get(b"a", shared).is_none());
+        assert!(mvcc.inner.overlay.get(b"b", shared).is_none());
         assert_eq!(mvcc.ts_index_len(), usize::from(floor));
         if floor {
             assert_eq!(
@@ -299,7 +299,10 @@ async fn a_sweep_and_a_purge_wait_for_the_older_overlay_to_drain() {
             .await
             .unwrap();
         let tombstone = mvcc.delete_versioned(row("a")).await.unwrap();
-        assert!(mvcc.overlay.get(b"a", v1).is_some(), "undrained value");
+        assert!(
+            mvcc.inner.overlay.get(b"a", v1).is_some(),
+            "undrained value"
+        );
 
         // A partially completed overlapping cleanup: only the durable
         // value key is gone; the older overlay copy remains.
@@ -323,7 +326,7 @@ async fn a_sweep_and_a_purge_wait_for_the_older_overlay_to_drain() {
 
         // The write drains: the overlay copy goes, the retry drops the
         // lone tombstone, and the row remains absent.
-        mvcc.overlay.remove(b"a", v1);
+        mvcc.inner.overlay.remove(b"a", v1);
         if purge {
             mvcc.purge_below_ts(u64::MAX).await.unwrap();
         } else {

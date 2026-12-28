@@ -26,7 +26,7 @@ async fn set_without_snapshots_skips_history() {
     assert_eq!(via_seam, Some(Bytes::from("v1")));
 
     // Exactly 1 version-key entry exists in the log alongside ts-keys.
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut version_keys = 0;
     while let Some(batch) = stream.next().await {
@@ -68,7 +68,7 @@ async fn set_with_snapshot_archives_old_value() {
 
     // The log contains BOTH v1 (written when it was current)
     // and v2 (the latest current — single log append).
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut found_v1 = false;
     let mut found_v2 = false;
@@ -169,7 +169,7 @@ async fn delete_versioned_archives() {
 
     // log contains v1 (written when it was current) and v2 (the delete's
     // tombstone — empty value).
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut found_v1 = false;
     let mut found_tombstone = false;
@@ -341,7 +341,7 @@ async fn zero_overhead_no_snapshots() {
 
     // C1: every write puts the current version into the log, so 100
     // version-key entries exist (one per key).
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut count = 0usize;
     while let Some(batch) = stream.next().await {
@@ -399,7 +399,7 @@ async fn set_versioned_many_batches_no_snapshot() {
 
     // Every write puts the current version into the log, so n version-key
     // entries exist (one per key).
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut hist = 0usize;
     while let Some(batch) = stream.next().await {
@@ -416,7 +416,7 @@ async fn set_versioned_many_batches_no_snapshot() {
 
     // Every key is published into the cells (one entry per key).
     assert_eq!(
-        mvcc.cells.len(),
+        mvcc.inner.cells.len(),
         n as usize,
         "T1a always-archive: every batch key gets a cell entry"
     );
@@ -467,7 +467,7 @@ async fn set_versioned_many_with_snapshot_archives_and_versions() {
     );
 
     // The log contains the new values at their assigned versions.
-    let stream = mvcc.history.iter_stream(64);
+    let stream = mvcc.inner.history.iter_stream(64);
     futures::pin_mut!(stream);
     let mut found_new0 = false;
     while let Some(batch) = stream.next().await {
@@ -488,7 +488,7 @@ async fn set_versioned_many_with_snapshot_archives_and_versions() {
     assert!(mvcc.version_of(&k0) > 0);
     assert!(mvcc.version_of(b"k1") > 0);
     assert!(mvcc.version_of(b"k2") > 0);
-    assert_eq!(mvcc.cells.len(), 3);
+    assert_eq!(mvcc.inner.cells.len(), 3);
 }
 
 /// Empty input is a no-op (no panic, no writes).
@@ -498,7 +498,7 @@ async fn set_versioned_many_empty_is_noop() {
     mvcc.set_versioned_many(Vec::<(RecordKey, Bytes)>::new())
         .await
         .unwrap();
-    assert_eq!(mvcc.cells.len(), 0);
+    assert_eq!(mvcc.inner.cells.len(), 0);
 }
 
 /// Regression guard: writing a brand-new key under an active snapshot
@@ -694,7 +694,7 @@ async fn c2_cold_start_seek() {
 #[tokio::test]
 async fn receipt_native_materialized_pending_cold_seek_hides_until_published() {
     let mvcc = make_mvcc();
-    mvcc.gate.enable_receipt_native_visibility();
+    mvcc.inner.gate.enable_receipt_native_visibility();
     let key = Bytes::from_static(b"plain-pending");
     let older = [KvOp::Set(key.clone().into(), Bytes::from_static(b"older"))];
     mvcc.materialize_committed_to_history(&older, 1)
@@ -706,8 +706,8 @@ async fn receipt_native_materialized_pending_cold_seek_hides_until_published() {
     mvcc.materialize_committed_to_history(&newer, 2)
         .await
         .unwrap();
-    assert_eq!(mvcc.gate.last_committed(), 1);
-    assert_eq!(mvcc.gate.version_allocation_high_water_mark(), 2);
+    assert_eq!(mvcc.inner.gate.last_committed(), 1);
+    assert_eq!(mvcc.inner.gate.version_allocation_high_water_mark(), 2);
 
     mvcc.evict_current_cell_for_test(b"plain-pending");
     assert_eq!(mvcc.current_version(b"plain-pending"), 0);
@@ -759,7 +759,7 @@ async fn plain_materialized_history_ignores_unrelated_pending_allocation() {
 #[tokio::test]
 async fn plain_materialized_history_preserves_legacy_allocation_watermark() {
     let mvcc = make_mvcc();
-    assert_eq!(mvcc.gate.version_allocation_high_water_mark(), 0);
+    assert_eq!(mvcc.inner.gate.version_allocation_high_water_mark(), 0);
     let ops = [KvOp::Set(
         Bytes::from_static(b"legacy-watermark").into(),
         Bytes::from_static(b"value"),
@@ -767,7 +767,7 @@ async fn plain_materialized_history_preserves_legacy_allocation_watermark() {
     mvcc.materialize_committed_to_history(&ops, 1)
         .await
         .unwrap();
-    assert_eq!(mvcc.gate.version_allocation_high_water_mark(), 0);
+    assert_eq!(mvcc.inner.gate.version_allocation_high_water_mark(), 0);
 }
 
 /// Q3 legacy-isolation: PLAIN (non-receipt) writes keep master's unbounded
@@ -804,4 +804,17 @@ async fn plain_committed_writes_cold_seek_unbounded_after_commit() {
         mvcc.get_current_bytes(b"k2").await.unwrap(),
         Some(Bytes::from("v2"))
     );
+}
+
+/// #2745 regression: `MvccStore` must not implement `Deref`. The two blanket
+/// impls of `AmbiguousIfDeref` below are mutually exclusive for a `Deref`
+/// type, so the `probe()` call compiles only while `MvccStore: !Deref`.
+#[test]
+fn mvcc_store_is_not_deref() {
+    trait AmbiguousIfDeref<A> {
+        fn probe() {}
+    }
+    impl<T> AmbiguousIfDeref<()> for T {}
+    impl<T: std::ops::Deref> AmbiguousIfDeref<u8> for T {}
+    <MvccStore as AmbiguousIfDeref<_>>::probe();
 }

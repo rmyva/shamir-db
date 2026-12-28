@@ -64,6 +64,72 @@ struct Permissive {
     value: Option<u8>,
 }
 
+/// `Self` in field types must not leak into the generated payload structs or the visitor,
+/// where `Self` means the generated type, not this enum (#2738).
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[wire_codec(crate = "crate")]
+enum SelfShaped {
+    Stop,
+    Wrap { inner: Box<Self> },
+    Branch(Vec<Self>),
+}
+
+/// A field named `serializer` used to shadow the `Serialize` method's parameter, and a
+/// module-local `Id` used to shadow the decoder's numeric-key helper (#2739).
+#[derive(Debug, Clone, PartialEq, WireCodec)]
+#[wire_codec(crate = "crate")]
+enum ShadowedNames {
+    Data { serializer: String },
+    Changed(Id),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Id(u64);
+
+#[test]
+fn self_in_field_types_is_normalized_to_the_enum() {
+    let value = SelfShaped::Wrap {
+        inner: Box::new(SelfShaped::Branch(vec![SelfShaped::Stop])),
+    };
+    // Wrap=1, struct field `inner`=0, Branch=2, one Stop=0.
+    assert_eq!(
+        crate::wire::codec::wire_encode(&value).unwrap(),
+        vec![0x81, 0x01, 0x81, 0x00, 0x81, 0x02, 0x91, 0x00]
+    );
+    assert_eq!(round_trip(value.clone()), value);
+    assert_eq!(
+        round_trip(SelfShaped::Branch(vec![
+            SelfShaped::Stop,
+            SelfShaped::Wrap {
+                inner: Box::new(SelfShaped::Stop)
+            },
+        ])),
+        SelfShaped::Branch(vec![
+            SelfShaped::Stop,
+            SelfShaped::Wrap {
+                inner: Box::new(SelfShaped::Stop)
+            },
+        ])
+    );
+}
+
+#[test]
+fn user_names_do_not_capture_generated_decoder_names() {
+    let value = ShadowedNames::Data {
+        serializer: "s".into(),
+    };
+    assert_eq!(round_trip(value.clone()), value);
+    // Changed=1, the newtype payload is the u64 itself.
+    assert_eq!(
+        crate::wire::codec::wire_encode(&ShadowedNames::Changed(Id(5))).unwrap(),
+        vec![0x81, 0x01, 0x05]
+    );
+    assert_eq!(
+        round_trip(ShadowedNames::Changed(Id(5))),
+        ShadowedNames::Changed(Id(5))
+    );
+}
+
 fn round_trip<T>(value: T) -> T
 where
     T: Serialize + for<'de> Deserialize<'de> + PartialEq + fmt::Debug,

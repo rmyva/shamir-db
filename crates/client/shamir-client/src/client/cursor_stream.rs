@@ -27,15 +27,18 @@
 //!   exhausted cursor (FG-5b: `fetch_next` removes it from the registry on
 //!   the last page).
 //! - Calling [`CursorStream::close`] sends `CancelCursor` deterministically
-//!   for early, intentional release.
+//!   for early, intentional release — including while the opening
+//!   `CreateCursor` is still in flight (the opening is awaited to its reply
+//!   first; see `close`).
 //! - Dropping the stream early WITHOUT calling `close()` leaves the cursor
 //!   open server-side until the idle-timeout reaper reclaims it (FG-5b
 //!   default: 60s) — the SAME backstop-for-abandoned-resources philosophy
 //!   FG-5b's own design already documents, not an afterthought here either.
 
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
@@ -45,35 +48,22 @@ use shamir_query_types::read::{QueryRecord, QueryResult, ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
 use crate::builder::cursor::{cancel_cursor, create_cursor_with_version, fetch_next};
-use crate::error::ClientError;
 use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
-use crate::Client;
+use crate::{Client, ClientError};
 
 /// Evolving state driving the `unfold`-based inner stream.
 ///
-/// `Init` issues `CreateCursor` on the first poll (deferring the network
-/// call until the stream is actually polled, rather than at
-/// `Client::stream_cursor` call time). `Buffered` holds the current page's
-/// not-yet-yielded records plus whether another `FetchNext` should be
-/// attempted once the buffer drains. `Exhausted` is the terminal state —
-/// once reached, `unfold` returns `None` forever after (no further network
-/// calls, no panics on re-poll).
+/// `Buffered` holds the current page's not-yet-yielded records plus whether
+/// another `FetchNext` should be attempted once the buffer drains.
+/// `Exhausted` is the terminal state — once reached, `unfold` returns `None`
+/// forever after (no further network calls, no panics on re-poll).
+///
+/// The opening `CreateCursor` is NOT part of this state machine: it lives in
+/// its own future on [`CursorStream`] so that a consumer abandoning a poll
+/// mid-opening (the future is dropped, and with `stream::unfold` the state
+/// inside it would be lost too) cannot orphan an in-flight create — `close()`
+/// can still await that very future and cancel what the server created.
 enum State<'a> {
-    Init {
-        client: &'a Client,
-        db: String,
-        // Boxed: `ReadQuery` is large (`clippy::large_enum_variant` fires
-        // otherwise) — this variant is only ever alive for the single
-        // `CreateCursor` round-trip, so the extra indirection is a
-        // negligible, one-time cost.
-        query: Box<ReadQuery>,
-        page_size: u32,
-        // §B.6 scope fence (repo name + server-issued dictionary
-        // incarnation). The CLIENT does not yet learn the incarnation from
-        // the dictionary-dump reply (record 21 member 1) — OWNER DECISION
-        // pending — so callers must supply the scope table explicitly.
-        scopes: Vec<ScopeTable>,
-    },
     Buffered {
         client: &'a Client,
         db: String,
@@ -124,6 +114,83 @@ fn asked_size(resized: &AtomicU32, page_size: u32) -> u32 {
     }
 }
 
+/// The opening half of the stream: send `CreateCursor`, name the first page,
+/// and hand back the buffered state it produced.
+///
+/// `Err` means the opening failed and the stream must yield that error once
+/// and end; the server cursor (when one was created before the failure, e.g.
+/// a page-naming failure) has already been canceled best-effort.
+async fn open_and_name<'a>(
+    client: &'a Client,
+    db: String,
+    query: Box<ReadQuery>,
+    page_size: u32,
+    scopes: Vec<ScopeTable>,
+    cursor_cell: Arc<OnceLock<CursorId>>,
+    resized: Arc<AtomicU32>,
+) -> Result<State<'a>, ClientError> {
+    // The caller supplies the §B.6 scope fence (the client has no
+    // independent incarnation source — owner decision pending); the builder
+    // derives the wire scopes from the fence's first (repo, incarnation)
+    // pair.
+    let Some(fence) = scopes.first() else {
+        return Err(ClientError::Protocol(
+            "scope fence must name at least one repo".to_owned(),
+        ));
+    };
+    let Ok(incarnation) = <[u8; 16]>::try_from(fence.incarnation.as_slice()) else {
+        return Err(ClientError::Protocol(
+            "scope fence incarnation must be 16 bytes".to_owned(),
+        ));
+    };
+    let plan = SlotPlan::read(&query, &[])?;
+    let naming = Arc::new(ReadNaming {
+        plan,
+        absent: Absent::default(),
+        pinned: vec![(fence.repo.clone(), incarnation)],
+    });
+    let repo = fence.repo.clone();
+    let asked = asked_size(&resized, page_size);
+    // The negotiated major rides on the request, never a constant.
+    let req = create_cursor_with_version(
+        u32::from(client.server_query_version()),
+        db.as_str(),
+        *query,
+        asked,
+        &repo,
+        incarnation,
+    );
+    match client.roundtrip(&req).await {
+        Ok(DbResponse::CursorPage {
+            cursor_id,
+            page,
+            has_more,
+        }) => {
+            let _ = cursor_cell.set(cursor_id);
+            let page = match client.name_page(&db, &naming, &page).await {
+                Ok(page) => page,
+                Err(e) => {
+                    best_effort_cancel(client, cursor_id).await;
+                    return Err(e);
+                }
+            };
+            Ok(State::Buffered {
+                client,
+                db,
+                naming,
+                cursor_id,
+                page_size,
+                remaining: page.records.into_iter(),
+                has_more,
+            })
+        }
+        Ok(other) => Err(ClientError::Protocol(format!(
+            "expected CursorPage, got {other:?}"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
 /// One step of the `unfold` state machine: `Some((item, next_state))` to
 /// yield `item` and continue, or `None` to end the stream.
 ///
@@ -138,155 +205,69 @@ fn asked_size(resized: &AtomicU32, page_size: u32) -> u32 {
 /// the stream ends cleanly afterward instead of retrying or panicking.
 async fn step<'a>(
     mut state: State<'a>,
-    cursor_cell: &OnceLock<CursorId>,
     resized: &AtomicU32,
 ) -> Option<(Result<QueryRecord, ClientError>, State<'a>)> {
     loop {
-        state = match state {
-            State::Init {
-                client,
-                db,
-                query,
-                page_size,
-                scopes,
-            } => {
-                // The caller supplies the §B.6 scope fence (the client has no
-                // independent incarnation source — owner decision pending);
-                // the builder derives the wire scopes from the fence's
-                // first (repo, incarnation) pair.
-                let Some(fence) = scopes.first() else {
-                    return Some((
-                        Err(ClientError::Protocol(
-                            "scope fence must name at least one repo".to_owned(),
-                        )),
-                        State::Exhausted,
-                    ));
-                };
-                let Ok(incarnation) = <[u8; 16]>::try_from(fence.incarnation.as_slice()) else {
-                    return Some((
-                        Err(ClientError::Protocol(
-                            "scope fence incarnation must be 16 bytes".to_owned(),
-                        )),
-                        State::Exhausted,
-                    ));
-                };
-                let plan = match SlotPlan::read(&query, &[]) {
-                    Ok(plan) => plan,
-                    Err(e) => return Some((Err(e), State::Exhausted)),
-                };
-                let naming = Arc::new(ReadNaming {
-                    plan,
-                    absent: Absent::default(),
-                    pinned: vec![(fence.repo.clone(), incarnation)],
-                });
-                let repo = fence.repo.clone();
-                let asked = asked_size(resized, page_size);
-                // The negotiated major rides on the request, never a constant.
-                let req = create_cursor_with_version(
-                    u32::from(client.server_query_version()),
-                    db.as_str(),
-                    *query,
-                    asked,
-                    &repo,
-                    incarnation,
-                );
-                match client.roundtrip(&req).await {
-                    Ok(DbResponse::CursorPage {
-                        cursor_id,
-                        page,
-                        has_more,
-                    }) => {
-                        let _ = cursor_cell.set(cursor_id);
-                        let page = match client.name_page(&db, &naming, &page).await {
-                            Ok(page) => page,
-                            Err(e) => {
-                                best_effort_cancel(client, cursor_id).await;
-                                return Some((Err(e), State::Exhausted));
-                            }
-                        };
-                        State::Buffered {
-                            client,
-                            db,
-                            naming,
-                            cursor_id,
-                            page_size,
-                            remaining: page.records.into_iter(),
-                            has_more,
-                        }
-                    }
-                    Ok(other) => {
-                        return Some((
-                            Err(ClientError::Protocol(format!(
-                                "expected CursorPage, got {other:?}"
-                            ))),
-                            State::Exhausted,
-                        ))
-                    }
-                    Err(e) => return Some((Err(e), State::Exhausted)),
-                }
-            }
-            State::Buffered {
+        let State::Buffered {
+            client,
+            db,
+            naming,
+            cursor_id,
+            page_size,
+            mut remaining,
+            has_more,
+        } = state
+        else {
+            return None;
+        };
+        if let Some(rec) = remaining.next() {
+            state = State::Buffered {
                 client,
                 db,
                 naming,
                 cursor_id,
                 page_size,
-                mut remaining,
+                remaining,
                 has_more,
-            } => {
-                if let Some(rec) = remaining.next() {
-                    return Some((
-                        Ok(rec),
-                        State::Buffered {
-                            client,
-                            db,
-                            naming,
-                            cursor_id,
-                            page_size,
-                            remaining,
-                            has_more,
-                        },
-                    ));
-                }
-                if !has_more {
-                    return None;
-                }
-                let req = fetch_next(cursor_id, Some(asked_size(resized, page_size)));
-                match client.roundtrip(&req).await {
-                    Ok(DbResponse::CursorPage { page, has_more, .. }) => {
-                        let page = match client.name_page(&db, &naming, &page).await {
-                            Ok(page) => page,
-                            Err(e) => {
-                                best_effort_cancel(client, cursor_id).await;
-                                return Some((Err(e), State::Exhausted));
-                            }
-                        };
-                        State::Buffered {
-                            client,
-                            db,
-                            naming,
-                            cursor_id,
-                            page_size,
-                            remaining: page.records.into_iter(),
-                            has_more,
-                        }
-                    }
-                    Ok(other) => {
-                        best_effort_cancel(client, cursor_id).await;
-                        return Some((
-                            Err(ClientError::Protocol(format!(
-                                "expected CursorPage, got {other:?}"
-                            ))),
-                            State::Exhausted,
-                        ));
-                    }
+            };
+            return Some((Ok(rec), state));
+        }
+        if !has_more {
+            return None;
+        }
+        let req = fetch_next(cursor_id, Some(asked_size(resized, page_size)));
+        state = match client.roundtrip(&req).await {
+            Ok(DbResponse::CursorPage { page, has_more, .. }) => {
+                let page = match client.name_page(&db, &naming, &page).await {
+                    Ok(page) => page,
                     Err(e) => {
                         best_effort_cancel(client, cursor_id).await;
                         return Some((Err(e), State::Exhausted));
                     }
+                };
+                State::Buffered {
+                    client,
+                    db,
+                    naming,
+                    cursor_id,
+                    page_size,
+                    remaining: page.records.into_iter(),
+                    has_more,
                 }
             }
-            State::Exhausted => return None,
+            Ok(other) => {
+                best_effort_cancel(client, cursor_id).await;
+                return Some((
+                    Err(ClientError::Protocol(format!(
+                        "expected CursorPage, got {other:?}"
+                    ))),
+                    State::Exhausted,
+                ));
+            }
+            Err(e) => {
+                best_effort_cancel(client, cursor_id).await;
+                return Some((Err(e), State::Exhausted));
+            }
         };
     }
 }
@@ -304,16 +285,40 @@ async fn step<'a>(
 /// `impl Stream<Item=...>` returned from a function is otherwise opaque
 /// with no room for extra methods. Boxing one stream per cursor is a
 /// negligible cost.
+/// The in-flight `CreateCursor` half, boxed so it can live on the struct.
+type Opening<'a> = Pin<Box<dyn Future<Output = Result<State<'a>, ClientError>> + 'a>>;
+
 pub struct CursorStream<'a> {
     client: &'a Client,
     /// Set the moment `CreateCursor` succeeds, even for an empty page.
-    /// `close()` needs the id, but `unfold`'s own state lives inside the
-    /// opaque combinator, so it is mirrored out here via a shared cell.
-    /// `None` until the first page has been fetched (a `close()` before
-    /// any poll is then a no-op — nothing to cancel).
+    /// `close()` needs the id, but the in-flight opening lives in its own
+    /// future (see `opening`), so it is mirrored out here via a shared cell.
+    /// `None` until the first page has been fetched (a `close()` before any
+    /// poll is then a no-op — nothing to cancel).
     cursor_id: Arc<OnceLock<CursorId>>,
+    /// Set on the first poll — i.e. the `CreateCursor` has been STARTED
+    /// (though it may still be in flight). `close()` uses this to
+    /// distinguish "never opened anything" (a true no-op) from "opening is
+    /// under way" (it must await the reply before it can cancel what the
+    /// server created).
+    started: AtomicBool,
     /// The page size set after opening; `0` while there is none.
     resized: Arc<AtomicU32>,
+    /// The `CreateCursor` half, held OUTSIDE the inner stream so it
+    /// survives a consumer dropping its poll future mid-opening. `None`
+    /// once the opening has completed (successfully or not). The future
+    /// itself does no work until first polled, so creation stays as lazy
+    /// as it ever was.
+    opening: Option<Opening<'a>>,
+    /// Set when the opening FAILED and that failure was already surfaced to
+    /// the consumer through `poll_next` — the original error cannot be kept
+    /// (it was moved into the yielded item), so a TYPED reconstruction of it
+    /// is persisted instead (`RequestTimeout(duration, outcome)` or
+    /// `ConnectionClosed(cause, outcome)`; errors that say plainly what
+    /// happened map to `None`). `close()` must re-report it: returning
+    /// `Ok(())` would confirm a release that never happened, while the
+    /// server may still hold a cursor this client never canceled.
+    failed_opening: Option<ClientError>,
     inner: Pin<Box<dyn Stream<Item = Result<QueryRecord, ClientError>> + 'a>>,
 }
 
@@ -325,15 +330,28 @@ impl<'a> CursorStream<'a> {
         page_size: u32,
         scopes: Vec<ScopeTable>,
     ) -> Self {
-        let initial = State::Init {
+        let cursor_id = Arc::new(OnceLock::new());
+        let started = AtomicBool::new(false);
+        let resized = Arc::new(AtomicU32::new(0));
+        let opening = Box::pin(open_and_name(
             client,
-            db: db.to_string(),
-            query: Box::new(query),
+            db.to_string(),
+            Box::new(query),
             page_size,
             scopes,
-        };
+            cursor_id.clone(),
+            resized.clone(),
+        ));
 
-        Self::from_state(client, Arc::new(OnceLock::new()), initial)
+        Self {
+            client,
+            cursor_id,
+            started,
+            resized,
+            opening: Some(opening),
+            failed_opening: None,
+            inner: Box::pin(stream::empty()),
+        }
     }
 
     /// A stream over an already opened cursor, naming its first page.
@@ -374,21 +392,37 @@ impl<'a> CursorStream<'a> {
         cursor_id: Arc<OnceLock<CursorId>>,
         initial: State<'a>,
     ) -> Self {
-        let cursor_id_for_stream = cursor_id.clone();
+        let started = AtomicBool::new(true);
         let resized = Arc::new(AtomicU32::new(0));
         let resized_for_stream = resized.clone();
         let inner = stream::unfold(initial, move |state| {
-            let cursor_id_cell = cursor_id_for_stream.clone();
             let resized = resized_for_stream.clone();
-            async move { step(state, &cursor_id_cell, &resized).await }
+            async move { step(state, &resized).await }
         });
 
         Self {
             client,
             cursor_id,
+            started,
             resized,
+            opening: None,
+            failed_opening: None,
             inner: Box::pin(inner),
         }
+    }
+
+    /// Drive the opening future to completion, if it has started.
+    ///
+    /// On success the cursor id cell is filled and the buffered first page
+    /// is dropped (the caller wants closure, not rows); on failure the
+    /// opening's error is propagated — it either means nothing was created
+    /// or (a naming failure) the cursor was already canceled best-effort,
+    /// so there is no id left to cancel.
+    async fn finish_opening(&mut self) -> Result<(), ClientError> {
+        let Some(opening) = self.opening.take() else {
+            return Ok(());
+        };
+        opening.await.map(|_| ())
     }
 
     /// Records per page for every fetch from now on; a page already buffered
@@ -403,8 +437,7 @@ impl<'a> CursorStream<'a> {
     /// `CreateCursor` round-trip has not completed yet — e.g. the stream
     /// has never been polled, or the very first poll is still in flight).
     /// Exposed primarily for tests that need to drive a raw follow-up
-    /// request against the same id (see
-    /// `crates/devtools/shamir-e2e/tests/internals/cursor_stream_tests.rs`); ordinary callers don't need it —
+    /// request against the same id; ordinary callers don't need it —
     /// `close()` already knows it internally.
     pub fn cursor_id(&self) -> Option<CursorId> {
         self.cursor_id.get().copied()
@@ -415,8 +448,31 @@ impl<'a> CursorStream<'a> {
     /// Sends `CancelCursor` deterministically — the intentional-release
     /// counterpart to letting an abandoned stream idle-timeout server-side
     /// (see the module doc comment). A no-op (`Ok(())`, no network call) if
-    /// no page has been fetched yet (the cursor was never created).
+    /// the stream was never polled (the cursor was never created).
+    ///
+    /// If the opening `CreateCursor` is still in flight, `close()` first
+    /// drives it to its reply — a missing local cursor id does not prove
+    /// the server has not registered a cursor: the server registers it
+    /// BEFORE the reply leaves, and a dropped in-flight poller only tears
+    /// down the local registration, leaving the server cursor pinned to
+    /// the idle-timeout reaper. Once the id is known the cursor is canceled
+    /// and the cancel reply is propagated; if the create itself failed, that
+    /// error is propagated instead (nothing was left to cancel).
+    ///
+    /// If the opening already failed AND that failure was yielded to the
+    /// consumer (e.g. the opening `CreateCursor` timed out), the outcome is
+    /// unknown — the server may have registered a cursor nobody will ever
+    /// cancel — so `close()` re-reports an error carrying that unknown
+    /// outcome instead of returning `Ok(())`.
     pub async fn close(mut self) -> Result<(), ClientError> {
+        if self.started.load(Ordering::Relaxed) {
+            self.finish_opening().await?;
+        }
+
+        if let Some(reported) = self.failed_opening.take() {
+            return Err(reported);
+        }
+
         let Some(cursor_id) = self.cursor_id() else {
             return Ok(());
         };
@@ -439,6 +495,37 @@ impl<'a> Stream for CursorStream<'a> {
     type Item = Result<QueryRecord, ClientError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(mut opening) = self.opening.take() {
+            self.started.store(true, Ordering::Relaxed);
+            match opening.as_mut().poll(cx) {
+                Poll::Pending => {
+                    self.opening = Some(opening);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(state)) => {
+                    let resized = self.resized.clone();
+                    self.inner = Box::pin(stream::unfold(state, move |state| {
+                        let resized = resized.clone();
+                        async move { step(state, &resized).await }
+                    }));
+                }
+                Poll::Ready(Err(e)) => {
+                    // The error moves into the yielded item, so a typed
+                    // reconstruction of it is kept for a later `close()`
+                    // (see the field doc on `failed_opening`).
+                    self.failed_opening = match &e {
+                        ClientError::RequestTimeout(duration, outcome) => {
+                            Some(ClientError::RequestTimeout(*duration, *outcome))
+                        }
+                        ClientError::ConnectionClosed(cause, outcome) => {
+                            Some(ClientError::ConnectionClosed(cause.clone(), *outcome))
+                        }
+                        _ => None,
+                    };
+                    return Poll::Ready(Some(Err(e)));
+                }
+            }
+        }
         self.inner.as_mut().poll_next(cx)
     }
 }

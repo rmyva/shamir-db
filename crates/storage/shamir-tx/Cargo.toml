@@ -23,7 +23,7 @@ shamir-types = { path = "../../foundation/shamir-types" }
 shamir-storage = { path = "../shamir-storage", default-features = false }
 shamir-wal = { path = "../shamir-wal" }
 thiserror = "2.0"
-tokio = { version = "1.49.0", features = ["rt", "sync"] }
+tokio = { version = "1.49.0", features = ["rt", "sync", "time", "macros"] }
 
 [features]
 # Loom models of this crate: `build.rs` turns it into `cfg(loom)` here only.

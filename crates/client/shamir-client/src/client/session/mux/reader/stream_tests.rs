@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_transport_tcp::framing::write_frame;
 
-use crate::client::subscription::PushSender;
+use crate::client::subscription::{PushSender, SubEnd};
 use crate::client::{reader_task, Lifecycle, LifecycleHooks, ShutdownGuard};
 use crate::error::{ClientError, CloseCause};
 
@@ -47,7 +47,7 @@ fn register_pending(
 type SubRoute = (
     PushSender,
     mpsc::Receiver<PushEnvelope>,
-    oneshot::Receiver<CloseCause>,
+    oneshot::Receiver<SubEnd>,
 );
 
 fn register_sub(state: &Lifecycle, sub: u64) -> SubRoute {
@@ -139,7 +139,10 @@ async fn equal_seq_gap_then_closed_both_delivered() {
     let state = make_state();
     let (mut writer, reader) = tokio::io::duplex(4096);
     let task = spawn_reader(reader, &state);
-    let (_tx, mut rx, _t) = register_sub(&state, 1);
+    let (tx, mut rx, _t) = register_sub(&state, 1);
+    // Mirror the real client: only the registry holds a live sender (the
+    // handle owns a Weak), so the drain can end the channel.
+    drop(tx);
 
     write_raw(&mut writer, frames::GAP_SUB1_SEQ7_AT9).await;
     write_raw(&mut writer, frames::CLOSED_SUB1_SEQ7).await;
@@ -157,6 +160,8 @@ async fn equal_seq_gap_then_closed_both_delivered() {
     assert_eq!(gap.gap_at, Some(9));
     assert_eq!(closed.push, PushKind::Closed);
     assert_eq!(closed.seq, 7);
+    // The route was retired behind the frame: the stream ends.
+    assert_eq!(rx.recv().await, None);
     task.await.expect("reader_task panicked");
 }
 
@@ -182,7 +187,7 @@ async fn terminal_without_closed_drains_with_cause() {
         // termination cause is published.
         assert!(rx.recv().await.is_none());
         let cause = term.await.expect("termination cause");
-        assert!(matches!(cause, CloseCause::PeerEof));
+        assert_eq!(cause, SubEnd::Connection(CloseCause::PeerEof));
     })
     .await
     .expect("no hang");
@@ -340,6 +345,6 @@ async fn a_close_the_caller_began_is_not_reported_as_a_loss() {
         .await
         .expect("no hang")
         .expect("termination cause");
-    assert!(matches!(cause, CloseCause::LocalClose), "{cause:?}");
+    assert_eq!(cause, SubEnd::Connection(CloseCause::LocalClose));
     task.await.expect("reader_task panicked");
 }

@@ -317,9 +317,9 @@ runs are needed, a looping CI job — these surface under nextest's
 parallelism, often not in isolation), find the root
 (lock-order cycle, bounded-channel backpressure with no drain, a `Barrier`
 a task never reaches, a guard held across `.await`, runtime starvation),
-and FIX it. NEVER raise the timeout to paper over it. The wrapper also reaps
-stray test binaries on start so one hang can't wedge the next run's link
-(Windows LNK1104 cascade).
+and FIX it. NEVER raise the timeout to paper over it. The wrapper kills no
+processes: the protection is the per-test timeout, and a crash-test parent kills
+its own child.
 
 **Every flaky test carries failure-only diagnostics (MANDATORY).** A test
 that has failed in CI without a code change is registered in

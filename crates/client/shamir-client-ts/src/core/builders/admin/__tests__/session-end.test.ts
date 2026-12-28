@@ -108,7 +108,10 @@ describe('ShamirClient.close', () => {
 
 describe('ShamirClient keepalive', () => {
   it('pings while quiet and can be switched off', async () => {
-    vi.useFakeTimers();
+    // The schedule reads the monotonic clock: it has to be faked as well.
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'],
+    });
     const f = await fixture(0, 'ipc');
     try {
       f.client.setKeepalive(1000);

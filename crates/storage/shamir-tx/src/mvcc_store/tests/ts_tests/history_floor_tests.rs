@@ -576,14 +576,14 @@ async fn an_aborted_purge_caller_leaves_the_lock_with_the_metadata_task() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     assert!(
-        mvcc.history_floor_lock.try_lock().is_err(),
+        mvcc.inner.history_floor_lock.try_lock().is_err(),
         "the owning metadata task still holds the lock"
     );
     backing.release();
 
     // Once the metadata task finishes, a fresh caller gets the lock and
     // the marker is durable on the bare backing — no flush, no dirty set.
-    drop(mvcc.history_floor_lock.lock().await);
+    drop(mvcc.inner.history_floor_lock.lock().await);
     assert_eq!(mvcc.purge_through().await.unwrap(), 5, "cache published");
     mvcc.record_purge_through(9).await.unwrap();
     mvcc.record_purge_through(4).await.unwrap();
@@ -619,15 +619,16 @@ async fn an_aborted_vacuum_caller_still_publishes_the_floor_ceiling() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
     assert!(
-        mvcc.history_floor_lock.try_lock().is_err(),
+        mvcc.inner.history_floor_lock.try_lock().is_err(),
         "the owning metadata task still holds the lock"
     );
     backing.release();
 
     // Wait for the task through the lock itself, then check the ceiling.
-    drop(mvcc.history_floor_lock.lock().await);
+    drop(mvcc.inner.history_floor_lock.lock().await);
     assert_eq!(
-        mvcc.history_floor_ceiling
+        mvcc.inner
+            .history_floor_ceiling
             .load(std::sync::atomic::Ordering::Acquire),
         2,
         "the first vacuum's exact floor was published"
@@ -636,14 +637,15 @@ async fn an_aborted_vacuum_caller_still_publishes_the_floor_ceiling() {
     mvcc.set_retention(keep(Some(1), None)).unwrap();
     mvcc.vacuum_key(b"k", 4).await.unwrap();
     assert_eq!(
-        mvcc.history_floor_ceiling
+        mvcc.inner
+            .history_floor_ceiling
             .load(std::sync::atomic::Ordering::Acquire),
         3
     );
     drop(mvcc);
     let reopened = store_over(Arc::clone(&backing) as Arc<dyn Store>, 0).1;
     let floor_key: RecordKey = Bytes::from_static(&[0x00, b'F']).into();
-    let floor = reopened.history.get(floor_key).await.unwrap();
+    let floor = reopened.inner.history.get(floor_key).await.unwrap();
     assert_eq!(u64::from_le_bytes(floor.as_ref().try_into().unwrap()), 3);
     assert!(matches!(
         reopened.pin_as_of(2).await,
@@ -671,7 +673,7 @@ async fn cancelled_sweep_cannot_resurrect_a_deleted_row() {
         .await
         .unwrap();
     assert!(
-        mvcc.overlay.get(b"k", v1).is_some(),
+        mvcc.inner.overlay.get(b"k", v1).is_some(),
         "v1 sits in the overlay"
     );
     assert_eq!(mvcc.ts_index_len(), 2);
@@ -687,11 +689,11 @@ async fn cancelled_sweep_cannot_resurrect_a_deleted_row() {
     backing.release();
     // The owned task's barrier: once we can take the metadata lock, its
     // `transact` and cleanup have settled.
-    drop(mvcc.history_floor_lock.lock().await);
+    drop(mvcc.inner.history_floor_lock.lock().await);
 
     // v1 is reclaimed everywhere, without any reopen in between.
     assert!(
-        mvcc.overlay.get(b"k", v1).is_none(),
+        mvcc.inner.overlay.get(b"k", v1).is_none(),
         "the overlay copy went with the removal, in the owned task"
     );
     let history = mvcc.history_of(b"k").await.unwrap();

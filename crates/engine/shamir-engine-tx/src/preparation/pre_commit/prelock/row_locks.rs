@@ -44,7 +44,12 @@ pub(super) async fn lock_staged_rows(
             continue;
         }
         let rows = tx.write_set[&token].keys().map(|key| key.as_slice());
-        for lock in table.row_commit_locks().of_rows(rows) {
+        // Borrowed stripes: the caller clones a stripe only when it takes the
+        // lock, once for the immediate `try_lock_owned` and once more only
+        // when it must wait (`try_lock_owned` consumes the owner even on
+        // failure). Order, `WaitState::Lock` registration and cancellation
+        // priority are unchanged.
+        for lock in table.row_commit_locks().of_rows_borrowed(rows) {
             let guard = match lock.clone().try_lock_owned() {
                 Ok(guard) => guard,
                 Err(_) => match cancel {
@@ -53,10 +58,10 @@ pub(super) async fn lock_staged_rows(
                         tokio::select! {
                             biased;
                             _ = cancel.wait_cancelled() => return Err(TxError::Cancelled),
-                            guard = lock.lock_owned() => guard,
+                            guard = lock.clone().lock_owned() => guard,
                         }
                     }
-                    None => lock.lock_owned().await,
+                    None => lock.clone().lock_owned().await,
                 },
             };
             guards.push(guard);

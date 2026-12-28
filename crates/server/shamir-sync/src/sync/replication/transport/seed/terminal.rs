@@ -140,7 +140,9 @@ pub(crate) async fn note_stopped_target(
         "{}{error}; it is started again",
         stopped_note_prefix(target)
     );
-    let _notes = STATUS_NOTES.lock().await;
+    // No shared lock here: the read-modify-write atomicity of `status_message`
+    // lives inside `ShamirDb`, under each instance's own replication control
+    // lock — independent instances never serialize on this path.
     if let Err(mark_error) = home
         .set_subscription_status_message(name, &message, generation)
         .await
@@ -149,10 +151,6 @@ pub(crate) async fn note_stopped_target(
     }
 }
 
-/// Makes "read the note, then replace it" atomic among the writers of
-/// `status_message` here. Taken before the replication control lock.
-static STATUS_NOTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 const STOPPED_NOTE: &str = "follower of ";
 
 /// Starts the note of a leader key that does not match.
@@ -160,19 +158,6 @@ pub(crate) const KEY_NOTE: &str = "leader key mismatch: ";
 
 fn stopped_note_prefix(target: &str) -> String {
     format!("{STOPPED_NOTE}{target} stopped: ")
-}
-
-/// The `status_message` of subscription `name`, empty when it has none.
-async fn current_note(home: &ShamirDb, name: &str) -> DbResult<String> {
-    let table = home.system_store().subscriptions_table().await?;
-    let records = read_all(&table, "subscriptions").await?;
-    Ok(records
-        .iter()
-        .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(name))
-        .and_then(|r| r.get("status_message"))
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_owned())
 }
 
 /// Round-6 item 2 currency check: read the CURRENT `system/subscriptions`
@@ -364,15 +349,13 @@ async fn persist_live_status(
     } else {
         None
     };
-    let _notes = STATUS_NOTES.lock().await;
-    Some(match current_note(db, name).await {
-        Ok(old) if replaces(&old) => {
-            db.set_subscription_status_message(name, message, generation)
-                .await
-        }
-        Ok(_) => Ok(()),
-        Err(error) => Err(error),
-    })
+    // The "read the note, then replace it" check runs INSIDE `ShamirDb`,
+    // under the instance's own replication control lock — no lock shared
+    // across independent instances, no full-catalogue pre-read.
+    Some(
+        db.set_subscription_status_message_if(name, message, generation, replaces)
+            .await,
+    )
 }
 
 /// PR6b-3 stall visibility: once [`STALL_VISIBILITY_THRESHOLD`] consecutive

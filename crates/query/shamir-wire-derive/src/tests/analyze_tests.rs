@@ -116,11 +116,36 @@ fn rejects_direct_self_recursive_newtype_payloads() {
         r#"enum Loop { Direct(Self) }"#,
         r#"enum Loop { Boxed(Box<Self>) }"#,
         r#"enum Loop { Optional(Option<Self>) }"#,
+        r#"enum Loop { Same(self::Loop) }"#,
     ] {
         let error = check(source).unwrap_err().to_string();
         assert!(error.contains("Loop"), "{error}");
         assert!(error.contains("newtype payload"), "{error}");
     }
+}
+
+/// A same-named type from another module is not this enum; `self::Event` is.
+#[test]
+fn accepts_qualified_same_named_newtype_payloads() {
+    check(r#"enum Event { Imported(other::Event), Stop }"#).unwrap();
+    check(r#"enum Event { Boxed(Box<other::Event>) }"#).unwrap();
+    check(r#"enum Event { Optional(Option<other::Event>) }"#).unwrap();
+}
+
+/// The refusal is spanned on the offending field type, not on the enum name (#2740).
+#[test]
+fn recursion_error_is_spanned_on_the_payload_type() {
+    let source = r#"enum Loop { Boxed(Box<Loop>) }"#;
+    let error = check(source).unwrap_err();
+    assert!(error.to_string().contains("newtype payload"), "{error}");
+    // The old diagnostic pointed at the enum name (column 5); the payload type starts at
+    // the `Box` token. proc-macro2 span-locations tracks parse_str sources.
+    let start = error.span().start();
+    assert_eq!(
+        (start.line, start.column),
+        (1, source.find("Box<Loop>").unwrap()),
+        "error must be spanned on the payload type"
+    );
 }
 
 #[test]

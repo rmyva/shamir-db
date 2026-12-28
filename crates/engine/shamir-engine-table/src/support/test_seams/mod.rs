@@ -10,3 +10,4 @@ pub mod statement_pause;
 pub mod test_support;
 #[doc(hidden)]
 pub mod tx_scan_overlay;
+pub mod write_barrier_hooks;

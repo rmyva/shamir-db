@@ -46,7 +46,8 @@ async fn self_referential_set_null_nulls_direct_subordinates() {
         "id",
         FkAction::SetNull,
         true, // manager_id is nullable
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -172,7 +173,8 @@ async fn transactional_insert_child_then_delete_parent_cascades_no_orphan() {
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -282,7 +284,8 @@ async fn transactional_update_then_delete_parent_cascade_uses_updated_reference(
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -411,7 +414,8 @@ async fn transactional_insert_child_with_index_then_delete_parent_restrict_sees_
         "id",
         FkAction::Restrict,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -669,7 +673,8 @@ async fn cascade_with_index_fast_path_falls_back_to_scan_for_staged_child_writes
         "id",
         FkAction::Cascade,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,
@@ -782,7 +787,8 @@ async fn set_null_with_index_fast_path_nulls_same_children() {
         "id",
         FkAction::SetNull,
         true,
-    );
+    )
+    .await;
 
     let resolver = FkTestResolver {
         db,

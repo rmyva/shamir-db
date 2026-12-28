@@ -1,3 +1,4 @@
+use shamir_client::subscription::{decode_subscription_data, SubscriptionData, SubscriptionDataOp};
 use shamir_connect::common::envelope::{ResponseEnvelope, ROLE_PUSH};
 use shamir_query_types::subscription_wire::{decode_push, encode_push, PushKind, SubscriptionPush};
 
@@ -121,16 +122,12 @@ pub(super) fn assert_event_frame(
     assert_eq!(push.seq, seq);
     assert_eq!(payload, numeric_push_frame(push));
     let data = push.data.as_deref().expect("event carries data");
-    let decoded = shamir_query_types::subscription_wire::decode_subscription_data(data)
-        .expect("typed event data");
-    let shamir_query_types::subscription_wire::SubscriptionData::Records(record) = decoded else {
+    let decoded = decode_subscription_data(data).expect("typed event data");
+    let SubscriptionData::Records(record) = decoded else {
         panic!("expected record event");
     };
     assert_eq!(record.table, "items");
-    assert_eq!(
-        record.op,
-        shamir_query_types::subscription_wire::SubscriptionDataOp::Put
-    );
+    assert_eq!(record.op, SubscriptionDataOp::Put);
     assert_eq!(record.commit_version, version);
     // DVal document maps are keyed by canonical FieldId (numeric field-ID
     // wire §B); the marker id comes from the repo's local dictionary.

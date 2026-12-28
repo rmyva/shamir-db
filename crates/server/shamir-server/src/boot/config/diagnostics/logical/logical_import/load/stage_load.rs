@@ -1,8 +1,8 @@
 //! Definitions before records: format-stamp the stage like a fresh boot,
 //! open the engine inside the stage, mint disabled identities, create the
 //! database/repositories/tables with their exported settings, then stream
-//! the records — parallel by repository (one loader worker per repository
-//! over bounded chunk channels, `load/parallel.rs`) or, when a test commit
+//! the records — through a fixed pool of loader workers over bounded chunk
+//! channels (`load/parallel.rs`) or, when a test commit
 //! boundary is armed, through the original fully serial path, which keeps
 //! the boundary's deterministic positions. The per-record machinery lives
 //! in `load/record.rs` and is shared by both paths.
@@ -24,7 +24,7 @@ use shamir_sync::replication_seed::{
 use tokio_util::sync::CancellationToken;
 
 use super::super::super::buffer_settings;
-use super::super::driver::phase;
+use super::super::driver::{phase, phase_begin};
 use super::super::error::LogicalImportError;
 use super::super::reader::CancelledRead;
 use super::super::LogicalImportArgs;
@@ -63,7 +63,7 @@ pub(crate) async fn run(
     if cancel.is_cancelled() {
         return Err(LogicalImportError::Cancelled);
     }
-    let init_started = Instant::now();
+    let init_started = phase_begin("init");
     check_data_dir(
         stage,
         StampMode::Writer,
@@ -82,7 +82,7 @@ pub(crate) async fn run(
         &format!("identities={}", pf.identities.len()),
     );
 
-    let definitions_started = Instant::now();
+    let definitions_started = phase_begin("definitions");
     let mut owner_ids = BTreeMap::new();
     let mut user_ids = BTreeMap::new();
     for name in pf.identities.keys() {
@@ -136,7 +136,7 @@ pub(crate) async fn run(
     )
     .await?;
 
-    let persist_started = Instant::now();
+    let persist_started = phase_begin("interner_persist");
     for (repo, interner) in &interners {
         interner
             .persist()
@@ -149,7 +149,7 @@ pub(crate) async fn run(
         &format!("repos={}", interners.len()),
     );
 
-    let reverify_started = Instant::now();
+    let reverify_started = phase_begin("input_reverify");
     verify_input_unchanged(artifact, pf).await?;
     phase("input_reverify", reverify_started, "");
 
@@ -339,7 +339,7 @@ async fn load_records(
     cap_bytes: u64,
     fault: Option<String>,
 ) -> Result<(u64, BTreeMap<String, InternerManager>, u64, u64, u64), LogicalImportError> {
-    let started = Instant::now();
+    let started = phase_begin("record_load");
     let armed = boundary.is_some_and(|boundary| boundary.is_armed());
     let (result, serial_stats) = if armed {
         let mut context = LoadContext::new(boundary, cap_bytes);
@@ -359,9 +359,8 @@ async fn load_records(
             context.stats.tx_commits,
             context.stats.peak_staged_bytes,
             0,
-            0,
         );
-        (result, stats)
+        (result, Some(stats))
     } else {
         let result = parallel::run(home, db_name, artifact, cancel, cap_bytes, fault)
             .await
@@ -374,39 +373,50 @@ async fn load_records(
                     load.peak_unsent_bytes,
                 )
             });
-        (result, (0, 0, 0, 0, 0))
+        // A parallel failure means the worker counters were never collected;
+        // they are reported as unavailable, not as zero work.
+        (result, None)
     };
-    let (outcome, records, commits, peak_bytes, peak_unsent_bytes) = match &result {
-        Ok((records, _, commits, peak, unsent)) => ("ok", *records, *commits, *peak, *unsent),
-        Err(LogicalImportError::Cancelled) => (
-            "cancelled",
-            serial_stats.0,
-            serial_stats.1,
-            serial_stats.2,
-            serial_stats.3,
-        ),
-        Err(_) => (
-            "error",
-            serial_stats.0,
-            serial_stats.1,
-            serial_stats.2,
-            serial_stats.3,
-        ),
+    let (outcome, counters) = match &result {
+        Ok((records, _, commits, peak, unsent)) => {
+            ("ok", Some((*records, *commits, *peak, *unsent)))
+        }
+        Err(LogicalImportError::Cancelled) => ("cancelled", serial_stats),
+        Err(_) => ("error", serial_stats),
     };
     phase(
         "record_load",
         started,
         &format!(
-            "records={} commits={} peak_bytes={} peak_unsent_bytes={} outcome={} mode={}",
-            records,
-            commits,
-            peak_bytes,
-            peak_unsent_bytes,
+            "{} outcome={} mode={}",
+            counter_fields(counters),
             outcome,
             if armed { "serial" } else { "parallel" }
         ),
     );
     result
+}
+
+/// The `record_load` counter fields. `None` means the counters of the failed
+/// parallel attempt were never collected (each worker only saw its own
+/// share), so they are marked unavailable instead of implying zero work. The
+/// serial path owns the single attempt context and always reports its
+/// partial counts.
+fn counter_fields(counters: Option<(u64, u64, u64, u64)>) -> String {
+    match counters {
+        Some((records, commits, peak_bytes, peak_unsent_bytes)) => format!(
+            "records={records} commits={commits} peak_bytes={peak_bytes} \
+             peak_unsent_bytes={peak_unsent_bytes}"
+        ),
+        None => "records=unavailable commits=unavailable peak_bytes=unavailable \
+                 peak_unsent_bytes=unavailable"
+            .to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn counter_fields_for_test(counters: Option<(u64, u64, u64, u64)>) -> String {
+    counter_fields(counters)
 }
 
 /// The original fully serial record-load path, retained for the armed test
@@ -432,7 +442,8 @@ async fn load_records_serial(
         context.timings.read_ms += started.elapsed();
         match result.map_err(|e| record::artifact_err(e, cancel))? {
             Some(PortableItem::Record(record)) => {
-                record::load_record(&db, record, &mut caches, cancel, context).await?;
+                let position = context.stats.records + 1;
+                record::load_record(&db, record, &mut caches, cancel, context, position).await?;
             }
             Some(_) => continue,
             None => break,

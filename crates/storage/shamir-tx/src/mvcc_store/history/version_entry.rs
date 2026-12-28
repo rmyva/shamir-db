@@ -545,7 +545,7 @@ impl MvccStore {
     /// accepts a borrowed `&[u8]` key, avoiding the 16-byte heap copy
     /// that `Bytes::copy_from_slice` would incur on every call.
     pub async fn get_current_bytes(&self, key: &[u8]) -> DbResult<Option<Bytes>> {
-        let floor = self.gate.last_committed();
+        let floor = self.inner.gate.last_committed();
         let cur_v = self.current_version(key);
         let v = if cur_v > 0 {
             cur_v
@@ -558,8 +558,8 @@ impl MvccStore {
             // Receipt-native mode caps history only while allocated versions
             // are ahead of the published floor; legacy mode keeps the
             // unbounded cold seek.
-            let watermark = self.gate.version_allocation_high_water_mark();
-            let bounded = self.gate.receipt_native_visibility_enabled() && watermark > floor;
+            let watermark = self.inner.gate.version_allocation_high_water_mark();
+            let bounded = self.inner.gate.receipt_native_visibility_enabled() && watermark > floor;
             let hist_cap = if bounded { floor } else { u64::MAX };
             let ov_cap = if bounded || floor > 0 {
                 floor
@@ -567,7 +567,11 @@ impl MvccStore {
                 u64::MAX
             };
             let hist_v = self.seek_latest_published(key, hist_cap).await?;
-            let ov_v = self.overlay.newest_visible(key, ov_cap).map(|(ver, _)| ver);
+            let ov_v = self
+                .inner
+                .overlay
+                .newest_visible(key, ov_cap)
+                .map(|(ver, _)| ver);
             // Cold path: `seed_version` takes an owned `RecordKey`. Build it
             // inline from the borrowed slice (alloc-free for the ≤23-byte
             // `RecordId` shape). This only happens on cold-start (cell absent),
@@ -605,10 +609,15 @@ impl MvccStore {
         // P1b: overlay-probe BEFORE the durable log for the exact `(key, v)`.
         // A hit (tombstone → None, value → Some) short-circuits; a miss falls
         // through to history (always so in P1b — overlay is empty).
-        if let Some(val) = self.overlay.get(key, v) {
+        if let Some(val) = self.inner.overlay.get(key, v) {
             return Ok(if val.is_empty() { None } else { Some(val) });
         }
-        match self.history.get(encode_version_key(key, v).into()).await {
+        match self
+            .inner
+            .history
+            .get(encode_version_key(key, v).into())
+            .await
+        {
             Ok(val) if val.is_empty() => Ok(None),
             Ok(val) => Ok(Some(val)),
             // RV-TX-2CB455A7: the cell version is an upper bound — an exact
@@ -677,7 +686,7 @@ impl MvccStore {
         batch: usize,
         at_version: u64,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        let pin = self.gate.pin_scan(|| at_version);
+        let pin = self.inner.gate.pin_scan(|| at_version);
         self.snapshot_stream_impl(batch, pin, false, ChunkBounds::unbounded())
     }
 
@@ -720,7 +729,7 @@ impl MvccStore {
         lo: Option<Bytes>,
         hi: Option<Bytes>,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        let pin = self.gate.pin_scan(|| at_version);
+        let pin = self.inner.gate.pin_scan(|| at_version);
         self.snapshot_stream_impl(batch, pin, false, ChunkBounds::bounded(lo, hi))
     }
 
@@ -735,7 +744,10 @@ impl MvccStore {
         batch: usize,
         include_tombstones: bool,
     ) -> impl futures::Stream<Item = DbResult<Vec<(Bytes, Bytes)>>> + Send {
-        let pin = self.gate.pin_scan(|| self.gate.last_committed());
+        let pin = self
+            .inner
+            .gate
+            .pin_scan(|| self.inner.gate.last_committed());
         self.snapshot_stream_impl(batch, pin, include_tombstones, ChunkBounds::unbounded())
     }
 
@@ -753,7 +765,10 @@ impl MvccStore {
     /// previous `Bytes::copy_from_slice(key)` heap-alloc+copy on every probe
     /// (one per `get_at`, one per `version_of` read-set entry) is gone.
     pub(crate) fn current_version(&self, key: &[u8]) -> u64 {
-        self.cells.read_sync(key, |_, c| c.version).unwrap_or(0)
+        self.inner
+            .cells
+            .read_sync(key, |_, c| c.version)
+            .unwrap_or(0)
     }
 
     /// TEST-ONLY: evict the key's in-memory cell so the next point read
@@ -763,7 +778,7 @@ impl MvccStore {
     /// #589 deadlock note in `prune_version_cache`; no production behavior.
     #[cfg(test)]
     pub(crate) fn evict_current_cell_for_test(&self, key: &[u8]) {
-        self.cells.retain_sync(|k, _| k.as_slice() != key);
+        self.inner.cells.retain_sync(|k, _| k.as_slice() != key);
     }
 
     /// Public accessor: current committed version for `key`, or `0` if
@@ -782,7 +797,7 @@ impl MvccStore {
     /// version equals this value is fresh; `None` means "no in-process
     /// mutation" (the durable posting is consistent).
     pub fn live_version(&self, key: &[u8]) -> Option<u64> {
-        self.cells.read_sync(key, |_, c| c.version)
+        self.inner.cells.read_sync(key, |_, c| c.version)
     }
 
     /// L3: batched current-version read for multiple keys.
@@ -802,7 +817,7 @@ impl MvccStore {
             return Ok(Vec::new());
         }
 
-        let floor = self.gate.last_committed();
+        let floor = self.inner.gate.last_committed();
         let len = keys.len();
 
         // Phase 1: classify each input key. For each slot we store the
@@ -838,14 +853,14 @@ impl MvccStore {
             // case the cap applies even at floor 0.
             if cur_v > floor
                 && (floor > 0
-                    || (self.gate.receipt_native_visibility_enabled()
-                        && self.gate.version_allocation_high_water_mark() > floor))
+                    || (self.inner.gate.receipt_native_visibility_enabled()
+                        && self.inner.gate.version_allocation_high_water_mark() > floor))
             {
                 slots.push(Slot::FloorExceeded);
                 continue;
             }
             // Overlay probe — same precedence as get_current_bytes.
-            if let Some(val) = self.overlay.get(key, cur_v) {
+            if let Some(val) = self.inner.overlay.get(key, cur_v) {
                 let resolved = if val.is_empty() { None } else { Some(val) };
                 slots.push(Slot::Resolved(resolved));
                 continue;
@@ -861,7 +876,7 @@ impl MvccStore {
         let miss_results = if miss_keys.is_empty() {
             Vec::new()
         } else {
-            self.history.get_many(miss_keys).await?
+            self.inner.history.get_many(miss_keys).await?
         };
 
         // Ordered buffering preserves slot and error order. Cold reads re-probe

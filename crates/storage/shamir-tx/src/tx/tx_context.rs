@@ -112,6 +112,9 @@ pub struct ReleasedUniqueCache {
 /// boundary that authorises snapshot delta pruning.
 pub type VectorDeltaAck = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// Origin store binding of a transaction (see [`TxContext::lock_stores`]).
+pub type RepoMvccStores = Arc<scc::HashMap<u64, Arc<crate::mvcc_store::MvccStore>, THasher>>;
+
 /// Per-transaction state bundle.
 ///
 /// Holds all mutable state accumulated during a transaction:
@@ -451,6 +454,14 @@ pub struct TxContext {
     /// straight through with no `Bytes` round-trip.
     pub locked_keys: scc::HashMap<(u64, shamir_storage::types::RecordKey), (), THasher>,
 
+    /// Origin store binding for Level-3 cleanup: the per-table `MvccStore`
+    /// map captured at `begin_tx` (see [`RepoMvccStores`]). The map is
+    /// `Arc`-shared across a repository RENAME, so a failing direct COMMIT
+    /// releases its locks through the ORIGINAL stores even when the old
+    /// name no longer resolves; a re-created repo gets a fresh map and
+    /// fails [`TxContext::bound_to`]. `None` for hand-built txs.
+    lock_stores: Option<RepoMvccStores>,
+
     /// #1108: per-table incremental live/released unique-posting cache — see
     /// [`ReleasedUniqueCache`]'s doc. Populated/refreshed on demand by
     /// `shamir-engine`'s `released_unique_keys_in_tx` (the only reader/
@@ -536,6 +547,7 @@ impl TxContext {
             cancel_handle: None,
             implicit: false,
             locked_keys: scc::HashMap::with_hasher(THasher::default()),
+            lock_stores: None,
             released_unique_cache: TFxMap::default(),
             vector_delta_acks: scc::HashMap::with_hasher(THasher::default()),
             vector_promote_tickets: scc::HashMap::with_hasher(THasher::default()),
@@ -649,6 +661,27 @@ impl TxContext {
                 e.insert_entry(());
             }
         }
+    }
+
+    /// Bind this tx to the originating repository's per-table MVCC map
+    /// (called by `RepoCore::begin_tx`).
+    pub fn set_lock_stores(&mut self, stores: RepoMvccStores) {
+        self.lock_stores = Some(stores);
+    }
+
+    /// True when `mvcc` is the map this tx was opened against.
+    pub fn bound_to(&self, mvcc: &RepoMvccStores) -> bool {
+        self.lock_stores
+            .as_ref()
+            .is_some_and(|bound| Arc::ptr_eq(bound, mvcc))
+    }
+
+    /// The origin store binding captured at `begin_tx` (`None` = no binding).
+    /// The binding's `Arc`s keep the stores alive even after the origin
+    /// repository no longer resolves by its old name, so cleanup through it
+    /// can neither strand the locks nor divert them into a re-created repo.
+    pub fn lock_stores(&self) -> Option<&RepoMvccStores> {
+        self.lock_stores.as_ref()
     }
 
     /// Record a unique-index guard for commit-time re-validation.

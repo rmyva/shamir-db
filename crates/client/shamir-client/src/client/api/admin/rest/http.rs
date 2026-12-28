@@ -33,6 +33,64 @@ pub(super) fn split_authority(authority: &str) -> (&str, u16) {
     }
 }
 
+/// Accumulated reply-head bytes with a split-independent size check.
+///
+/// The limit applies to the head itself (the bytes up to and including the
+/// `\r\n\r\n` delimiter), never to body bytes arriving in the same read,
+/// and the verdict is the same however the stream split the bytes across
+/// reads. Earlier bytes are not rescanned: only the last three could
+/// complete a delimiter seen in a previous push.
+#[derive(Default)]
+pub(super) struct HeadBuf {
+    buf: Vec<u8>,
+    searched: usize,
+}
+
+/// Outcome of one [`HeadBuf::push`].
+pub(super) enum HeadScan {
+    /// No delimiter yet; keep reading.
+    Partial,
+    /// The head is complete: `body` holds bytes of the same read that
+    /// follow the delimiter.
+    Complete { body: Vec<u8> },
+}
+
+/// Offset just past the `\r\n\r\n` delimiter in `buf`, searching only from
+/// `from` (three bytes back can complete an earlier partial delimiter).
+fn head_end(buf: &[u8], from: usize) -> Option<usize> {
+    buf[from..]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| from + at + 4)
+}
+
+impl HeadBuf {
+    /// The complete head bytes (after [`HeadScan::Complete`]).
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// Absorb one read. An error once the head itself reaches
+    /// [`MAX_HEAD_BYTES`] without a delimiter, or exceeds it with one.
+    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<HeadScan, ClientError> {
+        let too_large = || ClientError::Protocol("REST reply head too large".into());
+        self.buf.extend_from_slice(bytes);
+        let from = self.searched.saturating_sub(3);
+        if let Some(end) = head_end(&self.buf, from) {
+            if end > MAX_HEAD_BYTES {
+                return Err(too_large());
+            }
+            let body = self.buf.split_off(end);
+            return Ok(HeadScan::Complete { body });
+        }
+        self.searched = self.buf.len();
+        if self.buf.len() >= MAX_HEAD_BYTES {
+            return Err(too_large());
+        }
+        Ok(HeadScan::Partial)
+    }
+}
+
 /// Send `message` to `authority` and return the status and body of the reply.
 ///
 /// `sent` is set before the first request byte is written: an error after
@@ -52,27 +110,22 @@ pub(super) async fn exchange(
     tls.write_all(message).await?;
     tls.flush().await?;
 
-    let mut received = Vec::new();
+    let mut head = HeadBuf::default();
     let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at + 4;
-        }
-        if received.len() > MAX_HEAD_BYTES {
-            return Err(ClientError::Protocol("REST reply head too large".into()));
-        }
+    let (status, length, mut body) = loop {
         let read = tls.read(&mut chunk).await?;
         if read == 0 {
             return Err(ClientError::Protocol("REST reply cut short".into()));
         }
-        received.extend_from_slice(&chunk[..read]);
+        if let HeadScan::Complete { body } = head.push(&chunk[..read])? {
+            let parsed = parse_head(head.bytes())
+                .ok_or_else(|| ClientError::Protocol("malformed REST reply head".into()))?;
+            break (parsed.0, parsed.1, body);
+        }
     };
-    let (status, length) = parse_head(&received[..head_end])
-        .ok_or_else(|| ClientError::Protocol("malformed REST reply head".into()))?;
     if length > MAX_BODY_BYTES {
         return Err(ClientError::Protocol("REST reply body too large".into()));
     }
-    let mut body = received.split_off(head_end);
     while body.len() < length {
         let read = tls.read(&mut chunk).await?;
         if read == 0 {

@@ -163,8 +163,8 @@ fn create_instance(
 ) -> io::Result<NamedPipeServer> {
     // SAFETY: `sec_desc.as_security_attributes()` returns a pointer to a
     // `SECURITY_ATTRIBUTES` whose `lpSecurityDescriptor` points at a valid,
-    // still-owned `SECURITY_DESCRIPTOR` (owned by `sec_desc`, which
-    // outlives this call — it is a field of `self`, not a temporary). Byte
+    // still-owned `SECURITY_DESCRIPTOR` (owned by `sec_desc`, borrowed until
+    // this call returns, wherever its owner keeps it). Byte
     // framing / pipe mode are unaffected by the security descriptor.
     unsafe {
         ServerOptions::new()

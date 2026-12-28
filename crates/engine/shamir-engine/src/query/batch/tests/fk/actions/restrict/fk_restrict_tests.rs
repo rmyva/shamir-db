@@ -59,7 +59,7 @@ async fn setup_fk_test(on_delete: FkAction) -> FkTestResolver {
     // Build a validator registry with a SchemaValidator for the child table.
     let registry = Arc::new(ValidatorRegistry::new());
 
-    let ids = intern_field_ids(&db, "child", &["parent_id", "id"]);
+    let ids = intern_field_ids(&db, "child", &["parent_id", "id"]).await;
 
     let child_schema = SchemaValidator::new(vec![FieldRule {
         path: IdPath::new(vec![ids[0]]).expect("nonempty field path"),
@@ -497,7 +497,7 @@ async fn setup_self_ref_fk_test(on_delete: FkAction) -> FkTestResolver {
 
     let registry = Arc::new(ValidatorRegistry::new());
 
-    let ids = intern_field_ids(&db, "employees", &["manager_id", "id"]);
+    let ids = intern_field_ids(&db, "employees", &["manager_id", "id"]).await;
 
     // employees.manager_id → employees.id with the given on_delete action.
     let schema = SchemaValidator::new(vec![FieldRule {

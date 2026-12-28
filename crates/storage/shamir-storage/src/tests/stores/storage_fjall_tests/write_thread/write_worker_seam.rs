@@ -54,6 +54,45 @@ pub(crate) fn notify_submit_full_for_tests() {
     }
 }
 
+// Test-only publication signal (#2712), scoped to the ARMING thread: fired
+// by `submit` after `permit.send` — the job is in the queue, so any worker
+// that looks next will find it — letting a test release a paused ending
+// thread exactly then, instead of inferring publication from `capacity()`
+// (which already drops at `try_reserve`, before the job exists). Being
+// thread-local, a submitter running on another thread (e.g. a parallel
+// test) can never fire a foreign signal.
+thread_local! {
+    static JOB_PUBLISHED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Armed the publication signal on the current thread; disarms on drop, so
+/// a submitter that exits before publishing disconnects the receiver.
+pub struct JobPublishedGuard;
+
+impl Drop for JobPublishedGuard {
+    fn drop(&mut self) {
+        JOB_PUBLISHED.with(std::cell::RefCell::take);
+    }
+}
+
+/// Arm the publication signal for the CURRENT thread; the receiver is
+/// notified after `submit` on this thread publishes a job.
+pub(crate) fn arm_job_published_signal() -> (JobPublishedGuard, oneshot::Receiver<()>) {
+    let (tx, rx) = oneshot::channel();
+    JOB_PUBLISHED.with(|slot| *slot.borrow_mut() = Some(tx));
+    (JobPublishedGuard, rx)
+}
+
+/// Fire the publication signal on the current thread, if armed (test-only).
+pub(crate) fn notify_job_published_for_tests() {
+    JOB_PUBLISHED.with(|slot| {
+        if let Some(tx) = slot.borrow_mut().take() {
+            let _ = tx.send(());
+        }
+    });
+}
+
 /// RV-STORAGE-9E9A0A71 oracle: admitting against a FULL bounded queue must
 /// not block the polling executor thread. The worker drains only once
 /// `release_rx` fires — producible only by another task polled on the SAME

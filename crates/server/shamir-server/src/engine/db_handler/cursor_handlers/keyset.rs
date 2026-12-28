@@ -77,7 +77,7 @@ fn order_by_field_key(field: &FieldTarget, interner: &InternerReadView) -> Optio
         .map(|name| name.to_string())
 }
 
-pub(super) fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> Option<Filter> {
+fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> Option<Filter> {
     let order_by = base_query.order_by.as_ref()?;
     if order_by.items.len() != 1 {
         return None;
@@ -87,7 +87,7 @@ pub(super) fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> 
         return None;
     }
     let value = query_value_to_filter_value(seek_key)?;
-    let boundary = match item.direction {
+    Some(match item.direction {
         OrderDirection::Asc => Filter::Gte {
             field: item.field.clone(),
             value,
@@ -96,13 +96,22 @@ pub(super) fn boundary_filter(base_query: &ReadQuery, seek_key: &QueryValue) -> 
             field: item.field.clone(),
             value,
         },
-    };
-    Some(match &base_query.r#where {
+    })
+}
+
+/// Build the working keyset read query ONCE per `FetchNext` (#2734): the
+/// boundary filter is moved into a COPY of the caller's WHERE, so the retry
+/// loop only changes the pagination limit and the stored query is untouched.
+fn prepare_keyset_query(base_query: &ReadQuery, seek_key: &QueryValue) -> Option<ReadQuery> {
+    let boundary = boundary_filter(base_query, seek_key)?;
+    let mut query = base_query.clone();
+    query.r#where = Some(match query.r#where.take() {
         Some(existing) => Filter::And {
-            filters: vec![existing.clone(), boundary],
+            filters: vec![existing, boundary],
         },
         None => boundary,
-    })
+    });
+    Some(query)
 }
 
 /// Whether rows are collapsed, so that no row's value can continue a page:
@@ -697,23 +706,22 @@ pub(super) async fn fetch_keyset_page(
         .min(ceiling_u64)
         .max(1);
 
-    // boundary_filter only returns None when the seek value has no
-    // `FilterValue` equivalent — callers only reach this function with a
-    // `seek_key` that already produced one at bookmark-build time (see
-    // `create_cursor`/`fetch_next`), so this is infallible in practice;
-    // treat a (theoretical) `None` as a hard engine error rather than
-    // silently mis-seeking.
-    let Some(filter) = boundary_filter(base_query, seek_key) else {
+    // The seek key already produced a `FilterValue` at bookmark-build time,
+    // so a `None` here is theoretical; treat it as a hard engine error.
+    // #2734: the working query is prepared ONCE, before the retry loop —
+    // each retry below only changes the pagination limit.
+    let Some(mut query) = prepare_keyset_query(base_query, seek_key) else {
         return Err(BatchError::QueryError {
             alias: String::new(),
             message: "cursor: keyset seek key has no comparable filter form".to_string(),
             code: None,
         });
     };
+    query.temporal = Temporal::AsOf {
+        at: At::Version(pinned_version),
+    };
 
     loop {
-        let mut query = base_query.clone();
-        query.r#where = Some(filter.clone());
         // Peek-ahead: fetch one MORE row than `internal_limit` so a fetch
         // returning exactly `internal_limit` rows can be told apart from
         // one that ran out of data early (see the peek-ahead doc comment
@@ -725,9 +733,6 @@ pub(super) async fn fetch_keyset_page(
         query.pagination = Pagination::LimitOffset {
             limit: Some(internal_limit.saturating_add(1)),
             offset: 0,
-        };
-        query.temporal = Temporal::AsOf {
-            at: At::Version(pinned_version),
         };
 
         let page = table

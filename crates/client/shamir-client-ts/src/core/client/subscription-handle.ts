@@ -49,6 +49,12 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   /** The loss that ended the stream, until one `next()` has reported it. */
   private failure: Error | undefined;
   private droppedCount = 0;
+  /** The subscription has ended on the server (`closed`, clear, connection end). */
+  private serverEnded = false;
+  /** The one unsubscribe request in flight; concurrent calls share it. */
+  private unsubscribing: Promise<void> | undefined;
+  /** This handle itself unregistered its route (local stop, not a server end). */
+  private localStop = false;
 
   /**
    * Optional overflow observer: called with (totalDropped) when the live
@@ -80,12 +86,19 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
    * replaces it) BEFORE notifying, so a route that still exists for this
    * id belongs to the replacement — finish this stream only and leave
    * the route alone. Otherwise (clear(), connection end) unregister the
-   * owner's route as before.
+   * owner's route as before. A detach caused by THIS handle's own
+   * `close()` (the router fires `onDetached` from `unregister`) is a
+   * local stop: the server still owns the subscription, so it must not
+   * set `serverEnded` — `unsubscribe()` still has an op to send
+   * (report b25).
    */
   private onDetached(error?: Error): void {
+    if (this.localStop) return;
     if (this.router.has(this.subId)) {
       this.finish(error);
     } else {
+      // clear() or a connection end: the server side of this route is gone.
+      this.serverEnded = true;
       this.close(error);
     }
   }
@@ -112,6 +125,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private push(ev: SubscriptionEvent): void {
     if (this.done) return;
     if (ev.kind === 'closed') {
+      this.serverEnded = true;
       this.close();
       return;
     }
@@ -136,6 +150,9 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private close(error?: Error): void {
     if (this.done) return;
     this.finish(error);
+    // Mark the self-inflicted detach BEFORE unregistering: the router
+    // notifies `onDetached` synchronously inside `unregister`.
+    this.localStop = true;
     this.router.unregister(normalizeSubId(this.subId));
   }
 
@@ -184,13 +201,29 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
    * The id keeps its exact u64 width end to end.
    */
   async unsubscribe(): Promise<void> {
-    if (this.done) return;
-    if (this.client && this.db) {
+    if (this.unsubscribing !== undefined) return this.unsubscribing;
+    if (this.serverEnded || !this.client || !this.db) {
+      this.close();
+      return;
+    }
+    // Local `close()`, the stop function of `on()`, or `return()`/`throw()`
+    // does not end this: the server still owns the subscription.
+    const request = async (): Promise<void> => {
       await Batch.create()
         .add('_unsub', unsubscribeOp(this.subId))
-        .execute(this.client, this.db);
+        .execute(this.client!, this.db!);
+      this.serverEnded = true;
+      this.localStop = false; // the confirmed server end, not a local stop
+      this.close();
+    };
+    this.unsubscribing = request();
+    try {
+      await this.unsubscribing;
+    } catch (error) {
+      // A failed request stays retryable: the stream stays open.
+      this.unsubscribing = undefined;
+      throw error;
     }
-    this.close();
   }
 
   /** Callback-style listener as an alternative to async iteration. */

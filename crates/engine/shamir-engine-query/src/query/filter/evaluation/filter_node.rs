@@ -37,6 +37,12 @@ mod text_index;
 
 use self::membership::{contains_all_set_match, set_contains_coercing, set_contains_coercing_qv};
 
+// Reexported instead of widening `membership` itself: the module stays
+// private, callers go through `filter_node`.
+pub(crate) use membership::dec_big_positions;
+#[cfg(test)]
+pub(crate) use membership::{exact_numeric_scans, reset_exact_numeric_scans};
+
 use crate::query::filter::FilterValue;
 
 /// Compact field-path representation for `FilterNode` variants.
@@ -184,6 +190,13 @@ pub enum FilterNode {
         field_path: CompactPath,
         values: TSet<QueryValue>,
         negate: bool,
+        /// Precomputed at compile time: does `values` contain a `Dec`/`Big`
+        /// member? Only then can an Int/F64 probe that missed the hashed
+        /// probes still match via the exact-numeric linear fallback —
+        /// with no Dec/Big member the fallback scan is provably useless
+        /// (every Int/F64 member an Int/F64 probe could equal is already
+        /// covered by the hashed same-type/cross-type probes).
+        has_dec_big: bool,
     },
     Like {
         field_path: CompactPath,
@@ -208,6 +221,8 @@ pub enum FilterNode {
     ContainsAnySet {
         field_path: CompactPath,
         values: TSet<QueryValue>,
+        /// See `InSet::has_dec_big`.
+        has_dec_big: bool,
     },
     ContainsAll {
         field_path: CompactPath,
@@ -219,6 +234,10 @@ pub enum FilterNode {
     ContainsAllSet {
         field_path: CompactPath,
         values: TSet<QueryValue>,
+        /// Precomputed at compile time (#2724): positions of the `Dec`/`Big`
+        /// members of `values`, so `contains_all_scan` does not rebuild them
+        /// from all M requirements on every record.
+        dec_big_positions: Vec<usize>,
     },
     Between {
         field_path: CompactPath,
@@ -398,6 +417,7 @@ impl FilterNode {
                 field_path,
                 values,
                 negate,
+                has_dec_big,
             } => {
                 // F6: probe via the borrow-based `scalar_at` → `ScalarRef` (zero
                 // clone for scalar fields, the common case) + `set_contains_coercing`
@@ -419,7 +439,10 @@ impl FilterNode {
                 // now the consistent one shared with `In`. See
                 // `inset_against_container_field_*` regression tests.
                 let found = match record.scalar_at(field_path) {
-                    Some(v) => set_contains_coercing(values, v),
+                    // `*has_dec_big` gates the exact-numeric miss scan: with
+                    // no Dec/Big member in the set, a missed Int/F64 probe
+                    // cannot be rescued by the linear fallback, so skip it.
+                    Some(v) => set_contains_coercing(values, v, *has_dec_big),
                     None => match exact_leaf(record, field_path, ctx) {
                         Some(exact) => values.iter().any(|m| numeric_eq_values(m, &exact)),
                         None => return *negate,
@@ -511,7 +534,9 @@ impl FilterNode {
                         // pre-existing difference.
                         if let Some(set) = &col_sets[i] {
                             let member = match field_val {
-                                Some(v) => set_contains_coercing(set, v),
+                                // Column-ref sets are built per scan, not at
+                                // compile time — always allow the fallback.
+                                Some(v) => set_contains_coercing(set, v, true),
                                 None => set.iter().any(equals),
                             };
                             if member {
@@ -624,7 +649,11 @@ impl FilterNode {
                 })
             }
 
-            FilterNode::ContainsAnySet { field_path, values } => {
+            FilterNode::ContainsAnySet {
+                field_path,
+                values,
+                has_dec_big,
+            } => {
                 let field_owned = match record.materialize_at(field_path) {
                     Some(v) => v,
                     None => return false,
@@ -636,10 +665,10 @@ impl FilterNode {
                 match &field_qv {
                     QueryValue::List(list) => list
                         .iter()
-                        .any(|item| set_contains_coercing_qv(values, item)),
+                        .any(|item| set_contains_coercing_qv(values, item, *has_dec_big)),
                     QueryValue::Set(set) => set
                         .iter()
-                        .any(|item| set_contains_coercing_qv(values, item)),
+                        .any(|item| set_contains_coercing_qv(values, item, *has_dec_big)),
                     _ => false,
                 }
             }
@@ -670,7 +699,11 @@ impl FilterNode {
                 })
             }
 
-            FilterNode::ContainsAllSet { field_path, values } => {
+            FilterNode::ContainsAllSet {
+                field_path,
+                values,
+                dec_big_positions,
+            } => {
                 let field_owned = match record.materialize_at(field_path) {
                     Some(v) => v,
                     None => return false,
@@ -692,7 +725,7 @@ impl FilterNode {
                 // instead of the old per-record `values.clone()` + swap_remove
                 // — cloning re-allocated and re-copied every owned
                 // `String`/`Vec<u8>` in the required-values set on EVERY row.
-                contains_all_set_match(&field_qv, values)
+                contains_all_set_match(&field_qv, values, dec_big_positions)
             }
 
             FilterNode::Between {

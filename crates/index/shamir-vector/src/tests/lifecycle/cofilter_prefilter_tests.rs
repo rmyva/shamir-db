@@ -326,3 +326,119 @@ async fn cofilter_works_with_unsorted_candidates() {
     }
     assert_eq!(results.len(), k as usize);
 }
+
+// ============================================================================
+// 6. #2693 — pre-filter exact scoring and staged scoring run on the blocking
+//    pool
+// ============================================================================
+
+/// #2693 — both exact scorers are CPU-bound O(candidates × dim) work plus a
+/// sort, so they must not execute inline on the polled async worker. A
+/// dedicated `current_thread` runtime with `max_blocking_threads(1)` is
+/// deterministically saturated by a blocking task parked on a oneshot release
+/// AFTER `build_adapter`, so the single blocking slot is provably taken: each
+/// future polled exactly ONCE must return `Pending` (the scorer queued behind
+/// the gate on the blocking pool); an inline scorer would run to completion
+/// inside that single poll and return `Ready` — the pre-fix behaviour.
+#[test]
+fn exact_scorers_yield_to_the_polled_worker() {
+    let dim = 16;
+    let n = 64;
+    let k = 8u32;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("current_thread runtime with max_blocking_threads(1)");
+
+    rt.block_on(async move {
+        let adapter = build_adapter(n, dim).await;
+
+        // Deterministically saturate the single blocking slot: the gate task
+        // occupies it and parks on a oneshot release only sent below.
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (gate_ack_tx, gate_ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = tokio::task::spawn_blocking(move || {
+            let _ = gate_ack_tx.send(());
+            let _ = release_rx.blocking_recv();
+        });
+        gate_ack_rx
+            .await
+            .expect("gate task took the only blocking thread");
+
+        let candidates: Vec<RecordId> = (0..n as u64).map(rid).collect();
+        let staged: Vec<(RecordId, Vec<f32>)> = candidates
+            .iter()
+            .map(|id| (*id, lcg_vec(dim, rid_val(id) * 7 + 1)))
+            .collect();
+        let query = lcg_vec(dim, 4242);
+
+        let mut prefilter = std::pin::pin!(adapter.search_prefilter(&query, k, &candidates));
+        let mut staged_scores = std::pin::pin!(adapter.score_staged_candidates(&query, k, &staged));
+
+        // Poll each future exactly once under saturation: Pending only.
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(prefilter.as_mut(), cx).is_pending(),
+                "search_prefilter must not run inline on the polled worker"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        std::future::poll_fn(|cx| {
+            assert!(
+                std::future::Future::poll(staged_scores.as_mut(), cx).is_pending(),
+                "score_staged_candidates must not run inline on the polled worker"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+
+        // Release the saturated blocking slot; the queued scorers run next.
+        drop(release_tx);
+        gate.await.expect("gate task finished");
+
+        // Behaviour preserved: exact top-k over the seeded data.
+        let prefilter = prefilter.await.expect("search_prefilter returned an error");
+        let staged_scores = staged_scores
+            .await
+            .expect("score_staged_candidates returned an error");
+
+        let mut expected: Vec<(RecordId, f32)> = (0..n as u64)
+            .map(|i| {
+                let v = lcg_vec(dim, i * 7 + 1);
+                let d = query
+                    .iter()
+                    .zip(&v)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                (rid(i), d)
+            })
+            .collect();
+        expected.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        expected.truncate(k as usize);
+
+        assert_eq!(prefilter.len(), expected.len());
+        for ((got_rid, got_d), (want_rid, want_d)) in prefilter.iter().zip(&expected) {
+            assert_eq!(got_rid, want_rid, "prefilter exact top-k rid");
+            assert!(
+                (got_d - want_d).abs() < 1e-3,
+                "prefilter exact distance {got_d} vs {want_d}"
+            );
+        }
+        assert_eq!(
+            staged_scores.len(),
+            expected.len(),
+            "staged scoring returns top-k"
+        );
+        for ((got_rid, got_d), (want_rid, want_d)) in staged_scores.iter().zip(&expected) {
+            assert_eq!(got_rid, want_rid, "staged exact top-k rid");
+            assert!(
+                (got_d - want_d).abs() < 1e-3,
+                "staged exact distance {got_d} vs {want_d}"
+            );
+        }
+    });
+}

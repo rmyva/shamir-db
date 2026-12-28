@@ -2,8 +2,9 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 
 use crate::query::filter::eval::compare_values;
 use crate::query::filter::numeric_cmp::cmp_i64_f64;
@@ -59,19 +60,20 @@ pub(in crate::query::read) enum AggState {
         sum_f: f64,
         has_float: bool,
     },
-    /// Avg: f64 accumulator + non-null numeric count.
-    ///
-    /// CR-C5 (#780): unlike `Sum`, `Avg`'s intermediate running total stays
-    /// `f64`-based even for pure-integer/`Big` inputs — deliberate, per the
-    /// task's own guidance ("Avg inherently produces a non-integer result;
-    /// the final division stays f64 regardless"). An exact-`BigInt`
-    /// intermediate would still have to divide down to a `QueryValue::F64`
-    /// at `finish()`, so it buys no precision at the only point precision is
-    /// ever observed — restructuring it here would be scope creep beyond
-    /// this task's Sum-focused exactness fix. `Big` inputs to Avg go through
-    /// the existing `agg_leaf_to_f64` fallback unchanged (still lossy,
-    /// tracked, matches `agg_leaf_to_f64`'s doc comment).
-    Avg { sum: f64, count: u64 },
+    /// Avg: ONE bounded exact running total `sum`, in units of `2^-1074 *
+    /// 5^-28` — every contribution is scaled onto the common denominator
+    /// `D = 2^1074 * 5^28` (#2667). Bound: 2228 bits for f64/i64/Dec across
+    /// a `u64` count; `Big` inputs add the largest input's width plus fixed
+    /// overhead. A non-finite float input poisons the aggregate
+    /// (`nonfinite`); `finish` rounds the exact mean `sum / (count * D)`
+    /// ONCE to the nearest f64, ties to even.
+    Avg {
+        /// Exact total in `2^-1074 * 5^-28` units (see above).
+        sum: BigInt,
+        count: u64,
+        /// A non-finite float entered the aggregate → result is Null.
+        nonfinite: bool,
+    },
     /// Min: owns the running extreme (§5b boundary #2). Scalar leaves use
     /// the cheap `OwnedScalar` repr; container leaves (rare) own a
     /// `QueryValue` tree.
@@ -94,7 +96,11 @@ impl AggAccum {
                 sum_f: 0.0,
                 has_float: false,
             },
-            AggFunc::Avg => AggState::Avg { sum: 0.0, count: 0 },
+            AggFunc::Avg => AggState::Avg {
+                sum: BigInt::from(0),
+                count: 0,
+                nonfinite: false,
+            },
             AggFunc::Min => AggState::Min { current: None },
             AggFunc::Max => AggState::Max { current: None },
         };
@@ -246,28 +252,25 @@ impl AggAccum {
                     }
                 }
             }
-            AggState::Avg { sum, count } => {
+            AggState::Avg {
+                sum,
+                count,
+                nonfinite,
+            } => {
                 if let Some(s) = scalar {
                     match s {
                         ScalarRef::Int(i) => {
-                            *sum += i as f64;
+                            *sum += avg_units_int(i);
                             *count += 1;
                         }
-                        ScalarRef::F64(f) => {
-                            *sum += f;
-                            *count += 1;
-                        }
+                        ScalarRef::F64(f) => avg_step_float(sum, count, nonfinite, f),
                         _ => {}
                     }
                 } else {
-                    // Dec/Big/container fallback. CR-C5 (#780): UNLIKE Sum,
-                    // Avg's running total stays `f64`-based here on purpose
-                    // — see `AggState::Avg`'s doc comment for the reasoning
-                    // (the final division is always `f64` anyway, so an
-                    // exact intermediate buys nothing at the only point
-                    // precision is observed). Dec/Big values are converted
-                    // to f64 and flow into the same accumulator lane as F64
-                    // (documented, accepted precision-loss tradeoff).
+                    // Dec/Big/container fallback. `Big` and `Dec` (any
+                    // scale, fractional or not) feed the exact total via
+                    // their own integer representations; containers
+                    // contribute nothing (unchanged).
                     let owned = if self.all_field {
                         None
                     } else {
@@ -276,9 +279,16 @@ impl AggAccum {
                             .and_then(|p| record.materialize_at(p))
                     };
                     if let Some(v) = owned {
-                        if let Some(f) = agg_leaf_to_f64(&v) {
-                            *sum += f;
-                            *count += 1;
+                        match &v {
+                            InnerValue::Big(b) => {
+                                *sum += avg_units_big(b);
+                                *count += 1;
+                            }
+                            InnerValue::Dec(d) => {
+                                *sum += avg_units_dec(d);
+                                *count += 1;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -428,16 +438,15 @@ impl AggAccum {
                     QueryValue::Int(sum_i)
                 }
             }
-            AggState::Avg { sum, count } => {
-                if count == 0 {
+            AggState::Avg {
+                sum,
+                count,
+                nonfinite,
+            } => {
+                if count == 0 || nonfinite {
                     QueryValue::Null
                 } else {
-                    let avg = sum / count as f64;
-                    if avg.is_finite() {
-                        QueryValue::F64(avg)
-                    } else {
-                        QueryValue::Null
-                    }
+                    avg_finish(&sum, count)
                 }
             }
             AggState::Min { current } | AggState::Max { current } => current
@@ -529,19 +538,109 @@ impl OwnedScalar {
 // Small helpers — keep the impl above readable.
 // ============================================================================
 
+/// `5^28` — the odd factor of `10^28`, the maximal `rust_decimal` scale;
+/// the `5^28` multiplier of the common AVG denominator `D = 2^1074 * 5^28`.
+const AVG_POW5_28: u128 = 5u128.pow(28);
+
+/// Common-denominator exponent of the AVG lane: one f64 subnormal ULP.
+const AVG_SHIFT: u64 = 1074;
+
+/// AVG: exact contribution of an integer, in `D = 2^1074 * 5^28` units.
+#[inline]
+fn avg_units_int(i: i64) -> BigInt {
+    (BigInt::from(i) << AVG_SHIFT) * BigInt::from(AVG_POW5_28)
+}
+
+/// AVG: exact contribution of a `Big` integer, same units.
+#[inline]
+fn avg_units_big(b: &BigInt) -> BigInt {
+    (b << AVG_SHIFT) * BigInt::from(AVG_POW5_28)
+}
+
+/// AVG: exact contribution of a `Dec` value `mantissa / 10^scale`
+/// (`scale ≤ 28`): `mantissa * 2^(1074-s) * 5^(28-s)` — the same `D`
+/// units, no f64 round-trip (fractional decimals stay exact).
+#[inline]
+fn avg_units_dec(d: &Decimal) -> BigInt {
+    let s = d.scale().min(28);
+    (BigInt::from(d.mantissa()) << (AVG_SHIFT - s as u64)) * BigInt::from(5u32).pow(28 - s)
+}
+
+/// AVG: exact contribution of a finite `f64`, in `D` units. Every finite
+/// f64 is `m * 2^(exp-1075)` (normals, `m` with implicit bit) or `frac *
+/// 2^-1074` (subnormals), so `f * 2^1074` is an exact integer; times
+/// `5^28` lands on the common denominator.
+#[inline]
+fn avg_units_f64(f: f64) -> BigInt {
+    let bits = f.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let units = if exp == 0 {
+        BigInt::from(frac)
+    } else {
+        BigInt::from(frac | (1u64 << 52)) << (exp - 1) as u64
+    };
+    let units = units * BigInt::from(AVG_POW5_28);
+    if bits >> 63 == 1 {
+        -units
+    } else {
+        units
+    }
+}
+
+/// AVG: fold one float contribution. Non-finite input poisons the
+/// aggregate (result Null at `finish`); finite values feed the exact
+/// total and count.
+#[inline]
+fn avg_step_float(sum: &mut BigInt, count: &mut u64, nonfinite: &mut bool, f: f64) {
+    if f.is_finite() {
+        *sum += avg_units_f64(f);
+        *count += 1;
+    } else {
+        *nonfinite = true;
+    }
+}
+
+/// AVG `finish`: the mean `sum / (count * 5^28)` is exact in f64
+/// subnormal-ULP units; round it ONCE to nearest, ties to even (#2667).
+fn avg_finish(sum: &BigInt, count: u64) -> QueryValue {
+    // Any f64/i64/Dec mean stays below 2^2228 units; an arbitrary Big adds
+    // only the largest input's width plus fixed overhead.
+    let m = sum.magnitude();
+    let den = num_bigint::BigUint::from(count) * AVG_POW5_28;
+    let shift = (m / &den).bits().saturating_sub(53);
+    if shift > 2045 {
+        return QueryValue::Null;
+    }
+    let den = den << shift;
+    let q = m / &den;
+    let twice = (m - &q * &den) << 1usize;
+    // `shift` leaves at most 54 bits in the quotient.
+    let Some(significand) = q.to_u64() else {
+        return QueryValue::Null;
+    };
+    let rounded = significand + u64::from(twice > den || (twice == den && q.bit(0)));
+    let bits = (shift << 52) + rounded;
+    if bits >= f64::INFINITY.to_bits() {
+        return QueryValue::Null;
+    }
+    let bits = if sum.sign() == Sign::Minus {
+        bits | (1u64 << 63)
+    } else {
+        bits
+    };
+    QueryValue::F64(f64::from_bits(bits))
+}
+
 /// Extract a numeric `f64` from a materialised `InnerValue` leaf for the
-/// Sum/Avg container fallback. Only `Dec`/`Big` produce a value; all other
+/// Sum container fallback. Only `Dec`/`Big` produce a value; all other
 /// leaves (containers, Null, Str, Bool, Bin) return `None` and contribute
 /// nothing — matching the pre-existing behaviour where non-numeric fields
 /// were silently skipped.
 ///
-/// CR-C5 (#780): `Avg`'s intermediate running total is deliberately kept
-/// `f64`-based for `Big`/non-integer-`Dec` inputs (see `AggState::Avg`'s doc
-/// comment) — this helper remains its accepted, documented precision-loss
-/// tradeoff. `Sum`, however, no longer calls this for `Big`/integer-`Dec`
-/// inputs while it is still in exact mode — see [`agg_leaf_exact`] and
-/// `AggAccum::step`'s `Sum` arm, which use this only once the aggregate has
-/// already transitioned to float mode (at which point exactness is moot).
+/// CR-C5 (#780): this helper is only reached once the aggregate has already
+/// transitioned to float mode (a genuine fractional `Dec` or `F64` row);
+/// `Big`/integer-`Dec` leaves use [`agg_leaf_exact`] before that.
 #[inline]
 fn agg_leaf_to_f64(v: &InnerValue) -> Option<f64> {
     match v {

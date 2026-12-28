@@ -1,6 +1,6 @@
 //! The [`Client`] type and its shared construction path.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -14,7 +14,7 @@ use shamir_connect::common::proof_envelope::SequenceClaimer;
 use shamir_connect::common::wire::RotationInProgressPayload;
 use shamir_query_builder::wire::admin::logout;
 
-use crate::client::subscription::{keepalive_task, PingLink, DEFAULT_KEEPALIVE};
+use crate::client::subscription::{keepalive_task, note_send, PingLink, DEFAULT_KEEPALIVE};
 use crate::client::transport::{
     reader_task, ChannelBinding, Lifecycle, LifecycleHooks, ShutdownGuard, WriteSink,
 };
@@ -65,7 +65,10 @@ pub(crate) struct SessionMeta {
 /// **before** writing to the socket (avoiding a race with a very fast server),
 /// then awaits its own channel independently.
 pub struct Client {
-    pub(in crate::client) write: Arc<tokio::sync::Mutex<WriteSink>>,
+    /// `Some` until the terminal transition releases the transport: the
+    /// write releaser (see [`Self::assemble`]) takes the sink so the TCP
+    /// stream closes even while the client object itself lives on.
+    pub(in crate::client) write: Arc<tokio::sync::Mutex<Option<WriteSink>>>,
     pub(in crate::client) internal_identity: Zeroizing<[u8; 32]>,
     pub(in crate::client) handle: Zeroizing<[u8; 32]>,
     pub(in crate::client) handle_digest: HandleDigest,
@@ -77,6 +80,9 @@ pub struct Client {
     pub(in crate::client) pinned_hash: [u8; 32],
     pub(in crate::client) expires_at_ns: u64,
     pub(in crate::client) next_request_id: Arc<AtomicU32>,
+    /// Milliseconds on the keepalive monotonic clock of the last successful
+    /// send (see `subscription::keepalive`); the quiet period counts from it.
+    pub(in crate::client) last_send: Arc<AtomicU64>,
     /// The ONE closeable lifecycle state: pending-request registry,
     /// subscription registry (+ early buffer) and the `closed_hint` fast
     /// path. See `transport::Lifecycle`.
@@ -119,6 +125,9 @@ pub struct Client {
     /// Quiet time before the client pings by itself; see [`Client::set_keepalive`].
     keepalive: watch::Sender<Option<Duration>>,
     keepalive_handle: Option<JoinHandle<()>>,
+    /// Releases the transport at the terminal transition; aborted by `shut`
+    /// and `Drop` (they own the teardown then).
+    write_releaser: Option<JoinHandle<()>>,
     /// Test-only lifecycle hooks (P0 C1). The type is zero-sized in
     /// production; the fields (and this field's readers) are test-only.
     #[cfg(test)]
@@ -158,14 +167,19 @@ impl Client {
 
         let handle = Zeroizing::new(meta.handle);
         let handle_digest = SessionHandle::from_bytes(*handle).digest();
-        let write = Arc::new(tokio::sync::Mutex::new(write_sink));
+        let write = Arc::new(tokio::sync::Mutex::new(Some(write_sink)));
         let sequence = Arc::new(SequenceClaimer::new());
         let next_request_id = Arc::new(AtomicU32::new(1));
+        let last_send = Arc::new(AtomicU64::new(0));
+        // The connection was established (and traffic sent) right now: the
+        // first keepalive deadline counts from here.
+        note_send(&last_send);
         let (keepalive, quiet) = watch::channel(Some(DEFAULT_KEEPALIVE));
         let link = PingLink {
             write: Arc::clone(&write),
             sequence: Arc::clone(&sequence),
             next_request_id: Arc::clone(&next_request_id),
+            last_send: Arc::clone(&last_send),
             handle_digest,
             generation: meta.generation,
             generation_nonce: Zeroizing::new(meta.generation_nonce),
@@ -174,6 +188,18 @@ impl Client {
             state: state.clone(),
         };
         let keepalive_handle = tokio::spawn(keepalive_task(link, quiet));
+        // F3: a terminal transition (server EOF, I/O error, local close) must
+        // release the TCP stream even while a live `Client` still holds this
+        // Arc — the request path fails closed anyway, so taking the sink is
+        // safe. Aborted by `shut`/`Drop`, which then own the teardown.
+        let write_releaser = {
+            let write = Arc::clone(&write);
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = state.closed_wait().await;
+                write.lock().await.take();
+            })
+        };
         Self {
             write,
             internal_identity: Zeroizing::new(meta.internal_identity),
@@ -187,6 +213,7 @@ impl Client {
             pinned_hash: meta.pinned_hash,
             expires_at_ns: meta.expires_at_ns,
             next_request_id,
+            last_send,
             state,
             reader_handle: Some(reader_handle),
             interner_cache: Arc::new(InternerCacheRegistry::new()),
@@ -204,18 +231,28 @@ impl Client {
             ended: meta.ended,
             keepalive,
             keepalive_handle: Some(keepalive_handle),
+            write_releaser: Some(write_releaser),
             #[cfg(test)]
             hooks,
         }
     }
 
-    /// How long the connection may send nothing before the client pings by
-    /// itself, so that a session which only holds subscriptions is not dropped
+    /// Quiet time before the client pings by itself, counted from the last
+    /// send, so that a session which only holds subscriptions is not dropped
     /// as idle; `None` (or zero) switches it off. On by default, at
-    /// [`DEFAULT_KEEPALIVE`].
+    /// [`DEFAULT_KEEPALIVE`]. Re-applying the value already in force does not
+    /// restart the countdown.
     pub fn set_keepalive(&self, quiet: Option<Duration>) {
-        self.keepalive
-            .send_replace(quiet.filter(|quiet| !quiet.is_zero()));
+        let quiet = quiet.filter(|quiet| !quiet.is_zero());
+        self.keepalive.send_if_modified(|current| {
+            if *current == quiet {
+                // Already in force: no notification, the countdown is kept.
+                false
+            } else {
+                *current = quiet;
+                true
+            }
+        });
     }
 
     /// Close the connection and end the session, which gives its place back:
@@ -263,8 +300,15 @@ impl Client {
         if let Some(handle) = self.keepalive_handle.take() {
             handle.abort();
         }
+        if let Some(handle) = self.write_releaser.take() {
+            handle.abort();
+        }
         let mut w = self.write.lock().await;
-        let _ = AsyncWriteExt::shutdown(&mut *w).await;
+        if let Some(w) = w.as_mut() {
+            let _ = AsyncWriteExt::shutdown(w).await;
+        }
+        // Drop the sink with the client: no half-closed transport lingers.
+        w.take();
     }
 
     /// The cached dictionary snapshot for `repo` in `database` (FK1-D §4):
@@ -473,9 +517,13 @@ impl Drop for Client {
         self.state.shutdown(CloseCause::ClientDropped);
         // §B21: abort the background tasks when the Client drops without an
         // explicit `close()` call so none outlives the Client.
-        for handle in [self.reader_handle.take(), self.keepalive_handle.take()]
-            .into_iter()
-            .flatten()
+        for handle in [
+            self.reader_handle.take(),
+            self.keepalive_handle.take(),
+            self.write_releaser.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             handle.abort();
         }

@@ -11,6 +11,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::boot::config::diagnostics::backup_online::schedule::retention_pass::PendingAdoptions;
+
 use super::{BackupStepCallback, TestPostRunCallback};
 
 impl super::OnlineBackupRegistry {
@@ -61,4 +63,53 @@ impl super::OnlineBackupRegistry {
     ) {
         self.arm_post_run_callback(Box::new(callback));
     }
+}
+
+// Report #2737: one retire call with both adjacent adopted tuples removes
+// exactly those records (no clones); sibling/other-owner/other-root records
+// survive and re-applying the same result changes nothing.
+#[test]
+fn retire_adopted_removes_adjacent_records_exactly_and_is_idempotent() {
+    let mut pending = PendingAdoptions::default();
+    let root = Path::new("/backup");
+    for (name, digest) in [
+        ("snap-a", "d1"),
+        ("snap-b", "d2"),
+        ("snap-b", "d2prime"),
+        ("snap-c", "d3"),
+    ] {
+        pending.record(root, "owner", name, 7, digest.to_owned());
+    }
+    pending.record(Path::new("/other"), "owner", "snap-b", 7, "d2".to_owned());
+    pending.record(root, "other-owner", "snap-b", 7, "d2".to_owned());
+    let adopted = [
+        ("snap-a".to_owned(), 7, "d1".to_owned()),
+        ("snap-b".to_owned(), 7, "d2".to_owned()),
+    ];
+    let remainder = |pending: &PendingAdoptions, root: &Path, owner: &str| {
+        let mut names: Vec<_> = pending
+            .recorded_for(root, owner)
+            .into_iter()
+            .map(|(name, _, digest)| (name, digest))
+            .collect();
+        names.sort();
+        names
+    };
+    let expected_owner = vec![
+        ("snap-b".to_owned(), "d2prime".to_owned()),
+        ("snap-c".to_owned(), "d3".to_owned()),
+    ];
+    pending.retire_adopted(root, "owner", &adopted);
+    assert_eq!(remainder(&pending, root, "owner"), expected_owner);
+    assert_eq!(
+        remainder(&pending, Path::new("/other"), "owner"),
+        vec![("snap-b".to_owned(), "d2".to_owned())]
+    );
+    assert_eq!(
+        remainder(&pending, root, "other-owner"),
+        vec![("snap-b".to_owned(), "d2".to_owned())]
+    );
+    // Re-applying the SAME result must not change the remainder.
+    pending.retire_adopted(root, "owner", &adopted);
+    assert_eq!(remainder(&pending, root, "owner"), expected_owner);
 }

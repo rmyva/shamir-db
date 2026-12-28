@@ -97,6 +97,34 @@ async fn rv_index_0b756318_fts_drop_propagates_remove_failure() {
     let fts = make_fts(&i, fault);
     assert!(fts.drop_all().await.is_err());
 }
+// #2667: FTS regression — a record inserted with the titlecase spelling
+// (U+01C5 `ǅ`) must be found by the lowercase query (`ǆ`, U+01C6) through
+// the real posting keys. On the old tokenizer the document kept its
+// titlecase letter and the query key never matched.
+#[tokio::test]
+async fn fts_insert_titlecase_found_by_lowercase_query() {
+    let i = Interner::new();
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let fts = make_fts(&i, Arc::clone(&store));
+    let rid = RecordId::new();
+    apply_insert(&fts, &store, rid, &make_rec(&i, "\u{01C5}ungla rest")).await;
+    let result = fts
+        .lookup(IndexQuery::Fts {
+            tokens: vec![token_identity("\u{01C6}ungla")],
+            mode: FtsMode::AndAll,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    match result {
+        IndexResult::Set(s) => {
+            assert!(s.contains(&rid));
+            assert_eq!(s.len(), 1);
+        }
+        _ => panic!("expected Set"),
+    }
+}
+
 #[tokio::test]
 async fn and_query() {
     let i = Interner::new();

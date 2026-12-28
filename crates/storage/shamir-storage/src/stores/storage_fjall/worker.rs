@@ -430,6 +430,8 @@ pub(super) async fn submit<T>(
     };
     let (reply_tx, reply_rx) = oneshot::channel();
     permit.send(build(reply_tx));
+    #[cfg(test)]
+    write_worker_test_seam::notify_job_published_for_tests();
     admitted();
     match reply_rx.await {
         Ok(result) => result,

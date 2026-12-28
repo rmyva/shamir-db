@@ -87,6 +87,41 @@ fn dictionary_snapshot_within_budget_exact_and_overflow() {
     );
 }
 
+/// #2694 — an empty delta must not copy the whole dictionary: filtering
+/// happens before each owned `UserKey` is built, so `since = watermark`
+/// yields an empty entry list that never allocated, and `since = N-1`
+/// copies only the one remaining name.
+#[test]
+fn dictionary_snapshot_empty_delta_copies_no_names() {
+    let interner = Interner::new();
+    interner.touch_with_id("one", 1).unwrap();
+    interner.touch_with_id("two", 2).unwrap();
+    interner.touch_with_id("three", 3).unwrap();
+
+    let empty = interner.dictionary_snapshot(3).unwrap();
+    assert_eq!(empty.watermark, 3);
+    assert!(empty.entries.is_empty());
+    // The pre-fix code copied all three names and only then retained;
+    // an unallocated Vec proves no spelling was ever cloned.
+    assert_eq!(empty.entries.capacity(), 0);
+
+    let tail = interner.dictionary_snapshot(2).unwrap();
+    assert_eq!(tail.watermark, 3);
+    assert_eq!(
+        tail.entries
+            .iter()
+            .map(|(key, name)| (key.id(), name.as_str().to_owned()))
+            .collect::<Vec<_>>(),
+        [(3, "three".to_owned())]
+    );
+
+    // Gaps past the watermark are still detected (cursor ahead is refused).
+    assert!(matches!(
+        interner.dictionary_snapshot(4),
+        Err(InternerError::IdCollision { id: 4 })
+    ));
+}
+
 #[test]
 fn require_issued_id_refuses_never_issued_and_gap_ids() {
     let interner = Interner::new();

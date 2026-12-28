@@ -229,6 +229,7 @@ async fn rv_tx_709d5f0d_shared_reacquire_preserves_exclusive() {
     .unwrap();
 
     let lock = mvcc
+        .inner
         .locks
         .get_sync(&key)
         .map(|entry| Arc::clone(entry.get()))
@@ -292,6 +293,7 @@ async fn lock_key_reentrant_same_tx_no_self_deadlock() {
 
     // The tx still holds exactly one holder entry (no duplicates).
     let lock = mvcc
+        .inner
         .locks
         .get_sync(key.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -338,6 +340,7 @@ async fn release_locks_clears_holders() {
 
     // Confirm held.
     let la = mvcc
+        .inner
         .locks
         .get_sync(key_a.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -348,6 +351,7 @@ async fn release_locks_clears_holders() {
         assert_eq!(s.mode, Some(LockMode::Exclusive));
     }
     let lb = mvcc
+        .inner
         .locks
         .get_sync(key_b.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -376,8 +380,8 @@ async fn release_locks_clears_holders() {
     }
 
     // Unused entries are retired from the registry once released.
-    assert!(mvcc.locks.get_sync(key_a.as_ref()).is_none());
-    assert!(mvcc.locks.get_sync(key_b.as_ref()).is_none());
+    assert!(mvcc.inner.locks.get_sync(key_a.as_ref()).is_none());
+    assert!(mvcc.inner.locks.get_sync(key_b.as_ref()).is_none());
 }
 
 /// Zero-overhead invariant: a Snapshot and a Serializable tx never
@@ -432,6 +436,7 @@ async fn lock_key_shared_shared_compatible() {
     .unwrap();
 
     let lock = mvcc
+        .inner
         .locks
         .get_sync(key.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -457,6 +462,7 @@ async fn lock_key_shared_shared_compatible() {
     assert!(t1.is_wounded(), "younger Shared holder T1 wounded");
     assert!(t2.is_wounded(), "younger Shared holder T2 wounded");
     let lock = mvcc
+        .inner
         .locks
         .get_sync(key.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -517,6 +523,7 @@ async fn lock_key_a6_older_upgrade_wounds_younger_shared_holder() {
     // Sanity: two Shared holders, mode Shared.
     {
         let lock = mvcc
+            .inner
             .locks
             .get_sync(key.as_ref())
             .map(|e| Arc::clone(e.get()))
@@ -548,6 +555,7 @@ async fn lock_key_a6_older_upgrade_wounds_younger_shared_holder() {
 
     // Invariant restored: exactly one holder (T1), mode Exclusive.
     let lock = mvcc
+        .inner
         .locks
         .get_sync(key.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -689,6 +697,7 @@ async fn lock_key_a6_solo_upgrade_no_other_holders_fast_path() {
 
     // Invariant holds: exactly one holder, mode Exclusive.
     let lock = mvcc
+        .inner
         .locks
         .get_sync(key.as_ref())
         .map(|e| Arc::clone(e.get()))
@@ -854,6 +863,7 @@ async fn cancel_wakes_parked_lock_wait() {
         // Cancellation must neither remove the older holder nor install the waiter.
         assert_eq!(mvcc.locks_len(), 1);
         let lock = mvcc
+            .inner
             .locks
             .get_sync(&key)
             .map(|entry| Arc::clone(entry.get()))
@@ -885,6 +895,7 @@ async fn d1c20d85_state_waiter_prevents_replacement() {
     .await
     .unwrap();
     let lock = mvcc
+        .inner
         .locks
         .get_sync(&key)
         .map(|entry| Arc::clone(entry.get()))
@@ -909,6 +920,7 @@ async fn d1c20d85_state_waiter_prevents_replacement() {
         assert!(futures::poll!(future.as_mut()).is_pending());
         release.await;
         let current = mvcc
+            .inner
             .locks
             .get_sync(&key)
             .map(|entry| Arc::clone(entry.get()))

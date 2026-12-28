@@ -284,6 +284,130 @@ fn a_version_4_frame_is_still_decoded_and_appendable() {
     assert!(WalEntryV2::validate_frame_header(&old).is_ok());
 }
 
+/// A v4 frame frozen as literal bytes — not produced by the current encoder.
+///
+/// Hand-derived from the historical schema at git snapshot `936b1e8f0`
+/// (PR #709, the bincode-to-postcard migration that introduced version 4):
+/// `WAL_V2_VERSION: u8 = 4`, body `[WAL2][4][postcard]`; `WalEntryV2` field
+/// order, `WalOpV2` variant indices (Put=0, Delete=1, CounterDelta=5),
+/// `WalEventHeader`, `Actor` (System = 0), `RecordId` via `serialize_bytes`
+/// (0x10 length prefix) and `serde_bytes` strings/byte strings all match
+/// today's. Every integer varint is a single byte, so each byte is explicit.
+/// Decode assertions are independent values, never `encode()`.
+#[test]
+fn a_frozen_version_4_frame_decodes_to_its_historical_meaning() {
+    let frozen = a_frozen_version_4_frame_bytes();
+
+    // The frame is genuinely version 4, not today's output re-headered.
+    assert_eq!(&frozen[..4], &b"WAL2"[..]);
+    assert_eq!(frozen[4], 4);
+    assert_ne!(frozen[4], WAL_V2_VERSION);
+    assert!(WalEntryV2::validate_frame_header(frozen).is_ok());
+
+    let entry = WalEntryV2::decode(frozen).expect("frozen v4 frame must decode");
+    // Independent values — field order inside the decoder is pinned by these.
+    assert_eq!(entry.txn_id, 0x2A);
+    assert_eq!(entry.repo_id_interned, 0x07);
+    assert_eq!(entry.started_at_ns, 0x21);
+    assert_eq!(entry.commit_version, 0x77);
+    assert_eq!(entry.ops.len(), 3);
+    assert_eq!(
+        entry.ops[0],
+        WalOpV2::Put {
+            table_id_interned: 0x55,
+            rid: rid(0x11),
+            body: Bytes::from_static(b"v4-frozen"),
+        }
+    );
+    assert_eq!(
+        entry.ops[1],
+        WalOpV2::Delete {
+            table_id_interned: 0x55,
+            rid: rid(0x12),
+        }
+    );
+    assert_eq!(
+        entry.ops[2],
+        WalOpV2::CounterDelta {
+            table_id_interned: 0x66,
+            delta: -7,
+        }
+    );
+    assert_eq!(
+        entry.interner_delta,
+        vec![(0x33, "v4_legacy_field".to_string(), 0x44)]
+    );
+    let event = entry.event.as_ref().expect("frozen entry stamps an event");
+    assert_eq!(event.repo, "v4-provenance-repo");
+    assert_eq!(event.actor, Actor::System);
+    assert_eq!(event.tx_id, 0x5A);
+    assert_eq!(event.timestamp_ns, 0x3C);
+    assert_eq!(event.table_names, vec![(0x55, "legacy_table".to_string())]);
+    assert_eq!(event.extra_changes.len(), 1);
+    let extra = &event.extra_changes[0];
+    assert_eq!(extra.table_id_interned, 0x66);
+    assert_eq!(extra.change_index, 1);
+    assert_eq!(extra.key, Bytes::from_static(b"non-rid-key"));
+    assert_eq!(extra.value.as_deref(), Some(&b"extra-value"[..]));
+}
+
+/// The frozen v4 frame, once read, must re-enter the WAL as a v5 frame that
+/// preserves the meaning. Byte equality between the versions is NOT required.
+#[test]
+fn a_frozen_version_4_entry_re_written_as_v5_keeps_its_meaning() {
+    let entry =
+        WalEntryV2::decode(a_frozen_version_4_frame_bytes()).expect("frozen v4 frame must decode");
+
+    let v5 = entry.encode().unwrap();
+    assert_bytes_eq(&v5[..4], &WAL_V2_MAGIC, "v5 frame keeps the WAL2 magic");
+    assert_eq!(
+        v5[4], WAL_V2_VERSION,
+        "re-writer stamps the current version"
+    );
+    let reread = WalEntryV2::decode(&v5).expect("v5 frame must decode");
+    assert_eq!(reread, entry, "meaning survives the v4 -> v5 re-write");
+}
+
+/// The frozen frame bytes — the ONE copy, shared by the frozen-frame tests.
+/// Every integer here is a single-byte varint. Layout:
+/// `WAL2` `04` | txn `2a` repo `07` started `21` commit_version `77` | ops
+/// `03`: Put(`55`, `10`+rid …`11`, `v4-frozen`), Delete(`55`, `10`+rid …`12`),
+/// CounterDelta(`66`, −7 = zigzag `0d`) | interner_delta `01`:
+/// (`33`, "v4_legacy_field", `44`) | event `01`: "v4-provenance-repo",
+/// System `00`, tx `5a`, ts `3c`, table_names `01`: (`55`, "legacy_table"),
+/// extra_changes `01`: (`66`, index `01`, "non-rid-key", Some("extra-value")).
+fn a_frozen_version_4_frame_bytes() -> &'static [u8] {
+    &[
+        b'W', b'A', b'L', b'2', // magic
+        0x04, // version 4, written by the version-4 build
+        0x2a, 0x07, 0x21, 0x77, // txn_id, repo, started_at_ns, commit_version
+        0x03, // 3 ops
+        0x00, 0x55, // Put, table 0x55
+        0x10, // rid length prefix (RecordId serializes via serialize_bytes)
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, // rid
+        0x09, b'v', b'4', b'-', b'f', b'r', b'o', b'z', b'e', b'n', // body
+        0x01, 0x55, // Delete, table 0x55
+        0x10, // rid length prefix
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, // rid
+        0x05, 0x66, 0x0d, // CounterDelta, table 0x66, delta -7 (zigzag 13)
+        0x01, 0x33, // interner_delta: 1 entry, token 0x33
+        0x0f, b'v', b'4', b'_', b'l', b'e', b'g', b'a', b'c', b'y', b'_', b'f', b'i', b'e', b'l',
+        b'd', // "v4_legacy_field"
+        0x44, // intern id 0x44
+        0x01, // event: Some
+        0x12, b'v', b'4', b'-', b'p', b'r', b'o', b'v', b'e', b'n', b'a', b'n', b'c', b'e', b'-',
+        b'r', b'e', b'p', b'o', // "v4-provenance-repo"
+        0x00, // actor: System
+        0x5a, 0x3c, // tx_id, timestamp_ns
+        0x01, 0x55, 0x0c, b'l', b'e', b'g', b'a', b'c', b'y', b'_', b't', b'a', b'b', b'l',
+        b'e', // table_names: (0x55, "legacy_table")
+        0x01, 0x66, 0x01, // extra_changes: 1, table 0x66, change_index 1
+        0x0b, b'n', b'o', b'n', b'-', b'r', b'i', b'd', b'-', b'k', b'e', b'y', 0x01, 0x0b, b'e',
+        b'x', b't', b'r', b'a', b'-', b'v', b'a', b'l', b'u',
+        b'e', // key "non-rid-key", value: Some("extra-value")
+    ]
+}
+
 #[test]
 fn a_table_incarnation_round_trips_and_is_sized_exactly() {
     let marker = WalOpV2::TableIncarnation {
