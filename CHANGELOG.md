@@ -16,6 +16,46 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ## [Unreleased]
 
+The first release: one self-hosted node, on Linux (x86_64), macOS (Apple Silicon) and
+Windows (x64).
+
+### What is in it
+- **Server.** One program with TCP, QUIC, WebSocket and WebTransport listeners, a local
+  socket or named pipe, and a small HTTPS REST interface. TLS 1.3 with
+  SCRAM-Argon2id or a key login, session resumption, rate limits and lockout. A shell
+  client is built in.
+- **Documents and transactions.** MVCC storage on Fjall with a write-ahead log and
+  recovery after a crash; snapshot, serializable and pessimistic transactions in one
+  request or interactive.
+- **Queries as objects.** Filters, projections, aggregates, order, pages and cursors;
+  several steps, conditions and loops in one batch; built in TypeScript or Rust.
+- **Indexes.** Unique, sorted and covering, functional, full-text (BM25, stemming) and
+  vector (HNSW, optionally quantized).
+- **Live queries** and a change feed.
+- **Your code beside the data.** WebAssembly functions, procedures and validators from
+  uploaded modules or written in the built-in `shamir` language, with limits.
+- **Access.** Owner, group and mode on databases, tables and functions.
+- **Operation.** Online and offline backup with a checksum manifest, restore, logical
+  export and import, `doctor`, metrics and alert rules.
+- **Clients.** TypeScript (Node and browsers), Rust, and a native Node binding for
+  Windows x64.
+
+### Know before you use it
+- One write node: no failover and no sharding. Replication is experimental.
+- No SQL and no encryption at rest.
+- By default an acknowledged write survives a crash of the process but not a power loss;
+  ask for `synced` to survive that.
+- No point-in-time recovery, and a restore needs a stopped server.
+- There is no upgrade in place from a build made before this release: move the data with
+  logical export and import.
+- The archives are attached to the release only; nothing is published to crates.io or npm.
+
+What changed for those who built from source before is in
+[CHANGELOG.md](https://github.com/shamir-db/shamir-db/blob/master/CHANGELOG.md), under
+"Development log before the first release".
+
+## Development log before the first release
+
 ### Breaking
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
@@ -2558,8 +2598,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ### RU7
 - Decode raw MessagePack `u64` values above `i64::MAX` as exact `Big` values across shamir-types codecs and RecordView lenses; the existing v1 decimal-text encoding projection is unchanged.
 
-First public alpha in preparation (`0.1.0-alpha.1`, not yet tagged). The
-detailed engineering log previously kept here lives in
+The older engineering log is in
 `docs/dev-artifacts/checkpoints/2026-08-engineering-log.md`.
 
 ### Changed
@@ -2576,19 +2615,3 @@ detailed engineering log previously kept here lives in
 - FTS tokenizers (Whitespace, Full): non-ASCII uppercase words (e.g. Russian/Greek) are now case-folded before hashing (RV-INDEX-A570106D). Existing FTS indexes contain pre-fix token hashes and MUST be dropped and re-created after upgrading.
 - Legacy regular/unique/functional index posting hashes for numeric (Int/F64) keys are canonical now — `Int(1)` and `F64(1.0)` share one key, `-0.0` keys as `0`, NaN is never matched by an equality probe nor a unique conflict (RV-FUNCLIB-5FA455F7). Existing indexes holding numeric keys MUST be dropped and re-created after upgrading (alpha: no in-place upgrade path).
 - Legacy regular/unique/functional index posting hashes for `Big`/`Dec` keys are canonical now (index format version 3): an integral `Big`/`Dec` keys like the equal `Int` (RV-FUNCLIB-5FA455F7). Existing indexes holding `Big`/`Dec` keys MUST be dropped and re-created after upgrading (alpha: no in-place upgrade path; the engine's rebuild-on-open handles the version stamp).
-
-### Included
-- Single-node server (`shamir-server`): TCP, WebSocket and local IPC listeners; TLS 1.3 + SCRAM-Argon2id; session resumption; rate limiting and lockout.
-- Document storage on Fjall with WAL-based crash recovery; MVCC transactions (snapshot, serializable, pessimistic), single-batch and interactive.
-- Batch query API built with the Rust and TypeScript query builders: filters, projections, aggregates, ordering, pagination, cross-query references, conditional execution, loops, cursors.
-- Indexes: hash, unique, sorted/covering, FTS (BM25, Snowball stemming), functional, vector (HNSW, optional SQ8).
-- WASM functions, procedures and validators (upload pre-built `.wasm`); Shomer access control; changefeed; live subscriptions.
-- Offline `backup` / `restore` CLI with a sha256 manifest; offline `doctor`.
-
-### Experimental
-- Leader→follower async read replicas (schema not replicated, no automatic reseed, no failover).
-- Storage-engine migration API — disabled by default, known data-loss gaps.
-- Server-side Rust→WASM compilation — development only.
-
-### Known limitations
-See `docs/guide-docs/KNOWN_LIMITATIONS.md`. No online backup, no point-in-time recovery, no in-place upgrade between alpha versions, no published binaries or packages.

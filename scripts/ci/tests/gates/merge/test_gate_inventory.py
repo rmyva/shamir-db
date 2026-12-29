@@ -288,7 +288,7 @@ class LiveEvidenceInventoryTests(unittest.TestCase):
         verify_step = release[verification:notes]
         self.assertIn("release_publication_check.py", verify_step)
         notes_step = release[notes:publish]
-        self.assertIn("https://github.com/shamir-db/shamir-db/blob/%s/deploy/VERIFY.md", notes_step)
+        self.assertIn("(${blob}/deploy/VERIFY.md)", notes_step)
         for package in (
             "shamir-client-bundle-", "shamir-client-ts-",
             "shamir-client-node-x86_64-pc-windows-msvc-",
@@ -728,8 +728,14 @@ class ReleaseSafetyTest(unittest.TestCase):
             ("v0.1.0", "## [0.1.0-alpha.1] - 2026-07-26", False),
             ("v0.1.0", "see the `## [0.1.0]` heading", False),
         )
+        # The text of a release has a limit; what follows the section does not count.
+        long = "x" * 99 + "\n"
+        cases += (
+            ("v0.1.0", "## [0.1.0]\n" + long * 1300, False),
+            ("v0.1.0", "## [0.1.0]\nshort\n\n## Development log\n" + long * 1300, True),
+        )
         for tag, line, expected in cases:
-            with self.subTest(tag=tag, line=line), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(tag=tag, line=line[:80], size=len(line)), tempfile.TemporaryDirectory() as tmp:
                 with open(os.path.join(tmp, "CHANGELOG.md"), "w", newline="\n") as handle:
                     handle.write("# Changelog\n\n%s\n" % line)
                 # The full path: a bare "bash" on Windows finds the WSL launcher first.
@@ -755,6 +761,9 @@ class ReleaseSafetyTest(unittest.TestCase):
             "## [0.1.0] - 2026-12-31\n"
             "correct-010-body\n"
             "\n"
+            "## Development log\n"
+            "wrong-log-body\n"
+            "\n"
             "## [0.1.01] - 2026-02-02\n"
             "wrong-0101-body\n"
         )
@@ -771,12 +780,20 @@ class ReleaseSafetyTest(unittest.TestCase):
             with open(os.path.join(tmp, "release-notes.md"), encoding="utf-8") as handle:
                 notes = handle.read()
         self.assertIn("correct-010-body", notes)
-        for wrong in ("wrong-0x1x0-body", "wrong-0101-body"):
+        self.assertIn("/blob/v0.1.0/deploy/VERIFY.md", notes)
+        for wrong in ("wrong-0x1x0-body", "wrong-0101-body", "wrong-log-body"):
             self.assertNotIn(wrong, notes)
         # v0.1.0 is no pre-release, and what is gone is not advertised.
         self.assertTrue(notes.startswith("**Early release of a single-node database"), notes)
         for gone in ("Alpha", "storage-migration", "Rust-to-WASM"):
             self.assertNotIn(gone, notes)
+
+    def test_the_next_release_text_fits_and_names_only_what_exists(self):
+        with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as handle:
+            section = re.split(r"(?m)^## ", handle.read().split("## [", 1)[1], maxsplit=1)[0]
+        self.assertLess(len(section.encode("utf-8")), 120000)
+        for gone in ("No online backup", "migration API", "Rust→WASM"):
+            self.assertNotIn(gone, section)
 
     @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq are required")
     def test_the_typescript_version_must_match_the_tag(self):

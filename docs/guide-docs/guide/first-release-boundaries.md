@@ -16,13 +16,13 @@ Release workflow собирает архивы для следующих targets
 
 | Target | Runner | Архив |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `.tar.gz` |
+| `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `.tar.gz` |
 | `aarch64-apple-darwin` | `macos-latest` | `.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` |
 
 Это archive targets, которые собирает release workflow. Программам для Windows не нужен отдельный Visual C++ runtime.
 
-**Linux baseline — glibc 2.39** (Ubuntu 24.04, Debian 13). Архивный бинарник собирается на `ubuntu-latest`, проверка архива не пропускает символы новее. `rust:1.95-bookworm` и `debian:bookworm-slim` относятся к отдельной Docker build/smoke-test job (`package-artifacts.yml`), не к сборке Linux archive. Подтверждённые targets — только цели сборки архивов, а не подтверждённая runtime-матрица: запуск проверяется на runner сборки.
+**Linux baseline — glibc 2.39** (Ubuntu 24.04, Debian 13). Архивный бинарник собирается на `ubuntu-24.04`, проверка архива не пропускает символы новее. `rust:1.95-bookworm` и `debian:bookworm-slim` относятся к отдельной Docker build/smoke-test job (`package-artifacts.yml`), не к сборке Linux archive. Подтверждённые targets — только цели сборки архивов, а не подтверждённая runtime-матрица: запуск проверяется на runner сборки.
 
 **Различия платформ.**
 

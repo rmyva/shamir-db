@@ -394,6 +394,16 @@ jobs:
 
           if awk -v heading="## [${TAG_VERSION}]" 'index($0, heading) == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then
             echo "OK: CHANGELOG.md has a heading for ${TAG_VERSION}"
+            # GitHub takes 125000 characters; the rest would be cut off in silence.
+            size="$(awk -v heading="## [${TAG_VERSION}]" '
+              index($0, heading) == 1 { flag=1; next }
+              flag && index($0, "## ") == 1 { flag=0 }
+              flag { print }
+            ' CHANGELOG.md | wc -c)"
+            if [ "$size" -gt 120000 ]; then
+              echo "::error::the CHANGELOG.md section of ${TAG_VERSION} has ${size} bytes, too many for a release text"
+              exit 1
+            fi
           else
             echo "::error::CHANGELOG.md has no '## [${TAG_VERSION}]' heading — add release notes for this tag before pushing it"
             exit 1
@@ -600,13 +610,13 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           NOTES="$(awk -v heading="## [${VER}]" '
             index($0, heading) == 1 { flag=1; next }
-            flag && index($0, "## [") == 1 { flag=0 }
+            flag && index($0, "## ") == 1 { flag=0 }
             flag { print }
           ' CHANGELOG.md)"
           if [ -z "${NOTES}" ]; then
             NOTES="Pre-release build of ${GITHUB_REF_NAME}. See [CHANGELOG.md](CHANGELOG.md)."
           fi
-          NOTES+="$(printf '\n\nVerify archive checksums and signatures using [deploy/VERIFY.md](https://github.com/shamir-db/shamir-db/blob/%s/deploy/VERIFY.md).' "$GITHUB_REF_NAME")"
+          blob="https://github.com/shamir-db/shamir-db/blob/${GITHUB_REF_NAME}"
           case "$VER" in
             *-*) STATUS="Pre-release" ;;
             *) STATUS="Early release" ;;
@@ -615,7 +625,9 @@ jobs:
           Experimental (may change or be removed): leader-follower replication.
           No point-in-time recovery (restoring an online backup needs a stopped server).
           The on-disk format, the wire protocol and the APIs may still change incompatibly between versions.
-          See docs/guide-docs/KNOWN_LIMITATIONS.md."
+          See [known limitations](${blob}/docs/guide-docs/KNOWN_LIMITATIONS.md).
+
+          Verify the archives before use: [checksums and signatures](${blob}/deploy/VERIFY.md)."
           printf '%s\n\n%s\n' "${PREAMBLE}" "${NOTES}" > release-notes.md
           echo "--- release notes ---"
           cat release-notes.md

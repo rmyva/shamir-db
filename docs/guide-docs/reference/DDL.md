@@ -402,7 +402,6 @@ used:
 | open requests, transactions, cursors, sessions | [Floor 7](../guide/07-operations.md#поиск-и-отмена-зависшего-запроса) |
 | replication profiles, publications, subscriptions | [Floor 8](../guide/08-interconnect.md) |
 | folders of functions, export of a function | [Floor 5](../guide/05-functions.md) |
-| moving a table to another storage engine (experimental) | [Known limitations](../KNOWN_LIMITATIONS.md#2-schemas) |
 
 ## All operations by name
 
