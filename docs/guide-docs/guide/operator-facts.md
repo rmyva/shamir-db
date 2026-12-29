@@ -9,7 +9,7 @@
 Тест `test_limit_pushdown_no_order_by_matches_full_projection` (`crates/engine/shamir-engine/src/table/tests/index_lifecycle/base_index/index_scan_tests.rs`, fixture at line 76) proves only that `LIMIT` preserves the full result's order. Its fixture creates `status_idx` and filters on `status`, so it does not prove unindexed scan order.
 
 
-Архив для целевой платформы `x86_64-unknown-linux-gnu` собирается в задании на runner `ubuntu-latest` (`.github/workflows/package-artifacts.yml`). Образы `rust:1.95-bookworm` и `debian:bookworm-slim` используются в отдельном задании сборки Docker-образа и проверки его запуска (`package-artifacts.yml`), а не при сборке архива. Эти сведения не устанавливают минимальную glibc ABI или минимальную поддерживаемую версию Linux.
+Архив для целевой платформы `x86_64-unknown-linux-gnu` собирается в задании на runner `ubuntu-latest` (`.github/workflows/package-artifacts.yml`). Образы `rust:1.95-bookworm` и `debian:bookworm-slim` используются в отдельном задании сборки Docker-образа и проверки его запуска (`package-artifacts.yml`), а не при сборке архива.
 
-Минимальные версии glibc и ОС для исполняемого файла Linux из архива не заявляются: runner сборки не доказывает совместимость с более ранней системой. Минимальную runtime-платформу можно заявить только после ABI-инспекции и проверки запуска на выбранной базовой системе.
+Исполняемому файлу Linux из архива нужна glibc 2.39 или новее (Ubuntu 24.04, Debian 13): проверка архива читает нужные ему версии символов и не пропускает более новые (`packaging/licenses/server_archive.py`). Запуск проверяется только на runner сборки, другие дистрибутивы не проверялись. На более старой системе соберите сервер из исходников или Docker-образ.
 

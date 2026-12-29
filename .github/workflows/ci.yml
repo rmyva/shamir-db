@@ -1710,9 +1710,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/client-ts"
-          (cd crates/client/shamir-client-ts && npm pack --pack-destination "$RUNNER_TEMP/client-ts")
+          tarball="$(cd crates/client/shamir-client-ts && npm pack --pack-destination "$RUNNER_TEMP/client-ts" | tail -n 1)"
           cd "$RUNNER_TEMP/consumer"
-          npm install "$RUNNER_TEMP/client-ts/shamir-client-0.1.0-alpha.1.tgz"
+          npm install "$RUNNER_TEMP/client-ts/$tarball"
           node execute-smoke.js with-peer
       # Copy the consumer source + tsconfig next to the consumer's
       # node_modules so Node16 module resolution finds the installed

@@ -118,7 +118,8 @@ class Extract(unittest.TestCase):
     def test_the_ts_raw_pack_filename_is_unaffected(self):
         # @shamir/client also packs scope-stripped as shamir-client-<v>.tgz.
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("client-ts/shamir-client-0.1.0-alpha.1.tgz", ci)
+        # `npm pack` prints the name: a new version needs no change here.
+        self.assertIn('npm install "$RUNNER_TEMP/client-ts/$tarball"', ci)
         packaging = (WORKFLOWS / "package-artifacts.yml").read_text(encoding="utf-8")
         self.assertIn("mv shamir-client-*.tgz", packaging)
 

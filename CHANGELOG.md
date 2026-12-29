@@ -112,6 +112,11 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   profiles and, on Linux, the systemd unit. The client attachments have their
   `.release-meta` files, and `VERIFY.md` covers all six archives. A release is created
   only with exactly these archives and with matching checksums and signatures.
+- Release archives: the Windows server and the Node binding no longer need the Visual C++
+  runtime. Unpacking a server archive or the Rust bundle no longer changes the owner of
+  the directory it is unpacked into. The TypeScript package contains its licence texts.
+  The README of the archive says what each system needs: glibc 2.39 on Linux, the removal
+  of the quarantine mark on macOS.
 - Vector index: records inserted at the same time into an empty graph (the first batch,
   the rebuild at start, the switch to SQ8, compaction) could stay without links, and a search did
   not find them. A saved snapshot keeps such a graph over a restart; dropping and

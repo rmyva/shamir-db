@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import pathlib
 import tarfile
 import tempfile
@@ -53,6 +54,8 @@ class ClientPackageTests(unittest.TestCase):
             ("package/dist/index.js", b"export {}\n"),
             ("package/dist/index.d.ts", b"export declare function login(): Promise<unknown>;\n"),
             ("package/dist/browser.js", b"export {}\n"),
+            ("package/LICENSE-MIT", b"MIT\n"),
+            ("package/LICENSE-APACHE", b"Apache\n"),
         ])
 
     def node_tarball(self, name: str = "shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz") -> pathlib.Path:
@@ -78,6 +81,48 @@ class ClientPackageTests(unittest.TestCase):
         ):
             packages.verify(kind, file, "pr-7", "abc123",
                             node_loader_reference=NODE_LOADER if kind == "node" else None)
+
+    def test_the_checksum_line_ends_with_a_plain_newline_on_every_system(self) -> None:
+        file = self.ts_tarball()
+        line = file.with_name(file.name + ".sha256").read_bytes()
+        self.assertEqual(line, f"{packages.sha256_file(file)}  {file.name}\n".encode())
+
+    def test_verify_rejects_a_ts_tarball_without_its_licences(self) -> None:
+        file = self.build("shamir-client-ts-pr-7.tgz", [
+            ("package/package.json", TS_PACKAGE_JSON),
+            ("package/dist/index.js", b"export {}\n"),
+            ("package/dist/index.d.ts", b"export {}\n"),
+            ("package/dist/browser.js", b"export {}\n"),
+        ])
+        with self.assertRaisesRegex(packages.PackageError, "LICENSE-MIT, package/LICENSE-APACHE"):
+            packages.verify("ts", file, "pr-7", "abc123")
+
+    def test_the_ts_package_lists_the_licences_npm_would_leave_out(self) -> None:
+        manifest = SOURCE.parents[2] / "crates/client/shamir-client-ts/package.json"
+        files = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+        self.assertLessEqual({"LICENSE-MIT", "LICENSE-APACHE"}, set(files))
+
+    def test_verify_rejects_an_entry_for_the_current_directory(self) -> None:
+        root = pathlib.Path(tempfile.mkdtemp())
+        file = root / "shamir-client-bundle-pr-7.tar.gz"
+        with tarfile.open(file, "w:gz") as archive:
+            entry = tarfile.TarInfo(".")
+            entry.type = tarfile.DIRTYPE
+            archive.addfile(entry)
+        packages.record(file, "pr-7", "abc123")
+        with self.assertRaisesRegex(packages.PackageError, "owner of the directory"):
+            packages.verify("rust-bundle", file, "pr-7", "abc123")
+
+    def test_verify_rejects_a_node_module_that_needs_the_visual_cpp_runtime(self) -> None:
+        file = self.build("shamir-client-node-x86_64-pc-windows-msvc-pr-7.tgz", [
+            ("package/package.json", NODE_PACKAGE_JSON),
+            ("package/js/wrapper.js", b"\n"),
+            ("package/js/wrapper.d.ts", b"\n"),
+            ("package/native/index.js", NODE_LOADER),
+            ("package/native/shamir-client.win32-x64-msvc.node", b"\0VCRUNTIME140.dll\0"),
+        ])
+        with self.assertRaisesRegex(packages.PackageError, "Visual C"):
+            packages.verify("node", file, "pr-7", "abc123", node_loader_reference=NODE_LOADER)
 
     def test_verify_rejects_a_filename_mislabeled_for_the_release(self) -> None:
         file = self.rust_bundle(name="shamir-client-bundle-pr-8.tar.gz")

@@ -19,6 +19,9 @@ The release has six signed archives/attachments:
 
 Each has `<archive>.sha256` in coreutils format (`<64 lowercase hex>  <filename>`) and `<archive>.bundle` containing the keyless Sigstore signature. Each client attachment also has a `<archive>.release-meta` sidecar with its release tag and source revision; the release attaches these metadata files too. The sidecars are not signed and are not bound by cosign.
 
+The signatures need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+3 or newer (`cosign version`); an older one can reject a good archive.
+
 ## Linux / macOS
 
 Keep each archive, `.sha256`, and `.bundle` together. Verify the checksum **and

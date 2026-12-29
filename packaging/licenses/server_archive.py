@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import hashlib
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -22,6 +23,8 @@ PROFILES = (
     "server.medium.example.ktav",
     "server.large.example.ktav",
 )
+# The newest glibc symbol version the archive README allows the Linux binary to need.
+GLIBC_MINOR = 39
 COMMON = ("LICENSE-MIT", "LICENSE-APACHE", "README.md", "VERIFY.md", *PROFILES, "THIRD-PARTY-LICENSES")
 
 
@@ -42,6 +45,8 @@ def contents(archive: pathlib.Path, kind: str) -> dict[str, bytes]:
     with tarfile.open(archive, "r:gz") as package:
         for item in package.getmembers():
             name = item.name.removeprefix("./")
+            if item.name in (".", "./"):
+                raise ValueError("an entry for `.` changes the owner of the directory it is unpacked into")
             if item.isdir():
                 continue
             if not item.isfile():
@@ -64,7 +69,18 @@ def verify(archive: pathlib.Path, kind: str, stage: pathlib.Path, windows: bool,
     expected = {name: (stage / name).read_bytes() for name in expected_names}
     if set(actual) != expected_names or actual != expected:
         raise ValueError(f"archive contents mismatch: missing={sorted(expected_names - set(actual))}, extra={sorted(set(actual) - expected_names)}")
+    verify_needs(actual[binary], windows, linux)
     return pathlib.Path(binary)
+
+
+def verify_needs(binary: bytes, windows: bool, linux: bool) -> None:
+    """The binary needs nothing from the system that the archive README does not name."""
+    if windows and b"VCRUNTIME140" in binary.upper():
+        raise ValueError("the server needs the Visual C++ runtime: build it with +crt-static")
+    if linux:
+        newest = max((int(minor) for minor in re.findall(rb"GLIBC_2\.(\d+)", binary)), default=0)
+        if newest > GLIBC_MINOR:
+            raise ValueError(f"the server needs glibc 2.{newest}, the archive README says 2.{GLIBC_MINOR}")
 
 
 def verify_checksum(archive: pathlib.Path) -> None:

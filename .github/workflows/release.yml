@@ -361,6 +361,28 @@ jobs:
           # regular workspace member; do NOT bump package.json to match).
           # Release smoke runs via package-artifacts.yml; there is no npm
           # registry publishing step.
+      - name: Check the TypeScript package matches the pushed tag
+        # Its archive is named after the tag, so the package inside must have that
+        # version, and the Node binding must ask for exactly that peer.
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="${GITHUB_REF_NAME#v}"
+          ts=crates/client/shamir-client-ts
+          node=crates/client/shamir-client-node
+          failed=0
+          check() {
+            if [ "$2" != "$expected" ]; then
+              echo "::error::$1 says '$2', the tag says '$expected'"
+              failed=1
+            fi
+          }
+          check "$ts/package.json" "$(jq -r '.version' "$ts/package.json")"
+          check "$ts/package-lock.json" "$(jq -r '.version' "$ts/package-lock.json")"
+          check "$ts/package-lock.json (root package)" "$(jq -r '.packages[""].version' "$ts/package-lock.json")"
+          check "$node/package.json (peer)" "$(jq -r '.peerDependencies["@shamir/client"]' "$node/package.json")"
+          check "$node/package-lock.json (peer)" "$(jq -r '.packages[""].peerDependencies["@shamir/client"]' "$node/package-lock.json")"
+          exit "$failed"
       - name: Check CHANGELOG.md has appropriate content
         # The exact `## [<version>]` heading of this tag at the start of a line
         # (F-31/#824), compared as fixed text: no regex, nothing to escape.
@@ -585,11 +607,14 @@ jobs:
             NOTES="Pre-release build of ${GITHUB_REF_NAME}. See [CHANGELOG.md](CHANGELOG.md)."
           fi
           NOTES+="$(printf '\n\nVerify archive checksums and signatures using [deploy/VERIFY.md](https://github.com/shamir-db/shamir-db/blob/%s/deploy/VERIFY.md).' "$GITHUB_REF_NAME")"
-          PREAMBLE="**Alpha preview of a single-node database — not for production data.**
-          Experimental (may change or be removed): leader-follower replication, the
-          storage-migration API (disabled by default), server-side Rust-to-WASM compilation.
-          No point-in-time recovery (restoring an online backup needs a stopped server),
-          no in-place upgrade between alpha versions — on-disk format, wire protocol and APIs may change incompatibly.
+          case "$VER" in
+            *-*) STATUS="Pre-release" ;;
+            *) STATUS="Early release" ;;
+          esac
+          PREAMBLE="**${STATUS} of a single-node database — not recommended for production data.**
+          Experimental (may change or be removed): leader-follower replication.
+          No point-in-time recovery (restoring an online backup needs a stopped server).
+          The on-disk format, the wire protocol and the APIs may still change incompatibly between versions.
           See docs/guide-docs/KNOWN_LIMITATIONS.md."
           printf '%s\n\n%s\n' "${PREAMBLE}" "${NOTES}" > release-notes.md
           echo "--- release notes ---"

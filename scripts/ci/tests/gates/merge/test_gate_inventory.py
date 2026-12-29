@@ -1,5 +1,6 @@
 """Inventory checks for the CI merge gate and its narrowly allowed tree skips."""
 
+import json
 import os
 import re
 import shutil
@@ -772,6 +773,47 @@ class ReleaseSafetyTest(unittest.TestCase):
         self.assertIn("correct-010-body", notes)
         for wrong in ("wrong-0x1x0-body", "wrong-0101-body"):
             self.assertNotIn(wrong, notes)
+        # v0.1.0 is no pre-release, and what is gone is not advertised.
+        self.assertTrue(notes.startswith("**Early release of a single-node database"), notes)
+        for gone in ("Alpha", "storage-migration", "Rust-to-WASM"):
+            self.assertNotIn(gone, notes)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq are required")
+    def test_the_typescript_version_must_match_the_tag(self):
+        job = job_block(read_workflow(RELEASE), "version-consistency")
+        scripts = [s for s in run_blocks(job) if "shamir-client-ts" in s]
+        self.assertEqual(len(scripts), 1)
+        peer = {"peerDependencies": {"@shamir/client": "0.1.0"}}
+        good = {
+            "shamir-client-ts/package.json": {"version": "0.1.0"},
+            "shamir-client-ts/package-lock.json": {"version": "0.1.0", "packages": {"": {"version": "0.1.0"}}},
+            "shamir-client-node/package.json": peer,
+            "shamir-client-node/package-lock.json": {"packages": {"": peer}},
+        }
+        old_peer = {"peerDependencies": {"@shamir/client": "0.1.0-alpha.1"}}
+        stale = {
+            "shamir-client-ts/package.json": {"version": "0.1.0-alpha.1"},
+            "shamir-client-ts/package-lock.json": {"version": "0.1.0", "packages": {"": {"version": "0.1.0-alpha.1"}}},
+            "shamir-client-node/package.json": old_peer,
+            "shamir-client-node/package-lock.json": {"packages": {"": old_peer}},
+        }
+        for changed in (None, *stale):
+            files = dict(good)
+            if changed:
+                files[changed] = stale[changed]
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
+                for name, value in files.items():
+                    path = os.path.join(tmp, "crates", "client", name)
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        json.dump(value, handle)
+                done = subprocess.run(
+                    [shutil.which("bash")],
+                    input=("GITHUB_REF_NAME=v0.1.0\n%s" % scripts[0]).encode("utf-8"),
+                    cwd=tmp,
+                    capture_output=True,
+                )
+                self.assertEqual(done.returncode == 0, changed is None, done.stdout + done.stderr)
 
     def test_dependabot_sections_keep_their_directories_and_triggers(self):
         config = read_workflow(os.path.join(ROOT, ".github", "dependabot.yml"))

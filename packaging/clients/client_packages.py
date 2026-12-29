@@ -21,7 +21,8 @@ NODE_LOADER = "package/native/index.js"
 NODE_PACKAGE_NAME = "@shamir/client-node"
 REQUIRED_MEMBERS = {
     "rust-bundle": ("Cargo.toml", "Cargo.lock", "crates/client/shamir-client/src/lib.rs"),
-    "ts": ("package/dist/index.js", "package/dist/index.d.ts", "package/dist/browser.js"),
+    "ts": ("package/dist/index.js", "package/dist/index.d.ts", "package/dist/browser.js",
+           "package/LICENSE-MIT", "package/LICENSE-APACHE"),
     "node": ("package/package.json", "package/js/wrapper.js", "package/js/wrapper.d.ts", NODE_LOADER),
 }
 FILENAME_EXTENSION = {
@@ -52,6 +53,8 @@ def tar_members(path: pathlib.Path) -> dict[str, bytes]:
     members: dict[str, bytes] = {}
     with tarfile.open(path, "r:gz") as archive:
         for member in archive.getmembers():
+            if member.name in (".", "./"):
+                raise PackageError(f"{path.name}: an entry for `.` changes the owner of the directory it is unpacked into")
             if not member.isfile():
                 continue
             name = member.name.removeprefix("./")
@@ -93,7 +96,8 @@ def require_members(members: dict[str, bytes], required: tuple[str, ...], source
 
 
 def record(file: pathlib.Path, tag: str, revision: str) -> None:
-    file.with_name(file.name + ".sha256").write_text(f"{sha256_file(file)}  {file.name}\n", encoding="utf-8")
+    # Bytes: a text file written on Windows would end its line with CRLF, which `sha256sum -c` rejects.
+    file.with_name(file.name + ".sha256").write_bytes(f"{sha256_file(file)}  {file.name}\n".encode("utf-8"))
     file.with_name(file.name + ".release-meta").write_text(manifest_text(tag, revision), encoding="utf-8")
 
 
@@ -144,8 +148,11 @@ def verify(kind: str, file: pathlib.Path, tag: str, revision: str,
                 f"{file.name}: packaged node loader {NODE_LOADER} does not match the trusted "
                 "reference loader captured before the build"
             )
-        if not any(name.startswith("package/native/") and name.endswith(".node") for name in members):
+        modules = [data for name, data in members.items() if name.startswith("package/native/") and name.endswith(".node")]
+        if not modules:
             raise PackageError(f"{file.name}: native binding tarball carries no prebuilt .node module")
+        if any(b"VCRUNTIME140" in data.upper() for data in modules):
+            raise PackageError(f"{file.name}: the .node module needs the Visual C++ runtime: build it with +crt-static")
 
 
 def main() -> int:

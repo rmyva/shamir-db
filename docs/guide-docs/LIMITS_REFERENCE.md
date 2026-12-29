@@ -119,7 +119,7 @@ Logical-dump record keys must be exactly 16 bytes (record ID), checked by logica
 Logical-dump import identities and ACL inventories each have inline `4096` guards in `crates/server/shamir-server/src/boot/config/diagnostics/logical/logical_import/load/preflight.rs`. This is an inline check, not a constant-backed table entry; import preflight refuses inventories over 4,096.
 
 - No total-size cap for ordinary offline backup/restore was established in the reviewed sources; seed limits above apply only to the seed format.
-- Minimum glibc/OS for the Linux release binary is not verified from the workflow; see [operator facts](./guide/operator-facts.md).
+- The Linux release binary needs glibc 2.39 or newer; it is started only on the build runner; see [operator facts](./guide/operator-facts.md).
 
 ## Function calls (WASM)
 

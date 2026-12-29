@@ -6,7 +6,7 @@ This page records checked-in implementation facts and the release policy settled
 
 ### Release stages and wire-version negotiation
 
-The workspace version in the release workflow is `0.1.0-alpha.1`. The workflow marks pushed `v*` releases as prereleases and checks Cargo workspace versions (`.github/workflows/release.yml:25–30,332–363`). The changelog says alpha-to-alpha compatibility is not guaranteed and no stable release has been published (`CHANGELOG.md:5–15`). The release workflow does not define an RC stage.
+The workspace version in the release workflow is `0.1.0-alpha.1`. The workflow marks a pushed `v*` tag with a suffix (`v0.2.0-rc.1`) as a prerelease and one without as a release, and checks that the Cargo workspace versions and the TypeScript package match the tag (`.github/workflows/release.yml`, job `version-consistency`). The changelog says alpha-to-alpha compatibility is not guaranteed and no stable release has been published (`CHANGELOG.md:5–15`). The release workflow does not define an RC stage.
 
 There are distinct protocol version axes:
 

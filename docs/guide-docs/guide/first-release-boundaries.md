@@ -20,9 +20,9 @@ Release workflow собирает архивы для следующих targets
 | `aarch64-apple-darwin` | `macos-latest` | `.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` |
 
-Это archive targets, которые собирает release workflow; таблица не утверждает runtime floor или совместимость ABI с более ранними системами.
+Это archive targets, которые собирает release workflow. Программам для Windows не нужен отдельный Visual C++ runtime.
 
-**Linux baseline — not claimed.** Архивный бинарник собирается на `ubuntu-latest`. `rust:1.95-bookworm` и `debian:bookworm-slim` относятся к отдельной Docker build/smoke-test job (`package-artifacts.yml`), не к сборке Linux archive. Эти сведения не устанавливают минимальную glibc или минимальную поддерживаемую версию Linux. Подтверждённые targets — только цели сборки архивов, а не подтверждённая runtime-матрица. Минимальную runtime-платформу можно заявить только после ABI-инспекции и проверки запуска на выбранной системе.
+**Linux baseline — glibc 2.39** (Ubuntu 24.04, Debian 13). Архивный бинарник собирается на `ubuntu-latest`, проверка архива не пропускает символы новее. `rust:1.95-bookworm` и `debian:bookworm-slim` относятся к отдельной Docker build/smoke-test job (`package-artifacts.yml`), не к сборке Linux archive. Подтверждённые targets — только цели сборки архивов, а не подтверждённая runtime-матрица: запуск проверяется на runner сборки.
 
 **Различия платформ.**
 

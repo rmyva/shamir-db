@@ -52,6 +52,9 @@ jobs:
           python3 -I packaging/licenses/collect.py --profile server --target '${{ matrix.target }}' --output stage/THIRD-PARTY-LICENSES
           cp stage/THIRD-PARTY-LICENSES "NOTICE-${{ matrix.target }}"
       - name: Build release binary
+        env:
+          # Without it the server needs the Visual C++ runtime, which a clean Windows lacks.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --locked -p shamir-server --target ${{ matrix.target }}
       - name: Stage release files
         shell: bash
@@ -74,8 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           archive='shamir-server-${{ env.PACKAGE_TAG }}-${{ matrix.target }}.tar.gz'
-          # Without it macOS adds `._*` files with the extended attributes.
-          COPYFILE_DISABLE=1 tar -C stage -czf "$archive" .
+          owner=()
+          if [ '${{ runner.os }}' = Linux ]; then owner=(--owner=0 --group=0 --numeric-owner); fi
+          # The names, not `.`: its entry would give the reader's directory the owner of the runner.
+          # Without COPYFILE_DISABLE macOS adds `._*` files with the extended attributes.
+          COPYFILE_DISABLE=1 tar -C stage ${owner[@]+"${owner[@]}"} -czf "$archive" $(ls -A stage)
           sha256sum "$archive" > "$archive.sha256"
       - name: Package and validate zip
         if: matrix.archive == 'zip'
@@ -235,7 +241,7 @@ jobs:
         run: |
           set -euo pipefail
           archive='shamir-client-bundle-${{ env.PACKAGE_TAG }}.tar.gz'
-          tar -C stage -czf "$archive" .
+          tar -C stage --owner=0 --group=0 --numeric-owner -czf "$archive" $(ls -A stage)
           python3 -I packaging/clients/client_packages.py record --file "$archive" --tag '${{ env.PACKAGE_TAG }}' --revision "$(git rev-parse HEAD)"
       - name: Verify the bundle against the release
         shell: bash
@@ -403,6 +409,8 @@ jobs:
         run: cp crates/client/shamir-client-node/native/index.js "$RUNNER_TEMP/node-loader-reference.js"
       - name: Build the release binding
         working-directory: crates/client/shamir-client-node
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static  # no Visual C++ runtime needed
         run: npm ci && npm run build
       - name: Package, checksum and verify the tarball
         shell: bash

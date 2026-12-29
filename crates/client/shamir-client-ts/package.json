@@ -26,7 +26,9 @@
     "./dist/index.js": "./dist/browser.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "scripts": {
     "build": "tsc -p configs/tsconfig.build.json",

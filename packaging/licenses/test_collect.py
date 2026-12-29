@@ -367,6 +367,27 @@ class CollectorFixtures(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_archive.verify(windows, "zip", stage, windows=True)
 
+    def test_a_server_archive_has_no_entry_for_the_current_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            stage = pathlib.Path(directory) / "stage"
+            stage.mkdir()
+            (stage / "README.md").write_bytes(b"text")
+            archive = pathlib.Path(directory) / "server.tar.gz"
+            with tarfile.open(archive, "w:gz") as handle:
+                handle.add(stage, arcname=".")
+            with self.assertRaisesRegex(ValueError, "owner of the directory"):
+                server_archive.contents(archive, "tar")
+
+    def test_the_server_needs_only_what_its_readme_names(self) -> None:
+        readme = (pathlib.Path(__file__).parents[2] / "deploy/archive-README.md").read_text(encoding="utf-8")
+        self.assertIn(f"glibc 2.{server_archive.GLIBC_MINOR} ", readme)
+        server_archive.verify_needs(b"\0GLIBC_2.4\0GLIBC_2.39\0", windows=False, linux=True)
+        with self.assertRaisesRegex(ValueError, "glibc 2.41"):
+            server_archive.verify_needs(b"\0GLIBC_2.41\0GLIBC_2.5\0", windows=False, linux=True)
+        server_archive.verify_needs(b"\0KERNEL32.dll\0", windows=True, linux=False)
+        with self.assertRaisesRegex(ValueError, "runtime"):
+            server_archive.verify_needs(b"\0VCRUNTIME140.dll\0", windows=True, linux=False)
+
     def test_server_archive_checksum_has_the_documented_form(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             archive = pathlib.Path(directory) / "server.zip"

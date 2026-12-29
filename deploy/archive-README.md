@@ -2,6 +2,12 @@
 
 The archive contains the server executable, MIT and Apache-2.0 licenses, `THIRD-PARTY-LICENSES`, `VERIFY.md`, four configuration profiles, and this README. Linux archives also include `shamir-db.service`; macOS and Windows archives do not.
 
+## What it needs
+
+- Linux: x86_64 with glibc 2.39 or newer (Ubuntu 24.04, Debian 13; `ldd --version` shows yours). On an older system build the server from source or use the Docker image recipe `deploy/Dockerfile` of the repository.
+- macOS: Apple Silicon. The program is not notarized: after a download with a browser macOS blocks it. Verify the archive as `VERIFY.md` says, then run `xattr -d com.apple.quarantine shamir-server` in the extracted directory.
+- Windows: x64. No other runtime has to be installed.
+
 ## Choose a profile
 
 - `server.small.example.ktav`: 1–2 GiB host (about 1.5 GiB budget); 64 MiB Argon2 memory × 6 concurrent KDFs, approximately 384 MiB matrix memory.
@@ -13,7 +19,7 @@ These are Argon2 matrix estimates only, not total process-memory limits. See eac
 
 ## Start directly
 
-Extract the archive, copy the selected profile to `server.ktav`, edit its paths and addresses, then run from the extracted directory:
+Extract the archive into a new, empty directory, copy the selected profile to `server.ktav`, edit its paths and addresses, then run from the extracted directory:
 
 ```sh
 cp server.example.ktav server.ktav
