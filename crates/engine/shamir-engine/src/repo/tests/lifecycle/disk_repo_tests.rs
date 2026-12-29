@@ -22,8 +22,7 @@ use crate::repo::{BoxRepoFactory, RepoFactory, RepoInstance};
 use crate::table::{TableConfig, TableManager};
 use crate::tx::IsolationLevel;
 
-/// Not a latency assertion: Windows CI runners stall fsync for 10+ s at times.
-/// The hang detector is nextest's per-test timeout.
+/// The shutdown's internal flush budget; outer test timeouts bound hangs.
 const FLUSH_BUDGET: Duration = Duration::from_secs(3600);
 
 /// Far more than a write-back buffer drains while the calls below run.
@@ -162,7 +161,10 @@ async fn a_clean_shutdown_stores_the_count() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, table) = open_items(dir.path()).await;
     commit_rows(&repo, &table, 3).await;
-    repo.shutdown_clean(FLUSH_BUDGET).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), repo.shutdown_clean(FLUSH_BUDGET))
+        .await
+        .expect("shutdown stage: count persistence")
+        .unwrap();
     abandon(repo, table).await;
 
     let (_repo, table) = open_items(dir.path()).await;
@@ -220,7 +222,10 @@ async fn a_stored_count_without_a_stamp_is_not_believed() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, table) = open_items(dir.path()).await;
     commit_rows(&repo, &table, 3).await;
-    repo.shutdown_clean(FLUSH_BUDGET).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), repo.shutdown_clean(FLUSH_BUDGET))
+        .await
+        .expect("shutdown stage: unstamped count recovery")
+        .unwrap();
     let info = table.info_store();
     let key = |k: MetaKey| RecordKey::from_slice(k.as_record_id().as_bytes());
     info.set(key(MetaKey::Count), encode_count(999).unwrap())
@@ -239,7 +244,10 @@ async fn writes_after_a_flush_void_its_counts() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, table) = open_items(dir.path()).await;
     commit_rows(&repo, &table, 2).await;
-    repo.shutdown_clean(FLUSH_BUDGET).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(120), repo.shutdown_clean(FLUSH_BUDGET))
+        .await
+        .expect("shutdown stage: invalidate flushed counts")
+        .unwrap();
     commit_rows(&repo, &table, 2).await;
     abandon(repo, table).await;
 

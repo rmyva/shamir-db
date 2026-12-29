@@ -25,6 +25,9 @@ pub fn create_dir_all_synced_with(path: &Path, builder: &DirBuilder) -> io::Resu
         .ancestors()
         .take_while(|dir| !dir.as_os_str().is_empty() && !dir.is_dir())
         .collect();
+    if let Some(first_missing) = missing.last() {
+        sync_existing_parent(parent_of(parent_of(first_missing)))?;
+    }
     for dir in missing.iter().rev() {
         let created = match builder.create(dir) {
             Ok(()) => true,
@@ -45,8 +48,9 @@ pub fn create_dir_all_synced_with(path: &Path, builder: &DirBuilder) -> io::Resu
 
 /// For a directory about to be used, once per open: create what is missing,
 /// else sync its parent again, since a crash may have come between the creation
-/// and the sync. A parent this account may not open is logged, not refused: the
-/// directory was there before.
+/// and the sync. A parent this account may not open, or one on a file system
+/// without a sync of directories, is logged, not refused: the directory was there
+/// before.
 pub fn open_dir_synced(path: &Path) -> io::Result<()> {
     open_dir_synced_with(path, &DirBuilder::new())
 }
@@ -56,8 +60,19 @@ pub fn open_dir_synced_with(path: &Path, builder: &DirBuilder) -> io::Result<()>
     if create_dir_all_synced_with(path, builder)? {
         return Ok(());
     }
-    match sync_dir(parent_of(path)) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+    sync_existing_parent(parent_of(path))
+}
+
+fn sync_existing_parent(parent: &Path) -> io::Result<()> {
+    match sync_dir(parent) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
             log::warn!("{e}");
             Ok(())
         }
@@ -108,14 +123,14 @@ pub struct SyncedDir {
 #[cfg(any(test, feature = "test-util"))]
 static SYNCED: Mutex<Vec<SyncedDir>> = Mutex::new(Vec::new());
 #[cfg(any(test, feature = "test-util"))]
-static FAILING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static FAILING: Mutex<Vec<(PathBuf, io::ErrorKind)>> = Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "test-util"))]
 fn record(dir: &Path, new_entry: Option<&Path>) -> io::Result<()> {
     let mut failing = FAILING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(at) = failing.iter().position(|failed| failed == dir) {
-        failing.remove(at);
-        return Err(io::Error::other("injected directory sync failure"));
+    if let Some(at) = failing.iter().position(|(failed, _)| failed == dir) {
+        let (_, kind) = failing.remove(at);
+        return Err(io::Error::new(kind, "injected directory sync failure"));
     }
     SYNCED
         .lock()
@@ -142,8 +157,14 @@ pub fn synced_under(root: &Path) -> Vec<SyncedDir> {
 /// Fail the next sync of `dir`.
 #[cfg(any(test, feature = "test-util"))]
 pub fn fail_next_sync_of(dir: &Path) {
+    fail_next_sync_with(dir, io::ErrorKind::Other);
+}
+
+/// [`fail_next_sync_of`] with the kind of the error.
+#[cfg(any(test, feature = "test-util"))]
+pub fn fail_next_sync_with(dir: &Path, kind: io::ErrorKind) {
     FAILING
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(dir.to_path_buf());
+        .push((dir.to_path_buf(), kind));
 }

@@ -182,6 +182,19 @@ class GateInventoryTests(unittest.TestCase):
         ):
             self.assertIn(line + "\n", unit)
 
+    def test_release_test_matrices_are_serialized_by_needs_and_require_wasm(self):
+        text = without_comments(read_workflow(RELEASE))
+        test = job_block(text, "test")
+        integration = job_block(text, "integration")
+        self.assertIn("os: [ubuntu-latest, windows-latest, macos-latest]\n", test)
+        self.assertIn("os: [ubuntu-latest, windows-latest, macos-latest]\n", integration)
+        self.assertEqual(job_needs(text, "test"), ["clippy"])
+        self.assertEqual(job_needs(text, "integration"), ["test"])
+        for block in (test, integration):
+            self.assertNotIn("max-parallel:", block)
+            self.assertIn("targets: wasm32-unknown-unknown\n", block)
+            self.assertIn("SHAMIR_REQUIRE_WASM_TOOLCHAIN: '1'\n", block)
+
     def test_release_recursion_runs_outside_pull_requests(self):
         block = job_block(read_ci(), "recursion-release")
         self.assertIn(
@@ -249,10 +262,37 @@ class LiveEvidenceInventoryTests(unittest.TestCase):
         for attachment in (
             "shamir-client-bundle-*.tar.gz",
             "shamir-client-ts-*.tgz",
-            "shamir-client-node-*.tgz",
+            "shamir-client-node-x86_64-pc-windows-msvc-*.tgz",
         ):
-            for line in (attachment, attachment + ".sha256"):
-                self.assertRegex(release, r"(?m)^            artifacts/%s$" % re.escape(line))
+            for suffix in ("", ".sha256", ".bundle", ".release-meta"):
+                self.assertRegex(
+                    release,
+                    r"(?m)^            artifacts/\*\*/%s%s$"
+                    % (re.escape(attachment), re.escape(suffix)),
+                )
+        for archive in ("shamir-server-*.tar.gz", "shamir-server-*.zip"):
+            for suffix in ("", ".sha256", ".bundle"):
+                self.assertRegex(
+                    release,
+                    r"(?m)^            artifacts/\*\*/%s%s$"
+                    % (re.escape(archive), re.escape(suffix)),
+                )
+        self.assertRegex(release, r"(?m)^            artifacts/\*\*/\*\.cdx\.json$")
+
+        verification = release.index("name: Validate release archives and verify signatures")
+        notes = release.index("name: Extract release notes from CHANGELOG")
+        publish = release.index("uses: softprops/action-gh-release@")
+        self.assertLess(verification, notes)
+        self.assertLess(notes, publish)
+        verify_step = release[verification:notes]
+        self.assertIn("release_publication_check.py", verify_step)
+        notes_step = release[notes:publish]
+        self.assertIn("https://github.com/shamir-db/shamir-db/blob/%s/deploy/VERIFY.md", notes_step)
+        for package in (
+            "shamir-client-bundle-", "shamir-client-ts-",
+            "shamir-client-node-x86_64-pc-windows-msvc-",
+        ):
+            self.assertRegex(release, r"(?m)^            artifacts/\*\*/%s.*\.release-meta$" % re.escape(package))
 
     def test_live_lanes_fail_closed_on_their_own_evidence(self):
         for path in (RELEASE, NIGHTLY):
@@ -352,6 +392,9 @@ class LiveEvidenceInventoryTests(unittest.TestCase):
         self.assertNotIn("push:", text)
         self.assertIn("  schedule:\n", text)
         self.assertIn("  workflow_dispatch:\n", text)
+        self.assertIn("runs-on: macos-latest\n", text)
+        self.assertNotIn("inputs.runner", text)
+        self.assertNotIn("runner:\n", text)
         block = job_block(text, "macos")
         self.assertIn("max-parallel: 1\n", block)
         self.assertIn("--release", block)
@@ -480,7 +523,14 @@ class WorkflowSigningTests(unittest.TestCase):
         self.assertIn("if-no-files-found: error", sign)
         release = job_block(read_workflow(RELEASE), "github-release")
         self.assertIn("fail_on_unmatched_files: true", release)
-        self.assertIn("artifacts/*.bundle", release)
+        for pattern in (
+            "artifacts/**/shamir-server-*.tar.gz.bundle",
+            "artifacts/**/shamir-server-*.zip.bundle",
+            "artifacts/**/shamir-client-bundle-*.tar.gz.bundle",
+            "artifacts/**/shamir-client-ts-*.tgz.bundle",
+            "artifacts/**/shamir-client-node-x86_64-pc-windows-msvc-*.tgz.bundle",
+        ):
+            self.assertIn(pattern, release)
         attached = re.findall(r"(?m)^            artifacts/\S+$", release)
         self.assertEqual(
             [line for line in attached if re.search(r"\.(sig|pem)$", line)],
@@ -605,6 +655,47 @@ def cache_restores(text):
             if off_on_tag not in value:
                 found.append(value)
     return found
+
+
+class PackageArtifactsInventoryTests(unittest.TestCase):
+    def test_server_archive_smokes_unix_and_windows_and_stages_release_contents(self):
+        text = read_workflow(os.path.join(ROOT, ".github", "workflows", "package-artifacts.yml"))
+        build = job_block(text, "build")
+        self.assertIn("server_archive.py", build)
+        self.assertIn(".zip' zip stage --windows --smoke", build)
+        self.assertIn(".tar.gz' tar stage --linux --smoke", build)
+        for staged in (
+            "deploy/server.example.ktav",
+            "deploy/server.small.example.ktav",
+            "deploy/server.medium.example.ktav",
+            "deploy/server.large.example.ktav",
+            "deploy/VERIFY.md",
+            "deploy/shamir-db.service",
+        ):
+            self.assertIn(staged, build)
+        self.assertIn("if [ '${{ runner.os }}' = Linux ]; then cp deploy/shamir-db.service stage/shamir-db.service; fi", build)
+        self.assertIn(".tar.gz' tar stage --smoke", build)
+
+    def test_every_staged_file_selects_the_packaging_of_a_pull_request(self):
+        build = job_block(
+            read_workflow(os.path.join(ROOT, ".github", "workflows", "package-artifacts.yml")),
+            "build",
+        )
+        pattern = re.search(r"paths='(\^\(Cargo[^']+)'", read_ci()).group(1)
+        staged = set(re.findall(r"deploy/[\w.-]+", build))
+        self.assertGreaterEqual(len(staged), 7)
+        for path in sorted(staged):
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, path)), path)
+            self.assertRegex(path, pattern)
+
+    def test_validated_linux_notice_is_staged_and_consumed(self):
+        text = read_workflow(os.path.join(ROOT, ".github", "workflows", "package-artifacts.yml"))
+        notice = job_block(text, "linux-notice")
+        docker = job_block(text, "docker")
+        self.assertIn("name: notice-x86_64-unknown-linux-gnu", notice)
+        self.assertIn("name: validated-linux-notice", notice)
+        self.assertIn("name: validated-linux-notice", docker)
+        self.assertIn("needs: [build, linux-notice]", docker)
 
 
 class ReleaseSafetyTest(unittest.TestCase):

@@ -221,14 +221,18 @@ pub(super) fn verify_decoded_manifest_v2(
     let mut on_disk = Vec::new();
     collect_relative_file_paths(snapshot_dir, snapshot_dir, &mut on_disk)?;
     let mut disk_identities = BTreeSet::new();
+    let mut exact_disk_paths = BTreeSet::new();
     for path in &on_disk {
         let folded = path.to_lowercase();
         if !disk_identities.insert(folded.clone()) {
             return Err(BackupError::DuplicateManifestEntry(folded));
         }
+        exact_disk_paths.insert(path.as_str());
     }
     for entry in &decoded.files {
-        if let Some(message) = exact_spelling_mismatch(&entry.path, &on_disk) {
+        if let Some(message) =
+            exact_spelling_mismatch_with_lookup(&entry.path, &on_disk, &exact_disk_paths)
+        {
             return Err(BackupError::ManifestInvalid(message));
         }
     }
@@ -637,13 +641,26 @@ fn walk_confined(snapshot_dir: &Path, entry_path: &str) -> Result<PathBuf, Backu
 }
 
 /// Return a spelling diagnostic only when a case-folded disk identity exists.
+#[cfg(test)]
 pub(crate) fn exact_spelling_mismatch(entry_path: &str, on_disk: &[String]) -> Option<String> {
     if on_disk.iter().any(|path| path == entry_path) {
         return None;
     }
+    exact_spelling_mismatch_with_lookup(entry_path, on_disk, &BTreeSet::new())
+}
+
+pub(crate) fn exact_spelling_mismatch_with_lookup(
+    entry_path: &str,
+    on_disk: &[String],
+    exact_disk_paths: &BTreeSet<&str>,
+) -> Option<String> {
+    if exact_disk_paths.contains(entry_path) {
+        return None;
+    }
+    let folded = entry_path.to_lowercase();
     on_disk
         .iter()
-        .find(|path| path.to_lowercase() == entry_path.to_lowercase())
+        .find(|path| path.to_lowercase() == folded)
         .map(|actual| {
             format!(
                 "manifest entry \"{}\" does not match its exact on-disk spelling \"{}\"",

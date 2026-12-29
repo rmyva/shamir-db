@@ -646,6 +646,12 @@ pub async fn dump_snapshot_with_gen(
     keyspace: &str,
     gen: u32,
 ) -> Result<(), SnapshotError> {
+    // The parts below are read one after another: a fit in between would leave
+    // a snapshot whose maps and graph belong to different representations.
+    let settled = adapter
+        .settled_representation()
+        .ok_or_else(|| SnapshotError::Backend("SQ8 fit is not finished".into()))?;
+    let (_, quantized) = settled;
     let verified_active = match super::load::read_manifest(store, keyspace).await {
         Ok(active) => Some(active),
         Err(
@@ -711,7 +717,7 @@ pub async fn dump_snapshot_with_gen(
     //
     // `quant_dump` carries the manifest-side fields (chunk counts + basename)
     // out of the branch so the manifest writer below can populate them.
-    let (quant_dump, hasher) = if adapter.is_quantized() {
+    let (quant_dump, hasher) = if quantized {
         let q = adapter
             .quantizer()
             .ok_or_else(|| SnapshotError::Backend("fitted adapter has no quantizer".into()))?;
@@ -797,7 +803,7 @@ pub async fn dump_snapshot_with_gen(
     // NOT expose a `get_vector(id)` accessor — so the sidecar's `vectors_u8`
     // is the authoritative source for rescore + brute-force on load.
     let mut vectors_u8: Vec<(usize, Vec<u8>)> = Vec::new();
-    if adapter.is_quantized() {
+    if quantized {
         adapter.for_each_vector_u8(|internal, codes| vectors_u8.push((internal, codes.to_vec())));
     }
 
@@ -880,6 +886,11 @@ pub async fn dump_snapshot_with_gen(
         manifest_key(keyspace),
         Bytes::from(manifest_bytes),
     ));
+    if adapter.settled_representation() != Some(settled) {
+        return Err(SnapshotError::Backend(
+            "SQ8 fit overlapped the snapshot".into(),
+        ));
+    }
     store.transact(ops).await?;
     Ok(())
 }

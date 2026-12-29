@@ -10,7 +10,15 @@ For authoring and applying application schema migrations (`ApplicationMigrationS
 
 ## Install
 
-The package is not published to npm yet. Build it from the repository and install it by path:
+The package is not published to npm yet. A release carries it as
+`shamir-client-ts-<tag>.tgz`: check the checksum and the signature first, as
+[deploy/VERIFY.md](../../../../deploy/VERIFY.md) of the release tag says, then
+
+```bash
+npm i ./shamir-client-ts-<tag>.tgz
+```
+
+Or build it from the repository and install it by path:
 
 ```bash
 cd crates/client/shamir-client-ts && npm ci && npm run build
@@ -965,6 +973,20 @@ for await (const row of cursor) {
 
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
 again: the cursor keeps failing with that error, and `close()` releases it.
+
+## Live queries
+
+```ts
+const { subs } = await db.runLive(db.batch().subscribe('open', { table: 'orders' }));
+for await (const event of subs.open) {
+  if (done(event)) break;
+}
+await subs.open.unsubscribe();
+```
+
+`break`, `return()` and the function returned by `on()` only stop reading in this
+client; the server keeps the subscription until the connection closes or
+`unsubscribe()` ends it.
 
 ## Point read, operator calls, replication
 

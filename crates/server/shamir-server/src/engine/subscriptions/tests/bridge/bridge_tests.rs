@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_connect::server::conn_services::{PreparedPush, PushRejected, PushSink};
@@ -87,7 +87,9 @@ async fn journal_gap_retries_once_and_advances_sequence() {
     let sink = Arc::new(RetryGap(AtomicUsize::new(0)));
     let push: Arc<dyn PushSink> = sink.clone();
     let seq = AtomicU64::new(0);
-    crate::subscriptions::push::push_journal_gap(&rx.delivery_gate(), &push, 1, &seq, 10).await;
+    let slow = AtomicBool::new(false);
+    crate::subscriptions::push::push_journal_gap(&rx.delivery_gate(), &push, 1, &seq, &slow, 10)
+        .await;
     assert_eq!(seq.load(Ordering::Relaxed), 1);
     assert_eq!(sink.0.load(Ordering::Relaxed), 2);
 }

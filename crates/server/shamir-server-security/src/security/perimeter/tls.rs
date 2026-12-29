@@ -7,14 +7,15 @@
 //!   `shamir_transport_tcp::tls::generate_self_signed_server_cert`, persist
 //!   both PEMs, then load. Subject Alternative Names default to
 //!   `localhost` + every distinct IP literal among the configured listeners
-//!   so a single self-signed cert covers `127.0.0.1`, the LAN address, etc.
+//!   (a wildcard bind such as `0.0.0.0` adds only itself, not the LAN address).
 //! - **exactly one file exists** → refuse to start. Mismatched persistence
 //!   on disk is a configuration bug, not a state to silently recover from.
 //!
-//! Identity in this protocol is pinned at the application layer (Ed25519
-//! signature inside `auth_ok`), so the X.509 chain is informational only —
-//! a self-signed cert is fine for production. The protocol does not need a
-//! CA-issued cert for any security property.
+//! On `tls_exporter` listeners native Rust/Node clients pin the server's
+//! identity at the application layer (Ed25519 signature inside `auth_ok`), so
+//! a self-signed cert is enough for them. On `tls_no_export` the certificate
+//! is the only proof of the TLS peer: browsers, the TypeScript client and the
+//! browser profile verify it, so it must name the host and be trusted there.
 
 use std::fs;
 use std::io;

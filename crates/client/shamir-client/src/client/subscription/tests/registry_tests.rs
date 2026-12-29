@@ -447,6 +447,115 @@ async fn the_early_budget_counts_bytes() {
     assert_eq!(state.subs.early_bytes(), 0);
 }
 
+#[tokio::test]
+async fn closed_survives_full_per_key_early_buffer() {
+    let state = Lifecycle::new();
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        state.subs.route(envelope(800, seq));
+    }
+    state.subs.route(closed_envelope(800));
+    assert_eq!(state.subs.early_total(), EARLY_BUFFER_CAP);
+    assert_eq!(state.subs.early_bytes(), EARLY_BUFFER_CAP * 8);
+    assert_eq!(state.subs.terminal_only(), 0);
+    let (tx, mut rx) = mpsc::channel(EARLY_BUFFER_CAP);
+    let (term_tx, mut term_rx) = oneshot::channel();
+    state
+        .subs
+        .register(800, tx, term_tx)
+        .expect("open registration");
+    for seq in 0..EARLY_BUFFER_CAP as u64 {
+        let event = rx.try_recv().expect("buffered event");
+        assert_eq!(
+            (event.push, event.sub, event.seq),
+            (PushKind::Event, 800, seq)
+        );
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert!(matches!(
+        term_rx.try_recv(),
+        Ok(SubEnd::ServerClosed(PushEnvelope {
+            push: PushKind::Closed,
+            sub: 800,
+            ..
+        }))
+    ));
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(state.subs.early_bytes(), 0);
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
+}
+
+#[tokio::test]
+async fn closed_survives_full_aggregate_early_buffer() {
+    let state = Lifecycle::new();
+    for id in 0..EARLY_BUFFER_TOTAL_CAP as u64 {
+        state.subs.route(envelope(id, 0));
+    }
+    state.subs.route(closed_envelope(99_999));
+    assert_eq!(state.subs.early_total(), EARLY_BUFFER_TOTAL_CAP);
+    assert!(state.subs.contains(&99_999));
+    assert_eq!(state.subs.terminal_only(), 1);
+    let (tx, mut rx) = mpsc::channel(1);
+    let (term_tx, mut term_rx) = oneshot::channel();
+    state
+        .subs
+        .register(99_999, tx, term_tx)
+        .expect("open registration");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(PushEnvelope {
+            push: PushKind::Closed,
+            sub: 99_999,
+            ..
+        })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Disconnected)
+    ));
+    assert!(matches!(
+        term_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(state.subs.terminal_only(), 0);
+    assert_eq!(state.subs.early_total(), EARLY_BUFFER_TOTAL_CAP);
+    assert_eq!(state.subs.early_bytes(), EARLY_BUFFER_TOTAL_CAP * 8);
+    state.shutdown(CloseCause::PeerEof);
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(state.subs.early_bytes(), 0);
+}
+
+#[tokio::test]
+async fn terminal_only_ids_are_bounded_and_overflow_asks_to_close() {
+    let state = Lifecycle::new();
+    assert!(state.subs.route(envelope(1, 0)));
+    for id in 0..CLOSED_MARKS_CAP as u64 {
+        assert!(state.subs.route(closed_envelope(100_000 + id)));
+    }
+    assert_eq!(state.subs.terminal_only(), CLOSED_MARKS_CAP);
+
+    let overflow_id = 200_000;
+    assert!(!state.subs.route(closed_envelope(overflow_id)));
+    assert!(!state.subs.contains(&overflow_id));
+    assert_eq!(state.subs.terminal_only(), CLOSED_MARKS_CAP);
+
+    // An id with buffered events still keeps its own end.
+    assert!(state.subs.route(closed_envelope(1)));
+    let mut handle = register(&state, 1);
+    assert_eq!(handle.next().await, Some(envelope(1, 0)));
+    assert_eq!(handle.next().await, Some(closed_envelope(1)));
+    assert_eq!(handle.next().await, None);
+    assert_eq!(state.subs.terminal_only(), CLOSED_MARKS_CAP);
+
+    state.shutdown(CloseCause::PeerEof);
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(state.subs.early_bytes(), 0);
+    assert_eq!(state.subs.terminal_only(), 0);
+}
+
 #[test]
 fn dropped_pushes_are_logged_ever_more_rarely() {
     let logged: Vec<usize> = (1..=20).filter(|n| logs_drop(*n)).collect();
@@ -565,10 +674,11 @@ async fn an_early_closed_frame_ends_the_stream_right_after_registration() {
     let state = Lifecycle::new();
     state.subs.route(envelope(7, 0));
     state.subs.route(closed_envelope(7));
+    // Ignore duplicate Closed frames and late events. Only the first event
+    // counts against the ordinary early budget.
+    state.subs.route(closed_envelope(7));
     state.subs.route(envelope(7, 1));
-    // The frame after the Closed one is buffered too, but discarded at the
-    // flush (the route ends behind the terminal frame).
-    assert_eq!(state.subs.early_total(), 3);
+    assert_eq!(state.subs.early_total(), 1);
     let mut handle = register(&state, 7);
     assert_eq!(
         state.subs.early_total(),
@@ -593,9 +703,11 @@ async fn an_early_closed_frame_ends_the_stream_right_after_registration() {
 async fn a_lone_early_closed_frame_ends_the_stream_after_registration() {
     let state = Lifecycle::new();
     state.subs.route(closed_envelope(8));
-    assert_eq!(state.subs.early_total(), 1);
+    assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(state.subs.terminal_only(), 1);
     let mut handle = register(&state, 8);
     assert_eq!(state.subs.early_total(), 0);
+    assert_eq!(state.subs.terminal_only(), 0);
     assert_eq!(handle.next().await, Some(closed_envelope(8)));
     assert_eq!(handle.termination(), None);
     // Old code hung here: the registry held the sender for ever.

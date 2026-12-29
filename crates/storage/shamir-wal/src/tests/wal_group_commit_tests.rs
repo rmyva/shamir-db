@@ -66,6 +66,65 @@ async fn open_sink(dir: &TempDir) -> WalSink {
 }
 
 #[tokio::test]
+async fn file_partial_write_and_failed_rollback_fail_stops_until_reopen() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let dir = TempDir::new().unwrap();
+        let set = SegmentSet::open(dir.path().to_path_buf(), BIG_SEG)
+            .await
+            .unwrap();
+        let active = set.active_segment_for_test();
+        let sink = Arc::new(WalSink::File(set));
+        let gc = tracked_group(Arc::clone(&sink));
+
+        gc.append(entry(1, 10).encode().unwrap(), 10, WalDurability::Synced)
+            .await
+            .unwrap();
+        active.inject_partial_write_failure(7);
+        active.inject_rollback_failure();
+
+        let (ticket, completion) =
+            gc.append_ticketed(entry(2, 20).encode().unwrap(), 20, WalDurability::Synced);
+        assert_eq!(
+            completion.await,
+            Err(crate::wal_ticket::WalAppendError::Unknown)
+        );
+        assert_eq!(ticket.state(), crate::wal_ticket::WalTicketState::Unknown);
+        assert!(gc.requires_reopen(), "unknown write must stop the group");
+        assert_eq!(gc.segment_count(), 1, "must not create a successor segment");
+        assert!(gc
+            .append(entry(3, 30).encode().unwrap(), 30, WalDurability::Synced)
+            .await
+            .is_err());
+        assert_eq!(gc.segment_count(), 1, "stopped group must not rotate");
+        drop(active);
+        drop(gc);
+        drop(sink);
+
+        let reopened = Arc::new(open_sink(&dir).await);
+        let before = reopened.replay().await.unwrap();
+        assert_eq!(
+            before.iter().map(|item| item.txn_id).collect::<Vec<_>>(),
+            vec![1],
+            "reopen must discard the torn B frame and retain synced A"
+        );
+        let reopened_group = tracked_group(Arc::clone(&reopened));
+        reopened_group
+            .append(entry(3, 30).encode().unwrap(), 30, WalDurability::Synced)
+            .await
+            .unwrap();
+
+        let replayed = reopened.replay().await.unwrap();
+        assert_eq!(
+            replayed.iter().map(|item| item.txn_id).collect::<Vec<_>>(),
+            vec![1, 3],
+            "A remains exactly once; the failed B append must not reappear"
+        );
+    })
+    .await
+    .expect("file-backed WAL regression exceeded 120 seconds");
+}
+
+#[tokio::test]
 async fn buffered_append_durable() {
     let dir = TempDir::new().unwrap();
     let sink = Arc::new(open_sink(&dir).await);

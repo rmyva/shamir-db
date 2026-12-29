@@ -481,8 +481,8 @@ impl OwnedScalar {
 
     /// Compare a borrowed incoming `ScalarRef` against the owned running
     /// extreme. Mirrors `compare_values` / `scalar_ref_cmp` arm-for-arm:
-    /// Null==Null, Bool, Int/Int, **cross-type Int/F64**, F64/F64, Str/Str.
-    /// Returns `None` for non-comparable pairs (mismatched families, Bin).
+    /// Null==Null, Bool, Int/Int, **cross-type Int/F64**, F64/F64, Str/Str, Bin/Bin.
+    /// Returns `None` for non-comparable pairs (mismatched families).
     #[inline]
     fn cmp_scalar(&self, incoming: ScalarRef<'_>) -> Option<Ordering> {
         // Returns `self.cmp(incoming)` (current-vs-incoming) — the call sites
@@ -501,7 +501,8 @@ impl OwnedScalar {
             (OwnedScalar::F64(b), ScalarRef::Int(a)) => cmp_i64_f64(a, *b).map(Ordering::reverse),
             (OwnedScalar::F64(b), ScalarRef::F64(a)) => b.partial_cmp(&a),
             (OwnedScalar::Str(b), ScalarRef::Str(a)) => Some(b.as_ref().cmp(a)),
-            // Bin and cross-family pairs are non-comparable (mirrors
+            (OwnedScalar::Bin(b), ScalarRef::Bin(a)) => Some(b.as_ref().cmp(a)),
+            // Cross-family pairs are non-comparable (mirrors
             // `compare_values` returning `None`).
             _ => None,
         }

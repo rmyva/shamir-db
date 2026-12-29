@@ -85,6 +85,7 @@ pub(crate) struct SubscriptionRegistry {
     marks: Box<[AtomicU64]>,
     mark_cursor: AtomicUsize,
     dropped_full: AtomicUsize,
+    terminal_only: AtomicUsize,
     closed: Arc<ClosedState>,
 }
 
@@ -101,32 +102,37 @@ impl SubscriptionRegistry {
                 .collect(),
             mark_cursor: AtomicUsize::new(0),
             dropped_full: AtomicUsize::new(0),
+            terminal_only: AtomicUsize::new(0),
             closed,
         }
     }
 
     /// Reserve one slot and `bytes` of the aggregate early budget.
     fn reserve(&self, bytes: usize) -> bool {
-        let slot = self
+        if self
             .early_total
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < EARLY_BUFFER_TOTAL_CAP).then_some(count + 1)
             })
-            .is_ok();
-        if !slot {
+            .is_err()
+        {
             return false;
         }
-        let room = self
-            .early_bytes
+        if self.reserve_bytes(bytes) {
+            true
+        } else {
+            self.early_total.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+    }
+
+    fn reserve_bytes(&self, bytes: usize) -> bool {
+        self.early_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 held.checked_add(bytes)
                     .filter(|total| *total <= EARLY_BUFFER_BYTES_CAP)
             })
-            .is_ok();
-        if !room {
-            self.early_total.fetch_sub(1, Ordering::AcqRel);
-        }
-        room
+            .is_ok()
     }
 
     fn release(&self, items: &VecDeque<PushEnvelope>) {
@@ -134,10 +140,20 @@ impl SubscriptionRegistry {
             return;
         }
         let bytes: usize = items.iter().map(data_len).sum();
-        let old = self.early_total.fetch_sub(items.len(), Ordering::AcqRel);
+        let ordinary = items
+            .iter()
+            .filter(|env| env.push != PushKind::Closed)
+            .count();
+        let old = self.early_total.fetch_sub(ordinary, Ordering::AcqRel);
+        if items
+            .front()
+            .is_some_and(|env| env.push == PushKind::Closed)
+        {
+            self.terminal_only.fetch_sub(1, Ordering::AcqRel);
+        }
         let old_bytes = self.early_bytes.fetch_sub(bytes, Ordering::AcqRel);
         debug_assert!(
-            old >= items.len() && old_bytes >= bytes,
+            old >= ordinary && old_bytes >= bytes,
             "early-buffer reservation underflow"
         );
     }
@@ -220,25 +236,31 @@ impl SubscriptionRegistry {
     }
 
     /// Route one push: to the live sender, or into the early buffer when the
-    /// subscription has not registered yet.
-    pub(crate) fn route(&self, env: PushEnvelope) {
-        if self.route_precheck() {
-            let id = env.sub;
-            let evicted = self.route_apply(env);
-            if let Some((slot, displaced)) = evicted {
-                // The entry guard must be released before the ring eviction
-                // touches the map again (same ordering as `remove_owned`).
-                self.evict_displaced(slot, displaced);
-            }
-            self.route_cleanup(id);
+    /// subscription has not registered yet. `false`: the end of a
+    /// subscription could not be kept, so the connection must be closed
+    /// instead of leaving its stream without an end.
+    pub(crate) fn route(&self, env: PushEnvelope) -> bool {
+        if !self.route_precheck() {
+            return true;
         }
+        let id = env.sub;
+        let applied = self.route_apply(env);
+        if let Ok(Some((slot, displaced))) = applied {
+            // The entry guard must be released before the ring eviction
+            // touches the map again (same ordering as `remove_owned`).
+            self.evict_displaced(slot, displaced);
+        }
+        self.route_cleanup(id);
+        applied.is_ok()
     }
 
     fn route_precheck(&self) -> bool {
         !self.closed.is_closed()
     }
 
-    fn route_apply(&self, env: PushEnvelope) -> Option<(usize, u64)> {
+    /// Eviction info of a route ended here; `Err` when a `Closed` frame found
+    /// no room.
+    fn route_apply(&self, env: PushEnvelope) -> Result<Option<(usize, u64)>, ()> {
         let id = env.sub;
         let bytes = data_len(&env);
         let mut evicted = None;
@@ -250,7 +272,18 @@ impl SubscriptionRegistry {
                         evicted = Some((slot, displaced));
                     }
                 } else if let RouteState::Early(items) = entry.get_mut() {
-                    if items.len() >= EARLY_BUFFER_CAP {
+                    if items
+                        .back()
+                        .is_some_and(|last| last.push == PushKind::Closed)
+                    {
+                        return Ok(None);
+                    }
+                    if env.push == PushKind::Closed {
+                        if !self.reserve_bytes(bytes) {
+                            return Err(());
+                        }
+                        items.push_back(env);
+                    } else if items.len() >= EARLY_BUFFER_CAP {
                         tracing::debug!(
                             "reader_task: early buffer full for sub {id}; push dropped"
                         );
@@ -264,16 +297,30 @@ impl SubscriptionRegistry {
                 }
             }
             scc::hash_map::Entry::Vacant(entry) => {
-                if self.reserve(bytes) {
-                    entry.insert_entry(RouteState::Early(VecDeque::from([env])));
-                } else {
+                if env.push == PushKind::Closed {
+                    let admitted = self
+                        .terminal_only
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                            (count < CLOSED_MARKS_CAP).then_some(count + 1)
+                        })
+                        .is_ok();
+                    if !admitted {
+                        return Err(());
+                    }
+                    if !self.reserve_bytes(bytes) {
+                        self.terminal_only.fetch_sub(1, Ordering::AcqRel);
+                        return Err(());
+                    }
+                } else if !self.reserve(bytes) {
                     tracing::debug!(
                         "reader_task: aggregate early buffer full; push for sub {id} dropped"
                     );
+                    return Ok(None);
                 }
+                entry.insert_entry(RouteState::Early(VecDeque::from([env])));
             }
         }
-        evicted
+        Ok(evicted)
     }
 
     /// After a close, a buffer created or extended after the drain passed
@@ -444,7 +491,7 @@ impl SubscriptionRegistry {
             if let Some(hook) = after_apply {
                 hook.fire().await;
             }
-            if let Some((slot, displaced)) = evicted {
+            if let Ok(Some((slot, displaced))) = evicted {
                 self.evict_displaced(slot, displaced);
             }
             self.route_cleanup(id);
@@ -476,14 +523,17 @@ impl SubscriptionRegistry {
         self.early_total.load(Ordering::Acquire)
     }
 
-    /// Sum of the buffered envelopes actually held by the map; must equal
+    /// Sum of the ordinary buffered envelopes held by the map; must equal
     /// [`Self::early_total`] whenever no operation is in flight.
     #[cfg(test)]
     pub(crate) fn debug_early_total(&self) -> usize {
         let mut sum = 0;
         self.map.iter_sync(|_, state| {
             if let RouteState::Early(items) = state {
-                sum += items.len();
+                sum += items
+                    .iter()
+                    .filter(|env| env.push != PushKind::Closed)
+                    .count();
             }
             true
         });
@@ -503,6 +553,11 @@ impl SubscriptionRegistry {
             true
         });
         held
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terminal_only(&self) -> usize {
+        self.terminal_only.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

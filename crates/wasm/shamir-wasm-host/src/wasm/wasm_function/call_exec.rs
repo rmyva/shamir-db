@@ -126,7 +126,17 @@ impl ShamirFunction for WasmFunction {
         };
         let queued = Instant::now();
         let _place = gate.admit(class, limits.wall_clock_deadline).await?;
-        let deadline = limits.wall_clock_deadline.saturating_sub(queued.elapsed());
+        let remaining = limits.wall_clock_deadline.saturating_sub(queued.elapsed());
+        // Time a guest keeps to handle a fetch cut off before its own deadline.
+        let reserve = (remaining / 10)
+            .max(WasmEngine::EPOCH_TICK.saturating_mul(2))
+            .min(Duration::from_secs(1))
+            .min(remaining / 2);
+        let deadline = remaining;
+        let http_deadline = tokio::time::Instant::now()
+            .checked_add(remaining.saturating_sub(reserve))
+            .map(|end| ctx.http_deadline().map_or(end, |parent| parent.min(end)))
+            .or_else(|| ctx.http_deadline());
         let limiter = InstanceLimits::new(
             StoreLimitsBuilder::new()
                 .memory_size(limits.max_memory_bytes)
@@ -150,6 +160,7 @@ impl ShamirFunction for WasmFunction {
             metrics,
             net,
             secret_grants,
+            http_deadline,
             fuel_pool: fuel_pool.clone(),
             fuel_baseline: AtomicU64::new(lease.amount()),
             own_cap_left: AtomicU64::new(effective_limit),

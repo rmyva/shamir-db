@@ -38,6 +38,13 @@ fn scheme_rejection() {
 }
 
 #[test]
+fn refusal_does_not_echo_url_userinfo_or_path() {
+    let err = check_url_allowed("https://user:pa@SECRET/x@host/", &[])
+        .expect_err("empty allowlist refuses");
+    assert_eq!(err.to_string(), "egress: request host not allowed");
+}
+
+#[test]
 fn empty_allowlist_denies_all() {
     let list: Vec<String> = Vec::new();
     assert!(check_host_allowed("api.example.com", &list).is_err());

@@ -115,6 +115,18 @@ pub async fn require_name(record: Value, _old: Option<Value>, _ctx: Ctx) -> Vali
 `Db`-хэндл привязан к дефолтному репозиторию; `Table` предоставляет
 `.get(key)`, `.query(filter)`, `.insert(doc)`.
 
+`http_post` не добавляет `Content-Type`. Для формы или JSON укажите его сами, а
+ответ проверьте по `status()`: ответы 4xx и 5xx приходят как `Ok`, а не как ошибка.
+
+```rust
+let request = HttpRequest::post("https://api.example.com/form", b"name=Ada&city=Haifa".to_vec())
+    .header("Content-Type", "application/x-www-form-urlencoded");
+let response = ctx.http_fetch(request)?;
+if response.status() != 200 {
+    return Err(Error::user(format!("form refused: {}", response.status())));
+}
+```
+
 ## 3. Компиляция и деплой
 
 ### Из исходника (`lang: "shamir"`)

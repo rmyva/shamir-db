@@ -36,12 +36,16 @@ class WorkflowInputsTest(unittest.TestCase):
         self.assertNotIn("exit 0\n", workflow)
         self.assertIn("name: hnsw-logs-${{ matrix.os }}", workflow)
 
-    def test_the_macos_archive_is_started(self):
+    def test_the_archive_of_every_system_is_started(self):
         workflow = read(".github/workflows/package-artifacts.yml")
-        step = workflow.split("- name: Start the packaged server (macOS)")[1].split("- name:")[0]
-        self.assertIn("if: matrix.target == 'aarch64-apple-darwin'", step)
-        self.assertIn('"$run/unpacked/shamir-server" --config', step)
-        self.assertIn('wait "$server"', step)
+        step = workflow.split("- name: Verify and smoke packaged server archive")[1].split("- name:")[0]
+        self.assertNotRegex(step, r"(?m)^\s+(if|continue-on-error):")
+        calls = re.findall(r"packaging/licenses/server_archive\.py '[^']+' (.+)", step)
+        self.assertEqual(calls, [
+            "zip stage --windows --smoke",
+            "tar stage --linux --smoke",
+            "tar stage --smoke",
+        ])
 
 
 if __name__ == "__main__":

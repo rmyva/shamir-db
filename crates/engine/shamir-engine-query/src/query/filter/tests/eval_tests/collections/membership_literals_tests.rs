@@ -5,11 +5,12 @@ use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::{Filter, FilterValue};
 use crate::query::read::{QueryRecord, QueryResult};
+use num_bigint::BigInt;
 use shamir_query_types::read::{NavStep, OpSlot};
 use shamir_types::core::interner::Interner;
 use shamir_types::mpack;
 use shamir_types::types::common::{new_map, TMap};
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::value::{InnerValue, QueryValue};
 
 use shamir_query_types::read::FieldTarget;
 
@@ -20,6 +21,63 @@ use shamir_query_types::read::FieldTarget;
 use crate::query::filter::tests::eval_tests::shared::helpers::{
     empty_refs, fid, fv_field_ref, id_path, make_alice_record, make_list_record, make_set_record,
 };
+#[test]
+fn query_ref_columns_match_big_and_text_probes_exactly() {
+    let interner = Interner::new();
+    let path = vec![NavStep::All, NavStep::Field(fid(&interner, "id"))];
+    let mut refs: TMap<OpSlot, QueryResult> = new_map();
+    refs.insert(
+        OpSlot(0),
+        QueryResult::records_only(vec![
+            QueryRecord::Direct(QueryValue::Map({
+                let mut map = new_map();
+                map.insert("id".into(), QueryValue::Big(BigInt::from(1u64 << 63)));
+                map
+            })),
+            QueryRecord::Direct(QueryValue::Map({
+                let mut map = new_map();
+                map.insert("id".into(), QueryValue::Str("plain".into()));
+                map
+            })),
+        ]),
+    );
+    let ctx = FilterContext::new(&interner, &refs);
+    let field = FieldTarget::Source(id_path(&interner, &["n"]));
+    let in_node = compile_filter(
+        &Filter::In {
+            field: field.clone(),
+            values: vec![FilterValue::query_ref_with_path(OpSlot(0), path.clone())],
+        },
+        &interner,
+    );
+    let not_in_node = compile_filter(
+        &Filter::NotIn {
+            field,
+            values: vec![FilterValue::query_ref_with_path(OpSlot(0), path)],
+        },
+        &interner,
+    );
+    for (probe, expected) in [
+        (InnerValue::Str("plain".into()), true),
+        (InnerValue::Str("9223372036854775808".into()), true),
+        (InnerValue::Str("09223372036854775808".into()), true),
+        (InnerValue::Str("9_223_372_036_854_775_808".into()), false),
+        (InnerValue::Str("not-a-number".into()), false),
+        (InnerValue::F64((1u64 << 63) as f64), true),
+        (InnerValue::F64(-((1u64 << 63) as f64)), false),
+        (InnerValue::F64(-0.0), false),
+        (InnerValue::Int(9_007_199_254_740_992), false),
+        (InnerValue::F64(f64::NAN), false),
+        (InnerValue::Int(i64::MAX), false),
+    ] {
+        let mut map = new_map();
+        map.insert(interner.touch_ind("n").unwrap().into_key(), probe);
+        let record = InnerValue::Map(map);
+        assert_eq!(in_node.matches(&record, &ctx), expected);
+        assert_eq!(not_in_node.matches(&record, &ctx), !expected);
+    }
+}
+
 #[test]
 fn test_in_literal_match() {
     let interner = Interner::new();

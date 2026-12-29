@@ -14,7 +14,10 @@
 //! is ENFORCED with an owned semaphore permit that travels inside each
 //! chunk and is released when the worker finishes (or loses) the chunk; the
 //! demultiplexer acquires a permit before every send. Aggregate producer
-//! buffers are additionally bounded by [`MAX_UNSENT_BYTES`]. Any worker
+//! buffers are additionally bounded by [`MAX_UNSENT_BYTES`]. When the dump
+//! goes on to another repository, the rest of the previous one is sent and its
+//! worker commits it before it opens the next, so each worker has at most one
+//! open transaction however many repositories the dump has. Any worker
 //! failure (or the injected test fault) stops the demultiplexer,
 //! joins every worker and fails the whole import — nothing is published, the
 //! driver discards the stage.
@@ -88,6 +91,8 @@ pub(super) struct RunCounters {
     /// run-ahead semaphore, which cannot see a released permit held by a
     /// still-processing chunk).
     pub(super) in_flight_peak: AtomicU64,
+    /// Peak number of transactions one worker held open after a chunk.
+    pub(super) worker_txs_peak: std::sync::Arc<AtomicU64>,
     /// Chunks actually sent into a closed worker queue.
     pub(super) closed_sends: AtomicU64,
     /// `(projected bytes, row count)` of every chunk actually dispatched,
@@ -255,12 +260,16 @@ async fn run_inner(
     for _ in 0..MAX_LOADER_WORKERS {
         let (tx, rx) = mpsc::channel::<Chunk>(WORKER_QUEUE_CHUNKS);
         worker_txs.push(tx);
+        #[cfg(test)]
+        let worker_txs_peak = std::sync::Arc::clone(&counters.worker_txs_peak);
         handles.push(tokio::spawn(loader_worker(
             rx,
             db.clone(),
             cap_bytes,
             cancel.clone(),
             fault.clone(),
+            #[cfg(test)]
+            worker_txs_peak,
         )));
     }
     let mut outcome = DemuxOutcome::default();
@@ -268,6 +277,7 @@ async fn run_inner(
     let mut active = ActiveNames::default();
     let mut peak_unsent_bytes = 0u64;
     let mut position = 0u64;
+    let mut previous_repository: Option<String> = None;
     // Scoped so the demultiplexer's borrows end before the queues close.
     {
         let mut demux = Demux {
@@ -300,7 +310,11 @@ async fn run_inner(
             // repository became non-empty by receiving a record, so the flush
             // work is amortized O(1) per record; no stale (already sent) name
             // is revisited because sent buffers leave the active list.
-            if unsent_bytes.saturating_add(item_bytes) > MAX_UNSENT_BYTES {
+            // The same flush ends a repository when the next one begins.
+            let switching = previous_repository
+                .as_deref()
+                .is_some_and(|previous| previous != repo);
+            if switching || unsent_bytes.saturating_add(item_bytes) > MAX_UNSENT_BYTES {
                 flush_active(
                     &mut demux,
                     &mut active,
@@ -313,6 +327,9 @@ async fn run_inner(
                 if outcome.stopped() {
                     break;
                 }
+            }
+            if switching || previous_repository.is_none() {
+                previous_repository = Some(repo.clone());
             }
             let worker = channels
                 .get(&repo)
@@ -683,20 +700,38 @@ async fn loader_worker(
     cap_bytes: u64,
     cancel: CancellationToken,
     fault: Option<String>,
+    #[cfg(test)] worker_txs_peak: std::sync::Arc<AtomicU64>,
 ) -> Result<BTreeMap<String, RepoLoad>, LogicalImportError> {
     let mut caches = record::LoadCaches::default();
     let mut context = record::LoadContext::new(None, cap_bytes);
     let mut repos: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+    let mut open_repo: Option<String> = None;
     while let Some(chunk) = rx.recv().await {
         let before_records = context.stats.records;
+        if open_repo
+            .as_deref()
+            .is_some_and(|repo| repo != chunk.repository)
+        {
+            let previous = open_repo.take().expect("open repository was present");
+            let before_tx = context.stats.tx_commits;
+            record::commit_remaining(&previous, &mut caches, &mut context, &cancel).await?;
+            if let Some(owned) = repos.get_mut(&previous) {
+                owned.1 += context.stats.tx_commits - before_tx;
+            }
+        }
         let before_tx = context.stats.tx_commits;
-        let owned = repos.entry(chunk.repository.clone()).or_default();
         for (position, item) in chunk.items {
             if cancel.is_cancelled() {
                 return Err(LogicalImportError::Cancelled);
             }
             record::load_record(&db, item, &mut caches, &cancel, &mut context, position).await?;
         }
+        #[cfg(test)]
+        worker_txs_peak.fetch_max(caches.txs.len() as u64, Ordering::Relaxed);
+        if open_repo.is_none() {
+            open_repo = Some(chunk.repository.clone());
+        }
+        let owned = repos.entry(chunk.repository.clone()).or_default();
         owned.0 += context.stats.records - before_records;
         owned.1 += context.stats.tx_commits - before_tx;
         owned.2 = owned.2.max(context.stats.peak_staged_bytes);

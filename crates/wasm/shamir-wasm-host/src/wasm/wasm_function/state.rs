@@ -50,6 +50,7 @@ pub(crate) struct HostState {
     // Per-(db,repo) telemetry entry (call duration, fuel, depth high water).
     pub(in crate::wasm) metrics: Arc<CallMetricsEntry>,
     pub(in crate::wasm) net: Option<Arc<dyn NetGateway>>,
+    pub(in crate::wasm) http_deadline: Option<tokio::time::Instant>,
     /// Env-var names this function may read via `global_get("env.X")`.
     /// Non-`env.` globals are ungated; a denied secret looks absent.
     pub(in crate::wasm) secret_grants: Arc<TFxSet<String>>,
@@ -96,6 +97,7 @@ fn test_state(db: Option<Arc<dyn DbGateway>>, repo: String) -> HostState {
         db_name: None,
         metrics: resolve(None, ""),
         net: None,
+        http_deadline: None,
         secret_grants: Arc::new(TFxSet::default()),
         fuel_pool: Arc::new(AtomicU64::new(0)),
         fuel_baseline: AtomicU64::new(0),

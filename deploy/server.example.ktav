@@ -125,6 +125,9 @@ listeners: [
     }
 ]
 
+## A missing pair is generated, but it names only `localhost` and the literal
+## listener addresses (here 0.0.0.0). Browsers and the TypeScript client verify
+## the certificate: give them a pair that carries the DNS name they dial.
 tls: {
     cert_path: /var/lib/shamir-db/cert.pem
     key_path:  /var/lib/shamir-db/key.pem

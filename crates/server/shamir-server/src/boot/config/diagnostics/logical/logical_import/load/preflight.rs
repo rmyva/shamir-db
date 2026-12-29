@@ -252,6 +252,12 @@ impl Inventory {
     }
 
     fn table(&mut self, table: TableItem) -> Result<(), LogicalImportError> {
+        if table.schema_version != 0 || table.schema_validator.is_some() {
+            return Err(refuse(format!(
+                "table '{}/{}' carries an application schema version or validator (unsupported)",
+                table.repository, table.name
+            )));
+        }
         if table.group.is_some() || table.schema != LogicalValue::Null {
             return Err(refuse(format!(
                 "table '{}/{}' has group ACL metadata or a schema (unsupported)",

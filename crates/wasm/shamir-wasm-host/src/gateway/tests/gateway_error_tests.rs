@@ -32,14 +32,14 @@ fn rv_wasm_host_df4ad1da_typed_gateway_errors() {
     // Empty allowlist → guard denial.
     let denied = check_host_allowed("h", &[]).unwrap_err();
     assert!(matches!(denied, NetGatewayError::NotAllowed(_)));
-    assert_eq!(denied.to_string(), "egress to h not allowed");
+    assert_eq!(denied.to_string(), "egress: request host not allowed");
 
     // Wildcard covering a private IP → SSRF guard denial.
     let private = check_host_allowed("127.0.0.1", &["*".to_string()]).unwrap_err();
     assert!(matches!(private, NetGatewayError::NotAllowed(_)));
     assert_eq!(
         private.to_string(),
-        "egress to 127.0.0.1 not allowed (IP policy)"
+        "egress: request host not allowed (IP policy)"
     );
 
     // Bad scheme → guard denial.

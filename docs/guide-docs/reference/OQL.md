@@ -528,6 +528,9 @@ change. Filters are limited to those marked "Live" [above](#filters).
 Delivery is best effort: a gap is announced, not repaired, and a reader that is too
 slow is disconnected. After a lost connection read the current state and subscribe
 again, or go on from a version with `fromVersion`. The shell form is `data watch`.
+
+Leaving the loop (`break`) only stops reading in this client; the server keeps the
+subscription until the connection closes. End it with `await subs.open.unsubscribe()`.
 Details: [subscriptions](../client-server-protocol-spec/SUBSCRIPTIONS.md).
 
 ## Calling functions

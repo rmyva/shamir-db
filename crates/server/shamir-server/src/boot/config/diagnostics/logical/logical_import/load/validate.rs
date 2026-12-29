@@ -6,6 +6,8 @@
 //! file is not read here again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use shamir_db::access::{Actor, ResourceMeta};
 use shamir_db::engine::db_instance::logical_export::{LogicalExport, MaintenanceGate};
@@ -43,32 +45,44 @@ pub(crate) async fn run(
     // paths from ever diverging again.
     open_catalogue_tables(&owned, pf, db_name).await?;
     let cancel = cancel.clone();
+    // The gate carries engine errors only: keep a cancellation beside it.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let saw_cancel = Arc::clone(&cancelled);
     let gate = MaintenanceGate::default();
-    gate.with_freeze(move |guard| {
-        Box::pin(async move {
-            let work = async {
-                let db = owned
-                    .get_db(&expected.db_name)
-                    .ok_or_else(|| mismatch("database did not load".into()))?;
-                owned.check_seed_catalogue().await?;
-                let reader = owned
-                    .system_store()
-                    .capture_logical_export(&db, guard)
-                    .await?;
-                check_definitions(&reader, &expected).await?;
-                check_records(&reader, &expected, &cancel).await?;
-                Ok(())
-            }
-            .await;
-            work.map_err(|e: LogicalImportError| match e {
-                LogicalImportError::Validation(message) => {
-                    DbError::Validation(format!("logical-import validation: {message}"))
+    let checked = gate
+        .with_freeze(move |guard| {
+            Box::pin(async move {
+                let work = async {
+                    let db = owned
+                        .get_db(&expected.db_name)
+                        .ok_or_else(|| mismatch("database did not load".into()))?;
+                    owned.check_seed_catalogue().await?;
+                    let reader = owned
+                        .system_store()
+                        .capture_logical_export(&db, guard)
+                        .await?;
+                    check_definitions(&reader, &expected).await?;
+                    check_records(&reader, &expected, &cancel).await?;
+                    Ok(())
                 }
-                other => DbError::Validation(format!("{other:#}")),
+                .await;
+                work.map_err(|e: LogicalImportError| match e {
+                    LogicalImportError::Validation(message) => {
+                        DbError::Validation(format!("logical-import validation: {message}"))
+                    }
+                    LogicalImportError::Cancelled => {
+                        saw_cancel.store(true, Ordering::Release);
+                        DbError::Validation("logical-import cancelled".into())
+                    }
+                    other => DbError::Validation(format!("{other:#}")),
+                })
             })
         })
-    })
-    .await?;
+        .await;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LogicalImportError::Cancelled);
+    }
+    checked?;
     Ok(())
 }
 
@@ -206,6 +220,9 @@ async fn check_definitions(
                         }
                     }
                     "repositories" => {
+                        if text(&row, "db_name")? != expected.db_name {
+                            continue;
+                        }
                         let name = text(&row, "repo_name")?.to_owned();
                         let item = expected.repos.get(&name).ok_or_else(|| {
                             mismatch(format!("staged repository '{name}' is not in the artifact"))
@@ -218,6 +235,9 @@ async fn check_definitions(
                         seen_repos.insert(name);
                     }
                     "tables" => {
+                        if text(&row, "db_name")? != expected.db_name {
+                            continue;
+                        }
                         let repo = text(&row, "repo_name")?.to_owned();
                         let name = text(&row, "table_name")?.to_owned();
                         let key = format!("{repo}/{name}");

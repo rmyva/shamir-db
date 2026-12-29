@@ -386,6 +386,75 @@ fn public_contains_all_set_matches_big_and_decimal_requirements() {
 }
 
 #[test]
+fn big_and_decimal_text_membership_uses_exact_numeric_equality() {
+    for (text, expected) in [
+        ("9223372036854775808", true),
+        ("09223372036854775808", true),
+        ("9_223_372_036_854_775_808", false),
+        ("not-a-number", false),
+    ] {
+        for use_set in [false, true] {
+            let interner = Interner::new();
+            let key = interner.touch_ind("items").unwrap().into_key();
+            let text_key = interner.touch_ind("text").unwrap().into_key();
+            let item = InnerValue::Big(BigInt::from(1u64 << 63));
+            let container = if use_set {
+                let mut items = new_set();
+                items.insert(item);
+                InnerValue::Set(items)
+            } else {
+                InnerValue::List(vec![item])
+            };
+            let mut map = new_map();
+            map.insert(key, container);
+            map.insert(text_key, InnerValue::Str(text.into()));
+            let record = InnerValue::Map(map);
+            let refs = empty_refs();
+            let ctx = FilterContext::new(&interner, &refs);
+            let field = FieldTarget::Source(id_path(&interner, &["items"]));
+            let literal = FilterValue::String(text.into());
+            let reference = FilterValue::FieldRef {
+                path: FieldTarget::Source(id_path(&interner, &["text"])),
+            };
+            let literal_filters = [
+                Filter::Contains {
+                    field: field.clone(),
+                    value: literal.clone(),
+                },
+                Filter::ContainsAny {
+                    field: field.clone(),
+                    values: vec![literal.clone()],
+                },
+                Filter::ContainsAll {
+                    field: field.clone(),
+                    values: vec![literal],
+                },
+            ];
+            let reference_filters = [
+                Filter::Contains {
+                    field: field.clone(),
+                    value: reference.clone(),
+                },
+                Filter::ContainsAny {
+                    field: field.clone(),
+                    values: vec![reference.clone()],
+                },
+                Filter::ContainsAll {
+                    field,
+                    values: vec![reference],
+                },
+            ];
+            for filter in literal_filters.into_iter().chain(reference_filters) {
+                assert_eq!(
+                    compile_filter(&filter, &interner).matches(&record, &ctx),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn public_contains_all_set_rejects_container_requirement() {
     let interner = Interner::new();
     let key = interner.touch_ind("items").unwrap().into_key();

@@ -106,6 +106,16 @@ async fn markers(home: &ShamirDb, repo: &str) -> Vec<String> {
         .collect()
 }
 
+async fn raw_records(home: &ShamirDb, repo: &str) -> Vec<QueryRecord> {
+    let mut read = Batch::new();
+    read.try_query("q", Query::with_repo(repo, "rows")).unwrap();
+    let response = home
+        .execute("app", &read.try_build().expect("scopeless read"))
+        .await
+        .expect("scopeless read");
+    response.results[&OpSlot(0)].records.clone()
+}
+
 /// Open a pessimistic tx and stage `marker: from -> to` inside it.
 async fn staged_update_tx(
     home: &ShamirDb,
@@ -127,6 +137,128 @@ async fn staged_update_tx(
         .await
         .expect("stage update");
     (tx, guard, scope)
+}
+
+#[tokio::test]
+async fn replaced_repo_update_is_refused_before_locking_or_changing_rows() {
+    let home = fixture().await;
+    seed(&home, "main", "v1").await;
+    let (mut tx, guard, _) = home
+        .tx_begin("app", "main", "pessimistic")
+        .await
+        .expect("begin");
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("rename");
+    home.add_repo(
+        "app",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("recreate main");
+    seed(&home, "main", "replacement").await;
+
+    let scope = field_scope(&home, "app", "main", &["marker"]).await;
+    let request = update_batch("main", &scope, "replacement", "changed");
+    let error = home
+        .tx_execute("app", &request, &mut tx)
+        .await
+        .expect_err("replacement repo must not run in the old tx");
+    assert_eq!(error.code(), Some("tx_wrong_repo"));
+    assert!(tx.locked_keys.is_empty());
+    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
+    assert_eq!(markers(&home, "renamed").await, vec!["v1"]);
+    drop(tx);
+    drop(guard);
+}
+
+#[tokio::test]
+async fn foreign_repo_batch_is_refused_and_main_tx_commits_no_rows() {
+    let home = fixture().await;
+    home.add_repo(
+        "app",
+        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("add other");
+    let other = field_scope(&home, "app", "other", &["marker"]).await;
+    let mut request = Batch::new();
+    request.scopes([other.scope.clone()]);
+    request
+        .try_insert(
+            "ins",
+            Insert::with_repo("other", "rows").row(doc().set("marker", "foreign").unwrap()),
+            other.resolver.as_ref(),
+        )
+        .unwrap();
+    let request = request.try_build().expect("insert");
+
+    let (mut tx, guard, _) = home
+        .tx_begin("app", "main", "snapshot")
+        .await
+        .expect("begin");
+    let error = home
+        .tx_execute("app", &request, &mut tx)
+        .await
+        .expect_err("foreign repo must not run in main tx");
+    assert_eq!(error.code(), Some("tx_wrong_repo"));
+    home.tx_commit("app", "main", tx)
+        .await
+        .expect("commit unmodified tx");
+    drop(guard);
+
+    assert!(raw_records(&home, "main").await.is_empty());
+    assert!(raw_records(&home, "other").await.is_empty());
+}
+
+#[tokio::test]
+async fn interactive_write_and_scopeless_snapshot_read_work() {
+    let home = fixture().await;
+    let scope = field_scope(&home, "app", "main", &["marker"]).await;
+    let request = {
+        let mut batch = Batch::new();
+        batch.scopes([scope.scope.clone()]);
+        batch
+            .try_insert(
+                "ins",
+                Insert::with_repo("main", "rows").row(doc().set("marker", "v1").unwrap()),
+                scope.resolver.as_ref(),
+            )
+            .unwrap();
+        batch.try_build().expect("insert")
+    };
+    let (mut tx, guard, _) = home
+        .tx_begin("app", "main", "snapshot")
+        .await
+        .expect("begin");
+    home.tx_execute("app", &request, &mut tx)
+        .await
+        .expect("interactive write");
+    home.tx_commit("app", "main", tx).await.expect("commit");
+    drop(guard);
+
+    assert_eq!(markers(&home, "main").await, vec!["v1"]);
+    let (mut read_tx, read_guard, _) = home
+        .tx_begin("app", "main", "snapshot")
+        .await
+        .expect("read tx begin");
+    let mut read = Batch::new();
+    read.try_query("q", Query::with_repo("main", "rows"))
+        .unwrap();
+    let response = home
+        .tx_execute(
+            "app",
+            &read.try_build().expect("scopeless read"),
+            &mut read_tx,
+        )
+        .await
+        .expect("scopeless snapshot read");
+    assert_eq!(response.results[&OpSlot(0)].records.len(), 1);
+    home.tx_commit("app", "main", read_tx)
+        .await
+        .expect("read tx commit");
+    drop(read_guard);
 }
 
 /// A younger pessimistic tx stages `from -> to` on `repo`. Returns an error

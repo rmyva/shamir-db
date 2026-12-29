@@ -14,7 +14,7 @@ use shamir_index_core::backend::IndexError;
 #[cfg(test)]
 use crate::vector_backend::cutover::CompactionHooks;
 use crate::vector_backend::slot::AdapterSlot;
-use crate::vector_backend::target::CompactionTarget;
+use crate::vector_backend::target::{settle_mutations, CompactionTarget};
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -24,7 +24,11 @@ use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
+
+/// How long a compaction keeps its reservation for the fit of its own result.
+const POST_COMPACTION_FIT_WAIT: Duration = Duration::from_secs(60);
 
 /// Resets the single-flight `snapshot_in_flight` flag on drop, so the flag is
 /// cleared whether the background snapshot task returns `Ok`, returns `Err`, or
@@ -205,42 +209,6 @@ pub(super) async fn run_background_snapshot(
 }
 
 impl VectorBackend {
-    /// RV-INDEX-2F3CBCA3 on the rebuild fallback: the rebuilt graph comes
-    /// from the data store, but `next_delta_idx` must still start above the
-    /// persisted absorption boundary and any surviving chunk, or the next
-    /// `append_delta` lands below the boundary and is skipped by replay.
-    /// A scan error is propagated (never defaulted to 0).
-    /// P0 delta-prune: the applied prefix seeds alongside it — the fallback
-    /// replayed/rebuilt the whole graph, so every surviving chunk is applied.
-    pub(super) async fn seed_delta_idx_for_fallback(
-        &self,
-        index_name: &str,
-        info_store: &Arc<dyn Store>,
-        keyspace: &str,
-        manifest: Option<&SnapshotManifest>,
-    ) -> Result<(), IndexError> {
-        let stored_hwm = snapshot::highest_delta_index(info_store, keyspace)
-            .await
-            .map_err(|e| match e {
-                SnapshotError::Db(error) => IndexError::Db(error),
-                other => IndexError::Backend(format!(
-                    "delta HWM scan failed for index {} (keyspace {}): {} —                      refusing to seed next_delta_idx below the surviving chunks",
-                    index_name, keyspace, other
-                )),
-            })?;
-        // Fresh index (no manifest, no chunks): keep the constructor seed.
-        if manifest.is_none() && stored_hwm == 0 {
-            return Ok(());
-        }
-        let boundary = manifest.map_or(0, |m| m.delta_applied_upto);
-        let seed = boundary.max(stored_hwm).saturating_add(1);
-        self.next_delta_idx.store(seed, Ordering::Release);
-        self.applied_prefix.store(seed, Ordering::Release);
-        // P0 index promote order: the turn starts beside the prefix seed.
-        self.promote_turn.store(seed, Ordering::Release);
-        Ok(())
-    }
-
     /// P0 delta-prune (brief 164): acknowledge delta chunk `idx` as applied
     /// to the live graph and advance the contiguous applied prefix across
     /// the acknowledged run. Out-of-order acknowledgements park in
@@ -684,12 +652,16 @@ pub(crate) async fn run_background_compaction(
         .is_ok()
     {
         let flight_guard = SnapshotFlightGuard(Arc::clone(snapshot_in_flight));
+        // The backfill has just started the fit of a quantized index, and no
+        // snapshot is taken during one.
+        if let Some(hnsw) = new_adapter_arc.as_hnsw_adapter() {
+            hnsw.await_fit(POST_COMPACTION_FIT_WAIT).await;
+        }
+        let counted = delta_count.load(Ordering::Acquire);
         let res =
             run_background_snapshot(info_store, keyspace, &new_adapter_arc, applied_prefix).await;
         match res {
-            Ok(()) => {
-                delta_count.store(0, Ordering::Release);
-            }
+            Ok(()) => settle_mutations(delta_count, counted),
             Err(e) => {
                 log::warn!(
                     "vector post-compaction snapshot failed for keyspace {}: {}",
@@ -961,7 +933,11 @@ impl VectorBackend {
         // current adapter is not an HnswAdapter (BruteForce, future external
         // adapters), there is no snapshot to take — clear the flag and
         // return without spawning.
-        if adapter_arc.as_hnsw_adapter().is_none() {
+        // The same while an SQ8 fit is not finished: the next commit asks again.
+        if adapter_arc
+            .as_hnsw_adapter()
+            .is_none_or(|hnsw| hnsw.settled_representation().is_none())
+        {
             self.snapshot_in_flight.store(false, Ordering::Release);
             return;
         }
@@ -977,15 +953,12 @@ impl VectorBackend {
         let flight_guard = SnapshotFlightGuard(Arc::clone(&self.snapshot_in_flight));
         tokio::spawn(async move {
             let _flight_guard = flight_guard; // cleared on drop (incl. unwind)
+            let counted = delta_count.load(Ordering::Acquire);
             let res =
                 run_background_snapshot(&info_store, &keyspace, &adapter_arc, &applied_prefix)
                     .await;
             match res {
-                Ok(()) => {
-                    // Reset the mutation counter — the new snapshot absorbed
-                    // every chunk up to the current HWM.
-                    delta_count.store(0, Ordering::Release);
-                }
+                Ok(()) => settle_mutations(&delta_count, counted),
                 Err(e) => {
                     log::warn!(
                         "vector background snapshot failed for keyspace {}: {} — \

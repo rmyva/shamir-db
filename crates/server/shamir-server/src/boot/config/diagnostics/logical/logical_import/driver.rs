@@ -421,6 +421,34 @@ async fn import_into_stage(
     })
 }
 
+/// End a retry only when the stores it opened are released, whatever came of
+/// it; the first cause stays the answer.
+pub(super) async fn finish_retry(
+    validation: Result<(), LogicalImportError>,
+    release: impl std::future::Future<Output = Result<(), Vec<std::path::PathBuf>>>,
+) -> Result<(), LogicalImportError> {
+    let released = release.await;
+    match validation {
+        Err(first) => Err(first),
+        Ok(()) => released.map_err(|locked| {
+            LogicalImportError::Receipt(format!(
+                "target stores still locked after validation: {}",
+                locked
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }),
+    }
+}
+
+/// The failed twin of [`finish_retry`]: `cause`, once the stores are released.
+async fn fail_retry(cause: LogicalImportError, target: &Path) -> LogicalImportError {
+    let _ = wait_offline_stores_released(target).await;
+    cause
+}
+
 /// A complete existing target is accepted ONLY when its receipt matches the
 /// artifact digest and effective options AND an integrity check passes
 /// (readable format stamp, engine re-opens, content still equals the
@@ -525,17 +553,30 @@ async fn retry_existing(
             )))
         }
     }
-    let owner_ids = target_owner_ids(&args.target, &preflight)?;
-    let home = ShamirDb::init(SystemStoreConfig::Fjall(
+    let owner_ids = match target_owner_ids(&args.target, &preflight) {
+        Ok(owner_ids) => owner_ids,
+        Err(cause) => return Err(fail_retry(cause, &args.target).await),
+    };
+    let home = match ShamirDb::init(SystemStoreConfig::Fjall(
         args.target.join("shamir_db_meta.redb"),
     ))
     .await
-    .map_err(|e| LogicalImportError::Receipt(format!("cannot re-open the target engine: {e}")))?;
+    {
+        Ok(home) => home,
+        Err(error) => {
+            let cause =
+                LogicalImportError::Receipt(format!("cannot re-open the target engine: {error}"));
+            return Err(fail_retry(cause, &args.target).await);
+        }
+    };
     let validate_started = phase_begin("validate");
     let validated = validate::run(&home, &preflight, &db_name, &owner_ids, cancel)
         .await
-        .map_err(|e| {
-            LogicalImportError::Receipt(format!("target no longer matches the artifact: {e}"))
+        .map_err(|error| match error {
+            LogicalImportError::Cancelled => LogicalImportError::Cancelled,
+            other => LogicalImportError::Receipt(format!(
+                "target no longer matches the artifact: {other}"
+            )),
         });
     phase(
         "validate",
@@ -545,22 +586,20 @@ async fn retry_existing(
             outcome_of(validated.as_ref().err())
         ),
     );
-    validated?;
     drop(home);
     // Deterministic close: the published target must be lock-free when this
     // returns — test helpers and later runs re-open it immediately.
-    wait_offline_stores_released(&args.target)
-        .await
-        .map_err(|locked| {
-            LogicalImportError::Receipt(format!(
-                "target stores still locked after validation: {}",
-                locked
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        })?;
+    let close_started = phase_begin("close_wait");
+    let released = finish_retry(validated, wait_offline_stores_released(&args.target)).await;
+    phase(
+        "close_wait",
+        close_started,
+        &format!(
+            "stage=retry outcome={}",
+            outcome_of(released.as_ref().err())
+        ),
+    );
+    released?;
     let hash_started = phase_begin("receipt_hash");
     let hashed = artifact_sha256(&args.input, cancel);
     phase(
@@ -629,7 +668,13 @@ fn artifact_sha256(
     let mut reader = CancelledRead::new(file, cancel.clone());
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let read = reader.read(&mut chunk)?;
+        let read = reader.read(&mut chunk).map_err(|error| {
+            if cancel.is_cancelled() {
+                LogicalImportError::Cancelled
+            } else {
+                error.into()
+            }
+        })?;
         if read == 0 {
             break;
         }

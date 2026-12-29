@@ -497,22 +497,17 @@ impl SegmentSet {
         }
     }
 
-    /// Force a rotation because the current active segment is poisoned (a
-    /// write/sync failure quarantined it — audit §1.3). Unlike
-    /// `seal_and_rotate`, this does NOT fsync the segment being sealed (it is
-    /// known-bad; an fsync would either fail again or falsely "succeed"
-    /// without persisting the in-flight window) and does NOT require it to be
-    /// over the size threshold. The poisoned segment is recorded in the
-    /// sealed list with its current `max_version` so it remains replayable
-    /// (its intact prefix is still valid data) and is reclaimable by
-    /// truncation once durable in history — it simply never accepts new
-    /// appends. A subsequent power-loss replays its intact prefix; the torn
-    /// tail, if any, was already truncated by `WalSegment::append_batch`'s
-    /// rollback (or will be healed by `repair_torn_tail` on next open).
+    /// Force rotation of a poisoned segment, whatever its size. The segment is
+    /// synced first, so that a rolled-back write cannot come back as a torn tail
+    /// of a sealed segment, which no open repairs. A rollback that failed, or a
+    /// sync that fails, ends without a successor: the group then stops with an
+    /// unknown outcome and the next open repairs the still active segment. It
+    /// stays `synced: false`: an earlier failed sync may have lost its data.
     async fn rotate_after_poison(&self) -> DbResult<()> {
-        let (sealed_seq, sealed_max, sealed_pin, sealed_bytes, next_seq) = {
+        let (sealed, sealed_seq, sealed_max, sealed_pin, sealed_bytes, next_seq) = {
             let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
             (
+                Arc::clone(&g.active),
                 g.active_seq,
                 g.active.max_committed(),
                 g.active.retention_pinned(),
@@ -520,7 +515,16 @@ impl SegmentSet {
                 g.active_seq + 1,
             )
         };
+        if sealed.rollback_unproven() {
+            return Err(DbError::Storage(
+                "WAL segment ends in a write that could not be undone; reopen required".into(),
+            ));
+        }
         let sealed_path = self.dir.join(seg_file_name(sealed_seq));
+        {
+            let _sync = self.sync_gate.lock().await;
+            self.sync_active(&sealed).await?;
+        }
         // Task #500 (found in @fl review): this segment may carry a STALE
         // on-disk max_version sidecar from a prior incarnation (e.g. it was
         // sealed-with-sidecar once, then re-activated after a crash before
@@ -558,6 +562,7 @@ impl SegmentSet {
         });
         g.active = new_active;
         g.active_seq = next_seq;
+        self.segment_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -645,6 +650,7 @@ impl SegmentSet {
             // breaking the rule. Only after the swap is the segment truly sealed.
             g.active = new_active;
             g.active_seq = next_seq;
+            self.segment_count.fetch_add(1, Ordering::Relaxed);
         }
 
         // Best-effort sidecar write: data is already fsync'd (above), so the

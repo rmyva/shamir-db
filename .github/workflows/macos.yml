@@ -6,18 +6,12 @@ name: macos
 #
 # One job at a time. GitHub gives this account one or two macOS machines and
 # cancels a job that waited about 20 minutes for one, so jobs queued together
-# lose each other. A job waits here only while no other of this run holds a
-# machine.
+# lose each other. The matrix is serialized and the workflow concurrency group
+# prevents runs on the same ref from competing.
 on:
   schedule:
     - cron: '17 20 * * 0'
   workflow_dispatch:
-    inputs:
-      runner:
-        description: 'Machine label; both are arm64, each has its own queue'
-        type: choice
-        options: [macos-latest, macos-15]
-        default: macos-latest
 
 concurrency:
   group: macos-${{ github.ref }}
@@ -33,7 +27,7 @@ env:
 jobs:
   macos:
     name: macos ${{ matrix.name }}
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: macos-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false

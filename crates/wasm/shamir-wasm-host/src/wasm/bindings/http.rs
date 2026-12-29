@@ -1,5 +1,5 @@
 use super::super::wasm_function::{read_guest_mem, write_value_to_guest, HostState};
-use crate::gateway::net_gateway::{HttpRequest, HttpResponse};
+use crate::gateway::net_gateway::{HttpRequest, HttpResponse, NetGatewayError};
 use crate::runtime::context::decode_guest_value;
 use shamir_types::types::common::new_map_wc;
 use shamir_types::types::value::QueryValue;
@@ -119,9 +119,11 @@ pub(crate) fn encode_http_response(resp: HttpResponse) -> QueryValue {
 /// On `ok = true`, payload is the [`HttpResponse`] map.
 /// On `ok = false`, payload is `Value::Str(error_message)`.
 ///
-/// Only "no net gateway configured" traps (config bug, like db/ctx.call).
-/// All runtime errors (allowlist denial, transport failure, timeout) are
-/// returned as catchable `Err` via the envelope.
+/// A missing net gateway (config bug, like db/ctx.call) and a malformed
+/// request trap; everything the gateway refuses or fails at is catchable.
+/// The HTTP wait is cut off shortly before the call deadline and returns a
+/// catchable transport error; guest execution that reaches the call deadline
+/// is interrupted and cannot catch that interruption.
 pub(in crate::wasm) fn host_http_fetch(
     mut caller: wasmtime::Caller<'_, HostState>,
     (req_ptr, req_len): (i32, i32),
@@ -130,6 +132,7 @@ pub(in crate::wasm) fn host_http_fetch(
         // Phase 1: read inputs (sync).
         let req_bytes;
         let net;
+        let deadline;
         {
             let memory = caller
                 .get_export("memory")
@@ -139,6 +142,7 @@ pub(in crate::wasm) fn host_http_fetch(
             req_bytes = read_guest_mem(memory.data(&caller), req_ptr, req_len)?;
 
             net = caller.data().net.clone();
+            deadline = caller.data().http_deadline;
         }
 
         let req_val = decode_guest_value(&req_bytes)
@@ -153,7 +157,23 @@ pub(in crate::wasm) fn host_http_fetch(
         })?;
 
         // Phase 2: await the gateway. Runtime errors are catchable.
-        let envelope = match gateway.fetch(http_req).await {
+        let timeout_error = || {
+            Err(NetGatewayError::Transport(
+                "egress: request timed out: the function is near its time limit".to_string(),
+            ))
+        };
+        let result = if let Some(deadline) = deadline {
+            if deadline <= tokio::time::Instant::now() {
+                timeout_error()
+            } else {
+                tokio::time::timeout_at(deadline, gateway.fetch(http_req))
+                    .await
+                    .unwrap_or_else(|_| timeout_error())
+            }
+        } else {
+            gateway.fetch(http_req).await
+        };
+        let envelope = match result {
             Ok(http_resp) => QueryValue::List(vec![
                 QueryValue::Bool(true),
                 encode_http_response(http_resp),

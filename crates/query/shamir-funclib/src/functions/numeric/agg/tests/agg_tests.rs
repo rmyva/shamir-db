@@ -611,6 +611,42 @@ fn rv_funclib_b30dc9ac_distinct_wrapper_hash_order_preserved() {
         a.accumulate(&v).unwrap();
     }
     assert_eq!(a.finalize().unwrap(), str_v("b,a,c"));
+    let mut retry = Box::new(agg::DistinctWrapper::new(agg::string_agg(",".to_owned())()));
+    assert_eq!(retry.accumulate(&int(7)).unwrap_err().code, "type_mismatch");
+    assert_eq!(retry.accumulate(&int(7)).unwrap_err().code, "type_mismatch");
+    retry.accumulate(&str_v("accepted")).unwrap();
+    retry.accumulate(&str_v("accepted")).unwrap();
+    assert_eq!(retry.finalize().unwrap(), str_v("accepted"));
+}
+
+#[test]
+fn big_numeric_aggregates_preserve_u64_max_exactly() {
+    let exact = BigInt::from(u64::MAX);
+    let expected = dec("18446744073709551615");
+    assert_eq!(run("sum", &[big(exact.clone())]).unwrap(), expected);
+    assert_eq!(run("avg", &[big(exact)]).unwrap(), expected);
+}
+
+#[test]
+fn welford_failure_does_not_commit_partial_state() {
+    for name in ["variance", "stddev"] {
+        let mut agg = registry().make(name).unwrap();
+        agg.accumulate(&int(0)).unwrap();
+        assert_eq!(
+            agg.accumulate(&int(1_000_000_000_000_000))
+                .unwrap_err()
+                .code,
+            "out_of_range"
+        );
+        assert_eq!(
+            agg.accumulate(&int(1_000_000_000_000_000))
+                .unwrap_err()
+                .code,
+            "out_of_range"
+        );
+        agg.accumulate(&int(2)).unwrap();
+        assert_eq!(agg.finalize().unwrap(), dec("1"), "{name}");
+    }
 }
 
 #[test]

@@ -201,7 +201,7 @@ async fn messages_without_a_body_end_on_an_open_connection() {
         ("GET", b"HTTP/1.1 204 No Content\r\n\r\n", 204),
         (
             "GET",
-            b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 304 Not Modified\r\n\r\n",
+            b"HTTP/1.1 103 Early Hints\r\nLink: </early>\r\n\r\nHTTP/1.1 304 Not Modified\r\nX-Final: yes\r\n\r\n",
             304,
         ),
     ] {
@@ -219,6 +219,13 @@ async fn messages_without_a_body_end_on_an_open_connection() {
         stream.write_all(response).await.unwrap();
         let answer = within(method, fetch).await.unwrap().unwrap();
         assert_eq!(answer.status, status);
+        if status == 304 {
+            assert!(!answer.headers.iter().any(|(name, _)| name == "link"));
+            assert!(answer
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-final" && value == "yes"));
+        }
         assert!(answer.body.is_empty());
         drop(stream);
     }

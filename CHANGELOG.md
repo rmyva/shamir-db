@@ -18,13 +18,15 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 
 ### Breaking
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
-  needed. A function sees response header names in lower case. A request body gets no
+  needed. A function sees response header names in lower case, and the headers of an
+  interim response (103) no longer mix into those of the final one. A request body gets no
   implicit `Content-Type: application/x-www-form-urlencoded`; connection-level headers
   of the function (`Content-Length`, `Transfer-Encoding`, `Connection` and the like) are
   set by the client. The default `User-Agent` is `shamir-db`, trailers after a chunked
   body are dropped, and the texts of transport errors changed. A `Host` header that
   differs from the url is refused, as are more than 1024 request headers. On Windows
-  revoked certificates are no longer detected. `CurlNetGateway` is now `HttpNetGateway`.
+  revoked certificates are no longer detected, and a public root certificate that is
+  not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
 - Administrative shell: a write whose connection was lost after it was sent ends
   with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
   code 2, which a script could take for a connection that never opened.
@@ -52,13 +54,79 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   paths such as hashing, ordering and byte accounting.
   `RestUnsupportedOperation` gained an `Unknown` variant so REST dispatch
   can refuse unknown `DbRequest` kinds. `ResourceMeta` is deliberately left
-  exhaustively constructible (≈190 in-tree literals).
+  exhaustively constructible (≈190 in-tree literals). In `shamir-sdk` build the
+  validation types with `ValidationError::new`, `Validation::accept`, `reject` and
+  `record_error`; a pattern on `ValidationError` needs `..`.
+- `WireFaultCode` lost `MigrationFrozen`, `MigrationRestartRequired`,
+  `MigrationStateChanged` and `MigrationResidualLag` and gained
+  `TableRenameInProgress`; an exhaustive `match` must follow.
+- Query builder: `start_migration`, `commit_migration`, `rollback_migration` and
+  `migration_status` and their `BatchOp` variants are removed together with the
+  table move operation.
+- `.source` of the create-function, check-function and create-validator builders
+  takes the language first: `.source("shamir", source)`.
+- Rust client: `MigrationError::UnknownOutcome` has a new field `server_code`, and
+  `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Embedded API: `ShamirDb::tx_execute*` refuses a batch for a repository other than the
+  one its transaction began in (`tx_wrong_repo`), also one re-created under the same
+  name. Before, such a write could land in the wrong repository or leave record locks
+  behind. The server always refused it.
+- `min` and `max` over a binary field give the smallest and the largest value; they gave
+  the value of the first row.
+- Library aggregates over a field (`avg`, `sum`, `range`, `variance`, `stddev` and the
+  others) end with an error such as `out_of_range` when a value or the result does not
+  fit; before, they silently answered from a part of the rows or with null. A value of
+  a wrong type is still skipped. Integers above 2^63 are taken exactly.
+- `contains_any` finds an integer above 2^63 given as text, as `contains` and
+  `contains_all` did; a write whose condition negates it no longer selects such rows.
+  `in` and `not in` over a column of another query match a stored text integer with a
+  large integer of that column. A row without a match no longer costs a walk over the
+  whole column, except with an integer above 2^63 or a decimal: in the row itself, or in
+  the column when the row holds a number.
+- Rust and Node clients: a subscription whose `closed` frame arrived before its
+  registration, with the buffer of early events full, waited for ever; it now ends. A
+  connection with more than 1024 such frames without a subscription is closed.
+- `ctx.http_fetch`: a function can catch the timeout of its request. Both limits were
+  30 seconds and the one of the function came first, so the whole call ended. A request
+  now ends up to one second before the time limit of the call; an answer that arrives
+  within that last second is a timeout. A refusal or a failed name lookup no longer
+  repeats the host of the url, which could hold a piece of a password, and the log
+  counts the system certificates that could not be used.
+- Subscriptions: the server offers the reason of an end (`slow_consumer`, an error) and
+  `closed` until the client's queue takes them. With a full queue both were lost, and the
+  client waited for ever on a live connection.
+- TypeScript and Node clients: a `closed` that arrives early is kept with full buffers,
+  `slow_consumer` ends the subscription, and after a local stop no waiting event reaches
+  the application. The TypeScript client delivers `slow_consumer` past a full queue; in
+  the Rust and Node clients a full queue can still lose this reason, not the end. `close()` of a cursor waits for
+  the calls before it, so a `next()` after it opens nothing.
+- Write-ahead log: a damaged frame length no longer costs the valid entries behind it
+  when the last of them is whole. The start refuses with the file and the offset and
+  leaves the file as it is; a really torn tail is still cut, and with it the entries
+  behind a damaged length if the file has both. After a failed write that could not be
+  undone the repository asks for a restart instead of going on in a new segment, after
+  which it could not be opened. The metric of the number of segments counts rotations.
+- Release archives: the server archives contain the README written for them, all resource
+  profiles and, on Linux, the systemd unit. The client attachments have their
+  `.release-meta` files, and `VERIFY.md` covers all six archives. A release is created
+  only with exactly these archives and with matching checksums and signatures.
 - Vector index: records inserted at the same time into an empty graph (the first batch,
-  the rebuild at start, the switch to SQ8) could stay without links, and a search did
+  the rebuild at start, the switch to SQ8, compaction) could stay without links, and a search did
   not find them. A saved snapshot keeps such a graph over a restart; dropping and
   creating the index again repairs it.
+- Vector index with SQ8: a snapshot taken while the quantizer was being trained could
+  leave the index without some or all records after a restart. No snapshot is taken
+  during the training any more. At the start every record must have its vector;
+  otherwise the index is rebuilt from the table, which also repairs snapshots that are
+  already damaged. The number of records no longer counts ids that no record has.
+- Backup: an offline backup refuses a file or directory name that is not UTF-8, with its
+  path. Before, the backup was reported as ready and no restore accepted it.
+- Logical import: a table with a schema version or a validator reference is refused, as
+  the import cannot restore them. The import holds at most four transactions open,
+  however many repositories the dump has. Repeating an import ignores the other databases
+  of the target, reports a cancellation as one, and always releases the target.
 - The `restore` audit entry gives the number of accounts put into quarantine; it gave
   the number of accounts whose sessions the restore ended, which can be smaller. The
   command prints both.

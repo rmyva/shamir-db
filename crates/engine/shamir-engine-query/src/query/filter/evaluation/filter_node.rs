@@ -20,7 +20,9 @@ use regex::Regex;
 use shamir_collections::TSet;
 use shamir_types::codecs::interned::inner_value_to_query_value;
 use shamir_types::core::interner::InternerKey;
-use shamir_types::record_view::{scalar_ref_cmp_qv, scalar_ref_numeric_eq, Kind, RecordRef};
+use shamir_types::record_view::{
+    scalar_ref_cmp_qv, scalar_ref_numeric_eq, Kind, RecordRef, ScalarRef,
+};
 use shamir_types::types::numeric_key::numeric_eq_values;
 use shamir_types::types::value::QueryValue;
 use smallvec::SmallVec;
@@ -35,7 +37,9 @@ use crate::query::filter::evaluation::semantics::resolve::{
 mod membership;
 mod text_index;
 
-use self::membership::{contains_all_set_match, set_contains_coercing, set_contains_coercing_qv};
+use self::membership::{
+    contains_all_set_match, set_contains_big_text, set_contains_coercing, set_contains_coercing_qv,
+};
 
 // Reexported instead of widening `membership` itself: the module stays
 // private, callers go through `filter_node`.
@@ -44,6 +48,8 @@ pub(crate) use membership::dec_big_positions;
 pub(crate) use membership::{exact_numeric_scans, reset_exact_numeric_scans};
 
 use crate::query::filter::FilterValue;
+
+type RefColumnSet = Option<(Arc<TSet<QueryValue>>, bool)>;
 
 /// Compact field-path representation for `FilterNode` variants.
 /// Inline up to 4 segments (typical: `"name"` → 1, `"address.city"` → 2);
@@ -171,16 +177,15 @@ pub enum FilterNode {
         /// O(records × |list|) `String::clone` / `Vec::clone` allocations.
         pre_resolved: Vec<Option<QueryValue>>,
         /// Lazily pre-resolved column-query-ref membership sets, parallel to
-        /// `values`. `Some(Arc<TSet>)` for column-query-ref entries (built
-        /// once on the first `matches()` call, then cached), `None` for all
-        /// other entry types. `OnceLock` provides lock-free `Sync` interior
-        /// mutability — the init runs once per scan (uncontended), all
-        /// subsequent rows read the cached `Vec` with zero lock / zero alloc.
+        /// `values`. `Some((Arc<TSet<QueryValue>>, has_dec_big))` for column refs,
+        /// built once on the first `matches()` call; `None` for other entries.
+        /// `OnceLock` provides lock-free `Sync` interior mutability, and later
+        /// rows reuse the cached sets without allocation.
         /// Mirrors how `InSet` carries its set inline.
         ///
         /// **Contention model**: filter evaluation is single-threaded per
         /// scan. `OnceLock::get_or_init` is infallible after the first call.
-        ref_column_sets: OnceLock<Vec<Option<Arc<TSet<QueryValue>>>>>,
+        ref_column_sets: OnceLock<Vec<RefColumnSet>>,
         negate: bool,
     },
     /// Fast-path for `$in`/`$nin` when ALL values are literals.
@@ -476,12 +481,9 @@ impl FilterNode {
                     (None, None) => false,
                 };
 
-                // O(N²)→O(N): pre-resolve column-query-ref sets ONCE per
-                // scan (first row), cache in `ref_column_sets`. Subsequent
-                // rows read the cached `Vec` lock-free + alloc-free —
-                // mirroring how `InSet` carries its set inline. The
-                // `OnceLock::get_or_init` runs exactly once (single-threaded
-                // per scan; uncontended).
+                // Pre-resolve each column set and its numeric-member flag
+                // once per scan. Later rows reuse both without rescanning the
+                // set to determine whether an exact numeric fallback applies.
                 let col_sets = ref_column_sets.get_or_init(|| {
                     values
                         .iter()
@@ -498,7 +500,11 @@ impl FilterNode {
                                             &reference.steps,
                                             ctx.ref_names(&reference.op),
                                         );
-                                        return Some(Arc::new(column.into_iter().collect()));
+                                        let set: TSet<QueryValue> = column.into_iter().collect();
+                                        let has_dec_big = set.iter().any(|value| {
+                                            matches!(value, QueryValue::Dec(_) | QueryValue::Big(_))
+                                        });
+                                        return Some((Arc::new(set), has_dec_big));
                                     }
                                 }
                             }
@@ -532,11 +538,14 @@ impl FilterNode {
                         // `index_of_coercing_qv`, closing the gap this
                         // comment previously acknowledged as a known
                         // pre-existing difference.
-                        if let Some(set) = &col_sets[i] {
+                        if let Some((set, has_dec_big)) = &col_sets[i] {
                             let member = match field_val {
-                                // Column-ref sets are built per scan, not at
-                                // compile time — always allow the fallback.
-                                Some(v) => set_contains_coercing(set, v, true),
+                                Some(v) => {
+                                    set_contains_coercing(set, v, *has_dec_big)
+                                        || (*has_dec_big
+                                            && matches!(v, ScalarRef::Str(text)
+                                                if set_contains_big_text(set, text)))
+                                }
                                 None => set.iter().any(equals),
                             };
                             if member {

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,7 +17,8 @@ use tokio::time::Instant;
 
 use crate::byte_budget::ByteBudget;
 use crate::subscriptions::push::{
-    encode_outer_frame, push_required, push_required_gated, try_push_event,
+    encode_outer_frame, push_end, push_required, push_required_gated, slow_consumer_frame,
+    try_push_event,
 };
 
 struct RejectingSink {
@@ -329,12 +330,12 @@ async fn gated_fixture(
     (gate, rx, sink, budget)
 }
 
-// A prepare-time refusal (the session's share is spent) is terminal on its
-// own: no queue attempt runs, the terminal frame cannot reserve either, and
-// nothing but the independent control guard stays charged. The paused clock
-// proves immediacy: a single failed-prepare retry loop would burn 495 ms.
+// A prepare-time refusal (the session's share is spent) ends delivery at once:
+// no queue attempt runs and nothing but the independent control guard stays
+// charged. The paused clock proves immediacy. The end of the subscription then
+// waits for the share and arrives when the control guard is gone.
 #[tokio::test(start_paused = true)]
-async fn full_share_prepare_refusal_terminates_without_retries_or_charges() {
+async fn full_share_prepare_refusal_ends_at_once_and_the_end_waits_for_the_share() {
     let frame = encode_outer_frame(CommonPushKind::Event, 1, 0, Some(b"payload"), None)
         .expect("encode event");
     let f = 4 + frame.len();
@@ -350,37 +351,46 @@ async fn full_share_prepare_refusal_terminates_without_retries_or_charges() {
     assert_eq!(budget.used(), f);
 
     let seq = AtomicU64::new(0);
+    let slow = AtomicBool::new(false);
     let start = Instant::now();
-    assert!(!push_required_gated(&gate, &push, 1, &seq, frame).await);
+    assert!(!push_required_gated(&gate, &push, 1, &seq, &slow, frame).await);
     assert_eq!(
         start.elapsed(),
         Duration::from_millis(0),
         "a refused prepare must not retry: no attempt loop may run"
     );
+    assert!(slow.load(Ordering::Relaxed));
     assert_eq!(seq.load(Ordering::Relaxed), 0);
+
+    let mut end = Box::pin(push_end(&push, 1, &seq, slow_consumer_frame(1, &seq)));
+    tokio::select! {
+        biased;
+        () = &mut end => panic!("the end was taken without a share"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        *sink.prepared.lock().expect("prepared kinds"),
+        [ConnectPushKind::Event, ConnectPushKind::SlowConsumer],
+    );
     assert_eq!(
         sink.calls.load(Ordering::Relaxed),
         0,
         "no queue attempt runs after a refused prepare"
     );
     assert_eq!(
-        *sink.prepared.lock().expect("prepared kinds"),
-        [ConnectPushKind::Event, ConnectPushKind::SlowConsumer],
-        "the refusal takes the slow-consumer path, once"
-    );
-    assert!(
-        sink.terminal_ledger
-            .lock()
-            .expect("terminal ledger")
-            .is_empty(),
-        "the terminal frame cannot reserve either: no slow-consumer send"
-    );
-    assert_eq!(
         budget.used(),
         f,
-        "the held control guard is unchanged; the refusal left nothing"
+        "the held control guard is unchanged; the refusals left nothing"
     );
+
     drop(control);
+    end.await;
+    assert_eq!(
+        sink.prepared.lock().expect("prepared kinds").last(),
+        Some(&ConnectPushKind::Closed)
+    );
+    assert_eq!(seq.load(Ordering::Relaxed), 2, "the reason, then `closed`");
+    assert_eq!(sink.calls.load(Ordering::Relaxed), 2);
     assert_eq!(budget.used(), 0);
 }
 
@@ -397,12 +407,16 @@ async fn exhausted_retries_release_the_share_before_the_slow_consumer_frame() {
     let (gate, _rx, (push, sink), budget) = gated_fixture(budget, session, true).await;
 
     let seq = AtomicU64::new(0);
-    assert!(!push_required_gated(&gate, &push, 1, &seq, frame).await);
+    let slow = AtomicBool::new(false);
+    assert!(!push_required_gated(&gate, &push, 1, &seq, &slow, frame).await);
+    assert!(slow.load(Ordering::Relaxed));
     assert_eq!(
         sink.calls.load(Ordering::Relaxed),
-        SLOW_CONSUMER_THRESHOLD as usize + 1,
-        "every retry plus the terminal attempt hit the sink"
+        SLOW_CONSUMER_THRESHOLD as usize,
+        "every retry hit the sink"
     );
+    assert_eq!(budget.used(), 0, "giving up released the reservation");
+    push_end(&push, 1, &seq, slow_consumer_frame(1, &seq)).await;
     // Independently encode the terminal frame the helper will build: its
     // charge is the terminal framing's own size, not the event's.
     let terminal = encode_outer_frame(CommonPushKind::SlowConsumer, 1, 0, None, None)
@@ -422,5 +436,9 @@ async fn exhausted_retries_release_the_share_before_the_slow_consumer_frame() {
         0,
         "the terminal acceptance released its guard"
     );
-    assert_eq!(seq.load(Ordering::Relaxed), 1, "only the terminal advanced");
+    assert_eq!(
+        seq.load(Ordering::Relaxed),
+        2,
+        "only the reason and `closed` advanced"
+    );
 }

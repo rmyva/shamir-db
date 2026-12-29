@@ -18,12 +18,43 @@ use crate::logical_import::common::export_now;
 use crate::logical_import::common::handcrafted_bytes;
 use crate::logical_import::common::handcrafted_bytes_for_database;
 use crate::logical_import::common::handcrafted_bytes_with;
+use crate::logical_import::common::handcrafted_bytes_with_schema;
 use crate::logical_import::common::handcrafted_records_bytes;
 use crate::logical_import::common::import_args;
 use crate::logical_import::common::import_args_as_db;
 use crate::logical_import::common::import_now;
 use crate::logical_import::common::runtime;
 use crate::logical_import::common::write_bytes;
+
+/// Table schema state that cannot be restored is refused before staging.
+#[test]
+fn table_schema_state_is_refused_before_stage_creation() {
+    let cases = [(1, None), (0, Some("validator".to_owned()))];
+    for (schema_version, schema_validator) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let artifact = write_bytes(
+            &root.join("schema-state.mpack"),
+            &handcrafted_bytes_with_schema(
+                DatabaseItem {
+                    name: "app".into(),
+                    owner: None,
+                    group: None,
+                    mode: 0o644,
+                    settings: Vec::new(),
+                },
+                None,
+                schema_version,
+                schema_validator,
+            ),
+        );
+        let target = root.join("target");
+        let error =
+            import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap_err();
+        assert!(matches!(error, LogicalImportError::Preflight(_)));
+        assert_no_leftovers(&root, &target);
+    }
+}
 
 /// An artifact whose database owner names an identity that is not exported
 /// fails the preflight coherence check; the target stays absent with no

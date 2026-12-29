@@ -322,10 +322,12 @@ mod imp {
     ///
     /// Returns a `Value::List([Bool, payload])` envelope:
     /// - `[true, { "status": Int, "headers": Map, "body": Bin }]` on success.
-    /// - `[false, "error message"]` on runtime error (allowlist denial,
-    ///   transport failure, timeout).
+    /// - `[false, "error message"]` on runtime error, including fetch
+    ///   timeout near the call deadline (catchable). Guest execution
+    ///   interrupted at the call deadline is not catchable.
     ///
-    /// Traps only if egress is not configured at all (config bug).
+    /// Traps if egress is not configured at all (config bug) or the request
+    /// value is malformed.
     pub fn http_fetch(req: &Value) -> Result<Value> {
         let packed = with_request(req, |rp, rl| unsafe { host_http_fetch(rp, rl) })?;
         // Classification lives in required_result (tested natively); do not branch here.

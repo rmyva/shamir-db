@@ -8,9 +8,11 @@ use crate::quantized_dist::ShamirDistU8;
 use crate::sq8::Sq8Quantizer;
 use bytes::Bytes;
 use futures::StreamExt;
+use hnsw_rs::anndists::dist::distances::Distance;
 use hnsw_rs::hnsw::Hnsw;
 use hnsw_rs::hnswio::HnswIo;
 use serde::{Deserialize, Serialize};
+use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tunables::store_defaults::MAINT_SCAN_BATCH;
 use shamir_types::types::common::THasher;
@@ -374,30 +376,84 @@ pub(crate) async fn load_snapshot_with_intent(
         } else {
             None
         };
+    // ---- 4c. reconcile the parts -----------------------------------------
+    //
+    // The dump reads the graph, then the maps, while writes go on, so a record
+    // written meanwhile can be in one part and not in another. That is healthy:
+    // its delta is not absorbed and the replay writes it again. A missing graph
+    // node or code is added here. A record without any vector is left for the
+    // replay; `finish_load` refuses the snapshot when that did not bring it.
+    let node_ids: TFxSet<usize> = match &hnsw_u8_opt {
+        Some((graph, _)) => point_ids(graph),
+        None => point_ids(&hnsw),
+    };
+    let tombstoned: TFxSet<usize> = tombstones.iter().copied().collect();
+    // The scan of a map that shrinks can meet a record twice: its newer id counts.
+    let mut id_of: TFxMap<RecordId, usize> = TFxMap::default();
+    for (rid, internal) in rid_to_internal_pairs {
+        let id = id_of.entry(rid).or_insert(internal);
+        *id = internal.max(*id);
+    }
+    let mut live: TFxMap<usize, RecordId> = TFxMap::default();
+    for (rid, internal) in &id_of {
+        if !tombstoned.contains(internal) && live.insert(*internal, *rid).is_some() {
+            return Err(SnapshotError::Corrupt(
+                "two records share one internal id".into(),
+            ));
+        }
+    }
+    // Ids of superseded or deleted records, and those without an owner: a
+    // search must not see their nodes, and their numbers are never used again.
+    let mut dead = tombstoned;
+    let named = rid_map_pairs.iter().map(|(internal, _)| *internal);
+    let named = named.chain(vectors_pairs.iter().map(|(internal, _)| *internal));
+    let named = named.chain(vectors_u8_pairs.iter().map(|(internal, _)| *internal));
+    for internal in named.chain(node_ids.iter().copied()) {
+        if !live.contains_key(&internal) {
+            dead.insert(internal);
+        }
+    }
+    if live
+        .keys()
+        .chain(&dead)
+        .any(|internal| *internal >= next_id)
+    {
+        return Err(SnapshotError::Corrupt(
+            "internal id above the allocation mark".into(),
+        ));
+    }
+
     // ---- 5. rebuild the adapter maps -------------------------------------
     let cap = rid_map_pairs.len().max(64);
     let rid_map = scc::HashMap::with_capacity_and_hasher(cap, THasher::default());
     let rid_to_internal = scc::HashMap::with_capacity_and_hasher(cap, THasher::default());
     let vectors = scc::HashMap::with_capacity_and_hasher(cap, THasher::default());
     let deleted = scc::HashMap::with_capacity_and_hasher(cap, THasher::default());
+    for (internal, rid) in &live {
+        let _ = rid_map.insert_sync(*internal, *rid);
+    }
     for (internal, rid) in rid_map_pairs {
         let _ = rid_map.insert_sync(internal, rid);
     }
-    for (rid, internal) in rid_to_internal_pairs {
+    for (rid, internal) in id_of {
         let _ = rid_to_internal.insert_sync(rid, internal);
     }
-    for (internal, v) in vectors_pairs {
-        let _ = vectors.insert_sync(internal, v);
-    }
-    for internal in tombstones {
+    for internal in dead {
         let _ = deleted.insert_sync(internal, ());
     }
 
     // V5.3 (#412): if a u8 graph was loaded, assemble the fitted adapter.
     if let Some((hnsw_u8, quantizer)) = hnsw_u8_opt {
-        // Rebuild the vectors_u8 map from the sidecar pairs.
+        let mut codes: TFxMap<usize, Vec<u8>> = vectors_u8_pairs.into_iter().collect();
+        for (internal, vector) in &vectors_pairs {
+            if live.contains_key(internal) && !codes.contains_key(internal) {
+                codes.insert(*internal, quantizer.quantize(vector));
+            }
+        }
+        add_missing_nodes(&hnsw_u8, &node_ids, &live, &codes).await?;
+        let complete = live.keys().all(|internal| codes.contains_key(internal));
         let vectors_u8 = scc::HashMap::with_capacity_and_hasher(cap, THasher::default());
-        for (internal, codes) in vectors_u8_pairs {
+        for (internal, codes) in codes {
             let _ = vectors_u8.insert_sync(internal, codes);
         }
         let adapter = HnswAdapter::from_parts_with_quantization(
@@ -414,9 +470,16 @@ pub(crate) async fn load_snapshot_with_intent(
             quantizer,
             vectors_u8,
         );
+        adapter.seed_loaded(live.len(), complete);
         return Ok(adapter);
     }
 
+    let bodies: TFxMap<usize, Vec<f32>> = vectors_pairs.into_iter().collect();
+    add_missing_nodes(&hnsw, &node_ids, &live, &bodies).await?;
+    let complete = live.keys().all(|internal| bodies.contains_key(internal));
+    for (internal, vector) in bodies {
+        let _ = vectors.insert_sync(internal, vector);
+    }
     let adapter = HnswAdapter::from_parts(
         dim,
         metric,
@@ -429,7 +492,61 @@ pub(crate) async fn load_snapshot_with_intent(
         next_id,
         quantization,
     );
+    adapter.seed_loaded(live.len(), complete);
     Ok(adapter)
+}
+
+/// Last step of a restore, after the delta replay: every record must have its
+/// vector now. One that has none was lost by a snapshot taken during a fit, and
+/// only a rebuild from the table brings it back.
+pub(crate) fn finish_load(adapter: &HnswAdapter) -> Result<(), SnapshotError> {
+    if let Some(rid) = adapter.record_without_vector() {
+        return Err(SnapshotError::Corrupt(format!(
+            "record {rid:?} has no vector in the snapshot"
+        )));
+    }
+    adapter.allow_fit();
+    Ok(())
+}
+
+fn point_ids<T, D>(graph: &Hnsw<'static, T, D>) -> TFxSet<usize>
+where
+    T: Clone + Send + Sync + 'static,
+    D: Distance<T> + Send + Sync,
+{
+    graph
+        .get_point_indexation()
+        .into_iter()
+        .map(|point| point.get_origin_id())
+        .collect()
+}
+
+async fn add_missing_nodes<T, D>(
+    graph: &Arc<Hnsw<'static, T, D>>,
+    node_ids: &TFxSet<usize>,
+    live: &TFxMap<usize, RecordId>,
+    bodies: &TFxMap<usize, Vec<T>>,
+) -> Result<(), SnapshotError>
+where
+    T: Clone + Send + Sync + 'static,
+    D: Distance<T> + Send + Sync + 'static,
+{
+    let missing: Vec<(Vec<T>, usize)> = live
+        .keys()
+        .filter(|internal| !node_ids.contains(internal))
+        .filter_map(|internal| Some((bodies.get(internal)?.clone(), *internal)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    log::info!("vector snapshot: {} graph node(s) added", missing.len());
+    let graph = Arc::clone(graph);
+    tokio::task::spawn_blocking(move || {
+        let nodes: Vec<(&Vec<T>, usize)> = missing.iter().map(|(body, id)| (body, *id)).collect();
+        graph.parallel_insert(&nodes);
+    })
+    .await
+    .map_err(|e| SnapshotError::Io(format!("spawn_blocking join error: {e}")))
 }
 
 /// The distance kernels walk two vectors of one length, so a graph of another

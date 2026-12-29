@@ -103,7 +103,7 @@ fn the_number_of_request_headers_is_bounded() {
 // These exercise `HttpNetGateway::new(vec![]).fetch(req)` (empty allowlist =
 // deny everything), not just the validator helper. The empty allowlist makes
 // `check_url_allowed_resolved` deny at its string-level check BEFORE any DNS
-// resolution, so the denial message ("egress to {host} not allowed") is the
+// resolution, so the denial message ("egress: request host not allowed") is the
 // discriminator for "validation passed and fetch proceeded past step 0".
 
 #[tokio::test]

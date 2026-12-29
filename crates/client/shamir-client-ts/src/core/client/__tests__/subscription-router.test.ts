@@ -234,6 +234,51 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
     expect(await handle.next().then((r) => r.done)).toBe(true);
   });
 
+  it('retains one early terminal beyond the per-id frame cap', async () => {
+    const router = new SubscriptionRouter();
+    for (let seq = 0; seq < 256; seq += 1) router.route({ push: 'event', sub: 8000, seq });
+    router.route({ push: 'closed', sub: 8000, seq: 256 });
+    const handle = new SubscriptionHandle(8000, router);
+    expect(router.has(8000)).toBe(false);
+    for (let seq = 0; seq < 256; seq += 1) {
+      const step = await handle.next();
+      expect(step).toMatchObject({ done: false, value: { seq, kind: 'event' } });
+    }
+    expect(await handle.next()).toEqual({ value: undefined, done: true });
+    expect((router as unknown as { earlyFrames: number }).earlyFrames).toBe(0);
+    expect((router as unknown as { earlyBytes: number }).earlyBytes).toBe(0);
+  });
+
+  it('retains a terminal past the aggregate cap and bounds terminal-only ids', () => {
+    const router = new SubscriptionRouter();
+    for (let sub = 0; sub < 1024; sub += 1) router.route({ push: 'event', sub, seq: 0 });
+    for (let sub = 10_000; sub < 11_024; sub += 1) router.route({ push: 'closed', sub, seq: 0 });
+    router.route({ push: 'closed', sub: 5000, seq: 1 });
+    const got: SubscriptionEvent[] = [];
+    router.register(5000, ev => got.push(ev));
+    expect(got.map(ev => ev.kind)).toEqual(['closed']);
+    const terminalOnly = (router as unknown as { terminalOnlySubs: Set<SubId> }).terminalOnlySubs;
+    expect(terminalOnly.size).toBe(1023);
+    router.register(10_001, ev => got.push(ev));
+    expect(got.map(ev => ev.kind)).toEqual(['closed', 'closed']);
+    expect(terminalOnly.size).toBe(1022);
+    expect((router as unknown as { earlyBytes: number }).earlyBytes).toBe(0);
+  });
+
+  it('remembers an early terminal after budget exhaustion without retaining bytes', () => {
+    const router = new SubscriptionRouter();
+    const half = new Uint8Array(16 * 1024 * 1024);
+    router.route({ push: 'event', sub: 60, seq: 0, data: half });
+    router.route({ push: 'event', sub: 61, seq: 0, data: half });
+    router.route({ push: 'closed', sub: 62, seq: 1, data: half });
+    const got: SubscriptionEvent[] = [];
+    router.register(62, ev => got.push(ev));
+    expect(got).toHaveLength(1);
+    expect(got[0].kind).toBe('closed');
+    expect(got[0].data).toBeUndefined();
+    expect((router as unknown as { earlyBytes: number }).earlyBytes).toBe(32 * 1024 * 1024);
+  });
+
   it('stops flushing when the handler detaches itself mid-queue', () => {
     const router = new SubscriptionRouter();
     router.route({ push: 'closed', sub: 9, seq: 0 });

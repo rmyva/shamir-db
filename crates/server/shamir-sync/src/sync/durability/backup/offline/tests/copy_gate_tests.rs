@@ -12,6 +12,8 @@
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::symlink;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -21,6 +23,9 @@ use tempfile::TempDir;
 #[cfg(unix)]
 use super::super::copy_dir_recursive;
 use super::super::copy_gate::{stream_copy, CopyGateError, RestoreCopyLedger};
+use super::super::v2_verify::exact_spelling_mismatch_with_lookup;
+#[cfg(target_os = "linux")]
+use crate::sync::durability::backup::backup;
 use crate::sync::durability::backup::online::manifest::BACKUP_META_FILE_NAME;
 use crate::sync::durability::backup::{ManifestFileEntry, MANIFEST_FILE_NAME};
 
@@ -62,6 +67,86 @@ fn ledger_listing_keeper(root: &TempDir, allows_backup_meta: bool) -> RestoreCop
         }],
         allows_backup_meta,
     )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_rejects_non_utf8_files_and_empty_directories() {
+    for (name, is_dir) in [
+        (b"bad-\xff.bin".as_slice(), false),
+        (b"empty-\xfe-dir".as_slice(), true),
+    ] {
+        let root = TempDir::new().expect("temp root");
+        let source = root.path().join("source");
+        fs::create_dir(&source).expect("create source");
+        let invalid = std::ffi::OsStr::from_bytes(name);
+        let path = source.join(invalid);
+        if is_dir {
+            fs::create_dir(&path).expect("create non-UTF-8 empty directory");
+        } else {
+            fs::write(&path, b"contents").expect("write non-UTF-8 file");
+        }
+        let backup_root = root.path().join("backups");
+        let error = backup(&source, &backup_root).expect_err("backup must refuse a non-UTF-8 path");
+        assert!(
+            matches!(error, crate::sync::durability::backup::BackupError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData),
+            "unexpected error: {error:?}"
+        );
+        assert!(error
+            .to_string()
+            .contains(&format!("{:?}", source.join(invalid))));
+        let snapshot = fs::read_dir(&backup_root)
+            .expect("backup root exists")
+            .next()
+            .expect("timestamp directory created")
+            .expect("read timestamp directory")
+            .path();
+        assert!(
+            fs::read_dir(&snapshot)
+                .expect("read created timestamp directory")
+                .all(|entry| entry.expect("read timestamp entry").file_name() != MANIFEST_FILE_NAME),
+            "failed backup must not leave a manifest"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_leaves_out_a_link_whatever_its_name() {
+    let root = TempDir::new().expect("temp root");
+    let (source, target) = (root.path().join("source"), root.path().join("target"));
+    fs::create_dir(&source).expect("create source");
+    fs::create_dir(&target).expect("create target");
+    fs::write(source.join("kept"), b"kept").expect("write a file");
+    for name in [b"link".as_slice(), b"link-\xff".as_slice()] {
+        let link = source.join(std::ffi::OsStr::from_bytes(name));
+        symlink("kept", link).expect("create a link");
+    }
+
+    let (mut bytes, mut files) = (0u64, 0u64);
+    copy_dir_recursive(&source, &target, &mut bytes, &mut files, true, true, None)
+        .expect("links are left out, not refused");
+
+    let copied: Vec<_> = fs::read_dir(&target)
+        .expect("read target")
+        .map(|entry| entry.expect("read entry").file_name())
+        .collect();
+    assert_eq!(copied, ["kept"]);
+    assert_eq!((bytes, files), (4, 1));
+}
+
+#[test]
+fn exact_spelling_match_uses_prebuilt_exact_lookup() {
+    let disk = vec!["payload/keep.bin".to_owned(), "other.bin".to_owned()];
+    let exact = std::collections::BTreeSet::from(["payload/Keep.bin"]);
+    assert_eq!(
+        exact_spelling_mismatch_with_lookup("payload/Keep.bin", &disk, &exact),
+        None,
+        "an exact hit must use the prebuilt set even when absent from the fallback slice"
+    );
+    let mismatch = exact_spelling_mismatch_with_lookup("payload/KEEP.bin", &disk, &exact)
+        .expect("case-folded spelling mismatch must still be diagnosed from disk slice");
+    assert!(mismatch.contains("payload/keep.bin"));
 }
 
 /// Kills the mutant that drops the entry-digest/size comparison entirely or
@@ -331,12 +416,12 @@ fn a_streamed_copy_drops_set_uid_set_gid_and_sticky() {
 /// Kills the mutant that drops the restore walk's non-Unicode-name refusal: a
 /// name that is not valid Unicode is rejected by both verifiers and could alias
 /// a listed entry through the ledger's lossy relative form, so the restore walk
-/// refuses it before creating any output (the backup path, with no ledger,
-/// still copies it: positive control). Linux only: other file systems refuse
-/// to create such a name at all.
+/// refuses it before creating any output. A backup refuses it as well: its
+/// snapshot could not be restored. Linux only: other file systems refuse to
+/// create such a name at all.
 #[cfg(target_os = "linux")]
 #[test]
-fn restore_walk_refuses_a_non_unicode_name_but_backup_path_copies_it() {
+fn restore_walk_refuses_a_non_unicode_name_and_backup_refuses_it_too() {
     let root = TempDir::new().expect("temp root");
     let src = root.path().join("src");
     fs::create_dir_all(&src).expect("create source dir");
@@ -371,9 +456,14 @@ fn restore_walk_refuses_a_non_unicode_name_but_backup_path_copies_it() {
 
     let backup_dst = root.path().join("backup-dst");
     fs::create_dir_all(&backup_dst).expect("create backup destination");
-    copy_dir_recursive(&src, &backup_dst, &mut bytes, &mut files, false, true, None)
-        .expect("the backup path has no ledger and copies the name");
-    assert_eq!(files, 1);
+    let error = copy_dir_recursive(&src, &backup_dst, &mut bytes, &mut files, false, true, None)
+        .expect_err("the backup path must refuse a non-UTF-8 name");
+    let CopyGateError::Io(error) = error else {
+        panic!("expected Io, got: {error:?}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains(&format!("{:?}", src.join(name))));
+    assert_eq!(files, 0);
 }
 
 /// Kills the mutant that makes the ledger's `relative` mapping non-stable

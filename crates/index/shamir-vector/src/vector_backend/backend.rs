@@ -714,9 +714,8 @@ impl IndexBackend for VectorBackend {
     ) -> Result<(), IndexError> {
         let keyspace = self.snapshot_keyspace();
         let _ = self.info_store.set(Arc::downgrade(&info_store));
-        // so we know `delta_applied_upto` for the
-        // replay even if `load_snapshot` later swaps the adapter in. A
-        // missing manifest is the `NotFound` branch — same as load_snapshot.
+        // Read first for the `delta_applied_upto` of the replay. A missing
+        // manifest is the `NotFound` branch — same as load_snapshot.
         let manifest_opt: Option<SnapshotManifest> = match snapshot::read_manifest(
             &info_store,
             &keyspace,
@@ -754,7 +753,7 @@ impl IndexBackend for VectorBackend {
                 // it). A replay failure FAILS THE OPEN: the omitted
                 // post-snapshot mutations would otherwise be permanently
                 // pruned by the next generation flip.
-                let replayed_hwm: Option<u64> = match (manifest_opt, adapter_arc.as_hnsw_adapter()) {
+                let replayed_hwm: Option<u64> = match (manifest_opt.as_ref(), adapter_arc.as_hnsw_adapter()) {
                     (Some(manifest), Some(hnsw)) => Some(
                         snapshot::replay_delta(
                             &info_store,
@@ -786,6 +785,20 @@ impl IndexBackend for VectorBackend {
                     // (see the trigger guard) — nothing to replay.
                     (_, None) => None,
                 };
+
+                // A record that neither the snapshot nor the log has a vector
+                // for: the table still has it.
+                if let Some(Err(e)) = adapter_arc.as_hnsw_adapter().map(snapshot::finish_load) {
+                    return self
+                        .rebuild_instead(
+                            e,
+                            &info_store,
+                            &keyspace,
+                            manifest_opt.as_ref(),
+                            data_store,
+                        )
+                        .await;
+                }
 
                 // P0 RV-INDEX-2F3CBCA3: seed the in-memory delta HWM from
                 // BOTH the replayed absorption boundary and the highest
@@ -851,20 +864,8 @@ impl IndexBackend for VectorBackend {
                 // and recover via a full rebuild scan. We do NOT propagate
                 // the snapshot error: the data store is the source of truth
                 // and a rebuild will reconstruct a correct graph.
-                log::warn!(
-                    "vector snapshot load failed for index {} (keyspace {}): {} — falling back to full rebuild",
-                    self.descriptor.name,
-                    keyspace,
-                    e
-                );
-                self.seed_delta_idx_for_fallback(
-                    &self.descriptor.name,
-                    &info_store,
-                    &keyspace,
-                    manifest_opt.as_ref(),
-                )
-                .await?;
-                self.rebuild(data_store).await
+                self.rebuild_instead(e, &info_store, &keyspace, manifest_opt.as_ref(), data_store)
+                    .await
             }
         }
     }

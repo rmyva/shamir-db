@@ -250,6 +250,100 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
     }
 }
 
+/// Repository switches send each previous tail and commit it before the
+/// assigned worker starts another repository; complete-chunk and EOF tails
+/// each appear exactly once in the dispatch trace.
+#[tokio::test]
+async fn repository_switches_bound_open_transactions_and_flush_exact_tail_chunks() {
+    const REPOSITORIES: usize = 24;
+    const RECORDS_PER_REPOSITORY: usize = 5;
+    let root = tempfile::tempdir().unwrap();
+    let repositories: Vec<String> = (0..REPOSITORIES)
+        .map(|index| format!("repo-{index:03}"))
+        .collect();
+    let home = import_home(root.path(), &repositories).await;
+    let artifact = write_ordered(
+        root.path(),
+        &repositories
+            .iter()
+            .map(|name| (name.as_str(), RECORDS_PER_REPOSITORY, 0))
+            .collect::<Vec<_>>(),
+    );
+    let counters = RunCounters::default();
+
+    let loaded = run_inner_for_test(
+        &home,
+        "app",
+        &artifact,
+        &CancellationToken::new(),
+        32 * 1024 * 1024,
+        None,
+        &counters,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        loaded.records,
+        (REPOSITORIES * RECORDS_PER_REPOSITORY) as u64
+    );
+    assert_eq!(loaded.tx_commits, REPOSITORIES as u64);
+    let worker_txs_peak = counters.worker_txs_peak.load(Ordering::Relaxed);
+    assert_eq!(
+        worker_txs_peak, 1,
+        "each worker must have at most one cached transaction"
+    );
+
+    let trace = { counters.chunk_trace.lock().unwrap().clone() };
+    assert_eq!(trace.len(), REPOSITORIES);
+    assert!(
+        trace
+            .iter()
+            .all(|(_, rows)| *rows == RECORDS_PER_REPOSITORY),
+        "every repository switch must flush exactly its five-row tail: {trace:?}"
+    );
+
+    let boundary_root = tempfile::tempdir().unwrap();
+    // Four workers: the fifth repository follows the full chunk on the first.
+    let boundary_repositories = ["a-full", "b", "c", "d", "e-tail"].map(str::to_owned);
+    let boundary_home = import_home(boundary_root.path(), &boundary_repositories).await;
+    let boundary_artifact = write_ordered(
+        boundary_root.path(),
+        &[
+            ("a-full", 256, 0),
+            ("b", 1, 0),
+            ("c", 1, 0),
+            ("d", 1, 0),
+            ("e-tail", 3, 0),
+        ],
+    );
+    let boundary_counters = RunCounters::default();
+    let boundary_loaded = run_inner_for_test(
+        &boundary_home,
+        "app",
+        &boundary_artifact,
+        &CancellationToken::new(),
+        32 * 1024 * 1024,
+        None,
+        &boundary_counters,
+    )
+    .await
+    .unwrap();
+    assert_eq!(boundary_loaded.records, 262);
+    assert_eq!(boundary_loaded.tx_commits, 5);
+    assert_eq!(boundary_counters.worker_txs_peak.load(Ordering::Relaxed), 1);
+    let boundary_trace = { boundary_counters.chunk_trace.lock().unwrap().clone() };
+    assert_eq!(boundary_trace.len(), 5);
+    assert_eq!(
+        boundary_trace[0].1, 256,
+        "full last chunk must not become empty/duplicate"
+    );
+    assert_eq!(
+        boundary_trace[4].1, 3,
+        "EOF must flush the final partial chunk exactly once"
+    );
+}
+
 #[tokio::test]
 async fn closed_worker_queue_preserves_record_too_large_cause() {
     let root = tempfile::tempdir().unwrap();

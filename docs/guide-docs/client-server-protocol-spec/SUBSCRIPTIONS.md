@@ -28,8 +28,12 @@ Push frames are distinguished from request/response traffic by their positional 
 | `PushEnvelope`     | `3`      | numeric `SubscriptionPush` (no request id)                    |
 
 Subscriptions are scoped to one connection. They terminate on `UnsubscribeOp`,
-connection close, slow-consumer breach, or any bridge-side fatal error. Termination is
-always announced by a `closed` push (best-effort).
+connection close, slow-consumer breach, or any bridge-side fatal error. On a live
+connection an end the client did not ask for is always announced: the reason, when
+there is one, then `closed`.
+While the writer queue or the byte budget has no room the server offers these two
+frames again, after 5 ms at first and every 250 ms at last; only the end of the
+connection or `UnsubscribeOp` stops it.
 
 A subscription ends when something it delivers under goes away: one `Event`
 carrying a `ReactiveError`, then `Closed`, in every delivery mode, `records` and
@@ -114,7 +118,7 @@ not a durable replication channel. The following is the contract both sides MUST
    me events after that"), not for transparent reconnect-resumption.
 
 4. **For durable change-data-capture, use replication, not subscriptions.** Subscriptions
-   are best-effort push for reactivity (UI updates, notifications, live queries).
+   are push notifications for reactivity (UI updates, notifications, live queries).
    Workloads that require guaranteed gap-free delivery — leader/follower replication,
    audit pipelines, outbox patterns — should use the pull-based changefeed protocols,
    which own their own resume semantics. (See `REPLICATION.md` when that protocol
@@ -148,7 +152,7 @@ client                                            server
   │ ◄─────────────────────────────────────────────  │
   │  push=gap         (only on a journal or purged-history gap)     │
   │  push=slow_consumer (optional, on backpressure) │
-  │  push=closed      (terminal, best-effort)       │
+  │  push=closed      (terminal)                    │
 ```
 
 Ordering rules:
@@ -163,9 +167,10 @@ Ordering rules:
 4. `seq` is monotonic per subscription. It is only advanced on **successful** push, so
    the client never observes a hole from transient push backpressure: the same frame
    is retried, or the subscription is terminated rather than silently skipping it.
-5. `closed` is emitted on bridge exit for any reason (server unsubscribe, slow consumer,
-   stream end, internal error). It is best-effort and MAY be missed if the transport
-   has already failed.
+5. `closed` is emitted on bridge exit for any reason of the server (slow consumer,
+   stream end, internal error), after the reason (`slow_consumer` or an error event) if
+   there is one. It is missed only when the connection ends first,
+   and it does not follow an `UnsubscribeOp`, whose own reply is the end.
 
 ---
 
@@ -389,7 +394,7 @@ as `{push, sub, seq, data?, gap_at?}`.
 | `event`         | A change has been delivered. `data` carries the payload per the negotiated `DeliverMode`.                             |
 | `ready`         | The initial snapshot is complete. Emitted **only** when the grant was issued with `initial: true`. Live events follow. |
 | `gap`           | Events at or before `gap_at` (or an unknown range if absent) were missed. Consumer SHOULD reconcile out-of-band. |
-| `slow_consumer` | A required Event, Ready, or Gap frame could not be delivered. Either the reply byte budget had no room for it under the session's share, which is final at once, or the writer queue refused it `SLOW_CONSUMER_THRESHOLD` times (default `100`), with 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are best-effort. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
+| `slow_consumer` | A required Event, Ready, or Gap frame could not be delivered. Either the reply byte budget had no room for it under the session's share, or the writer queue refused it `SLOW_CONSUMER_THRESHOLD` times (default `100`), with 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are offered until the sink takes them or the connection ends. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
 | `closed`        | Terminal. The subscription is gone server-side; no further pushes will arrive. Consumer SHOULD release local state.   |
 
 `gap` is emitted in two situations:
@@ -412,10 +417,10 @@ as `{push, sub, seq, data?, gap_at?}`.
 
 The `gap` frame is required, delivered with the same push retry/backoff
 guarantees as event frames; retry exhaustion ends with `slow_consumer`.
-Both `slow_consumer` and `closed` are best effort. A purged-history `gap`
-that was accepted is followed by `closed` at the next sequence number. A
-closed delivery gate ends the loop at once — the subscription is already
-gone.
+`slow_consumer` and `closed` are offered until the sink takes them or the
+connection ends. A purged-history `gap` that was accepted is followed by `closed`
+at the next sequence number. A closed delivery gate ends the loop at once: only the
+end of the subscription follows.
 
 ---
 
@@ -456,6 +461,10 @@ push activity the first `event` frames can race ahead of the `sub` assignment.
 Clients MUST buffer push frames whose `sub` id is not yet registered locally, up to
 **256 frames per unknown sub**. When the buffer is full, the **newest** frame is
 dropped (the older buffered frames are retained — they represent the earliest state).
+The end of the subscription is the exception: a `closed` MUST be kept beyond this limit,
+or the stream never ends. The reference clients keep one per `sub`, and up to 1,024 of
+subscriptions without other buffered frames; past that the Rust and Node clients close
+the connection and the TypeScript client forgets the oldest.
 
 | Reference client    | Cap   | Drop policy                    | Diagnostic on drop                                   |
 |---------------------|-------|--------------------------------|------------------------------------------------------|
@@ -493,13 +502,15 @@ Semantics:
 - **Closed marks.** Once the application closes a subscription, the Rust,
   Node and TypeScript clients discard its late frames. A frame for a `sub`
   that is not registered yet is held: at most 256 per `sub`, 1,024 frames and
-  32 MiB of data per connection; further ones are dropped. The ids of the
+  32 MiB of data per connection; further ones are dropped, except `closed`
+  (§11). The ids of the
   latest 1,024 closed subscriptions are remembered, until the connection ends
   or the id is registered again (the server gives each subscription of a
   connection a new id).
-- **Terminal marker.** The definitive end of the subscription stream is the `closed`
-  push (which the bridge emits on its way out). Frames arriving *after* `closed` for
-  the same `sub` are protocol violations.
+- **Terminal marker.** The reply to `UnsubscribeOp` is the end of the subscription; no
+  `closed` follows it, so do not wait for one. The `closed` push ends a subscription
+  that the server ends. Frames arriving *after* `closed` for the same `sub` are
+  protocol violations.
 
 ---
 

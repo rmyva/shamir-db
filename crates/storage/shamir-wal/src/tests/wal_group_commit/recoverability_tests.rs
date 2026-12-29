@@ -535,6 +535,37 @@ async fn rotation_waits_for_existing_sync_without_blocking_ordinary_append() {
     assert_eq!(segments.replay().await.unwrap()[0].commit_version, 1);
 }
 
+/// The rotation after a failed write syncs under the same gate.
+#[tokio::test]
+async fn poison_rotation_waits_for_existing_sync() {
+    let dir = TempDir::new().unwrap();
+    let segments = SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+        .await
+        .unwrap();
+    let gate = Arc::clone(&segments.sync_gate);
+    let held = gate.lock().await;
+    let active = segments.active_segment_for_test();
+    active.inject_partial_write_failure(7);
+    let append = segments.append_batch(vec![entry(1, 1).encode().unwrap()], 1);
+    tokio::pin!(append);
+    std::future::poll_fn(|cx| {
+        assert!(append.as_mut().poll(cx).is_pending());
+        if active.is_poisoned() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    assert_eq!(segments.sync_test.calls.load(Ordering::Acquire), 0);
+    assert_eq!(segments.segment_count(), 1);
+    drop(held);
+    append.await.unwrap();
+    assert_eq!(segments.sync_test.calls.load(Ordering::Acquire), 1);
+    assert_eq!(segments.segment_count(), 2);
+    assert_eq!(segments.replay().await.unwrap()[0].commit_version, 1);
+}
+
 // A reopened seal has uncertain durability; neither read nor sync failure may
 // be certified or lose its original I/O cause in the ticket.
 #[tokio::test]

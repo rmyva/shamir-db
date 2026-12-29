@@ -135,17 +135,10 @@ fn to_dec(v: &QueryValue) -> Result<Decimal, ScalarError> {
         QueryValue::Bool(b) => Ok(Decimal::from(*b as i64)),
         QueryValue::F64(f) => rust_decimal::Decimal::from_f64_retain(*f)
             .ok_or_else(|| ScalarError::builtin("out_of_range")),
-        QueryValue::Big(b) => {
-            // Try i64 path first, then f64 fallback.
-            if let Some(n) = b.to_i64() {
-                Ok(Decimal::from(n))
-            } else if let Some(f) = b.to_f64() {
-                rust_decimal::Decimal::from_f64_retain(f)
-                    .ok_or_else(|| ScalarError::builtin("out_of_range"))
-            } else {
-                Err(ScalarError::builtin("out_of_range"))
-            }
-        }
+        QueryValue::Big(b) => b
+            .to_i128()
+            .and_then(|n| Decimal::try_from_i128_with_scale(n, 0).ok())
+            .ok_or_else(|| ScalarError::builtin("out_of_range")),
         _ => Err(ScalarError::builtin("type_mismatch")),
     }
 }
@@ -207,21 +200,33 @@ impl CompareBuckets {
     }
 
     fn insert(&mut self, value: &QueryValue) -> Result<bool, ScalarError> {
-        let bucket = self.buckets.entry(hash_value(value)).or_default();
-        for prior in bucket.iter() {
-            #[cfg(test)]
-            {
-                self.comparisons = self.comparisons.saturating_add(1);
-            }
-            if same_bucket(prior, value) {
-                return Ok(false);
+        self.insert_with(value, || Ok(()))
+    }
+
+    fn insert_with(
+        &mut self,
+        value: &QueryValue,
+        accept: impl FnOnce() -> Result<(), ScalarError>,
+    ) -> Result<bool, ScalarError> {
+        let hash = hash_value(value);
+        if let Some(bucket) = self.buckets.get(&hash) {
+            for prior in bucket {
+                #[cfg(test)]
+                {
+                    self.comparisons = self.comparisons.saturating_add(1);
+                }
+                if same_bucket(prior, value) {
+                    return Ok(false);
+                }
             }
         }
-        bucket.push(value.clone());
-        self.count = self
+        let next_count = self
             .count
             .checked_add(1)
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
+        accept()?;
+        self.buckets.entry(hash).or_default().push(value.clone());
+        self.count = next_count;
         Ok(true)
     }
 
@@ -269,7 +274,8 @@ impl Aggregator for CountDistinctAgg {
 
 /// Wraps any [`Aggregator`], using hash buckets and explicit `compare` checks
 /// (without changing `QueryValue`'s own equality).
-/// The first occurrence is forwarded in arrival order. Nulls pass through.
+/// Nulls pass through. A value enters the seen set only after the inner
+/// accumulator accepts it, so failed inputs remain retryable.
 pub struct DistinctWrapper {
     inner: Box<dyn Aggregator>,
     seen: CompareBuckets,
@@ -293,14 +299,11 @@ impl DistinctWrapper {
 
 impl Aggregator for DistinctWrapper {
     fn accumulate(&mut self, v: &QueryValue) -> Result<(), ScalarError> {
-        if !is_null(v) {
-            // `insert` returns false for an already-seen key: skip the dup,
-            // forward the first occurrence in input order.
-            if !self.seen.insert(v)? {
-                return Ok(());
-            }
+        if is_null(v) {
+            return self.inner.accumulate(v);
         }
-        self.inner.accumulate(v)
+        self.seen.insert_with(v, || self.inner.accumulate(v))?;
+        Ok(())
     }
 
     fn finalize(self: Box<Self>) -> Result<QueryValue, ScalarError> {
@@ -370,11 +373,16 @@ impl Aggregator for AvgAgg {
         if is_null(v) {
             return Ok(());
         }
-        self.sum = self
+        let next_sum = self
             .sum
             .checked_add(to_dec(v)?)
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
-        self.count += 1;
+        let next_count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
+        self.sum = next_sum;
+        self.count = next_count;
         Ok(())
     }
 
@@ -526,31 +534,36 @@ impl Welford {
     }
 
     fn push(&mut self, x: Decimal) -> Result<(), ScalarError> {
-        let next_n = self
+        let mut next = Self {
+            n: self.n,
+            mean: self.mean,
+            m2: self.m2,
+        };
+        next.n = next
             .n
             .checked_add(1)
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
-        self.n = next_n;
         let d = x
-            .checked_sub(self.mean)
+            .checked_sub(next.mean)
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
-        self.mean = self
+        next.mean = next
             .mean
             .checked_add(
-                d.checked_div(Decimal::from(self.n))
+                d.checked_div(Decimal::from(next.n))
                     .ok_or_else(|| ScalarError::builtin("out_of_range"))?,
             )
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
         let d2 = x
-            .checked_sub(self.mean)
+            .checked_sub(next.mean)
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
-        self.m2 = self
+        next.m2 = next
             .m2
             .checked_add(
                 d.checked_mul(d2)
                     .ok_or_else(|| ScalarError::builtin("out_of_range"))?,
             )
             .ok_or_else(|| ScalarError::builtin("out_of_range"))?;
+        *self = next;
         Ok(())
     }
 

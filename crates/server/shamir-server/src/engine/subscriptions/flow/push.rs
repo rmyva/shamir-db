@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -112,52 +112,70 @@ pub(crate) async fn make_deliver_data(
 // required frame (executor scheduling can add latency). No commit-path wait.
 const PUSH_RETRY_DELAY: Duration = Duration::from_millis(5);
 
-/// Best-effort terminal SlowConsumer frame: one prepare/try_push shot under
-/// the delivery lease, with the sequence advanced inside the acceptance
-/// closure iff a lease is open AND the sink accepts. Returns false
-/// unconditionally: the subscription is closing either way.
-fn slow_consumer_terminal(
-    gate: &ChangelogDeliveryGate,
+/// The offer of an end slows down to this pace: a stalled connection can have
+/// many subscriptions, and all of them wait.
+const END_RETRY_DELAY_MAX: Duration = Duration::from_millis(250);
+
+/// Announce the end of a subscription: the reason, then `Closed`, each offered
+/// until the sink takes it. A client whose queue is full only for a while must
+/// not wait for ever on a live connection. The caller has released everything
+/// ordinary delivery held; removal of the subscription and the end of the
+/// connection abort the bridge task and with it this wait.
+pub(crate) async fn push_end(
     push: &Arc<dyn PushSink>,
     sub_id: u64,
     seq: &AtomicU64,
-) -> bool {
-    let slow_consumer_frame = encode_outer_frame(
-        PushKind::SlowConsumer,
-        sub_id,
-        seq.load(Ordering::Relaxed),
-        None,
-        None,
-    );
-    if let Ok(frame) = slow_consumer_frame {
-        let _accepted = gate.try_with_delivery(|| {
-            if push.try_push(frame).is_ok() {
-                seq.fetch_add(1, Ordering::Relaxed);
-                true
-            } else {
-                false
-            }
-        });
+    reason: Option<Vec<u8>>,
+) {
+    if let Some(reason) = reason {
+        push_terminal(push, seq, reason).await;
     }
-    tracing::warn!(sub_id, "slow consumer - closing subscription");
-    false
+    let seq_now = seq.load(Ordering::Relaxed);
+    if let Ok(frame) = encode_outer_frame(PushKind::Closed, sub_id, seq_now, None, None) {
+        push_terminal(push, seq, frame).await;
+    }
+}
+
+/// The frame that names a slow consumer as the reason of the end.
+pub(crate) fn slow_consumer_frame(sub_id: u64, seq: &AtomicU64) -> Option<Vec<u8>> {
+    let seq_now = seq.load(Ordering::Relaxed);
+    encode_outer_frame(PushKind::SlowConsumer, sub_id, seq_now, None, None).ok()
+}
+
+async fn push_terminal(push: &Arc<dyn PushSink>, seq: &AtomicU64, frame: Vec<u8>) {
+    let mut delay = PUSH_RETRY_DELAY;
+    let mut pause = || {
+        let now = delay;
+        delay = (delay * 2).min(END_RETRY_DELAY_MAX);
+        tokio::time::sleep(now)
+    };
+    loop {
+        if let Ok(mut prepared) = push.prepare_push(frame.clone()) {
+            loop {
+                if prepared().is_ok() {
+                    seq.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                pause().await;
+            }
+        }
+        pause().await;
+    }
 }
 
 /// Serialize-and-reserve ONCE, then retry only the sink's queue slot while
 /// the delivery lease is open: sink acceptance and sequence advancement are
-/// one synchronous lease operation, linearized with closure. A prepare
-/// refusal (budget/cap/share, decode) drops the frame immediately and goes
-/// straight to the slow-consumer path — the budgeted sink retains nothing
-/// and no uncharged retry runs. A retry that exhausts the attempt budget
-/// releases the retained reservation BEFORE the terminal SlowConsumer frame
-/// reserves under the same share. A gate that closes at any point returns
-/// false with the reservation dropped; the lease is never held across an
-/// await.
+/// one synchronous lease operation, linearized with closure. A prepare refusal
+/// (budget/cap/share, decode) is final at once: the sink retains nothing and no
+/// uncharged retry runs. A refusal and exhausted retries set `slow`; the bridge
+/// then ends and announces it with [`push_end`]. A gate that closes returns
+/// `false` without it. No lease is held across an await.
 pub(crate) async fn push_required_gated(
     gate: &ChangelogDeliveryGate,
     push: &Arc<dyn PushSink>,
     sub_id: u64,
     seq: &AtomicU64,
+    slow: &AtomicBool,
     frame: Vec<u8>,
 ) -> bool {
     // Prepare under a lease: reservation and wire bytes exist only while
@@ -170,7 +188,9 @@ pub(crate) async fn push_required_gated(
         Some(Ok(prepared)) => prepared,
         Some(Err(_)) => {
             tracing::debug!(sub_id, "push prepare rejected; frame dropped");
-            return slow_consumer_terminal(gate, push, sub_id, seq);
+            slow.store(true, Ordering::Relaxed);
+            tracing::warn!(sub_id, "slow consumer - closing subscription");
+            return false;
         }
     };
     for attempt in 0..SLOW_CONSUMER_THRESHOLD {
@@ -203,10 +223,9 @@ pub(crate) async fn push_required_gated(
         }
     }
 
-    // Exhaustion: release the retained reservation FIRST — the terminal
-    // frame reserves under the same session share.
-    drop(prepared);
-    slow_consumer_terminal(gate, push, sub_id, seq)
+    slow.store(true, Ordering::Relaxed);
+    tracing::warn!(sub_id, "slow consumer - closing subscription");
+    false
 }
 
 /// Serialize an Event and retry each sink acceptance under a delivery lease.
@@ -215,6 +234,7 @@ pub(crate) async fn try_push_event_gated(
     push: &Arc<dyn PushSink>,
     sub_id: u64,
     seq: &AtomicU64,
+    slow: &AtomicBool,
     data: &[u8],
 ) -> bool {
     let frame = match encode_outer_frame(
@@ -230,7 +250,7 @@ pub(crate) async fn try_push_event_gated(
             return false;
         }
     };
-    push_required_gated(gate, push, sub_id, seq, frame).await
+    push_required_gated(gate, push, sub_id, seq, slow, frame).await
 }
 
 /// Test-only shared slow-consumer exit for the ungated retry loop: one
@@ -326,6 +346,7 @@ pub(crate) async fn push_journal_gap(
     push: &Arc<dyn PushSink>,
     sub_id: u64,
     seq: &AtomicU64,
+    slow: &AtomicBool,
     at: u64,
 ) {
     let frame = encode_outer_frame(
@@ -336,6 +357,6 @@ pub(crate) async fn push_journal_gap(
         Some(at),
     );
     if let Ok(frame) = frame {
-        let _ = push_required_gated(gate, push, sub_id, seq, frame).await;
+        let _ = push_required_gated(gate, push, sub_id, seq, slow, frame).await;
     }
 }

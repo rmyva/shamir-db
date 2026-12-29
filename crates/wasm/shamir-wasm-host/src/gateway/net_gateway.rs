@@ -29,7 +29,8 @@ pub enum NetGatewayError {
     #[error("{0}")]
     NotAllowed(String),
     /// DNS resolution failed.
-    #[error("egress: DNS resolution failed for {host}: {source}")]
+    /// The text leaves the host out, as a refusal does.
+    #[error("egress: DNS resolution failed: {source}")]
     Dns {
         host: String,
         #[source]
@@ -94,9 +95,9 @@ pub trait NetGateway: Send + Sync {
 /// Returns `Ok(())` if permitted, `Err(reason)` otherwise.
 pub fn check_host_allowed(host: &str, allowlist: &[String]) -> Result<(), NetGatewayError> {
     if allowlist.is_empty() {
-        return Err(NetGatewayError::NotAllowed(format!(
-            "egress to {host} not allowed"
-        )));
+        return Err(NetGatewayError::NotAllowed(
+            "egress: request host not allowed".to_string(),
+        ));
     }
 
     // Find the best matching allowlist entry.
@@ -114,17 +115,17 @@ pub fn check_host_allowed(host: &str, allowlist: &[String]) -> Result<(), NetGat
     }
 
     if !matched_wildcard && !matched_exact {
-        return Err(NetGatewayError::NotAllowed(format!(
-            "egress to {host} not allowed"
-        )));
+        return Err(NetGatewayError::NotAllowed(
+            "egress: request host not allowed".to_string(),
+        ));
     }
 
     if let Some(ip) = canonicalize_ip(host) {
         let class = classify_ip(ip);
         if class == IpClass::Forbidden || (class == IpClass::Internal && !matched_exact) {
-            return Err(NetGatewayError::NotAllowed(format!(
-                "egress to {host} not allowed (IP policy)"
-            )));
+            return Err(NetGatewayError::NotAllowed(
+                "egress: request host not allowed (IP policy)".to_string(),
+            ));
         }
     }
 
@@ -226,11 +227,9 @@ where
         let class = classify_ip(addr.ip());
         if class == IpClass::Forbidden || (class == IpClass::Internal && !matched_exact) {
             // GUARD DENIAL, not a DNS failure: classification reworked.
-            return Err(NetGatewayError::NotAllowed(format!(
-                "egress to {} not allowed (resolves to disallowed IP {})",
-                parsed.host,
-                addr.ip()
-            )));
+            return Err(NetGatewayError::NotAllowed(
+                "egress: request host not allowed (resolves to a disallowed IP)".to_string(),
+            ));
         }
         // Dedup while preserving resolution order.
         if !pinned_ips.contains(&addr.ip()) {

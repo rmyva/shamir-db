@@ -42,7 +42,7 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
 
 ## HTTP egress (`ctx.http_fetch`)
 
-`ctx.http_fetch` has a built-in HTTP/1.1 client: one connection per request, 30 seconds for the whole request, 16 MiB of response body, 1 MiB and 1024 fields of response headers. Trailers after a chunked body are dropped. Redirects are returned to the function, not followed; compressed bodies are not decoded; proxy environment variables are not read. HTTPS trusts the certificates of the operating system (`SSL_CERT_FILE` and `SSL_CERT_DIR` replace them); they are read once, so adding or removing a certificate authority needs a server restart. Certificate revocation is not checked, nor is the "Untrusted Certificates" list of Windows. A certificate that cannot be read is logged and skipped. A host without any trusted certificates cannot use `https`. Error texts are for people and may change; do not match on them.
+`ctx.http_fetch` has a built-in HTTP/1.1 client: one connection per request, 30 seconds for the whole request and never longer than shortly before the time limit of the calling function (30 seconds by default, shared with nested calls), 16 MiB of response body, 1 MiB and 1024 fields of response headers. Trailers after a chunked body are dropped. Redirects are returned to the function, not followed; compressed bodies are not decoded; proxy environment variables are not read. HTTPS trusts the certificates of the operating system (`SSL_CERT_FILE` and `SSL_CERT_DIR` replace them); they are read once, so adding or removing a certificate authority needs a server restart. Certificate revocation is not checked, nor is the "Untrusted Certificates" list of Windows. On Windows only root certificates that are already installed count: Windows itself downloads many public roots on first use, this client does not. If a public site fails with `UnknownIssuer`, install its root certificate or set `SSL_CERT_FILE`, then restart the server. A certificate that cannot be read or used is skipped. A host without any trusted certificates cannot use `https`. Error texts are for people and may change; do not match on them.
 
 ## 1. Transactions
 
@@ -87,6 +87,9 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/engine/shamir-engine-table/src/read/planning/read_temporal.rs`,
   `crates/storage/shamir-tx/src/gate/repo_tx_gate.rs`,
   `crates/storage/shamir-storage/src/core/error.rs`.
+- **Embedded API: a read without a declared dictionary inside a transaction finds
+  its repository by name once more.** If the repository is replaced under the same
+  name between the check of `tx_execute*` and that lookup, the read sees the new one.
 - **A query outside a transaction may see a part of a commit.** It reads the newest
   published values, and the rows of one commit are published one after another.
   While a large commit is being published and a smaller one overtakes it, a query
@@ -383,7 +386,8 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   miss candidates or return wrong nearest-neighbour results.
   Some of the missing writes are repaired by delta replay; no permanent
   loss of a committed row has been confirmed, but a snapshot alone is not
-  a durability guarantee. If searches after a restart disagree with what the
+  a durability guarantee. A record without any vector makes the start rebuild
+  the index by itself. If searches after a restart disagree with what the
   table holds, check the records themselves, then drop and recreate the vector
   index: it is rebuilt from the records. See
   `docs/dev-artifacts/design/vector-snapshot-consistency.md`.
@@ -493,15 +497,16 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   attempts (100), with 5 ms between attempts — 495 ms of retry sleep per
   frame, plus executor scheduling latency. If the reservation cannot be
   made, the frame is dropped immediately and the existing slow-consumer
-  shutdown path runs; on retry exhaustion the bridge attempts
-  `slow_consumer`, then `closed` (both best-effort), and tears the
-  subscription down. The temporary framing/encoding copies made while
+  shutdown path runs; on retry exhaustion the bridge offers
+  `slow_consumer`, then `closed`, until the queue takes them or the
+  connection ends, and tears the subscription down. The temporary
+  framing/encoding copies made while
   wrapping a frame stay outside the ledger. No event is silently dropped
   while the subscription stays open; the client must reconcile out-of-band
   and re-subscribe. See
   `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` (bounded retry)
   and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`
-  (best-effort terminal notification).
+  (the end of a subscription).
 
 ## 5. Replication
 
@@ -1037,6 +1042,10 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   and remain unaffected; `Big`↔`F64` remains a deliberate, accepted
   approximation (see the FG-6/CR-C5 entry above) since `F64` is itself an
   inherently imprecise column type there.
+- **`variance` and `stddev` refuse widely spread values.** They count in decimals of
+  28 digits: when the squared deviations of all rows add up to more than about 7.9e28,
+  the query ends with `out_of_range`. Timestamps in nanoseconds reach that when they lie
+  a few days apart. Convert them to a larger unit in the aggregated expression.
 
 ## 8. `ttl_ms`
 

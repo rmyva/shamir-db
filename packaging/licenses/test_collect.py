@@ -10,6 +10,7 @@ import pathlib
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 SOURCE = pathlib.Path(__file__).with_name("collect.py")
@@ -17,6 +18,10 @@ SPEC = importlib.util.spec_from_file_location("license_collector", SOURCE)
 collector = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(collector)
+ARCHIVE_SPEC = importlib.util.spec_from_file_location("server_archive", pathlib.Path(__file__).with_name("server_archive.py"))
+server_archive = importlib.util.module_from_spec(ARCHIVE_SPEC)
+assert ARCHIVE_SPEC.loader is not None
+ARCHIVE_SPEC.loader.exec_module(server_archive)
 VERIFY_SPEC = importlib.util.spec_from_file_location("license_verifier", pathlib.Path(__file__).with_name("verify_package.py"))
 verifier = importlib.util.module_from_spec(VERIFY_SPEC)
 assert VERIFY_SPEC.loader is not None
@@ -338,6 +343,42 @@ class CollectorFixtures(unittest.TestCase):
             verifier.verify_archive(archive, "tar", notice)
             with self.assertRaises(ValueError):
                 verifier.verify_archive(archive, "tar", notice + b"x")
+
+    def test_server_archives_require_platform_exact_names_and_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            for name in (*server_archive.COMMON, "shamir-server", "shamir-db.service"):
+                (stage / name).write_bytes((name + " fixture").encode())
+            linux = root / "linux.tar.gz"
+            with tarfile.open(linux, "w:gz") as handle:
+                for name in (*server_archive.COMMON, "shamir-server", "shamir-db.service"):
+                    handle.add(stage / name, arcname=name)
+            server_archive.verify(linux, "tar", stage, windows=False, linux=True)
+            windows = root / "windows.zip"
+            with zipfile.ZipFile(windows, "w") as handle:
+                for name in (*server_archive.COMMON, "shamir-server.exe"):
+                    handle.writestr(name, (name + " fixture").encode())
+            (stage / "shamir-server.exe").write_bytes(b"shamir-server.exe fixture")
+            server_archive.verify(windows, "zip", stage, windows=True, linux=False)
+            with zipfile.ZipFile(windows, "a") as handle:
+                handle.writestr("shamir-db.service", b"not for Windows")
+            with self.assertRaises(ValueError):
+                server_archive.verify(windows, "zip", stage, windows=True)
+
+    def test_server_archive_checksum_has_the_documented_form(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            archive = pathlib.Path(directory) / "server.zip"
+            archive.write_bytes(b"archive")
+            digest = server_archive.hashlib.sha256(b"archive").hexdigest()
+            sidecar = archive.with_name("server.zip.sha256")
+            sidecar.write_bytes(f"{digest}  server.zip\n".encode())
+            server_archive.verify_checksum(archive)
+            for wrong in (f"{digest} *server.zip\n", f"{digest}  other.zip\n", f"{'0' * 64}  server.zip\n"):
+                sidecar.write_bytes(wrong.encode())
+                with self.assertRaises(ValueError):
+                    server_archive.verify_checksum(archive)
 
     def test_mit_disclaimer_alone_is_not_a_complete_text(self) -> None:
         disclaimer = b'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.'

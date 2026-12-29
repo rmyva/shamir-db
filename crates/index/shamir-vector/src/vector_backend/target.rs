@@ -8,7 +8,7 @@
 use crate::adapter::VectorAdapter;
 use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) struct CompactionTarget {
@@ -21,6 +21,14 @@ pub(crate) struct CompactionTarget {
     rid_claims: scc::HashMap<RecordId, (), THasher>,
     #[cfg(test)]
     fail_next_mirror: AtomicBool,
+}
+
+/// Take the `counted` mutations a snapshot has absorbed off the counter; those
+/// that arrived during the dump stay counted.
+pub(crate) fn settle_mutations(counter: &AtomicU64, counted: u64) {
+    let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |now| {
+        Some(now.saturating_sub(counted))
+    });
 }
 
 impl CompactionTarget {

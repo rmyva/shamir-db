@@ -27,6 +27,10 @@ use crate::query::filter::FilterContext;
 use crate::query::read::aggregate::{
     apply_aggregate_all, apply_aggregate_all_with_context, apply_group_by, try_apply_group_by,
 };
+use crate::query::read::order::apply_order_by_qv;
+use crate::query::read::tests::query_results::select_order_page::helpers::{
+    empty_slot_keys, field_path, order_asc, sel_agg,
+};
 
 fn selection(items: impl IntoIterator<Item = SelectItem>) -> Select {
     Select {
@@ -210,6 +214,66 @@ async fn aggregate_argon_input_keeps_worker_live() {
     result.unwrap();
 }
 
+#[test]
+fn aggregate_large_numeric_inputs_are_order_independent() {
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let ctx = FilterContext::new(&interner, &refs);
+    let group = GroupBy {
+        fields: vec![field_path(&interner, &["missing"])],
+        having: None,
+        output_slots: vec![OutputSlot(99)],
+    };
+    for (name, a, b) in [
+        ("avg", 2., 1e100),
+        ("sum", 7e28, 5e28),
+        ("range", -5e28, 5e28),
+        ("variance", 0., 1e15),
+        ("stddev", 0., 1e15),
+    ] {
+        for pair in [[a, b], [b, a]] {
+            let records = rows(&interner, &pair.map(QueryValue::F64));
+            for item in [
+                agg_fn_field_args(&interner, name, "v", vec![], 0),
+                agg_fn_over(name, col(&interner, "v"), 0),
+            ] {
+                let select = selection([item]);
+                for result in [
+                    apply_aggregate_all_with_context(&records, &select, &interner, &ctx),
+                    try_apply_group_by(&records, &group, &select, &interner, &ctx),
+                ] {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(&error, DbError::Function(message) if message.contains("out_of_range")),
+                        "{error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    let records = rows(
+        &interner,
+        &[
+            QueryValue::Int(1),
+            QueryValue::Str("skip".into()),
+            QueryValue::Int(2),
+        ],
+    );
+    let select = selection([agg_fn_field_args(&interner, "avg", "v", vec![], 0)]);
+    let expected = QueryValue::Dec(Decimal::new(15, 1));
+    let plain = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
+    assert_eq!(plain[0].get("avg_v"), Some(&expected));
+    let grouped = try_apply_group_by(&records, &group, &select, &interner, &ctx).unwrap();
+    assert_eq!(grouped[0].get("avg_v"), Some(&expected));
+    let select = selection([agg_fn_over("avg", col(&interner, "v"), 0)]);
+    let error = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap_err();
+    assert!(
+        matches!(&error, DbError::Function(message) if message.contains("type_mismatch")),
+        "{error:?}"
+    );
+}
+
 /// NULL inputs do not count or poison extrema; missing fields are NULL.
 #[test]
 fn null_expression_results_are_skipped_and_empty_identities_are_precise() {
@@ -352,6 +416,63 @@ fn expression_extrema_reject_incomparable_types() {
             matches!(&error, DbError::Validation(code) if code == "type_mismatch"),
             "{error:?}",
         );
+    }
+}
+
+#[test]
+fn binary_extrema_match_order_by_for_field_expression_and_grouping() {
+    let interner = Interner::default();
+    let refs = new_map_wc(0);
+    let ctx = FilterContext::new(&interner, &refs);
+    let lower = QueryValue::Bin(vec![]);
+    let middle = QueryValue::Bin(vec![1, 2]);
+    let upper = QueryValue::Bin(vec![1, 2, 0]);
+    for values in [
+        vec![upper.clone(), middle.clone(), lower.clone()],
+        vec![lower.clone(), middle.clone(), upper.clone()],
+    ] {
+        let records = rows(&interner, &values);
+        let select = selection([
+            sel_agg(AggFunc::Min, fid(&interner, "v"), 0),
+            sel_agg(AggFunc::Max, fid(&interner, "v"), 1),
+            agg_over(AggFunc::Min, col(&interner, "v"), &interner, None, 2),
+            agg_over(AggFunc::Max, col(&interner, "v"), &interner, None, 3),
+        ]);
+        let group = GroupBy {
+            fields: vec![field_path(&interner, &["missing"])],
+            having: None,
+            output_slots: vec![OutputSlot(99)],
+        };
+        let plain = apply_aggregate_all_with_context(&records, &select, &interner, &ctx).unwrap();
+        let grouped = try_apply_group_by(&records, &group, &select, &interner, &ctx).unwrap();
+        for result in [&plain[0], &grouped[0]] {
+            for key in ["min_v", "min"] {
+                assert_eq!(result.get(key), Some(&lower), "{key}");
+            }
+            for key in ["max_v", "max"] {
+                assert_eq!(result.get(key), Some(&upper), "{key}");
+            }
+        }
+
+        let mut sorted = values
+            .iter()
+            .map(|value| {
+                let mut map = new_map_wc(1);
+                map.insert("v".to_string(), value.clone());
+                QueryValue::Map(map)
+            })
+            .collect::<Vec<_>>();
+        apply_order_by_qv(
+            &mut sorted,
+            &order_asc(&interner, "v"),
+            &interner,
+            &empty_slot_keys(),
+        );
+        assert_eq!(
+            sorted.first().and_then(|value| value.get("v")),
+            Some(&lower)
+        );
+        assert_eq!(sorted.last().and_then(|value| value.get("v")), Some(&upper));
     }
 }
 

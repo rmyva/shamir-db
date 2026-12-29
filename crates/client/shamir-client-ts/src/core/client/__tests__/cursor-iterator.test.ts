@@ -77,6 +77,63 @@ describe('CursorIterator', () => {
     expect(r2).toEqual({ done: false, value: { id: 'b' } });
   });
 
+  it('close() before next() queues ahead of next() without creating a cursor', async () => {
+    const sendRequest: SendCursorRequest = vi.fn(async () => page(1, [], false));
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+    const closing = iter.close();
+    const next = iter.next();
+    await closing;
+    await expect(next).resolves.toEqual({ done: true, value: undefined });
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
+  it('next(); close(); next() cancels after a held create reply', async () => {
+    let resolveCreate!: (response: Record<string, unknown>) => void;
+    const operations: string[] = [];
+    const sendRequest: SendCursorRequest = vi.fn((req: object) => {
+      const op = (req as { op: string }).op;
+      operations.push(op);
+      if (op === 'create_cursor') {
+        return new Promise<Record<string, unknown>>(resolve => { resolveCreate = resolve; });
+      }
+      if (op === 'cancel_cursor') return Promise.resolve({ kind: 'cursor_closed' });
+      throw new Error(`unexpected op in test: ${op}`);
+    });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+    const first = iter.next();
+    const closing = iter.close();
+    const last = iter.next();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(operations).toEqual(['create_cursor']);
+    resolveCreate(page(7, [{ id: 'a' }], true));
+    await expect(first).resolves.toMatchObject({ done: false });
+    await closing;
+    await expect(last).resolves.toEqual({ done: true, value: undefined });
+    expect(operations).toEqual(['create_cursor', 'cancel_cursor']);
+  });
+
+  it('terminate() ignores a late held fetch page', async () => {
+    let resolveFetch!: (response: Record<string, unknown>) => void;
+    const operations: string[] = [];
+    const sendRequest: SendCursorRequest = vi.fn((req: object) => {
+      const op = (req as { op: string }).op;
+      operations.push(op);
+      if (op === 'create_cursor') return Promise.resolve(page(8, [{ id: 'first' }], true));
+      if (op === 'fetch_next') return new Promise<Record<string, unknown>>(resolve => { resolveFetch = resolve; });
+      throw new Error(`unexpected op in test: ${op}`);
+    });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+    await iter.next();
+    const pending = iter.next();
+    await Promise.resolve();
+    iter.terminate();
+    resolveFetch(page(8, [{ id: 'late' }], true));
+    await expect(pending).resolves.toEqual({ done: true, value: undefined });
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+    expect(operations).toEqual(['create_cursor', 'fetch_next']);
+  });
+
   it('processes many overlapping next() calls in order without racing create_cursor', async () => {
     const sendRequest: SendCursorRequest = vi.fn(async (req: object) => {
       const r = req as { op: string };

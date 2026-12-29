@@ -121,6 +121,63 @@ describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)'
     expect((await handle.next()).done).toBe(true);
   });
 
+  it('local return and throw discard queued events after server close', async () => {
+    for (const stop of ['return', 'throw'] as const) {
+      const router = new SubscriptionRouter();
+      const handle = new SubscriptionHandle(92, router);
+      router.route({ push: 'event', sub: 92, seq: 0 });
+      router.route({ push: 'closed', sub: 92, seq: 1 });
+      expect(await handle[stop]()).toMatchObject({ done: true });
+      expect(await handle.next()).toEqual({ value: undefined, done: true });
+    }
+  });
+
+  it('server closed alone drains queued events', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(93, router);
+    for (let seq = 0; seq < 3; seq += 1) router.route({ push: 'event', sub: 93, seq });
+    router.route({ push: 'closed', sub: 93, seq: 3 });
+    expect(await handle.next()).toMatchObject({ done: false, value: { seq: 0 } });
+    expect(await handle.next()).toMatchObject({ done: false, value: { seq: 1 } });
+    expect(await handle.next()).toMatchObject({ done: false, value: { seq: 2 } });
+    expect(await handle.next()).toEqual({ value: undefined, done: true });
+  });
+
+  it('callback stop discards pushes after the first', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(99, router);
+    for (let seq = 0; seq < 3; seq += 1) router.route({ push: 'event', sub: 99, seq });
+    let entered!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    const seen: number[] = [];
+    let stop!: () => void;
+    stop = handle.on(ev => {
+      seen.push(ev.seq as number);
+      entered();
+      stop();
+    });
+    await reached;
+    await Promise.resolve();
+    expect(seen).toEqual([0]);
+    expect(await handle.next()).toMatchObject({ done: true });
+  });
+
+  it('server callback drains three queued pushes', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(97, router);
+    const seen: number[] = [];
+    let drained!: () => void;
+    const drainedThree = new Promise<void>(resolve => { drained = resolve; });
+    handle.on(ev => {
+      seen.push(ev.seq as number);
+      if (seen.length === 3) drained();
+    });
+    for (let seq = 0; seq < 3; seq += 1) router.route({ push: 'event', sub: 97, seq });
+    router.route({ push: 'closed', sub: 97, seq: 3 });
+    await drainedThree;
+    expect(seen).toEqual([0, 1, 2]);
+  });
+
   it('caps the live queue at 256 (drop NEW, observable)', async () => {
     const router = new SubscriptionRouter();
     const handle = new SubscriptionHandle(3, router);
@@ -343,6 +400,27 @@ describe('unsubscribe after a local close (report b25)', () => {
     await Promise.all([handle.unsubscribe(), handle.unsubscribe()]);
     expect(sent).toHaveLength(1);
     expect(router.has(22)).toBe(false);
+  });
+
+  it('slow_consumer is delivered at capacity and does not unsubscribe', async () => {
+    for (const capacity of [1, 256]) {
+      const router = new SubscriptionRouter();
+      const sent: SentBatch[] = [];
+      const handle = new SubscriptionHandle(98, router, recordingClient(sent), 'shop');
+      for (let seq = 0; seq < capacity; seq += 1) router.route({ push: 'event', sub: 98, seq });
+      router.route({ push: 'slow_consumer', sub: 98, seq: capacity });
+      expect(router.has(98)).toBe(false);
+      const values: string[] = [];
+      for (;;) {
+        const step = await handle.next();
+        if (step.done) break;
+        values.push(step.value.kind);
+      }
+      expect(values).toHaveLength(capacity + 1);
+      expect(values.at(-1)).toBe('slow_consumer');
+      await handle.unsubscribe();
+      expect(sent).toHaveLength(0);
+    }
   });
 
   it('after a server `closed` the unsubscribe sends nothing', async () => {

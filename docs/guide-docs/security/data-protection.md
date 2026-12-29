@@ -34,7 +34,7 @@ anyone with raw read access to the data directory can decode every record.
 | Claim | Verification |
 |---|---|
 | `shamir-storage` performs no encryption | `rg -i 'encrypt\|decrypt\|cipher\|aes\|chacha\|tde\|data_encryption_key' crates/storage/shamir-storage/src` → **zero matches** in the storage write/read paths. The only "at rest" mentions are about *password* hashing, not record data. |
-| `shamir-storage`'s `fjall` backend writes values verbatim | `crates/storage/shamir-storage/src/stores/storage_fjall` — `keyspace.insert(&key[..], &*value)`; the `Bytes` returned by `Store::get` (`:159-166`) is a direct `copy_from_slice` of what fjall returns. No transform layer. |
+| `shamir-storage`'s `fjall` backend writes values verbatim | `crates/storage/shamir-storage/src/stores/storage_fjall` — `keyspace.insert(&key[..], &*value)`; `Store::get` (`store.rs:142-155`) returns the bytes of fjall unchanged (`Bytes::from(slice)`). No transform layer. |
 | `fjall` itself has no encryption feature | `rg -i 'encrypt\|cipher\|aes\|chacha\|tls\|crypt'` against the source of the shipped `fjall-3.1.13` and `lsm-tree-3.1.10` → **zero matches**. `fjall/src/lib.rs:12` advertises "Built-in compression (default = `LZ4`)" — compression, not encryption. `fjall/src/journal/entry.rs:80-82` does `writer.write_all(key)` then `writer.write_all(&compressed_value)` — no cipher in the write path. |
 | No AES/ChaCha dep is wired into the storage path | `crates/storage/shamir-storage/Cargo.toml` has no `aes-gcm`/`chacha20poly1305`/`ring`/`rustls` dependency. The `aes-gcm` crate **is** in the workspace, but only as a transitive of `shamir-connect` (used for the in-memory resumption **ticket** and the SCRAM handshake) — not of `shamir-storage`. |
 

@@ -28,6 +28,7 @@ use shamir_query_types::subscription_wire::{
 use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::write::DVal;
 use shamir_query_types::TableRef;
+use shamir_tunables::instance_defaults::SLOW_CONSUMER_THRESHOLD;
 use shamir_types::types::record_id::RecordId;
 use tokio::sync::mpsc;
 
@@ -119,6 +120,224 @@ async fn live_bridge(db: &Arc<ShamirDb>, deliver: DeliverMode) -> mpsc::Receiver
     ));
     while next(&mut frames).await.kind != PushKind::Ready {}
     frames
+}
+
+struct ControlledPush {
+    attempts: mpsc::UnboundedSender<(SubscriptionPush, bool)>,
+    reject_events: bool,
+    reject_closed_forever: bool,
+}
+
+impl PushSink for ControlledPush {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let envelope = decode_push(&frame).expect("valid push frame");
+        let attempts = &self.attempts;
+        let reject_events = self.reject_events;
+        let reject_closed_forever = self.reject_closed_forever;
+        let mut retained = Some(envelope);
+        let mut first_call = true;
+        Ok(Box::new(move || {
+            let envelope = retained.as_ref().ok_or(PushRejected)?.clone();
+            let reject = (reject_closed_forever && envelope.kind == PushKind::Closed)
+                || (reject_events && envelope.kind == PushKind::Event)
+                || (envelope.kind != PushKind::Ready && std::mem::replace(&mut first_call, false));
+            attempts
+                .send((envelope, !reject))
+                .expect("attempt receiver stays alive");
+            if reject {
+                Err(PushRejected)
+            } else {
+                retained.take().ok_or(PushRejected)?;
+                Ok(())
+            }
+        }))
+    }
+}
+
+async fn next_attempt(
+    attempts: &mut mpsc::UnboundedReceiver<(SubscriptionPush, bool)>,
+) -> (SubscriptionPush, bool) {
+    tokio::time::timeout(Duration::from_secs(120), attempts.recv())
+        .await
+        .expect("attempt within watchdog")
+        .expect("attempt channel alive")
+}
+
+async fn assert_quarantine_backpressure(db: &Arc<ShamirDb>, reject_events: bool) {
+    let registry = Arc::new(SubscriptionRegistry::new());
+    // Construct this bridge directly: each sink attempt is observed before the
+    // bridge can proceed, including retries that never reach the frame channel.
+    registry.try_reserve().expect("reserve bridge slot");
+    registry.reserve_pending(7);
+    let (attempt_tx, mut attempts) = mpsc::unbounded_channel();
+    let push = Arc::new(ControlledPush {
+        attempts: attempt_tx,
+        reject_events,
+        reject_closed_forever: false,
+    });
+    let bridge = tokio::spawn(bridge_task(
+        7,
+        db.clone(),
+        "app".to_owned(),
+        vec![SourceBuilder::table("users").build()],
+        DeliverMode::Records,
+        Actor::System,
+        push,
+        None,
+        true,
+        BatchLimits::default(),
+        registry.clone(),
+    ));
+    registry.attach_handle(7, bridge);
+    loop {
+        let (ready, accepted) = next_attempt(&mut attempts).await;
+        if ready.kind == PushKind::Ready && accepted {
+            break;
+        }
+    }
+
+    if reject_events {
+        write_user(db, "blocked").await;
+    } else {
+        assert!(db
+            .drop_table("app", "main", "users")
+            .await
+            .expect("drop table"));
+    }
+
+    if reject_events {
+        for _ in 0..SLOW_CONSUMER_THRESHOLD {
+            let (event, accepted) = next_attempt(&mut attempts).await;
+            assert_eq!(event.kind, PushKind::Event);
+            assert!(!accepted, "every slow-consumer event attempt is rejected");
+        }
+    }
+
+    let (reason_rejected, accepted) = next_attempt(&mut attempts).await;
+    assert_eq!(
+        reason_rejected.kind,
+        if reject_events {
+            PushKind::SlowConsumer
+        } else {
+            PushKind::Event
+        }
+    );
+    assert!(!accepted, "first call for termination reason is rejected");
+    let (reason, accepted) = next_attempt(&mut attempts).await;
+    assert!(accepted, "second call for termination reason is accepted");
+    assert_eq!(reason, reason_rejected, "retry retains identical reason");
+    if reject_events {
+        assert_eq!(reason.kind, PushKind::SlowConsumer);
+    } else {
+        assert_eq!(reason.kind, PushKind::Event);
+        let data = decode_subscription_data(reason.data.as_deref().expect("reason data"))
+            .expect("decode reason");
+        let SubscriptionData::ReactiveError(error) = data else {
+            panic!("expected reactive error")
+        };
+        assert_eq!(error.error.code, WireFaultCode::UnknownTable);
+    }
+
+    let (closed_rejected, accepted) = next_attempt(&mut attempts).await;
+    assert_eq!(closed_rejected.kind, PushKind::Closed);
+    assert!(!accepted, "first Closed attempt is rejected");
+    let (closed, accepted) = next_attempt(&mut attempts).await;
+    assert!(accepted, "second Closed attempt is accepted");
+    assert_eq!(
+        closed, closed_rejected,
+        "Closed retry retains identical frame"
+    );
+    assert_eq!(closed.seq, reason.seq + 1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(120), attempts.recv())
+            .await
+            .expect("sink EOF within watchdog")
+            .is_none(),
+        "sink dropped after completion"
+    );
+    assert_eq!(registry.count(), 0);
+}
+
+#[tokio::test]
+async fn replaced_repo_reason_and_closed_survive_event_backpressure() {
+    let db = bridge_database().await;
+    assert_quarantine_backpressure(&db, false).await;
+}
+
+#[tokio::test]
+async fn slow_consumer_reason_and_closed_survive_event_backpressure() {
+    let db = bridge_database().await;
+    assert_quarantine_backpressure(&db, true).await;
+}
+
+#[tokio::test]
+async fn registry_remove_cancels_blocked_closed_retry() {
+    cancel_blocked_closed(false).await;
+}
+
+#[tokio::test]
+async fn registry_close_all_cancels_blocked_closed_retry() {
+    cancel_blocked_closed(true).await;
+}
+
+async fn cancel_blocked_closed(close_all: bool) {
+    let db = bridge_database().await;
+    let registry = Arc::new(SubscriptionRegistry::new());
+    registry.try_reserve().expect("reserve bridge slot");
+    registry.reserve_pending(7);
+    let (attempt_tx, mut attempts) = mpsc::unbounded_channel();
+    let push = Arc::new(ControlledPush {
+        attempts: attempt_tx,
+        reject_events: false,
+        reject_closed_forever: true,
+    });
+    let bridge = tokio::spawn(bridge_task(
+        7,
+        db.clone(),
+        "app".to_owned(),
+        vec![SourceBuilder::table("users").build()],
+        DeliverMode::Records,
+        Actor::System,
+        push,
+        None,
+        true,
+        BatchLimits::default(),
+        registry.clone(),
+    ));
+    registry.attach_handle(7, bridge);
+    loop {
+        let (frame, accepted) = next_attempt(&mut attempts).await;
+        if frame.kind == PushKind::Ready && accepted {
+            break;
+        }
+    }
+    assert!(db
+        .drop_table("app", "main", "users")
+        .await
+        .expect("drop table"));
+    let mut rejected_closed = 0;
+    while rejected_closed < 2 {
+        let (frame, accepted) = next_attempt(&mut attempts).await;
+        if frame.kind == PushKind::Closed && !accepted {
+            rejected_closed += 1;
+        }
+    }
+    assert_eq!(registry.count(), 1);
+    if close_all {
+        registry.close_all();
+    } else {
+        registry.remove(7);
+    }
+    let mut accepted_closed = false;
+    while let Some((frame, accepted)) =
+        tokio::time::timeout(Duration::from_secs(120), attempts.recv())
+            .await
+            .expect("cancellation drain within watchdog")
+    {
+        accepted_closed |= frame.kind == PushKind::Closed && accepted;
+    }
+    assert!(!accepted_closed, "cancellation must not accept Closed");
+    assert_eq!(registry.count(), 0);
 }
 
 /// Drop `app.<repo>` and create it again under the same name.

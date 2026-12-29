@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use shamir_query_types::batch::{ExecPolicy, ResyncRequiredDetail, VisibilityWait};
+use shamir_query_types::batch::{distinct_repos, ExecPolicy, ResyncRequiredDetail, VisibilityWait};
 use shamir_tx::CancelHandle;
 use shamir_types::core::own_frame::on_heap;
 
@@ -371,6 +371,18 @@ impl ShamirDb {
             message: format!("Database '{}' not found", db_name),
             code: None,
         })?;
+        for repo_name in distinct_repos(&request.queries) {
+            if !pinned
+                .resolve(&db, &repo_name)
+                .is_some_and(|repo| tx.bound_to(repo.per_table_mvcc()))
+            {
+                return Err(BatchError::query_coded(
+                    "",
+                    "tx_wrong_repo",
+                    format!("Repository '{}' does not match the transaction", repo_name),
+                ));
+            }
+        }
         let resolver = DbTableResolver {
             db,
             validators: self.validators().clone(),

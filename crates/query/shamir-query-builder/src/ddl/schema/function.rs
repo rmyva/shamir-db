@@ -92,7 +92,7 @@ impl CreateFunction {
         self
     }
 
-    /// Override the language (`"wasm" | "rust" | "shamir"`). Kept for
+    /// Override the language (`"wasm" | "shamir"`). Kept for
     /// wasm-tagged overrides/tests; `.source(lang, source)` sets `lang`
     /// itself, and `"wasm"` is legal only alongside `.wasm(...)`.
     ///
@@ -108,7 +108,9 @@ impl CreateFunction {
     /// means `"auto"`.
     ///
     /// ```text
-    /// create_function("f").source("shamir", "pub fn main() {}").optimize("never")
+    /// create_function("f")
+    ///     .source("shamir", "@entry scalar f() -> i64 { return 5; }")
+    ///     .optimize("never")
     /// ```
     pub fn optimize(mut self, optimize: impl Into<String>) -> Self {
         self.optimize = Some(optimize.into());

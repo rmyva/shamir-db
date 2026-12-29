@@ -271,6 +271,9 @@ async fn rv_wal_99f291ce_rollback_failure_poisons_without_recovery() {
         (good_bytes.len() + 7) as u64,
         "file must NOT have been rolled back"
     );
+    assert!(seg.rollback_unproven());
+    // The entries before the torn one still get their protection.
+    seg.sync().await.unwrap();
 }
 
 /// Once a segment has seen a write/sync failure, further `append_batch` calls
@@ -356,6 +359,26 @@ async fn a_tail_of_zeros_is_cut_like_a_torn_one() {
         assert_eq!(replayed[0].txn_id, 1);
         assert_eq!(std::fs::read(&first).unwrap(), good, "{zeros} zeros");
     }
+}
+
+/// A batch of several frames can be longer than one frame may be.
+#[tokio::test]
+async fn a_tail_of_zeros_longer_than_any_frame_is_cut() {
+    let dir = TempDir::new().unwrap();
+    let path = seg_path(&dir);
+    let segment = WalSegment::open(path.clone()).await.unwrap();
+    segment
+        .append_batch(Arc::new(vec![entry(1, 10).encode().unwrap()]), 10)
+        .await
+        .unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    let zeros = crate::segment::frame_reader::MAX_FRAME_BYTES as u64 + 4096;
+    file.set_len(good.len() as u64 + zeros).unwrap();
+    drop(file);
+
+    segment.repair_torn_tail().await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), good);
 }
 
 /// Zeros in the middle are damage, not a tail: nothing behind them is dropped.

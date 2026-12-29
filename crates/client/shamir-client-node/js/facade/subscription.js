@@ -26,6 +26,8 @@ class Subscription {
   #expected = 0n;
   #dropped = 0n;
   #done = false;
+  // Ended by this side: a push already taken is not delivered any more.
+  #stopped = false;
   // The subscription has ended on the server (`closed`, `slow_consumer` or a
   // lost connection), so `unsubscribe` has nothing left to send.
   #serverEnded = false;
@@ -56,8 +58,8 @@ class Subscription {
       for (;;) {
         // As in `@shamir/client`, an ended connection ends the callbacks.
         const step = await this.next().catch(() => undefined);
-        if (step === undefined) return this.close();
-        if (step.done) return;
+        if (step === undefined) return this.#finish();
+        if (step.done || this.#stopped) return;
         try {
           handler(step.value);
         } catch (error) {
@@ -84,14 +86,16 @@ class Subscription {
     // `close()`, so it must not count as a server end; a lost connection
     // fails the unsubscribe request, which stays retryable.
     if (frame === null) {
-      this.close();
+      this.#finish();
       return DONE;
     }
     if (frame.kind === 'closed') {
       this.#serverEnded = true;
-      this.close();
+      this.#finish();
       return DONE;
     }
+    // The server has ended a subscription it found too slow.
+    if (frame.kind === 'slow_consumer') this.#serverEnded = true;
     const missed = frame.seq > this.#expected ? frame.seq - this.#expected : 0n;
     this.#expected = frame.seq + 1n;
     this.#dropped += missed;
@@ -102,16 +106,18 @@ class Subscription {
     };
     if (frame.gapAt != null) value.gapAt = publicNumbers(frame.gapAt);
     if (frame.data != null) value.data = publicNumbers(await this.#name(frame.data));
-    // The server has ended a subscription it found too slow.
-    if (frame.kind === 'slow_consumer') {
-      this.#serverEnded = true;
-      this.close();
-    }
+    if (this.#done) return DONE;
+    if (frame.kind === 'slow_consumer') this.#finish();
     return { done: false, value };
   }
 
   /** Stop taking pushes here; the server keeps sending until `unsubscribe`. */
   close() {
+    this.#stopped = true;
+    this.#finish();
+  }
+
+  #finish() {
     if (this.#done) return;
     this.#done = true;
     this.#native.closeSubscription.call(this.#client, this.#id);

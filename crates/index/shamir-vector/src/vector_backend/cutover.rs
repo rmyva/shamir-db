@@ -1,19 +1,76 @@
 //! Atomic cutover protocol (RV-INDEX-9F62C8DF): writer admission
 //! ([`VectorBackend::enter_write`]), coordinator seal/drain and
-//! linearizable slot publication.
+//! linearizable slot publication. Also the restore from the table when a
+//! snapshot cannot be used.
 
+use crate::snapshot::{self, SnapshotError, SnapshotManifest};
 use crate::vector_backend::backend::VectorBackend;
 use crate::vector_backend::gate::WriteLease;
 use crate::vector_backend::slot::AdapterSlot;
 #[cfg(test)]
 use crate::vector_backend::target::CompactionTarget;
 use arc_swap::{ArcSwap, AsRaw};
-#[cfg(test)]
+use shamir_index_core::backend::{IndexBackend, IndexError};
 use shamir_storage::types::Store;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
 impl VectorBackend {
+    /// RV-INDEX-2F3CBCA3 on the rebuild fallback: the rebuilt graph comes
+    /// from the data store, but `next_delta_idx` must still start above the
+    /// persisted absorption boundary and any surviving chunk, or the next
+    /// `append_delta` lands below the boundary and is skipped by replay.
+    /// A scan error is propagated (never defaulted to 0).
+    /// P0 delta-prune: the applied prefix seeds alongside it — the fallback
+    /// replayed/rebuilt the whole graph, so every surviving chunk is applied.
+    pub(super) async fn seed_delta_idx_for_fallback(
+        &self,
+        index_name: &str,
+        info_store: &Arc<dyn Store>,
+        keyspace: &str,
+        manifest: Option<&SnapshotManifest>,
+    ) -> Result<(), IndexError> {
+        let stored_hwm = snapshot::highest_delta_index(info_store, keyspace)
+            .await
+            .map_err(|e| match e {
+                SnapshotError::Db(error) => IndexError::Db(error),
+                other => IndexError::Backend(format!(
+                    "delta HWM scan failed for index {} (keyspace {}): {} —                      refusing to seed next_delta_idx below the surviving chunks",
+                    index_name, keyspace, other
+                )),
+            })?;
+        // Fresh index (no manifest, no chunks): keep the constructor seed.
+        if manifest.is_none() && stored_hwm == 0 {
+            return Ok(());
+        }
+        let boundary = manifest.map_or(0, |m| m.delta_applied_upto);
+        let seed = boundary.max(stored_hwm).saturating_add(1);
+        self.next_delta_idx.store(seed, Ordering::Release);
+        self.applied_prefix.store(seed, Ordering::Release);
+        // P0 index promote order: the turn starts beside the prefix seed.
+        self.promote_turn.store(seed, Ordering::Release);
+        Ok(())
+    }
+
+    /// Restore from the table because the snapshot cannot be used.
+    pub(super) async fn rebuild_instead(
+        &self,
+        cause: SnapshotError,
+        info_store: &Arc<dyn Store>,
+        keyspace: &str,
+        manifest: Option<&SnapshotManifest>,
+        data_store: Arc<dyn Store>,
+    ) -> Result<(), IndexError> {
+        let name = &self.descriptor().name;
+        log::warn!(
+            "vector snapshot load failed for index {name} (keyspace {keyspace}): {cause} — falling back to full rebuild"
+        );
+        self.seed_delta_idx_for_fallback(name, info_store, keyspace, manifest)
+            .await?;
+        self.rebuild(data_store).await
+    }
+
     /// Admit one mutation. Parks on `published` while the current slot is
     /// sealed, then retries on the freshly published slot. Registration
     /// happens BEFORE the seal check (`enable`) so the coordinator's

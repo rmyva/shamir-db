@@ -178,10 +178,9 @@ pub(super) async fn spawn_listeners(
     // 9. TLS material — load or generate before binding any TCP+TLS
     //    listener so we can fail fast on missing PEMs.
     //
-    // We generate SAN entries lazily for now — the cert covers
-    // `localhost` and every literal IP in the configured listeners.
-    // Self-signed cert chain is informational only (Ed25519 pin in
-    // `auth_ok` is the real identity check).
+    // A generated cert names `localhost` and every literal IP in the
+    // configured listeners. Native Rust/Node clients check the Ed25519 pin
+    // in `auth_ok`; every other client also verifies the certificate.
     let parsed_addrs: Vec<SocketAddr> = config
         .listeners
         .iter()
@@ -200,8 +199,9 @@ pub(super) async fn spawn_listeners(
     if generated {
         tracing::warn!(
             cert_path = ?config.tls.cert_path,
-            "tls: self-signed cert generated — clients pin the Ed25519 \
-             identity, the X.509 chain is informational only",
+            "tls: self-signed cert generated — native Rust/Node clients pin \
+             the Ed25519 identity; browsers, the browser profile and the \
+             TypeScript client also verify this certificate",
         );
     }
     let tls_base = Arc::clone(&tls_server);

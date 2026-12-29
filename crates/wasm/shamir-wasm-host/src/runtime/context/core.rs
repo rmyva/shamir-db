@@ -267,6 +267,8 @@ pub struct FnCtx {
     /// is refunded on settlement. NOT "remaining fuel including outstanding
     /// Store leases".
     fuel_budget: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// Absolute Tokio deadline shared by this invocation's descendants.
+    http_deadline: Option<tokio::time::Instant>,
     /// Test-only observability of the fuel-lease protocol (P0.1), threaded
     /// parent→child exactly like the fuel pool itself.
     #[cfg(test)]
@@ -295,6 +297,7 @@ impl FnCtx {
             actor: Actor::System,
             validator: false,
             fuel_budget: None,
+            http_deadline: None,
             #[cfg(test)]
             fuel_observer: None,
         }
@@ -318,6 +321,7 @@ impl FnCtx {
             actor: Actor::System,
             validator: false,
             fuel_budget: None,
+            http_deadline: None,
             #[cfg(test)]
             fuel_observer: None,
         }
@@ -431,6 +435,7 @@ impl FnCtx {
         self.depth = depth;
         self.depth_limit = parent.depth_limit;
         self.fuel_budget = parent.fuel_budget.clone();
+        self.http_deadline = parent.http_deadline;
         self.active_call_path = path;
         self.definer_owner = definer_owner;
         #[cfg(test)]
@@ -547,6 +552,19 @@ impl FnCtx {
     /// for this ctx chain).
     pub(crate) fn fuel_budget(&self) -> Option<&Arc<std::sync::atomic::AtomicU64>> {
         self.fuel_budget.as_ref()
+    }
+
+    pub(crate) fn with_http_deadline(mut self, deadline: Option<tokio::time::Instant>) -> Self {
+        self.http_deadline = match (self.http_deadline, deadline) {
+            (Some(parent), Some(child)) => Some(parent.min(child)),
+            (Some(parent), None) => Some(parent),
+            (None, child) => child,
+        };
+        self
+    }
+
+    pub(crate) fn http_deadline(&self) -> Option<tokio::time::Instant> {
+        self.http_deadline
     }
 
     /// Test-only: attach the per-invocation fuel-lease observer, threaded

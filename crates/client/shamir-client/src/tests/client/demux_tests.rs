@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use shamir_connect::common::push_envelope::{PushEnvelope, PushKind};
 use shamir_transport_tcp::framing::write_frame;
 
-use crate::client::subscription::{SubEnd, EARLY_BUFFER_TOTAL_CAP};
+use crate::client::subscription::{SubEnd, CLOSED_MARKS_CAP, EARLY_BUFFER_TOTAL_CAP};
 use crate::client::transport::await_pending_response;
 use crate::client::{reader_task, Lifecycle, LifecycleHooks, ShutdownGuard};
 use crate::error::{ClientError, CloseCause};
@@ -241,6 +241,41 @@ async fn demux_garbage_frame_drains_waiters() {
     ));
     assert!(matches!(
         b,
+        Err(ClientError::ConnectionClosed(CloseCause::Protocol(_), _))
+    ));
+    task.await.expect("reader task");
+    drop(writer);
+}
+
+/// An end that cannot be kept closes the connection, or its stream would wait
+/// for ever.
+#[tokio::test]
+async fn demux_too_many_early_ends_close_the_connection() {
+    let state = make_state();
+    let rx = register(&state, 1);
+    let (mut writer, reader) = tokio::io::duplex(4096);
+    let task = tokio::spawn(reader_task(
+        reader,
+        state.clone(),
+        make_guard(&state),
+        make_hooks(),
+    ));
+    for sub in 0..=CLOSED_MARKS_CAP as u64 {
+        let ended = PushEnvelope {
+            push: PushKind::Closed,
+            sub,
+            seq: 0,
+            data: None,
+            gap_at: None,
+        };
+        write_push(&mut writer, &ended).await;
+    }
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), rx)
+        .await
+        .expect("the waiter ends while the peer stays open")
+        .expect("sender");
+    assert!(matches!(
+        outcome,
         Err(ClientError::ConnectionClosed(CloseCause::Protocol(_), _))
     ));
     task.await.expect("reader task");

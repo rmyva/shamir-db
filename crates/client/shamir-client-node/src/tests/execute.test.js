@@ -481,7 +481,7 @@ test('late pushes of released subscriptions never starve a new one', async () =>
   assert.equal(router.earlyDropped, 0, 'late pushes consumed the early budget');
   assert.deepEqual(received.map(ev => Number(ev.seq)), [7]);
   // The pumps end when the fake native runs out of pushes.
-  for (let sub = 1; sub <= 4; sub += 1) await drained(BigInt(sub), 2);
+  for (let sub = 1; sub <= 4; sub += 1) await drained(BigInt(sub), 1);
   await drained(50n, 1);
   assert.deepEqual(
     subscriptionCalls.filter(([op]) => op === 'open').map(([, id]) => Number(id)),
@@ -713,7 +713,7 @@ test('runLive hands out the handles of the TypeScript client', async () => {
       variant: 'records', table: 'items', op: 'put', key: 'k', value: record.value, valuePresent: true,
       commitVersion: 4n, sourceOrdinal: 0n,
     }),
-  }];
+  }, { kind: 'slow_consumer', seq: 1n }, { kind: 'event', seq: 2n }];
   const db = client.db('shop');
   const { Query } = await builders();
   const { subs } = await db.runLive(db.batch('read')
@@ -722,9 +722,11 @@ test('runLive hands out the handles of the TypeScript client', async () => {
     .subscribe('sub', { store: 'main', table: 'items' }));
   const events = [];
   for await (const event of subs.sub) events.push(event);
-  assert.deepEqual(events.map(event => event.kind), ['event']);
+  assert.deepEqual(events.map(event => event.kind), ['event', 'slow_consumer']);
   assert.deepStrictEqual((await subs.sub.nameData(events[0])).value, { id: 'a', min: 1 });
-  assert.deepEqual(subscriptionCalls[0], ['open', 7n]);
+  assert.deepEqual(subscriptionCalls.filter(([op]) => op === 'open'), [['open', 7n]]);
+  assert.deepEqual(subscriptionCalls.filter(([op]) => op === 'close'), [['close', 7n]]);
+  assert.deepEqual(pushes.map(frame => frame.seq), [2n]);
 });
 
 test('a signal ends a call as in TypeScript', async () => {
@@ -870,6 +872,75 @@ test('unsubscribe after close or stop sends the server op', async () => {
   assert.equal(sent.length, before + 1);
   // `close` is idempotent: one local closeSubscription for every path.
   assert.deepEqual(subscriptionCalls, [['open', 7n], ['close', 7n]]);
+});
+
+test('a pending name after local close does not deliver its push', async () => {
+  const { Subscription } = require('../../js/facade/subscription.js');
+  let resolveStarted;
+  const started = new Promise(resolve => { resolveStarted = resolve; });
+  let resolveName;
+  const naming = new Promise(resolve => { resolveName = resolve; });
+  const native = {
+    nextPush: () => Promise.resolve({ kind: 'event', seq: 0n, data: Buffer.from([1]) }),
+    closeSubscription: () => undefined,
+  };
+  const subscription = new Subscription({
+    native, client: {}, db: 'shop', id: 7n,
+    name: () => { resolveStarted(); return naming; },
+  });
+  const pending = subscription.next();
+  await started;
+  subscription.close();
+  resolveName({ value: 'late' });
+  assert.deepEqual(await pending, { done: true, value: undefined });
+});
+
+test('a stop between a push and its callback keeps the callback out', async () => {
+  const { Subscription } = require('../../js/facade/subscription.js');
+  let resolveStarted;
+  const started = new Promise(resolve => { resolveStarted = resolve; });
+  let resolveName;
+  const naming = new Promise(resolve => { resolveName = resolve; });
+  const subscription = new Subscription({
+    native: {
+      nextPush: () => Promise.resolve({ kind: 'event', seq: 0n, data: Buffer.from([1]) }),
+      closeSubscription: () => undefined,
+    },
+    client: {}, db: 'shop', id: 7n,
+    name: () => { resolveStarted(); return naming; },
+  });
+  const seen = [];
+  const stop = subscription.on(push => seen.push(push));
+  await started;
+  // Runs behind the pull that names the push and before the callback loop.
+  naming.then(stop);
+  resolveName({ value: 'late' });
+  assert.deepEqual(await subscription.next(), { done: true, value: undefined });
+  await new Promise(resolve => { setImmediate(resolve); });
+  assert.deepEqual(seen, []);
+});
+
+test('a slow_consumer that arrives after a local close leaves nothing to unsubscribe', async () => {
+  const { Subscription } = require('../../js/facade/subscription.js');
+  let release;
+  let entered;
+  const parked = new Promise(resolve => { entered = resolve; });
+  const requests = [];
+  const subscription = new Subscription({
+    native: {
+      nextPush: () => { entered(); return new Promise(resolve => { release = resolve; }); },
+      closeSubscription: () => undefined,
+    },
+    client: { execute: async (...args) => { requests.push(args); } },
+    db: 'shop', id: 7n, name: () => { throw new Error('no data to name'); },
+  });
+  const pending = subscription.next();
+  await parked;
+  subscription.close();
+  release({ kind: 'slow_consumer', seq: 0n });
+  assert.deepEqual(await pending, { done: true, value: undefined });
+  await subscription.unsubscribe();
+  assert.deepEqual(requests, []);
 });
 
 test('the stop function of on() before unsubscribe() sends the op', async () => {

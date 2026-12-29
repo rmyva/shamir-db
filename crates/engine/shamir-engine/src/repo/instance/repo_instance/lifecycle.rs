@@ -343,7 +343,8 @@ impl RepoInstance {
     /// Returns a `tokio::task::JoinHandle` and an `Arc<AtomicBool>` shutdown flag.
     /// Set the flag to `true` to stop the task gracefully.
     ///
-    /// The task runs `run_gc()` every `interval`, logging results.
+    /// The task runs `run_gc()` every `interval`, logging results. Like
+    /// `run_gc`, it ignores the tables' history retention policy.
     pub fn spawn_gc_task(
         &self,
         interval: std::time::Duration,
@@ -379,7 +380,9 @@ impl RepoInstance {
     ///
     /// Run garbage collection on all tables' history stores.
     ///
-    /// Deletes old versions no longer needed by any active snapshot.
+    /// Deletes old versions no longer needed by any active snapshot. The
+    /// tables' history retention policy is not consulted: history it promised
+    /// to keep is removed too, and an older `AS OF` read is then refused.
     /// Safe to call concurrently with reads/writes — GC only touches
     /// versions below `min_alive`, which no snapshot can read.
     ///

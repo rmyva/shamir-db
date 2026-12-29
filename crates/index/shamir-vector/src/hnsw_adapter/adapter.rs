@@ -27,7 +27,7 @@ use hnsw_rs::hnsw::Hnsw;
 use shamir_index_core::kind::{VectorMetric, VectorQuantization};
 use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -73,6 +73,8 @@ pub(crate) struct HnswState {
     /// Release-published only after graph, codes, and quantizer are available.
     pub(super) is_fitted: AtomicBool,
     pub(crate) fit_in_flight: Arc<AtomicBool>,
+    /// Number of fits started; raised right after `fit_in_flight` is won.
+    pub(super) fit_epoch: AtomicU64,
     /// The training set overflowed SQ8: no further fit is scheduled.
     pub(super) fit_refused: AtomicBool,
     pub(super) migrated_pre_flip: AtomicUsize,
@@ -169,6 +171,7 @@ impl HnswAdapter {
                 quantizer: std::sync::OnceLock::new(),
                 is_fitted: AtomicBool::new(false),
                 fit_in_flight: Arc::new(AtomicBool::new(false)),
+                fit_epoch: AtomicU64::new(0),
                 fit_refused: AtomicBool::new(false),
                 migrated_pre_flip: AtomicUsize::new(0),
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
@@ -343,6 +346,7 @@ impl HnswAdapter {
                 quantizer: std::sync::OnceLock::new(),
                 is_fitted: AtomicBool::new(false),
                 fit_in_flight: Arc::new(AtomicBool::new(false)),
+                fit_epoch: AtomicU64::new(0),
                 fit_refused: AtomicBool::new(false),
                 migrated_pre_flip: AtomicUsize::new(0),
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
@@ -424,6 +428,7 @@ impl HnswAdapter {
                 },
                 is_fitted: AtomicBool::new(true),
                 fit_in_flight: Arc::new(AtomicBool::new(false)),
+                fit_epoch: AtomicU64::new(0),
                 fit_refused: AtomicBool::new(false),
                 migrated_pre_flip: AtomicUsize::new(next_id),
                 next_id_at_flip: AtomicUsize::new(usize::MAX),
@@ -435,6 +440,37 @@ impl HnswAdapter {
                 transition_gate: std::sync::Mutex::new(None),
             }),
         }
+    }
+
+    /// Seed a freshly loaded adapter with the number of live records: every
+    /// other id below `next_id` counts as deleted, seen in the snapshot or not.
+    /// `complete` is false while records still wait for their vector from the
+    /// delta log; a fit would wait for them for ever, so none starts.
+    pub(crate) fn seed_loaded(&self, live: usize, complete: bool) {
+        let dead = self.next_id_value().saturating_sub(live);
+        self.state.deleted_count.store(dead, Ordering::Relaxed);
+        self.state.fit_refused.store(!complete, Ordering::Release);
+    }
+
+    /// The delta log brought every missing vector: fits may start again.
+    pub(crate) fn allow_fit(&self) {
+        self.state.fit_refused.store(false, Ordering::Release);
+    }
+
+    /// A record the loaded index names but has no vector for. O(N), once after
+    /// the delta replay of a restore.
+    pub(crate) fn record_without_vector(&self) -> Option<RecordId> {
+        let mut found = None;
+        self.state.rid_to_internal.iter_sync(|rid, internal| {
+            // `vectors` first: a fit adds the code before it drops the vector.
+            let has_vector = self.state.vectors.contains_sync(internal)
+                || self.state.vectors_u8.contains_sync(internal);
+            if self.state.deleted.contains_sync(internal) || !has_vector {
+                found = Some(*rid);
+            }
+            found.is_none()
+        });
+        found
     }
 
     /// Number of tombstoned internal ids (O(1) atomic mirror).

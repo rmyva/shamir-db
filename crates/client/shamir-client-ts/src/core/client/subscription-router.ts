@@ -82,6 +82,8 @@ export class SubscriptionRouter {
 
   /** Unregistered sub ids, oldest first. */
   private closedSubs = new Set<SubId>();
+  private earlyTerminals = new Map<SubId, SubscriptionEvent>();
+  private terminalOnlySubs = new Set<SubId>();
 
   /** Set once no further push can arrive. */
   private ended: { error: Error | undefined } | undefined;
@@ -105,6 +107,7 @@ export class SubscriptionRouter {
   register(subId: SubId, handler: SubscriptionHandler): void {
     const id = normalizeSubId(subId);
     const previous = this.handlers.get(id);
+    const terminal = this.takeTerminal(id);
     this.closedSubs.delete(id);
     this.handlers.set(id, handler);
     if (previous !== undefined && previous !== handler) {
@@ -120,6 +123,7 @@ export class SubscriptionRouter {
         this.deliver(handler, ev);
       }
     }
+    if (terminal !== undefined && this.handlers.get(id) === handler) this.deliver(handler, terminal);
     if (this.ended !== undefined && this.handlers.get(id) === handler) {
       this.handlers.delete(id);
       this.detach(id, handler, this.ended.error);
@@ -146,6 +150,7 @@ export class SubscriptionRouter {
     const handler = this.handlers.get(id);
     this.handlers.delete(id);
     this.dropEarly(id);
+    this.takeTerminal(id);
     this.closedSubs.delete(id);
     this.closedSubs.add(id);
     if (this.closedSubs.size > CLOSED_MARKS_CAP) {
@@ -168,7 +173,11 @@ export class SubscriptionRouter {
       this.deliver(handler, ev);
       return true;
     }
-    if (this.closedSubs.has(sub)) return true;
+    if (this.closedSubs.has(sub) || this.earlyTerminals.has(sub)) return true;
+    if (ev.kind === 'closed' || ev.kind === 'slow_consumer') {
+      this.rememberTerminal(sub, ev);
+      return true;
+    }
     // Buffer early pushes (server may push before the handler registers).
     // The limits are checked before an entry is created.
     const buf = this.earlyBuffer.get(sub);
@@ -205,6 +214,35 @@ export class SubscriptionRouter {
     this.earlyFrames = 0;
     this.earlyBytes = 0;
     this.closedSubs.clear();
+    this.earlyTerminals.clear();
+    this.terminalOnlySubs.clear();
+  }
+
+  private takeTerminal(id: SubId): SubscriptionEvent | undefined {
+    const terminal = this.earlyTerminals.get(id);
+    if (terminal === undefined) return undefined;
+    this.earlyTerminals.delete(id);
+    if (this.terminalOnlySubs.has(id)) this.terminalOnlySubs.delete(id);
+    this.earlyBytes -= terminal.data?.length ?? 0;
+    return terminal;
+  }
+
+  private rememberTerminal(id: SubId, event: SubscriptionEvent): void {
+    const hasEarly = this.earlyBuffer.has(id);
+    const dataBytes = event.data?.length ?? 0;
+    const terminal: SubscriptionEvent = this.earlyBytes + dataBytes <= EARLY_BUFFER_BYTES_CAP
+      ? event
+      : { ...event, data: undefined };
+    this.earlyTerminals.set(id, terminal);
+    if (terminal.data !== undefined) this.earlyBytes += dataBytes;
+    if (!hasEarly && !this.terminalOnlySubs.has(id)) {
+      this.terminalOnlySubs.add(id);
+      if (this.terminalOnlySubs.size > CLOSED_MARKS_CAP) {
+        const oldest = this.terminalOnlySubs.values().next().value!;
+        this.terminalOnlySubs.delete(oldest);
+        this.takeTerminal(oldest);
+      }
+    }
   }
 
   private deliver(handler: SubscriptionHandler, ev: SubscriptionEvent): void {

@@ -39,6 +39,8 @@ const { Batch, ddl, write, Query, filter } = require('@shamir/client');
 
 `@shamir/client` — ES-модуль: `require` берёт его с Node 20.19 и 22.12, на более старых версиях используйте `await import('@shamir/client')`.
 
+Перед установкой возьмите `deploy/VERIFY.md` из доверенного тега релиза, а не из папки со скачанными файлами. Сначала проверьте контрольные суммы `.sha256`, затем подписи `.bundle` для обоих архивов — `shamir-client-node-<target>-<tag>.tgz` и `shamir-client-ts-<tag>.tgz`. Для cosign укажите точный адрес workflow релиза с этим тегом и издателя `https://token.actions.githubusercontent.com`. Устанавливайте пакеты, только если прошли обе проверки. Контрольная сумма выявляет повреждение, но не подтверждает издателя; `.release-meta` содержит тег и ревизию исходников и не заменяет проверку подписи. Команды и пример для PowerShell — в [`deploy/VERIFY.md`](../../../deploy/VERIFY.md).
+
 ## `execute`: имена полей и `@shamir/client`
 
 `execute(db, batch)` принимает объект из `Batch.build()` и возвращает результаты по алиасам, строки — с именами полей. По проводу идут только числа: имена в id и обратно переводит пакет `@shamir/client` (`@shamir/client/numeric`). У `@shamir/client-node` это необязательная peer-зависимость той же версии, поэтому ставятся оба архива:
@@ -270,6 +272,8 @@ for await (const event of subs.items) {
 }
 await subs.items.unsubscribe();
 ```
+
+Выход из цикла по подписке `runLive` (`break`) только прекращает чтение в клиенте; на сервере её заканчивает `unsubscribe()`. Подписка самого `client`, описанная ниже, отписывается при выходе из цикла сама.
 
 В TypeScript типы даёт `client.db<import('@shamir/client').Db>('shop')`.
 

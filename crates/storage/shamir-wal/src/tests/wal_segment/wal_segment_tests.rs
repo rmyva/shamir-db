@@ -32,6 +32,190 @@ fn seg_path(dir: &TempDir) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+async fn rollback_failure_blocks_poison_rotation_until_reopen() {
+    let dir = TempDir::new().unwrap();
+    let set = SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+        .await
+        .unwrap();
+    set.append_batch(vec![entry(1, 10).encode().unwrap()], 10)
+        .await
+        .unwrap();
+    set.sync().await.unwrap();
+
+    let active = set.active_segment_for_test();
+    active.inject_partial_write_failure(7);
+    active.inject_rollback_failure();
+    assert!(set
+        .append_batch(vec![entry(2, 20).encode().unwrap()], 20)
+        .await
+        .is_err());
+    assert_eq!(set.segment_count(), 1);
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "wal"))
+            .count(),
+        1
+    );
+    drop(active);
+    drop(set);
+
+    let reopened = SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+        .await
+        .unwrap();
+    let before = reopened.replay().await.unwrap();
+    assert_eq!(before.iter().map(|e| e.txn_id).collect::<Vec<_>>(), vec![1]);
+    reopened
+        .append_batch(vec![entry(3, 30).encode().unwrap()], 30)
+        .await
+        .unwrap();
+    reopened.sync().await.unwrap();
+    assert_eq!(
+        reopened
+            .replay()
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.txn_id)
+            .collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+}
+
+#[tokio::test]
+async fn repair_truncates_a_torn_tail_with_an_embedded_frame() {
+    let dir = TempDir::new().unwrap();
+    let path = seg_path(&dir);
+    let seg = WalSegment::open(path.clone()).await.unwrap();
+    let first = entry(8, 80).encode().unwrap();
+    seg.append_batch(Arc::new(vec![first]), 80).await.unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let good_len = bytes.len();
+
+    // The torn payload includes the WAL2 marker, a whole valid frame that a
+    // client has stored, or ends in a frame with a right checksum and no entry.
+    // Recovery must not mistake any of them for a later record.
+    let stored_frame = bytes.clone();
+    let no_entry = [
+        &4u32.to_le_bytes()[..],
+        b"WAL2",
+        &crc32fast::hash(b"WAL2").to_le_bytes(),
+    ]
+    .concat();
+    for torn in [
+        b"prefix-WAL2-invalid".to_vec(),
+        [&stored_frame[..], b"rest"].concat(),
+        no_entry.repeat(3),
+    ] {
+        bytes.truncate(good_len);
+        bytes.extend_from_slice(&1000u32.to_le_bytes());
+        bytes.extend_from_slice(&torn);
+        std::fs::write(&path, &bytes).unwrap();
+
+        seg.repair_torn_tail().await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len as u64);
+    }
+}
+
+#[tokio::test]
+async fn poison_retry_rotates_once_and_counts_successor() {
+    let dir = TempDir::new().unwrap();
+    let set = SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+        .await
+        .unwrap();
+    set.active_segment_for_test()
+        .inject_partial_write_failure(7);
+    set.append_batch(vec![entry(1, 10).encode().unwrap()], 10)
+        .await
+        .unwrap();
+    assert_eq!(set.segment_count(), 2);
+    assert!(
+        set.replay()
+            .await
+            .unwrap()
+            .iter()
+            .map(|e| e.txn_id)
+            .collect::<Vec<_>>()
+            == vec![1]
+    );
+}
+
+#[tokio::test]
+async fn failed_poison_sync_does_not_advance_segment_count() {
+    let dir = TempDir::new().unwrap();
+    let set = SegmentSet::open(dir.path().to_path_buf(), u64::MAX)
+        .await
+        .unwrap();
+    let active = set.active_segment_for_test();
+    active.inject_partial_write_failure(7);
+    active.inject_sync_failure();
+    assert!(set
+        .append_batch(vec![entry(1, 10).encode().unwrap()], 10)
+        .await
+        .is_err());
+    assert_eq!(set.segment_count(), 1);
+}
+
+#[tokio::test]
+async fn rotations_reopen_and_truncate_keep_count_exact() {
+    let dir = TempDir::new().unwrap();
+    {
+        let set = SegmentSet::open(dir.path().to_path_buf(), 1).await.unwrap();
+        for txn in 1..=2 {
+            set.append_batch(vec![entry(txn, txn * 10).encode().unwrap()], txn * 10)
+                .await
+                .unwrap();
+            assert_eq!(set.segment_count(), txn + 1);
+        }
+        set.sync().await.unwrap();
+    }
+    let reopened = SegmentSet::open(dir.path().to_path_buf(), 1).await.unwrap();
+    assert_eq!(reopened.segment_count(), 3);
+    reopened.truncate_below(u64::MAX).await.unwrap();
+    assert_eq!(reopened.segment_count(), 1);
+    assert!(reopened.replay().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn segment_set_open_refuses_oversized_middle_length_without_mutation() {
+    let payloads = [
+        entry(1, 10).encode().unwrap(),
+        entry(2, 20).encode().unwrap(),
+        entry(3, 30).encode().unwrap(),
+    ];
+    let frame = |payload: &[u8]| {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        bytes
+    };
+    let a = frame(&payloads[0]);
+    let b = frame(&payloads[1]);
+    let c = frame(&payloads[2]);
+    let b_offset = a.len();
+    // Beyond the end of the file, and exactly to it over the whole of C.
+    let beyond = payloads[1].len() as u32 ^ 0x0010_0000;
+    let to_the_end = (payloads[1].len() + c.len()) as u32;
+    for damaged in [beyond, to_the_end] {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("00000000.wal");
+        let mut bytes = [a.clone(), b.clone(), c.clone()].concat();
+        bytes[b_offset..b_offset + 4].copy_from_slice(&damaged.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let err = match SegmentSet::open(dir.path().to_path_buf(), u64::MAX).await {
+            Ok(_) => panic!("damaged length {damaged} must refuse open"),
+            Err(error) => error.to_string(),
+        };
+        assert!(err.contains(&format!("{path:?}")), "{err}");
+        assert!(err.contains(&format!("offset {b_offset}")), "{err}");
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
 async fn append_then_replay_roundtrips() {
     let dir = TempDir::new().unwrap();
     let seg = WalSegment::open(seg_path(&dir)).await.unwrap();

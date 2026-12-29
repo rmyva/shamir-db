@@ -178,6 +178,7 @@ fn host_call_inner(
         let repo;
         let db_name;
         let net_gateway;
+        let http_deadline;
         let secret_grants;
         let stored_call_resolver;
         let active_call_path;
@@ -212,6 +213,7 @@ fn host_call_inner(
             repo = state.repo.clone();
             db_name = state.db_name.clone();
             net_gateway = state.net.clone();
+            http_deadline = state.http_deadline;
             secret_grants = state.secret_grants.clone();
             stored_call_resolver = state.stored_call_resolver.clone();
             active_call_path = state.active_call_path.clone();
@@ -274,6 +276,7 @@ fn host_call_inner(
             .with_actor(actor)
             .with_shared_secret_grants(secret_grants)
             .with_fuel_budget(fuel_pool.clone())
+            .with_http_deadline(http_deadline)
             .with_call_runtime(stored_call_resolver, active_call_path, definer_owner);
         if let Some(registry) = registry {
             parent_ctx = parent_ctx.with_registry(registry);

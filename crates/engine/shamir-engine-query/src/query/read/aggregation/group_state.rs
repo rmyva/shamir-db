@@ -334,9 +334,9 @@ impl<'s> GroupState<'s> {
                 view.with_ref(|r| fn_value_for_aggregator(r, &slot.path, ctx))
             };
             if let Some(value) = value {
-                // Preserve legacy field-input error handling.
+                // A field input skips a value of a wrong type; an expression refuses it.
                 if let Err(error) = agg.accumulate(&value) {
-                    if error.code.starts_with("result_too_large: ResultBytes ") {
+                    if error.code != "type_mismatch" {
                         return Err(aggregate_accumulation_error(error));
                     }
                 } else if slot.retains {
@@ -400,10 +400,14 @@ impl<'s> GroupState<'s> {
             checked_insert(&mut self.obj, key, value)?;
         }
         for slot in self.fn_slots {
-            let value = slot
-                .agg
-                .and_then(|agg| agg.finalize().ok())
-                .unwrap_or(QueryValue::Null);
+            let value = match slot.agg {
+                Some(agg) => match agg.finalize() {
+                    Ok(value) => value,
+                    Err(error) if error.code == "empty" => QueryValue::Null,
+                    Err(error) => return Err(aggregate_accumulation_error(error)),
+                },
+                None => QueryValue::Null,
+            };
             checked_insert(&mut self.obj, slot.key, value)?;
         }
         // A group without rows (aggregate-all over an empty set) has no first

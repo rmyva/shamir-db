@@ -95,7 +95,7 @@ impl ValidationError {
 /// **reject** with the accumulated errors.
 ///
 /// `#[non_exhaustive]`: the accumulating result grows (stop-flags, hints);
-/// construct via [`Validation::accept`]/[`Validation::reject`]/[`Validation::error`].
+/// construct via [`Validation::accept`]/[`Validation::reject`]/[`Validation::record_error`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Validation {

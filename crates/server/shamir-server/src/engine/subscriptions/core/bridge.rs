@@ -39,7 +39,9 @@ use crate::subscriptions::journal_source::wait_for_closed;
 use crate::subscriptions::payload::{
     dval_row_to_query_value, make_snapshot_data, make_snapshot_keys_data,
 };
-use crate::subscriptions::push::{encode_outer_frame, push_required_gated, try_push_event_gated};
+use crate::subscriptions::push::{
+    encode_outer_frame, push_end, push_required_gated, slow_consumer_frame, try_push_event_gated,
+};
 use crate::subscriptions::registry::SubscriptionRegistry;
 use crate::subscriptions::rights::SourceRights;
 use crate::subscriptions::target_match::{
@@ -254,6 +256,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
     let started = std::time::Instant::now();
     let activated = AtomicBool::new(false);
     let seq = AtomicU64::new(0);
+    let slow = AtomicBool::new(false);
     let mut watch = DictionaryWatch::default();
 
     let run = async {
@@ -447,6 +450,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 let policy = &policy;
                 let push = &push;
                 let seq = &seq;
+                let slow = &slow;
                 let rights = &rights;
                 async move {
                     if let Some(liveness) = liveness.as_ref() {
@@ -544,7 +548,8 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                     Some(gap_at),
                                 ) {
                                     let _ =
-                                        push_required_gated(gate, push, sub_id, seq, frame).await;
+                                        push_required_gated(gate, push, sub_id, seq, slow, frame)
+                                            .await;
                                 }
                                 return false;
                             }
@@ -603,7 +608,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         if watch.is_replaced() {
                             return false;
                         }
-                        if !try_push_event_gated(gate, push, sub_id, seq, &data).await {
+                        if !try_push_event_gated(gate, push, sub_id, seq, slow, &data).await {
                             tracing::warn!(
                                 sub_id,
                                 repo = %repo,
@@ -637,6 +642,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     &push,
                     sub_id,
                     &seq,
+                    &slow,
                     at,
                 )
             };
@@ -807,6 +813,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                             &push,
                                             sub_id,
                                             &seq,
+                                            &slow,
                                             &data,
                                         )
                                         .await
@@ -847,7 +854,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     }
                 };
                 if let Some(gate) = delivery_gates.first() {
-                    if !push_required_gated(gate, &push, sub_id, &seq, frame).await {
+                    if !push_required_gated(gate, &push, sub_id, &seq, &slow, frame).await {
                         return;
                     }
                 }
@@ -896,16 +903,18 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
     // no client-visible grant, so emitting Closed would leak a frame for an
     // unknown subscription. Once activated, self-exits remain observable.
     if activated.load(Ordering::Acquire) {
-        let mut s = seq.load(Ordering::Relaxed);
-        if let Some(reason) = watch.reason_frame(&db, &db_name, sub_id, s) {
-            if push.try_push(reason).is_ok() {
-                s += 1;
-            }
-        }
-        let frame = encode_outer_frame(PushKind::Closed, sub_id, s, None, None);
-        if let Ok(frame) = frame {
-            let _ = push.try_push(frame);
-        }
+        // `run` is gone here, and with it the snapshot, the receivers and the
+        // caches it held.
+        let reason = if slow.load(Ordering::Relaxed) {
+            slow_consumer_frame(sub_id, &seq)
+        } else {
+            watch.reason_frame(&db, &db_name, sub_id, seq.load(Ordering::Relaxed))
+        };
+        // The watch holds the stores of the tables: a dropped one could not
+        // leave the disk during the wait, which keeps only the frame.
+        drop(watch);
+        drop(db);
+        push_end(&push, sub_id, &seq, reason).await;
     }
 }
 

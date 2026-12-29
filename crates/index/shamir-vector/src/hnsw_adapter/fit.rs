@@ -10,6 +10,7 @@ use shamir_types::types::common::THasher;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct FitFlightGuard(Arc<AtomicBool>);
 
@@ -282,6 +283,28 @@ impl HnswAdapter {
         Ok(())
     }
 
+    /// The representation a snapshot may record: `(fits started, quantized)`.
+    /// `None` while a fit runs. Two equal answers around a dump prove that no fit
+    /// touched it. After a fit that failed behind its publication the u8 graph
+    /// can miss records; the f32 vectors are still dumped, and the load adds them.
+    pub(crate) fn settled_representation(&self) -> Option<(u64, bool)> {
+        let epoch = self.state.fit_epoch.load(Ordering::Acquire);
+        if self.state.fit_in_flight.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((epoch, self.is_quantized()))
+    }
+
+    /// Wait for a running fit, at most `limit`.
+    pub(crate) async fn await_fit(&self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while self.state.fit_in_flight.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub(crate) fn schedule_fit(&self) {
         if self.quantization.is_none()
             || self.is_quantized()
@@ -298,6 +321,7 @@ impl HnswAdapter {
         {
             return;
         }
+        self.state.fit_epoch.fetch_add(1, Ordering::AcqRel);
         let adapter = self.clone_for_fit();
         let flight_guard = FitFlightGuard(Arc::clone(&self.state.fit_in_flight));
         // fire-and-forget: detached by design — fit is owned by this task and errors are logged.

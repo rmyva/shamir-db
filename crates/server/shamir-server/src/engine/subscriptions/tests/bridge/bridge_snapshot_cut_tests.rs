@@ -258,7 +258,7 @@ pub(super) async fn database_named(name: &str) -> Arc<ShamirDb> {
     db
 }
 
-async fn database() -> Arc<ShamirDb> {
+pub(crate) async fn database() -> Arc<ShamirDb> {
     let db = Arc::new(ShamirDb::init_memory().await.unwrap());
     db.create_db("test_db").await.expect("create_db");
     db.add_repo(
@@ -355,7 +355,7 @@ pub(super) fn make_subscribe_batch(deliver: DeliverMode, initial: bool) -> Batch
     request
 }
 
-async fn write(db: Arc<ShamirDb>, key: &str, both: bool) -> WrittenKeys {
+pub(crate) async fn write(db: Arc<ShamirDb>, key: &str, both: bool) -> WrittenKeys {
     // The resolver is a test-local Rc: build the batch inside this block so
     // it is dropped before the await and the future stays Send.
     let request = {

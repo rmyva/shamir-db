@@ -227,8 +227,12 @@ pub(crate) async fn reader_task<R>(
             Some(DemuxResult::Push(envelope)) => {
                 // Per-key registry transition owns the routing decision and
                 // keeps the sender operation ordered against early flush.
-                state.subs.route(envelope);
-                continue;
+                if state.subs.route(envelope) {
+                    continue;
+                }
+                break CloseCause::Protocol(Arc::from(
+                    "too many subscriptions ended before their registration",
+                ));
             }
             None => {
                 tracing::warn!("reader_task: invalid envelope ({} bytes)", frame_buf.len());

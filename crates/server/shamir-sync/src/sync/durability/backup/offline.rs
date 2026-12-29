@@ -569,6 +569,13 @@ fn collect_manifest_entries(
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
+        let file_name = entry.file_name();
+        if file_name.to_str().is_none() {
+            return Err(BackupError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("snapshot path {:?} is not valid UTF-8", path),
+            )));
+        }
         let ft = entry.file_type()?;
         if ft.is_dir() {
             collect_manifest_entries(root, &path, entries)?;

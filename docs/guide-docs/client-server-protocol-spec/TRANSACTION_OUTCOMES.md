@@ -268,7 +268,11 @@ no-op semantics belong to TableManager. The lower storage/tx layers use local
 visibility types; engine receipts use the shared query DTO types.
 
 **No durability upgrade:** direct CRUD remains best-effort/no-WAL and unsafe to
-cancel mid-sequence (data, counters and indexes are not a transaction). Bound
+cancel mid-sequence (data, counters and indexes are not a transaction). Between
+the commit of a direct write and its index entries, a concurrent `AS OF` page over
+a sorted index can miss the row (after `set` also show it at its old position), and
+a concurrent Serializable transaction can miss the conflict; use a transaction
+where either matters. Bound
 only post-known-outcome observation, never the entire write. A receipt promises
 neither transactional atomicity, fsync/crash durability, `async` index visibility,
 nor bounded end-to-end latency. Direct writes add no independent post-ack brake;

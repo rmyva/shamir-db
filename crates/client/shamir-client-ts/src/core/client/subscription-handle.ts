@@ -55,6 +55,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private unsubscribing: Promise<void> | undefined;
   /** This handle itself unregistered its route (local stop, not a server end). */
   private localStop = false;
+  private stopped = false;
 
   /**
    * Optional overflow observer: called with (totalDropped) when the live
@@ -132,12 +133,16 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     const waiter = this.waiters.shift();
     if (waiter) {
       waiter.resolve({ value: ev, done: false });
-    } else if (this.queue.length < LIVE_QUEUE_CAP) {
+    } else if (ev.kind === 'slow_consumer' || this.queue.length < LIVE_QUEUE_CAP) {
       this.queue.push(ev);
     } else {
       // Bounded live queue: drop NEW, observable (report 451 §3).
       this.droppedCount += 1;
       this.onOverflow?.(this.droppedCount);
+    }
+    if (ev.kind === 'slow_consumer') {
+      this.serverEnded = true;
+      this.close();
     }
   }
 
@@ -154,6 +159,13 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     // notifies `onDetached` synchronously inside `unregister`.
     this.localStop = true;
     this.router.unregister(normalizeSubId(this.subId));
+  }
+
+  private stop(): void {
+    this.stopped = true;
+    this.queue.length = 0;
+    this.failure = undefined;
+    this.close();
   }
 
   /** Notification-local finishing: mark done and wake every waiter. */
@@ -232,29 +244,29 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
       for (;;) {
         // A lost connection ends the callbacks; the calls report it themselves.
         const step = await this.next().catch(() => undefined);
-        if (step === undefined || step.done) return;
+        if (this.stopped || step === undefined || step.done) return;
         try {
           handler(step.value);
         } catch (error) {
-          this.close();
+          this.stop();
           throw error;
         }
       }
     };
     // What the handler throws stays unhandled, as any callback's error.
     void loop();
-    return () => this.close();
+    return () => this.stop();
   }
 
   return(): Promise<IteratorResult<SubscriptionEvent>> {
     this.failure = undefined;
-    this.close();
+    this.stop();
     return Promise.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
   }
 
   throw(): Promise<IteratorResult<SubscriptionEvent>> {
     this.failure = undefined;
-    this.close();
+    this.stop();
     return Promise.resolve({ value: undefined as unknown as SubscriptionEvent, done: true });
   }
 

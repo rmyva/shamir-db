@@ -273,12 +273,16 @@ fn copy_tree(
             continue;
         }
         let path = named.join(&file_name);
-        // The verifiers reject non-Unicode names, and the ledger keys by the
-        // lossy relative form: a name that is not valid Unicode could alias a
-        // listed entry, so the restore walk refuses it before creating output.
-        if let Some(ledger) = ledger {
-            if file_name.to_str().is_none() {
+        if file_name.to_str().is_none() {
+            if let Some(ledger) = ledger {
                 return Err(CopyGateError::UnmanifestedFile(ledger.relative(&path)));
+            }
+            // Links and the like are left out below, whatever their name.
+            if matches!(kind, EntryKind::Dir | EntryKind::File) {
+                return Err(CopyGateError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("backup path {:?} is not valid UTF-8", path),
+                )));
             }
         }
         let source = real.join(&file_name);

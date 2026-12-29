@@ -92,7 +92,10 @@ fn load_system_tls() -> Result<Arc<ClientConfig>, NetGatewayError> {
         log::warn!("egress: reading trusted certificates: {error}");
     }
     let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(loaded.certs);
+    let (added, rejected) = roots.add_parsable_certificates(loaded.certs);
+    if rejected > 0 {
+        log::warn!("egress: loaded {added} trusted certificate(s), rejected {rejected}");
+    }
     if roots.is_empty() {
         return Err(NetGatewayError::Transport(
             "egress: this host has no trusted certificates, https is unavailable".to_string(),

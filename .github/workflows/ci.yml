@@ -152,7 +152,7 @@ jobs:
           package=false
           if [ "$EVENT_NAME" = pull_request ]; then
             changed="$(git diff --no-renames --name-only "$BASE_SHA...HEAD")"
-            paths='^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/(.*/)?Cargo\.toml|vendor/|packaging/(licenses|clients)/|tests/e2e/packaging/|deploy/(Dockerfile|README\.md)$|LICENSE-(MIT|APACHE)$|crates/client/shamir-client-(node|ts)/|scripts/ci/matrix/(selection|test_matrix)\.py|\.github/workflows/(ci|package-artifacts|release)\.yml)'
+            paths='^(Cargo\.(toml|lock)|rust-toolchain\.toml|crates/(.*/)?Cargo\.toml|vendor/|packaging/(licenses|clients)/|tests/e2e/packaging/|deploy/(Dockerfile|archive-README\.md|VERIFY\.md|shamir-db\.service|server\.([a-z]+\.)?example\.ktav)$|LICENSE-(MIT|APACHE)$|crates/client/shamir-client-(node|ts)/|scripts/ci/matrix/(selection|test_matrix)\.py|\.github/workflows/(ci|package-artifacts|release)\.yml)'
             if grep -qE "$paths" <<<"$changed"; then
               package=true
             fi

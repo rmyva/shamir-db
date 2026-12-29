@@ -178,6 +178,7 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
         if (this._cursorId === undefined) {
           // First call: open the cursor.
           const resp = await this.sendRequest(createCursor(this.db, this.query, this.pageSize));
+          if (this.done) return { done: true, value: undefined };
           this.applyPage(resp);
         } else if (this.hasMore) {
           // Fetching again would skip the lost page: end with the same error.
@@ -190,6 +191,7 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
             else if ((err as { unknownOutcome?: unknown }).unknownOutcome === true) this.lost = err as Error;
             throw err;
           }
+          if (this.done) return { done: true, value: undefined };
           this.applyPage(resp);
         } else {
           this.done = true;
@@ -267,22 +269,19 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
    * mirroring `next()`'s own chaining convention (see `pending`'s doc
    * comment above), so this method's cleanup always runs LAST.
    *
-   * One related case is deliberately left as-is, not fixed: `return()`
-   * called while the FIRST `next()` is still in flight (before
-   * `_cursorId` is even known yet) skips the server-side `cancel_cursor`
-   * call entirely below (the `this._cursorId !== undefined` guard), leaving
-   * that cursor to the idle-timeout backstop — this mirrors the Rust SDK's
-   * own documented reliance on the idle-timeout reaper for a `Drop`-based
-   * early abandonment, so it's an accepted, understood gap rather than an
-   * oversight.
+   * One related case is handled by the serialized return itself: `return()`
+   * queued behind the FIRST `next()` waits for its cursor id, then cancels it.
    */
   async return(): Promise<IteratorResult<CursorRecord>> {
-    // Serialize against any in-flight next()/doNext() — see the doc comment
-    // above. Swallow a rejection the same way `next()`'s own `.then(...,
-    // () => this.doNext())` does: this call only cares that the prior work
-    // has SETTLED before its own cleanup runs, not what it resolved to.
-    await this.pending.catch(() => undefined);
+    const result = this.pending.then(
+      () => this.doReturn(),
+      () => this.doReturn(),
+    );
+    this.pending = result;
+    return result;
+  }
 
+  private async doReturn(): Promise<IteratorResult<CursorRecord>> {
     if (!this.done && this._cursorId !== undefined) {
       this.done = true;
       try {

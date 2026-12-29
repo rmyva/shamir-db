@@ -324,7 +324,7 @@ async fn partial_prune_failure_leaves_valid_manifest_and_skips_absorbed_deltas()
 /// Vector dim used by the round-trip tests. Small enough to keep the test
 /// fast, large enough that the HNSW graph path is exercised (the adapter
 /// switches to brute-force only below ~256 elements, not below a dim).
-const DIM: u32 = 16;
+pub(crate) const DIM: u32 = 16;
 
 /// Number of vectors to insert. > 256 so the HNSW graph (not the
 /// brute-force fallback) is the active search path — a snapshot that
@@ -339,7 +339,7 @@ fn intern(i: &Interner, s: &str) -> u64 {
 
 /// Build a record `{embedding: [f64; dim]}` — the shape `VectorBackend`
 /// extracts via `extract_vec` at the `embedding` interned path.
-fn make_rec(interner: &Interner, embedding: &[f64]) -> InnerValue {
+pub(crate) fn make_rec(interner: &Interner, embedding: &[f64]) -> InnerValue {
     let mut m = new_map_wc(1);
     m.insert(
         InternerKey::new(intern(interner, "embedding")),
@@ -349,7 +349,7 @@ fn make_rec(interner: &Interner, embedding: &[f64]) -> InnerValue {
 }
 
 /// Deterministic LCG pseudo-random vector (mirrors `snapshot_tests`).
-fn lcg_vec(dim: usize, seed: u64) -> Vec<f32> {
+pub(crate) fn lcg_vec(dim: usize, seed: u64) -> Vec<f32> {
     let mut v = Vec::with_capacity(dim);
     let mut s = seed;
     for _ in 0..dim {
@@ -362,7 +362,7 @@ fn lcg_vec(dim: usize, seed: u64) -> Vec<f32> {
 }
 
 /// `RecordId` from a 2-byte label (covers both 1- and 2-byte rid encodings).
-fn rid(i: usize) -> RecordId {
+pub(crate) fn rid(i: usize) -> RecordId {
     let mut a = [0u8; 16];
     a[14] = (i >> 8) as u8;
     a[15] = (i & 0xFF) as u8;
@@ -375,7 +375,12 @@ fn rid(i: usize) -> RecordId {
 /// from a snapshot or a data-store scan). The `field_path` is fixed to the
 /// interned `embedding` key. Mirrors what `build_index2_backend_*`
 /// constructs on the engine open path.
-fn make_backend(interner: &Interner, id: u32, dim: u32, metric: VectorMetric) -> VectorBackend {
+pub(crate) fn make_backend(
+    interner: &Interner,
+    id: u32,
+    dim: u32,
+    metric: VectorMetric,
+) -> VectorBackend {
     let desc = IndexDescriptor::new(
         id,
         format!("vec_idx_{id}"),

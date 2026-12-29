@@ -110,10 +110,10 @@ impl Ctx {
     /// Send an HTTP request via the egress gateway (slice 8c).
     ///
     /// The host checks the request against the configured allowlist and
-    /// SSRF guard before performing any network I/O. Traps only if egress
-    /// is not configured at all (config bug). All runtime errors
-    /// (allowlist denial, transport failure, timeout) are returned as
-    /// catchable `Err`.
+    /// SSRF guard before network I/O. It cuts off each fetch shortly before
+    /// the call deadline with a catchable timeout error. Guest execution that
+    /// reaches the call deadline is interrupted, which cannot be caught. Missing
+    /// egress configuration still traps.
     ///
     /// # Wire envelope
     ///

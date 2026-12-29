@@ -11,3 +11,4 @@ pub mod batch_admission_tests;
 pub mod buffer_settings_tests;
 pub mod parallel_tests;
 pub mod phase_register_tests;
+pub mod retry_cleanup_tests;

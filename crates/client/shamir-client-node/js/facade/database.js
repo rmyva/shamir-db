@@ -31,13 +31,13 @@ function liveRouter({ SubscriptionRouter, native, client }) {
           ...(frame.data != null && { data: frame.data }),
           ...(frame.gapAt != null && { gap_at: frame.gapAt }),
         });
-        if (frame.kind === 'closed') break;
+        if (frame.kind === 'closed' || frame.kind === 'slow_consumer') break;
       }
     } catch (error) {
       // A lost connection ends every iteration with its error.
       if (!closing.has(client)) router.end(error);
     }
-    router.unregister(subId);
+    if (router.has(subId)) router.unregister(subId);
   };
 
   router.register = (subId, handler) => {

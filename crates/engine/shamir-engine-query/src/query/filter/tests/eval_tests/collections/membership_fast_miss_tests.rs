@@ -15,11 +15,13 @@
 use crate::query::filter::eval::compile_filter;
 use crate::query::filter::eval_context::FilterContext;
 use crate::query::filter::filter_node::{exact_numeric_scans, reset_exact_numeric_scans};
-use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, id_path};
+use crate::query::filter::tests::eval_tests::shared::helpers::{empty_refs, fid, id_path};
 use crate::query::filter::{Filter, FilterValue};
-use shamir_query_types::read::FieldTarget;
+use crate::query::read::{QueryRecord, QueryResult};
+use shamir_query_types::read::{FieldTarget, NavStep, OpSlot};
 use shamir_types::core::interner::Interner;
-use shamir_types::types::common::{new_map, new_set};
+use shamir_types::mpack;
+use shamir_types::types::common::{new_map, new_set, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 /// Disjoint-integer `$in` over an all-Int literal set: a numeric miss must
@@ -126,6 +128,56 @@ fn inset_mixed_nan_member_never_matches() {
         !node.matches(&make(InnerValue::F64(f64::NAN)), &ctx),
         "NaN field matches nothing, even when NaN is a set member"
     );
+}
+
+#[test]
+fn in_and_not_in_disjoint_integer_columns_skip_exact_scans() {
+    for negate in [false, true] {
+        let interner = Interner::new();
+        let refs: TMap<OpSlot, QueryResult> = {
+            let mut refs = new_map();
+            refs.insert(
+                OpSlot(0),
+                QueryResult::records_only(vec![
+                    QueryRecord::Direct(mpack!({
+                        "id": 1,
+                    })),
+                    QueryRecord::Direct(mpack!({
+                        "id": 2,
+                    })),
+                ]),
+            );
+            refs
+        };
+        let ctx = FilterContext::new(&interner, &refs);
+        let value = FilterValue::query_ref_with_path(
+            OpSlot(0),
+            vec![NavStep::All, NavStep::Field(fid(&interner, "id"))],
+        );
+        let filter = if negate {
+            Filter::NotIn {
+                field: FieldTarget::Source(id_path(&interner, &["n"])),
+                values: vec![value],
+            }
+        } else {
+            Filter::In {
+                field: FieldTarget::Source(id_path(&interner, &["n"])),
+                values: vec![value],
+            }
+        };
+        let node = compile_filter(&filter, &interner);
+        for probe in [10_000, 20_000, 30_000] {
+            let mut record_map = new_map();
+            record_map.insert(
+                interner.touch_ind("n").unwrap().into_key(),
+                InnerValue::Int(probe),
+            );
+            let record = InnerValue::Map(record_map);
+            reset_exact_numeric_scans();
+            assert_eq!(node.matches(&record, &ctx), negate);
+            assert_eq!(exact_numeric_scans(), 0);
+        }
+    }
 }
 
 /// `contains_any` with disjoint integer lists over an all-Int set: no
