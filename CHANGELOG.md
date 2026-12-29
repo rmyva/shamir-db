@@ -55,6 +55,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- Vector index: records inserted at the same time into an empty graph (the first batch,
+  the rebuild at start, the switch to SQ8) could stay without links, and a search did
+  not find them. A saved snapshot keeps such a graph over a restart; dropping and
+  creating the index again repairs it.
 - The `restore` audit entry gives the number of accounts put into quarantine; it gave
   the number of accounts whose sessions the restore ended, which can be smaller. The
   command prints both.

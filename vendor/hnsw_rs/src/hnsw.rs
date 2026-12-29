@@ -530,6 +530,22 @@ impl<'b, T: Clone + Send + Sync> PointIndexation<'b, T> {
         (Arc::clone(&new_point), nb_point)
     } // end of insert
 
+    /// The current entry point, or `None` when `new_point` has just become the first one.
+    fn entry_point_or_init(&self, new_point: &Arc<Point<'b, T>>) -> Option<Arc<Point<'b, T>>> {
+        if let Some(entry) = self.entry_point.read().as_ref() {
+            return Some(Arc::clone(entry));
+        }
+        // Looked at again under the write lock: exactly one of the racing inserts wins.
+        let mut entry_point_ref = self.entry_point.write();
+        match entry_point_ref.as_ref() {
+            Some(entry) => Some(Arc::clone(entry)),
+            None => {
+                *entry_point_ref = Some(Arc::clone(new_point));
+                None
+            }
+        }
+    }
+
     /// check if entry_point is modified
     fn check_entry_point(&self, new_point: &Arc<Point<'b, T>>) {
         //
@@ -1077,34 +1093,21 @@ impl<'b, T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<'b, T, D> {
         let (data, origin_id) = data_with_id;
         let keep_pruned = self.keep_pruned;
         // insert in indexation and get point_id adn generate a new entry_point if necessary
-        let (new_point, point_rank) = self
+        let (new_point, _) = self
             .layer_indexed_points
             .generate_new_point(data, origin_id);
         trace!("Hnsw insert generated new point {:?} ", new_point.p_id);
         // now real work begins
         // allocate a binary heap
         let level = new_point.p_id.0;
-        let mut enter_point_copy = None;
-        let mut max_level_observed = 0;
-        // entry point has been set in
-        {
-            // I open a read lock on an option
-            if let Some(arc_point) = self.layer_indexed_points.entry_point.read().as_ref() {
-                enter_point_copy = Some(Arc::clone(arc_point));
-                if point_rank == 1 {
-                    debug!(
-                        "Hnsw  stored first point , direct return  {:?} ",
-                        new_point.p_id
-                    );
-                    return;
-                }
-                max_level_observed = enter_point_copy.as_ref().unwrap().p_id.0;
-            }
-        }
-        if enter_point_copy.is_none() {
-            self.layer_indexed_points.check_entry_point(&new_point);
+        // SHAMIR PATCH: only the point that becomes the first entry point may return without
+        // links. Upstream let every insert that saw no entry point return, and the point of
+        // rank 1 even when another one had become the entry: they stayed unreachable.
+        let Some(first_entry) = self.layer_indexed_points.entry_point_or_init(&new_point) else {
             return;
-        }
+        };
+        let max_level_observed = first_entry.p_id.0;
+        let mut enter_point_copy = Some(first_entry);
         let mut dist_to_entry = self
             .dist_f
             .eval(data, enter_point_copy.as_ref().unwrap().data.get_v());
@@ -1964,6 +1967,45 @@ mod shamir_lock_order_tests {
         for _ in 0..2 {
             rx.recv_timeout(DEADLINE)
                 .expect("reverse update deadlock: a read guard was held across a write lock");
+        }
+    }
+
+    // Every insert has stored its point and waits for the entry point, which the test keeps
+    // locked: they then race for the empty entry point. Each point must still be found.
+    // 32 points: some are on higher levels, and no neighbour list is long enough to be pruned.
+    #[test]
+    fn concurrent_first_inserts_leave_no_point_unreachable() {
+        const POINTS: usize = 32;
+        for _ in 0..50 {
+            let hnsw = Arc::new(Hnsw::<f32, dist::DistL2>::new(
+                16,
+                100,
+                16,
+                16,
+                dist::DistL2 {},
+            ));
+            let pin = hnsw.layer_indexed_points.entry_point.write();
+            let inserts: Vec<_> = (0..POINTS)
+                .map(|i| {
+                    let hnsw = Arc::clone(&hnsw);
+                    thread::spawn(move || hnsw.insert((&[i as f32], i)))
+                })
+                .collect();
+            wait_until("every insert to store its point", || {
+                hnsw.get_nb_point() == POINTS
+            });
+            drop(pin);
+            for insert in inserts {
+                insert.join().unwrap();
+            }
+            for i in 0..POINTS {
+                let hits = hnsw.search(&[i as f32], 1, POINTS);
+                assert_eq!(
+                    hits.first().map(|hit| hit.d_id),
+                    Some(i),
+                    "point {i} is not reachable"
+                );
+            }
         }
     }
 

@@ -16,7 +16,8 @@ use tokio::time::timeout;
 use crate::db_instance::replay_to::{replay_to, ReplayScope, ReplayScopeError, ReplayToError};
 use crate::table::{table_token_for, TableConfig};
 
-pub(super) const BOUND: Duration = Duration::from_secs(30);
+/// A hang detector, not a latency assertion: the disk of a CI runner can stall.
+pub(super) const BOUND: Duration = Duration::from_secs(120);
 const SEGMENT: &str = "00000000.wal";
 const TABLE: &str = "widgets";
 

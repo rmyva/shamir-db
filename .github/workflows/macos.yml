@@ -12,6 +12,12 @@ on:
   schedule:
     - cron: '17 20 * * 0'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Machine label; both are arm64, each has its own queue'
+        type: choice
+        options: [macos-latest, macos-15]
+        default: macos-latest
 
 concurrency:
   group: macos-${{ github.ref }}
@@ -27,7 +33,7 @@ env:
 jobs:
   macos:
     name: macos ${{ matrix.name }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 120
     strategy:
       fail-fast: false

@@ -42,7 +42,8 @@ use crate::DbError;
 use bytes::Bytes;
 
 const REPO: &str = "shutdown_quiesce_detached_tail";
-const BUDGET: Duration = Duration::from_secs(45);
+/// A hang detector, not a latency assertion: the disk of a CI runner can stall.
+const BUDGET: Duration = Duration::from_secs(120);
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static WARNINGS: WarningLog = WarningLog(Mutex::new(Vec::new()));
 static LOGGER: OnceLock<()> = OnceLock::new();

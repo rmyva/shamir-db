@@ -27,7 +27,8 @@ use crate::tx::commit::{
 };
 use crate::tx::{CommitError, MaterializationState};
 
-const BUDGET: Duration = Duration::from_secs(45);
+/// A hang detector, not a latency assertion: the disk of a CI runner can stall.
+const BUDGET: Duration = Duration::from_secs(120);
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(BUDGET, future)

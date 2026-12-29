@@ -22,6 +22,7 @@ use crate::quant_meta::QuantMeta;
 use crate::sq8::Sq8Quantizer;
 use shamir_bench_utils::vector_data::{Lcg as BenchLcg, LCG_INC, LCG_MULT};
 use shamir_index_core::kind::{VectorMetric, VectorQuantization};
+use shamir_test_diag::FlakeGuard;
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::Ordering;
 
@@ -604,6 +605,7 @@ fn try_fit_min_sq_adjacent_bits_and_cumulative_overflow() {
 // Old code: the adapter switched to a u8 graph whose distances were all NaN.
 #[tokio::test]
 async fn adapter_with_an_outlier_stays_on_f32() {
+    let guard = FlakeGuard::new("adapter_with_an_outlier_stays_on_f32");
     let adapter = HnswAdapter::new_with_quantization(
         2,
         VectorMetric::L2,
@@ -624,9 +626,15 @@ async fn adapter_with_an_outlier_stays_on_f32() {
     }
     assert!(!adapter.is_quantized());
     assert!((0..=items.len()).all(|i| !adapter.test_vectors_u8_contains(i)));
+    let nearest = adapter
+        .search(&[1.0, 1.0], 8, SearchOpts::default(), None)
+        .await
+        .unwrap();
+    guard.note("8 nearest hits of record 1", format!("{nearest:?}"));
     let hits = adapter
         .search(&[1.0, 1.0], 1, SearchOpts::default(), None)
         .await
         .unwrap();
+    guard.note("nearest hit of record 1", format!("{hits:?}"));
     assert_eq!(hits[0].0, items[0].0);
 }

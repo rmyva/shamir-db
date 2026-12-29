@@ -38,6 +38,10 @@ upstream fix yet.
 - `src/hnsw.rs`: `reverse_update_neighborhood_simple` snapshots the neighbour list under the read
   lock and releases it before taking any write lock, so no `neighbours` lock is ever acquired
   while another is held; regression test `reverse_update_never_holds_read_across_write`.
+- `src/hnsw.rs`: the first entry point is chosen under its write lock
+  (`entry_point_or_init`). Upstream let every insert that found no entry point return
+  without links, so of several concurrent inserts into an empty index only one stayed
+  reachable; regression test `concurrent_first_inserts_leave_no_point_unreachable`.
 - `src/hnswio.rs`: the reload path returns errors where upstream ended the process or
   panicked on a damaged file. The declared dimension is compared with the bytes of every
   record (upstream built a slice of the declared length over a shorter buffer), items are

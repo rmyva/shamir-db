@@ -38,14 +38,15 @@ use shamir_query_types::admin::CreateIndexOp;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::read::{OpSlot, QueryRecord};
 use shamir_query_types::write::DVal;
+use shamir_test_diag::FlakeGuard;
 
 use super::super::admin_dispatch::ShamirAdminExecutor;
 use super::dict_scope::{field_scope, RepoScope};
 use shamir_query_builder::dict::FieldResolver;
 
-/// Hard cap on every await in these tests (nextest's own kill is 180s; a
-/// handler that never settles fails the test well before that).
-const AWAIT_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+/// Hang detector of every await in these tests, below nextest's own kill. Not a
+/// latency assertion: a slow disk of a Windows runner took more than 30 s.
+const AWAIT_CAP: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Bound ANY await (no fixed sleeps — only a failure deadline), boxed so the
 /// awaited state stays off the test stack.
@@ -82,7 +83,7 @@ const FIELDS: [&str; 4] = ["name", "loud", "pad", "label"];
 /// the apply runner nests the DDL handlers' async frames deeper than a debug
 /// test thread's default stack allows (the `on_big_stack` pattern of the
 /// schema-migration contract suites).
-fn on_big_stack<F, Fut>(body: F)
+fn on_big_stack<F, Fut>(name: &'static str, body: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
@@ -90,6 +91,7 @@ where
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
+            let _guard = FlakeGuard::new(name);
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -439,93 +441,96 @@ fn int_arg() -> shamir_query_types::write::DVal {
 /// exact expected row.
 #[test]
 fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
-    on_big_stack(|| async move {
-        let (_dir, db) = persistent_db().await;
-        let exec = executor(&db);
-        let target = target_of(&db).await;
-        let scope = field_scope(&db, "testdb", "main", &FIELDS).await;
-        preinsert_rows(&db, &scope).await;
+    on_big_stack(
+        "migration_applies_all_four_admitted_ops_and_serves_lookups",
+        || async move {
+            let (_dir, db) = persistent_db().await;
+            let exec = executor(&db);
+            let target = target_of(&db).await;
+            let scope = field_scope(&db, "testdb", "main", &FIELDS).await;
+            preinsert_rows(&db, &scope).await;
 
-        // Four create_index ops, distinct field per kind so each (kind,
-        // path) lease is unique on the shared `posts` table.
-        let ops = [
-            ("idx_posts_lower", "name", "lower"),
-            ("idx_posts_upper", "loud", "upper"),
-            ("idx_posts_trim", "pad", "trim"),
-            ("idx_posts_length", "label", "length"),
-        ]
-        .into_iter()
-        .map(|(name, field, kind)| {
-            ddl::create_index(name, "posts")
-                .field(field)
-                .index_type("functional")
-                .functional_op(kind)
-                .build(scope.resolver.as_ref())
-                .unwrap()
-        })
-        .collect::<Vec<BatchOp>>();
-        let body = {
-            let mut builder = SchemaMigration::new("func-001", 1, "functional indexes");
-            for op in ops {
-                builder = builder
-                    .op(op)
-                    .expect("all four admitted ops pass admission");
-            }
-            builder.build().expect("the four-op body is valid")
-        };
+            // Four create_index ops, distinct field per kind so each (kind,
+            // path) lease is unique on the shared `posts` table.
+            let ops = [
+                ("idx_posts_lower", "name", "lower"),
+                ("idx_posts_upper", "loud", "upper"),
+                ("idx_posts_trim", "pad", "trim"),
+                ("idx_posts_length", "label", "length"),
+            ]
+            .into_iter()
+            .map(|(name, field, kind)| {
+                ddl::create_index(name, "posts")
+                    .field(field)
+                    .index_type("functional")
+                    .functional_op(kind)
+                    .build(scope.resolver.as_ref())
+                    .unwrap()
+            })
+            .collect::<Vec<BatchOp>>();
+            let body = {
+                let mut builder = SchemaMigration::new("func-001", 1, "functional indexes");
+                for op in ops {
+                    builder = builder
+                        .op(op)
+                        .expect("all four admitted ops pass admission");
+                }
+                builder.build().expect("the four-op body is valid")
+            };
 
-        // The plan arm admits the whole body (read-only; writes nothing).
-        run_admin_op(
-            &exec,
-            application_schema_plan(plan_request(
-                target,
-                &body,
-                checksum(&body, &scope, &FIELDS),
-            )),
-        )
-        .await
-        .expect("the all-four-op body is plannable");
-        assert_journal_empty(&db).await;
+            // The plan arm admits the whole body (read-only; writes nothing).
+            run_admin_op(
+                &exec,
+                application_schema_plan(plan_request(
+                    target,
+                    &body,
+                    checksum(&body, &scope, &FIELDS),
+                )),
+            )
+            .await
+            .expect("the all-four-op body is plannable");
+            assert_journal_empty(&db).await;
 
-        // The REAL apply path: journaled, fenced, DDL executed, applied.
-        run_admin_op(
-            &exec,
-            apply_application_schema_migration(apply_request(
-                target,
-                &body,
-                checksum(&body, &scope, &FIELDS),
-            )),
-        )
-        .await
-        .expect("the all-four-op migration applies");
-        assert_journal_applied_once(&db, "func-001").await;
+            // The REAL apply path: journaled, fenced, DDL executed, applied.
+            run_admin_op(
+                &exec,
+                apply_application_schema_migration(apply_request(
+                    target,
+                    &body,
+                    checksum(&body, &scope, &FIELDS),
+                )),
+            )
+            .await
+            .expect("the all-four-op migration applies");
+            assert_journal_applied_once(&db, "func-001").await;
 
-        // `length` counts UTF-8 bytes: "héllo" is 6 bytes (é = 2), "xyz" 3.
-        assert_served_by_functional_index(
-            &query_computed(&db, &scope, "lower", "name", "alice@foo.com".into()).await,
-            &scope,
-            "name",
-            "Alice@FOO.com",
-        );
-        assert_served_by_functional_index(
-            &query_computed(&db, &scope, "upper", "loud", "ÉCOLE".into()).await,
-            &scope,
-            "loud",
-            "école",
-        );
-        assert_served_by_functional_index(
-            &query_computed(&db, &scope, "trim", "pad", "hi".into()).await,
-            &scope,
-            "pad",
-            "  hi  ",
-        );
-        assert_served_by_functional_index(
-            &query_computed(&db, &scope, "length", "label", 6_i64.into()).await,
-            &scope,
-            "label",
-            "héllo",
-        );
-    });
+            // `length` counts UTF-8 bytes: "héllo" is 6 bytes (é = 2), "xyz" 3.
+            assert_served_by_functional_index(
+                &query_computed(&db, &scope, "lower", "name", "alice@foo.com".into()).await,
+                &scope,
+                "name",
+                "Alice@FOO.com",
+            );
+            assert_served_by_functional_index(
+                &query_computed(&db, &scope, "upper", "loud", "ÉCOLE".into()).await,
+                &scope,
+                "loud",
+                "école",
+            );
+            assert_served_by_functional_index(
+                &query_computed(&db, &scope, "trim", "pad", "hi".into()).await,
+                &scope,
+                "pad",
+                "  hi  ",
+            );
+            assert_served_by_functional_index(
+                &query_computed(&db, &scope, "length", "label", 6_i64.into()).await,
+                &scope,
+                "label",
+                "héllo",
+            );
+        },
+    );
 }
 
 /// Every refused form is refused by plan AND apply (with a dummy checksum —
@@ -533,85 +538,95 @@ fn migration_applies_all_four_admitted_ops_and_serves_lookups() {
 /// journal row or event survives any refusal.
 #[test]
 fn every_refused_form_is_refused_before_checksum_and_before_journaling() {
-    on_big_stack(|| async move {
-        let (_dir, db) = persistent_db().await;
-        let exec = executor(&db);
-        let target = target_of(&db).await;
-        let scope = field_scope(&db, "testdb", "main", &["name"]).await;
+    on_big_stack(
+        "every_refused_form_is_refused_before_checksum_and_before_journaling",
+        || async move {
+            let (_dir, db) = persistent_db().await;
+            let exec = executor(&db);
+            let target = target_of(&db).await;
+            let scope = field_scope(&db, "testdb", "main", &["name"]).await;
 
-        // Valid baseline: builder-built functional `lower` index body.
-        let valid = index_body(
-            "func-100",
-            1,
-            ddl::create_index("idx_ok", "posts")
-                .field("name")
-                .index_type("functional")
-                .functional_op("lower")
-                .build(scope.resolver.as_ref())
-                .unwrap(),
-        );
-        // Positive control: the valid body passes the model validation the
-        // handlers call (the builder already proved the same thing).
-        valid.validate().expect("the baseline body is admitted");
+            // Valid baseline: builder-built functional `lower` index body.
+            let valid = index_body(
+                "func-100",
+                1,
+                ddl::create_index("idx_ok", "posts")
+                    .field("name")
+                    .index_type("functional")
+                    .functional_op("lower")
+                    .build(scope.resolver.as_ref())
+                    .unwrap(),
+            );
+            // Positive control: the valid body passes the model validation the
+            // handlers call (the builder already proved the same thing).
+            valid.validate().expect("the baseline body is admitted");
 
-        // ── wrong family / omitted family (functional_op present) ─────
-        for index_type in [
-            Some("btree".to_string()),
-            Some("fts".to_string()),
-            Some("vector".to_string()),
-            None,
-        ] {
-            let body = mutated_with(&valid, |op| op.index_type = index_type);
+            // ── wrong family / omitted family (functional_op present) ─────
+            for index_type in [
+                Some("btree".to_string()),
+                Some("fts".to_string()),
+                Some("vector".to_string()),
+                None,
+            ] {
+                let body = mutated_with(&valid, |op| op.index_type = index_type);
+                assert_refused_by_plan_and_apply(
+                    &db,
+                    &exec,
+                    target,
+                    &body,
+                    ONLY_VALID_FOR_FUNCTIONAL,
+                )
+                .await;
+            }
+
+            // ── args-only on a non-functional index ───────────────────────
+            let body = mutated_with(&valid, |op| {
+                op.index_type = Some("btree".to_string());
+                op.functional_op = None;
+                op.functional_args = Some(vec![int_arg()]);
+            });
             assert_refused_by_plan_and_apply(&db, &exec, target, &body, ONLY_VALID_FOR_FUNCTIONAL)
                 .await;
-        }
 
-        // ── args-only on a non-functional index ───────────────────────
-        let body = mutated_with(&valid, |op| {
-            op.index_type = Some("btree".to_string());
-            op.functional_op = None;
-            op.functional_args = Some(vec![int_arg()]);
-        });
-        assert_refused_by_plan_and_apply(&db, &exec, target, &body, ONLY_VALID_FOR_FUNCTIONAL)
-            .await;
-
-        // ── missing functional_op: with args and without ──────────────
-        for with_args in [false, true] {
-            let body = mutated_with(&valid, |op| {
-                op.functional_op = None;
-                op.functional_args = with_args.then(|| vec![int_arg()]);
-            });
-            assert_refused_by_plan_and_apply(&db, &exec, target, &body, EXPLICIT_OP_REQUIRED).await;
-        }
-
-        // ── unbuildable ops (substring/mod/coalesce/concat), with AND
-        //    without args — the allowlist check precedes the args check ──
-        for name in UNBUILDABLE_OPS {
+            // ── missing functional_op: with args and without ──────────────
             for with_args in [false, true] {
                 let body = mutated_with(&valid, |op| {
-                    op.functional_op = Some(name.to_string());
+                    op.functional_op = None;
                     op.functional_args = with_args.then(|| vec![int_arg()]);
                 });
-                assert_refused_by_plan_and_apply(&db, &exec, target, &body, OUTSIDE_ALLOWLIST)
+                assert_refused_by_plan_and_apply(&db, &exec, target, &body, EXPLICIT_OP_REQUIRED)
                     .await;
             }
-        }
 
-        // ── args refused for EVERY admitted op, empty and nonempty ────
-        for admitted in ["lower", "upper", "trim", "length"] {
-            for args in [
-                Vec::new(),
-                vec![shamir_query_types::write::DVal::String("x".into())],
-            ] {
-                let body = mutated_with(&valid, |op| {
-                    op.functional_op = Some(admitted.to_string());
-                    op.functional_args = Some(args);
-                });
-                assert_refused_by_plan_and_apply(&db, &exec, target, &body, ARGS_NOT_ADMITTED)
-                    .await;
+            // ── unbuildable ops (substring/mod/coalesce/concat), with AND
+            //    without args — the allowlist check precedes the args check ──
+            for name in UNBUILDABLE_OPS {
+                for with_args in [false, true] {
+                    let body = mutated_with(&valid, |op| {
+                        op.functional_op = Some(name.to_string());
+                        op.functional_args = with_args.then(|| vec![int_arg()]);
+                    });
+                    assert_refused_by_plan_and_apply(&db, &exec, target, &body, OUTSIDE_ALLOWLIST)
+                        .await;
+                }
             }
-        }
-    });
+
+            // ── args refused for EVERY admitted op, empty and nonempty ────
+            for admitted in ["lower", "upper", "trim", "length"] {
+                for args in [
+                    Vec::new(),
+                    vec![shamir_query_types::write::DVal::String("x".into())],
+                ] {
+                    let body = mutated_with(&valid, |op| {
+                        op.functional_op = Some(admitted.to_string());
+                        op.functional_args = Some(args);
+                    });
+                    assert_refused_by_plan_and_apply(&db, &exec, target, &body, ARGS_NOT_ADMITTED)
+                        .await;
+                }
+            }
+        },
+    );
 }
 /// The server boundary computes the SAME semantic checksum the builder-side
 /// reverse dictionary computes (field-id wire §11): a migration carrying a
@@ -620,31 +635,34 @@ fn every_refused_form_is_refused_before_checksum_and_before_journaling() {
 /// (id -> spelling) pairs — never from the wire bytes or a client hash.
 #[test]
 fn migration_checksum_matches_builder_reverse_dictionary() {
-    on_big_stack(|| async move {
-        let (_dir, db) = persistent_db().await;
-        let exec = executor(&db);
-        let target = target_of(&db).await;
-        let scope = field_scope(&db, "testdb", "main", &FIELDS).await;
-        preinsert_rows(&db, &scope).await;
+    on_big_stack(
+        "migration_checksum_matches_builder_reverse_dictionary",
+        || async move {
+            let (_dir, db) = persistent_db().await;
+            let exec = executor(&db);
+            let target = target_of(&db).await;
+            let scope = field_scope(&db, "testdb", "main", &FIELDS).await;
+            preinsert_rows(&db, &scope).await;
 
-        let body = index_body(
-            "func-200",
-            1,
-            ddl::create_index("idx_reverse", "posts")
-                .field("name")
-                .build(scope.resolver.as_ref())
-                .unwrap(),
-        );
-        let expected = checksum(&body, &scope, &["name"]);
+            let body = index_body(
+                "func-200",
+                1,
+                ddl::create_index("idx_reverse", "posts")
+                    .field("name")
+                    .build(scope.resolver.as_ref())
+                    .unwrap(),
+            );
+            let expected = checksum(&body, &scope, &["name"]);
 
-        // Server side: the REAL apply admission recomputes over its own LIVE
-        // repository dictionary and must land on the identical value.
-        run_admin_op(
-            &exec,
-            apply_application_schema_migration(apply_request(target, &body, expected)),
-        )
-        .await
-        .expect("the migration applies with the builder-side reverse dictionary checksum");
-        assert_journal_applied_once(&db, "func-200").await;
-    });
+            // Server side: the REAL apply admission recomputes over its own LIVE
+            // repository dictionary and must land on the identical value.
+            run_admin_op(
+                &exec,
+                apply_application_schema_migration(apply_request(target, &body, expected)),
+            )
+            .await
+            .expect("the migration applies with the builder-side reverse dictionary checksum");
+            assert_journal_applied_once(&db, "func-200").await;
+        },
+    );
 }
