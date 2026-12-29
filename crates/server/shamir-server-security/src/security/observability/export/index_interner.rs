@@ -3,6 +3,8 @@
 //! `shamir_export_tables_*` families, next to the PR-2 query exporter.
 //! Also renders the process-wide `shamir_interner_process_*` budget family.
 
+use std::borrow::Borrow;
+
 use shamir_db::engine::repo::instance::support::metrics::{
     index_metrics_snapshot, IndexMetricKind, IndexMetricsSnapshot,
 };
@@ -11,11 +13,6 @@ use shamir_types::core::interner::{process_interner_budget, ProcessBudgetUsage};
 use super::record_read_cache_metrics;
 
 pub(crate) fn register_index_interner_metrics() {
-    metrics::describe_gauge!(
-        "shamir_index_entries",
-        metrics::Unit::Count,
-        "Index entries by table and index (capped cardinality; remainder in table=\"(other)\")"
-    );
     for (base, what) in [
         ("shamir_index_build_seconds", "first-time index build"),
         ("shamir_index_rebuild_seconds", "index rebuild"),
@@ -69,12 +66,17 @@ pub(crate) fn register_index_interner_metrics() {
     metrics::describe_gauge!(
         "shamir_export_tables_truncated",
         metrics::Unit::Count,
-        "1 when the per-table cardinality cap is applied to this repository's export"
+        "1 when index rows were folded into the (other) row"
+    );
+    metrics::describe_gauge!(
+        "shamir_export_tables_skipped",
+        metrics::Unit::Count,
+        "Tables without index samples: not opened yet, or sampling failed"
     );
     metrics::describe_gauge!(
         "shamir_export_tables_known",
         metrics::Unit::Count,
-        "Number of open tables known at scrape (before the cardinality cap)"
+        "Number of catalogue tables known at scrape (before sampling)"
     );
     metrics::describe_gauge!(
         "shamir_interner_process_names",
@@ -117,7 +119,11 @@ pub(crate) fn register_index_interner_metrics() {
 /// Walk the open-repository registry and record one snapshot per repo.
 /// Errors are skipped per-repository, as the gate/degraded-index poller
 /// path does; closed repos/tables are invisible (open-registry only).
-pub(crate) async fn sample_index_interner_metrics(db: &shamir_db::ShamirDb) {
+/// Returns the snapshots for [`with_index_entries`].
+pub(crate) async fn sample_index_interner_metrics(
+    db: &shamir_db::ShamirDb,
+) -> Vec<(String, String, IndexMetricsSnapshot)> {
+    let mut sampled = Vec::new();
     for db_name in db.list_dbs() {
         let Some(instance) = db.get_db(&db_name) else {
             continue;
@@ -130,8 +136,53 @@ pub(crate) async fn sample_index_interner_metrics(db: &shamir_db::ShamirDb) {
                 continue;
             };
             record_index_interner_metrics(&db_name, &repo_name, &snapshot);
+            sampled.push((db_name.clone(), repo_name, snapshot));
         }
     }
+    sampled
+}
+
+/// Append the `shamir_index_entries` family of THIS scrape. Its label set
+/// changes from scrape to scrape, and the shared recorder never forgets a
+/// label set: a table that is gone or unreadable would keep its last value.
+pub(crate) fn with_index_entries<D, R, S>(mut text: String, sampled: &[(D, R, S)]) -> String
+where
+    D: AsRef<str>,
+    R: AsRef<str>,
+    S: Borrow<IndexMetricsSnapshot>,
+{
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(
+        "# HELP shamir_index_entries Index entries by table and index \
+         (capped cardinality; remainder in table=\"(other)\")\n\
+         # TYPE shamir_index_entries gauge\n",
+    );
+    for (db, repo, snapshot) in sampled {
+        let (db, repo) = (label_value(db.as_ref()), label_value(repo.as_ref()));
+        let snapshot = snapshot.borrow();
+        for row in &snapshot.entries {
+            text.push_str(&format!(
+                "shamir_index_entries{{db=\"{db}\",repo=\"{repo}\",table=\"{}\",index=\"{}\"}} {}\n",
+                label_value(&row.table),
+                label_value(&row.index),
+                row.entries
+            ));
+        }
+        text.push_str(&format!(
+            "shamir_index_entries{{db=\"{db}\",repo=\"{repo}\",table=\"(other)\"}} {}\n",
+            snapshot.entries_other
+        ));
+    }
+    text
+}
+
+/// A label value in the Prometheus text format.
+fn label_value(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 pub(crate) fn record_index_interner_metrics(db: &str, repo: &str, snapshot: &IndexMetricsSnapshot) {
@@ -183,24 +234,6 @@ pub(crate) fn record_index_interner_metrics(db: &str, repo: &str, snapshot: &Ind
         }
     }
 
-    for row in &snapshot.entries {
-        metrics::gauge!(
-            "shamir_index_entries",
-            "db" => db.to_owned(),
-            "repo" => repo.to_owned(),
-            "table" => row.table.clone(),
-            "index" => row.index.clone(),
-        )
-        .set(row.entries as f64);
-    }
-    metrics::gauge!(
-        "shamir_index_entries",
-        "db" => db.to_owned(),
-        "repo" => repo.to_owned(),
-        "table" => "(other)",
-    )
-    .set(snapshot.entries_other as f64);
-
     metrics::gauge!("shamir_interner_names", "db" => db.to_owned(), "repo" => repo.to_owned())
         .set(snapshot.interner_names as f64);
     metrics::gauge!("shamir_interner_repo_names", "db" => db.to_owned(), "repo" => repo.to_owned())
@@ -237,6 +270,8 @@ pub(crate) fn record_index_interner_metrics(db: &str, repo: &str, snapshot: &Ind
     .set(u8::from(snapshot.tables_truncated) as f64);
     metrics::gauge!("shamir_export_tables_known", "db" => db.to_owned(), "repo" => repo.to_owned())
         .set(snapshot.tables_known as f64);
+    metrics::gauge!("shamir_export_tables_skipped", "db" => db.to_owned(), "repo" => repo.to_owned())
+        .set(snapshot.tables_skipped as f64);
 }
 
 /// Values are read atomically from the process-global budgets at scrape time.

@@ -252,6 +252,7 @@ fn connection_lost<T>(result: &Result<T, ShellError>) -> bool {
         result,
         Err(ShellError::Connection
             | ShellError::ConnectionLost
+            | ShellError::WriteLost
             | ShellError::Timeout
             | ShellError::HeadWallTime
             | ShellError::Interrupted)

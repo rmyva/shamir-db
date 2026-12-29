@@ -5,10 +5,9 @@
 //! from the existing per-family entry-count APIs, and the interner gauges
 //! read the live map, admission counters, limits and persisted high-water mark.
 //!
-//! Cardinality policy (design §4, const — not settings): at most
-//! [`INDEX_TABLES_CAP`] tables and [`INDEX_INDEXES_CAP`] indexes per
-//! repository carry per-table/per-index labels; the rest is aggregated into
-//! ONE `entries_other` total (rendered by the exporter as a single
+//! Cardinality policy (design §4, const — not settings): per-index labels are
+//! capped at [`INDEX_INDEXES_CAP`] rows. Remaining rows aggregate into ONE
+//! `entries_other` total (rendered by the exporter as a single
 //! `table="(other)"` row per repository). Selection is deterministic:
 //! descending current record count (`RecordCounter`), tie-break ascending
 //! table name, then ascending index name.
@@ -24,9 +23,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use super::EngineMetrics;
-
-/// Maximum tables per repository that carry per-table labels.
-pub const INDEX_TABLES_CAP: usize = 64;
 
 /// Maximum indexes per repository that carry per-index labels.
 pub const INDEX_INDEXES_CAP: usize = 32;
@@ -71,8 +67,10 @@ pub struct IndexMetricsSnapshot {
     pub interner_repo_max_bytes: u64,
     /// `shamir_export_tables_known`.
     pub tables_known: u64,
-    /// `shamir_export_tables_truncated` (1/0) — the table cap applied.
+    /// `shamir_export_tables_truncated` (1/0) — index rows were folded.
     pub tables_truncated: bool,
+    /// Tables without samples: not opened yet, or their sampling failed.
+    pub tables_skipped: u64,
 }
 
 /// Scrape the index/interner snapshot for one repository.
@@ -106,69 +104,82 @@ async fn collect_index_interner_snapshot(repo: &RepoInstance) -> DbResult<IndexM
     let mut table_names = repo.list_table_names();
     table_names.sort();
     let tables_known = table_names.len() as u64;
-    let tables_truncated = table_names.len() > INDEX_TABLES_CAP;
+
+    // Only use managers already initialized in the catalogue: scrapes must not
+    // instantiate cold tables. A failed sample is isolated to that table.
+    let mut tables_skipped = 0u64;
 
     // (record_count, table_name, index_name, kind, entries) rows; selection
     // order: record count DESC, table name ASC, index name ASC.
     let mut rows: Vec<(u64, String, String, IndexMetricKind, u64)> = Vec::new();
     for name in &table_names {
-        let table = repo.get_table(name).await?;
-        // The raw counter: a scrape only orders rows and must not count a table.
-        let count = table.counter().get().await?;
-        let interner = table.interner().get().await?;
-        let index_manager = table.index_manager_ref();
-        for def in index_manager.iter_indexes() {
-            let label = index_label(interner, def.name_interned);
-            let entries = index_manager.entry_count(def.name_interned, false).await?;
-            rows.push((
-                count,
-                name.clone(),
-                label,
-                IndexMetricKind::Regular,
-                entries,
-            ));
-        }
-        for def in index_manager.iter_unique_indexes() {
-            let label = index_label(interner, def.name_interned);
-            let entries = index_manager.entry_count(def.name_interned, true).await?;
-            rows.push((
-                count,
-                name.clone(),
-                label,
-                IndexMetricKind::Regular,
-                entries,
-            ));
-        }
-        for def in table.sorted_indexes().iter_indexes() {
-            let label = index_label(interner, def.name_interned);
-            let entries = table
-                .sorted_indexes()
-                .entry_count(def.name_interned)
-                .await?;
-            rows.push((count, name.clone(), label, IndexMetricKind::Sorted, entries));
-        }
-        for backend in table.index2_registry().all_backends().await {
-            let descriptor = backend.descriptor();
-            // Only FTS backends are in the kind set; functional/vector
-            // indexes have no entry-gauge row in this step.
-            if !matches!(descriptor.kind, IndexKind::Fts { .. }) {
-                continue;
+        let Some(table) = repo.core.catalog().initialized_table(name) else {
+            tables_skipped += 1;
+            continue;
+        };
+        let sample = async {
+            let count = table.counter().get().await?;
+            let interner = table.interner().get().await?;
+            let index_manager = table.index_manager_ref();
+            let mut table_rows = Vec::new();
+            for def in index_manager.iter_indexes() {
+                let label = index_label(interner, def.name_interned);
+                let entries = index_manager.entry_count(def.name_interned, false).await?;
+                table_rows.push((
+                    count,
+                    name.clone(),
+                    label,
+                    IndexMetricKind::Regular,
+                    entries,
+                ));
             }
-            let entries = backend
-                .as_any()
-                .downcast_ref::<shamir_index::fts_ranked_backend::FtsRankedBackend>()
-                .map(|fts| fts.doc_count())
-                .unwrap_or(0);
-            rows.push((
-                count,
-                name.clone(),
-                descriptor.name.clone(),
-                IndexMetricKind::Fts,
-                entries,
-            ));
+            for def in index_manager.iter_unique_indexes() {
+                let label = index_label(interner, def.name_interned);
+                let entries = index_manager.entry_count(def.name_interned, true).await?;
+                table_rows.push((
+                    count,
+                    name.clone(),
+                    label,
+                    IndexMetricKind::Regular,
+                    entries,
+                ));
+            }
+            for def in table.sorted_indexes().iter_indexes() {
+                let label = index_label(interner, def.name_interned);
+                let entries = table
+                    .sorted_indexes()
+                    .entry_count(def.name_interned)
+                    .await?;
+                table_rows.push((count, name.clone(), label, IndexMetricKind::Sorted, entries));
+            }
+            for backend in table.index2_registry().all_backends().await {
+                let descriptor = backend.descriptor();
+                if !matches!(descriptor.kind, IndexKind::Fts { .. }) {
+                    continue;
+                }
+                let entries = backend
+                    .as_any()
+                    .downcast_ref::<shamir_index::fts_ranked_backend::FtsRankedBackend>()
+                    .map(|fts| fts.doc_count())
+                    .unwrap_or(0);
+                table_rows.push((
+                    count,
+                    name.clone(),
+                    descriptor.name.clone(),
+                    IndexMetricKind::Fts,
+                    entries,
+                ));
+            }
+            Ok::<_, shamir_storage::error::DbError>(table_rows)
+        }
+        .await;
+        match sample {
+            Ok(table_rows) => rows.extend(table_rows),
+            Err(_) => tables_skipped += 1,
         }
     }
 
+    let tables_truncated = rows.len() > INDEX_INDEXES_CAP;
     rows.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
@@ -209,5 +220,6 @@ async fn collect_index_interner_snapshot(repo: &RepoInstance) -> DbResult<IndexM
         interner_repo_max_bytes: limits.map_or(0, |q| q.max_bytes),
         tables_known,
         tables_truncated,
+        tables_skipped,
     })
 }

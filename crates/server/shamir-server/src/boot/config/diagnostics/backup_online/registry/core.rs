@@ -124,6 +124,9 @@ use super::super::adapter::{EngineBackupPort, PortRunState};
 #[path = "guard.rs"]
 mod guard;
 use self::guard::RunGuard;
+#[path = "private_destination.rs"]
+mod private_destination;
+use self::private_destination::create_backup_destination_root;
 use super::super::metrics as backup_metrics;
 use super::super::progress_attribution::{
     final_per_repo_progress, final_per_repo_progress_bytes, full_error_chain, live_copied_repos,
@@ -151,6 +154,9 @@ pub(crate) use super::super::schedule::retention_pass::set_scheduled_retention_e
 #[cfg(test)]
 pub(crate) use super::super::schedule::retention_pass::set_scheduled_retention_pause as arm_scheduled_retention_pause;
 
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
 /// Failure causes of a `start`.
 #[derive(Debug, thiserror::Error)]
 pub enum StartBackupError {
@@ -396,7 +402,7 @@ impl OnlineBackupRegistry {
         // The protocol creates only the timestamped child (atomic create,
         // refusing existing dirs); the root must exist by then.
         if scheduled.is_none() {
-            std::fs::create_dir_all(&to)?;
+            create_backup_destination_root(&to)?;
         }
         let started_at_unix_ns = unix_nanos();
         let backup_id = format!("ob-{started_at_unix_ns}");

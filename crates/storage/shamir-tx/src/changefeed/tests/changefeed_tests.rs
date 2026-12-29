@@ -182,9 +182,10 @@ async fn journal_persists_and_read_from_returns_in_order() {
     }
     feed.shutdown(); // drain the writer
 
-    // Poll until the writer has flushed all 5 (background task).
+    // Poll until the writer has flushed all 5 (background task), allowing
+    // up to 30 seconds for the asynchronous journal write.
     let mut events = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         events = feed.read_from(&store, 0, 100).await.events;
         if events.len() == 5 {
             break;
@@ -221,9 +222,9 @@ async fn late_subscriber_catches_up_via_journal_then_live() {
     }
     feed.flush_hint();
 
-    // Wait for the journal to hold all 3.
+    // Wait up to 30 seconds for the journal to hold all 3.
     let mut past = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         past = feed.read_from(&store, 0, 100).await.events;
         if past.len() == 3 {
             break;
@@ -305,8 +306,8 @@ async fn cf2_last_persisted_version_advances_after_writer_drains() {
     }
     feed.shutdown(); // trigger drain + stop
 
-    // Spin until the writer has persisted everything or we time out.
-    for _ in 0..100 {
+    // Spin for up to 30 seconds until the writer has persisted everything.
+    for _ in 0..3000 {
         if feed.last_persisted_version() == 40 {
             break;
         }

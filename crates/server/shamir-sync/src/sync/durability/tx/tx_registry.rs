@@ -70,6 +70,7 @@ use dashmap::DashMap;
 use scc::{Guard, HashIndex};
 use shamir_collections::THasher;
 use shamir_tx::{SnapshotGuard, TxContext};
+use tokio_util::sync::CancellationToken;
 
 pub use super::tx_release_hook::TxAbortRelease;
 
@@ -375,6 +376,8 @@ pub struct InteractiveTx {
     pub(super) release_tails: Option<Arc<ReleaseTails>>,
 
     timing: Arc<TxTiming>,
+    /// Fired when the registry stops serving this transaction.
+    ended: CancellationToken,
 }
 
 /// Keeps idle reaping suspended until the operation exits, including cancellation.
@@ -416,7 +419,15 @@ impl InteractiveTx {
             bound_repo: None,
             release_tails: None,
             timing: Arc::new(TxTiming::new(max_lifetime.as_nanos() as u64)),
+            ended: CancellationToken::new(),
         }
+    }
+
+    /// Resolves once this transaction is committing, rolled back or reaped. A
+    /// request that waits for something else must let go of it then: its record
+    /// locks and snapshot are released with the last reference.
+    pub async fn ended(&self) {
+        self.ended.cancelled().await;
     }
 
     /// The shared timing/lease state (registry-internal: cloned into the
@@ -758,6 +769,7 @@ impl TxRegistry {
         }
         // Remove the `open` row LAST, still under the entry guard.
         slot.remove_entry();
+        arc.ended.cancel();
         arc
     }
 
@@ -869,6 +881,7 @@ impl TxRegistry {
                     return None;
                 }
                 *slot.get_mut() = Parked::Committing(Arc::clone(expected));
+                expected.ended.cancel();
                 self.open_mirror.fetch_sub(1, Ordering::AcqRel);
                 self.by_session
                     .remove_if(&expected.owner_sid, |_, h| *h == handle);

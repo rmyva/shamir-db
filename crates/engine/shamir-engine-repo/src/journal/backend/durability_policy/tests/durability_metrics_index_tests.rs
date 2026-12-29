@@ -49,6 +49,30 @@ fn legacy_slots_hold_documented_values_without_a_wal() {
     );
 }
 
+#[test]
+fn effective_commit_metric_reports_mem_backend_buffered_tier() {
+    let configured_synced = DurabilityPolicy::new(
+        shamir_query_types::WalCommitTier::Synced,
+        1024,
+        shamir_query_types::RetentionOverflow::RefuseWrites,
+        shamir_query_types::ReplicationServe::Durable,
+    )
+    .for_wal_backend(false);
+    let group = WalGroupCommit::new(Arc::new(WalSink::mem()));
+
+    let snapshot = DurabilityMetrics::default().snapshot(&configured_synced, Some(&group));
+
+    assert_eq!(
+        snapshot.gauges[0], 0,
+        "Mem WAL commits are effectively buffered"
+    );
+    assert_eq!(
+        configured_synced.effective_wal_commit(),
+        shamir_query_types::WalCommitTier::Buffered,
+        "Mem backend forces the effective tier to buffered"
+    );
+}
+
 /// The new slots land exactly at their constants. Over an initialized Mem
 /// WAL (nothing appended) they read 0 — Mem reports 0 for the size/segment
 /// rows, `shamir_wal_backend_mem` carries the backend signal — and the fsync

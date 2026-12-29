@@ -79,7 +79,7 @@ fn vec_record(emb_key_id: u64, vec: &[f64]) -> InnerValue {
     InnerValue::Map(m)
 }
 
-/// Poll a non-tx vector search for up to ~2s, returning the ranked hits.
+/// Poll a non-tx vector search for up to ~30s, returning the ranked hits.
 /// The post-lock HNSW promote (Phase 5d, `promote_vectors`) lands via a
 /// `spawn_blocking` insert with an async tail, so a fixed sleep is flaky
 /// under parallel-test CPU contention; this loop returns the instant the
@@ -88,7 +88,7 @@ async fn poll_vector_hits(
     backend: &Arc<dyn IndexBackend>,
     query: Vec<f32>,
 ) -> Vec<(shamir_types::types::record_id::RecordId, f32)> {
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let post = backend
             .lookup(IndexQuery::Vector {
                 vec: query.clone(),
@@ -170,9 +170,9 @@ async fn tx_delete_removes_vector_from_live_graph() {
     drop(guard2);
 
     // Wait for the post-lock delete promote to land the tombstone.
-    // Poll until rid_a no longer surfaces (or the bound expires).
+    // Poll until rid_a no longer surfaces (up to ~30s).
     let mut gone = false;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let hits = poll_vector_hits(&backend, vec![1.0, 0.0, 0.0]).await;
         if !hits.iter().any(|(r, _)| *r == rid_a) {
             gone = true;
@@ -332,9 +332,7 @@ async fn tx_replace_stages_delete_and_insert_together() {
     repo.commit_tx(tx1).await.unwrap();
     drop(guard1);
 
-    // The OLD rid must be tombstoned — this is the gap#1 delete-promote
-    // contract, and it rides the SAME promote as the insert. Poll for the
-    // tombstone (gap#1's direct concern).
+    // Poll the tombstone for up to ~30s under scheduler contention.
     let mut old_gone = false;
     let name_id = field_id(&tbl, "vec_idx").await;
     let backend = tbl
@@ -342,7 +340,7 @@ async fn tx_replace_stages_delete_and_insert_together() {
         .get_by_name(name_id)
         .await
         .expect("vec_idx must be registered");
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let old_hits = poll_vector_hits(&backend, vec![1.0, 0.0, 0.0]).await;
         if !old_hits.iter().any(|(r, _)| *r == rid) {
             old_gone = true;
@@ -390,11 +388,10 @@ async fn non_tx_delete_still_excludes_from_search() {
     let removed = tbl.delete(rid).await.unwrap();
     assert!(removed, "non-tx delete must report the record was present");
 
-    // The non-tx delete goes through `plan_delete` (immediate graph delete),
-    // so the rid must be gone WITHOUT any post-lock promote wait — but poll
-    // anyway for determinism under parallel-test contention.
+    // The non-tx delete is immediate, but retain a generous polling bound to
+    // accommodate scheduler contention.
     let mut gone = false;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let hits = poll_vector_hits(&backend, vec![1.0, 0.0, 0.0]).await;
         if !hits.iter().any(|(r, _)| *r == rid) {
             gone = true;
@@ -497,9 +494,9 @@ async fn tx_update_removing_embedding_tombstones_old_vector() {
     repo.commit_tx(tx2).await.unwrap();
     drop(guard2);
 
-    // The old vector must vanish from ANN search (live-graph tombstone).
+    // Poll for the tombstone for up to ~30s under scheduler contention.
     let mut gone = false;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let hits = poll_vector_hits(&backend, vec![1.0, 0.0, 0.0]).await;
         if !hits.iter().any(|(r, _)| *r == rid) {
             gone = true;

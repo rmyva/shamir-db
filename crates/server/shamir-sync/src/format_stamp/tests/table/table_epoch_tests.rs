@@ -2,6 +2,7 @@
 
 use crate::format_stamp::check::{check_data_dir, StampMode, StampOutcome};
 use crate::format_stamp::io::IgnoreSet;
+use crate::format_stamp::migration::{JournalRecord, JournalWriter, JOURNAL_FILE_NAME};
 use crate::format_stamp::model::{StampError, BASE_FORMAT_EPOCH};
 
 use crate::format_stamp::tests::support::stamp_fixture::{
@@ -237,6 +238,123 @@ fn table_row21_inspect_never_deletes_tmp() {
         dir.path().join("format.stamp.tmp").exists(),
         "inspect never deletes"
     );
+}
+
+#[test]
+fn writer_refuses_equal_epoch_with_newer_active_journal() {
+    let dir = temp_dir();
+    write_same_version_stamp_with_epoch(dir.path(), 2);
+    let writer = JournalWriter::create(dir.path()).expect("create journal");
+    writer
+        .append(&JournalRecord::ChainStarted {
+            from_epoch: 2,
+            to_epoch: 3,
+            binary_version: "migration-test".to_owned(),
+            modules: vec!["e0002_0003".to_owned()],
+            unix_ms: 1,
+        })
+        .expect("append active chain");
+    drop(writer);
+    let before = DirSnapshot::take(dir.path());
+
+    let result = check_data_dir(
+        dir.path(),
+        StampMode::Writer,
+        &IgnoreSet::none(),
+        &policy(2, 1),
+    );
+
+    assert!(matches!(
+        result,
+        Err(StampError::NewerEpoch { found: 3, .. })
+    ));
+    before.assert_unchanged(dir.path());
+    assert!(dir.path().join(JOURNAL_FILE_NAME).exists());
+}
+
+#[test]
+fn writer_adoption_refuses_newer_active_journal() {
+    let dir = temp_dir();
+    let writer = JournalWriter::create(dir.path()).expect("create journal");
+    writer
+        .append(&JournalRecord::ChainStarted {
+            from_epoch: 1,
+            to_epoch: 2,
+            binary_version: "migration-test".to_owned(),
+            modules: vec!["e0001_0002".to_owned()],
+            unix_ms: 1,
+        })
+        .expect("append active chain");
+    drop(writer);
+    std::fs::write(dir.path().join("payload"), b"data").expect("mark data present");
+    let before = DirSnapshot::take(dir.path());
+
+    let result = check_data_dir(
+        dir.path(),
+        StampMode::Writer,
+        &IgnoreSet::none(),
+        &policy(1, 1),
+    );
+
+    assert!(matches!(
+        result,
+        Err(StampError::NewerEpoch { found: 2, .. })
+    ));
+    before.assert_unchanged(dir.path());
+    assert!(!dir.path().join("format.stamp").exists());
+}
+
+#[test]
+fn inspect_gate_refuses_equal_epoch_with_newer_journal_target() {
+    let dir = temp_dir();
+    write_same_version_stamp_with_epoch(dir.path(), 2);
+    let writer = JournalWriter::create(dir.path()).expect("create journal");
+    writer
+        .append(&JournalRecord::ChainStarted {
+            from_epoch: 2,
+            to_epoch: 3,
+            binary_version: "migration-test".to_owned(),
+            modules: vec!["e0002_0003".to_owned()],
+            unix_ms: 1,
+        })
+        .expect("append active chain");
+    drop(writer);
+    let before = DirSnapshot::take(dir.path());
+
+    let result = crate::format_stamp::check::inspect_gate(dir.path(), &policy(2, 1));
+
+    assert!(matches!(
+        result,
+        Err(StampError::NewerEpoch { found: 3, .. })
+    ));
+    before.assert_unchanged(dir.path());
+}
+
+#[test]
+fn completed_epoch_journal_is_cleaned_even_without_chain_finished() {
+    let dir = temp_dir();
+    write_same_version_stamp_with_epoch(dir.path(), 2);
+    let writer = JournalWriter::create(dir.path()).expect("create journal");
+    writer
+        .append(&JournalRecord::ChainStarted {
+            from_epoch: 1,
+            to_epoch: 2,
+            binary_version: "migration-test".to_owned(),
+            modules: vec!["e0001_0002".to_owned()],
+            unix_ms: 1,
+        })
+        .expect("append completed chain header");
+    drop(writer);
+
+    check_data_dir(
+        dir.path(),
+        StampMode::Writer,
+        &IgnoreSet::none(),
+        &policy(2, 1),
+    )
+    .expect("stamp at journal target is completed");
+
+    assert!(!dir.path().join(JOURNAL_FILE_NAME).exists());
 }
 
 /// Layout-2 frame: valid header, unknown body, correct checksum.

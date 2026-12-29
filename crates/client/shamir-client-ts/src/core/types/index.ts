@@ -88,6 +88,7 @@ export type {
   DescribeRepoOp,
   DescribeRepoResponse,
   DurabilityOverride,
+  NormalizedDurabilityOverride,
   EffectiveDurability,
   WalCommit,
   WalRetentionExceeded,

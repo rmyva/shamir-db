@@ -10,8 +10,8 @@
 //!   `continuation` while one is returned.
 //! - `activity cancel` sends `Client::cancel_request` with the request
 //!   execution id parsed LOCALLY and reports the typed cancellation
-//!   outcome. A cancel must be issued from another session than the one
-//!   running the target request.
+//!   outcome. The server authorizes cancellation by request owner; another
+//!   session may help avoid transport backpressure, but is not required.
 //!
 //! Every command is a SCRAM-session surface, reached through the
 //! [`SessionClient`] wrappers.

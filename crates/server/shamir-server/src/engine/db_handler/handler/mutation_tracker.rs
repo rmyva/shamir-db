@@ -31,8 +31,8 @@ pub(in crate::engine::db_handler) struct WriteAdmission {
     pub(in crate::engine::db_handler) _maintenance: Option<WriterDrainGuard>,
 }
 
-/// Count the batch of `cancel` abandoned once `session` leaves the store:
-/// logout, kick or revocation.
+/// A removed stamped or ended session has no live lifecycle to observe, so
+/// its request is abandoned immediately.
 pub(in crate::engine::db_handler) fn abandon_with_session(
     cancel: &CancelHandle,
     store: Option<&Arc<SessionStore>>,
@@ -41,10 +41,14 @@ pub(in crate::engine::db_handler) fn abandon_with_session(
     let Some(store) = store else {
         return;
     };
-    // A session the store never held cannot be seen to end.
+    // A live stored generation is watched until it leaves the store. A
+    // removed stamped or ended generation is abandoned immediately; an
+    // unstamped, never-stored fallback remains usable.
     let liveness = BridgeLiveness::new(Arc::clone(store), session);
     if liveness.is_live() {
         cancel.abandon_when(move || !liveness.is_live());
+    } else if session.activity_handle() != 0 || session.is_ended() {
+        cancel.abandon();
     }
 }
 

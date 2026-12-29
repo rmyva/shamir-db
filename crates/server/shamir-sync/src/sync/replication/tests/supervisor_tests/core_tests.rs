@@ -416,7 +416,7 @@ async fn journal_gap_marks_resync_required_and_stays_stopped() {
     // Wait for the spawned loop task to observe the gap and for the
     // supervisor to persist `resync_required` on the subscription row.
     let mut state = None;
-    for _ in 0..200 {
+    for _ in 0..1500 {
         state = sub_state(&follower, "sub_a").await;
         if state.as_deref() == Some("resync_required") {
             break;

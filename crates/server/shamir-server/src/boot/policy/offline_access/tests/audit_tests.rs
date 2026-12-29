@@ -2,6 +2,8 @@
 
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::UserDirectory;
+use shamir_sync::format_stamp::migration::{JournalRecord, JournalWriter, JOURNAL_FILE_NAME};
+use shamir_sync::format_stamp::{write_stamp, EpochPolicy, FormatStamp, StampError};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -10,6 +12,7 @@ use crate::bootstrap::password_verifier;
 use crate::config::KdfConfig;
 use crate::quarantine_release::{run, QuarantineReleaseArgs, ReleaseError};
 use crate::server_meta::ServerMetaStore;
+use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 use crate::user_directory::FjallUserDirectory;
 
 fn kdf() -> KdfConfig {
@@ -89,6 +92,79 @@ fn a_release_is_announced_and_then_confirmed() {
         ]
     );
     assert!(!token_is_active(&temp));
+}
+
+#[test]
+fn quarantine_release_refuses_active_newer_migration_before_password() {
+    let temp = quarantined();
+    write_stamp(
+        temp.path(),
+        &FormatStamp::with_epoch(
+            EpochPolicy::compiled().current,
+            env!("CARGO_PKG_VERSION"),
+            0,
+        ),
+    )
+    .expect("current stamp");
+    let writer = JournalWriter::create(temp.path()).expect("journal");
+    writer
+        .append(&JournalRecord::ChainStarted {
+            from_epoch: EpochPolicy::compiled().current,
+            to_epoch: EpochPolicy::compiled().current + 1,
+            binary_version: "test-migration".to_owned(),
+            modules: vec!["next_epoch".to_owned()],
+            unix_ms: 1,
+        })
+        .expect("active migration journal");
+    drop(writer);
+    let password_requested = std::cell::Cell::new(false);
+    let args = QuarantineReleaseArgs {
+        user: "admin".to_string(),
+        actor: "test-operator".to_string(),
+    };
+    let before = token_is_active(&temp);
+    let result = run(temp.path(), &args, &kdf(), || {
+        password_requested.set(true);
+        Ok(Zeroizing::new(b"chosen at the release".to_vec()))
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReleaseError::FormatStamp(StampError::NewerEpoch { .. }))
+        ),
+        "{result:?}"
+    );
+    assert!(!password_requested.get());
+    assert!(temp.path().join(JOURNAL_FILE_NAME).exists());
+    assert_eq!(token_is_active(&temp), before);
+}
+
+#[test]
+fn quarantine_release_refuses_newer_stamp_without_changes() {
+    let temp = quarantined();
+    write_newer_stamp(temp.path());
+    let active = token_is_active(&temp);
+    let before = DirSnapshot::take(temp.path());
+    let args = QuarantineReleaseArgs {
+        user: "admin".to_string(),
+        actor: "test-operator".to_string(),
+    };
+
+    let result = run(temp.path(), &args, &kdf(), || {
+        panic!("password must not be requested on format refusal")
+    });
+
+    assert!(
+        matches!(
+            result,
+            Err(ReleaseError::FormatStamp(StampError::NewerEpoch { .. }))
+        ),
+        "newer stamp must specifically refuse as NewerEpoch: {result:?}"
+    );
+    // Opening the store below writes to it, so the directory is compared first.
+    before.assert_unchanged(temp.path());
+    assert_eq!(token_is_active(&temp), active);
 }
 
 #[test]

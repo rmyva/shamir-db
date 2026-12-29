@@ -11,6 +11,7 @@ use shamir_connect::server::audit_chain::AuditChain;
 use shamir_connect::server::user_record::UserRecord;
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 use shamir_server_security::auth_keys::AuthKeyAuditAction;
+use shamir_sync::format_stamp::StampError;
 use tempfile::TempDir;
 
 use crate::audit_appender::FjallAuditAppender;
@@ -19,6 +20,7 @@ use crate::config::KdfConfig;
 use crate::server::{Cli, Subcmd};
 use crate::server_meta::ServerMetaStore;
 use crate::superuser_recovery::{run, RecoveryError, SuperuserRecoveryArgs};
+use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 use crate::user_directory::FjallUserDirectory;
 
 pub(super) fn kdf_config() -> KdfConfig {
@@ -109,6 +111,24 @@ fn an_unprivileged_process_is_refused_and_nothing_changes() {
 
     assert!(matches!(refused, Err(RecoveryError::NotPrivileged)));
     assert_eq!(snapshot(temp.path()), before);
+}
+
+#[test]
+fn newer_format_refuses_recovery_without_changes() {
+    let temp = data_dir();
+    write_newer_stamp(temp.path());
+    let before = DirSnapshot::take(temp.path());
+
+    let refused = run(temp.path(), &args("root"), &kdf_config(), || true);
+
+    assert!(
+        matches!(
+            refused,
+            Err(RecoveryError::Format(StampError::NewerEpoch { .. }))
+        ),
+        "{refused:?}"
+    );
+    before.assert_unchanged(temp.path());
 }
 
 #[test]

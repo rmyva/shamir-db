@@ -57,8 +57,34 @@ const WATCHDOG_WARN_THRESHOLD: Duration = Duration::from_secs(1);
 /// Watchdog poll interval — scan the registry every 1 second.
 const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Registry entry: (alias, started_at, already_warned).
-type RegistryEntry = (String, Instant, bool);
+/// One registered in-flight operation.
+pub(crate) struct RegistryEntry {
+    alias: String,
+    started_at: Instant,
+    already_warned: bool,
+    #[cfg(test)]
+    threshold: Duration,
+}
+
+// Watchdog threshold override scoped to the registering Tokio task in tests.
+// The value is copied into each registry entry because the watchdog runs on an OS thread.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_WATCHDOG_THRESHOLD: Duration;
+}
+
+// Threshold used by the watchdog and matching completion warning.
+#[cfg(test)]
+pub(crate) fn watchdog_warn_threshold() -> Duration {
+    TEST_WATCHDOG_THRESHOLD
+        .try_with(|threshold| *threshold)
+        .unwrap_or(WATCHDOG_WARN_THRESHOLD)
+}
+
+#[cfg(not(test))]
+pub(crate) fn watchdog_warn_threshold() -> Duration {
+    WATCHDOG_WARN_THRESHOLD
+}
 
 /// The global registry of in-flight ops. `OnceLock` for lazy initialization.
 pub(crate) static REGISTRY: OnceLock<Arc<HashMap<u64, RegistryEntry, THasher>>> = OnceLock::new();
@@ -130,17 +156,21 @@ fn init_watchdog() {
                 // emit the warnings in a second pass, after the lock is
                 // released — same "collect during iteration, act after"
                 // shape as the pre-existing `ids_to_update` pass below.
-                let mut to_warn: Vec<(u64, String, Duration)> = Vec::new();
+                let mut to_warn: Vec<(u64, String, Duration, Duration)> = Vec::new();
 
                 #[cfg(test)]
                 IN_ITER_SYNC.store(true, Ordering::SeqCst);
 
                 registry_for_thread
-                    .iter_sync(|id, (alias, started_at, already_warned)| {
-                        let elapsed = now.duration_since(*started_at);
+                    .iter_sync(|id, entry| {
+                        let elapsed = now.duration_since(entry.started_at);
+                        #[cfg(test)]
+                        let threshold = entry.threshold;
+                        #[cfg(not(test))]
+                        let threshold = WATCHDOG_WARN_THRESHOLD;
 
-                        if elapsed > WATCHDOG_WARN_THRESHOLD && !*already_warned {
-                            to_warn.push((*id, alias.clone(), elapsed));
+                        if elapsed > threshold && !entry.already_warned {
+                            to_warn.push((*id, entry.alias.clone(), elapsed, threshold));
                         }
 
                         true // Continue iteration
@@ -151,10 +181,10 @@ fn init_watchdog() {
 
                 // Emit the warnings now that `iter_sync` has returned and
                 // released every bucket lock it held.
-                let ids_to_update: Vec<u64> = to_warn.iter().map(|(id, _, _)| *id).collect();
-                for (_, alias, elapsed) in &to_warn {
+                let ids_to_update: Vec<u64> = to_warn.iter().map(|(id, _, _, _)| *id).collect();
+                for (_, alias, elapsed, threshold) in &to_warn {
                     log::warn!(
-                        "batch op '{alias}' still running after {elapsed:?} (exceeds the {WATCHDOG_WARN_THRESHOLD:?} slow-op watchdog threshold)"
+                        "batch op '{alias}' still running after {elapsed:?} (exceeds the {threshold:?} slow-op watchdog threshold)"
                     );
                 }
 
@@ -163,14 +193,14 @@ fn init_watchdog() {
                     // Use read_sync to check if the entry still exists, then update if needed.
                     let mut update = false;
                     let _ = registry_for_thread.read_sync(&id, |_, entry| {
-                        update = !entry.2;
+                        update = !entry.already_warned;
                     });
 
                     if update {
                         // Try to update the entry with already_warned = true.
                         // This is a best-effort CAS-like update.
                         let _ = registry_for_thread.update_sync(&id, |_, entry| {
-                            entry.2 = true;
+                            entry.already_warned = true;
                             true
                         });
                     }
@@ -196,7 +226,14 @@ pub fn register_op_watchdog(alias: &str) -> OpGuard {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
     if let Some(registry) = REGISTRY.get() {
-        let _ = registry.insert_sync(id, (alias.to_string(), Instant::now(), false));
+        let entry = RegistryEntry {
+            alias: alias.to_string(),
+            started_at: Instant::now(),
+            already_warned: false,
+            #[cfg(test)]
+            threshold: watchdog_warn_threshold(),
+        };
+        let _ = registry.insert_sync(id, entry);
     }
 
     OpGuard::new(id)

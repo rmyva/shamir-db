@@ -99,7 +99,7 @@ async fn changes_since_zero_returns_committed_events_ascending() {
 
     // Poll until the journal has caught up.
     let mut result = QueryValue::Null;
-    for _ in 0..100 {
+    for _ in 0..3000 {
         result = run_changes_since(&shamir, 0).await;
         if result["events"].as_array().map(|a| a.len()).unwrap_or(0) >= 3 {
             break;
@@ -161,7 +161,7 @@ async fn changes_since_high_cursor_returns_fewer_events() {
 
     // First find the highest committed version via a changes_since: 0 read.
     let mut highest: u64 = 0;
-    for _ in 0..100 {
+    for _ in 0..3000 {
         let result = run_changes_since(&shamir, 0).await;
         if let Some(arr) = result["events"].as_array() {
             if !arr.is_empty() {
@@ -311,7 +311,7 @@ async fn a_recreated_table_shows_as_another_incarnation_when_asked() {
     insert_user(&shamir, "bob").await;
 
     let mut named = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..3000 {
         named = users_incarnations(&shamir, true).await;
         if named.len() >= 2 {
             break;

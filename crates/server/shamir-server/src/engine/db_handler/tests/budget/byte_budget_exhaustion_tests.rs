@@ -280,6 +280,7 @@ async fn exhaustion_blocks_until_release() {
 
     // A third concurrent response cannot fit — it must block.
     let handler_clone = Arc::clone(&handler);
+    tokio::time::pause();
     let third = tokio::spawn(async move {
         execute_select_with_guard(&handler_clone, session_with_id(0xC3)).await
     });
@@ -294,6 +295,7 @@ async fn exhaustion_blocks_until_release() {
     // proceed (this simulates the writer task finishing its socket write
     // and dropping the guard).
     drop(guard1);
+    tokio::time::resume();
 
     let (resp3, guard3) = tokio::time::timeout(Duration::from_secs(5), third)
         .await

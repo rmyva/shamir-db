@@ -132,6 +132,68 @@ fn every_valid_listener_kind_still_parses() {
 }
 
 #[test]
+fn listener_kind_profile_matrix_matches_launcher_support() {
+    let pairs = [
+        ("tcp", "tls_exporter", true),
+        ("tcp", "tls_no_export", false),
+        ("tcp", "plain", true),
+        ("ws", "tls_exporter", true),
+        ("ws", "tls_no_export", true),
+        ("ws", "plain", false),
+        ("quic", "tls_exporter", true),
+        ("quic", "tls_no_export", true),
+        ("quic", "plain", false),
+        ("unix", "tls_exporter", false),
+        ("unix", "tls_no_export", false),
+        ("unix", "plain", true),
+    ];
+
+    for (kind, profile, supported) in pairs {
+        let addr = if kind == "unix" {
+            "/tmp/shamir-config-strict.sock"
+        } else {
+            "127.0.0.1:7340"
+        };
+        let path = if kind == "ws" {
+            "        path: /shamir/v1\n"
+        } else {
+            ""
+        };
+        let allowlist = if profile == "tls_no_export" && kind != "tcp" {
+            "        browser_origin_allowlist: [\n            https://app.example.com\n        ]\n"
+        } else {
+            ""
+        };
+        let listener = format!(
+            "    {{\n        kind: {kind}\n        addr: {addr}\n        profile: {profile}\n{path}{allowlist}    }}"
+        );
+        let source = config_with_listeners(&[listener]);
+        let mut config: Config = ktav::from_str(&source).expect("matrix case parses");
+        if cfg!(windows) && kind == "unix" {
+            config.listeners[0].addr = r"\\.\pipe\shamir-config-strict".to_owned();
+        }
+        let result = config.validate();
+        if supported {
+            assert!(result.is_ok(), "supported {kind}/{profile}: {result:?}");
+        } else {
+            let message = result
+                .expect_err("unsupported pair is rejected")
+                .to_string();
+            assert!(
+                message.contains(&format!(
+                    "unsupported listener pair: kind={kind}, profile={profile}"
+                )),
+                "matrix case {kind}/{profile}: {message}"
+            );
+            assert!(
+                message.contains("allowed profiles:"),
+                "matrix case {kind}/{profile}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
 fn removed_http_listener_keys_are_refused_naming_the_key() {
     const REMOVED: &[(&str, &str)] = &[
         ("max_request_body_bytes", "max_request_body_bytes: 1024"),
@@ -324,10 +386,6 @@ fn a_quic_listener_is_always_encrypted() {
         config.validate()
     };
     quic("tls_exporter", "").expect("the native profile");
-    let plain = quic("plain", "")
-        .expect_err("no plaintext QUIC")
-        .to_string();
-    assert!(plain.contains("always encrypted"), "{plain}");
     let open = quic("tls_no_export", "")
         .expect_err("a browser endpoint needs an origin allowlist")
         .to_string();

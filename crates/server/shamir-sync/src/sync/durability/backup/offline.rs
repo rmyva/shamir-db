@@ -406,7 +406,7 @@ pub fn backup(from: &Path, to: &Path) -> Result<BackupReport, BackupError> {
     let dest_dir = to.join(stamp);
     snapshot_lease::create_private_dir_all(to)?;
     // Exclusively: whatever already holds the name is refused, not adopted.
-    snapshot_lease::create_private_dir(&dest_dir).map_err(|e| match e.kind() {
+    snapshot_lease::create_snapshot_dir(&dest_dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => std::io::Error::new(
             e.kind(),
             format!("destination already exists: {}", dest_dir.display()),

@@ -8,6 +8,7 @@ use shamir_query_types::admin::types::schema_migration::{
 
 use crate::Client;
 
+use super::apply::{applied_head, RELEASE_PENDING};
 use super::error::MigrationError;
 use super::set::ApplicationMigrationSet;
 use super::status::{query_status_raw, verify_prefix, verify_reported_prefix, PrefixCoverage};
@@ -71,7 +72,8 @@ pub enum UnknownApplyResolution {
     },
     /// The attempt's migration IS the unresolved journal head — running
     /// (`started` / `operation_intent`) or in the uncertain window
-    /// (`in_doubt` / `failed`). Typed in-doubt verdict with the server's
+    /// (`in_doubt` / `failed`), or it is applied (`applied`) and its fence is
+    /// not released yet: `apply_next` finishes that. Typed in-doubt verdict with the server's
     /// recorded reason and pending operation index when reported: no auto
     /// replay; reconciliation goes through the matching resume path or
     /// operator evidence.
@@ -141,13 +143,18 @@ impl Client {
         }
         // Classification order: the attempt's OWN unresolved head first,
         // then the exact prefix-entry proof, then overtake/others.
+        let release_pending = applied_head(&decoded.raw)?.is_some();
         if let Some(flight) = &decoded.raw.in_flight {
             if flight.migration_id == attempt.migration_id && flight.ordinal == attempt.ordinal {
                 return Ok(UnknownApplyResolution::InDoubt {
                     journal_status: flight.status.clone(),
                     fence_generation: flight.fence_generation,
                     operation_index: flight.operation_index,
-                    reason: decoded.in_doubt_reason.clone(),
+                    reason: if release_pending {
+                        Some(RELEASE_PENDING.to_owned())
+                    } else {
+                        decoded.in_doubt_reason.clone()
+                    },
                 });
             }
         }

@@ -50,8 +50,15 @@ async fn run(handler: &ShamirDbHandler, session: &Session, handle: u64) {
 
     let mut next = Batch::new();
     next.try_query("q", Query::from("items")).unwrap();
+    let mut tiny = next.build();
     assert_fault(
-        execute(handler, session, handle, next.build()).await,
+        execute(handler, session, handle, tiny.clone()).await,
+        WireFaultCode::TxRollbackOnly,
+    );
+    // A tiny result limit does not hide it behind `result_too_large`.
+    tiny.limits.max_result_size = 1;
+    assert_fault(
+        execute(handler, session, handle, tiny).await,
         WireFaultCode::TxRollbackOnly,
     );
     assert_fault(

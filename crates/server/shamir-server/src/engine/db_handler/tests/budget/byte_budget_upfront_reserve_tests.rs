@@ -251,6 +251,7 @@ async fn upfront_reserve_blocks_second_execution_before_it_completes() {
     // upfront acquire for its own `max_result_size` estimate cannot fit
     // alongside the first (still-held) reservation.
     let handler_clone = Arc::clone(&handler);
+    tokio::time::pause();
     let second = tokio::spawn(async move { execute_select_with_guard(&handler_clone).await });
 
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -265,6 +266,7 @@ async fn upfront_reserve_blocks_second_execution_before_it_completes() {
     // Releasing the first guard frees enough room for the second's upfront
     // reservation to proceed.
     drop(guard1);
+    tokio::time::resume();
 
     let (resp2, guard2) = tokio::time::timeout(Duration::from_secs(5), second)
         .await
@@ -646,11 +648,13 @@ async fn upfront_reserve_blocks_second_execution_before_it_completes_alt_size() 
     let guard1 = guard1.expect("bounded budget must stash a guard");
 
     let handler_clone = Arc::clone(&handler);
+    tokio::time::pause();
     let second = tokio::spawn(async move { execute_select_with_guard(&handler_clone).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!second.is_finished());
 
     drop(guard1);
+    tokio::time::resume();
     let (resp2, guard2) = tokio::time::timeout(Duration::from_secs(5), second)
         .await
         .expect("must unblock")

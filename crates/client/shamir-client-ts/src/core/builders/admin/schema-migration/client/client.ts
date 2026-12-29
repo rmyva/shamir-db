@@ -20,17 +20,10 @@
  *     status (`in_flight_error` split), never through the blanket
  *     `schema_migration_in_doubt` code the real server also reports for
  *     a merely RUNNING migration.
- *   - `applyNext(db)`: refuses BEFORE any send on prefix drift, a
- *     reported-prefix gap, a journal beyond the local set, an unverified
- *     journal checksum, a contradictory fence shape, a server-reported
- *     journal error, or a fully covered set. Otherwise sends exactly ONE
- *     next ordinal with the status-derived expected predecessor and fence
- *     generation. A matching unresolved in-flight head (same id and
- *     ordinal as the next local body, nonzero REPORTED fence generation,
- *     a known journal event-kind status) is the explicit identical-body
- *     resume: the same stored body is submitted with the fence generation
- *     the status reported for that event — the server re-checks its
- *     persisted checksum before any effect.
+ *   - `applyNext(db)`: verifies the prefix first, then submits exactly
+ *     one ordinal. A matching valid `applied` in-flight head is retried
+ *     exactly once with the reported generation and actual predecessor;
+ *     all other paths retain ordinary matching resume or refusal behavior.
  *   - Lost responses (§5.3): a transport failure, timeout, limit,
  *     malformed protocol reply (`protocol_violation`), or undecodable
  *     reply after an apply was SENT throws the typed
@@ -200,11 +193,45 @@ export type UnknownApplyResolution =
 // ── Shared send/decode helpers ──────────────────────────────────────
 
 /**
+ * The applied head whose fence is not released yet, if status reports one (the
+ * mirror of `applied_head` in `apply.rs`). Refuses an entry that is not the
+ * reported head or has no generation, and passes on any journal error but
+ * `in_doubt`: while the run that applied the head still holds the fence, there
+ * is nothing to repeat.
+ */
+function appliedHead(raw: SchemaMigrationStatusResult, attempt?: UnknownApply) {
+  const flight = raw.in_flight;
+  if (flight?.status !== 'applied') return undefined;
+  if (
+    asBigInt(flight.ordinal) === 0n || asBigInt(flight.fence_generation) === 0n ||
+    asBigInt(raw.last_applied_ordinal) !== asBigInt(flight.ordinal) ||
+    raw.last_applied_id !== flight.migration_id
+  ) {
+    throw new MigrationError(
+      'shape_mismatch',
+      'applied in-flight entry contradicts the reported applied head or fence generation',
+      attempt === undefined ? {} : { attempt },
+    );
+  }
+  if (raw.error !== undefined && raw.error !== 'schema_migration_in_doubt') {
+    const refused = mapMigrationServerError(
+      raw.error,
+      'the server reported a journal error for the applied head',
+    );
+    throw attempt === undefined
+      ? refused
+      : new MigrationError(refused.code, refused.message, { serverCode: raw.error, attempt });
+  }
+  return flight;
+}
+
+/**
  * The typed refusal for an UNRESOLVED journal head, classified by the
  * in-flight entry's OWN status — the exact mirror of `in_flight_error` in
  * the Rust `apply.rs`: the uncertain window (`in_doubt` / `failed`) is
  * the `schema_migration_in_doubt` error preserving the server's pending
- * operation index and recorded reason when reported; every other event
+ * operation index and recorded reason when reported. An applied head
+ * awaiting release is also in doubt. A running event
  * status (`started`, `operation_intent`, `operation_complete`,
  * `recovery_acquired`, …) is `schema_migration_in_progress` — the
  * migration is unresolved and holds the fence. The real server reports
@@ -216,6 +243,13 @@ function inFlightError(
   flight: SchemaMigrationInFlightResult,
   attempt?: UnknownApply,
 ): MigrationError {
+  if (flight.status === 'applied') {
+    const reason = 'applied head awaits durable fence release; call applyNext to reconcile it';
+    return new MigrationError('schema_migration_in_doubt', reason, {
+      reason,
+      ...(attempt === undefined ? {} : { attempt }),
+    });
+  }
   if (flight.status === 'in_doubt' || flight.status === 'failed') {
     const index =
       flight.operation_index !== undefined
@@ -274,23 +308,33 @@ function dbErrorDetail(error: ShamirDbErrorShape): string {
 }
 
 /**
+ * Faults that do not prove the apply changed nothing (the mirror of
+ * `may_follow_an_applied_step` in `error.rs`): a reply replaced after the run,
+ * a malformed reply, a write-ahead log in doubt, and the coarse `validation`,
+ * which also carries limits met on the way.
+ */
+const MAY_FOLLOW_AN_APPLIED_STEP: ReadonlySet<string> = new Set([
+  'internal',
+  'timeout',
+  'result_too_large',
+  'validation',
+  'wal_durability',
+  'wal_outcome_unknown',
+  'wal_requires_reopen',
+  'protocol_violation',
+  'decode',
+]);
+
+/**
  * Map a DEFINITIVE server rejection from the apply send (a `ShamirDbError`
  * from either runtime — see {@link isShamirDbError}) into the typed
- * migration error — EXCEPT for the non-definitive codes (`timeout`,
- * `limits`, `result_too_large`, and `protocol_violation` — a malformed
- * or missing peer reply AFTER the apply was sent may already have taken
- * effect, so it is uncertainty, never a known outcome) and any
+ * migration error — EXCEPT for {@link MAY_FOLLOW_AN_APPLIED_STEP} and any
  * non-`ShamirDbError` failure, which stay unmapped so the caller types
  * them as unknown-outcome.
  */
 function mapDefiniteServerError(error: unknown): MigrationError | undefined {
   if (!isShamirDbError(error)) return undefined;
-  if (
-    error.code === 'timeout' ||
-    error.code === 'limits' ||
-    error.code === 'result_too_large' ||
-    error.code === 'protocol_violation'
-  ) {
+  if (MAY_FOLLOW_AN_APPLIED_STEP.has(error.code) || error.code.startsWith('unknown_fault(')) {
     return undefined;
   }
   return mapMigrationServerError(error.code, dbErrorDetail(error));
@@ -469,6 +513,7 @@ export class ApplicationMigrationClient {
    */
   async plan(db: string): Promise<SchemaMigrationPlanResult> {
     const raw = await this.queryStatusRaw(db);
+    appliedHead(raw);
     if (raw.in_flight !== undefined) {
       // An unresolved journal is refused through the flight entry's OWN
       // status (`in_flight_error` split): a RUNNING migration reports the
@@ -528,10 +573,8 @@ export class ApplicationMigrationClient {
   }
 
   /**
-   * Apply exactly the NEXT ordinal of the set. The status preflight
-   * verifies the whole applied prefix against the local set and resolves
-   * the send path (fresh baseline or matching identical-body resume)
-   * BEFORE anything is sent; every refusal above happens before the send.
+   * Verify the prefix before sending one fresh apply, identical-body
+   * resume, or retry of the applied head awaiting fence release.
    * After the send, an echo that does not describe the submitted body, a
    * non-`applied` journal status, or any transport/decode failure throws
    * typed `unknown_outcome` with the frozen attempt token — never a
@@ -549,19 +592,9 @@ export class ApplicationMigrationClient {
         `the server answered for identity ${raw.target.database_identity}, not ${this.target.database_identity}`,
       );
     }
-    // 2. Whole-prefix verification first, for every path. A real
-    //    unresolved journal reports `schema_migration_in_doubt`; that
-    //    code must NOT invalidate the applied-prefix coverage (otherwise
-    //    an identical-body resume against a NONEMPTY prefix would be
-    //    impossible) — only an identity mismatch hides coverage. Strip
-    //    the in-doubt code for the coverage check alone; it is handled
-    //    against the in-flight entry below. (Mirrors the Rust server's
-    //    own recheck of the stored prefix before a resume.)
-    const coverageRaw =
-      raw.error === 'schema_migration_in_doubt'
-        ? { ...raw, error: undefined }
-        : raw;
-    prefixCheck(coverageRaw, this.set);
+    // 2. Whole-prefix verification first, for every path. A journal error
+    //    leaves the reported prefix as it is and keeps its own type below.
+    prefixCheck(raw, this.set);
     // 3. Any OTHER server-reported journal error before NothingToApply.
     if (raw.error !== undefined && raw.error !== 'schema_migration_in_doubt') {
       throw mapMigrationServerError(
@@ -569,19 +602,50 @@ export class ApplicationMigrationClient {
         'the server reported a journal error; nothing is applied',
       );
     }
-    // 4. The next local ordinal of the verified set.
     const headOrdinal = asBigInt(raw.last_applied_ordinal);
-    const next = this.atNextOrdinal(headOrdinal);
+    const flight = raw.in_flight;
+    // The verified prefix already proves the head's local id and checksum.
+    const retry = appliedHead(raw);
+    const next = this.atNextOrdinal(retry === undefined ? headOrdinal : headOrdinal - 1n);
     if (next === undefined) {
+      // A fence that is still held is not "nothing to do": writes stay refused
+      // although every local migration is applied.
+      if (flight !== undefined) throw inFlightError(flight);
+      if (raw.error !== undefined) {
+        throw mapMigrationServerError(
+          raw.error,
+          'the set is applied, but the fence is not proven released; reopen the server to reconcile it',
+        );
+      }
       throw new MigrationError(
         'nothing_to_apply',
         'nothing to apply: every migration in the set is already applied',
       );
     }
-    // 5. Resolve the send path with the in-flight guard.
-    const flight = raw.in_flight;
     let expectedFenceGeneration: U64;
-    if (
+    let expectedPredecessor: SchemaMigrationPredecessor;
+    if (retry !== undefined) {
+      const predecessorOrdinal = headOrdinal - 1n;
+      const previous = predecessorOrdinal === 0n
+        ? undefined
+        : (raw.applied ?? []).find(
+          (entry) => asBigInt(entry.ordinal) === predecessorOrdinal,
+        );
+      if (predecessorOrdinal !== 0n && previous === undefined) {
+        throw new MigrationError(
+          'shape_mismatch',
+          'applied in-flight head has no immediately preceding applied entry',
+        );
+      }
+      expectedPredecessor = previous === undefined
+        ? { ordinal: 0, checksum: new Array<number>(32).fill(0) }
+        : {
+          migration_id: previous.id,
+          ordinal: previous.ordinal,
+          checksum: Array.from(previous.checksum) as ChecksumRequest,
+        };
+      expectedFenceGeneration = retry.fence_generation;
+    } else if (
       flight !== undefined &&
       flight.migration_id === next.body.metadata.id &&
       asBigInt(flight.ordinal) === next.ordinal
@@ -600,6 +664,7 @@ export class ApplicationMigrationClient {
         );
       }
       expectedFenceGeneration = flight.fence_generation;
+      expectedPredecessor = checkedPredecessor(raw);
     } else if (flight !== undefined) {
       // Unmatched unresolved entry: classify by the flight's OWN status
       // (`in_flight_error` split — the uncertain window is in_doubt with
@@ -622,11 +687,10 @@ export class ApplicationMigrationClient {
           `clean journal head at ordinal ${headOrdinal} reports fence generation 0`,
         );
       }
-      // Fresh start: the top-level durable generation (0 when empty).
       expectedFenceGeneration = raw.fence_generation;
+      expectedPredecessor = checkedPredecessor(raw);
     }
-    // 6. The attempt token is bound BEFORE the send: database, target
-    //    identity and the exact id/ordinal/checksum of the body in flight.
+    // Bind the attempt to the selected body before sending it.
     const attempt: UnknownApply = Object.freeze({
       db,
       databaseIdentity: this.target.database_identity,
@@ -646,7 +710,7 @@ export class ApplicationMigrationClient {
         APPLY_ALIAS,
         applyApplicationSchemaMigration(
           this.target,
-          checkedPredecessor(raw),
+          expectedPredecessor,
           expectedFenceGeneration,
           // `SchemaMigrationSubmission::new` in wire form — the exact
           // shape the identical-body server resume re-checks.
@@ -775,6 +839,7 @@ export class ApplicationMigrationClient {
     // OWN status (shared `in_flight_error` split, attempt token attached)
     // — never a returned union arm: the caller must reconcile (matching
     // resume / operator evidence), not pattern-match a verdict.
+    appliedHead(raw, attempt);
     const flight = raw.in_flight;
     if (
       flight !== undefined &&

@@ -157,6 +157,7 @@ fn is_sharing_violation(error: &CopyError) -> bool {
     let source = match error {
         CopyError::Io { source, .. } | CopyError::Dest { source, .. } => source,
         CopyError::Cancelled
+        | CopyError::SourceChanged { .. }
         | CopyError::RecopyCap(_)
         | CopyError::AuditFilesUnstable { .. }
         | CopyError::AuditListing { .. }
@@ -371,7 +372,8 @@ fn fsync_dir_fallible(dir: &Path) -> Result<(), CopyError> {
 /// deterministic listing, per-file copy with bounded sharing-violation
 /// retry, then a second hash pass over every SOURCE file that defines the
 /// snapshot. A source file changed between copy and hash is re-copied up
-/// to twice more; one still mismatching fails the pass. A source file
+/// to twice more; one still mismatching is left to the sealed pass, because
+/// this one runs under live writers. A source file
 /// deleted mid-copy is excluded from the result. Files named in
 /// [`list_files`]'s skip rules (`.shamir.lock`, `lock`) and files under any of
 /// `exclude_dirs` (absolute source paths) are left out entirely.
@@ -390,6 +392,7 @@ pub fn run_copy_pass(
             skip_top_level_dirs,
             skip_top_level_files: &[],
             audit_files: AuditFiles::InOrder,
+            defines_snapshot: false,
             exclude_dirs,
             cancel,
             options,
@@ -462,6 +465,7 @@ pub(super) fn run_data_dir_copy_pass(
     source_root: &Path,
     dest_root: &Path,
     exclude_dirs: &[PathBuf],
+    defines_snapshot: bool,
     cancel: &CancelFlag,
     options: &CopyOptions,
 ) -> Result<CopyPassResult, CopyError> {
@@ -469,6 +473,7 @@ pub(super) fn run_data_dir_copy_pass(
         skip_top_level_dirs: &["cache"],
         skip_top_level_files: &[MANIFEST_FILE_NAME, BACKUP_META_FILE_NAME],
         audit_files: AuditFiles::AfterAnchor,
+        defines_snapshot,
         exclude_dirs,
         cancel,
         options,
@@ -504,6 +509,8 @@ pub(super) fn run_data_dir_copy_pass(
             dest_root,
             &PassRules {
                 audit_files: AuditFiles::Only,
+                // The next round captures an unsettled log again.
+                defines_snapshot: false,
                 ..rules
             },
         )?;
@@ -520,7 +527,8 @@ pub(super) fn run_data_dir_copy_pass(
             .collect();
         result.changed_files += audit.changed_files;
         result.missing_files += audit.missing_files;
-        if audit_capture_is_stable(source_root, &audit, cancel)? {
+        let settled = audit.unsettled_files == 0 || !defines_snapshot;
+        if settled && audit_capture_is_stable(source_root, &audit, cancel)? {
             let current_active_present =
                 audit.files.iter().any(|file| file.rel_path == "audit.log");
             let saw_new_archive = previous_stable_archives.as_ref().is_some_and(|previous| {
@@ -618,6 +626,9 @@ struct PassRules<'a> {
     preauth: &'a BTreeMap<String, (String, u64)>,
     /// Which audit chain files this pass captures (see [`AuditFiles`]).
     audit_files: AuditFiles,
+    /// Whether this pass defines the snapshot. A live pass runs under writers
+    /// and is repeated later, so a file that keeps changing is no failure there.
+    defines_snapshot: bool,
 }
 
 /// Same pass, GATED and INCREMENTAL (seal re-copy): `gate` bounds the
@@ -649,6 +660,7 @@ pub(crate) fn run_copy_pass_gated(
             skip_top_level_dirs: &[],
             skip_top_level_files: &[],
             audit_files: AuditFiles::InOrder,
+            defines_snapshot: true,
             exclude_dirs: &[],
             cancel,
             options,
@@ -862,6 +874,7 @@ fn run_copy_pass_inner(
     // no copy race on that branch, and step-F self-verification still
     // re-hashes the actual destination.
     let mut files = Vec::with_capacity(copied.len());
+    let mut unsettled_files = 0u64;
     for (rel_slash, source_path, dest_path, copy_hash, copy_size, preverified) in copied {
         if let Some(gate) = gate {
             gate.check(cancel)?;
@@ -895,19 +908,17 @@ fn run_copy_pass_inner(
                     options,
                     gate,
                     rules.audit_files == AuditFiles::Only,
-                    (pass_hash, pass_size),
+                    rules.defines_snapshot,
                 )?;
-                let Some(settled) = recopied else {
-                    // The source vanished between its copy and this
-                    // corrective copy: in the audit chain phase that
-                    // rotation renamed the active log into a NEW archive,
-                    // which the pass's stability check re-lists and the
-                    // next round captures, so the file is MISSING from
-                    // this round, not a failure.
+                let Some((hash, size, settled)) = recopied else {
+                    // The audit log vanished before its corrective copy: a
+                    // rotation renamed it into a NEW archive, which the next
+                    // round captures. MISSING from this round, not a failure.
                     missing_files += 1;
                     continue;
                 };
-                settled
+                unsettled_files += u64::from(!settled);
+                (hash, size)
             }
         };
         #[cfg(test)]
@@ -922,14 +933,15 @@ fn run_copy_pass_inner(
         files,
         changed_files,
         missing_files,
+        unsettled_files,
     })
 }
 
 /// Bounded corrective re-copy of one file whose snapshot hash differed from
 /// the hash of its copy: copy it again and hash the source again, at most
-/// twice, accepting the copy once the two agree. Returns the LAST pair —
-/// exactly what the inline loop returned before, so a persistent mismatch
-/// still surfaces at the run's self-verification, never here.
+/// twice, accepting the copy once the two agree. Persistent disagreement in
+/// the pass that defines the snapshot is a typed refusal naming the file;
+/// elsewhere the last source digest is returned as not settled (`false`).
 ///
 /// `tolerate_vanished` is set ONLY for the audit chain phase
 /// (`AuditFiles::Only`): there a source that vanished before the corrective
@@ -944,10 +956,9 @@ fn recopy_until_stable(
     options: &CopyOptions,
     gate: Option<&SealGate>,
     tolerate_vanished: bool,
-    mismatched: (String, u64),
-) -> Result<Option<(String, u64)>, CopyError> {
-    let mut hash = mismatched.0;
-    let mut size = mismatched.1;
+    defines_snapshot: bool,
+) -> Result<Option<(String, u64, bool)>, CopyError> {
+    let mut last = None;
     for _ in 0..2 {
         let recopy = match copy_with_retry(source_path, dest_path, cancel, options, gate) {
             Ok(copy) => copy,
@@ -975,11 +986,15 @@ fn recopy_until_stable(
             Err(error) => return Err(error),
         };
         let matches_copy = rehash.0 == recopy.0 && rehash.1 == recopy.1;
-        hash = rehash.0;
-        size = rehash.1;
         if matches_copy {
-            break;
+            return Ok(Some((rehash.0, rehash.1, true)));
         }
+        last = Some((rehash.0, rehash.1, false));
     }
-    Ok(Some((hash, size)))
+    if defines_snapshot {
+        return Err(CopyError::SourceChanged {
+            path: source_path.to_path_buf(),
+        });
+    }
+    Ok(last)
 }

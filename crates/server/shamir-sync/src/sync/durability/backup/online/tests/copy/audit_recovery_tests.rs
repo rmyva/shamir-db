@@ -534,7 +534,7 @@ fn audit_phase_refuses_a_stale_destination_active_log_instead_of_deleting_it() {
     write_file(&source.join(archive), b"archived\n");
     write_file(&to.join(AUDIT_LOG_FILE), b"stale-active\n");
     let cancel = CancelFlag::default();
-    let error = run_data_dir_copy_pass(source, to, &[], &cancel, &CopyOptions::default())
+    let error = run_data_dir_copy_pass(source, to, &[], true, &cancel, &CopyOptions::default())
         .expect_err("a stale destination audit file must refuse the pass");
     assert!(
         matches!(error, CopyError::AuditArchiveLost),

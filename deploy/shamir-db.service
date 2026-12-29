@@ -8,6 +8,9 @@ Wants=network-online.target
 Type=notify
 # Recovery of a large data directory may take longer than the default 90 s.
 TimeoutStartSec=infinity
+# The 30 s drain is followed by further bounded waits (an online export alone
+# up to 60 s); the default 90 s could kill a server that is still flushing.
+TimeoutStopSec=180s
 User=shamir
 Group=shamir
 ExecStart=/usr/local/bin/shamir-server --config /etc/shamir/server.ktav --bootstrap-token-path /run/shamir/bootstrap_token.txt

@@ -85,7 +85,7 @@ const migrations = new ApplicationMigrationClient(
 
 const st = await migrations.status('my_app');   // pure read — no journal or DDL writes
 const plan = await migrations.plan('my_app');   // server plan for the next ordinal — never writes
-await migrations.applyNext('my_app');           // exactly ONE next ordinal
+await migrations.applyNext('my_app');           // one apply: next body or pending head retry
 ```
 
 * `status` compares the journal with the local set: the **whole applied
@@ -104,14 +104,16 @@ await migrations.applyNext('my_app');           // exactly ONE next ordinal
   identical-body resume described below. `status` and `plan` perform **no**
   migration journal or DDL changes.
 * `applyNext` runs **one** `status` read first and refuses **before the
-  APPLY send** on drift, a gap, a changed checksum of an applied body, an
-  unresolved journal **whose id and ordinal do not match the next apply**
-  (a matching unresolved id+ordinal is not refused: it sends the explicit
-  same-body resume described below), or nothing left to apply. Otherwise it
-  sends exactly one ordinal, with the expected predecessor and fence
-  generation taken from that status. The `applied` list and the top-level
-  `fence_generation` are additive R1c step 3a fields, and their absence is
-  judged per case, never guessed around:
+  APPLY send** on drift, a gap, a changed checksum of an applied body,
+  contradictory applied-flight fields, or an unresolved flight that is not
+  the matching next body. An `applied` flight matching the nonempty reported
+  head is retried once with its reported generation and actual predecessor
+  (the previous applied entry, or the empty predecessor for ordinal 1), so
+  the server can finish durable fence release. The ordinary matching-body
+  resume remains available for other resumable event statuses. If no retry
+  or resume applies, nothing left to apply is refused. The `applied` list
+  and top-level `fence_generation` are additive R1c step 3a fields, and
+  their absence is judged per case, never guessed around:
 
   * `applied` is **omitted on a journal with no applied entries — that is
     normal**; it is required only once a nonempty applied prefix is
@@ -186,7 +188,7 @@ try {
     // the server (via status) what the journal holds rather than assuming
     // the ordinal is untouched. An in_doubt/failed event surfaces as
     // schema_migration_in_doubt with the server's evidence as e.reason /
-    // e.operationIndex; other unresolved kinds surface as
+    // e.operationIndex; running events surface as
     // schema_migration_in_progress.
   } else {
     throw e; // unrelated failures are re-thrown, never swallowed
@@ -203,11 +205,17 @@ resolving `{ kind: 'applied' | 'ready_to_apply' | 'evidence_unavailable' |
 reconcile out of band, do not resend. If the journal has an unresolved
 `in_doubt` or `failed` event matching the attempt, `resolveUnknownApply`
 throws a `MigrationError` with code `schema_migration_in_doubt` carrying
-`reason` and `operationIndex`; an unresolved event of any other kind
+`reason` and `operationIndex` when available; a running event
 surfaces as `schema_migration_in_progress` — that migration is still
 running and holds the fence. If instead the journal holds an unresolved
 flight for a **different** migration (no id/ordinal match) and there is
 no server error, the existing `unmatched_unresolved` verdict stands.
+
+For a pending fence release, `plan` and `resolveUnknownApply` (when the
+attempt matches the applied head) throw `schema_migration_in_doubt` after
+one status read. The error's `reason` directs you to `applyNext`. Neither
+method sends an apply. Only a later `applyNext` call that observes release
+can advance to the successor.
 
 The server-side resume of an in-doubt apply accepts the **identical stored
 body**, reachable through `applyNext` again on the SAME set. This holds

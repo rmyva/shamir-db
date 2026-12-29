@@ -1,4 +1,12 @@
-use crate::format_stamp::migration::{resume_plan, JournalRecord, ResumePlan};
+use std::fs;
+
+use crate::format_stamp::check::{check_data_dir, StampMode};
+use crate::format_stamp::io::IgnoreSet;
+use crate::format_stamp::migration::{resume_plan, JournalRecord, ResumePlan, JOURNAL_FILE_NAME};
+use crate::format_stamp::tests::support::dir_snapshot::DirSnapshot;
+use crate::format_stamp::tests::support::stamp_fixture::{
+    policy, temp_dir, write_same_version_stamp_with_epoch,
+};
 
 fn modules() -> Vec<String> {
     vec!["e0001_0002".to_owned()]
@@ -174,6 +182,34 @@ fn resume_rejects_different_second_module_list() {
             &[
                 chain_started(expected.clone(), 1, 2, "0.1.0"),
                 chain_started(vec!["foreign".to_owned()], 1, 2, "0.1.0"),
+            ],
+            &expected,
+            1,
+            2,
+            "0.1.0"
+        ),
+        ResumePlan::Mismatch
+    );
+}
+
+#[test]
+fn resume_rejects_missing_or_contradictory_chain_header() {
+    let expected = modules();
+    assert_eq!(
+        resume_plan(
+            &[step_started("e0001_0002", 1, 2)],
+            &expected,
+            1,
+            2,
+            "0.1.0"
+        ),
+        ResumePlan::Mismatch
+    );
+    assert_eq!(
+        resume_plan(
+            &[
+                chain_started(expected.clone(), 1, 2, "0.1.0"),
+                chain_started(expected.clone(), 1, 3, "0.1.0"),
             ],
             &expected,
             1,
@@ -372,6 +408,42 @@ fn resume_torn_suffix_uses_parsed_prefix_cursor() {
             next_module_index: 0
         }
     );
+}
+
+#[test]
+fn writer_refuses_invalid_journals_without_changing_data_dir() {
+    let cases = [
+        vec![step_started("e0001_0002", 1, 2)],
+        vec![
+            chain_started(modules(), 1, 2, "0.1.0"),
+            chain_started(modules(), 1, 3, "0.1.0"),
+        ],
+        vec![
+            chain_started(modules(), 1, 2, "0.1.0"),
+            step_started("foreign", 1, 2),
+        ],
+    ];
+
+    for records in cases {
+        let temp = temp_dir();
+        let dir = temp.path();
+        write_same_version_stamp_with_epoch(dir, 2);
+        let mut journal = Vec::new();
+        for record in records {
+            journal.extend(serde_json::to_vec(&record).expect("serialize journal record"));
+            journal.push(b'\n');
+        }
+        fs::write(dir.join(JOURNAL_FILE_NAME), journal).expect("write invalid journal");
+        let before = DirSnapshot::take(dir);
+
+        let result = check_data_dir(dir, StampMode::Writer, &IgnoreSet::none(), &policy(2, 1));
+
+        assert!(matches!(
+            result,
+            Err(crate::format_stamp::model::StampError::Corrupt { .. })
+        ));
+        before.assert_unchanged(dir);
+    }
 }
 
 #[test]

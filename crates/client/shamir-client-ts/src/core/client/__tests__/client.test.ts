@@ -190,7 +190,7 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
 
     await client.execute('mydb', { id: 1, queries: {} });
 
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'execute request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'execute request frame');
     const req = decodeLastRequest(session);
     expect(req['op']).toBe('execute');
     expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
@@ -212,7 +212,7 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
 
     await client.txBegin('mydb', 'main');
 
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'tx_begin request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'tx_begin request frame');
     const req = decodeLastRequest(session);
     expect(req['op']).toBe('tx_begin');
     expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
@@ -223,7 +223,7 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
     const session = await resumeV2Client();
     const { client, socket } = session;
     const pending = client.txCommit('mydb', 7);
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'tx_commit request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'tx_commit request frame');
     expect(decodeLastRequest(session)['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
     pushDbResponse(socket, 1, {
       kind: 'tx_committed',
@@ -236,7 +236,7 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
     const session = await resumeV2Client();
     const { client, socket } = session;
     const pending = client.txCommit('mydb', 7);
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'tx_commit request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'tx_commit request frame');
     const transaction = {
       tx_id: 7,
       status: 'committed',
@@ -280,7 +280,7 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
 
     await client.txExecute('mydb', 99, { id: 1, queries: {} });
 
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'tx_execute request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'tx_execute request frame');
     const req = decodeLastRequest(session);
     expect(req['op']).toBe('tx_execute');
     expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
@@ -300,7 +300,7 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
       response: { id: 1, results: {}, execution_plan: [], execution_time_us: 0 },
     });
     await client.probeCursorOp({ op: 'create_cursor', db: 'mydb', query: { from: 'users' }, page_size: 25 });
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'create_cursor request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'create_cursor request frame');
     const req = decodeLastRequest(session);
     expect(req['op']).toBe('create_cursor');
     expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
@@ -523,8 +523,7 @@ describe('ShamirClient numeric subscription demux (unit, fake WS socket)', () =>
     const received: Array<Record<string, unknown>> = [];
     client.subscriptions.register(1, (ev) => received.push(ev as unknown as Record<string, unknown>));
     socket.pushFrame(numericPushEnvelopeFromPayload(hexToBytes(NUMERIC_EVENT_HEX)));
-    await new Promise((r) => setTimeout(r, 10));
-
+    await waitFor(() => received.length === 1, 30_000, 'subscription push');
     expect(received).toHaveLength(1);
     expect(received[0]).toEqual({
       kind: 'event',
@@ -555,7 +554,6 @@ describe('ShamirClient numeric subscription demux (unit, fake WS socket)', () =>
       { kind: 'pong' },
       { kind: 'shape_stats_reset' },
     ]);
-    await new Promise((r) => setTimeout(r, 10));
     // The two pushes for sub 7 arrived in wire order, interleaved with
     // the rid replies without losing either.
     expect(events).toEqual([2, 100]);
@@ -563,13 +561,15 @@ describe('ShamirClient numeric subscription demux (unit, fake WS socket)', () =>
   });
 
   it('accepts the routing-width oracle with exact bigint ids', async () => {
-    const { client, socket } = await openSession();
+    const { client, socket } = await openSession({ requestTimeoutMs: 0 });
 
     const received: Array<{ seq: unknown }> = [];
     client.subscriptions.register(9007199254740993n, (ev) => received.push({ seq: ev.seq }));
     socket.pushFrame(numericPushEnvelopeFromPayload(hexToBytes(NUMERIC_ROUTING_WIDTH_HEX)));
     socket.pushFrame(numericPushEnvelopeFromPayload(hexToBytes(NUMERIC_READY_WIDE_HEX)));
-    await new Promise((r) => setTimeout(r, 10));
+    const barrier = client.ping();
+    socket.pushFrame(numericResponseEnvelope(1, encodeDbResponse({ kind: 'pong' })));
+    await expect(barrier).resolves.toEqual({ kind: 'pong' });
 
     expect(received).toHaveLength(1);
     expect(received[0].seq).toBe(0xffff_ffff_ffff_ffffn);
@@ -577,10 +577,11 @@ describe('ShamirClient numeric subscription demux (unit, fake WS socket)', () =>
   });
 
   it('a numeric-looking frame that refuses the strict grammar terminates the client', async () => {
-    const { client, socket } = await openSession();
+    const { client, socket } = await openSession({ requestTimeoutMs: 0 });
 
+    const pending = client.ping();
     socket.pushFrame(numericPushEnvelopeFromPayload(hexToBytes(NUMERIC_UNKNOWN_KIND_HEX)));
-    await new Promise((r) => setTimeout(r, 10));
+    await expect(pending).rejects.toMatchObject({ name: 'ShamirDbError' });
     // Terminal: every FUTURE request rejects with the same typed error.
     await expect(client.ping()).rejects.toMatchObject({ name: 'ShamirDbError' });
     await client.close().catch(() => undefined);
@@ -595,7 +596,6 @@ describe('ShamirClient numeric subscription demux (unit, fake WS socket)', () =>
     socket.pushFrame(numericPushEnvelope('event', 7, 5, { data: hexToBytes('010203') }));
     socket.pushFrame(numericResponseEnvelope(1, encodeDbResponse({ kind: 'pong' })));
     await expect(pending).resolves.toEqual({ kind: 'pong' });
-    await new Promise((r) => setTimeout(r, 10));
     expect(events).toEqual([5]);
     await client.close();
   });
@@ -624,7 +624,7 @@ describe('ShamirClient subscriptions end with the connection', () => {
     const handle = new SubscriptionHandle(7, client.subscriptions);
     socket.pushFrame(numericPushEnvelope('event', 7, 1, { data: hexToBytes('01') }));
     const pending = client.ping().then(() => null, (e: unknown) => e);
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'ping frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'ping frame');
     await socket.close();
     expect(await pending).toBeInstanceOf(ConnectionLostError);
     // The queued event first, then the loss, then the end.
@@ -911,7 +911,7 @@ describe('ShamirClient identity and password change', () => {
       'donkey stapler paperclip',
       'keep_active',
     );
-    await waitFor(() => socket.bodySent.length >= 3, 2000, 'challenge request frame');
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'challenge request frame');
     pushDbResponse(socket, 1, {
       kind: 'change_password_challenge',
       server_nonce_cp: new Uint8Array(32).fill(2),
@@ -921,7 +921,7 @@ describe('ShamirClient identity and password change', () => {
       kdf_parallelism: 1,
       kdf_argon2_version: 19,
     });
-    await waitFor(() => socket.bodySent.length >= 4, 2000, 'verify request frame');
+    await waitFor(() => socket.bodySent.length >= 4, 30_000, 'verify request frame');
     pushDbResponse(socket, 2, { kind: 'change_password_ok' });
     await changed;
     await expect(client.ping()).rejects.toThrow(PasswordChangedError);

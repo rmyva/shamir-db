@@ -524,7 +524,7 @@ fn observer_publications_are_ordered_by_the_store_mutex() {
 
     // Wait until A has published occupancy 1 and is parked inside the
     // observer (still holding the store mutex).
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let ready = entered.load(std::sync::atomic::Ordering::SeqCst)
             && *recording.lock().unwrap() == vec![1];
@@ -539,12 +539,18 @@ fn observer_publications_are_ordered_by_the_store_mutex() {
     // the absolute occupancy) runs while the mutex is held, so B cannot
     // publish until A's callback returns.
     let (b_done, b_done_rx) = mpsc::channel();
+    let (b_started, b_started_rx) = mpsc::channel();
     let b_store = Arc::clone(&store);
     let b = std::thread::spawn(move || {
+        let _ = b_started.send(());
         b_store.register_failure(key(2, 1), now);
         let _ = b_done.send(());
     });
 
+    // The pause counts only from B's own start.
+    b_started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("thread B runs");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         *recording.lock().unwrap(),
@@ -562,16 +568,13 @@ fn observer_publications_are_ordered_by_the_store_mutex() {
     *lock.lock().unwrap() = true;
     cvar.notify_all();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if *recording.lock().unwrap() == vec![1, 2] || Instant::now() > deadline {
-            assert_eq!(*recording.lock().unwrap(), vec![1, 2]);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(a_done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-    assert!(b_done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    a_done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("thread A must complete after the observer gate opens");
+    b_done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("thread B must complete after the observer gate opens");
+    assert_eq!(*recording.lock().unwrap(), vec![1, 2]);
     a.join().expect("thread A");
     b.join().expect("thread B");
 

@@ -198,9 +198,6 @@ async fn endpoints_return_expected_codes_and_content() {
     let (handle, port, _temp) = launch_on_free_port(&guard, "127.0.0.1", false).await;
     let obs_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
-    // Give the HTTP server a moment to actually start serving.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
     // /healthz — always 200.
     let (status, body) = guarded_get(&guard, "healthz", obs_addr, "/healthz").await;
     assert_eq!(status, 200, "healthz status");

@@ -190,6 +190,7 @@ async fn restore_cli_rolls_back_data_and_invalidates_tickets() {
         restore_report.users_invalidated, 1,
         "the single admin account's tickets must be invalidated"
     );
+    assert_eq!(restore_report.users_quarantined, 1);
     let pre_restore_backup = restore_report
         .pre_restore_backup
         .clone()

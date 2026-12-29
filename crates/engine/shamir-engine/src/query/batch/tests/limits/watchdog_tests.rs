@@ -419,7 +419,7 @@ async fn watchdog_warns_while_slow_op_still_running() {
 
 /// False-positive test: verify the watchdog does NOT fire for fast ops.
 ///
-/// This test runs a normal fast operation (well under the 1s threshold)
+/// This test runs a normal fast operation (well under the test-scoped threshold)
 /// through the real `execute_batch` path and asserts NO watchdog warning.
 #[tokio::test]
 async fn watchdog_no_false_positive_for_fast_ops() {
@@ -467,8 +467,13 @@ async fn watchdog_no_false_positive_for_fast_ops() {
         .with_interner_epochs(Default::default())
         .with_scopes(vec![wire_scope.clone()]);
 
-    // Execute the batch.
-    let result = execute_batch(&req, &resolver, None, Some(&invoker), Actor::System, "test").await;
+    // Fast batch still uses the 60s test threshold, captured by OS-thread registration.
+    let result = crate::query::batch::op_watchdog::TEST_WATCHDOG_THRESHOLD
+        .scope(
+            Duration::from_secs(60),
+            execute_batch(&req, &resolver, None, Some(&invoker), Actor::System, "test"),
+        )
+        .await;
 
     assert!(result.is_ok(), "Fast batch should succeed: {:?}", result);
 
@@ -540,7 +545,7 @@ async fn watchdog_warns_exactly_once_per_stuck_op() {
         .with_interner_epochs(Default::default())
         .with_scopes(vec![wire_scope.clone()]);
 
-    // Execute the batch.
+    // This positive warning test deliberately uses the unchanged production 1s threshold.
     let result = execute_batch(&req, &resolver, None, Some(&invoker), Actor::System, "test").await;
 
     assert!(result.is_ok(), "Slow batch should succeed: {:?}", result);
@@ -673,9 +678,13 @@ async fn watchdog_no_warnings_for_normal_ops() {
         b.scopes([wire_scope.clone()]);
         b.build()
     };
-    execute_batch(&seed_req, &resolver, None, None, Actor::System, "test")
-        .await
-        .unwrap();
+    let seed_result = crate::query::batch::op_watchdog::TEST_WATCHDOG_THRESHOLD
+        .scope(
+            Duration::from_secs(60),
+            execute_batch(&seed_req, &resolver, None, None, Actor::System, "test"),
+        )
+        .await;
+    seed_result.unwrap();
 
     // Read back.
     let mut b = Batch::new();
@@ -687,7 +696,12 @@ async fn watchdog_no_warnings_for_normal_ops() {
         b.build()
     };
 
-    let result = execute_batch(&req, &resolver, None, None, Actor::System, "test")
+    // The task-local threshold is captured in each registration before dispatch.
+    let result = crate::query::batch::op_watchdog::TEST_WATCHDOG_THRESHOLD
+        .scope(
+            Duration::from_secs(60),
+            execute_batch(&req, &resolver, None, None, Actor::System, "test"),
+        )
         .await
         .unwrap();
 

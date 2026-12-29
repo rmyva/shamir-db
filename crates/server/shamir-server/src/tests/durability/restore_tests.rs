@@ -22,7 +22,7 @@ use shamir_sync::format_stamp::{decode, FormatStamp, STAMP_FILE_NAME};
 use shamir_test_diag::FlakeGuard;
 
 use crate::backup::backup;
-use crate::restore::{restore, RestoreError};
+use crate::restore::{audit_details, restore, RestoreError, RestoreReport};
 use crate::server_meta::ServerMetaStore;
 use crate::sync::durability::backup::restore::restore_with_probe;
 
@@ -828,7 +828,10 @@ fn stamp_test_snapshot_raw(root: &Path, bytes: &[u8]) -> std::path::PathBuf {
 #[test]
 fn restore_newer_snapshot_refused_before_touching_data_dir() {
     let root = TempDir::new().unwrap();
-    let snapshot = stamp_test_snapshot(root.path(), Some(u64::MAX));
+    let newer_epoch = shamir_sync::format_stamp::EpochPolicy::compiled()
+        .current
+        .saturating_add(1);
+    let snapshot = stamp_test_snapshot(root.path(), Some(newer_epoch));
     let data_dir = root.path().join("data_dir");
     fs::create_dir_all(&data_dir).unwrap();
     fs::write(data_dir.join("live.txt"), b"live").unwrap();
@@ -836,8 +839,14 @@ fn restore_newer_snapshot_refused_before_touching_data_dir() {
 
     let err = restore_with_probe(&snapshot, &data_dir, true, |_| Ok(())).unwrap_err();
     assert!(
-        matches!(err, RestoreError::FormatStamp(_)),
-        "expected a format-stamp refusal, got {err:?}"
+        matches!(
+            err,
+            RestoreError::FormatStamp(shamir_sync::format_stamp::StampError::NewerEpoch {
+                found,
+                ..
+            }) if found == newer_epoch
+        ),
+        "expected newer epoch {newer_epoch} refusal, got {err:?}"
     );
     assert_eq!(before, stamp_test_listing(&data_dir), "data_dir unchanged");
     let leftover = fs::read_dir(root.path())
@@ -858,8 +867,11 @@ fn restore_corrupt_snapshot_refused_before_touching_data_dir() {
 
     let err = restore_with_probe(&snapshot, &data_dir, true, |_| Ok(())).unwrap_err();
     assert!(
-        matches!(err, RestoreError::FormatStamp(_)),
-        "expected a format-stamp refusal, got {err:?}"
+        matches!(
+            err,
+            RestoreError::FormatStamp(shamir_sync::format_stamp::StampError::Corrupt { .. })
+        ),
+        "expected corrupt format-stamp refusal, got {err:?}"
     );
     assert_eq!(before, stamp_test_listing(&data_dir), "data_dir unchanged");
 }
@@ -868,6 +880,9 @@ fn restore_corrupt_snapshot_refused_before_touching_data_dir() {
 fn restore_older_snapshot_allowed_stamp_preserved() {
     let root = TempDir::new().unwrap();
     let snapshot = stamp_test_snapshot(root.path(), Some(1));
+    let policy = shamir_sync::format_stamp::EpochPolicy::new(2, 1);
+    shamir_sync::format_stamp::restore_snapshot_gate(&snapshot, &policy)
+        .expect("epoch 1 snapshot is older than policy current epoch 2");
     let data_dir = root.path().join("data_dir");
     fs::create_dir_all(&data_dir).unwrap();
     fs::write(data_dir.join("live.txt"), b"live").unwrap();
@@ -895,4 +910,22 @@ fn restore_pre_stamp_snapshot_leaves_dir_stampless() {
             .exists(),
         "no stamp written by restore"
     );
+}
+
+/// The entry counts the accounts put into quarantine, which can be more than
+/// the accounts whose sessions the restore ended.
+#[test]
+fn restore_audit_details_count_the_quarantined_accounts() {
+    let report = RestoreReport {
+        files_restored: 7,
+        bytes_restored: 70,
+        users_invalidated: 1,
+        users_quarantined: 2,
+        pre_restore_backup: None,
+        excluded_repositories: Vec::new(),
+    };
+    let details = audit_details(Path::new("snapshots/20260101_000000"), &report);
+    assert_eq!(details.snapshot, "20260101_000000");
+    assert_eq!(details.files_restored, 7);
+    assert_eq!(details.users_quarantined, 2);
 }

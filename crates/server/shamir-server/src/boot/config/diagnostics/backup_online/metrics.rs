@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 
 use shamir_db::engine::repo::RepoInstance;
 use shamir_server_security::observability::{install_backup_metrics_source, BackupMetricsSnapshot};
@@ -120,7 +120,8 @@ struct BackupMetricsState {
     last_success: ArcSwapOption<SuccessfulBackup>,
     scheduled_runs: [AtomicU64; 5],
     scheduled_failure_streak: AtomicU64,
-    schedule_started_timestamp_seconds: AtomicU64,
+    /// Start stamps of the schedulers that run in this process, oldest first.
+    live_schedules: ArcSwap<Vec<Arc<u64>>>,
     /// THE exported last-success stamp (epoch seconds, `0` = none), with
     /// clamp-once semantics: boot seeds it with the newest of the durable
     /// `backup_armed_at_unix_secs_v1` and `backup_last_success_unix_secs_v1`
@@ -154,7 +155,7 @@ impl BackupMetricsState {
             last_success: ArcSwapOption::empty(),
             scheduled_runs: std::array::from_fn(|_| AtomicU64::new(0)),
             scheduled_failure_streak: AtomicU64::new(0),
-            schedule_started_timestamp_seconds: AtomicU64::new(0),
+            live_schedules: ArcSwap::from_pointee(Vec::new()),
             export_last_success_seconds: AtomicU64::new(0),
             retention_deleted: AtomicU64::new(0),
             retention_failed: AtomicU64::new(0),
@@ -227,8 +228,10 @@ pub fn backup_metrics_snapshot() -> BackupMetricsSnapshot {
         .min(now);
     let scheduled_failure_streak = state.scheduled_failure_streak.load(Ordering::Acquire);
     let schedule_started_timestamp_seconds = state
-        .schedule_started_timestamp_seconds
-        .load(Ordering::Relaxed);
+        .live_schedules
+        .load()
+        .last()
+        .map_or(0, |started| **started);
     let (capture_window, seal_window) = RepoInstance::online_backup_writer_block_seconds();
     BackupMetricsSnapshot {
         started_total: state.started.load(Ordering::Relaxed),
@@ -493,9 +496,7 @@ fn disarm_schedule_clock(store: &ServerMetaStore) -> u64 {
     if store.remove_backup_armed_at_unix_secs().is_err() {
         warn_armed_at_not_persisted();
     }
-    STATE
-        .schedule_started_timestamp_seconds
-        .store(0, Ordering::Relaxed);
+    STATE.live_schedules.store(Arc::new(Vec::new()));
     0
 }
 
@@ -647,15 +648,39 @@ pub(super) fn note_success(bytes: u64, duration: Duration) {
     persist_last_success(timestamp_seconds);
 }
 
-pub(super) fn enable_schedule() {
-    // Reserve zero for disabled, even if the system clock is at or before the epoch.
+pub(super) fn enable_schedule() -> Arc<u64> {
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(1, |elapsed| elapsed.as_secs().max(1));
-    STATE
-        .schedule_started_timestamp_seconds
-        .store(started, Ordering::Relaxed);
+    let generation = Arc::new(started);
+    STATE.live_schedules.rcu(|live| {
+        let mut live = Vec::clone(live);
+        live.push(Arc::clone(&generation));
+        live
+    });
     install_snapshot_source();
+    generation
+}
+
+/// Remove one scheduler; the others that still run keep the gauge.
+pub(super) fn clear_schedule_if(
+    live: &ArcSwap<Vec<Arc<u64>>>,
+    expected: &Arc<u64>,
+    after_observation: impl FnOnce(),
+) {
+    let mut after_observation = Some(after_observation);
+    live.rcu(|current| {
+        let mut remaining = Vec::clone(current);
+        remaining.retain(|installed| !Arc::ptr_eq(installed, expected));
+        if let Some(inject) = after_observation.take() {
+            inject();
+        }
+        remaining
+    });
+}
+
+pub(super) fn disable_schedule_if(generation: &Arc<u64>) {
+    clear_schedule_if(&STATE.live_schedules, generation, || {});
 }
 
 pub(super) fn note_scheduled(result: ScheduledResult) {

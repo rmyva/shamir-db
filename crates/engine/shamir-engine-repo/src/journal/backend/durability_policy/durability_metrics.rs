@@ -157,7 +157,7 @@ impl DurabilityMetrics {
         });
         DurabilityMetricsSnapshot {
             gauges: [
-                u64::from(policy.wal_commit() == WalCommitTier::Synced),
+                u64::from(policy.effective_wal_commit() == WalCommitTier::Synced),
                 u64::from(policy.replication_serve() == ReplicationServe::CompletedReseed),
                 u64::from(group.is_some_and(WalGroupCommit::is_mem_sink)),
                 span,

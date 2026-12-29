@@ -30,6 +30,31 @@ use crate::server::config::{ListenerPolicy, ServerSecrets};
 use crate::server::rotation::RotationInProgressPayload;
 use crate::server::user_record::UserRecord;
 
+/// Declares every terminal label once: the constants the handshake emits and
+/// the list the exporter registers cannot differ.
+macro_rules! auth_attempt_results {
+    ($($name:ident = $label:literal;)*) => {
+        $(
+            #[doc = concat!("`auth_attempts_total` result `", $label, "`.")]
+            pub const $name: &str = $label;
+        )*
+        /// Every `result` label of `auth_attempts_total`.
+        pub const AUTH_ATTEMPT_RESULTS: &[&str] = &[$($name),*];
+    };
+}
+
+auth_attempt_results! {
+    AUTH_ATTEMPT_SUCCESS = "success";
+    AUTH_ATTEMPT_BAD_PROOF = "bad_proof";
+    AUTH_ATTEMPT_LOCKED_OUT = "locked_out";
+    AUTH_ATTEMPT_UNKNOWN_USER = "unknown_user";
+    AUTH_ATTEMPT_RATE_LIMITED = "rate_limited";
+    AUTH_ATTEMPT_UNSUPPORTED_VERSION = "unsupported_version";
+    AUTH_ATTEMPT_POLICY = "policy";
+    AUTH_ATTEMPT_IO_OR_DECODE = "io_or_decode";
+    AUTH_ATTEMPT_ADMISSION = "admission";
+}
+
 /// Server's `auth_init` view — what arrived from the wire.
 #[derive(Debug, Clone)]
 pub struct AuthInitView {

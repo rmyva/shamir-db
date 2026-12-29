@@ -430,5 +430,8 @@ fn refusals_that_are_not_about_the_password_say_so() {
 fn a_write_lost_with_its_connection_is_not_retryable() {
     let lost = |outcome| request_error(ClientError::ConnectionClosed(CloseCause::PeerEof, outcome));
     assert!(!lost(LostOutcome::Unknown).retryable());
+    assert_eq!(lost(LostOutcome::Unknown).code(), "outcome_unknown");
+    assert_eq!(lost(LostOutcome::Unknown).exit(), 7);
+    assert_eq!(lost(LostOutcome::NothingApplied).exit(), 2);
     assert!(lost(LostOutcome::NothingApplied).retryable());
 }

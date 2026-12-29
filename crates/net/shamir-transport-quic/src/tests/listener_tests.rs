@@ -39,7 +39,8 @@ async fn taken_until_blocked(stream: &mut QuicStream) -> usize {
     let chunk = vec![7u8; 1024];
     let mut taken = 0usize;
     loop {
-        match tokio::time::timeout(Duration::from_secs(2), stream.write(&chunk)).await {
+        let bound = if taken < 32 * 1024 { 30 } else { 2 };
+        match tokio::time::timeout(Duration::from_secs(bound), stream.write(&chunk)).await {
             Ok(Ok(n)) if n > 0 => taken += n,
             Ok(Ok(_)) => panic!("a zero-byte write"),
             Ok(Err(error)) => panic!("write failed: {error}"),

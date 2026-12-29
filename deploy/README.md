@@ -84,7 +84,7 @@ run `shamir-server --config /etc/shamir/server.ktav recover-superuser --user adm
 docker build -f deploy/Dockerfile -t shamir-db:dev .
 
 docker run -d --name shamir-db \
-  --stop-timeout 60 \
+  --stop-timeout 180 \
   -v shamir-data:/var/lib/shamir-db \
   -v $(pwd)/deploy/server.example.ktav:/etc/shamir/server.ktav:ro \
   -p 7331:7331 \
@@ -99,8 +99,9 @@ docker exec shamir-db cat /var/lib/shamir-db/bootstrap_token.txt
 A `kind: quic` listener listens on UDP: publish it with `-p 7331:7331/udp` (and
 open UDP in the firewall).
 
-The server drains for up to 30 seconds on stop, more than Docker's default 10,
-hence `--stop-timeout 60` (Kubernetes: `terminationGracePeriodSeconds: 60`).
+The server drains for up to 30 seconds on stop and then waits for its workers (an
+online export alone up to 60 seconds), far more than Docker's default 10, hence
+`--stop-timeout 180` (Kubernetes: `terminationGracePeriodSeconds: 180`).
 
 The example config serves metrics and probes on `127.0.0.1:9090`, reachable only
 inside the container (the image's health check works). To scrape or probe from

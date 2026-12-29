@@ -177,7 +177,7 @@ async fn without_barrier_flag_writer_takes_lock_free_path() {
     // The insert must complete immediately — it never consults the lock we hold
     // (fast path), proving the barrier FLAG is the gate, not the lock alone.
     let rid = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         tbl.insert(&record_with_str(name_field, "Carol")),
     )
     .await

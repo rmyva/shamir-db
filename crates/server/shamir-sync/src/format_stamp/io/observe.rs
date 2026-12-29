@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::format_stamp::io::{inspect, StampState};
+use crate::format_stamp::migration::target_epoch;
 use crate::format_stamp::model::{EpochPolicy, StampError};
 
 /// What `backup` observed about the source stamp before copying (3.5).
@@ -39,12 +40,37 @@ pub fn observe_stamp_for_backup(dir: &Path) -> BackupStampObservation {
     }
 }
 
+fn refuse_if_interrupted_newer_migration(
+    snapshot: &Path,
+    policy: &EpochPolicy,
+) -> Result<(), StampError> {
+    let target = target_epoch(snapshot).map_err(|_| corrupt_snapshot_journal(snapshot))?;
+    if let Some(found) = target.filter(|target| *target > policy.current) {
+        return Err(StampError::NewerEpoch {
+            dir: snapshot.to_path_buf(),
+            found,
+            supported: policy.current,
+        });
+    }
+    Ok(())
+}
+
+fn corrupt_snapshot_journal(snapshot: &Path) -> StampError {
+    StampError::Corrupt {
+        dir: snapshot.to_path_buf(),
+        kind: crate::format_stamp::model::CorruptKind::BadJournal,
+    }
+}
+
 /// `restore`'s snapshot-stamp gate (3.5): newer, corrupt or newer-layout
 /// refuses; absent or older is allowed (rollback must work). Never writes:
 /// the stamp inside the copy is the source's.
 pub fn restore_snapshot_gate(snapshot: &Path, policy: &EpochPolicy) -> Result<(), StampError> {
     match inspect(snapshot) {
-        StampState::Absent { .. } => Ok(()),
+        StampState::Absent { .. } => {
+            refuse_if_interrupted_newer_migration(snapshot, policy)?;
+            Ok(())
+        }
         StampState::Valid(stamp) => {
             let found = stamp.format_epoch();
             if found > policy.current {
@@ -54,6 +80,7 @@ pub fn restore_snapshot_gate(snapshot: &Path, policy: &EpochPolicy) -> Result<()
                     supported: policy.current,
                 })
             } else {
+                refuse_if_interrupted_newer_migration(snapshot, policy)?;
                 Ok(())
             }
         }

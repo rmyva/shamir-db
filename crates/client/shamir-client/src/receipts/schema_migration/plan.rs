@@ -23,6 +23,7 @@ use shamir_query_types::batch::BatchOp;
 
 use crate::Client;
 
+use super::apply::{applied_head, RELEASE_PENDING};
 use super::error::MigrationError;
 use super::set::ApplicationMigrationSet;
 use super::status::{admin_record, execute_admin, query_status_raw, PROTOCOL_VERSION};
@@ -50,6 +51,11 @@ impl Client {
     ) -> Result<SchemaMigrationPlanResult, MigrationError> {
         let decoded = query_status_raw(self, db, target).await?;
         let raw: &SchemaMigrationStatusResult = &decoded.raw;
+        if applied_head(raw)?.is_some() {
+            return Err(MigrationError::InDoubt {
+                message: RELEASE_PENDING.to_owned(),
+            });
+        }
         if let Some(code) = raw.error {
             return Err(MigrationError::from_result_code(
                 code,

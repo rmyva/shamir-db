@@ -15,6 +15,8 @@ pub enum CorruptKind {
     BadBody,
     EpochMismatch,
     TornTmp,
+    /// The format-migration journal, not the stamp, is unreadable.
+    BadJournal,
 }
 
 impl std::fmt::Display for CorruptKind {
@@ -27,6 +29,7 @@ impl std::fmt::Display for CorruptKind {
             Self::BadBody => "BadBody",
             Self::EpochMismatch => "EpochMismatch",
             Self::TornTmp => "TornTmp",
+            Self::BadJournal => "BadJournal",
         };
         f.write_str(name)
     }
@@ -41,6 +44,13 @@ impl CorruptKind {
                  no format.stamp); refusing to start. No data was modified. Restore a backup, \
                  or, if you are sure the data is intact, remove format.stamp.tmp \
                  (the directory is then treated as unstamped; see the operations guide).",
+                dir.display()
+            ),
+            Self::BadJournal => format!(
+                "the format-migration journal {}/format_migration.journal is unreadable or \
+                 contradicts itself, so an unfinished migration to a newer format cannot be \
+                 ruled out; refusing to start. No data was modified. Restore a backup, or see \
+                 the operations guide section on the format stamp.",
                 dir.display()
             ),
             other => format!(

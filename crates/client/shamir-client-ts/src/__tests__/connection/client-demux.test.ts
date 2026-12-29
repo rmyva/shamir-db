@@ -36,7 +36,7 @@ function requestFrames(socket: FakePeerSocket) {
 
 /** Wait until at least `n` request frames are on the wire. */
 async function awaitRequests(socket: FakePeerSocket, n: number): Promise<void> {
-  await waitFor(() => requestFrames(socket).length >= n, 2000, `${n} request frame(s)`);
+  await waitFor(() => requestFrames(socket).length >= n, 30_000, `${n} request frame(s)`);
 }
 
 // ─── tests ────────────────────────────────────────────────────────────────────

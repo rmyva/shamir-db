@@ -160,6 +160,7 @@ fn a_source_that_vanishes_in_an_unstable_round_carries_its_missing_count() {
         source,
         to,
         &[],
+        true,
         &CancelFlag::default(),
         &CopyOptions::default(),
     );
@@ -230,6 +231,7 @@ fn stale_active_replacement_without_a_new_archive_exhausts_bounded_retries() {
         source,
         to,
         &[],
+        true,
         &CancelFlag::default(),
         &CopyOptions::default(),
     );
@@ -298,6 +300,7 @@ fn unmatched_archive_precedes_active_leftover_regardless_of_directory_order() {
         source,
         to,
         &[],
+        true,
         &CancelFlag::default(),
         &CopyOptions::default(),
     );
@@ -558,6 +561,7 @@ fn audit_files_that_keep_appearing_fail_the_pass_after_four_rounds() {
         source,
         to,
         &[],
+        true,
         &CancelFlag::default(),
         &CopyOptions::default(),
     );

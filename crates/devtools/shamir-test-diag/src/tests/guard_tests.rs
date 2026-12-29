@@ -72,8 +72,18 @@ fn watchdog_dumps_once_while_guard_is_alive() {
         "watchdog_dumps_once_while_guard_is_alive",
         Duration::from_millis(120),
     );
-    std::thread::sleep(Duration::from_millis(500));
-    let first = captured(&capture);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let first = loop {
+        let output = captured(&capture);
+        if output.contains("watchdog: FIRED") {
+            break output;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watchdog output was not captured within 30 seconds"
+        );
+        std::thread::yield_now();
+    };
     assert_eq!(
         first.matches("watchdog: FIRED").count(),
         1,
@@ -98,12 +108,10 @@ fn watchdog_dumps_once_while_guard_is_alive() {
 #[test]
 fn watchdog_is_silent_once_the_guard_dropped() {
     let capture = install_capture();
-    let guard = FlakeGuard::with_watchdog(
-        "watchdog_is_silent_once_the_guard_dropped",
-        Duration::from_millis(120),
-    );
+    let (guard, delayed_watchdog) =
+        FlakeGuard::delayed_watchdog_for_test("watchdog_is_silent_once_the_guard_dropped");
     drop(guard);
-    std::thread::sleep(Duration::from_millis(500));
+    delayed_watchdog();
     assert!(
         captured(&capture).is_empty(),
         "a dropped guard must not be reported: {}",

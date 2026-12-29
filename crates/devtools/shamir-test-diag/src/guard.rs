@@ -5,7 +5,7 @@ use crate::ring::{render_records, shared_ring};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// Where reports are written. `None` = stderr (the design's default).
@@ -90,6 +90,17 @@ impl FlakeGuard {
         Self::build(name, Some(after))
     }
 
+    /// Test-only synchronous trigger for the production watchdog firing path.
+    /// The closure is the one the detached watchdog thread runs.
+    #[cfg(test)]
+    pub(crate) fn delayed_watchdog_for_test(
+        name: impl Into<String>,
+    ) -> (Self, impl FnOnce() + 'static) {
+        let guard = Self::build(name, None);
+        let shot = watchdog_shot(&guard.shared);
+        (guard, shot)
+    }
+
     fn build(name: impl Into<String>, watchdog_after: Option<Duration>) -> Self {
         let log_capture = install_log_ring();
         let shared = Arc::new(GuardShared {
@@ -102,24 +113,14 @@ impl FlakeGuard {
             watchdog_fired_at_ms: AtomicU64::new(0),
         });
         if let Some(after) = watchdog_after {
-            let weak = Arc::downgrade(&shared);
+            let shot = watchdog_shot(&shared);
             // Detached std thread: the join handle is dropped, the thread
             // holds only the shared diagnostic state, a sleeping detached
             // thread never prevents process exit, and every step below is
             // panic-free.
             std::thread::spawn(move || {
                 std::thread::sleep(after);
-                // Upgrade fails once the test finished and dropped its guard:
-                // a finished test must not be reported.
-                if let Some(shared) = weak.upgrade() {
-                    let at = shared.started.elapsed().as_millis() as u64;
-                    shared.watchdog_fired_at_ms.store(at, Ordering::SeqCst);
-                    // Exactly-once dump, ordered after the timestamp store so
-                    // any report that observes the flag reads the timestamp.
-                    if !shared.watchdog_fired.swap(true, Ordering::SeqCst) {
-                        emit(&shared.render_report(true));
-                    }
-                }
+                shot();
             });
         }
         Self { shared }
@@ -142,6 +143,27 @@ impl FlakeGuard {
             value: value.into(),
         };
         self.shared.notes_slot().push(entry);
+    }
+}
+
+/// The watchdog's single shot. It owns only a `Weak`, so it never keeps the
+/// diagnostic state of a finished test alive.
+fn watchdog_shot(shared: &Arc<GuardShared>) -> impl FnOnce() + Send + 'static {
+    let weak = Arc::downgrade(shared);
+    move || fire_watchdog(weak)
+}
+
+fn fire_watchdog(weak: Weak<GuardShared>) {
+    // Upgrade fails once the test finished and dropped its guard: a finished
+    // test must not be reported.
+    if let Some(shared) = weak.upgrade() {
+        let at = shared.started.elapsed().as_millis() as u64;
+        shared.watchdog_fired_at_ms.store(at, Ordering::SeqCst);
+        // Exactly-once dump, ordered after the timestamp store so any report
+        // that observes the flag reads the timestamp.
+        if !shared.watchdog_fired.swap(true, Ordering::SeqCst) {
+            emit(&shared.render_report(true));
+        }
     }
 }
 

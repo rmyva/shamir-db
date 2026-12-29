@@ -16,6 +16,7 @@ use shamir_types::types::record_id::RecordId;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
+use crate::format_stamp::{write_stamp, FormatStamp, CURRENT_FORMAT_EPOCH};
 use crate::replication::error::ReplError;
 use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::follower_loop::{run_follower_loop, FollowerLoopConfig};
@@ -414,6 +415,58 @@ fn maintenance_owner_is_held_across_publication() {
     drop(rt);
     let owner = crate::maintenance_lock::acquire(&data).unwrap();
     drop(owner);
+}
+
+#[test]
+fn seed_install_refuses_newer_stamp_without_destination_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = dir.path().join("artifact");
+    let data = dir.path().join("data");
+    let rt = runtime();
+    let hash = rt.block_on(artifact(&seed));
+    fs::create_dir_all(&data).expect("create data dir");
+    fs::write(data.join("payload.bin"), b"keep unchanged").expect("seed payload");
+    write_stamp(
+        &data,
+        &FormatStamp::with_epoch(CURRENT_FORMAT_EPOCH + 1, "future-test", 0),
+    )
+    .expect("write newer stamp");
+    let before_entries = fs::read_dir(&data)
+        .expect("list destination before install")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".shamir.lock")
+        .collect::<std::collections::BTreeSet<_>>();
+    let before_payload = fs::read(data.join("payload.bin")).expect("payload bytes before install");
+    let before_stamp = fs::read(data.join(crate::format_stamp::STAMP_FILE_NAME))
+        .expect("stamp bytes before install");
+
+    let error = rt
+        .block_on(install(&data, "app", "main", &seed, &hash))
+        .expect_err("newer data epoch must refuse seed install");
+
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("format epoch {}", CURRENT_FORMAT_EPOCH + 1)),
+        "{error}"
+    );
+    let after_entries = fs::read_dir(&data)
+        .expect("list destination after refusal")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".shamir.lock")
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(after_entries, before_entries, "listing unchanged");
+    assert_eq!(
+        fs::read(data.join("payload.bin")).expect("payload bytes after refusal"),
+        before_payload
+    );
+    assert_eq!(
+        fs::read(data.join(crate::format_stamp::STAMP_FILE_NAME))
+            .expect("stamp bytes after refusal"),
+        before_stamp
+    );
 }
 
 #[test]

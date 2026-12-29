@@ -97,6 +97,13 @@ impl SessionFamilyStore {
         self.for_each_cell(|cell| cell.backdate_activity(by_ns));
     }
 
+    /// Test seam: read one family's last activity timestamp.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn last_activity_ns(&self, identity: &SessionIdentity) -> Option<u64> {
+        self.cell(identity).map(|cell| cell.last_activity_ns())
+    }
+
     /// Whether a family with `identity` exists.
     pub fn has_family(&self, identity: &SessionIdentity) -> bool {
         self.cell(identity).is_some()

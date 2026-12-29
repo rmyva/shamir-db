@@ -4,7 +4,7 @@
  * Fakes only: no network.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
 import type { Socket, Platform, Argon2Params } from '../../../support/platform.js';
 import { WsFramer, decode, encode } from '../../framing.js';
@@ -149,7 +149,7 @@ describe('runHandshake with the tls_exporter binding', () => {
       PASSWORD,
       tlsExporterBinding(0x01, new Uint8Array(32).fill(9)),
     );
-    await new Promise((r) => setTimeout(r, 0));
+    // auth_init is sent synchronously before runHandshake reaches its first await.
     // auth_init is a positional 4-element array; binding_mode is index 2.
     const init = decode(socket.sent[0].subarray(4)) as unknown[];
     expect(init[2]).toBe(0x01);
@@ -230,7 +230,7 @@ describe('runHandshake with the tls_exporter binding', () => {
     const binding = browserWsBinding();
     binding.exporter.fill(0x7f);
     const handshake = runHandshake(platform, framer, USER, PASSWORD, binding);
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(2), { timeout: 30_000 });
     expect(socket.sent.length).toBe(2);
     const sent = decode(socket.sent[1].subarray(4)) as {
       client_proof: Uint8Array;

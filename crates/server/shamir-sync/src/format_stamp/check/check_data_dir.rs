@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::format_stamp::codec::{STAMP_FILE_NAME, STAMP_TMP_NAME};
 use crate::format_stamp::io::{data_present, inspect, write_stamp, IgnoreSet, StampState};
-use crate::format_stamp::migration::JOURNAL_FILE_NAME;
+use crate::format_stamp::migration::{target_epoch, JOURNAL_FILE_NAME};
 use crate::format_stamp::model::{now_unix_ms, CorruptKind, EpochPolicy, FormatStamp, StampError};
 use tracing::{info, warn};
 
@@ -72,6 +72,7 @@ fn absent(
             current: policy.current,
         });
     }
+    refuse_if_journal_targets_newer(dir, policy.current)?;
     match mode {
         StampMode::Writer => {
             write_stamp(
@@ -175,6 +176,7 @@ fn present(
             }),
         },
         std::cmp::Ordering::Equal => {
+            refuse_if_journal_targets_newer(dir, found)?;
             if mode == StampMode::Inspect {
                 return Ok(StampOutcome::Unchanged);
             }
@@ -192,6 +194,25 @@ fn present(
             }
             Ok(StampOutcome::Unchanged)
         }
+    }
+}
+
+fn refuse_if_journal_targets_newer(dir: &Path, writer_epoch: u64) -> Result<(), StampError> {
+    let target = target_epoch(dir).map_err(|_| corrupt_journal(dir))?;
+    if let Some(found) = target.filter(|target| *target > writer_epoch) {
+        return Err(StampError::NewerEpoch {
+            dir: dir.to_path_buf(),
+            found,
+            supported: writer_epoch,
+        });
+    }
+    Ok(())
+}
+
+fn corrupt_journal(dir: &Path) -> StampError {
+    StampError::Corrupt {
+        dir: dir.to_path_buf(),
+        kind: CorruptKind::BadJournal,
     }
 }
 

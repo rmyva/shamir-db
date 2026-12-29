@@ -16,8 +16,8 @@
  *     ordinal) and a reported prefix GAP are both refused BEFORE any
  *     apply send,
  *   - stable §5.3 error mapping: the old peer's `invalid_request` /
- *     `Unknown operation type` is `unsupported_server`, the deferred
- *     admission is recognized in both shapes, the nine stable codes map
+ *     typed `unsupported_operation` maps to `unsupported_server`, and typed
+ *     deferred codes map to `deferred_operation`; nine stable codes map
  *     one-to-one, and a nonempty journal without the R1c 3a additive
  *     fields is typed unsupported-server before anything is sent.
  */
@@ -604,18 +604,16 @@ describe('application-schema migration client (deterministic fixture)', () => {
   });
 
   it('migrationErrorCodesMapStablyIncludingDeferredAndOldServer', async () => {
-    // The old peer's unsupported-operation decoder report, matched
-    // NARROWLY: that exact code + message, not every `invalid_request`.
     const oldServer = mapMigrationServerError(
-      'invalid_request',
-      'Unknown operation type',
+      'unsupported_operation',
+      'client-rendered prose',
     );
     expect(oldServer).toBeInstanceOf(MigrationError);
     expect(oldServer.code).toBe('unsupported_server');
-    expect(oldServer.serverCode).toBe('invalid_request');
-    expect(oldServer.message).toBe('Unknown operation type');
-    // A different message on the same code stays a plain server error.
-    expect(mapMigrationServerError('invalid_request', 'bad field').code).toBe(
+    expect(oldServer.serverCode).toBe('unsupported_operation');
+    expect(oldServer.message).toBe('client-rendered prose');
+    // Other typed codes stay plain server errors, regardless of prose.
+    expect(mapMigrationServerError('invalid_request', 'Unknown operation type').code).toBe(
       'server',
     );
 
@@ -646,21 +644,9 @@ describe('application-schema migration client (deterministic fixture)', () => {
     expect(coded.code).toBe('deferred_operation');
     expect(coded.serverCode).toBe('schema_migration_operation_deferred');
 
-    // The deferred admission, in BOTH observed prose shapes.
-    const rawDeferred = mapMigrationServerError(
-      'internal',
-      'schema_migration_operation_deferred: journal busy',
-    );
-    expect(rawDeferred.code).toBe('deferred_operation');
-    const wrappedDeferred = mapMigrationServerError(
-      'query',
-      "Query 'apply_application_schema_migration' failed: schema_migration_operation_deferred: journal busy",
-    );
-    expect(wrappedDeferred.code).toBe('deferred_operation');
-    // Not every wrapped query error is deferred.
-    expect(mapMigrationServerError('query', "Query 'x' failed: boom").code).toBe(
-      'server',
-    );
+    // Deferred classification also depends only on the typed wire code.
+    expect(mapMigrationServerError('internal', 'schema_migration_operation_deferred: journal busy').code).toBe('server');
+    expect(mapMigrationServerError('query', "Query 'apply_application_schema_migration' failed: schema_migration_operation_deferred: journal busy").code).toBe('server');
     // Unrecognized codes fall back, preserving the original verbatim.
     const fallback = mapMigrationServerError('boom_code', 'unexpected');
     expect(fallback.code).toBe('server');

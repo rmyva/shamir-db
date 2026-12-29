@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// Data-directory journal file for resumable format migrations.
 pub const JOURNAL_FILE_NAME: &str = "format_migration.journal";
+pub const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
 
 /// One durable state transition in the format-migration journal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

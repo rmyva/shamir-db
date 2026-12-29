@@ -7,7 +7,7 @@ use shamir_db::engine::repo::durability_policy::DurabilityMetricsSnapshot;
 const GAUGES: [(&str, &str); 11] = [
     (
         "shamir_wal_effective_commit",
-        "Configured WAL tier: 0 buffered, 1 synced; Mem backend ignores it",
+        "Effective WAL tier: 0 buffered (always for Mem), 1 synced",
     ),
     (
         "shamir_replication_serve",

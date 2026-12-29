@@ -6,11 +6,10 @@ use std::time::Duration;
 
 use shamir_sync::format_stamp::{read_header, StampError, STAMP_FILE_NAME};
 
+use crate::db_handler::NodeMode;
 use crate::server::BootError;
 
-use super::support::{
-    add_data_entry, compiled_current_epoch, launcher, write_same_version_stamp, DirSnapshot,
-};
+use super::support::{add_data_entry, compiled_current_epoch, launcher, DirSnapshot};
 
 async fn launch_and_shutdown(dir: &std::path::Path) {
     let handle = launcher(dir).launch().await.expect("server launch");
@@ -65,7 +64,7 @@ async fn launch_refuses_newer_epoch_and_writes_nothing() {
     let dir = temp.path().to_path_buf();
     fs::create_dir_all(&dir).expect("data dir");
     add_data_entry(&dir);
-    write_same_version_stamp(&dir, u64::MAX);
+    super::support::write_newer_stamp(&dir);
     let before = DirSnapshot::take(&dir);
     let err = match launcher(&dir).launch().await {
         Err(e) => e,
@@ -81,6 +80,26 @@ async fn launch_refuses_newer_epoch_and_writes_nothing() {
     assert!(!dir.join("counters").exists());
     assert!(!dir.join("audit.log").exists());
     assert!(!dir.join("shamir_db_meta.redb").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_startup_refuses_newer_epoch_without_opening_stores() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_path_buf();
+    add_data_entry(&dir);
+    super::support::write_newer_stamp(&dir);
+    let before = DirSnapshot::take(&dir);
+    let mut follower = launcher(&dir);
+    follower.node_mode = NodeMode::ReadOnly;
+    let err = match follower.launch().await {
+        Err(error) => error,
+        Ok(_) => panic!("expected format refusal"),
+    };
+    assert!(
+        matches!(err, BootError::FormatStamp(StampError::NewerEpoch { .. })),
+        "{err:?}"
+    );
+    before.assert_unchanged(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

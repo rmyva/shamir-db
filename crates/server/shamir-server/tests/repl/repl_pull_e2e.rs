@@ -693,7 +693,7 @@ async fn repl_hello_and_pull_with_events() {
 
     // --- Hello reports the last commit; it says nothing about the journal. ---
     let mut hello_repos = Vec::new();
-    for attempt in 0..100 {
+    for attempt in 0..3000 {
         let resp = roundtrip(
             &repl_hello("n1"),
             repl_sid,
@@ -716,7 +716,7 @@ async fn repl_hello_and_pull_with_events() {
             }
             other => panic!("expected Repl(Hello), got: {other:?}"),
         }
-        if attempt == 99 {
+        if attempt == 2999 {
             panic!("journal did not durable-land events in time; repos: {hello_repos:?}");
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

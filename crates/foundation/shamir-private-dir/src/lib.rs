@@ -28,6 +28,10 @@
 //! feature; the module holding it is `#[cfg(windows)]` and every `unsafe`
 //! block carries a `// SAFETY:` comment. All public APIs are safe.
 
+use std::fs;
+use std::io;
+use std::path::Path;
+
 mod secret_file;
 #[cfg(unix)]
 mod unix;
@@ -45,6 +49,59 @@ pub use windows::{
     private_file_repair, verify_private_dir, AccessEntry, EntryKind, ObjectAccess,
     OwnerOnlySecurityDescriptor,
 };
+
+/// Creates all missing directories in `path` as owner-private directories.
+/// Existing ancestors are preserved (including their permissions); a symlink
+/// ancestor is resolved before creation, and every newly created component is
+/// exclusively created and verified.
+pub fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(_) => {
+                let canonical = current.canonicalize()?;
+                if !canonical.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotADirectory,
+                        "destination parent is not a directory",
+                    ));
+                }
+                let mut next = canonical;
+                for component in missing.iter().rev() {
+                    next.push(component);
+                    match create_exclusive_private_dir(&next) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                            verify_private_dir(&next)?;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = current.file_name().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "destination has no existing parent",
+                    )
+                })?;
+                missing.push(name.to_os_string());
+                current = current.parent().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "destination has no existing parent",
+                    )
+                })?;
+                if current.as_os_str().is_empty() {
+                    current = Path::new(".");
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

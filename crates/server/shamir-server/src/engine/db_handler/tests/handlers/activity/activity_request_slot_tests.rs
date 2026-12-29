@@ -31,6 +31,7 @@ use std::sync::{Arc, Barrier};
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::server::conn_services::ConnectionServices;
+use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions, SessionStore};
 
 use crate::db_handler::execute::ExecuteCtx;
@@ -50,6 +51,8 @@ use shamir_query_builder::write::insert;
 use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::handler::{DbResponse, ShamirDbHandler};
 use shamir_query_types::read::{FieldId, OpSlot};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::{error_code, DbRequest};
 
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -434,6 +437,105 @@ fn stateless_handle_zero_session_skips_the_cap() {
             .expect("stateless sessions bypass the per-session cap");
         assert_eq!(handler.activity_requests.in_flight(), 3);
         drop(guard);
+    });
+}
+
+#[test]
+fn removed_session_abandons_but_never_stored_fallback_remains_usable() {
+    on_big_stack(|| async {
+        let (_handler, alice, store) = write_fixture().await;
+        let cancel = shamir_tx::CancelHandle::default();
+        store.remove(&alice.session_id);
+
+        crate::engine::db_handler::handler::abandon_with_session(&cancel, Some(&store), &alice);
+        assert!(
+            cancel.is_abandoned(),
+            "removed sessions are abandoned before engine work"
+        );
+
+        let never_stored = stateless_session();
+        let fallback_cancel = shamir_tx::CancelHandle::default();
+        crate::engine::db_handler::handler::abandon_with_session(
+            &fallback_cancel,
+            Some(&store),
+            &never_stored,
+        );
+        assert!(
+            !fallback_cancel.is_abandoned(),
+            "a never-stored fallback remains usable"
+        );
+
+        let no_store_cancel = shamir_tx::CancelHandle::default();
+        crate::engine::db_handler::handler::abandon_with_session(
+            &no_store_cancel,
+            None,
+            &never_stored,
+        );
+        assert!(
+            !no_store_cancel.is_abandoned(),
+            "a session with no store remains usable"
+        );
+    });
+}
+
+async fn dispatch_execute(
+    handler: &ShamirDbHandler,
+    session: &Session,
+    batch: shamir_query_builder::BatchRequest,
+) -> DbResponse {
+    let bytes = wire_encode(&DbRequest::Execute {
+        query_version: CURRENT_QUERY_LANG_VERSION,
+        db: "app".into(),
+        batch,
+    })
+    .expect("encode Execute");
+    let conn = ConnectionServices::without_push(0);
+    let wire = handler
+        .handle(session, &bytes, &conn)
+        .await
+        .expect("dispatch");
+    wire_decode(&wire).expect("decode Execute response")
+}
+
+fn assert_cancelled(response: DbResponse) {
+    let DbResponse::Error { fault } = response else {
+        panic!("removed session must receive a cancellation fault: {response:?}");
+    };
+    assert_eq!(
+        crate::db_handler::db_fault_parts(&fault).0,
+        error_code::CANCELLED
+    );
+}
+
+#[test]
+fn removed_session_cannot_execute_worker_write_or_nonworker_read() {
+    on_big_stack(|| async {
+        let (handler, alice, store) = write_fixture().await;
+        let reader = stamped_session(&store, "alice", [0xAB; 16], 2);
+        let insert = insert_batch(&handler).await;
+        let read = read_batch(&handler).await;
+
+        // Retain the authenticated session across removal, as a dispatcher can.
+        store.remove(&alice.session_id);
+        assert_cancelled(dispatch_execute(&handler, &alice, insert).await);
+        assert_cancelled(dispatch_execute(&handler, &alice, read).await);
+
+        // Check before retrying the same key so an overwrite cannot mask a leak.
+        let empty = dispatch_execute(&handler, &reader, read_batch(&handler).await).await;
+        let DbResponse::Batch { response } = empty else {
+            panic!("independent read failed: {empty:?}");
+        };
+        assert!(response.results[&OpSlot(0)].records.is_empty());
+
+        let fallback = stateless_session();
+        let written = dispatch_execute(&handler, &fallback, insert_batch(&handler).await).await;
+        assert!(matches!(written, DbResponse::Batch { .. }));
+        let counted = dispatch_execute(&handler, &fallback, read_batch(&handler).await).await;
+        let DbResponse::Batch { response } = counted else {
+            panic!("never-stored session read failed: {counted:?}");
+        };
+        assert_eq!(response.results[&OpSlot(0)].records.len(), 1);
+        assert_eq!(handler.activity_requests.in_flight(), 0);
     });
 }
 

@@ -74,7 +74,12 @@ async fn rust_migration_lost_apply_response_queries_status_without_replay() {
     let error = bound(client.apply_next(DB, target, &set))
         .await
         .expect_err("the lost apply response is a typed UNKNOWN outcome, never a retry");
-    let MigrationError::UnknownOutcome { attempt, detail } = error else {
+    let MigrationError::UnknownOutcome {
+        attempt,
+        detail,
+        server_code: None,
+    } = error
+    else {
         panic!("typed unknown-outcome error, got {error:?}")
     };
     assert!(!detail.is_empty());

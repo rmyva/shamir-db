@@ -111,15 +111,7 @@ fn record(
     // One the snapshot brought along belongs to an earlier restore.
     let marker = data_dir.join(PENDING_AUDIT_FILE);
     remove_if_present(&marker)?;
-    let entry = PendingRestoreAudit {
-        snapshot: from
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        files_restored: report.files_restored,
-        users_quarantined: report.users_invalidated as u64,
-    };
+    let entry = audit_details(from, report);
     match append(data_dir, &entry, policy) {
         Err(RestoreRecordError::Format(
             older @ (StampError::OlderEpoch { .. } | StampError::AbsentOlderBase { .. }),
@@ -128,6 +120,19 @@ fn record(
             Err(RestoreRecordError::Deferred(older))
         }
         other => other,
+    }
+}
+
+/// What the `restore` entry says about `report`.
+pub(crate) fn audit_details(from: &Path, report: &RestoreReport) -> PendingRestoreAudit {
+    PendingRestoreAudit {
+        snapshot: from
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        files_restored: report.files_restored,
+        users_quarantined: report.users_quarantined as u64,
     }
 }
 

@@ -360,11 +360,33 @@ fn key_use_stamp_runs_off_the_async_workers() {
         });
         let mut peer = connect(&cores);
         let proofs = key_login_up_to_proofs(&mut peer, &kid).await;
+        assert_eq!(
+            cores.user_dir.background_jobs().live(),
+            0,
+            "no key-use job before the proofs are sent"
+        );
+        tokio::time::pause();
         peer.send_frame(proofs).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while cores.user_dir.background_jobs().live() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "key-use blocking job did not start within 30 seconds"
+            );
+            tokio::task::yield_now().await;
+        }
 
-        let early = tokio::time::timeout(Duration::from_millis(500), peer.recv_frame()).await;
-        assert!(early.is_err(), "the grant must wait for the blocking pool");
+        tokio::select! {
+            biased;
+            _ = peer.recv_frame() => panic!("unexpected grant while blocking pool is occupied"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(
+            !blocker.is_finished(),
+            "the blocking worker must remain occupied during the check"
+        );
 
+        tokio::time::resume();
         release.send(()).expect("release the blocking thread");
         blocker.await.expect("blocker");
         KeyLoginGrantFrame::decode(&recv_frame(&mut peer).await).expect("key login grant");

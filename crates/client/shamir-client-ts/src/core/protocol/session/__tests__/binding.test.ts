@@ -76,7 +76,7 @@ async function captureAuthInit(
   const socket = new FakeSocket();
   const framer = new WsFramer(socket);
   const handshake = start(framer);
-  await new Promise((r) => setTimeout(r, 0));
+  // auth_init is sent synchronously before runHandshake reaches its first await.
   const init = readAuthInit(socket);
   socket.simulateClose(new Error('stop'));
   await expect(handshake).rejects.toThrow();

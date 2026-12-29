@@ -53,7 +53,7 @@ pub(crate) fn run_with<W: Write + Send + 'static>(
             initial.state,
             initial.epoch.unwrap_or(policy.current)
         )?;
-        writeln!(stdout, "journal: not consulted")?;
+        writeln!(stdout, "journal: nothing to resume")?;
         writeln!(stdout, "backup gate: not required")?;
         writeln!(
             stdout,

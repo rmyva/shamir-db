@@ -486,6 +486,48 @@ pub enum ProfileKind {
     Plain,
 }
 
+/// Listener kind/profile pairs implemented by the launcher.
+pub(crate) const SUPPORTED_LISTENER_PAIRS: &[(ListenerKind, ProfileKind)] = &[
+    (ListenerKind::Tcp, ProfileKind::TlsExporter),
+    (ListenerKind::Tcp, ProfileKind::Plain),
+    (ListenerKind::Ws, ProfileKind::TlsExporter),
+    (ListenerKind::Ws, ProfileKind::TlsNoExport),
+    (ListenerKind::Quic, ProfileKind::TlsExporter),
+    (ListenerKind::Quic, ProfileKind::TlsNoExport),
+    (ListenerKind::Unix, ProfileKind::Plain),
+];
+
+pub(crate) const fn listener_kind_name(kind: ListenerKind) -> &'static str {
+    match kind {
+        ListenerKind::Tcp => "tcp",
+        ListenerKind::Ws => "ws",
+        ListenerKind::Quic => "quic",
+        ListenerKind::Unix => "unix",
+    }
+}
+
+pub(crate) const fn profile_kind_name(profile: ProfileKind) -> &'static str {
+    match profile {
+        ProfileKind::TlsExporter => "tls_exporter",
+        ProfileKind::TlsNoExport => "tls_no_export",
+        ProfileKind::Plain => "plain",
+    }
+}
+
+pub(crate) fn listener_pair_supported(kind: ListenerKind, profile: ProfileKind) -> bool {
+    SUPPORTED_LISTENER_PAIRS.contains(&(kind, profile))
+}
+
+pub(crate) fn allowed_listener_profiles(kind: ListenerKind) -> String {
+    SUPPORTED_LISTENER_PAIRS
+        .iter()
+        .filter_map(|(supported_kind, profile)| {
+            (*supported_kind == kind).then_some(profile_kind_name(*profile))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// TLS server material. Both files MUST be PEM. If either path does not
 /// exist on first start, the server generates a self-signed pair and
 /// writes them (handled by the boot path, not this module).
@@ -770,6 +812,16 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
             )));
         }
     }
+    if let Some(profile) = l.profile {
+        if !listener_pair_supported(l.kind, profile) {
+            return Err(ConfigError::Validation(format!(
+                "listeners[{idx}] unsupported listener pair: kind={}, profile={}; allowed profiles: {}",
+                listener_kind_name(l.kind),
+                profile_kind_name(profile),
+                allowed_listener_profiles(l.kind)
+            )));
+        }
+    }
     if l.kind == ListenerKind::Unix {
         if l.addr.trim().is_empty() {
             return Err(ConfigError::Validation(format!(
@@ -798,8 +850,8 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
 
     let Some(profile) = l.profile else {
         return Err(ConfigError::Validation(format!(
-            "listeners[{idx}] kind={:?} requires profile",
-            l.kind
+            "listeners[{idx}] kind={} requires profile",
+            listener_kind_name(l.kind)
         )));
     };
     match l.kind {
@@ -820,11 +872,6 @@ fn validate_listener(idx: usize, l: &ListenerConfig) -> Result<(), ConfigError> 
             // operators can keep one shared template if they like.
         }
         ListenerKind::Quic => {
-            if profile == ProfileKind::Plain {
-                return Err(ConfigError::Validation(format!(
-                    "listeners[{idx}] kind=quic is always encrypted; profile=plain is not allowed"
-                )));
-            }
             let fixed = shamir_transport_ws::server::BROWSER_WS_PATH;
             if profile == ProfileKind::TlsNoExport && l.path.as_deref().is_some_and(|p| p != fixed)
             {

@@ -14,6 +14,11 @@ use shamir_connect::common::latency::{target_constant_time_ms, LatencyPadGuard};
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::limits::MAX_PRE_AUTH_FRAME;
 use shamir_connect::common::types::TransportKind;
+use shamir_connect::server::handshake::{
+    AUTH_ATTEMPT_ADMISSION, AUTH_ATTEMPT_BAD_PROOF, AUTH_ATTEMPT_IO_OR_DECODE,
+    AUTH_ATTEMPT_LOCKED_OUT, AUTH_ATTEMPT_POLICY, AUTH_ATTEMPT_RATE_LIMITED, AUTH_ATTEMPT_SUCCESS,
+    AUTH_ATTEMPT_UNKNOWN_USER, AUTH_ATTEMPT_UNSUPPORTED_VERSION,
+};
 use shamir_connect::server::lockout::subnet_of;
 use shamir_connect::server::rate_limit::RateDecision;
 
@@ -187,7 +192,7 @@ pub async fn handle_connection<F>(
                     "rate_limited",
                 );
             }
-            record_auth_attempt("rate_limited");
+            record_auth_attempt(AUTH_ATTEMPT_RATE_LIMITED);
             note_pre_challenge_close("rate_limit");
             // Best-effort drop — peer hasn't sent anything yet.
             bounded_shutdown(&mut framer).await;
@@ -279,7 +284,7 @@ pub async fn handle_connection<F>(
             if pad > Duration::ZERO {
                 tokio::time::sleep(pad).await;
             }
-            record_auth_attempt("success");
+            record_auth_attempt(AUTH_ATTEMPT_SUCCESS);
             // Split the framer into directional halves — the duplex request
             // loop (M1) drives reading and writing from independent tasks.
             let (reader, writer) = framer.split();
@@ -290,14 +295,14 @@ pub async fn handle_connection<F>(
             // categorisation (which user / which subnet) lives in the
             // audit log; the counter is for at-a-glance dashboards.
             let label = match &e {
-                HandshakeError::LockedOut => "locked_out",
-                HandshakeError::BadProof { .. } => "bad_proof",
-                HandshakeError::UnknownUser => "unknown_user",
-                HandshakeError::Admission => "admission",
-                HandshakeError::UnsupportedVersion => "unsupported_version",
-                HandshakeError::Policy => "policy",
+                HandshakeError::LockedOut => AUTH_ATTEMPT_LOCKED_OUT,
+                HandshakeError::BadProof { .. } => AUTH_ATTEMPT_BAD_PROOF,
+                HandshakeError::UnknownUser => AUTH_ATTEMPT_UNKNOWN_USER,
+                HandshakeError::Admission => AUTH_ATTEMPT_ADMISSION,
+                HandshakeError::UnsupportedVersion => AUTH_ATTEMPT_UNSUPPORTED_VERSION,
+                HandshakeError::Policy => AUTH_ATTEMPT_POLICY,
                 HandshakeError::Framer(_) | HandshakeError::Io | HandshakeError::Decode => {
-                    "io_or_decode"
+                    AUTH_ATTEMPT_IO_OR_DECODE
                 }
             };
             record_auth_attempt(label);

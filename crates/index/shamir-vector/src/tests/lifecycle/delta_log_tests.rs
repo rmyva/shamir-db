@@ -731,9 +731,10 @@ async fn threshold_crossing_spawns_background_snapshot_and_clears_flag() {
         backend.trigger_snapshot_check(&info_store);
     }
 
-    // The spawned background task must advance the manifest to gen 1.
+    // The spawned background task must advance the manifest to gen 1; allow
+    // up to 30 seconds for the asynchronous snapshot to complete.
     let mut advanced = false;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let m: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
             .await
             .unwrap();
@@ -750,9 +751,10 @@ async fn threshold_crossing_spawns_background_snapshot_and_clears_flag() {
 
     // The single-flight guard must be cleared once the task finished — the
     // drop-guard doing its job. A stuck `true` would disable every future
-    // snapshot for the process (the MAJOR bug this test guards against).
+    // snapshot for the process (the MAJOR bug this test guards against); the
+    // poll allows 30 seconds for the background task to finish.
     let mut cleared = false;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         if !backend.snapshot_in_flight_for_test() {
             cleared = true;
             break;

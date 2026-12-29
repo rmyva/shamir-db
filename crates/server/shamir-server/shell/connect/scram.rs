@@ -511,8 +511,8 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
             ShellError::Connection
         }
         // A write was sent and the connection ended: never a repeatable
-        // connection failure.
-        ClientError::ConnectionClosed(_, LostOutcome::Unknown) => ShellError::ConnectionLost,
+        // connection failure, for a script that reads the exit code either.
+        ClientError::ConnectionClosed(_, LostOutcome::Unknown) => ShellError::WriteLost,
         // Transport/TLS framing failures, typed and local.
         ClientError::Io(_)
         | ClientError::Tls { .. }

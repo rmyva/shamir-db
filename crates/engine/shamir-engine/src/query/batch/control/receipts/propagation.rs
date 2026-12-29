@@ -179,7 +179,7 @@ pub(in crate::query::batch) async fn execute_plan(
             let outcome = on_heap(|| runner.run_with_wait(&alias_str, entry, &refs, wait)).await;
             runner.observe_op(entry, started.elapsed(), outcome.as_ref().err());
             let result = outcome?;
-            if started.elapsed() > std::time::Duration::from_secs(1) {
+            if started.elapsed() > crate::query::batch::op_watchdog::watchdog_warn_threshold() {
                 log::warn!(
                     "batch op '{}' exceeded the one-second slow-op threshold",
                     alias_str

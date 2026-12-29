@@ -39,6 +39,8 @@ pub struct CopyPassResult {
     pub files: Vec<CopiedFile>,
     pub changed_files: u64,
     pub missing_files: u64,
+    /// Files whose copy never agreed with the source in this pass.
+    pub unsettled_files: u64,
 }
 
 /// Copy failures. Sharing violations exhausted after the bounded retry
@@ -75,6 +77,8 @@ pub enum CopyError {
         #[source]
         source: std::io::Error,
     },
+    #[error("source file kept changing during backup copy: {path}")]
+    SourceChanged { path: PathBuf },
     #[error("seal re-copy cap exceeded: {0}")]
     RecopyCap(String),
     #[error("audit chain files kept changing during the copy pass ({rounds} rounds)")]

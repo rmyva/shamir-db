@@ -554,10 +554,10 @@ async fn duplex_test5_server_exits_after_reply_and_close_without_client_eof() {
     // §B21: assert BOTH result levels — the task must have been joined (`Ok`)
     // and `request_loop` itself must have returned normally (`Ok(())`), not
     // unwound; `is_ok()` on the outer join alone would also accept a panic.
-    let server_result = timeout(Duration::from_secs(2), loop_task).await;
+    let server_result = timeout(Duration::from_secs(30), loop_task).await;
     assert!(
         matches!(server_result, Ok(Ok(()))),
-        "request_loop must exit normally within 2 s after ReplyAndClose even if \
+        "request_loop must exit normally after ReplyAndClose even if \
          client holds the socket open; got {server_result:?}"
     );
 

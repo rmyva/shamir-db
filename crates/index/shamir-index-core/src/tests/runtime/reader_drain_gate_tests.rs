@@ -58,7 +58,13 @@ async fn wait_for_drain_waits_for_in_flight_reader() {
         drop_guard.wait_for_drain().await;
     });
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while gate.drain_waits() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the contended drain must be observed before the hang bound");
     assert!(
         !waiter.is_finished(),
         "wait_for_drain must block while the reader is still in flight"

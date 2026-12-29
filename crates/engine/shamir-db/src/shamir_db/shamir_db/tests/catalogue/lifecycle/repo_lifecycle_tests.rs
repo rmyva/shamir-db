@@ -98,7 +98,7 @@ async fn moved_data_directory_reopens_its_own_repository_stores() {
     // The dropped stores release their file handles lazily; a rename
     // refused meanwhile (Windows) is retried.
     let mut renamed = false;
-    for _ in 0..100 {
+    for _ in 0..600 {
         if std::fs::rename(&original, &moved).is_ok() {
             renamed = true;
             break;

@@ -18,6 +18,9 @@ use tokio_util::sync::CancellationToken;
 use crate::boot::config::diagnostics::backup_online::metrics::backup_metrics_snapshot;
 use crate::boot::config::diagnostics::backup_online::metrics::ScheduleInfo;
 use crate::boot::config::diagnostics::backup_online::metrics::ScheduledLastRun;
+use crate::boot::config::diagnostics::backup_online::progress_attribution::{
+    catalogue_failure_fired, fail_next_catalogue_read_for,
+};
 use crate::boot::config::diagnostics::backup_online::registry::arm_scheduled_retention_pause;
 use crate::boot::config::diagnostics::backup_online::schedule::runner::spawn_for_test;
 use crate::boot::config::diagnostics::backup_online::OnlineBackupRegistry;
@@ -34,7 +37,7 @@ fn remaining(deadline: Instant) -> Duration {
 
 /// One small engine + registry pair on its own data dir (fjall locks are per
 /// directory, so the two registries never share storage).
-async fn registry_fixture(root: &Path) -> (Arc<ShamirDb>, Arc<OnlineBackupRegistry>) {
+pub(super) async fn registry_fixture(root: &Path) -> (Arc<ShamirDb>, Arc<OnlineBackupRegistry>) {
     let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join("system")))
         .await
         .expect("init engine");
@@ -73,7 +76,7 @@ async fn schedule_interval(port: &OnlineBackupRegistry) -> Option<i64> {
     Some(*interval)
 }
 
-fn schedule_for(destination: &Path, interval: Duration) -> ResolvedSchedule {
+pub(super) fn schedule_for(destination: &Path, interval: Duration) -> ResolvedSchedule {
     ResolvedSchedule {
         destination: destination.to_path_buf(),
         interval,
@@ -177,6 +180,28 @@ async fn two_registries_report_independent_schedule_sections() {
         .expect("bounded B exit handshake")
         .expect("B scheduler joins");
     assert_eq!(schedule_interval(&b).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_catalogue_failure_warns_without_changing_successful_backup() {
+    let source = tempfile::tempdir().expect("source root");
+    let dest = tempfile::tempdir().expect("destination root");
+    let (db, registry) = registry_fixture(source.path()).await;
+    fail_next_catalogue_read_for(&db);
+    let (backup_id, _) = registry
+        .start(dest.path().to_path_buf())
+        .expect("admit manual backup");
+    let deadline = Instant::now() + WAIT;
+    while registry.status().running {
+        assert!(Instant::now() < deadline, "backup must finish within bound");
+        tokio::task::yield_now().await;
+    }
+    let status = registry.status();
+    assert!(catalogue_failure_fired(), "injected seam was consumed");
+    assert_eq!(status.backup_id, backup_id);
+    assert_eq!(status.stage, BackupStage::Done);
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.repos_created_during, 0);
 }
 
 /// One bounded condition-variable gate `(set, wake)`.

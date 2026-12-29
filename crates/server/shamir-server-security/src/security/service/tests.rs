@@ -29,6 +29,8 @@ fn systemd_unit_contains_execstart_and_sigterm() {
 
     assert!(unit.contains("LimitNOFILE=65536"));
     assert!(unit.contains("TimeoutStartSec=infinity"));
+    // The drain and the bounded waits after it outlast systemd's default 90 s.
+    assert!(unit.contains("TimeoutStopSec=180s"));
 
     // Without a user, no User= line should appear.
     assert!(!unit.contains("User="));

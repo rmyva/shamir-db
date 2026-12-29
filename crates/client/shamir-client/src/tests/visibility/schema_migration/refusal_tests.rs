@@ -28,7 +28,7 @@ use super::harness::{
     respond_db_error, respond_old_server_decoder_refusal, single_admin_op, with_in_flight, DB,
 };
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationAdminOp;
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{DbResponse, WireFaultCode};
 
 /// The status fixture chain every refusal scenario answers with. After
 /// the answer the peer drops nothing but probes its read half for EOF:
@@ -359,13 +359,11 @@ async fn rust_migration_gapped_applied_list_is_a_typed_shape_refusal() {
         .expect("peer task proves only the preflight status was sent");
 }
 
-/// The old-server path on the REAL wire: the peer predates the typed
-/// application-schema operation and its decoder refuses with the
-/// `invalid_request` / `Unknown operation type` pair. The client surfaces
-/// the distinct unsupported-server error — it never falls back to
-/// unjournaled DDL and never retries. Each half runs a SPAWNED scripted
-/// peer (read-then-answer is concurrent with the client call, never
-/// sequenced before it) so the exchange cannot stall.
+/// The old-server path on the REAL wire: the peer refuses the typed
+/// application-schema operation with `unsupported_operation`. The client
+/// surfaces the distinct unsupported-server error — it never falls back to
+/// unjournaled DDL and never retries. Each half runs a SPAWNED scripted peer
+/// so the exchange cannot stall.
 #[tokio::test]
 async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server() {
     let set = migration_set(&["mig_items"]);
@@ -390,14 +388,9 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
     let error = bound(client.status(DB, target, &set))
         .await
         .expect_err("the old server's refusal surfaces typed");
-    let MigrationError::Server { code, message } = &error else {
-        panic!("definitive typed server rejection, got {error:?}")
+    let MigrationError::UnsupportedServer { .. } = &error else {
+        panic!("typed unsupported operation, got {error:?}")
     };
-    assert_eq!(code, "invalid_request");
-    assert_eq!(
-        message,
-        "the request was refused as invalid (invalid_request)"
-    );
     drop(client);
     bound(peer).await.expect("peer task");
 
@@ -419,14 +412,9 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
     let error = bound(client.apply_next(DB, target, &set))
         .await
         .expect_err("the old server's refusal surfaces typed on the apply path too");
-    let MigrationError::Server { code, message } = &error else {
-        panic!("definitive typed server rejection, got {error:?}")
+    let MigrationError::UnsupportedServer { .. } = &error else {
+        panic!("typed unsupported operation, got {error:?}")
     };
-    assert_eq!(code, "invalid_request");
-    assert_eq!(
-        message,
-        "the request was refused as invalid (invalid_request)"
-    );
     drop(client);
     bound(peer).await.expect("peer task");
 }
@@ -436,7 +424,6 @@ async fn rust_migration_old_server_unknown_operation_maps_to_unsupported_server(
 /// rendered stable code as a definitive `Server` rejection.
 #[tokio::test]
 async fn rust_migration_typed_fault_maps_to_definitive_server_rejection() {
-    use shamir_query_types::wire::WireFaultCode;
     let set = migration_set(&["mig_items"]);
     let target = super::harness::target();
     let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
@@ -466,11 +453,73 @@ async fn rust_migration_typed_fault_maps_to_definitive_server_rejection() {
     bound(peer).await.expect("peer task");
 }
 
-/// Distinct typed fault codes stay distinct definitive rejections: two
-/// different fault codes surface two different rendered stable codes.
+/// Apply-path typed faults retain their distinct semantics after a successful
+/// preflight: a fault that may follow the run leaves the outcome unknown, the
+/// schema-migration deferred fault is a definitive deferred-operation error.
+#[tokio::test]
+async fn rust_migration_apply_faults_split_unknown_from_definitive() {
+    for (fault, expect_unknown) in [
+        (WireFaultCode::Validation, true),
+        (WireFaultCode::Internal, true),
+        (WireFaultCode::Timeout, true),
+        (WireFaultCode::ResultTooLarge, true),
+        (WireFaultCode::WalDurability, true),
+        (WireFaultCode::WalOutcomeUnknown, true),
+        (WireFaultCode::WalRequiresReopen, true),
+        (WireFaultCode::SchemaMigrationOperationDeferred, false),
+    ] {
+        let set = migration_set(&["mig_items"]);
+        let target = super::harness::target();
+        let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+        let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+        let client = client_on(client_reader, client_to_server);
+        let peer = tokio::spawn(async move {
+            let (rid, request) = bound(read_request(&mut server_reader))
+                .await
+                .expect("peer reads the preflight status request");
+            let (slot, op) = single_admin_op(&request);
+            assert!(is_status(&op));
+            respond_admin_payload(&mut server_writer, rid, slot, &op, empty_journal_value()).await;
+
+            let (rid, request) = bound(read_request(&mut server_reader))
+                .await
+                .expect("peer reads the apply request");
+            let (_slot, op) = single_admin_op(&request);
+            assert!(matches!(
+                op,
+                SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_)
+            ));
+            respond_db_error(&mut server_writer, rid, fault).await;
+        });
+
+        let error = bound(client.apply_next(DB, target, &set))
+            .await
+            .expect_err("the scripted apply fault surfaces as a migration error");
+        if expect_unknown {
+            let MigrationError::UnknownOutcome {
+                attempt,
+                server_code: Some(code),
+                ..
+            } = error
+            else {
+                panic!("{fault:?} on an already-sent apply is unknown, got {error:?}")
+            };
+            assert_eq!(WireFaultCode::from_label(&code), Some(fault));
+            assert_eq!(attempt.migration_id(), "mig_items");
+        } else {
+            let MigrationError::DeferredOperation { message } = error else {
+                panic!("deferred-operation fault stays definitive, got {error:?}")
+            };
+            assert!(!message.is_empty());
+        }
+        drop(client);
+        bound(peer).await.expect("peer task");
+    }
+}
+
+/// Distinct typed fault codes stay distinct definitive rejections.
 #[tokio::test]
 async fn rust_migration_distinct_typed_fault_codes_render_distinctly() {
-    use shamir_query_types::wire::WireFaultCode;
     let set = migration_set(&["mig_items"]);
     let target = super::harness::target();
 
@@ -508,7 +557,7 @@ async fn rust_migration_distinct_typed_fault_codes_render_distinctly() {
             .expect("peer reads the status request");
         let (_slot, op) = single_admin_op(&request);
         assert!(is_status(&op));
-        respond_db_error(&mut server_writer, rid, WireFaultCode::UnsupportedOperation).await;
+        respond_db_error(&mut server_writer, rid, WireFaultCode::InvalidRequest).await;
     });
     let error = bound(client.status(DB, target, &set))
         .await
@@ -516,10 +565,10 @@ async fn rust_migration_distinct_typed_fault_codes_render_distinctly() {
     let MigrationError::Server { code, message } = &error else {
         panic!("definitive typed server rejection, got {error:?}")
     };
-    assert_eq!(code, "unsupported_operation");
+    assert_eq!(code, "invalid_request");
     assert_eq!(
         message,
-        "the requested operation is not supported here (unsupported_operation)"
+        "the request was refused as invalid (invalid_request)"
     );
     drop(client);
     bound(peer).await.expect("peer task");
@@ -571,7 +620,10 @@ async fn rust_migration_result_too_large_after_apply_is_unknown_outcome_without_
     let error = bound(client.apply_next(DB, target, &set))
         .await
         .expect_err("a replaced post-apply response leaves the outcome UNKNOWN");
-    let MigrationError::UnknownOutcome { attempt, detail } = error else {
+    let MigrationError::UnknownOutcome {
+        attempt, detail, ..
+    } = error
+    else {
         panic!("typed unknown outcome, got {error:?}")
     };
     assert_eq!(attempt.migration_id(), "mig_items");

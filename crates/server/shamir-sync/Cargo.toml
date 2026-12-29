@@ -14,6 +14,7 @@ doctest = false
 shamir-server-security = { path = "../shamir-server-security" }
 shamir-connect = { path = "../../net/shamir-connect", features = ["server", "client", "durable-fjall"] }
 shamir-tunables = { path = "../../foundation/shamir-tunables" }
+shamir-private-dir = { path = "../../foundation/shamir-private-dir" }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-db = { path = "../../engine/shamir-db" }
 shamir-query-types = { path = "../../query/shamir-query-types" }

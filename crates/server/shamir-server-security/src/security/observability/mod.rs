@@ -101,7 +101,7 @@ use export::replication::{record_replication_metrics, register_replication_metri
 use export::{
     record_engine_metrics, record_storage_metrics, record_transactions_metrics,
     register_engine_metrics, register_index_interner_metrics, register_storage_metrics,
-    register_transactions_metrics, sample_index_interner_metrics,
+    register_transactions_metrics, sample_index_interner_metrics, with_index_entries,
 };
 use lifecycle::CancelOnDrop;
 use visibility_export::{record_visibility_metrics, register_visibility_metrics};
@@ -702,16 +702,17 @@ async fn metrics_handler(State(s): State<AppState>) -> Response {
                 }
                 if let Some(db) = &s.db {
                     sample_gate_metrics(db);
-                    sample_index_interner_metrics(db).await;
+                    return sample_index_interner_metrics(db).await;
                 }
+                Vec::new()
             };
-            tokio::select! {
+            let index_snapshots = tokio::select! {
                 biased;
                 () = s.shutdown.cancelled() => {
                     return (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response();
                 }
-                () = sample_db => {}
-            }
+                sampled = sample_db => sampled,
+            };
             record_functions_metrics();
             record_replication_metrics();
             export::activity::process::record_process_counters();
@@ -732,7 +733,7 @@ async fn metrics_handler(State(s): State<AppState>) -> Response {
             // shared recorder, so a concurrent scrape of another server
             // in the same process cannot return those counts here.
             let activity_series = render_activity_series(&s.state.activity_snapshot());
-            let mut rendered = h.render();
+            let mut rendered = with_index_entries(h.render(), &index_snapshots);
             rendered.push_str(&activity_series);
             render_load_series(
                 &mut rendered,

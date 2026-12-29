@@ -14,25 +14,10 @@
 //!    released `fence_generation == 0` — the server ALWAYS emits the fence,
 //!    including 0) and `plan` reporting exactly the next migration
 //!    (id + ordinal),
-//! 2. one real typed apply of migration 1 through `apply_next` (expected
-//!    generation 0, acquired generation 1 in the apply result), then a
-//!    REPEAT with the first-only set refused typed
-//!    `MigrationError::NothingToApply` BEFORE the second apply — the design
-//!    assertion that a fully covered set issues no apply (the read-only
-//!    status comparison still runs; after the second apply the same
-//!    one-element set would merely be SHORTER than the journal; the repeat
-//!    here proves the no-apply refusal on coverage alone),
-//! 3. honest status re-check after the first apply: the applied ENTRY
-//!    (id/ordinal/exact canonical checksum) is now reported in
-//!    `MigrationStatus::applied` alongside the head fields, coverage is
-//!    `PrefixCoverage::Verified { ordinal: 1 }`, and the RELEASED fence
-//!    generation is 2 — three distinct quantities: the EXPECTED generation
-//!    the client sent (0), the ACQUIRED generation the apply result
-//!    returned (1), and the RELEASED generation status reports (2), which
-//!    is exactly the expected generation of the next fresh apply,
-//! 4. the SAME high-level path runs the second apply for a different
-//!    table: expected generation 2 (from status), acquired generation 3 in
-//!    the public apply result,
+//! 2. apply migration 1, then refuse a repeat on the fully released
+//!    first-only set with `MigrationError::NothingToApply`,
+//! 3. verify the applied entry and released generation 2,
+//! 4. apply migration 2 with expected generation 2 and acquired generation 3,
 //! 5. the actually created tables are read back through the typed query
 //!    builder (not only through the journal),
 //! 6. NON-HEAD drift after the second apply: a changed FIRST body (same id
@@ -55,6 +40,9 @@
 //!    whose table is not there: the resumed apply fails its check
 //!    (`MigrationError::PostconditionFailed`), and a raw plan on the journal
 //!    it left unresolved is refused (`schema_migration_in_doubt`).
+//!
+//! A separate restart test stops after `Applied` but before `FenceReleased`
+//! and checks that `apply_next` releases the head without advancing it.
 //!
 //! Fence-generation vocabulary used throughout: EXPECTED = what the client
 //! sends (or status implies as the next fresh apply's expectation),
@@ -178,7 +166,7 @@ fn migration_body(
 /// Every await inside is bounded by `REQUEST_TIMEOUT` (also set as the
 /// client's request deadline); the scenario as a whole is bounded by the
 /// global `TEST_TIMEOUT` at the call site.
-async fn run_scenario() {
+async fn run_scenario(pending_release: bool) {
     // aws-lc must be installed before any TLS handshake (existing fixture
     // pattern of `smoke_local` / `auth_identity_tests`).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -281,6 +269,72 @@ async fn run_scenario() {
         "ordinal 1 is the first uncovered local migration"
     );
 
+    if pending_release {
+        // Persist the actual DDL effect before seeding the interrupted journal.
+        let mut table = Batch::new();
+        table.id(3);
+        table.create_table("items", ddl::create_table("items").repo("main"));
+        client
+            .execute(DB, table.build())
+            .await
+            .expect("create items");
+        client.close().await;
+        shut_down(handle).await;
+        journal_interrupted_run(
+            &temp,
+            identity,
+            empty.fence_generation,
+            &set_first_only,
+            true,
+        )
+        .await;
+        let handle = relaunch(&temp).await;
+        let client = connect(
+            handle.first_tls_exporter_addr().expect("listener"),
+            password,
+        )
+        .await;
+        let held = client
+            .status(DB, target, &set_full)
+            .await
+            .expect("held status");
+        assert_eq!(held.coverage, PrefixCoverage::Verified { ordinal: 1 });
+        assert_eq!(
+            held.server_error,
+            Some(SchemaMigrationErrorCode::SchemaMigrationInDoubt)
+        );
+        let flight = held
+            .in_flight
+            .as_ref()
+            .expect("Applied still owns the fence");
+        assert_eq!(flight.status, "applied");
+        assert_eq!(flight.migration_id, M1_ID);
+        assert_eq!(flight.ordinal, 1);
+        assert_eq!(flight.fence_generation, 1);
+        assert_eq!(held.fence_generation, flight.fence_generation);
+
+        let retry = client
+            .apply_next(DB, target, &set_full)
+            .await
+            .expect("finish fence release");
+        assert_eq!(retry.migration_id, M1_ID);
+        assert_eq!(retry.ordinal, 1);
+        assert_eq!(retry.checksum, set_full.checksums()[0]);
+        assert_eq!(retry.fence_generation, Some(flight.fence_generation));
+        let released = client
+            .status(DB, target, &set_full)
+            .await
+            .expect("released status");
+        assert_eq!(released.server_error, None);
+        assert_eq!(released.in_flight, None);
+        assert_eq!(released.applied, held.applied);
+        assert_eq!(released.fence_generation, flight.fence_generation + 1);
+        assert_eq!(released.next_local_ordinal, Some(2));
+        client.close().await;
+        shut_down(handle).await;
+        return;
+    }
+
     // The plan reports exactly the NEXT migration.
     let plan = client.plan(DB, target, &set_full).await.expect("plan");
     assert_eq!(plan.migration.id, M1_ID, "plan targets ordinal 1's id");
@@ -302,15 +356,8 @@ async fn run_scenario() {
         "ACQUIRED generation: expected 0, the server acquired generation 1"
     );
 
-    // REPEAT with the first-only set, immediately AFTER the first apply and
-    // BEFORE the second: the set is fully covered by the reported applied
-    // prefix, so `apply_next` refuses typed `NothingToApply` before any
-    // APPLY send (the read-only status comparison it runs does occur) —
-    // the design assertion that a covered set issues no apply. Note the
-    // comparison checks ids/ordinals/canonical checksums, not raw body
-    // bytes.
-    // (After the second apply below this same one-element set would merely
-    // be SHORTER than the journal; here coverage alone proves the refusal.)
+    // The first-only set is fully covered and its fence has been released.
+    // After the next apply it would instead be shorter than the journal.
     match client.apply_next(DB, target, &set_first_only).await {
         Err(MigrationError::NothingToApply) => {}
         other => panic!("expected NothingToApply, got {other:?}"),
@@ -525,7 +572,14 @@ async fn run_scenario() {
     spare_bodies.push(migration_body(M3_ID, 3, "create spare table", "spare"));
     let set_spare =
         ApplicationMigrationSet::new(spare_bodies).expect("the three-migration set validates");
-    journal_interrupted_run(&temp, identity, unchanged.fence_generation, &set_spare).await;
+    journal_interrupted_run(
+        &temp,
+        identity,
+        unchanged.fence_generation,
+        &set_spare,
+        false,
+    )
+    .await;
     let handle = relaunch(&temp).await;
     let addr = handle.first_tls_exporter_addr().expect("bound listener");
     let client = connect(addr, password).await;
@@ -573,22 +627,22 @@ async fn shut_down(handle: ServerHandle) {
     );
 }
 
-/// Journal a run of the third migration that stopped after its first step,
-/// without the table of that step: what a table lost after a crash leaves.
-/// `generation` is the released fence generation.
+/// Seed the last body through OperationComplete or Applied, never releasing
+/// its fence. `generation` is the previously released generation.
 async fn journal_interrupted_run(
     temp: &TempDir,
     identity: RecordId,
     generation: u64,
     set: &ApplicationMigrationSet,
+    applied: bool,
 ) {
     let system = temp.path().join("shamir_db_meta.redb");
     let db = ShamirDb::init(SystemStoreConfig::Fjall(system))
         .await
         .expect("open the stopped server's system store");
     let store = db.system_store();
-    let body = &set.bodies()[2];
-    let checksum = set.checksums()[2];
+    let body = set.bodies().last().expect("migration body");
+    let checksum = *set.checksums().last().expect("migration checksum");
     let target = DatabaseIdentity(identity);
     let context = SchemaMigrationContext::new(Actor::System, FormatEpoch::Unknown);
     let generation = store
@@ -603,14 +657,21 @@ async fn journal_interrupted_run(
         )
         .await
         .expect("journal the start");
-    let steps = [
-        (JournalEventKind::OperationIntent, "pre_state=absent"),
-        (JournalEventKind::OperationComplete, "created"),
+    let mut steps = vec![
+        (
+            JournalEventKind::OperationIntent,
+            Some(0),
+            "pre_state=absent",
+        ),
+        (JournalEventKind::OperationComplete, Some(0), "created"),
     ];
-    for (kind, evidence) in steps {
+    if applied {
+        steps.push((JournalEventKind::Applied, None, "verified"));
+    }
+    for (kind, operation_index, evidence) in steps {
         let step = SchemaMigrationStep {
             kind,
-            operation_index: Some(0),
+            operation_index,
             evidence: Some(evidence.to_string()),
         };
         store
@@ -871,13 +932,22 @@ async fn run_online_export_not_configured_scenario() {
     );
 }
 
+#[test]
+fn rust_migration_real_server_releases_applied_head_after_restart() {
+    run_migration_test(true);
+}
+
+#[test]
+fn rust_migration_real_server_resume_two_applies_repeat_nothing_to_apply_drift_refused() {
+    run_migration_test(false);
+}
+
 /// The deep server + client async frames overflow a default test stack
 /// (same Windows debug-build mechanism the `shamir-db` schema-migration
 /// tests solve with `on_big_stack`): one 64 MiB thread owns ONE multi-thread
 /// runtime with roomy worker stacks; the scenario is Box::pinned and
 /// globally bounded.
-#[test]
-fn rust_migration_real_server_resume_two_applies_repeat_nothing_to_apply_drift_refused() {
+fn run_migration_test(pending_release: bool) {
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
@@ -888,7 +958,7 @@ fn rust_migration_real_server_resume_two_applies_repeat_nothing_to_apply_drift_r
                 .build()
                 .expect("test runtime")
                 .block_on(Box::pin(async {
-                    tokio::time::timeout(TEST_TIMEOUT, Box::pin(run_scenario()))
+                    tokio::time::timeout(TEST_TIMEOUT, Box::pin(run_scenario(pending_release)))
                         .await
                         .expect("the whole migration scenario must finish inside the deadline");
                 }));

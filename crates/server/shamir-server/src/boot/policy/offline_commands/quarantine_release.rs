@@ -17,6 +17,7 @@ use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::password::validate_password;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::user_record::UserRecord;
+use shamir_sync::format_stamp::{inspect_gate, EpochPolicy, StampError};
 use shamir_sync::meta_port::MetaError;
 use zeroize::Zeroizing;
 
@@ -53,6 +54,8 @@ pub enum ReleaseError {
     /// Unexpected maintenance-lock acquisition failure.
     #[error("maintenance lock: {0}")]
     Lock(#[from] std::io::Error),
+    #[error("format stamp: {0}")]
+    FormatStamp(#[from] StampError),
     /// The system clock could not produce a timestamp.
     #[error("system clock unavailable")]
     Clock,
@@ -99,6 +102,7 @@ pub fn run(
     let _lock = shamir_sync::durability::maintenance_lock::acquire_with(data_dir, |_| {
         ReleaseError::Locked(data_dir.to_path_buf())
     })?;
+    inspect_gate(data_dir, &EpochPolicy::compiled())?;
     let now_ns = UnixNanos::try_now().map_err(|_| ReleaseError::Clock)?;
     let kdf = KdfParams {
         memory_kb: kdf.memory_kb,

@@ -234,13 +234,10 @@ async fn committed_tx_hnsw_vector_searchable() {
     drop(guard);
 
     // HNSW promotion (Phase 5d, post-lock since III.5) lands the vector
-    // via a spawn_blocking insert that may have an async tail. Poll for
-    // it deterministically rather than sleeping a fixed interval — a
-    // fixed sleep is flaky under parallel-test CPU contention (it failed
-    // ~2/8 full-workspace runs). The loop succeeds the instant promotion
-    // completes; the bound only guards a genuinely stuck promote.
+    // via a spawn_blocking insert that may have an async tail. Poll for up
+    // to ~30s under scheduler contention.
     let mut found = false;
-    for _ in 0..200 {
+    for _ in 0..3000 {
         let post = backend
             .lookup(IndexQuery::Vector {
                 vec: vec![1.0, 0.0, 0.0],

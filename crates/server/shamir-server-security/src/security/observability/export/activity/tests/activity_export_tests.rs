@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::super::activity_export::CANCEL_RESULT_LABELS;
 use super::super::{render_activity_series, ActivityMetricsSnapshot, ActivitySource};
+use metrics_exporter_prometheus::PrometheusBuilder;
 
 const GAUGE_NAMES: [&str; 4] = [
     "shamir_active_requests",
@@ -54,6 +55,21 @@ fn parse_samples(rendered: &str) -> BTreeMap<&str, u64> {
         );
     }
     samples
+}
+
+#[test]
+fn auth_attempt_admission_is_zero_touched_on_registration() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    metrics::with_local_recorder(&recorder, super::super::process::register_process_counters);
+
+    let rendered = handle.render();
+    assert!(
+        rendered
+            .lines()
+            .any(|line| line == "auth_attempts_total{result=\"admission\"} 0"),
+        "admission must be exported as zero before an attempt: {rendered}"
+    );
 }
 
 /// Gauge agreement across the exporter: every rendered sample value

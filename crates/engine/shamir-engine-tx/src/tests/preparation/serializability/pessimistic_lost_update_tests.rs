@@ -96,7 +96,7 @@ async fn pessimistic_read_under_lock_sees_latest_committed_not_snapshot() {
     // exclusive lock" scenario — `read_one_tx` takes a Shared lock and the
     // read itself is the operation under audit). With fix (b) the read
     // returns the LATEST COMMITTED value (v1), not the stale snapshot (v0).
-    let read = tokio::time::timeout(Duration::from_secs(3), tbl.read_one_tx(rid, Some(&t2)))
+    let read = tokio::time::timeout(Duration::from_secs(30), tbl.read_one_tx(rid, Some(&t2)))
         .await
         .expect("T2 hung acquiring lock on rid — T1's lock was not released")
         .unwrap();
@@ -179,7 +179,7 @@ async fn pessimistic_lock_held_until_publish_visible() {
 
     // T2's read resolves. Bounded so a regression (T2 never wakes / hangs)
     // FAILS instead of hanging CI.
-    let read = tokio::time::timeout(Duration::from_secs(3), t2_read)
+    let read = tokio::time::timeout(Duration::from_secs(30), t2_read)
         .await
         .expect("T2 never acquired the lock — T1's release_pessimistic_locks did not run")
         .expect("T2 read task panicked")

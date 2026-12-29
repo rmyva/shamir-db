@@ -127,7 +127,7 @@ async fn journal_async_index_enqueued_while_broadcast_parked() {
 async fn wake_arrives_when_commit_is_released_from_the_publish_hook() {
     let guard = FlakeGuard::with_watchdog(
         "repl_wake_arrives_after_publish_hook_release",
-        Duration::from_secs(5),
+        Duration::from_secs(60),
     );
     let repo = fixture();
     repo.add_table_for_test(TableConfig::new("a"));
@@ -161,7 +161,7 @@ async fn wake_arrives_when_commit_is_released_from_the_publish_hook() {
     guard.mark("released");
     // Nothing else can wake the waiter, so the limit is a hang guard below the watchdog, not a
     // timing oracle.
-    tokio::time::timeout(Duration::from_secs(4), &mut wake)
+    tokio::time::timeout(Duration::from_secs(30), &mut wake)
         .await
         .expect("tail notification absent after the broadcast: the notify call is missing");
     guard.mark("woken");

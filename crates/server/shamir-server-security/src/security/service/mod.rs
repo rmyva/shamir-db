@@ -113,6 +113,7 @@ RestartSec=5
 Type=notify
 # Recovery of a large data directory may take longer than the default 90 s.
 TimeoutStartSec=infinity
+TimeoutStopSec=180s
 LimitNOFILE=65536
 # A memory image would hold the private keys of the server.
 LimitCORE=0

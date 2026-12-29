@@ -23,7 +23,7 @@ export type WalRetentionExceeded = 'refuse_writes' | 'declare_gap';
 /** `completed_reseed` (S5c-X PR8) serves `min(confirmed, W)` with epoch-bump fencing after an unclean restart (safe convergence, not lossless); `durable` stays the default. */
 export type ReplicationServe = 'durable' | 'completed_reseed';
 /**
- * Sparse durability override; accepts positive safe numbers, bigint, or canonical decimal strings. String is the explicit lossless form for values above i64::MAX.
+ * Sparse durability override; accepts positive safe numbers, bigint, or canonical decimal strings.
  */
 export type U64Decimal = string;
 export interface DurabilityOverride {
@@ -36,14 +36,24 @@ export interface DurabilityOverride {
   /** Hard size limit of the changefeed journal (default 1 GiB). */
   changelog_retention_max_bytes?: number | bigint | U64Decimal;
 }
-/** Effective durability uses native integers up to i64::MAX, or decimal strings above i64::MAX; integer decoding yields number or bigint according to MessagePack width. */
+/** What the builders hand to the encoder: every limit is an exact bigint. */
+export interface NormalizedDurabilityOverride
+  extends Omit<
+    DurabilityOverride,
+    'wal_retention_max_bytes' | 'changelog_retention_max_age_secs' | 'changelog_retention_max_bytes'
+  > {
+  wal_retention_max_bytes?: bigint;
+  changelog_retention_max_age_secs?: bigint;
+  changelog_retention_max_bytes?: bigint;
+}
+/** Effective durability as the server reports it; every limit is an exact bigint. */
 export interface EffectiveDurability {
   wal_commit: WalCommit;
-  wal_retention_max_bytes: number | bigint | string;
+  wal_retention_max_bytes: bigint;
   on_wal_retention_exceeded: WalRetentionExceeded;
   replication_serve: ReplicationServe;
-  changelog_retention_max_age_secs?: number | bigint | string;
-  changelog_retention_max_bytes?: number | bigint | string;
+  changelog_retention_max_age_secs?: bigint;
+  changelog_retention_max_bytes?: bigint;
 }
 export interface DescribeRepoResponse {
   describe_repo: string;
@@ -288,7 +298,7 @@ export interface CreateDbOp {
 
 export interface CreateRepoOp {
   create_repo: string;
-  durability?: DurabilityOverride;
+  durability?: NormalizedDurabilityOverride;
   engine?: string;
   path?: string;
   tables?: string[];
@@ -297,7 +307,7 @@ export interface CreateRepoOp {
 
 export interface AlterRepoOp {
   alter_repo: string;
-  durability?: DurabilityOverride;
+  durability?: NormalizedDurabilityOverride;
 }
 
 export interface DescribeRepoOp {

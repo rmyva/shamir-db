@@ -564,7 +564,7 @@ async fn rv_tx_d54d3ee5_failed_drain_releases_drain_exclusive() {
     // The guard must have been dropped with the error path: a retrying
     // drain acquires the lock and completes. A leaked guard would never
     // release, so the timeout fires deterministically and the test fails.
-    let retry = tokio::time::timeout(Duration::from_millis(1000), mvcc.drain_to_history()).await;
+    let retry = tokio::time::timeout(Duration::from_secs(30), mvcc.drain_to_history()).await;
     assert!(
         retry.is_ok(),
         "RV-TX-D54D3EE5: drain_exclusive must be released after a failed drain"

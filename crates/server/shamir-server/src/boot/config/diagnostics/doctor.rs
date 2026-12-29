@@ -15,6 +15,7 @@ use shamir_db::engine::index2::IndexState;
 use shamir_db::engine::table::doctor::{Index2Health, IndexHealth, RepairReport, VerifyReport};
 use shamir_db::shamir_db::SystemStoreConfig;
 use shamir_db::ShamirDb;
+use shamir_sync::durability::maintenance_lock;
 use shamir_sync::format_stamp::{check_data_dir, inspect_gate, EpochPolicy, IgnoreSet, StampMode};
 
 use crate::config::Config;
@@ -234,6 +235,7 @@ struct DoctorReportJson {
 /// zero tables — the latter is fail-loud because the operator asked for a
 /// specific table and got silence.
 pub async fn run(config: &Config, args: &DoctorArgs) -> anyhow::Result<DoctorReport> {
+    let _maintenance = maintenance_lock::acquire(&config.data_dir)?;
     let meta_path = config.data_dir.join("shamir_db_meta.redb");
 
     // Format-stamp gate (design 3.3): read-only doctor must not leave a

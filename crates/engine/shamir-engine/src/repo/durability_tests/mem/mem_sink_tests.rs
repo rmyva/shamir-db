@@ -34,7 +34,7 @@ async fn mem_sink_keeps_r_equal_w_regardless_of_policy() {
         crate::repo::durability_policy::WalCommitTier::Buffered
     );
     drop(policy);
-    assert_eq!(repo.durability_metrics_snapshot().gauges[0], 1);
+    assert_eq!(repo.durability_metrics_snapshot().gauges[0], 0);
     let group = repo.wal_group().await.unwrap();
     assert_eq!(group.recoverable_through(), 0);
     let table = repo.get_table("items").await.unwrap();
@@ -48,7 +48,7 @@ async fn mem_sink_keeps_r_equal_w_regardless_of_policy() {
     drop(pin);
     assert_eq!(group.instance_sync_calls(), 0);
     assert_eq!(group.instance_sync_rounds(), 0);
-    assert_eq!(repo.durability_metrics_snapshot().gauges[0], 1);
+    assert_eq!(repo.durability_metrics_snapshot().gauges[0], 0);
     // Completion W, not append alone, publishes the RAM prefix.
     assert_eq!(group.recoverable_through(), version);
 }

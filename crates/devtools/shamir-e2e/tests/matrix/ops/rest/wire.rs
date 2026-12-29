@@ -282,23 +282,68 @@ async fn rest_and_stream_connections_share_the_per_ip_cap() {
         ..Default::default()
     })
     .await;
-    let client = Client::connect(options(fixture.tcp))
+    let rest_client = Client::connect(options(fixture.tcp))
         .await
-        .expect("connect");
+        .expect("REST probe client connect");
+    let rest_session = rest_client
+        .open_rest_session(&fixture.authority)
+        .await
+        .expect("open REST session before saturation");
+
+    let holders = [
+        rest_client,
+        Client::connect(options(fixture.tcp))
+            .await
+            .expect("second holder connect"),
+        Client::connect(options(fixture.tcp))
+            .await
+            .expect("third holder connect"),
+    ];
     let rest: SocketAddr = fixture.authority.parse().expect("socket address");
-    // Accepted in order, so these two hold the remaining slots.
-    let _first = TcpStream::connect(rest).await.expect("TCP connect");
-    let _second = TcpStream::connect(rest).await.expect("TCP connect");
+    let config = shamir_transport_tcp::tls::make_client_config_app_authenticated(
+        shamir_transport_tcp::tls::AppLayerServerAuth::exporter_bound(),
+    )
+    .expect("client TLS config");
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let mut third_hello = rustls::ClientConnection::new(config, name).expect("TLS client");
+    let mut hello = Vec::new();
+    third_hello
+        .write_tls(&mut hello)
+        .expect("encode ClientHello");
     let mut third = TcpStream::connect(rest).await.expect("TCP connect");
-    let mut byte = [0u8; 1];
-    let read = tokio::time::timeout(Duration::from_secs(3), third.read(&mut byte))
+    // Send a valid ClientHello so listener handshake expiry cannot explain a
+    // quick refusal at the saturated per-IP connection cap.
+    let _ = third.write_all(&hello).await;
+    let mut third_byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(30), third.read(&mut third_byte))
         .await
-        .expect("closed at once, not held until the handshake timeout");
+        .expect("third REST connection refusal hang bound");
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
     let refused: Result<Client, ClientError> = Client::connect(options(fixture.tcp)).await;
     assert!(refused.is_err(), "the stream listener shares the cap");
+    for holder in &holders {
+        holder
+            .ping()
+            .await
+            .expect("saturated slot holder remains live");
+    }
 
-    client.close().await;
+    let [control, second, third_holder] = holders;
+    second.close().await;
+    third_holder.close().await;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if rest_session.ping().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("REST becomes accessible after slots are released");
+    control.close().await;
     fixture.handle.shutdown().await;
 }
 

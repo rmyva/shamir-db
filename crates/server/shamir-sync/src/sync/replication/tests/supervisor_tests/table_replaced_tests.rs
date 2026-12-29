@@ -334,7 +334,7 @@ async fn an_upgraded_replica_records_its_tables_before_any_change_of_them() {
         ))
     });
     sup.reconcile().await;
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if pulls.load(Ordering::Acquire) >= 2 {
             break;
         }
@@ -494,7 +494,7 @@ async fn a_hello_that_failed_at_start_is_asked_again() {
     });
     sup.reconcile().await;
     // The second iteration asks again and records the listing.
-    for _ in 0..300 {
+    for _ in 0..3000 {
         if pulls.load(Ordering::Acquire) >= 3 {
             break;
         }

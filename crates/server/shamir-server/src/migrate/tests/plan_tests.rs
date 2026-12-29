@@ -73,16 +73,11 @@ fn plan_succeeds_while_another_owner_holds_the_maintenance_lock() {
 }
 
 #[test]
-fn current_noop_does_not_lock_or_read_bad_journal_or_backup_gate() {
+fn current_noop_does_not_lock_or_read_backup_gate() {
     let root = temp();
     let data = root.path().join("data");
     write_epoch(&data, 2);
     fs::write(data.join("payload.bin"), b"current data").unwrap();
-    fs::write(
-        data.join("format_migration.journal"),
-        b"not a valid journal\n",
-    )
-    .unwrap();
     let _held = crate::maintenance_lock::acquire(&data).expect("hold maintenance lock");
     let before = DirSnapshot::take(&data);
     let config = config(&data);
@@ -94,9 +89,34 @@ fn current_noop_does_not_lock_or_read_bad_journal_or_backup_gate() {
     assert!(result.result.is_ok(), "{}", result.stderr);
     assert_eq!(super::support::mapping_exit_code(&result.result), 0);
     assert!(result.stdout.contains("nothing to do"));
-    assert!(result.stdout.contains("journal: not consulted"));
+    assert!(result.stdout.contains("journal: nothing to resume"));
     assert!(result.stdout.contains("backup gate: not required"));
     assert!(!result.stdout.contains("missing-backup"));
+    before.assert_unchanged(&data);
+}
+
+/// The server refuses such a directory, so the command must not call it done.
+#[test]
+fn current_stamp_with_an_unreadable_journal_is_refused() {
+    let root = temp();
+    let data = root.path().join("data");
+    write_epoch(&data, 2);
+    fs::write(data.join("payload.bin"), b"current data").unwrap();
+    fs::write(
+        data.join("format_migration.journal"),
+        b"not a valid journal\n",
+    )
+    .unwrap();
+    let before = DirSnapshot::take(&data);
+
+    let result = invoke(&config(&data), &args(true, false, None, false));
+
+    let error = result.result.expect_err("an unreadable journal is refused");
+    assert!(
+        format!("{error:#}").contains("format_migration.journal"),
+        "{error:#}"
+    );
+    assert!(!result.stdout.contains("nothing to do"));
     before.assert_unchanged(&data);
 }
 

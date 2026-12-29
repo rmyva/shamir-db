@@ -1,6 +1,7 @@
+use std::io::Read;
 use std::path::Path;
 
-use super::record::JournalRecord;
+use super::record::{JournalRecord, MAX_JOURNAL_BYTES};
 
 /// Parse complete LF-terminated records; only a damaged trailing record is ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,10 +55,24 @@ pub(super) fn parse_records_with_prefix(
     Ok((records, accepted_bytes))
 }
 
+pub(super) fn read_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = crate::sync::durability::backup::open_plain_snapshot_file(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(std::io::Error::other(
+            "journal exceeds the maximum supported size",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Read and parse `<dir>/format_migration.journal`; absence means no progress.
 pub fn read(dir: &Path) -> Result<Vec<JournalRecord>, JournalParseError> {
     let path = dir.join(super::record::JOURNAL_FILE_NAME);
-    match std::fs::read(path) {
+    match read_bytes(&path) {
         Ok(bytes) => parse_records(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(JournalParseError {
@@ -65,4 +80,57 @@ pub fn read(dir: &Path) -> Result<Vec<JournalRecord>, JournalParseError> {
             message: error.to_string(),
         }),
     }
+}
+
+/// Return the target epoch only when every complete record is a valid prefix
+/// of one internally consistent migration chain.
+pub fn target_epoch(dir: &Path) -> Result<Option<u64>, JournalParseError> {
+    let path = dir.join(super::record::JOURNAL_FILE_NAME);
+    let bytes = match read_bytes(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(JournalParseError {
+                line: 0,
+                message: error.to_string(),
+            });
+        }
+    };
+    let records = parse_records(&bytes)?;
+    if !bytes.is_empty() && records.is_empty() {
+        return Err(JournalParseError {
+            line: 1,
+            message: "nonempty journal contains no complete records".to_owned(),
+        });
+    }
+    target_epoch_from_records(&records)
+}
+
+fn target_epoch_from_records(records: &[JournalRecord]) -> Result<Option<u64>, JournalParseError> {
+    let Some(JournalRecord::ChainStarted {
+        from_epoch,
+        to_epoch,
+        binary_version,
+        modules,
+        ..
+    }) = records.first()
+    else {
+        return if records.is_empty() {
+            Ok(None)
+        } else {
+            Err(JournalParseError {
+                line: 1,
+                message: "journal does not begin with chain_started".to_owned(),
+            })
+        };
+    };
+    if super::resume::resume_plan(records, modules, *from_epoch, *to_epoch, binary_version)
+        == super::resume::ResumePlan::Mismatch
+    {
+        return Err(JournalParseError {
+            line: records.len(),
+            message: "journal records contradict chain_started".to_owned(),
+        });
+    }
+    Ok(Some(*to_epoch))
 }

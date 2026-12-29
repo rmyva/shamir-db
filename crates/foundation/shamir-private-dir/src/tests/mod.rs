@@ -4,5 +4,6 @@
 
 mod create_tests;
 mod file_tests;
+mod private_dir_all_tests;
 mod secret_file_tests;
 mod verify_tests;

@@ -16,7 +16,7 @@ use shamir_query_types::admin::types::schema_migration::{
 
 use crate::schema_migration::PrefixCoverage;
 
-use super::harness::{
+use super::super::harness::{
     apply_result_value, body, bound, client_on, empty_journal_value, head_value, in_flight_value,
     is_status, migration_set, plan_result_value, populated_status_value, predecessor_value,
     read_request, respond_admin_payload, single_admin_op, with_error, with_in_flight, DB,
@@ -49,6 +49,8 @@ macro_rules! script_peer {
     }};
 }
 
+pub(crate) use script_peer;
+
 /// Happy path: explicit status, status then plan (predecessor guard),
 /// status then apply — each call's typed request is decoded from the real
 /// frame and each typed outcome decoded from the real response record.
@@ -62,7 +64,7 @@ async fn rust_migration_status_plan_apply_send_typed_admin_operations() {
     // 'static captures, and the Vec is asserted on after every peer join.
     let head_checksum = checksums[0];
     let next_checksum = checksums[1];
-    let target = super::harness::target();
+    let target = super::super::harness::target();
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
     let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
     let client = client_on(client_reader, client_to_server);
@@ -205,7 +207,7 @@ async fn rust_migration_status_plan_apply_send_typed_admin_operations() {
 async fn rust_migration_resume_from_in_doubt_status_sends_one_matching_apply() {
     let set = migration_set(&["mig_items", "mig_audit"]);
     let checksums: Vec<[u8; 32]> = set.checksums().to_vec();
-    let target = super::harness::target();
+    let target = super::super::harness::target();
     let in_doubt_head = with_in_flight(
         with_error(
             head_value("mig_items", 1, checksums[0]),
@@ -282,7 +284,7 @@ async fn rust_migration_resume_from_in_doubt_status_sends_one_matching_apply() {
 async fn rust_migration_multi_entry_verified_status_reports_exact_entries_and_generation() {
     let set = migration_set(&["mig_items", "mig_audit"]);
     let checksums: Vec<[u8; 32]> = set.checksums().to_vec();
-    let target = super::harness::target();
+    let target = super::super::harness::target();
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
     let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
     let client = client_on(client_reader, client_to_server);
@@ -346,7 +348,7 @@ async fn rust_migration_fresh_apply_pins_reported_fence_generation_and_last_entr
     // Copy the needed checksums out of the Vec: the spawned peer task needs
     // 'static captures, and the Vec is asserted on after the peer join.
     let next_checksum = checksums[2];
-    let target = super::harness::target();
+    let target = super::super::harness::target();
     let (client_to_server, server_reader) = tokio::io::duplex(64 * 1024);
     let (server_writer, client_reader) = tokio::io::duplex(64 * 1024);
     let client = client_on(client_reader, client_to_server);

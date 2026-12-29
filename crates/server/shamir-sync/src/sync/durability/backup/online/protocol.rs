@@ -27,7 +27,7 @@ use super::manifest::{self, ConsistencySection, WalDirEntry, WalSection, WalSegm
 use super::progress::{BackupProgress, BackupStage, CancelFlag};
 use super::snapshot_name;
 use super::wal_capture::{CapturedPoint, OnlineBackupPort, PortError, RepoSource};
-use crate::sync::durability::backup::{create_private_dir, ManifestFileEntry};
+use crate::sync::durability::backup::{create_snapshot_dir, ManifestFileEntry};
 
 /// One in-process backup permit (design 4.4 / D9): a second concurrent
 /// online backup is refused.
@@ -286,6 +286,7 @@ fn copy_token(error: &CopyError) -> String {
         CopyError::Dest { source, .. } => {
             format!("copy-destination-io-{}", kind_token(source.kind()))
         }
+        CopyError::SourceChanged { .. } => "copy-source-changed".to_string(),
         CopyError::RecopyCap(_) => "copy-recopy-cap".to_string(),
         CopyError::AuditFilesUnstable { .. } => "copy-audit-files-unstable".to_string(),
         CopyError::AuditListing { source } => format!("copy-io-{}", kind_token(source.kind())),
@@ -556,7 +557,7 @@ pub fn run_online_backup(
     // publishes a bare `Preparing` without a failed stage. A failure here
     // is a DESTINATION failure: the snapshot child is the protocol's own
     // output, never the source.
-    if let Err(error) = create_private_dir(&dir) {
+    if let Err(error) = create_snapshot_dir(&dir) {
         let error = dest_failed(BackupStage::Preparing, error);
         progress.record_failure(error.stage(), &error);
         return Err(error);
@@ -677,7 +678,7 @@ fn run_steps(
     // the existing cancellation check that observes it.
     #[cfg(test)]
     test_seams::fire_before_boundary(BackupStage::Copying);
-    copy_engine::run_data_dir_copy_pass(source_root, dest_dir, &wal_dirs, cancel, options)
+    copy_engine::run_data_dir_copy_pass(source_root, dest_dir, &wal_dirs, false, cancel, options)
         .map_err(|error| copy_failed(BackupStage::Copying, error))?;
 
     // E. Seal (design "Step 1d decisions" (a)/(b), Q12): per repo —
@@ -811,9 +812,15 @@ fn run_steps(
         }
         // Residual pass: NO gate (it holds no repo's seal) and NO cap
         // check — it is outside every hold; stage-boundary bounded.
-        recopy.residual =
-            copy_engine::run_data_dir_copy_pass(source_root, dest_dir, &exclude, cancel, options)
-                .map_err(|error| copy_failed(BackupStage::Sealing, error))?;
+        recopy.residual = copy_engine::run_data_dir_copy_pass(
+            source_root,
+            dest_dir,
+            &exclude,
+            true,
+            cancel,
+            options,
+        )
+        .map_err(|error| copy_failed(BackupStage::Sealing, error))?;
         recopy
     };
 

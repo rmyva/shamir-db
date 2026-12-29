@@ -70,7 +70,7 @@ pub fn launcher(dir: &Path) -> ServerLauncher {
     }
 }
 
-/// Recursive listing (relative path, size, mtime) of `dir`, excluding only
+/// Recursive listing (relative path, size, mtime of files) of `dir`, excluding only
 /// `.shamir.lock` — the lock file every Writer caller creates first.
 pub struct DirSnapshot {
     entries: Vec<(String, u64, SystemTime)>,
@@ -108,9 +108,11 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, SystemTime)>) {
             .expect("entry under root")
             .to_string_lossy()
             .to_string();
-        let meta = entry.metadata().expect("metadata");
+        // Fresh metadata, and no directory times: NTFS updates both late, and
+        // the listing already records every entry created or removed inside.
+        let meta = fs::symlink_metadata(&path).expect("metadata");
         let (size, mtime) = if meta.is_dir() {
-            (0, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+            (0, SystemTime::UNIX_EPOCH)
         } else {
             (
                 meta.len(),
@@ -129,6 +131,11 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64, SystemTime)>) {
 pub fn write_same_version_stamp(dir: &Path, epoch: u64) {
     let stamp = FormatStamp::with_epoch(epoch, env!("CARGO_PKG_VERSION"), FIXTURE_UNIX_MS);
     write_stamp(dir, &stamp).expect("write fixture stamp");
+}
+
+/// Write a valid stamp one epoch beyond this binary, using its own version.
+pub fn write_newer_stamp(dir: &Path) {
+    write_same_version_stamp(dir, compiled_current_epoch().saturating_add(1));
 }
 
 /// Path of the compiled constants for fixtures that need "always newer".

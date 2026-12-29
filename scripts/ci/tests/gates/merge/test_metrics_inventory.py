@@ -76,6 +76,13 @@ class InventoryTests(unittest.TestCase):
         self.write_dashboard("",broken=True); self.assertTrue(self.errors()[0].startswith(f"invalid dashboard JSON {self.dashboard}")); self.assertEqual(len(self.errors()),1)
     def test_broken_rule_json(self):
         self.write_rules(broken=True); self.assertTrue(self.errors()[0].startswith(f"invalid rule JSON {self.rules}")); self.assertEqual(len(self.errors()),1)
+    def test_family_written_as_text_is_exported(self):
+        guide=self.guide.read_text(encoding="utf-8").replace("Prose","| `shamir_text_family{table}` | gauge |\nProse",1)
+        self.guide.write_text(guide,encoding="utf-8")
+        self.assertEqual(self.errors(),["documented not exported: shamir_text_family"])
+        (self.root/"crates/server/text_export.rs").write_text('fn render() { text.push_str("# HELP shamir_text_family Help\\n# TYPE shamir_text_family gauge\\n"); }',encoding="utf-8")
+        self.assertEqual(self.errors(),[])
+        self.assertEqual(mi.exported(self.root)[1]["shamir_text_family"],"gauge")
     def test_manual_family_missing_child_rejected(self):
         src=self.root/"crates/server/shamir-server-security/src/security/observability/export/engine.rs"; src.parent.mkdir(parents=True)
         src.write_text('"shamir_query_duration_seconds" "_bucket" "_sum"',encoding="utf-8")

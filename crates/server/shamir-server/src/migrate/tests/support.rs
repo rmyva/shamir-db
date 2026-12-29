@@ -302,7 +302,6 @@ impl DirSnapshot {
 }
 
 fn snapshot_walk(root: &Path, directory: &Path, output: &mut Vec<SnapshotEntry>) {
-    let metadata = fs::metadata(directory).expect("directory metadata");
     let relative_path = directory
         .strip_prefix(root)
         .expect("directory is beneath snapshot root")
@@ -311,12 +310,14 @@ fn snapshot_walk(root: &Path, directory: &Path, output: &mut Vec<SnapshotEntry>)
         relative_path,
         directory: true,
         bytes: None,
-        modified: metadata.modified().expect("directory mtime"),
+        // NTFS updates directory times late; the listing records what appears
+        // in or leaves the directory.
+        modified: UNIX_EPOCH,
     });
     for entry in fs::read_dir(directory).expect("read snapshot directory") {
         let entry = entry.expect("read directory entry");
         let path = entry.path();
-        let metadata = entry.metadata().expect("entry metadata");
+        let metadata = fs::symlink_metadata(&path).expect("entry metadata");
         let relative_path = path
             .strip_prefix(root)
             .expect("entry is beneath snapshot root")

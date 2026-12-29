@@ -97,15 +97,30 @@ async fn dim_mismatch_rejected() {
 async fn upsert_replaces() {
     let adapter = BruteForceAdapter::new(2, VectorMetric::L2);
     adapter.upsert(rid(1), &[0.0, 0.0]).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while adapter.len() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     adapter.upsert(rid(1), &[10.0, 10.0]).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
+    let results = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let results = adapter
+                .search(&[10.0, 10.0], 1, SearchOpts::default(), None)
+                .await
+                .unwrap();
+            if results.len() == 1 && results[0].1 < 0.01 {
+                break results;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(adapter.len(), 1);
-    let results = adapter
-        .search(&[10.0, 10.0], 1, SearchOpts::default(), None)
-        .await
-        .unwrap();
     assert_eq!(results[0].0, rid(1));
     assert!(results[0].1 < 0.01);
 }

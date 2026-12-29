@@ -221,13 +221,13 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
     router.route(pushFromLiteral(CLOSED_SAME_SEQ_HEX)); // sub 1 seq100 closed
     const seen: string[] = [];
     const handle = new SubscriptionHandle(1, router);
-    void (async () => {
+    const consumer = (async () => {
       for await (const ev of handle) seen.push(ev.kind);
     })();
     // The first registration flushes the queue into the handle; a SECOND
     // registration of the same sub afterwards must not resurrect it.
     router.register(1, (ev) => seen.push('router:' + ev.kind));
-    await new Promise((r) => setTimeout(r, 10));
+    await consumer;
     // The terminal Closed is NOT delivered as an event; the queued Gap
     // was delivered first (not erased), then the stream ended.
     expect(seen).toEqual(['gap']);

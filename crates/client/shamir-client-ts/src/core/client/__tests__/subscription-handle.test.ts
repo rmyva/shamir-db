@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { SubscriptionRouter } from '../subscription-router.js';
 import { SubscriptionHandle } from '../subscription-handle.js';
 import type { SubId } from '../../types/stream/subscribe.js';
@@ -80,8 +80,8 @@ describe('SubscriptionHandle', () => {
     router.route({ push: 'event', sub: 5, seq: 20 });
     router.route({ push: 'closed', sub: 5, seq: 30 });
 
-    await new Promise((r) => setTimeout(r, 10));
-    expect(events).toEqual([10, 20]);
+    await vi.waitFor(() => expect(events).toEqual([10, 20]), { timeout: 30_000 });
+    expect((await handle.next()).done).toBe(true);
   });
 
   it('return() closes immediately', async () => {

@@ -87,7 +87,7 @@ async fn pessimistic_lock_released_when_repo_wal_init_fails_on_commit() {
     // this read blocks forever — bounded so a real regression fails fast
     // and clearly instead of hanging the test run.
     let (tx2, _g2) = repo.begin_tx(IsolationLevel::Pessimistic).await.unwrap();
-    let read = tokio::time::timeout(Duration::from_secs(3), tbl.read_one_tx(rid, Some(&tx2)))
+    let read = tokio::time::timeout(Duration::from_secs(30), tbl.read_one_tx(rid, Some(&tx2)))
         .await
         .expect(
             "DEADLOCK: second Level-3 tx hung on tx1's key after tx1's commit failed at \

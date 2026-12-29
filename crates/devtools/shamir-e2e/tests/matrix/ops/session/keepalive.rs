@@ -5,7 +5,8 @@ use std::time::Duration;
 use shamir_client::builder::batch::subscribe::Subscribe;
 use shamir_client::builder::write::{doc, Insert};
 use shamir_client::{Client, NamedPushData};
-use shamir_connect::common::time::ns;
+use shamir_connect::common::handle::SessionIdentity;
+use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_query_types::TableRef;
 
 use crate::common::{boot, create_db_and_items, options};
@@ -44,11 +45,30 @@ async fn a_quiet_subscriber_pings_so_its_session_is_not_idle() {
         .named_subscription(&reply, &reply.handles)
         .expect("granted");
 
-    // Neither sends anything on its own behalf from here on.
-    for _ in 0..2 {
-        matrix.handle.age_sessions(AGE_NS);
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    // The setup client is closed; observe the watcher's own family activity
+    // directly so the observation does not refresh that session itself.
+    let watcher_identity = SessionIdentity::from_bytes(watcher.session_id());
+    let activity_before_age = UnixNanos::now().as_u64();
+    matrix.handle.age_sessions(AGE_NS);
+    tokio::time::timeout(AWAIT, async {
+        loop {
+            let last_activity = matrix
+                .handle
+                .session_families()
+                .last_activity_ns(&watcher_identity)
+                .expect("watcher family remains present");
+            if last_activity >= activity_before_age {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("watcher keepalive must refresh its family after first age");
+
+    // The watcher was observed refreshed after the first age; the second age
+    // expires the silent session while the watcher remains active.
+    matrix.handle.age_sessions(AGE_NS);
 
     assert!(silent.ping().await.is_err(), "an idle session expires");
     watcher.ping().await.expect("the pinged session stays");

@@ -1,11 +1,11 @@
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::format_stamp::io::atomic_write::fsync_dir;
 
-use super::reader::parse_records_with_prefix;
-use super::record::{JournalRecord, JOURNAL_FILE_NAME};
+use super::reader::{parse_records_with_prefix, read_bytes};
+use super::record::{JournalRecord, JOURNAL_FILE_NAME, MAX_JOURNAL_BYTES};
 use crate::format_stamp::migration::MigrationError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,7 @@ impl JournalWriter {
     /// Open an existing journal, discarding a torn final suffix so crash-safe resume appends after the last complete record.
     pub fn open_existing(dir: &Path) -> Result<Self, MigrationError> {
         let path = dir.join(JOURNAL_FILE_NAME);
-        let bytes = fs::read(&path).map_err(|source| journal_error(dir, source))?;
+        let bytes = read_bytes(&path).map_err(|source| journal_error(dir, source))?;
         let (_, accepted_bytes) = parse_records_with_prefix(&bytes)
             .map_err(|error| journal_error(dir, std::io::Error::other(error.message)))?;
         if accepted_bytes != bytes.len() {
@@ -93,6 +93,25 @@ impl JournalWriter {
             .append(true)
             .open(&self.path)
             .map_err(|source| journal_error(&self.dir, source))?;
+        let file_len = file
+            .metadata()
+            .map_err(|source| journal_error(&self.dir, source))?
+            .len();
+        let line_len = u64::try_from(line.len()).map_err(|_| {
+            journal_error(
+                &self.dir,
+                std::io::Error::other("journal line length overflow"),
+            )
+        })?;
+        if file_len
+            .checked_add(line_len)
+            .is_none_or(|len| len > MAX_JOURNAL_BYTES)
+        {
+            return Err(journal_error(
+                &self.dir,
+                std::io::Error::other("journal exceeds the maximum supported size"),
+            ));
+        }
         file.write_all(&line)
             .map_err(|source| journal_error(&self.dir, source))?;
         file.sync_all()

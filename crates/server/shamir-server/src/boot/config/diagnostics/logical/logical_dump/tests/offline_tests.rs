@@ -10,6 +10,7 @@ use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::filter;
 use shamir_query_builder::{doc, write};
+use shamir_sync::format_stamp::EpochPolicy;
 use shamir_sync::replication_seed::{verify_dump_file, DumpReader, LogicalValue, PortableItem};
 use shamir_types::types::value::QueryValue;
 use tokio::runtime::{Builder, Runtime};
@@ -20,6 +21,8 @@ use super::super::{
     export, write_live_export, ExportObserver, ExportProgress, LiveExport, LogicalExportArgs,
     SecuritySource,
 };
+use crate::logical_import::{import, LogicalImportArgs, LogicalImportError};
+use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 
 fn runtime() -> Runtime {
     Builder::new_current_thread().enable_all().build().unwrap()
@@ -294,6 +297,55 @@ fn locked_directory_is_refused_before_catalogue_open() {
     no_stage(dir.path());
     drop(lock);
     let _released = crate::maintenance_lock::acquire(dir.path()).unwrap();
+}
+
+#[test]
+fn import_retry_refuses_matching_receipt_with_newer_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    runtime().block_on(fixture(dir.path(), false));
+    let artifact = dir.path().join("dump.mpack");
+    runtime()
+        .block_on(export(
+            dir.path(),
+            &args(&artifact),
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    let target = dir.path().join("imported");
+    let import_args = LogicalImportArgs {
+        input: artifact,
+        target: target.clone(),
+        schema_only: false,
+        as_db: None,
+    };
+    runtime()
+        .block_on(import(import_args.clone(), CancellationToken::new()))
+        .expect("initial import creates matching receipt");
+    let lock = crate::maintenance_lock::acquire(&target).expect("hold target lock");
+    let before = DirSnapshot::take(&target);
+    let error = runtime()
+        .block_on(import(import_args.clone(), CancellationToken::new()))
+        .expect_err("retry refuses a contended target");
+    assert!(matches!(error, LogicalImportError::Lock(_)), "{error}");
+    before.assert_unchanged(&target);
+    drop(lock);
+
+    write_newer_stamp(&target);
+
+    let before = DirSnapshot::take(&target);
+    let error = runtime()
+        .block_on(import(import_args, CancellationToken::new()))
+        .expect_err("retry refuses a matching receipt with a newer format stamp");
+
+    let newer = EpochPolicy::compiled().current.saturating_add(1);
+    assert!(
+        matches!(
+            &error,
+            LogicalImportError::Receipt(message) if message.contains(&format!("format epoch {newer}"))
+        ),
+        "{error}"
+    );
+    before.assert_unchanged(&target);
 }
 
 #[test]

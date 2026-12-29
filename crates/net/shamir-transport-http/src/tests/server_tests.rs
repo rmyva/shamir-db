@@ -1,12 +1,16 @@
 //! End-to-end HTTP server tests over real TLS connections.
 
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 use crate::dispatch::{
-    RestDispatchError, RestDispatcher, RestSessionVerifier, RestUnsupportedOperation,
-    RestVerifyError,
+    RestConnectionGate, RestDispatchError, RestDispatcher, RestHeld, RestSessionVerifier,
+    RestUnsupportedOperation, RestVerifyError,
 };
 use crate::tests::support::*;
 use crate::{RestLimits, RestServerConfig};
@@ -448,4 +452,82 @@ async fn dispatch_errors_map_to_typed_statuses() {
         assert_eq!(verifier.calls(), 1);
         server.stop().await;
     }
+}
+
+/// Gate counting the connection slots that are held right now.
+#[derive(Default)]
+struct CountingGate {
+    live: Arc<AtomicUsize>,
+    released: Arc<Notify>,
+}
+
+/// One held slot of [`CountingGate`].
+struct CountedSlot {
+    live: Arc<AtomicUsize>,
+    released: Arc<Notify>,
+}
+
+impl RestConnectionGate for CountingGate {
+    fn admit(&self, _peer: IpAddr) -> Option<RestHeld> {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(CountedSlot {
+            live: Arc::clone(&self.live),
+            released: Arc::clone(&self.released),
+        }))
+    }
+}
+
+impl Drop for CountedSlot {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.released.notify_one();
+    }
+}
+
+/// A connection keeps its slot from admission until its response is sent.
+#[tokio::test]
+async fn connection_holds_its_slot_until_it_is_served() {
+    let gate = CountingGate::default();
+    let live = Arc::clone(&gate.live);
+    let released = Arc::clone(&gate.released);
+    let config = default_config().with_limits(RestLimits {
+        head_timeout: Duration::from_secs(600),
+        ..RestLimits::default()
+    });
+    let server = spawn_gated_server(
+        config,
+        Arc::new(AcceptVerifier::accepting()),
+        Arc::new(RecordingDispatcher::replying(vec![1])),
+        Arc::new(gate),
+    )
+    .await;
+
+    // The finished TLS handshake proves the server is past the admission.
+    let mut stream = server.connect().await;
+    assert_eq!(live.load(Ordering::SeqCst), 1, "held after the handshake");
+    let raw = http_request(
+        "GET",
+        "/shamir/v1/ping",
+        &[header("Host", "api.example:8443")],
+        b"",
+    );
+    let (head_start, head_end) = raw.split_at(raw.len() / 2);
+    stream.write_all(head_start).await.unwrap();
+    stream.flush().await.unwrap();
+    assert_eq!(
+        live.load(Ordering::SeqCst),
+        1,
+        "held while the head arrives"
+    );
+
+    stream.write_all(head_end).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    assert_eq!(parse_response(&response).status, 200);
+    tokio::time::timeout(Duration::from_secs(30), released.notified())
+        .await
+        .expect("the slot is released after the response");
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    server.stop().await;
 }

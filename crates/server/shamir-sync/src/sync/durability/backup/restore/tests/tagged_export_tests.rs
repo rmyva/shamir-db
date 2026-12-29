@@ -23,7 +23,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
+use shamir_connect::common::crypto::StoredKey;
+use shamir_connect::common::kdf_params::KdfParams;
+use shamir_connect::server::admin::UserDirectory;
+use shamir_connect::server::user_record::UserRecord;
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 use crate::sync::durability::backup::offline::{
     verify_manifest, BackupError, Manifest, ManifestFileEntry, SNAPSHOT_LEASE_FILE_NAME,
@@ -32,7 +37,10 @@ use crate::sync::durability::backup::online::copy_engine::hash_file;
 use crate::sync::durability::backup::online::manifest as manifest_v2;
 use crate::sync::durability::backup::online::manifest::BackupKind;
 use crate::sync::durability::backup::online::manifest::BACKUP_META_FILE_NAME;
-use crate::sync::durability::backup::restore::{restore_with_probe, RestoreError};
+use crate::sync::durability::backup::restore::{
+    open_and_invalidate_users, restore_with_probe, RestoreError,
+};
+use crate::user_directory::FjallUserDirectory;
 
 const LISTED_PAYLOAD: &str = "payload/keeper.bin";
 const TIMESTAMPED_NAME: &str = "20200101_000001";
@@ -663,4 +671,33 @@ fn public_restore_rejects_legacy_reserved_catalogue_without_mutating_target_and_
         fs::read(fresh.join("payload.txt")).expect("restored payload"),
         b"plain snapshot"
     );
+}
+
+/// An account whose sessions already end later keeps that moment, but the
+/// restore still quarantines it: the two counts are not the same number.
+#[test]
+fn quarantined_accounts_are_counted_apart_from_ended_sessions() {
+    let staged = TempDir::new().expect("staged copy");
+    let now = 1_000;
+    {
+        let users = FjallUserDirectory::open(staged.path().join("users")).expect("open users");
+        for (name, invalid_before) in [("past", 0), ("future", now + 1)] {
+            users
+                .insert(
+                    name.to_owned(),
+                    UserRecord {
+                        salt: [7; 16],
+                        stored_key: StoredKey([8; 32]),
+                        server_key: Zeroizing::new([9; 32]),
+                        kdf_params: KdfParams::DEFAULT,
+                        tickets_invalid_before_ns: invalid_before,
+                    },
+                )
+                .expect("insert user");
+        }
+    }
+
+    let counts = open_and_invalidate_users(staged.path(), now).expect("quarantine");
+
+    assert_eq!(counts, (1, 2), "(sessions ended, accounts quarantined)");
 }

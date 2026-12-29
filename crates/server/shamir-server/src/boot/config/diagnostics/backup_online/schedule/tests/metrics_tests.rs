@@ -16,11 +16,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serial_test::serial;
 use shamir_test_diag::try_install_global_tracing_ring;
 use tempfile::TempDir;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::super::super::metrics::{
-    arm_action, backup_metrics_snapshot, enable_schedule, install_backup_meta_store, note_success,
-    set_export_last_success_for_test, ArmingAction, ClockOverride, ScheduleInfo, ScheduleState,
+    arm_action, backup_metrics_snapshot, disable_schedule_if, enable_schedule,
+    install_backup_meta_store, note_success, set_export_last_success_for_test, ArmingAction,
+    ClockOverride, ScheduleInfo, ScheduleState,
 };
+use super::super::runner::{next_deadline, spawn_for_test};
+use super::two_registry_sections::{registry_fixture, schedule_for};
 use crate::server_meta::ServerMetaStore;
 
 /// 2023-11-14T22:13:20Z — arbitrary but fixed, so no assertion reads the real
@@ -340,6 +345,90 @@ fn next_run_cell_is_the_u64_boundary_and_fences_stale_generations() {
     );
 }
 
+#[serial]
+#[test]
+fn older_scheduler_exit_does_not_clear_newer_process_schedule() {
+    let older = enable_schedule();
+    let newer = enable_schedule();
+    disable_schedule_if(&older);
+    let snapshot = backup_metrics_snapshot();
+    assert!(snapshot.schedule_enabled);
+    assert_ne!(snapshot.schedule_started_timestamp_seconds, 0);
+    disable_schedule_if(&newer);
+    assert!(!backup_metrics_snapshot().schedule_enabled);
+}
+
+/// Two servers in one process: the one that stops takes only its own schedule
+/// with it, so the alerts still cover the other.
+#[serial]
+#[test]
+fn newer_scheduler_exit_leaves_the_older_one_in_the_gauge() {
+    let older = enable_schedule();
+    let newer = enable_schedule();
+    disable_schedule_if(&newer);
+    let snapshot = backup_metrics_snapshot();
+    assert!(snapshot.schedule_enabled);
+    assert_eq!(snapshot.schedule_started_timestamp_seconds, *older);
+    disable_schedule_if(&older);
+    assert!(!backup_metrics_snapshot().schedule_enabled);
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_exit_clears_global_and_registry_schedule_state() {
+    assert!(
+        next_deadline(Instant::now(), Duration::MAX, Instant::now()).is_none(),
+        "an unrepresentable next deadline must end the scheduler loop"
+    );
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let (_db, registry) =
+        tokio::time::timeout(Duration::from_secs(120), registry_fixture(root.path()))
+            .await
+            .expect("bounded registry fixture");
+    let task = spawn_for_test(
+        schedule_for(&root.path().join("unused-backup"), Duration::MAX),
+        Arc::clone(&registry),
+        "runner-exit-test".into(),
+        CancellationToken::new(),
+        Duration::MAX,
+        |_| {},
+        || {},
+    );
+    tokio::time::timeout(Duration::from_secs(120), task)
+        .await
+        .expect("bounded scheduler exit")
+        .expect("scheduler joins");
+
+    let snapshot = backup_metrics_snapshot();
+    assert!(!snapshot.schedule_enabled, "runner guard clears the gauge");
+    assert_eq!(
+        snapshot.schedule_started_timestamp_seconds, 0,
+        "runner guard clears the start timestamp"
+    );
+    assert!(
+        registry.schedule_cell().snapshot().is_none(),
+        "runner guard clears this registry's schedule cell"
+    );
+}
+
+#[test]
+fn conditional_schedule_clear_rechecks_identity_after_rcu_conflict() {
+    let started = Arc::new(1);
+    let newer_started = Arc::new(1);
+    let state = arc_swap::ArcSwap::from_pointee(vec![Arc::clone(&started)]);
+    super::super::super::metrics::clear_schedule_if(&state, &started, || {
+        state.store(Arc::new(vec![Arc::clone(&newer_started)]));
+    });
+    assert!(
+        state
+            .load()
+            .first()
+            .is_some_and(|remaining| Arc::ptr_eq(remaining, &newer_started)),
+        "a replacement installed after the stale observation must survive RCU retry"
+    );
+}
+
 /// A relaunch WITHOUT a schedule must not inherit the process-global
 /// `schedule_enabled` flag: the disarm path clears the cell, so the
 /// stale-backup alert cannot fire for a schedule-less server.
@@ -353,7 +442,7 @@ fn next_run_cell_is_the_u64_boundary_and_fences_stale_generations() {
 fn schedule_less_install_clears_the_process_global_schedule_enabled_flag() {
     set_export_last_success_for_test(0);
 
-    enable_schedule();
+    let old_generation = enable_schedule();
     let enabled = backup_metrics_snapshot();
     assert!(
         enabled.schedule_enabled,
@@ -375,6 +464,7 @@ fn schedule_less_install_clears_the_process_global_schedule_enabled_flag() {
         disabled.schedule_started_timestamp_seconds, 0,
         "the started stamp is reset, not merely hidden"
     );
+    disable_schedule_if(&old_generation);
 
     set_export_last_success_for_test(0);
 }

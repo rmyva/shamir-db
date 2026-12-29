@@ -54,7 +54,10 @@ fn warn_risky_origins(addr: SocketAddr, policy: &BrowserOriginPolicy) {
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{Config, ListenerConfig, ListenerKind, ProfileKind};
+use crate::config::{
+    listener_kind_name, listener_pair_supported, profile_kind_name, Config, ListenerConfig,
+    ListenerKind, ProfileKind,
+};
 use crate::conn_limiter::ConnLimiter;
 use crate::connection::{ConnTasks, ConnectionContext};
 use crate::server::boot_error::BootError;
@@ -240,6 +243,16 @@ pub(super) async fn spawn_listeners(
             listener_tasks.push(task);
         }
         for l in &config.listeners {
+            if !l
+                .profile
+                .is_some_and(|profile| listener_pair_supported(l.kind, profile))
+            {
+                return Err(BootError::Bind(format!(
+                    "unsupported listener pair: kind={}, profile={}",
+                    listener_kind_name(l.kind),
+                    l.profile.map_or("unset", profile_kind_name)
+                )));
+            }
             // Local IPC (`kind: unix`) addresses a filesystem path / pipe
             // name, not a `SocketAddr` — handled entirely on its own path,
             // separate from the TCP/WS SocketAddr-based dispatch below
@@ -312,14 +325,11 @@ pub(super) async fn spawn_listeners(
                     )
                 }
                 (kind, profile) => {
-                    tracing::warn!(
-                        addr = %addr,
-                        ?kind,
-                        ?profile,
-                        "listener skipped (unsupported MVP combination)",
-                    );
-                    bound_addrs.push(None);
-                    continue;
+                    return Err(BootError::Bind(format!(
+                        "unsupported listener pair: kind={}, profile={}",
+                        listener_kind_name(kind),
+                        profile.map_or("unset", profile_kind_name)
+                    )));
                 }
             };
 

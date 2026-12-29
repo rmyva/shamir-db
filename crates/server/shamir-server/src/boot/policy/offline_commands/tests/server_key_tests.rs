@@ -2,12 +2,14 @@
 
 use clap::Parser;
 use shamir_connect::common::crypto::sha256;
+use shamir_sync::format_stamp::StampError;
 use tempfile::TempDir;
 
 use crate::audit_appender::FjallAuditAppender;
 use crate::server::{Cli, Subcmd};
 use crate::server_key::{run, ReplaceKeyError, ReplaceServerKeyArgs, ReplaceServerKeyReport};
 use crate::server_meta::ServerMetaStore;
+use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 
 #[derive(Debug, PartialEq, Eq)]
 struct Keys {
@@ -115,6 +117,23 @@ fn an_unconfirmed_run_changes_nothing() {
 
     assert!(matches!(refused, Err(ReplaceKeyError::Declined)));
     assert_eq!(keys(&temp), before);
+}
+
+#[test]
+fn newer_format_refuses_key_replacement_without_changes() {
+    let temp = data_dir();
+    write_newer_stamp(temp.path());
+    let before = DirSnapshot::take(temp.path());
+    let refused = replace(&temp, true);
+
+    assert!(
+        matches!(
+            refused,
+            Err(ReplaceKeyError::Format(StampError::NewerEpoch { .. }))
+        ),
+        "{refused:?}"
+    );
+    before.assert_unchanged(temp.path());
 }
 
 #[test]

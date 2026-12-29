@@ -2,6 +2,7 @@
 //! and log lines, logins.
 
 use crate::security::observability::logging::lost_log_lines;
+use shamir_connect::server::handshake::AUTH_ATTEMPT_RESULTS;
 
 /// The sinks count their own losses; a scrape copies the total.
 pub(crate) fn record_process_counters() {
@@ -33,18 +34,9 @@ pub(crate) fn register_process_counters() {
         metrics::Unit::Count,
         "Number of authentication attempts, bucketed by terminal result \
          label: success / bad_proof / locked_out / unknown_user / \
-         rate_limited / unsupported_version / policy / io_or_decode"
+         rate_limited / unsupported_version / policy / io_or_decode / admission"
     );
-    for label in [
-        "success",
-        "bad_proof",
-        "locked_out",
-        "unknown_user",
-        "rate_limited",
-        "unsupported_version",
-        "policy",
-        "io_or_decode",
-    ] {
-        metrics::counter!("auth_attempts_total", "result" => label).increment(0);
+    for label in AUTH_ATTEMPT_RESULTS {
+        metrics::counter!("auth_attempts_total", "result" => *label).increment(0);
     }
 }

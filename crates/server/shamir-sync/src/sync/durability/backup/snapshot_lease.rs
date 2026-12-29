@@ -33,15 +33,12 @@ pub(super) enum SourceSnapshot {
     Managed { canonical: PathBuf, lease: File },
 }
 
-/// A new directory only its owner can enter (Unix `0700`): a snapshot or a
-/// staged tree holds the server's secrets. Fails if `path` exists.
+/// A new directory for a staged tree that becomes a data directory: on Unix
+/// only its owner can enter (`0700`). On Windows it takes the rights of its
+/// parent, because the service account, not the operator who runs the command,
+/// has to open it afterwards. Fails if `path` exists.
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     owner_only().create(path)
-}
-
-/// [`create_private_dir`] with the missing parents, accepting what exists.
-pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
-    owner_only().recursive(true).create(path)
 }
 
 #[cfg(unix)]
@@ -54,6 +51,18 @@ fn owner_only() -> fs::DirBuilder {
 #[cfg(not(unix))]
 fn owner_only() -> fs::DirBuilder {
     fs::DirBuilder::new()
+}
+
+/// A new snapshot directory only its owner can enter, on every platform: it
+/// holds the server's secrets. Fails if `path` exists.
+pub(crate) fn create_snapshot_dir(path: &Path) -> io::Result<()> {
+    shamir_private_dir::create_exclusive_private_dir(path)
+}
+
+/// The root of the snapshots with all missing parents. Existing parents are
+/// preserved; every newly-created directory is owner-private on all platforms.
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
+    shamir_private_dir::create_private_dir_all(path)
 }
 
 /// Provision the stable marker in a managed root before retention can

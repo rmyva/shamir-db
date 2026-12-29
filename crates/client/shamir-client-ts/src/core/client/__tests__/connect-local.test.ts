@@ -549,7 +549,7 @@ describe('ShamirClient.connectLocal', () => {
     // ── the first client request arrives as an authenticated proof frame ──
     // Send order: auth_init, client proof, activation confirm, request.
     const pending = client.ping();
-    await waitFor(() => socket.sent.length >= 4, 2000, 'proof request frame');
+    await waitFor(() => socket.sent.length >= 4, 30_000, 'proof request frame');
     const proof = decodeProofRequestFrame(socket.sent[3].subarray(4));
     expect(proof.envelope.handleDigest).toEqual(grantHandle.digest(platform));
     expect(proof.envelope.generation).toBe(0n);

@@ -3,7 +3,7 @@ use std::io::Write;
 
 use crate::format_stamp::migration::{
     parse_records, read, JournalRecord, JournalWriter, MigrationError, ModuleDescriptor,
-    JOURNAL_FILE_NAME,
+    JOURNAL_FILE_NAME, MAX_JOURNAL_BYTES,
 };
 use crate::format_stamp::tests::support::dir_snapshot::DirSnapshot;
 use crate::format_stamp::tests::support::stamp_fixture::{
@@ -119,6 +119,62 @@ fn journal_append_is_atomic_and_fsynced_per_record() {
     assert!(sync_error > 0);
     assert!(append_body.contains("OpenOptions::new()"));
     assert!(append_body.contains(".append(true)"));
+}
+
+#[test]
+fn journal_writer_keeps_every_emitted_history_within_read_limit() {
+    let temp = temp_dir();
+    let dir = temp.path();
+    let writer = JournalWriter::create(dir).expect("create journal");
+    let mut record = JournalRecord::ChainStarted {
+        from_epoch: 1,
+        to_epoch: 2,
+        binary_version: String::new(),
+        modules: vec!["e0001_0002".to_owned()],
+        unix_ms: 1,
+    };
+    let base_size = serde_json::to_vec(&record)
+        .expect("encode base record")
+        .len()
+        + 1;
+    let JournalRecord::ChainStarted { binary_version, .. } = &mut record else {
+        unreachable!()
+    };
+    binary_version.push_str(&"v".repeat(MAX_JOURNAL_BYTES as usize - base_size));
+    assert_eq!(
+        serde_json::to_vec(&record)
+            .expect("serialize exact boundary record")
+            .len()
+            + 1,
+        MAX_JOURNAL_BYTES as usize
+    );
+    writer
+        .append(&record)
+        .expect("append exact boundary record");
+    assert!(read(dir).is_ok(), "writer output must remain readable");
+    let before = fs::read(dir.join(JOURNAL_FILE_NAME)).expect("read capped history");
+    assert!(matches!(
+        writer.append(&record),
+        Err(MigrationError::Journal { .. })
+    ));
+    assert_eq!(
+        fs::read(dir.join(JOURNAL_FILE_NAME)).expect("history unchanged after refused append"),
+        before
+    );
+    assert_eq!(
+        read(dir).expect("boundary history remains readable"),
+        vec![record]
+    );
+}
+
+#[test]
+fn journal_reader_refuses_oversized_history_without_mutating_it() {
+    let temp = temp_dir();
+    let path = temp.path().join(JOURNAL_FILE_NAME);
+    let bytes = vec![b'x'; MAX_JOURNAL_BYTES as usize + 1];
+    fs::write(&path, &bytes).expect("write oversized bytes");
+    assert!(read(temp.path()).is_err());
+    assert_eq!(fs::read(&path).expect("oversized bytes remain"), bytes);
 }
 
 static FIRST_DESCRIPTOR: ModuleDescriptor = ModuleDescriptor {

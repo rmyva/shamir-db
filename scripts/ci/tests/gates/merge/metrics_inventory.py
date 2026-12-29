@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[5]
 NAME = re.compile(r"^[a-z_][a-z0-9_]*$")
 MACRO = re.compile(r'metrics::(counter|gauge|histogram)!\s*\(\s*"([A-Za-z_:][A-Za-z0-9_:]*)"')
+TYPE_LINE = re.compile(r"# TYPE ([A-Za-z_:][A-Za-z0-9_:]*) (counter|gauge)\b")
 FUNC = set("rate irate increase histogram_quantile sum avg min max count by without ignoring on group_left group_right time label_values deriv clamp_min clamp_max topk bottomk offset and or unless vector scalar absent".split())
 # Written by Prometheus itself for every scrape target.
 SCRAPER_METRICS = {"up"}
@@ -58,6 +59,8 @@ def exported(root: Path):
         for typ,n in MACRO.findall(text):
             if typ!="histogram": add(n,typ); continue
             add(n,"gauge"); add(n+"_sum","gauge"); add(n+"_count","counter")
+        # Families written as exposition text carry their own type line.
+        for n,typ in TYPE_LINE.findall(text): add(n,typ)
         if p.name in {"durability_export.rs","transactions.rs"}:
             for table in ("GAUGES","COUNTERS","JOURNAL_COUNTERS"):
                 m=re.search(rf"const {table}[^=]*=\s*\[(.*?)\n\];",text,re.S)

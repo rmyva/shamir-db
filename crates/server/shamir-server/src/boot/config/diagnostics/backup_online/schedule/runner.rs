@@ -7,7 +7,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep_until, Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::super::metrics::{enable_schedule, note_scheduled, ScheduleInfo, ScheduledResult};
+use super::super::metrics::{
+    disable_schedule_if, enable_schedule, note_scheduled, ScheduleInfo, ScheduledResult,
+};
 use super::super::progress_attribution::unix_nanos;
 use super::super::registry::ScheduledRunSignals;
 use super::super::{OnlineBackupRegistry, StartBackupError};
@@ -15,17 +17,19 @@ use crate::config::{DailyWindow, ResolvedSchedule};
 
 /// Clears this scheduler's schedule cells on ANY exit of the task's future:
 /// normal end, unwind, or future drop (task abort). Checked against the
-/// scheduler's generation, so an older exit never clears a newer schedule.
+/// scheduler's timestamp identity, so an older exit never clears a newer schedule.
 /// The handle is the OWNING REGISTRY's `ScheduleState` (item 3): an exit
 /// clears only its own registry's cell, never another registry's section.
 struct ScheduleCellsGuard {
     state: Arc<super::super::metrics::ScheduleState>,
-    generation: u64,
+    state_generation: u64,
+    global_generation: Arc<u64>,
 }
 
 impl Drop for ScheduleCellsGuard {
     fn drop(&mut self) {
-        self.state.clear_schedule_state_if(self.generation);
+        self.state.clear_schedule_state_if(self.state_generation);
+        disable_schedule_if(&self.global_generation);
     }
 }
 
@@ -76,10 +80,11 @@ fn spawn_with_observer(
         keep_last: schedule.retention.keep_last,
         run_on_start: schedule.run_on_start,
     });
-    enable_schedule();
+    let global_generation = enable_schedule();
     let cells_guard = ScheduleCellsGuard {
         state: Arc::clone(&schedule_state),
-        generation,
+        state_generation: generation,
+        global_generation,
     };
     let boot_for_publish = boot;
     tokio::spawn(async move {

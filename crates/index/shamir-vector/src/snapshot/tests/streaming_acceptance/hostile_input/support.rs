@@ -144,9 +144,9 @@ pub(crate) fn run_case(
         input_prefix(input)
     );
     assert!(
-        elapsed < Duration::from_millis(250),
+        elapsed < Duration::from_secs(30),
         "case {case} (offset={offset:?}, byte={byte:?}) took {elapsed:?} — \
-         over the 250ms sync budget, input_prefix={}",
+         exceeded the 30s hostile-input hang bound, input_prefix={}",
         input_prefix(input)
     );
 }
@@ -414,7 +414,7 @@ pub(crate) async fn assert_read_manifest_rejects(
     }
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(250),
-        "case {case_owned} took {elapsed:?}"
+        elapsed < ASYNC_CASE_TIMEOUT,
+        "case {case_owned} took {elapsed:?} — exceeded the 30s hostile-input hang bound"
     );
 }

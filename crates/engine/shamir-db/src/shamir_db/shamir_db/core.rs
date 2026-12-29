@@ -271,6 +271,11 @@ impl ShamirDb {
 
     /// Initialize ShamirDb with a system store.
     ///
+    /// Embedded initialization does not acquire the server data-directory
+    /// maintenance lock or run the server format-epoch gate. Callers opening
+    /// a server data directory must acquire that lock, validate its format
+    /// stamp, and retain the lock for the lifetime of the returned store.
+    ///
     /// # Arguments
     /// * `config` — system store config (InMemory for tests, Redb(path) for production)
     pub async fn init(config: SystemStoreConfig) -> DbResult<Self> {

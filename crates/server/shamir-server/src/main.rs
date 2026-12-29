@@ -661,11 +661,12 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
             }
             access.finish()?;
             println!(
-                "restore ok: {} files, {} bytes restored → {}, {} user(s) had sessions invalidated",
+                "restore ok: {} files, {} bytes restored → {}, {} user(s) had sessions invalidated, {} quarantined",
                 report.files_restored,
                 report.bytes_restored,
                 config.data_dir.display(),
-                report.users_invalidated
+                report.users_invalidated,
+                report.users_quarantined
             );
             println!(
                 "restored credentials are quarantined — release each account with \

@@ -15,6 +15,8 @@ pub(crate) enum ShellError {
     Connection,
     /// The connection was lost while the command waited on it.
     ConnectionLost,
+    /// The connection was lost behind a sent write, which may have run.
+    WriteLost,
     Authentication,
     ChallengeLayout,
     Denied,
@@ -284,7 +286,7 @@ impl ShellError {
             ShellError::SecretTooLong => "secret_too_long",
             ShellError::SecretSourceConflict => "secret_source_conflict",
             ShellError::Timeout => "timeout_outcome_unknown",
-            ShellError::OutcomeUnknown => "outcome_unknown",
+            ShellError::OutcomeUnknown | ShellError::WriteLost => "outcome_unknown",
             ShellError::Interrupted => "interrupted",
             ShellError::RootMutation => "root_mutation_refused",
             ShellError::ConfirmationRequired => "confirmation_required",
@@ -384,6 +386,9 @@ impl ShellError {
             }
             ShellError::Connection => "connection to the server failed",
             ShellError::ConnectionLost => "the connection to the server was lost",
+            ShellError::WriteLost => {
+                "the connection was lost after the request was sent; it may have been applied"
+            }
             ShellError::Authentication => "authentication failed",
             ShellError::ChallengeLayout => "server sent an invalid SCRAM challenge layout",
             ShellError::Denied => "permission denied by the server",
@@ -622,7 +627,10 @@ impl ShellError {
             | ShellError::OutputFile => 6,
             #[cfg(windows)]
             ShellError::SecretFdWindows => 6,
-            ShellError::Timeout | ShellError::HeadWallTime | ShellError::OutcomeUnknown => 7,
+            ShellError::Timeout
+            | ShellError::HeadWallTime
+            | ShellError::OutcomeUnknown
+            | ShellError::WriteLost => 7,
             ShellError::Interrupted => 130,
         }
     }

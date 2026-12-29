@@ -7,6 +7,7 @@ use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationCanonicalError, SchemaMigrationChecksumValidation, SchemaMigrationError,
     SchemaMigrationErrorCode,
 };
+use shamir_query_types::wire::WireFaultCode;
 
 use crate::error::ClientError;
 
@@ -36,11 +37,10 @@ pub enum MigrationError {
     #[error(transparent)]
     Client(#[from] ClientError),
 
-    /// The server predates the typed `application_schema` operation
-    /// (wire code `invalid_request` with the old peer's decoder text
-    /// `Unknown operation type`), or predates R1c step 3a: its status wire
-    /// carries neither the full applied prefix nor a top-level fence
-    /// generation while the journal is nonempty (or an unresolvable
+    /// The server does not understand the typed `application_schema`
+    /// operation (wire code `unsupported_operation`), or predates R1c step 3a:
+    /// its status wire carries neither the full applied prefix nor a top-level
+    /// fence generation while the journal is nonempty (or an unresolvable
     /// unresolved event), so the full applied prefix cannot be verified.
     /// Surface a clear unsupported-server
     /// error; never fall back to unjournaled DDL.
@@ -151,24 +151,23 @@ pub enum MigrationError {
     UnknownOutcome {
         attempt: Box<UnknownApply>,
         detail: String,
+        /// The fault code, when the server did answer: the connection is alive.
+        server_code: Option<String>,
     },
 }
 
 impl MigrationError {
     /// Map a definitive server rejection (`DbResponse::Error` surfaced as
-    /// [`ClientError::Db`]) into the typed enum, preserving code+message and
-    /// narrowly recognizing the old peer's unsupported-operation decoder
-    /// text rather than every `invalid_request`.
+    /// [`ClientError::Db`]) into the typed enum, preserving code+message.
     pub(super) fn from_server(code: &str, message: &str) -> Self {
-        // The old peer's decoder reports the unknown typed operation with
-        // exactly this message (its Syntax Display passes it through
-        // unchanged); match it exactly, not every `invalid_request`.
-        if code == "invalid_request" && message == "Unknown operation type" {
+        // A typed fault code is the only stable discriminator on the wire;
+        // rendered prose is client-local and cannot identify a server branch.
+        if code == "unsupported_operation" {
             return Self::UnsupportedServer {
                 message: message.to_string(),
             };
         }
-        if code == "schema_migration_operation_deferred" || is_deferred_message(code, message) {
+        if code == "schema_migration_operation_deferred" {
             return Self::DeferredOperation {
                 message: message.to_string(),
             };
@@ -199,17 +198,14 @@ impl MigrationError {
     /// Map the error of an ALREADY-SENT apply. A definitive server
     /// rejection keeps its typed code and message; anything else (timeout,
     /// transport, closed connection, decode) leaves the effect UNKNOWN and
-    /// carries the attempt token for `resolve_unknown_apply`. The
-    /// post-execution replacement errors the server can swap in for a
-    /// final response (`result_too_large`, `timeout`, `limits`) are also
-    /// UNKNOWN: the batch may already have taken effect, so they are never
-    /// treated as definitive refusals.
+    /// carries the attempt token for `resolve_unknown_apply`, and so does a
+    /// fault the server can send after the apply ran
+    /// ([`may_follow_an_applied_step`]).
     pub(super) fn from_apply_send_error(e: ClientError, attempt: UnknownApply) -> Self {
         match &e {
-            ClientError::Db { code, .. }
-                if matches!(code.as_str(), "result_too_large" | "timeout" | "limits") =>
-            {
+            ClientError::Db { code, .. } if may_follow_an_applied_step(code) => {
                 Self::UnknownOutcome {
+                    server_code: Some(code.clone()),
                     attempt: Box::new(attempt),
                     detail: e.to_string(),
                 }
@@ -218,6 +214,7 @@ impl MigrationError {
             _ => Self::UnknownOutcome {
                 attempt: Box::new(attempt),
                 detail: e.to_string(),
+                server_code: None,
             },
         }
     }
@@ -260,30 +257,21 @@ impl MigrationError {
     }
 }
 
-/// The exact raw prefix the deferred admission carries (design §5.3).
-const DEFERRED_PREFIX: &str = "schema_migration_operation_deferred:";
-
-/// True when `(code, message)` is the server's deferred admission, in
-/// EXACTLY one of its two observed shapes — never a broad substring match:
-///
-/// * RAW: the message itself starts with
-///   `schema_migration_operation_deferred:` (any code), or
-/// * WRAPPED: the code is the coarse `query` and the message is the
-///   `BatchError::QueryError` Display of a deferred admission,
-///   `Query '<alias>' failed: schema_migration_operation_deferred: …`
-///   (shamir-query-types `batch_error.rs`), with the alias possibly empty.
-fn is_deferred_message(code: &str, message: &str) -> bool {
-    if message.starts_with(DEFERRED_PREFIX) {
-        return true;
-    }
-    if code != "query" {
-        return false;
-    }
-    let Some(after_open) = message.strip_prefix("Query '") else {
-        return false;
-    };
-    let Some((_, remainder)) = after_open.split_once("' failed: ") else {
-        return false;
-    };
-    remainder.starts_with(DEFERRED_PREFIX)
+/// Faults that do not prove the apply changed nothing: a reply replaced after
+/// the run (its size, a failed encoding, a dead worker), a write-ahead log in
+/// doubt, the coarse `validation`, which also carries limits met on the way,
+/// and a code this client does not know. The migration codes keep their type.
+fn may_follow_an_applied_step(code: &str) -> bool {
+    matches!(
+        WireFaultCode::from_label(code),
+        None | Some(
+            WireFaultCode::Internal
+                | WireFaultCode::Timeout
+                | WireFaultCode::ResultTooLarge
+                | WireFaultCode::Validation
+                | WireFaultCode::WalDurability
+                | WireFaultCode::WalOutcomeUnknown
+                | WireFaultCode::WalRequiresReopen
+        )
+    )
 }

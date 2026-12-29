@@ -150,8 +150,14 @@ async fn p1011_reader_blocks_drop_until_released() {
     let tbl_d = tbl.clone();
     let drop_task = tokio::spawn(async move { tbl_d.drop_index("status_idx", None).await });
 
-    // Give the DROP a moment to reach `wait_for_drain` (it must block).
-    tokio::time::sleep(tokio::time::Duration::from_millis(80)).await;
+    // Rendezvous with wait_for_drain: the parked reader forces this count to increment.
+    tokio::time::timeout(tokio::time::Duration::from_secs(30), async {
+        while gate.drain_waits() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("DROP must enter wait_for_drain while a reader is parked");
 
     // THE PROOF: the DROP must be blocked on drain (not finished).
     assert!(
@@ -416,10 +422,6 @@ async fn p1011_guard_released_on_error_path() {
     // Wait for the read to exit (successfully or not).
     read_task.await.unwrap().unwrap();
 
-    // THE PROOF: the in-flight counter must be back to zero, proving the
-    // RAII guard was released even though the call didn't complete to the
-    // normal return path (it hit the pause hook and exited immediately after).
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     assert_eq!(
         gate.in_flight_count(),
         0,
@@ -428,10 +430,10 @@ async fn p1011_guard_released_on_error_path() {
     );
 
     // Now prove a DROP doesn't block (the counter is zero).
-    let drop_start = std::time::Instant::now();
     tbl.drop_index("status_idx", None).await.unwrap();
-    assert!(
-        drop_start.elapsed() < tokio::time::Duration::from_secs(1),
-        "P0-3a: a DROP after the reader exited must not block on drain"
+    assert_eq!(
+        gate.drain_waits(),
+        0,
+        "P0-3a: a DROP after the reader exited must not wait on drain"
     );
 }

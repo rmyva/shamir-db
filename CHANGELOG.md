@@ -17,6 +17,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
 ## [Unreleased]
 
 ### Breaking
+- Administrative shell: a write whose connection was lost after it was sent ends
+  with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
+  code 2, which a script could take for a connection that never opened.
+- Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
   them exist only under `cfg(test)` or the `test-util` feature: an index error or a
   cancelled writer could leave their rows visible without index entries, and no
@@ -43,6 +47,31 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   exhaustively constructible (≈190 in-tree literals).
 
 ### Fixed
+- The `restore` audit entry gives the number of accounts put into quarantine; it gave
+  the number of accounts whose sessions the restore ended, which can be smaller. The
+  command prints both.
+- A directory with an unfinished migration to a newer format is refused by an older
+  binary, on start, by the offline commands and by restore; before, its migration
+  journal was deleted and the half-converted data was opened. `release-quarantine`
+  and the repeat of a finished logical import check the format too, and `doctor`,
+  `access-tree` and that repeat hold the maintenance lock while they work.
+- Rust, Node, and TypeScript migration clients classify unsupported operations and deferred migrations from typed wire fault codes, not locally rendered message text; uncertain post-send failures remain conservative. TypeScript repository durability builders now preserve all three u64 limits as `bigint` through wire encoding and decoding.
+- Backup: a file that does not settle in the sealed pass is refused there, by name in a
+  manual run and as `copy-source-changed` in a scheduled one, not later by the
+  self-check; a growing audit log is captured again. `shamir_backup_schedule_enabled` returns to 0 when the scheduler ends. A
+  failed last read of the catalogue is logged (`catalogue-read-failed`), and a manual
+  failure also says that the partial snapshot could not be removed.
+- Backup on Windows: the snapshot and the destination directories the server creates
+  admit only their owner, as on Unix; directories that already exist keep their rights.
+- `apply_next` (Rust, TypeScript) releases the fence of a migration that is applied but
+  still in flight after a server stop: it repeats that migration, which only releases
+  the fence, before anything else. A finished set whose fence is still held is reported
+  as in doubt, no longer as nothing to apply. `plan` and `resolve_unknown_apply` stay
+  read-only and point to `apply_next`. `MigrationError::UnknownOutcome` carries the
+  fault code when the server did answer, and the shell then keeps its session.
+- Replies of requests inside an interactive transaction count towards
+  `max_inflight_response_bytes` and the caller's `max_result_size`, as those of
+  `Execute` do. A request whose session ended before it started no longer runs.
 - Node binding: a batch reply with a skipped result carrying the
   `visibility_dependency_pending` marker on an unplanned slot failed with an
   encoding error instead of reaching the caller.
@@ -215,6 +244,9 @@ This file follows [Keep a Changelog](https://keepachangelog.com) conventions loo
   `query_version_incompatible` error before the first REST request.
 
 ### Fixed
+- `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.
+- An index scrape no longer opens tables, survives a table it cannot read and never repeats the old values of a table that is gone: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.
+- `auth_attempts_total{result="admission"}` now starts at zero before the first admission refusal.
 - Exact HNSW prefilter and staged scoring run on the blocking pool (#2693).
 - Dictionary snapshots copy only names above the requested cursor (#2694).
 - Clarified that field resolution can allocate and return build-local ids. Repeated probes borrow the repository key (#2746, #2747).

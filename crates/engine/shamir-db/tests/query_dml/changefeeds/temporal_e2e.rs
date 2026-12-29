@@ -341,7 +341,7 @@ async fn temporal_lifecycle_e2e() {
     // background writer, so we poll until the expected count lands (mirrors
     // `changes_since.rs`).
     let mut result = QueryValue::Null;
-    for _ in 0..100 {
+    for _ in 0..3000 {
         result = run_changes_since(&shamir, "testdb", 0).await;
         if result["events"].as_array().map(|a| a.len()).unwrap_or(0) >= 4 {
             break;

@@ -30,6 +30,7 @@ use shamir_query_types::read::receipts::{
     TypedReplyDto,
 };
 use shamir_query_types::read::{OpSlot, QueryRecord};
+use shamir_sync::durability::maintenance_lock;
 use shamir_sync::format_stamp::{inspect_gate, EpochPolicy};
 use shamir_types::types::value::QueryValue;
 
@@ -153,6 +154,7 @@ pub fn format_pretty(v: &QueryValue, indent: usize) -> String {
 
 /// Offline: open the durable system store and assemble the tree directly.
 async fn fetch_offline(config: &Config, args: &AccessTreeArgs) -> anyhow::Result<QueryValue> {
+    let _maintenance = maintenance_lock::acquire(&config.data_dir)?;
     let meta_path = config.data_dir.join("shamir_db_meta.redb");
 
     // Format-stamp gate (design 3.3: Inspect — access-tree never stamps).

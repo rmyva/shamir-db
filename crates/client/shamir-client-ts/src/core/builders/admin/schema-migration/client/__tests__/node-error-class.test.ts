@@ -190,8 +190,14 @@ describe('definitive server rejection across ShamirDbError runtimes', () => {
   it('uncertainCodesAndNonCarriersStayUnknownOutcome', async () => {
     for (const failure of [
       new NodeShamirDbError('timeout', 'deferred'),
-      new NodeShamirDbError('limits'),
+      new NodeShamirDbError('validation'),
       new NodeShamirDbError('result_too_large'),
+      new NodeShamirDbError('internal'),
+      new NodeShamirDbError('wal_durability'),
+      new NodeShamirDbError('wal_outcome_unknown'),
+      new NodeShamirDbError('wal_requires_reopen'),
+      new NodeShamirDbError('decode'),
+      new NodeShamirDbError('unknown_fault(9999)'),
       new Error('connection reset'),
       { name: 'NotShamirDbError', code: 'schema_migration_gap', detail: 'x' },
       'schema_migration_gap',
@@ -292,20 +298,20 @@ describe('definitive server rejection across ShamirDbError runtimes', () => {
     expect(caught?.message).not.toContain('undefined');
   }, 120000);
 
-  it('unsupportedServerMatchesExactDetailOnly', async () => {
+  it('unsupportedServerMatchesTheCodeOnly', async () => {
     const unsupported = await applyError((alias) =>
       alias === APPLY_ALIAS
         ? {
             ok: false,
             error: new NodeShamirDbError(
-              'invalid_request',
-              'Unknown operation type',
+              'unsupported_operation',
+              'client-rendered prose',
             ),
           }
         : { ok: true, record: emptyJournal() },
     );
     expect(unsupported?.code).toBe('unsupported_server');
-    expect(unsupported?.serverCode).toBe('invalid_request');
+    expect(unsupported?.serverCode).toBe('unsupported_operation');
 
     const other = await applyError((alias) =>
       alias === APPLY_ALIAS
@@ -411,7 +417,7 @@ async function realApplyOutcome(
   );
   // Requests travel the claim→sign→send chain asynchronously: wait until the
   // preflight status request frame is actually on the wire.
-  await waitFor(() => sentRequestFrames(socket).length >= 1, 2000, 'status request frame');
+  await waitFor(() => sentRequestFrames(socket).length >= 1, 30_000, 'status request frame');
   // Valid preflight status reply for the observed rid.
   // The status record rides the numeric typed-reply envelope (reply kind 7),
   // pre-encoded: the named adapter would re-key its members.
@@ -426,7 +432,7 @@ async function realApplyOutcome(
     },
   } as never));
   // The apply request is only sent once the status reply resolved its slot.
-  await waitFor(() => sentRequestFrames(socket).length >= 2, 2000, 'apply request frame');
+  await waitFor(() => sentRequestFrames(socket).length >= 2, 30_000, 'apply request frame');
   const applyFrame = sentRequestFrames(socket)[1]!;
   const rid = applyFrame.envelope.requestId;
   if (rid === undefined) throw new Error('apply proof frame carries no rid');
@@ -487,11 +493,11 @@ describe('real ShamirClient transport: malformed framed replies after the apply 
     // namespace: the code survives verbatim, the prose is rendered locally.
     const caught = await realApplyOutcome({
       kind: 'error',
-      code: 'internal',
+      code: 'access_denied',
     });
     expect(caught).toBeInstanceOf(MigrationError);
     expect(caught?.code).toBe('server');
-    expect(caught?.serverCode).toBe('internal');
+    expect(caught?.serverCode).toBe('access_denied');
     expect(typeof caught?.message).toBe('string');
     expect(caught?.message.length).toBeGreaterThan(0);
     expect(caught?.attempt).toBeUndefined();

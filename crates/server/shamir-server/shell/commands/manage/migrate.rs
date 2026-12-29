@@ -775,6 +775,11 @@ fn refused(error: MigrationError) -> ShellError {
         MigrationError::IdentityMismatch { .. } => ShellError::SchemaMigrationIdentityMismatch,
         MigrationError::DeferredOperation { .. } => ShellError::SchemaMigrationOperationDeferred,
         MigrationError::InvalidSet(_) | MigrationError::Canonical(_) => ShellError::InvalidDocument,
+        // The server answered: the session stays, only the outcome is unknown.
+        MigrationError::UnknownOutcome {
+            server_code: Some(_),
+            ..
+        } => ShellError::OutcomeUnknown,
         MigrationError::UnknownOutcome { .. } => ShellError::Timeout,
         MigrationError::UnsupportedServer { .. } => ShellError::Unsupported,
         _ => ShellError::Server,

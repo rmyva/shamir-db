@@ -9,8 +9,12 @@
 //! `full_error_chain`), the public status snapshot and the production seal
 //! re-copy cap moved here for layout with every call site kept.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::SystemTime;
+
+#[cfg(test)]
+use std::sync::Mutex;
 
 use shamir_db::ShamirDb;
 use tokio::runtime::Handle;
@@ -137,14 +141,68 @@ fn from_decoded(parsed: Option<manifest::ManifestV2>) -> Vec<(String, u64, u64)>
     }
     totals
 }
+#[cfg(test)]
+static CATALOGUE_FAILURE_DB: Mutex<Option<usize>> = Mutex::new(None);
+#[cfg(test)]
+static CATALOGUE_FAILURE_FIRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn fail_next_catalogue_read_for(db: &ShamirDb) {
+    *CATALOGUE_FAILURE_DB
+        .lock()
+        .expect("catalogue failure seam lock") = Some(db as *const ShamirDb as usize);
+    CATALOGUE_FAILURE_FIRED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn catalogue_failure_fired() -> bool {
+    CATALOGUE_FAILURE_FIRED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn take_catalogue_failure(db: &ShamirDb) -> bool {
+    let mut injected = CATALOGUE_FAILURE_DB
+        .lock()
+        .expect("catalogue failure seam lock");
+    if *injected == Some(db as *const ShamirDb as usize) {
+        *injected = None;
+        CATALOGUE_FAILURE_FIRED.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
+/// Return catalogue records on success, or an empty set with a path-free
+/// warning on failure. The error is deliberately not formatted or logged.
+pub(super) fn catalogue_records_or_empty<T, E>(result: Result<Vec<T>, E>) -> Vec<T> {
+    match result {
+        Ok(records) => records,
+        Err(_) => {
+            tracing::warn!(
+                reason = "catalogue-read-failed",
+                "could not read final repository catalogue for online backup status attribution"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// Best-effort names of the repos a backup taken now would copy; a failed
 /// read reports none (the created-during note then reads 0 rather than failing
 /// the record).
 pub(super) fn live_copied_repos(db: &ShamirDb, runtime: &Handle) -> Vec<String> {
     let stores = db.system_store();
-    let records = runtime
-        .block_on(Box::pin(stores.load_repositories()))
-        .unwrap_or_default();
+    #[cfg(test)]
+    let records = if take_catalogue_failure(db) {
+        catalogue_records_or_empty::<_, ()>(Err(()))
+    } else {
+        catalogue_records_or_empty(runtime.block_on(Box::pin(stores.load_repositories())))
+    };
+    #[cfg(not(test))]
+    let records =
+        catalogue_records_or_empty(runtime.block_on(Box::pin(stores.load_repositories())));
     records
         .iter()
         .filter_map(|record| match catalogue_repo(db, record)? {
@@ -174,6 +232,14 @@ pub(super) fn full_error_chain(error: &OnlineBackupError) -> String {
         text.push_str(": ");
         text.push_str(&link.to_string());
         source = link.source();
+    }
+    let cleanup = match error {
+        OnlineBackupError::Cancelled { cleanup, .. }
+        | OnlineBackupError::Failed { cleanup, .. } => *cleanup,
+        OnlineBackupError::Busy => None,
+    };
+    if let Some(cleanup) = cleanup {
+        let _ = write!(text, "; cleanup failed ({:?})", cleanup.kind);
     }
     text
 }

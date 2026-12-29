@@ -238,7 +238,7 @@ async fn commit_without_subscribers_succeeds() {
 
     // Poll the durable journal until the event lands.
     let mut events = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         events = shamir
             .read_changelog_from("testdb", "main", 0, 100)
             .await
@@ -264,7 +264,7 @@ async fn journal_resumable_read_from_in_order() {
 
     // read_changelog_from(0) returns all three, ascending by version.
     let mut events = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         events = shamir
             .read_changelog_from("testdb", "main", 0, 100)
             .await
@@ -317,7 +317,7 @@ async fn late_subscriber_catches_past_via_journal_then_live() {
 
     // Catch the past via the durable journal.
     let mut past = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         past = shamir
             .read_changelog_from("testdb", "main", 0, 100)
             .await
@@ -486,7 +486,7 @@ async fn nontx_writes_journaled_in_order_without_subscriber() {
 
     // The durable journal contains all three, ascending by version.
     let mut events = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         events = shamir
             .read_changelog_from("testdb", "main", 0, 100)
             .await
@@ -729,7 +729,7 @@ async fn commit_without_subscribers_still_journals() {
 
     // Poll the journal until both events land (async journal writer).
     let mut events = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..3000 {
         events = shamir
             .read_changelog_from("testdb", "main", 0, 100)
             .await

@@ -1,4 +1,4 @@
-//! [`Client::apply_next`] — submit EXACTLY ONE next ordinal, refusing
+//! [`Client::apply_next`] — submit at most one migration per call, refusing
 //! before the apply send whenever the local set and the journal disagree.
 //!
 //! Preflight (one read-only `status` send, then the apply send only if a
@@ -9,6 +9,11 @@
 //!   empty journal. The full applied prefix is verified against the local
 //!   set first (drift, a shorter set, a malformed array or an unverified
 //!   checksum refuse in the status preflight, before any apply send).
+//! * **Applied-tail release retry** (a nonempty in-flight entry has status
+//!   `applied` and matches the reported applied head id/ordinal): send that
+//!   same local body once, with its reported nonzero flight generation and
+//!   the true preceding applied entry (or empty predecessor for ordinal 1).
+//!   Contradictory head/prefix/generation reports fail closed.
 //! * **Resume** (the unresolved in-flight head matches the next local
 //!   ordinal's id and ordinal EXACTLY): the identical stored body is
 //!   submitted with the fence generation the status REPORTED for the
@@ -23,10 +28,8 @@
 //!   [`MigrationError::UnsupportedServer`] from the status preflight — no
 //!   guessed fence, no head-only comparison.
 //!
-//! Prefix drift, a set shorter than the journal, a malformed applied array,
-//! an unverified journal checksum, a server-reported journal error, and a
-//! fully covered set ([`MigrationError::NothingToApply`]) all refuse BEFORE
-//! the apply send.
+//! A fully covered set refuses before any apply send unless status reports
+//! the matching release-pending Applied head described above.
 //!
 //! Lost responses (design §5.3): a timeout, transport failure, closed
 //! connection or undecodable apply response returns
@@ -38,7 +41,8 @@
 use shamir_query_builder::apply_application_schema_migration;
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationApplyRequest, SchemaMigrationApplyResult, SchemaMigrationChecksumValidation,
-    SchemaMigrationErrorCode, SchemaMigrationStatusResult, SchemaMigrationTarget,
+    SchemaMigrationErrorCode, SchemaMigrationInFlight, SchemaMigrationPredecessor,
+    SchemaMigrationStatusResult, SchemaMigrationTarget,
 };
 use shamir_query_types::batch::BatchOp;
 
@@ -53,9 +57,11 @@ use super::status::{admin_record, execute_admin, query_status_raw, verify_prefix
 const APPLY_ALIAS: &str = "apply_application_schema_migration";
 
 impl Client {
-    /// Apply exactly the next ordinal of `set` against `target` (design
-    /// §5.2: requires `Manage` on the database plus every underlying DDL
-    /// grant). Nothing is applied unless the preflight proves the journal
+    /// Apply or resume the next ordinal of `set` against `target`. If the
+    /// verified applied head still holds the fence, retry that body instead
+    /// to finish release, even at the end of `set`. Only a later call can
+    /// advance to the successor. Requires `Manage` and every underlying DDL
+    /// grant (design §5.2). Nothing is applied unless preflight proves the journal
     /// head (or a matching resume path); an uncertain outcome after the
     /// send is [`MigrationError::UnknownOutcome`], never a retry. Returns
     /// the server's typed [`SchemaMigrationApplyResult`].
@@ -93,10 +99,36 @@ impl Client {
                 ));
             }
         }
-        // 3. The next local ordinal of the verified set.
-        let Some((ordinal, body, checksum)) = set.next_unapplied(raw.last_applied_ordinal) else {
-            // Typed refusal BEFORE the apply send: no write, no probe.
-            return Err(MigrationError::NothingToApply);
+        let applied_head_retry = applied_head(raw)?;
+        // 3. Retry the verified head itself until its fence is released.
+        let (ordinal, body, checksum) = if let Some(flight) = applied_head_retry {
+            set.next_unapplied(flight.ordinal - 1)
+                .ok_or(MigrationError::JournalBeyondSet {
+                    ordinal: flight.ordinal,
+                })?
+        } else {
+            match set.next_unapplied(raw.last_applied_ordinal) {
+                Some(next) => next,
+                // A fence that is still held is not "nothing to do": writes stay
+                // refused although every local migration is applied.
+                None => {
+                    return Err(match (&raw.in_flight, raw.error) {
+                        (Some(flight), _) => in_flight_error(
+                            flight.status.as_str(),
+                            flight.operation_index,
+                            decoded.in_doubt_reason.as_deref(),
+                        ),
+                        (None, Some(code)) => MigrationError::from_result_code(
+                            code,
+                            String::from(
+                                "the set is applied, but the fence is not proven released; \
+                                 reopen the server to reconcile it",
+                            ),
+                        ),
+                        (None, None) => MigrationError::NothingToApply,
+                    });
+                }
+            }
         };
         // 4. Resolve the send path with the in-flight guard: matching
         //    resume, fresh baseline, or typed refusal.
@@ -122,6 +154,7 @@ impl Client {
                             | "in_doubt"
                             | "failed"
                             | "recovery_acquired"
+                            | "applied"
                     )
                 {
                     return Err(MigrationError::ShapeMismatch {
@@ -173,9 +206,35 @@ impl Client {
                 raw.fence_generation
             }
         };
+        let mut expected_predecessor = checked_predecessor(raw)?;
+        if let Some(flight) = applied_head_retry {
+            let predecessor_ordinal = flight.ordinal - 1;
+            expected_predecessor = if predecessor_ordinal == 0 {
+                SchemaMigrationPredecessor {
+                    migration_id: None,
+                    ordinal: 0,
+                    checksum: [0; 32],
+                }
+            } else {
+                let previous = raw
+                    .applied
+                    .iter()
+                    .find(|entry| entry.ordinal == predecessor_ordinal)
+                    .ok_or_else(|| MigrationError::ShapeMismatch {
+                        message: String::from(
+                            "applied in-flight head has no preceding applied entry",
+                        ),
+                    })?;
+                SchemaMigrationPredecessor {
+                    migration_id: Some(previous.id.clone()),
+                    ordinal: predecessor_ordinal,
+                    checksum: previous.checksum,
+                }
+            };
+        }
         let request = SchemaMigrationApplyRequest::from_body(
             target,
-            checked_predecessor(raw)?,
+            expected_predecessor,
             expected_fence_generation,
             body,
             checksum,
@@ -216,6 +275,7 @@ impl Client {
                     result.migration_id, result.ordinal, result.protocol_version
                 ),
                 attempt: Box::new(attempt),
+                server_code: None,
             });
         }
         // A result-record error on the CONFIRMED echo is a stable server
@@ -235,9 +295,50 @@ impl Client {
             return Err(MigrationError::UnknownOutcome {
                 detail: format!("apply result status is {:?}, not applied", result.status),
                 attempt: Box::new(attempt),
+                server_code: None,
             });
         }
         Ok(result)
+    }
+}
+
+/// What the caller is told while [`applied_head`] reports a head.
+pub(super) const RELEASE_PENDING: &str =
+    "applied head awaits durable fence release; call apply_next to reconcile it";
+
+/// The applied head whose fence is not released yet, if status reports one.
+/// Refuses an entry that is not the reported head or has no generation, and
+/// passes on any journal error but `in_doubt`: while the run that applied the
+/// head still holds the fence, there is nothing to repeat.
+pub(super) fn applied_head(
+    raw: &SchemaMigrationStatusResult,
+) -> Result<Option<&SchemaMigrationInFlight>, MigrationError> {
+    let Some(flight) = raw
+        .in_flight
+        .as_ref()
+        .filter(|flight| flight.status == "applied")
+    else {
+        return Ok(None);
+    };
+    if flight.ordinal == 0
+        || flight.fence_generation == 0
+        || raw.last_applied_ordinal != flight.ordinal
+        || raw.last_applied_id.as_deref() != Some(flight.migration_id.as_str())
+    {
+        return Err(MigrationError::ShapeMismatch {
+            message: String::from(
+                "applied in-flight entry contradicts the reported applied head or fence generation",
+            ),
+        });
+    }
+    match raw.error {
+        Some(code) if code != SchemaMigrationErrorCode::SchemaMigrationInDoubt => {
+            Err(MigrationError::from_result_code(
+                code,
+                String::from("the server reported a journal error for the applied head"),
+            ))
+        }
+        _ => Ok(Some(flight)),
     }
 }
 

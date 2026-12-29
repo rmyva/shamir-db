@@ -338,6 +338,7 @@ async fn cursor_page_budget_blocks_until_release() {
     // remaining ~half-a-page of slack — it must block.
     let handler_clone = Arc::clone(&handler);
     let request = create_cursor_req(&handler, 50).await;
+    tokio::time::pause();
     let third = tokio::spawn(async move {
         let session = alice_session_with_id(0xC3);
         send_with_guard(&handler_clone, &session, request).await
@@ -351,6 +352,7 @@ async fn cursor_page_budget_blocks_until_release() {
 
     // Release one of the two large pages — the third must now unblock.
     drop(guard_a);
+    tokio::time::resume();
 
     let (resp3, guard3) = tokio::time::timeout(Duration::from_secs(5), third)
         .await
@@ -447,6 +449,7 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
 
     // A second, concurrent FetchNext must block at its upfront reserve.
     let handler_clone = Arc::clone(&handler);
+    tokio::time::pause();
     let second = tokio::spawn(async move {
         let session = alice_session();
         send_with_guard(&handler_clone, &session, fetch_next_req(cursor_id, 2)).await
@@ -462,6 +465,7 @@ async fn fetch_next_upfront_reserve_blocks_second_page_before_it_completes() {
 
     // Releasing the first guard lets the second proceed.
     drop(guard1);
+    tokio::time::resume();
 
     let (resp2, guard2) = tokio::time::timeout(Duration::from_secs(5), second)
         .await

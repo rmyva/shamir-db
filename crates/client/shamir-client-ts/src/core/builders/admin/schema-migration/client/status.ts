@@ -264,10 +264,14 @@ export function verifyPrefix(
     return remote;
   }
   const headOrdinal = BigInt(rawStatus.last_applied_ordinal);
-  // A server-reported error (e.g. `schema_migration_identity_mismatch`)
-  // means the reported head does not describe THIS journal view — the
-  // verified result is suppressed (fail closed).
-  if (rawStatus.error !== undefined && remote.kind === 'verified') {
+  // An identity mismatch means the reported head does not describe THIS
+  // journal view — the verified result is suppressed (fail closed). Every
+  // other journal error leaves the prefix verified, as in the Rust client: a
+  // live run or a held fence does not unprove what is applied.
+  if (
+    rawStatus.error === 'schema_migration_identity_mismatch' &&
+    remote.kind === 'verified'
+  ) {
     remote = { kind: 'unverified', ordinal: headOrdinal };
   }
   const applied = rawStatus.applied ?? [];

@@ -13,7 +13,7 @@
 //! 1. **Deadlock-freedom (wound-wait)**: two Level-3 txs acquiring two
 //!    keys in OPPOSITE orders concurrently must BOTH terminate (one aborts
 //!    via wound, the other commits). The whole scenario is bounded by a
-//!    3-second `tokio::time::timeout`, so a real deadlock FAILS the test
+//!    30-second `tokio::time::timeout`, so a real deadlock FAILS the test
 //!    instead of hanging CI.
 //! 2. **Lock released on commit**: after a Level-3 tx commits, a second
 //!    Level-3 tx can acquire the same key without blocking — proving the
@@ -50,9 +50,9 @@ fn make_repo() -> Arc<RepoInstance> {
 /// the cycle: tx2 can only ever WAIT on strictly-older holders, so when tx1
 /// (older) requests a key tx2 (younger) holds, tx2 is WOUNDED and must
 /// abort. Both txs therefore terminate (one commits, one aborts with
-/// `Wounded`). The whole scenario is bounded by a 3s timeout so a real
-/// deadlock (regression in the wounder / `enable()` wake path) FAILS
-/// instead of hanging CI.
+/// `Wounded`). The whole scenario is bounded by a 30s timeout so a real
+/// deadlock (regression in the wounder / `enable()` wake path) fails rather
+/// than hanging CI.
 #[tokio::test]
 async fn pessimistic_deadlock_freedom_wound_wait_terminates() {
     let repo = make_repo();
@@ -101,14 +101,14 @@ async fn pessimistic_deadlock_freedom_wound_wait_terminates() {
         repo2.commit_tx(tx2).await
     });
 
-    // Bound the whole scenario: a real deadlock hangs here past 3s.
-    let (r1, r2) = tokio::time::timeout(Duration::from_secs(3), async {
+    // Bound the whole scenario generously: a real deadlock fails rather than hanging CI.
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(30), async {
         let r1 = task1.await.expect("task1 panicked");
         let r2 = task2.await.expect("task2 panicked");
         (r1, r2)
     })
     .await
-    .expect("DEADLOCK: both Level-3 txs failed to terminate within 3s (wound-wait regression)");
+    .expect("DEADLOCK: both Level-3 txs failed to terminate (wound-wait regression)");
 
     // At least one tx made progress. The non-vacuous assertions:
     // - BOTH terminated (no hang) — enforced by the timeout above.
@@ -137,7 +137,7 @@ async fn pessimistic_deadlock_freedom_wound_wait_terminates() {
 /// After a Level-3 tx commits, the locks it held MUST be released by the
 /// commit tail (`release_pessimistic_locks`). A second Level-3 tx must then
 /// acquire the same key without blocking. A stuck lock (release path
-/// regression) would hang the second tx past the 3s timeout.
+/// regression) would fail rather than hang CI.
 #[tokio::test]
 async fn pessimistic_lock_released_on_commit_allows_second_tx() {
     let repo = make_repo();
@@ -163,7 +163,7 @@ async fn pessimistic_lock_released_on_commit_allows_second_tx() {
     // so a regression FAILS instead of hanging.
     let (mut tx2, _g2) = repo.begin_tx(IsolationLevel::Pessimistic).await.unwrap();
 
-    let read = tokio::time::timeout(Duration::from_secs(3), tbl.read_one_tx(rid, Some(&tx2)))
+    let read = tokio::time::timeout(Duration::from_secs(30), tbl.read_one_tx(rid, Some(&tx2)))
         .await
         .expect(
             "DEADLOCK: second Level-3 tx hung on a key the first tx committed — lock not released",

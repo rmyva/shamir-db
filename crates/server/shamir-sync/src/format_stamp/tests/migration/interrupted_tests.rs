@@ -18,7 +18,7 @@ use crate::format_stamp::tests::support::failing_step::{
 use crate::format_stamp::tests::support::stamp_fixture::{
     policy, temp_dir, write_stamp_with_epoch,
 };
-use crate::restore::restore_with_probe;
+use crate::restore::{restore_impl_with_policy, restore_with_probe};
 
 const BINARY_VERSION: &str = "0.1.0-test";
 const MIGRATION_ARTIFACTS: &[&str] = &[JOURNAL_FILE_NAME, MARKER_FILE_NAME];
@@ -201,6 +201,91 @@ fn plain_start_during_migration_refuses() {
 }
 
 #[test]
+fn restore_refuses_real_interrupted_newer_migration() {
+    let temp = temp_dir();
+    let root = temp.path();
+    let source = root.join("source");
+    fs::create_dir_all(&source).expect("source directory");
+    seed_interrupted_directory(&source);
+    let failing = FailingStep::failing();
+    let failing_chain: [&dyn FormatStep; 1] = [&failing];
+    assert!(matches!(
+        run_migration(
+            &source,
+            policy(2, 1),
+            &failing_chain,
+            BINARY_VERSION,
+            &integrity_ok,
+        ),
+        Err(MigrationError::StepFailed { .. })
+    ));
+    let report =
+        backup::backup(&source, &root.join("backups")).expect("backup interrupted migration");
+    let snapshot = report.dest_dir;
+    let before = DirSnapshot::take(&snapshot);
+    let target = root.join("restored");
+    fs::create_dir(&target).expect("existing restore target");
+    fs::write(target.join("target.bin"), b"keep").expect("target marker");
+    let target_before = fs::read(target.join("target.bin")).expect("read target marker");
+
+    let result = restore_with_probe(&snapshot, &target, true, |_| Ok(()));
+    assert!(matches!(
+        result,
+        Err(crate::restore::RestoreError::FormatStamp(
+            StampError::NewerEpoch {
+                found: 2,
+                supported: crate::format_stamp::CURRENT_FORMAT_EPOCH,
+                ..
+            }
+        ))
+    ));
+    before.assert_unchanged(&snapshot);
+    assert_eq!(
+        fs::read(target.join("target.bin")).expect("target remains unchanged"),
+        target_before
+    );
+}
+
+/// Rollback under a newer binary: a finished snapshot of the older format
+/// restores with its own stamp; only the following start refuses it.
+#[test]
+fn an_older_snapshot_restores_under_a_newer_policy() {
+    let temp = temp_dir();
+    let root = temp.path();
+    let source = root.join("live");
+    let original_stamp = seed_interrupted_directory(&source);
+    let snapshot = backup::backup(&source, &root.join("backups"))
+        .expect("backup older format")
+        .dest_dir;
+    let restored = root.join("restored");
+
+    restore_impl_with_policy(
+        &snapshot,
+        &restored,
+        false,
+        &policy(2, 1),
+        |_| Ok(()),
+        || {},
+    )
+    .expect("an older snapshot restores");
+
+    assert_eq!(
+        fs::read(restored.join(STAMP_FILE_NAME)).expect("restored stamp"),
+        original_stamp
+    );
+    assert_nested_payloads(&restored);
+    assert!(matches!(
+        check_data_dir(
+            &restored,
+            StampMode::Writer,
+            &IgnoreSet::none(),
+            &policy(2, 1),
+        ),
+        Err(StampError::OlderEpoch { found: 1, .. })
+    ));
+}
+
+#[test]
 fn backup_taken_mid_migration_is_safe() {
     let temp = temp_dir();
     let root = temp.path();
@@ -230,12 +315,18 @@ fn backup_taken_mid_migration_is_safe() {
     let backup_root = root.join("backups");
     let backup_report = backup::backup(&source, &backup_root).expect("backup interrupted run");
     let restored = root.join("restored");
-    restore_with_probe(&backup_report.dest_dir, &restored, false, |_| Ok(()))
-        .expect("restore mid-migration snapshot");
+    restore_impl_with_policy(
+        &backup_report.dest_dir,
+        &restored,
+        false,
+        &crate::format_stamp::EpochPolicy::new(2, 1),
+        |_| Ok(()),
+        || {},
+    )
+    .expect("restore mid-migration snapshot");
     assert_interrupted_state(&restored, &original_stamp);
     assert_nested_payloads(&restored);
     let before_plain_start = DirSnapshot::take(&restored);
-
     let plain_start = check_data_dir(
         &restored,
         StampMode::Writer,
@@ -251,7 +342,6 @@ fn backup_taken_mid_migration_is_safe() {
         })
     ));
     before_plain_start.assert_unchanged(&restored);
-
     let before_retry = DirSnapshot::take(&restored);
     let replacement = EmptyStep;
     let replacement_chain: [&dyn FormatStep; 1] = [&replacement];

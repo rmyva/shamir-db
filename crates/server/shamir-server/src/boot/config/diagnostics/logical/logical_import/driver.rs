@@ -12,7 +12,7 @@ use sha2::Digest;
 use shamir_db::{database_name_refusal_rule, DbError, ShamirDb, SystemStoreConfig};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::backup::open_source_file;
-use shamir_sync::format_stamp::{inspect, StampState};
+use shamir_sync::format_stamp::{inspect, inspect_gate, EpochPolicy, StampOutcome, StampState};
 use std::io::{Read, Write};
 use tokio_util::sync::CancellationToken;
 
@@ -507,11 +507,20 @@ async fn retry_existing(
         )));
     }
     progress("complete target with matching receipt; re-validating");
-    match inspect(&args.target) {
-        StampState::Valid(_) => {}
+    let _maintenance =
+        shamir_sync::durability::maintenance_lock::acquire(&args.target).map_err(|error| {
+            LogicalImportError::Lock(format!(
+                "target {} is busy with server or maintenance activity: {error}",
+                args.target.display()
+            ))
+        })?;
+    match inspect_gate(&args.target, &EpochPolicy::compiled())
+        .map_err(|error| LogicalImportError::Receipt(format!("target format stamp: {error}")))?
+    {
+        StampOutcome::Unchanged => {}
         _ => {
             return Err(LogicalImportError::Receipt(format!(
-                "target {} does not carry a readable format stamp",
+                "target {} does not carry a current format stamp",
                 args.target.display()
             )))
         }

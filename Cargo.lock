@@ -4219,6 +4219,7 @@ dependencies = [
  "shamir-collections",
  "shamir-connect",
  "shamir-db",
+ "shamir-private-dir",
  "shamir-query-builder",
  "shamir-query-types",
  "shamir-server-security",

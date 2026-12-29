@@ -24,6 +24,77 @@ use crate::sync::durability::backup::online::protocol::{
     stage_and_io_reason, CleanupFailure, OnlineBackupError, OnlineBackupFailure,
 };
 
+#[test]
+fn transient_recopy_mismatch_recovers_to_stable_copy() {
+    let source = TempDir::new().expect("source temp dir");
+    let dest = TempDir::new().expect("destination temp dir");
+    let source_file = source.path().join("changing.bin");
+    write_file(&source_file, b"stable source bytes");
+    let hashes = Arc::new(AtomicUsize::new(0));
+    let hashes_for_hook = hashes.clone();
+    let hook = test_seams::set_hash_file(Box::new(move |path: &Path| {
+        if path.file_name().is_some_and(|name| name == "changing.bin")
+            && hashes_for_hook.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            Some(Ok(("forced-mismatch".to_string(), 1)))
+        } else {
+            None
+        }
+    }));
+    let result = run_copy_pass(
+        source.path(),
+        dest.path(),
+        &[],
+        &[],
+        &CancelFlag::default(),
+        &CopyOptions::default(),
+    );
+    drop(hook);
+    let result = result.expect("one transient mismatch must recover on corrective copy");
+    assert_eq!(hashes.load(Ordering::SeqCst), 2);
+    assert_eq!(result.changed_files, 1);
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].rel_path, "changing.bin");
+    assert_eq!(
+        fs::read(dest.path().join("changing.bin")).expect("copied file"),
+        b"stable source bytes"
+    );
+}
+
+/// The live pass runs under writers: a file that never settles is recorded by
+/// its last source digest and left to the sealed pass.
+#[test]
+fn persistent_recopy_mismatch_is_left_to_the_sealed_pass() {
+    let source = TempDir::new().expect("source temp dir");
+    let dest = TempDir::new().expect("destination temp dir");
+    let source_file = source.path().join("changing.bin");
+    write_file(&source_file, b"stable source bytes");
+    let hashes = Arc::new(AtomicUsize::new(0));
+    let hashes_for_hook = hashes.clone();
+    let hook = test_seams::set_hash_file(Box::new(move |path: &Path| {
+        if path.file_name().is_some_and(|name| name == "changing.bin") {
+            hashes_for_hook.fetch_add(1, Ordering::SeqCst);
+            Some(Ok(("forced-mismatch".to_string(), 1)))
+        } else {
+            None
+        }
+    }));
+    let result = run_copy_pass(
+        source.path(),
+        dest.path(),
+        &[],
+        &[],
+        &CancelFlag::default(),
+        &CopyOptions::default(),
+    );
+    drop(hook);
+    let result = result.expect("a live pass tolerates a file that keeps changing");
+    assert_eq!(hashes.load(Ordering::SeqCst), 3);
+    assert_eq!(result.changed_files, 1);
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.files[0].sha256, "forced-mismatch");
+}
+
 /// A directory-entry failure while listing the source fails the WHOLE
 /// protocol typed with the EXACT failing entry, and no `manifest.json`
 /// is ever published: with the hole cleared the same tree completes a

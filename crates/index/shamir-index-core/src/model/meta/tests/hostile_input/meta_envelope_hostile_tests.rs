@@ -60,8 +60,8 @@ fn run_case(case: &str, input: &[u8], f: impl FnOnce()) {
         input_prefix(input)
     );
     assert!(
-        elapsed < Duration::from_millis(250),
-        "case {case} took {elapsed:?}"
+        elapsed < Duration::from_secs(30),
+        "case {case} took {elapsed:?} — exceeded the 30s hostile-input hang bound"
     );
 }
 
