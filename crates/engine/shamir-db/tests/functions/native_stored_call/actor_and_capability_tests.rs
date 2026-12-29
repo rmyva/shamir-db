@@ -9,8 +9,8 @@ use shamir_types::access::{Action, ResourcePath};
 use shamir_types::types::value::QueryValue;
 
 use super::support::{
-    curl_available, invoke_as, invoke_in_db_as, register_native, setup, setup_secrets_table, user,
-    ActorProbe, CapabilityProbe, DefinerTableReader, Forward, LoopbackHttpFixture, NativeRootCall,
+    invoke_as, invoke_in_db_as, register_native, setup, setup_secrets_table, user, ActorProbe,
+    CapabilityProbe, DefinerTableReader, Forward, LoopbackHttpFixture, NativeRootCall,
     NetPolicyProbe, SeedParentNetGateway, CALLER, OWNER,
 };
 
@@ -135,10 +135,6 @@ async fn nested_definer_uses_owner_table_rights_and_parent_invoker_does_not() {
 
 #[tokio::test]
 async fn nested_target_does_not_inherit_parent_secret_or_network_grants() {
-    if !curl_available() {
-        eprintln!("SKIP nested_target_does_not_inherit_parent_secret_or_network_grants - curl not found on PATH");
-        return;
-    }
     let Ok(fixture) = LoopbackHttpFixture::new().await else {
         eprintln!("SKIP nested_target_does_not_inherit_parent_secret_or_network_grants - 127.0.0.2 is not bindable");
         return;

@@ -22,6 +22,10 @@ use crate::repo::{BoxRepoFactory, RepoFactory, RepoInstance};
 use crate::table::{TableConfig, TableManager};
 use crate::tx::IsolationLevel;
 
+/// Not a latency assertion: Windows CI runners stall fsync for 10+ s at times.
+/// The hang detector is nextest's per-test timeout.
+const FLUSH_BUDGET: Duration = Duration::from_secs(3600);
+
 /// Far more than a write-back buffer drains while the calls below run.
 const ROWS: usize = 6_000;
 
@@ -158,7 +162,7 @@ async fn a_clean_shutdown_stores_the_count() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, table) = open_items(dir.path()).await;
     commit_rows(&repo, &table, 3).await;
-    repo.shutdown_clean(Duration::from_secs(30)).await.unwrap();
+    repo.shutdown_clean(FLUSH_BUDGET).await.unwrap();
     abandon(repo, table).await;
 
     let (_repo, table) = open_items(dir.path()).await;
@@ -216,7 +220,7 @@ async fn a_stored_count_without_a_stamp_is_not_believed() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, table) = open_items(dir.path()).await;
     commit_rows(&repo, &table, 3).await;
-    repo.shutdown_clean(Duration::from_secs(30)).await.unwrap();
+    repo.shutdown_clean(FLUSH_BUDGET).await.unwrap();
     let info = table.info_store();
     let key = |k: MetaKey| RecordKey::from_slice(k.as_record_id().as_bytes());
     info.set(key(MetaKey::Count), encode_count(999).unwrap())
@@ -235,7 +239,7 @@ async fn writes_after_a_flush_void_its_counts() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, table) = open_items(dir.path()).await;
     commit_rows(&repo, &table, 2).await;
-    repo.shutdown_clean(Duration::from_secs(30)).await.unwrap();
+    repo.shutdown_clean(FLUSH_BUDGET).await.unwrap();
     commit_rows(&repo, &table, 2).await;
     abandon(repo, table).await;
 
@@ -252,13 +256,10 @@ async fn a_held_write_domain_does_not_hold_up_a_shutdown() {
     commit_rows(&repo, &table, 3).await;
     let permit = repo.write_domain().admit().await.unwrap();
     // Only a wait for `permit` can take this long.
-    tokio::time::timeout(
-        Duration::from_secs(120),
-        repo.shutdown_clean(Duration::from_secs(3600)),
-    )
-    .await
-    .expect("the shutdown waits for the write domain")
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(120), repo.shutdown_clean(FLUSH_BUDGET))
+        .await
+        .expect("the shutdown waits for the write domain")
+        .unwrap();
     drop(permit);
     abandon(repo, table).await;
 

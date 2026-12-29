@@ -71,7 +71,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = "0.30"
 
 # Durable storage
-fjall = "3.0.1"
+fjall = "3.1.13"
 
 # Config (Ktav per user request)
 ktav = "0.9"

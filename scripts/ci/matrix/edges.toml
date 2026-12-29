@@ -164,12 +164,6 @@ propagate = "tests"
 reason = "shamir-server config tests include shipped deployment profiles"
 
 [[edge]]
-paths = ["crates/engine/shamir-db/src/shamir_db/gateway/curl_gateway.rs"]
-crates = ["shamir-wasm-host"]
-propagate = "tests"
-reason = "wasm-host's gateway unit test includes this exact shamir-db source target"
-
-[[edge]]
 paths = ["crates/engine/shamir-db/src/shamir_db/system_store/catalogue/schema_migrations/**", "crates/engine/shamir-db/src/shamir_db/execute/admin_db/schema_migration/**"]
 crates = []
 propagate = "tests"

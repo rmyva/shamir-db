@@ -120,7 +120,7 @@ pub(crate) fn encode_http_response(resp: HttpResponse) -> QueryValue {
 /// On `ok = false`, payload is `Value::Str(error_message)`.
 ///
 /// Only "no net gateway configured" traps (config bug, like db/ctx.call).
-/// All runtime errors (allowlist denial, curl failure, timeout) are
+/// All runtime errors (allowlist denial, transport failure, timeout) are
 /// returned as catchable `Err` via the envelope.
 pub(in crate::wasm) fn host_http_fetch(
     mut caller: wasmtime::Caller<'_, HostState>,

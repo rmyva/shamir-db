@@ -5,7 +5,7 @@ use arc_swap::ArcSwapOption;
 use shamir_collections::{TFxSet, THasher};
 use shamir_engine::function::NetGateway;
 
-use super::curl_gateway::CurlNetGateway;
+use super::http_gateway::HttpNetGateway;
 
 type CachedGrants = (Vec<String>, Arc<dyn NetGateway>);
 
@@ -17,7 +17,7 @@ pub(in crate::shamir_db) struct NetGrantsCache {
 
 impl NetGrantsCache {
     pub(in crate::shamir_db) fn new(allowlist: Vec<String>) -> Self {
-        let builtin = Arc::new(CurlNetGateway::new(allowlist.clone()));
+        let builtin = Arc::new(HttpNetGateway::new(allowlist.clone()));
         Self {
             allowlist,
             cached: std::array::from_fn(|_| ArcSwapOption::empty()),
@@ -46,7 +46,7 @@ impl NetGrantsCache {
             .filter(|host| grant_set.contains(host.as_str()))
             .cloned()
             .collect();
-        let gateway: Arc<dyn NetGateway> = Arc::new(CurlNetGateway::new(effective));
+        let gateway: Arc<dyn NetGateway> = Arc::new(HttpNetGateway::new(effective));
         slot.store(Some(Arc::new((grants.to_vec(), gateway.clone()))));
         gateway
     }

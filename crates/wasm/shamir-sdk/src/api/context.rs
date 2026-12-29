@@ -112,7 +112,7 @@ impl Ctx {
     /// The host checks the request against the configured allowlist and
     /// SSRF guard before performing any network I/O. Traps only if egress
     /// is not configured at all (config bug). All runtime errors
-    /// (allowlist denial, curl failure, timeout) are returned as
+    /// (allowlist denial, transport failure, timeout) are returned as
     /// catchable `Err`.
     ///
     /// # Wire envelope

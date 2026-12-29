@@ -35,7 +35,7 @@ pub enum NetGatewayError {
         #[source]
         source: std::io::Error,
     },
-    /// The underlying transport (curl) failed.
+    /// The underlying transport failed.
     #[error("{0}")]
     Transport(String),
     /// Local I/O failed while preparing or reading a transport request.
@@ -73,8 +73,8 @@ pub struct HttpResponse {
 
 /// Async gateway that lets a WASM function make outbound HTTP requests.
 ///
-/// Implemented once in the `shamir-db` crate (`CurlNetGateway`) by wrapping
-/// the system `curl` binary. The WASM host-import layer holds an
+/// Implemented once in the `shamir-db` crate (`HttpNetGateway`) with a
+/// built-in HTTP client. The WASM host-import layer holds an
 /// `Option<Arc<dyn NetGateway>>` — `None` means egress was not configured
 /// for this invocation, and the `http_fetch` host import traps.
 #[async_trait]
@@ -152,9 +152,8 @@ pub struct ResolvedPin {
     pub host: String,
     /// The connection port (explicit or scheme-defaulted).
     pub port: u16,
-    /// The validated IP(s) to pin curl's connection to via
-    /// `--resolve host:port:ip`. EMPTY means "do not pin": this is the
-    /// exact IP-literal path, where no DNS resolution is necessary.
+    /// The validated IP(s), never empty: the caller connects to these and
+    /// must not resolve the host again.
     pub pinned_ips: Vec<IpAddr>,
 }
 
@@ -175,11 +174,11 @@ pub struct ResolvedPin {
 ///
 /// Returns the validated [`ResolvedPin`] so the caller can pin its actual
 /// connection to the SAME address(es) the guard checked. Without this, the
-/// guard's resolution and curl's connection-time resolution are two
+/// guard's resolution and a connection-time resolution are two
 /// independent DNS lookups: an attacker controlling authoritative DNS can
 /// answer "safe public IP" for the first and "internal IP" for the second.
-/// Pinning via curl `--resolve host:port:ip` removes curl's second lookup
-/// entirely, so what was validated is exactly what is connected to.
+/// The caller connects to `pinned_ips` directly, so what was validated is
+/// exactly what is connected to.
 pub async fn check_url_allowed_resolved(
     url: &str,
     allowlist: &[String],
@@ -205,13 +204,13 @@ where
     // 1. String-level allowlist + SSRF-on-literal-host check.
     check_host_allowed(&parsed.host, allowlist)?;
 
-    // Exact IP literals need no DNS; hostnames always resolve and are pinned.
+    // Exact IP literals need no DNS; hostnames always resolve.
     let matched_exact = host_has_exact_match(&parsed.host, allowlist);
-    if matched_exact && canonicalize_ip(&parsed.host).is_some() {
+    if let Some(ip) = canonicalize_ip(&parsed.host).filter(|_| matched_exact) {
         return Ok(ResolvedPin {
             host: parsed.host,
             port: parsed.port,
-            pinned_ips: Vec::new(),
+            pinned_ips: vec![ip],
         });
     }
 
@@ -263,23 +262,23 @@ fn host_has_exact_match(host: &str, allowlist: &[String]) -> bool {
 pub(crate) struct ParsedUrl {
     pub(crate) host: String,
     /// The connection port, taken from the authority when present or defaulted
-    /// from the scheme (80 for http, 443 for https). Needed to build curl's
-    /// `--resolve host:port:ip` pin.
+    /// from the scheme (80 for http, 443 for https).
     pub(crate) port: u16,
 }
 
 /// Minimal URL parser — extract scheme and host. Does not depend on the
-/// `url` crate (keeps the binary lean).
+/// `url` crate (keeps the binary lean). Errors never quote the URL: it may
+/// carry credentials or a token.
 pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
     // Find "://"
     let scheme_end = url.find("://").ok_or_else(|| {
-        NetGatewayError::NotAllowed(format!("egress: invalid URL (no scheme): {url}"))
+        NetGatewayError::NotAllowed("egress: invalid URL (no scheme)".to_string())
     })?;
     let scheme = &url[..scheme_end];
     if scheme != "http" && scheme != "https" {
-        return Err(NetGatewayError::NotAllowed(format!(
-            "egress: scheme '{scheme}' not allowed (only http/https)"
-        )));
+        return Err(NetGatewayError::NotAllowed(
+            "egress: scheme not allowed (only http/https)".to_string(),
+        ));
     }
     let default_port: u16 = if scheme == "https" { 443 } else { 80 };
 
@@ -298,7 +297,7 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
     let (host, port_str) = if host_port.starts_with('[') {
         // IPv6: [::1]:port
         let close = host_port.find(']').ok_or_else(|| {
-            NetGatewayError::NotAllowed(format!("egress: invalid IPv6 host in URL: {url}"))
+            NetGatewayError::NotAllowed("egress: invalid IPv6 host in URL".to_string())
         })?;
         let after = &host_port[close + 1..];
         let port = after.strip_prefix(':');
@@ -314,16 +313,23 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
         }
     };
 
+    // Part of a password with an unescaped '/', or IPv6 without brackets.
+    if !host_port.starts_with('[') && host.contains(':') {
+        return Err(NetGatewayError::NotAllowed(
+            "egress: invalid host in URL".to_string(),
+        ));
+    }
+
     if host.is_empty() {
-        return Err(NetGatewayError::NotAllowed(format!(
-            "egress: empty host in URL: {url}"
-        )));
+        return Err(NetGatewayError::NotAllowed(
+            "egress: empty host in URL".to_string(),
+        ));
     }
 
     let port = match port_str {
-        Some(p) if !p.is_empty() => p.parse::<u16>().map_err(|_| {
-            NetGatewayError::NotAllowed(format!("egress: invalid port in URL: {url}"))
-        })?,
+        Some(p) if !p.is_empty() => p
+            .parse::<u16>()
+            .map_err(|_| NetGatewayError::NotAllowed("egress: invalid port in URL".to_string()))?,
         _ => default_port,
     };
 
@@ -331,7 +337,7 @@ pub(crate) fn parse_url(url: &str) -> Result<ParsedUrl, NetGatewayError> {
 }
 
 /// Normalise a host string that denotes an IP literal (in any of the
-/// non-canonical forms browsers/curl accept) into an [`IpAddr`]. Returns
+/// non-canonical forms browsers accept) into an [`IpAddr`]. Returns
 /// `None` for genuine hostnames (which are resolved via DNS elsewhere).
 pub(crate) fn canonicalize_ip(host: &str) -> Option<IpAddr> {
     // 1. Standard dotted-quad / RFC-5952 IPv6 (also handles `::ffff:1.2.3.4`).
@@ -351,7 +357,7 @@ pub(crate) fn canonicalize_ip(host: &str) -> Option<IpAddr> {
         return Some(IpAddr::V4(Ipv4Addr::from(v)));
     }
 
-    // 3. Classic BSD `inet_aton`-compatible dotted forms that libc/curl still
+    // 3. Classic BSD `inet_aton`-compatible dotted forms that libc still
     //    accept and that bypass a naive `Ipv4Addr::from_str` allowlist check:
     //      * octal per-octet   — `0177.0.0.1`   (0177 octal = 127) → 127.0.0.1
     //      * hex   per-octet   — `0x7f.0.0.1`                       → 127.0.0.1

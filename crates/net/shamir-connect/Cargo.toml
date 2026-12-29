@@ -70,7 +70,7 @@ rustc-hash = { version = "2.1", optional = true }
 scc = { version = "3.8", optional = true }
 shamir-collections = { path = "../../foundation/shamir-collections", optional = true }
 # Durable counter store (optional: durable-fjall feature)
-fjall = { version = "3.0.1", optional = true }
+fjall = { version = "3.1.13", optional = true }
 
 [dev-dependencies]
 hex = "0.4"

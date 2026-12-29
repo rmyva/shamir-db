@@ -323,7 +323,7 @@ mod imp {
     /// Returns a `Value::List([Bool, payload])` envelope:
     /// - `[true, { "status": Int, "headers": Map, "body": Bin }]` on success.
     /// - `[false, "error message"]` on runtime error (allowlist denial,
-    ///   curl failure, timeout).
+    ///   transport failure, timeout).
     ///
     /// Traps only if egress is not configured at all (config bug).
     pub fn http_fetch(req: &Value) -> Result<Value> {

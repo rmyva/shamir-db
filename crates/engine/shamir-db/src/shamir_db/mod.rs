@@ -16,8 +16,8 @@ pub mod shamir_db;
 #[cfg(test)]
 pub(crate) use execute::dict_scope;
 
-pub use gateway::curl_gateway;
-pub use gateway::curl_gateway::CurlNetGateway;
+pub use gateway::http_gateway;
+pub use gateway::http_gateway::HttpNetGateway;
 pub use gateway::online_backup::{OnlineBackupAdminError, OnlineBackupAdminPort};
 pub use gateway::ports;
 pub use gateway::ports::{

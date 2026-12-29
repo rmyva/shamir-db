@@ -156,26 +156,33 @@ async fn resolved_guard_allows_exact_loopback_entry() {
 // ── Finding 2c: DNS-rebind pin — ResolvedPin return contract ──────────────
 
 #[tokio::test]
-async fn resolved_guard_exact_loopback_returns_empty_pin() {
-    // The exact-allowlist-match path does NOT resolve DNS, so it returns an
-    // empty pin set (nothing to rebind) with the URL's host+port carried
-    // through for the caller.
+async fn resolved_guard_exact_literal_pins_itself() {
+    // An exact literal needs no DNS: the pin is the address it denotes.
     let list = vec!["127.0.0.1".to_string()];
     let pin = check_url_allowed_resolved("http://127.0.0.1:8080/x", &list)
         .await
         .expect("exact loopback entry honoured");
     assert_eq!(pin.host, "127.0.0.1");
     assert_eq!(pin.port, 8080);
-    assert!(
-        pin.pinned_ips.is_empty(),
-        "exact-allowlist path performs no DNS resolution, so nothing is pinned"
-    );
+    assert_eq!(pin.pinned_ips, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+    // A non-canonical spelling is pinned to the address the guard classified.
+    for host in ["0x7f000001", "2130706433", "127.1", "0177.0.0.1"] {
+        let pin = check_url_allowed_resolved(&format!("http://{host}/"), &[host.to_string()])
+            .await
+            .expect("exact entry honoured");
+        assert_eq!(
+            pin.pinned_ips,
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            "{host}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn resolved_guard_pins_resolved_public_ip() {
     // A wildcard-allowed public literal resolves to itself; the guard must
-    // return that exact IP as the pin so curl connects to what was validated.
+    // return that exact IP as the pin so the client connects to what was validated.
     // Using a literal IP avoids any live-DNS dependency: `lookup_host` on a
     // literal returns the literal.
     let list = vec!["*".to_string()];
@@ -302,4 +309,22 @@ fn octal_and_short_forms_rejected_by_ssrf_guard() {
     );
     // And via check_url_allowed (URL wrapper), too.
     assert!(check_url_allowed("http://127.1/", &list).is_err());
+}
+
+#[test]
+fn url_errors_never_quote_the_url() {
+    for url in [
+        "https://user:SECRET@api.example.com:99999/?token=SECRET",
+        "https://user:pa/SECRET@api.example.com/",
+        "https://user:SECRET:1/x@api.example.com/",
+        "api.example.com/v1?token=SECRET&next=https://cb.example/",
+        "api.example.com/SECRET",
+        "https://user:SECRET@[::1/",
+        "https://user:SECRET@/",
+    ] {
+        let Err(error) = parse_url(url) else {
+            panic!("{url} must be refused");
+        };
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
 }

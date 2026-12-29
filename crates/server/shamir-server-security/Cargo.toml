@@ -32,7 +32,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
 futures-util = "0.3"
 tokio-util = "0.7"
-fjall = "3.0.1"
+fjall = "3.1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 rmp-serde = "1.3"

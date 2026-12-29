@@ -176,12 +176,3 @@ pub(crate) async fn start_mock_http_server(response_body: &[u8]) -> u16 {
 
     port
 }
-
-/// Check if `curl` is available on PATH.
-pub(crate) fn curl_available() -> bool {
-    std::process::Command::new("curl")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}

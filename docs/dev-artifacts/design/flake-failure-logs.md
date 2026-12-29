@@ -70,7 +70,7 @@ diagnostics stay because the class (timing, ports, OS differences) can recur.
 | `copy_step_failure_propagates_and_leaves_data_dir_untouched` | shamir-server `src/tests/durability/restore_tests.rs` | Windows only: the watcher lost the race for `z_locked.txt` (a sleep is quantized to the ~15.6ms timer tick); the guard notes whether the lock was taken and the poll count |
 | `http_ws_native_group` | shamir-server `tests/e2e/http_ws/native.rs` | |
 | `incomplete_body_timeout_releases_declared_reservation` | shamir-transport-http `src/tests/transport_tests.rs` | macOS timing |
-| `in_doubt_rename_reopens_as_exactly_one_catalogued_incarnation` | shamir-db `.../tests/catalogue/rename_restart_tests.rs` | |
+| `in_doubt_rename_reopens_as_exactly_one_catalogued_incarnation` | shamir-db `.../tests/catalogue/rename_restart_tests.rs` | a 30 s budget around real disk work ran out on a slow Windows runner; the log ring shows steady progress to the last second (gaps of at most 1.8 s), so nothing hung. The budget is gone, nextest detects hangs, the watchdog prints the timeline before its kill |
 | `set_null_nulls_child_fk_transactional` | shamir-db `tests/schema_ddl/fk/declarative_schema_fk_ondelete_e2e.rs` | |
 | `boot_tolerates_native_validator_row` | shamir-db `tests/functions/facade/native_parity_e2e.rs` | |
 | `truncation_ceiling_blocks_segment_removal_when_a5_gate_unsafe` | shamir-engine `src/tx/tests/drain/truncation/truncation_tests.rs` | |

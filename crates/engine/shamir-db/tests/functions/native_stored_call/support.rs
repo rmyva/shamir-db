@@ -213,15 +213,6 @@ impl ShamirFunction for DefinerTableReader {
     }
 }
 
-/// Whether `curl` (used by the production net gateway) is on PATH.
-pub(crate) fn curl_available() -> bool {
-    std::process::Command::new("curl")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
 pub(crate) struct LoopbackHttpFixture {
     pub(crate) parent_only_url: String,
     pub(crate) target_only_url: String,

@@ -496,7 +496,7 @@ impl FnCtx {
     /// Builder: attach a network gateway for HTTP egress (slice 8c).
     ///
     /// The gateway routes `ctx.http_fetch(req)` calls through the
-    /// `NetGateway` implementation (e.g. `CurlNetGateway`).
+    /// `NetGateway` implementation (e.g. `HttpNetGateway`).
     pub fn with_net(mut self, gateway: Arc<dyn NetGateway>) -> Self {
         self.net = Some(gateway);
         self

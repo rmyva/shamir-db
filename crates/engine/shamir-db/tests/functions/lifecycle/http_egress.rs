@@ -10,8 +10,7 @@ use shamir_query_types::batch::BatchOp;
 use shamir_types::types::value::QueryValue;
 
 use super::support::{
-    compile_fixture_with_opts, compile_or_skip, curl_available, fixture_wasm_or_skip,
-    start_mock_http_server,
+    compile_fixture_with_opts, compile_or_skip, fixture_wasm_or_skip, start_mock_http_server,
 };
 
 // ── Slice 8c: HTTP egress tests ──────────────────────────────────────
@@ -47,7 +46,7 @@ pub async fn fetcher(ctx: Ctx, _batch: Batch, params: Params) -> Result<Value> {
 /// A function that tries http_get with an empty allowlist must receive a
 /// catchable error (the guard rejects before any network I/O). The gateway
 /// is present (deny-all policy), so the function can handle the Err.
-/// Toolchain-gated, no curl or network needed.
+/// Toolchain-gated, no network needed.
 #[tokio::test]
 async fn egress_denied_by_default() {
     let db = ShamirDb::init_memory().await.unwrap();
@@ -77,14 +76,9 @@ async fn egress_denied_by_default() {
 }
 /// A WASM function does `ctx.http_get(url)` against a local mock server.
 /// The allowlist is set to `["127.0.0.1"]` (exact entry, required for
-/// loopback). Toolchain + curl gated — skips cleanly if either is absent.
+/// loopback). Toolchain-gated.
 #[tokio::test]
 async fn wasm_function_http_fetch_allowed() {
-    if !curl_available() {
-        eprintln!("SKIP wasm_function_http_fetch_allowed — curl not found on PATH");
-        return;
-    }
-
     let mock_body = b"hello from mock server 8c";
     let port = start_mock_http_server(mock_body).await;
 
@@ -133,7 +127,7 @@ async fn wasm_function_http_fetch_allowed() {
 /// means "no egress at all" for this function, not "fall back to the DB
 /// allowlist". This pins the invariant explicitly via the allowlist-denial
 /// error string so a future accidental flip back to the permissive
-/// semantics fails loudly here even without curl/network available.
+/// semantics fails loudly here even without network available.
 #[tokio::test]
 async fn net_grants_empty_denies_all_egress() {
     let mut db = ShamirDb::init_memory().await.unwrap();
@@ -191,7 +185,7 @@ pub async fn scoped_fetcher(ctx: Ctx, _batch: Batch, params: Params) -> Result<V
 /// `net_allowlist`, not just check the DB-wide list.
 ///
 /// Toolchain-gated — skips cleanly when cargo / wasm32 target is absent.
-/// No curl/network needed: the allowlist guard rejects before any I/O.
+/// No network needed: the allowlist guard rejects before any I/O.
 #[tokio::test]
 async fn net_grants_narrower_than_db_allowlist_denies_outside_host() {
     let mut db = ShamirDb::init_memory().await.unwrap();

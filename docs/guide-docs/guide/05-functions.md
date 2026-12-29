@@ -106,7 +106,7 @@ pub async fn require_name(record: Value, _old: Option<Value>, _ctx: Ctx) -> Vali
 |---|---|---|
 | `ctx.db()` | `Db` | Чтение/запись таблиц: `db.table("users").query(None)`, `.get(key)`, `.insert(doc)` |
 | `ctx.call("fn", params)` | `Result<Value>` | Вызов другой зарегистрированной функции (function-calls-function) |
-| `ctx.http_fetch(req)` | `Result<HttpResponse>` | HTTP-эгресс (GET/POST, allowlist; выполняется через системный `curl`, он должен быть установлен на хосте) |
+| `ctx.http_fetch(req)` | `Result<HttpResponse>` | HTTP-эгресс (GET/POST, allowlist; встроенный клиент HTTP/1.1; имена заголовков ответа приходят строчными буквами) |
 | `ctx.http_get(url)` | `Result<HttpResponse>` | Удобная обёртка для GET |
 | `ctx.http_post(url, body)` | `Result<HttpResponse>` | Удобная обёртка для POST |
 | `ctx.global_get("key")` | `Result<Option<Value>>` | Процесс-level глобальная переменная |

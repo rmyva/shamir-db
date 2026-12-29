@@ -42,7 +42,7 @@ shamir-tunables    = { path = "../../foundation/shamir-tunables" }
 # `From<Slice> for Bytes` impl. Without it, `Slice` is a `byteview::ByteView`
 # (a separate refcounted buffer) and every read must `Bytes::copy_from_slice`
 # — a full memcpy + alloc per point-read, ×2 (key+value) per scanned row.
-fjall    = { version = "3.0.1", optional = true, features = ["bytes_1"] }
+fjall    = { version = "3.1.13", optional = true, features = ["bytes_1"] }
 
 # Async / runtime helpers used by the trait surface and a few backends
 tokio = { version = "1.49.0", features = ["full"] }

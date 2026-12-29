@@ -47,14 +47,11 @@ fn rv_wasm_host_df4ad1da_typed_gateway_errors() {
     assert!(matches!(bad_scheme, NetGatewayError::NotAllowed(_)));
     assert_eq!(
         bad_scheme.to_string(),
-        "egress: scheme 'ftp' not allowed (only http/https)"
+        "egress: scheme not allowed (only http/https)"
     );
 
     // Bad port → guard denial.
     let bad_port = check_url_allowed("http://x:notaport/", &["*".to_string()]).unwrap_err();
     assert!(matches!(bad_port, NetGatewayError::NotAllowed(_)));
-    assert_eq!(
-        bad_port.to_string(),
-        "egress: invalid port in URL: http://x:notaport/"
-    );
+    assert_eq!(bad_port.to_string(), "egress: invalid port in URL");
 }
