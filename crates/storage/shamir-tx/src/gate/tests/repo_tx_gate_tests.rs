@@ -178,8 +178,7 @@ fn commit_log_window_scan_excludes_at_or_below_snapshot() {
     gate.record_commit_writes(mk(5, 42));
     gate.record_commit_writes(mk(10, 42));
     gate.record_commit_writes(mk(15, 42));
-    // Publish through v=15 so all three records are within
-    // `(snapshot, last_committed]` for appropriate snapshot values.
+    // Publish through v=15: all three records have settled.
     gate.publish_committed_max(15);
 
     // snapshot=10 -> only records with v>10 (i.e. v=15) are visible.
@@ -188,6 +187,120 @@ fn commit_log_window_scan_excludes_at_or_below_snapshot() {
     assert!(!gate.predicate_conflicts(&PredicateDep::TableScan { table_token: 42 }, 15));
     // Disjoint table -> no conflict at any snapshot.
     assert!(!gate.predicate_conflicts(&PredicateDep::TableScan { table_token: 99 }, 0));
+}
+
+/// #2822: a write records its footprint before its first version settles and
+/// publishes nothing. The window must hold it all the same, for a snapshot
+/// below it and for one between two versions of a batch.
+///
+/// Red when the window ends at `last_committed`.
+#[test]
+fn a_recorded_write_conflicts_before_it_settles() {
+    let gate = RepoTxGate::new(4, 1);
+    let first = gate.assign_next_version_guarded();
+    let last = gate.assign_next_version_guarded();
+    assert_eq!((first.version(), last.version()), (5, 6));
+    gate.record_commit_writes(CommitWriteRecord {
+        commit_version: 6,
+        per_table: TFxMap::from_iter([(
+            42,
+            TableWriteFootprint {
+                touched: true,
+                inserted_index_keys: vec![],
+            },
+        )]),
+    });
+    let scan = PredicateDep::TableScan { table_token: 42 };
+    assert_eq!(gate.last_committed(), 4, "nothing is published");
+    assert!(gate.predicate_conflicts(&scan, 4));
+    assert_eq!(
+        gate.predicate_conflicts_batch(std::slice::from_ref(&scan), 4),
+        Some(0)
+    );
+    first.commit();
+    assert_eq!(gate.last_committed(), 5);
+    assert!(gate.predicate_conflicts(&scan, 5));
+    last.commit();
+    assert!(!gate.predicate_conflicts(&scan, 6));
+}
+
+/// #2822: the footprint of a direct write goes with its settlement, but not
+/// while a snapshot below it is open, or can still open there.
+///
+/// Two writes stand above the lower one: whoever comes last drops the
+/// footprints of both. Red while a write dropped only its own.
+#[tokio::test]
+async fn a_settled_footprint_is_retired_only_above_no_snapshot() {
+    let gate = RepoTxGate::new(4, 1);
+    let record = |version| {
+        gate.record_commit_writes(CommitWriteRecord {
+            commit_version: version,
+            per_table: TFxMap::from_iter([(
+                42,
+                TableWriteFootprint {
+                    touched: true,
+                    inserted_index_keys: vec![],
+                },
+            )]),
+        });
+    };
+
+    let lower = gate.assign_next_version_guarded();
+    for _ in 0..2 {
+        let write = gate.assign_next_version_guarded();
+        record(write.version());
+        write.commit();
+        gate.retire_commit_writes();
+    }
+    assert_eq!(
+        gate.commit_log_len(),
+        2,
+        "the floor is still below the writes"
+    );
+
+    let reader = gate.open_snapshot_serializable().await;
+    assert_eq!(reader.version(), lower.version() - 1);
+    record(lower.version());
+    lower.commit();
+    gate.retire_commit_writes();
+    assert_eq!(gate.commit_log_len(), 3, "a snapshot below them is open");
+
+    drop(reader);
+    let opening = gate.test_hold_opening_barrier();
+    gate.retire_commit_writes();
+    assert_eq!(gate.commit_log_len(), 3, "a snapshot is being opened");
+    drop(opening);
+
+    gate.retire_commit_writes();
+    assert_eq!(gate.commit_log_len(), 0);
+}
+
+/// #2822: a long snapshot leaves many records; no write pays for all of them,
+/// and each takes more than the one it adds.
+#[test]
+fn a_backlog_of_footprints_is_retired_in_batches() {
+    let gate = RepoTxGate::new(0, 1);
+    let write = || {
+        let guard = gate.assign_next_version_guarded();
+        gate.record_commit_writes(CommitWriteRecord {
+            commit_version: guard.version(),
+            per_table: TFxMap::from_iter([(42, TableWriteFootprint::default())]),
+        });
+        guard.commit();
+    };
+    for _ in 0..200 {
+        write();
+    }
+    assert_eq!(gate.commit_log_len(), 200);
+    write();
+    gate.retire_commit_writes();
+    let left = gate.commit_log_len();
+    assert!((1..200).contains(&left), "one batch, not all: {left}");
+    for _ in 0..10 {
+        write();
+        gate.retire_commit_writes();
+    }
+    assert_eq!(gate.commit_log_len(), 0);
 }
 
 // ── Phase C inversion: predicate_conflicts_batch must detect the SAME
@@ -489,7 +602,7 @@ fn prune_commit_write_log_drops_only_at_or_below_min() {
     for v in 1..=5 {
         gate.record_commit_writes(mk(v));
     }
-    // Publish through v=5 so all records are in `(snapshot, last_committed]`.
+    // Publish through v=5: all records have settled.
     for version in 1..=5 {
         gate.completion().mark(version, State::Materialized);
     }
@@ -780,4 +893,21 @@ fn dropped_version_guard_leaves_a_permit_for_the_drain() {
     drop(guard);
     // Nobody was parked at the drop: the signal must still be there.
     assert!(signal.notified().now_or_never().is_some());
+}
+
+/// #2822: a scan holds rows, not footprints: it validates nothing.
+#[test]
+fn a_running_scan_keeps_no_footprint() {
+    let gate = RepoTxGate::new(4, 1);
+    let scan = gate.pin_scan(|| gate.last_committed());
+    let write = gate.assign_next_version_guarded();
+    gate.record_commit_writes(CommitWriteRecord {
+        commit_version: write.version(),
+        per_table: TFxMap::from_iter([(42, TableWriteFootprint::default())]),
+    });
+    write.commit();
+    gate.retire_commit_writes();
+    assert_eq!(gate.min_alive(), 4, "the scan holds its rows");
+    assert_eq!(gate.commit_log_len(), 0);
+    drop(scan);
 }

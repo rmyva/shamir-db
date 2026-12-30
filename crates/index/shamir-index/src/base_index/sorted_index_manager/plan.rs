@@ -342,17 +342,13 @@ impl super::inner::SortedIndexManager {
     // on_record_* wrappers — plan + apply
     // ============================================================================
 
-    /// Apply ops produced earlier by [`plan_records_created_batch`]: the F-67
+    /// Apply ops produced earlier by one of the `plan_*` methods: the F-67
     /// (#893) apply-time epoch bump for exactly the touched index(es), then
     /// the physical posting writes. Exists so the caller can plan ONCE and
     /// feed the SAME op list to both this apply and the SSI footprint
     /// builder (#2665) — the planner's `note_row` proof pass then runs
-    /// exactly once per batch instead of twice.
-    pub async fn apply_planned_created_ops(
-        &self,
-        ops: &[IndexWriteOp],
-        version: u64,
-    ) -> DbResult<()> {
+    /// exactly once per write instead of twice.
+    pub async fn apply_planned_ops(&self, ops: &[IndexWriteOp], version: u64) -> DbResult<()> {
         self.bump_touched_indexes(ops, version);
         self.apply_ops(ops).await
     }

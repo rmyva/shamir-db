@@ -4,7 +4,73 @@
 //! function is a no-op (no lock, no allocation, no await point taken).
 
 #[cfg(any(test, feature = "test-util"))]
+use std::future::Future;
+#[cfg(any(test, feature = "test-util"))]
+use std::panic::Location;
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+#[cfg(any(test, feature = "test-util"))]
+use std::time::Duration;
+
+/// Test-only pause of a direct write between its two halves: the row is
+/// durable under a deferred version, footprint, postings and publication are
+/// still to come. Can also make the next posting fail.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct DirectWritePostingsPauseHook {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    after_footprint: bool,
+    fail_next_posting: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl DirectWritePostingsPauseHook {
+    /// Pause one step later: the footprint is recorded, no posting is there.
+    pub fn after_footprint() -> Self {
+        Self {
+            after_footprint: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) async fn wait_at_window(&self, footprint_recorded: bool) {
+        if footprint_recorded == self.after_footprint {
+            self.reached.notify_one();
+            self.resume.notified().await;
+        }
+    }
+
+    /// Panics after 30 s, naming the caller: a write that never gets here must
+    /// not hang the test.
+    #[track_caller]
+    pub fn wait_until_parked(&self) -> impl Future<Output = ()> + '_ {
+        let caller = Location::caller();
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), self.reached.notified())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{caller}: no direct write reached the pause within 30 s")
+                });
+        }
+    }
+
+    pub fn release(&self) {
+        self.resume.notify_one();
+    }
+
+    pub fn fail_next_posting(&self) {
+        self.fail_next_posting
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Test-only single injected failure at the requested posting phase.
+    pub(crate) fn take_posting_failure(&self) -> bool {
+        self.fail_next_posting
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
 
 /// Test-only pause/resume handshake installed via
 /// [`TEST_POST_BARRIER_PRE_WRITE_HOOK`] and

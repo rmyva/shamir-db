@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use shamir_query_types::batch::VisibilityWait;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
 use shamir_types::core::interner::{InternerKey, TouchInd};
@@ -668,4 +669,52 @@ async fn regular_index_delete_from_stale_snapshot() {
             .unwrap_or(false),
         "After insert, W must be in the 'z' index lookup"
     );
+}
+
+/// #2822: the same with a direct write in place of tx1, whose version a pending
+/// write of another table holds back. Its index entry is there already.
+///
+/// Red while the commit read the row at the committed version: it saw "y",
+/// planned nothing for "z", and "z" stayed with a deleted row.
+#[tokio::test]
+async fn stale_delete_removes_the_entry_of_a_direct_write_held_back() {
+    const NO_WAIT: VisibilityWait = VisibilityWait::Bounded { timeout_ms: 0 };
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("t"));
+    let tbl = repo.get_table("t").await.unwrap();
+    tbl.create_unique_index("by_email", &["email"])
+        .await
+        .unwrap();
+    let email_index = key_id(&tbl, "by_email").await;
+    let email = key_id(&tbl, "email").await;
+    let row = tbl.insert(&record_with_str(email, "y")).await.unwrap();
+
+    let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let gate = repo.tx_gate().await.unwrap();
+    let other_table = gate.assign_next_version_guarded();
+    let outcome = tbl
+        .set_with_receipt(row, &record_with_str(email, "z"), NO_WAIT)
+        .await
+        .unwrap();
+    assert!(!outcome.value, "the row is there");
+    assert_eq!(
+        tbl.get(row).await.unwrap(),
+        record_with_str(email, "y"),
+        "the direct write must be held back"
+    );
+    tbl.delete_tx(row, Some(&mut tx)).await.unwrap();
+    repo.commit_tx_with_options(tx, NO_WAIT).await.unwrap();
+    other_table.commit();
+
+    assert!(tbl.get(row).await.is_err());
+    for free in ["y", "z"] {
+        assert_eq!(
+            tbl.index_manager()
+                .lookup_by_unique_index(email_index, &[InnerValue::Str(free.into())])
+                .await
+                .unwrap(),
+            None,
+            "{free}"
+        );
+    }
 }

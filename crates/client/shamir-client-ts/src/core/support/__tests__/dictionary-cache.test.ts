@@ -144,6 +144,13 @@ describe('RepoDictionaryScope', () => {
     expect(scope.missing(['age', 'email', 'email'])).toEqual(['email']);
   });
 
+  it('gives every name nobody has written an id of its own', () => {
+    // One id for both would be one grouping key twice, which the server refuses.
+    const scope = new RepoDictionaryScope(new DictionaryCache(), 'db', 'main', undefined, new Set(['x', 'y']));
+    expect([scope.field('x'), scope.field('y'), scope.field('z')])
+      .toEqual([0xffff_ffff_ffff_ffffn, 0xffff_ffff_ffff_fffen, undefined]);
+  });
+
   it('an_undelivered_repo_refuses_an_inc_never_a_placeholder', () => {
     const cache = new DictionaryCache();
     const scope = new RepoDictionaryScope(cache, 'db', 'ghost');

@@ -805,7 +805,7 @@ pub(in crate::tx) async fn commit_tx_inner(
     // Own the foreground clone, tx and prelock guards before either downstream
     // body takes commit_lock / the serializable guard. No spawn or yield on
     // the happy path; backpressure remains in the caller-only wrapper.
-    crate::tx::CommitDriver::new(tx, repo, move |tx, repo| async move {
+    crate::tx::CommitDriver::new(tx, repo, Arc::clone(&gate), move |tx, repo| async move {
         let _tail = repo.commit_tail().enter();
         // Implicit commits run serially within a request; later writes inherit
         // the first commit's decision. Never reset the state from a driver tail.

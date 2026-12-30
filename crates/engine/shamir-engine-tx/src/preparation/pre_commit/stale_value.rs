@@ -122,8 +122,10 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
                         )))
                     })?;
 
-                    // Read the CURRENT MVCC-visible value (bypasses tx snapshot)
-                    if let Some(current_bytes) = tbl.read_one_tx_bytes(rid, None).await? {
+                    // Read the CURRENT value: not of the tx snapshot, and visible
+                    // or not. A direct write whose version another table holds
+                    // back has its entries already.
+                    if let Some(current_bytes) = tbl.get_applied_bytes(rid).await? {
                         log::debug!(
                             "rederive_stale_value_ops: DELETE rid={:?}, current_bytes.len()={}",
                             rid,
@@ -255,35 +257,35 @@ pub(in crate::tx) async fn rederive_stale_value_ops_post_stage(
                     };
                     // Plan from the CURRENT value: both removals (of what the
                     // row has now) and entries of the new value.
-                    let (updated_ops, updated_unique_ops) =
-                        match tbl.read_one_tx_bytes(rid, None).await? {
-                            Some(old_bytes) => {
-                                let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
-                                    TxError::Storage(DbError::Codec(format!(
-                                        "rederive_stale_value_ops: old record decode failed \
+                    let (updated_ops, updated_unique_ops) = match tbl.get_applied_bytes(rid).await?
+                    {
+                        Some(old_bytes) => {
+                            let old_rec = InnerValue::from_bytes(&old_bytes).map_err(|e| {
+                                TxError::Storage(DbError::Codec(format!(
+                                    "rederive_stale_value_ops: old record decode failed \
                                          (table_token={table_token}, rid={rid:?}): {e}"
-                                    )))
-                                })?;
-                                (
-                                    mgr.plan_record_updated(&rid, &old_rec, &new_rec)
-                                        .await
-                                        .map_err(plan_failed)?,
-                                    mgr.plan_record_updated_unique(&rid, &old_rec, &new_rec)
-                                        .await
-                                        .map_err(plan_failed)?,
-                                )
-                            }
-                            // Deleted meanwhile: the row comes back with all
-                            // its fields, not only the updated ones.
-                            None => (
-                                mgr.plan_record_created(&rid, &new_rec)
+                                )))
+                            })?;
+                            (
+                                mgr.plan_record_updated(&rid, &old_rec, &new_rec)
                                     .await
                                     .map_err(plan_failed)?,
-                                mgr.plan_record_created_unique(&rid, &new_rec)
+                                mgr.plan_record_updated_unique(&rid, &old_rec, &new_rec)
                                     .await
                                     .map_err(plan_failed)?,
-                            ),
-                        };
+                            )
+                        }
+                        // Deleted meanwhile: the row comes back with all
+                        // its fields, not only the updated ones.
+                        None => (
+                            mgr.plan_record_created(&rid, &new_rec)
+                                .await
+                                .map_err(plan_failed)?,
+                            mgr.plan_record_created_unique(&rid, &new_rec)
+                                .await
+                                .map_err(plan_failed)?,
+                        ),
+                    };
                     // The row takes these keys again; another row may hold them.
                     if !updated_unique_ops.is_empty() {
                         unique_guards.extend(mgr.unique_keys_for(&new_rec).into_iter().map(

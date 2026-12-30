@@ -15,8 +15,7 @@ pub(crate) fn min_alive_probe() -> u64 {
 }
 
 /// If the snapshot was opened for a Serializable transaction, also
-/// decrements `active_serializable_count` so non-tx writes stop paying
-/// the SSI-footprint overhead once no Serializable tx is watching.
+/// decrements `active_serializable_count`.
 pub struct SnapshotGuard {
     /// The versions this guard has registered in `active_snapshots`,
     /// paired with whether the registration used a refcount bump
@@ -196,14 +195,20 @@ impl RepoTxGate {
     /// itself: GC must also include W in its floor (the separate GC-floor
     /// remediation). This method does not settle versions or advance W.
     ///
-    /// cancel-safe: yes — `bump_refcount` has no suspension points, so the
-    /// opening barrier, registration, and guard construction finish in one
-    /// poll. Dropping an unpolled future registers nothing.
+    /// cancel-safe: yes — the registration has no suspension points, so it
+    /// finishes in one poll. Dropping an unpolled future registers nothing.
     pub async fn open_snapshot_at(&self, pin: u64) -> SnapshotGuard {
+        self.hold_snapshot(pin)
+    }
+
+    /// Hold the snapshot `version` once more, for as long as the returned guard
+    /// lives. Another guard of it must still be alive: without one, the rows
+    /// and footprints it needs may be gone already.
+    pub fn hold_snapshot(&self, version: u64) -> SnapshotGuard {
         let _barrier = OpeningBarrier::new(&self.active_snapshots_opening);
         // Allocate before registration so the guard owns every bumped refcount.
-        let registered = vec![pin];
-        self.bump_refcount(pin).await;
+        let registered = vec![version];
+        register(&self.active_snapshots, &self.snapshot_versions, version);
         SnapshotGuard {
             registered,
             snapshots: Arc::clone(&self.active_snapshots),
@@ -255,19 +260,11 @@ impl RepoTxGate {
     /// `active_serializable_count` for the lifetime of the guard.
     ///
     /// Must be called instead of `open_snapshot` when opening a snapshot
-    /// for a `Serializable` transaction so that non-tx writes know at
-    /// least one Serializable observer is alive and must record their
-    /// SSI footprint.
+    /// for a `Serializable` transaction, so that the count stays true.
     ///
     /// cancel-safe: same guarantee as `open_snapshot`.
     pub async fn open_snapshot_serializable(&self) -> SnapshotGuard {
         let registered = self.register_snapshot().await;
-        // Increment AFTER the snapshot version is registered so that
-        // any concurrent non-tx write that races with this path already
-        // sees the snapshot version in `active_snapshots` (GC safety).
-        // The increment is AcqRel so it is visible to the non-tx write
-        // that does a Relaxed load — a conservative over-approximation
-        // is fine (the footprint is cheap to write).
         self.active_serializable_count
             .fetch_add(1, Ordering::AcqRel);
         SnapshotGuard {
@@ -404,12 +401,24 @@ impl RepoTxGate {
     /// appears in `active_snapshots` and `min_alive()` returns the true
     /// minimum — GC resumes normally.
     pub fn min_alive(&self) -> u64 {
+        let min = self.min_snapshot();
+        if self.scan_floors_opening.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let guard = scc::Guard::new();
+        self.scan_floor_versions
+            .range(0u64.., &guard)
+            .next()
+            .map_or(min, |(k, _)| min.min(*k))
+    }
+
+    /// [`min_alive`](Self::min_alive) without the scans: the floor of whoever
+    /// may still commit. A scan holds rows but validates nothing.
+    pub(crate) fn min_snapshot(&self) -> u64 {
         // The watermark is read BEFORE the barriers: an opener not seen below
         // reads its floor later, so that floor is not below this one.
         let mut min = self.completion().watermark();
-        if self.active_snapshots_opening.load(Ordering::Acquire) > 0
-            || self.scan_floors_opening.load(Ordering::Acquire) > 0
-        {
+        if self.active_snapshots_opening.load(Ordering::Acquire) > 0 {
             return 0;
         }
         // Bounded lookup: first key of the ordered distinct-version index is
@@ -418,9 +427,6 @@ impl RepoTxGate {
         if let Some((k, _)) = self.snapshot_versions.range(0u64.., &guard).next() {
             #[cfg(test)]
             MIN_ALIVE_PROBE.with(|probe| probe.set(probe.get() + 1));
-            min = min.min(*k);
-        }
-        if let Some((k, _)) = self.scan_floor_versions.range(0u64.., &guard).next() {
             min = min.min(*k);
         }
         min

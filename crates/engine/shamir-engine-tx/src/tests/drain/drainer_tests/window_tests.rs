@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use shamir_query_types::batch::VisibilityWait;
+use shamir_tx::IsolationLevel;
+use shamir_types::types::value::InnerValue;
 use shamir_wal::WalEntryV2;
 
 use crate::table::TableConfig;
@@ -180,4 +183,39 @@ async fn offer_backpressure_check_uses_atomic_depth_not_tree_walk() {
         1_000,
         "every offer dropped on the atomic backpressure check"
     );
+}
+
+/// #2822: a pending direct write stands right above the durable watermark and
+/// has no frame in the WAL, so reading the WAL cannot help a later commit.
+///
+/// Red while the missing window entry counted as a dropped offer: each pass
+/// decoded the whole WAL.
+#[tokio::test]
+async fn a_pending_direct_write_costs_no_wal_decode() {
+    let repo = make_repo();
+    repo.add_table_for_test(TableConfig::new("t"));
+    let table = repo.get_table("t").await.unwrap();
+    let gate = repo.tx_gate().await.unwrap();
+    let drainer = repo.drainer();
+    let direct = gate.assign_next_version_guarded();
+    let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    table
+        .insert_tx(&InnerValue::Str("later".into()), Some(&mut tx))
+        .await
+        .unwrap();
+    let decoded = drainer.recover_calls();
+    let later = repo
+        .commit_tx_with_options(tx, VisibilityWait::Bounded { timeout_ms: 0 })
+        .await
+        .unwrap()
+        .commit_version;
+    for _ in 0..3 {
+        assert_eq!(drainer.drain_step(&repo.core).await.unwrap(), 0);
+    }
+    assert_eq!(drainer.recover_calls(), decoded);
+
+    gate.mark_durable(direct.version());
+    direct.commit();
+    drainer.drain_all(&repo.core).await.unwrap();
+    assert_eq!(gate.durable_watermark(), later);
 }

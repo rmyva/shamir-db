@@ -127,7 +127,7 @@ impl TableManager {
 
         let mut tallies: Vec<Tally> = targets.iter().map(|_| Tally::default()).collect();
         let mut broken: TFxMap<usize, String> = TFxMap::default();
-        let stream = self.list_stream(FULL_SCAN_BATCH);
+        let stream = self.applied_record_stream(FULL_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             let mut wanted: Vec<Wanted> = Vec::new();
@@ -335,7 +335,7 @@ impl TableManager {
         tag: u8,
         backend: &dyn IndexBackend,
     ) -> DbResult<()> {
-        let stream = self.list_stream(FULL_SCAN_BATCH);
+        let stream = self.backfill_record_stream(FULL_SCAN_BATCH, None);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             let mut pairs: Vec<(Bytes, Bytes)> = Vec::new();
@@ -369,7 +369,7 @@ impl TableManager {
                 })
                 .collect();
             let ids: Vec<RecordId> = entries.iter().map(|(_, rid)| *rid).collect();
-            let rows = self.get_many(&ids).await?;
+            let rows = self.get_many_applied(&ids).await?;
             let mut surplus: Vec<RecordKey> = Vec::new();
             for ((key, rid), row) in entries.into_iter().zip(rows) {
                 let held = match row {
@@ -394,7 +394,7 @@ impl TableManager {
         mut unclaimed: TFxSet<RecordId>,
     ) -> DbResult<()> {
         let mut changed = false;
-        let stream = self.list_stream(FULL_SCAN_BATCH);
+        let stream = self.backfill_record_stream(FULL_SCAN_BATCH, None);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             for (rid, cow) in batch? {

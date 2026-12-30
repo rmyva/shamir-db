@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use shamir_storage::error::DbError;
+use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
+use shamir_types::types::record_id::RecordId;
 
 use crate::mvcc_store::tests::gc::helpers::{count_history_entries, make_mvcc};
 use crate::mvcc_store::tests::gc::test_stores::pausable_store::PausableStore;
@@ -340,4 +342,36 @@ async fn a_sweep_and_a_purge_wait_for_the_older_overlay_to_drain() {
         ));
         assert!(mvcc.get_current_bytes(b"a").await.unwrap().is_none());
     }
+}
+
+/// #2822: a process that stops in a direct write leaves its version in the log
+/// and nowhere else. The next open hands out the same number again; until then
+/// the log holds a version nobody knows.
+#[tokio::test]
+async fn a_version_left_by_a_stopped_process_is_found_until_it_is_issued() {
+    let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let open = |last| MvccStore::new(Arc::clone(&history), Arc::new(RepoTxGate::new(last, 1)));
+    let write = |mvcc: MvccStore| async move {
+        let key = RecordKey::from_slice(RecordId::new().as_bytes());
+        mvcc.set_versioned(key, Bytes::from_static(b"row"))
+            .await
+            .unwrap();
+        mvcc
+    };
+
+    async fn unissued(mvcc: &MvccStore) -> bool {
+        let issued = mvcc.allocated_version();
+        mvcc.holds_version_above(issued).await.unwrap()
+    }
+
+    let before = open(0);
+    assert!(!unissued(&before).await, "empty log");
+    let before = write(write(before).await).await;
+    assert!(!unissued(&before).await);
+    drop(before);
+
+    let after = open(1);
+    assert!(unissued(&after).await);
+    let after = write(after).await;
+    assert!(!unissued(&after).await);
 }

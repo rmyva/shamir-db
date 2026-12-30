@@ -1,10 +1,11 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::FutureExt;
-use shamir_tx::TxContext;
+use shamir_tx::{RepoTxGate, TxContext};
 use tokio::runtime::Handle;
 
 use super::lock_release::LockSnapshot;
@@ -23,22 +24,32 @@ pub struct CommitDriver {
     in_poll: bool,
     handle: Handle,
     locked_keys: Option<LockSnapshot>,
+    gate: Arc<RepoTxGate>,
+    snapshot_version: u64,
 }
 
 impl CommitDriver {
-    pub(crate) fn new<F, Make>(tx: TxContext, repo: &RepoCore, make: Make) -> Self
+    pub(crate) fn new<F, Make>(
+        tx: TxContext,
+        repo: &RepoCore,
+        gate: Arc<RepoTxGate>,
+        make: Make,
+    ) -> Self
     where
         F: Future<Output = Result<TxOutcome, TxError>> + Send + 'static,
         Make: FnOnce(TxContext, RepoCore) -> F,
     {
         let handle = Handle::current();
         let locked_keys = LockSnapshot::capture(&tx, repo.per_table_mvcc());
+        let snapshot_version = tx.snapshot_version;
         let future = make(tx, repo.clone());
         Self {
             future: Some(Box::pin(future)),
             in_poll: false,
             handle,
             locked_keys,
+            gate,
+            snapshot_version,
         }
     }
 }
@@ -90,9 +101,14 @@ impl Drop for CommitDriver {
                 }));
             }
         } else {
+            // The guard of `begin_tx` stays with the caller, which keeps it past
+            // this future and drops it next. The commit goes on: it still has to
+            // find the footprints and versions above its snapshot.
+            let snapshot_guard = self.gate.hold_snapshot(self.snapshot_version);
             // fire-and-forget: detached by design; the owned barrier guard
             // tracks completion for explicit quiescence, not runtime shutdown.
             drop(self.handle.spawn(async move {
+                let _snapshot_guard = snapshot_guard;
                 // AssertUnwindSafe is containment only: no panicked future is
                 // reused; its guards drop and VersionGuard registers an orphan.
                 match AssertUnwindSafe(future).catch_unwind().await {

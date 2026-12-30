@@ -9,7 +9,7 @@ use crate::TableManager;
 
 impl TableManager {
     /// Direct best-effort/no-WAL insert; visibility does not imply atomicity.
-    /// cancel-safe: NO mid-sequence; only acknowledgement is cancel-safe.
+    /// cancel-safe: yes — no write or a whole one, see `insert_unacknowledged`.
     pub async fn insert_with_receipt(
         &self,
         value: &InnerValue,
@@ -19,10 +19,8 @@ impl TableManager {
         Ok(self.write_receipt(value, version, wait).await)
     }
 
-    /// Test-only direct batch insert. Index maintenance can fail after the
-    /// data write, and writer cancellation can interrupt index updates;
-    /// either can leave rows visible without index entries. Do not promote
-    /// this path to production until that gap is repaired.
+    /// Test-only direct batch insert.
+    /// cancel-safe: yes — no write or the whole batch.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn insert_many_with_receipt(
         &self,
@@ -34,7 +32,7 @@ impl TableManager {
     }
 
     /// Missing records mint no version and require no timer or registration.
-    /// cancel-safe: NO mid-sequence; only acknowledgement is cancel-safe.
+    /// cancel-safe: yes, as [`Self::insert_with_receipt`].
     pub async fn delete_with_receipt(
         &self,
         id: RecordId,
@@ -45,7 +43,7 @@ impl TableManager {
     }
 
     /// Returns true for creation, false for replacement, like set.
-    /// cancel-safe: NO mid-sequence; only acknowledgement is cancel-safe.
+    /// cancel-safe: yes, as [`Self::insert_with_receipt`].
     pub async fn set_with_receipt(
         &self,
         id: RecordId,

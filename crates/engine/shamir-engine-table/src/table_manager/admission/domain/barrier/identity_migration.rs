@@ -316,7 +316,7 @@ impl TableManager {
                 .await?;
             let rebuild_start = Instant::now();
             let stream = self
-                .list_stream(shamir_tunables::store_defaults::FULL_SCAN_BATCH)
+                .backfill_record_stream(shamir_tunables::store_defaults::FULL_SCAN_BATCH, None)
                 .map(|batch| {
                     batch.and_then(|rows| {
                         rows.into_iter()

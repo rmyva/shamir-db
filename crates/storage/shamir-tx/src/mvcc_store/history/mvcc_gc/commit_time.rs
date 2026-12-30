@@ -2,12 +2,14 @@
 //! so it goes only with the last of them.
 
 use bytes::{BufMut, Bytes, BytesMut};
+use futures::StreamExt;
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::DbResult;
 use shamir_storage::types::{KvOp, RecordKey};
 #[cfg(test)]
 use std::future::Future;
 
+use super::super::super::store::decode_ts_key;
 use super::super::super::{ts_key, MvccStore};
 use super::history_floor::floor_op;
 use crate::version_codec::decode_version_key;
@@ -59,6 +61,29 @@ pub(super) struct Doomed {
 }
 
 impl MvccStore {
+    /// Whether the history log holds a version above `version`. Above the
+    /// highest one handed out, a process that stopped left it, and its number
+    /// is still to be issued.
+    ///
+    /// One seek. A record id begins with at least 2^32 microseconds, so up to
+    /// version 2^40 the commit times stand before the rows.
+    pub async fn holds_version_above(&self, version: u64) -> DbResult<bool> {
+        let Some(next) = version.checked_add(1) else {
+            return Ok(false);
+        };
+        let above = self
+            .inner
+            .history
+            .iter_range_stream(Some(ts_key(next)), None, 1);
+        futures::pin_mut!(above);
+        while let Some(batch) = above.next().await {
+            if let Some((key, _)) = batch?.first() {
+                return Ok(decode_ts_key(key).is_some());
+            }
+        }
+        Ok(false)
+    }
+
     /// Remove versions from the history log, from the ts-index and from the
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.

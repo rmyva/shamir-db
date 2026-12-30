@@ -315,6 +315,7 @@ impl TableManager {
                 .map_or(u64::MAX, |mvcc| mvcc.current_committed_version())
         });
         self.mvcc_store = Some(mvcc);
+        self.shared.take();
         self
     }
 
@@ -338,6 +339,7 @@ impl TableManager {
     /// same manager is a cheap clone.
     pub fn with_interner(mut self, interner: InternerManager) -> Self {
         self.interner = interner;
+        self.shared.take();
         self
     }
 
@@ -416,6 +418,7 @@ impl TableManager {
     /// tables / direct-constructed test tables).
     pub fn with_changefeed(mut self, gate: Arc<shamir_tx::RepoTxGate>) -> Self {
         self.changefeed = Some(NonTxChangefeed { gate });
+        self.shared.take();
         self
     }
 }

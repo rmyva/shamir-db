@@ -63,48 +63,29 @@ impl RepoTxGate {
             .insert_sync(rec.commit_version, Arc::new(rec));
     }
 
-    /// PROPOSED (Phase C). True iff some committer in the window
-    /// `(snapshot, last_committed()]` wrote a footprint that conflicts
-    /// with `dep`. Called by `pre_commit` Phase 2-bis UNDER `commit_lock`.
+    /// PROPOSED (Phase C). True iff a recorded write above `snapshot`
+    /// conflicts with `dep`. Called by `pre_commit` Phase 2-bis UNDER
+    /// `commit_lock`.
     ///
-    /// Walks ONLY records with `snapshot < commit_version <= last_committed`.
-    /// The upper bound is the publication floor that ALL writers advance:
-    /// tx commits via `publish_committed` / watermark sync, non-tx writes
-    /// via their successful `guard.commit` materialisation (both feed the
-    /// same contiguous completion watermark that `last_committed_version`
-    /// tracks). A record above the floor has not yet been marked
-    /// materialized — it is "pending" and must NOT be treated as a
-    /// concurrent committed write relative to this tx's predicate window.
-    ///
-    /// Uses `(snapshot + 1)..=last_committed` to express the exclusive lower
-    /// / inclusive upper bound (snapshot is always far from `u64::MAX` in
-    /// practice — versions are monotonic from a small seed).
+    /// The window is every record with `commit_version > snapshot`, settled or
+    /// not. A direct write (one row or a batch) records its footprint before
+    /// its first version settles and does not raise `last_committed`; bounded
+    /// by `last_committed`, the window would miss it until its last version
+    /// settles. A record of a version that never settles costs a spurious
+    /// abort, not a missed conflict.
     pub fn predicate_conflicts(
         &self,
         dep: &crate::predicate_set::PredicateDep,
         snapshot: u64,
     ) -> bool {
-        let guard = scc::Guard::new();
-        let last = self.last_committed_version.load(Ordering::Acquire);
-        if last <= snapshot {
-            // Fast path: no new commits since snapshot.
-            return false;
-        }
-        // `snapshot + 1` is safe: version 0 is the initial seed, and
-        // a tx at snapshot u64::MAX cannot exist (versions are monotonic
-        // from a small seed and would exhaust before reaching MAX).
-        let start = snapshot.saturating_add(1);
-        for (_v, rec) in self.commit_write_log.range(start..=last, &guard) {
-            if record_conflicts(rec, dep) {
-                return true;
-            }
-        }
-        false
+        self.predicate_conflicts_batch(std::slice::from_ref(dep), snapshot)
+            .is_some()
     }
 
     /// Phase C — inverted batch predicate validation.
     ///
-    /// Walks the commit window `(snapshot, last_committed()]` **once** and
+    /// Walks the records above `snapshot` (the window of
+    /// [`predicate_conflicts`](Self::predicate_conflicts)) **once** and
     /// tests ALL `deps` against each `CommitWriteRecord`, short-circuiting
     /// on the FIRST conflict. This is the order-inverted equivalent of
     /// calling [`predicate_conflicts`](Self::predicate_conflicts) per dep:
@@ -144,15 +125,11 @@ impl RepoTxGate {
         debug_assert!(!deps.is_empty(), "caller guards the empty case");
         // Single shared EBR guard for the ENTIRE validation — not one per dep.
         let guard = scc::Guard::new();
-        let last = self.last_committed_version.load(Ordering::Acquire);
-        if last <= snapshot {
-            // Fast path: no new commits since snapshot.
-            return None;
-        }
+        // Saturating: a snapshot of `u64::MAX` has an empty window.
         let start = snapshot.saturating_add(1);
         // Inverted loop: walk the window ONCE, test ALL deps per record.
         // Short-circuit on the first (record, dep) pair that conflicts.
-        for (_v, rec) in self.commit_write_log.range(start..=last, &guard) {
+        for (_v, rec) in self.commit_write_log.range(start.., &guard) {
             for (idx, dep) in deps.iter().enumerate() {
                 if record_conflicts(rec, dep) {
                     return Some(idx);
@@ -172,6 +149,26 @@ impl RepoTxGate {
         let count = self.commit_write_log.range(..=floor, &guard).count();
         self.commit_write_log.remove_range_sync(..=floor);
         count
+    }
+
+    /// Drop the records no snapshot, open or opening, is below. Called after a
+    /// direct write has settled, for the records of all: writers overlap, and
+    /// the floor passes them only when the lowest settles, whose writer is the
+    /// last one to look.
+    ///
+    /// A record goes once, so a write removes one on average. After a long
+    /// snapshot it takes one batch and leaves the rest to the next writes and
+    /// to [`prune_commit_log_below`](Self::prune_commit_log_below).
+    pub fn retire_commit_writes(&self) {
+        const BATCH: usize = 64;
+        let floor = self.min_snapshot();
+        for _ in 0..BATCH {
+            let guard = scc::Guard::new();
+            let Some((version, _)) = self.commit_write_log.range(..=floor, &guard).next() else {
+                break;
+            };
+            let _ = self.commit_write_log.remove_sync(version);
+        }
     }
 
     /// Number of records currently in the commit-write log.

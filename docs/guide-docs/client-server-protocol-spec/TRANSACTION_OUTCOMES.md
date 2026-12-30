@@ -267,18 +267,46 @@ low-level delete still writes a tombstone even for an absent key; missing-record
 no-op semantics belong to TableManager. The lower storage/tx layers use local
 visibility types; engine receipts use the shared query DTO types.
 
-**No durability upgrade:** direct CRUD remains best-effort/no-WAL and unsafe to
-cancel mid-sequence (data, counters and indexes are not a transaction). Between
-the commit of a direct write and its index entries, a concurrent `AS OF` page over
-a sorted index can miss the row (after `set` also show it at its old position), and
-a concurrent Serializable transaction can miss the conflict; use a transaction
-where either matters. Bound
-only post-known-outcome observation, never the entire write. A receipt promises
-neither transactional atomicity, fsync/crash durability, `async` index visibility,
-nor bounded end-to-end latency. Direct writes add no independent post-ack brake;
-existing transactional soft backpressure and execution/admission limits are
-unchanged. Implicit/network batch receipts are described above; supported SDK
-receipt adoption covers transactional batches since VIS-5a and implicit
+**No durability upgrade:** direct CRUD remains best-effort/no-WAL; data, counters
+and indexes are not a transaction. The row becomes durable first, under a version no
+snapshot contains yet. Its footprint for Serializable transactions, its counter and its
+index entries follow, and the version is published last. So an `AS OF`
+page over a sorted index shows the whole write or nothing of it, and a Serializable
+transaction that missed the write cannot commit behind one that has seen it. A read of
+the latest state outside a snapshot can see the row earlier when a transaction commits
+meanwhile, as it can the rows of another transaction; so can every read of a table
+without MVCC, which has no versions.
+
+- While a delete runs, or a set that changes an indexed field, a read through an index
+  may already miss the row that a read by its id still returns: the old index entry goes
+  before the version is published.
+- An index entry that fails does not hold the row back: the call returns the error,
+  the row is visible, its index entries may be incomplete until `repair()`, and the
+  repository goes on.
+- A caller cancelled before the row is written leaves nothing behind. After that the
+  write runs to its end without the caller and becomes visible, so observe before
+  writing again. Bound only post-known-outcome observation, never the entire write.
+- Where the outcome cannot be known (the cleanup after a failed append fails, the
+  write panics, or the runtime shuts down in the middle of it) the repository refuses
+  further writes until it is reopened.
+- Every later commit in the repository becomes visible only after the write has finished,
+  so one slow index entry delays them all.
+- A process that stops in the middle is not covered: the row is durable, and no WAL entry
+  names its version. If a transaction had committed above that version, the write shows
+  right after the reopen. If not, neither a read nor `count` shows it; its version number
+  is issued again, and it appears with a later write, in `count` as well. Either way its
+  index entries are wrong until `repair()`, and with a unique index a duplicate value can
+  pass until then.
+- The second case also holds for direct writes that were complete and acknowledged, but
+  only since the last drain pass (up to 10 seconds when no transaction commits): after a
+  stop they are hidden until as many versions have been issued again. As long as such
+  writes are hidden, `count` reads the whole table once after each new version.
+
+A receipt promises neither transactional atomicity, fsync/crash durability, `async`
+index visibility, nor bounded end-to-end latency. Direct writes add no independent
+post-ack brake; existing transactional soft backpressure and execution/admission
+limits are unchanged. Implicit/network batch receipts are described above; supported
+SDK receipt adoption covers transactional batches since VIS-5a and implicit
 per-alias receipts plus the typed `changes_since` read since VIS-5b.
 
 ### Materialization is not durability

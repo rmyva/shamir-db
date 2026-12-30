@@ -77,7 +77,7 @@ pub use layered_interner::{
 };
 pub use metrics::{TxMetrics, TxMetricsSnapshot};
 pub use mvcc_store::mvcc_locks::LockError;
-pub use mvcc_store::write_receipt::DeferredBatchWrite;
+pub use mvcc_store::write_receipt::{DeferredBatchWrite, DeferredSingleWrite};
 pub use mvcc_store::{KeyLock, LockMode, MvccStore, Retention, VersionEntry};
 pub use pending_commit::PendingCommit;
 pub use predicate_set::{

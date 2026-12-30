@@ -1,10 +1,19 @@
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
 
+use shamir_engine_table::index2_backfill_hook::BackfillPauseHook;
 use shamir_index::IndexState;
+use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
+use shamir_types::core::interner::InternerKey;
+use shamir_types::core::sort_codec::encode_i64;
 use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
+use crate::repo::{BoxRepo, RepoInstance};
+use crate::table::{TableConfig, TableManager};
 use crate::tx::materialize::TEST_PRE_MATERIALIZE_REPO;
 use crate::tx::tests::drain::orphans::post_wal_orphan_ordering_tests::fixture;
 use crate::tx::tests::recovery::snapshot_gc::snapshot_visibility_park_tests::spawn_settled_commit;
@@ -75,4 +84,110 @@ async fn ready_online_index_contains_v11_while_v10_on_other_table_is_parked() {
     lower_task.await.unwrap().unwrap();
     higher_task.await.unwrap().unwrap();
     drop((lower_pin, higher_pin));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Build {
+    Regular,
+    Sorted,
+}
+
+impl Build {
+    async fn create(self, table: &TableManager) {
+        match self {
+            Self::Regular => table.create_index("by_n", &["n"]).await.unwrap(),
+            Self::Sorted => table.create_sorted_index("by_n", &["n"]).await.unwrap(),
+        }
+    }
+
+    /// Stop the build with the definition registered and not ready yet.
+    fn pause(self, table: &TableManager, hook: Option<Arc<BackfillPauseHook>>) {
+        match self {
+            Self::Regular => table.set_phase_c_pause_hook(hook),
+            Self::Sorted => table.set_create_sorted_index_backfill_hook(hook),
+        }
+    }
+
+    async fn posted(self, table: &TableManager, index: u64, n: i64) -> Vec<RecordId> {
+        match self {
+            Self::Regular => table
+                .index_manager_ref()
+                .lookup_by_index(index, &[InnerValue::Int(n)])
+                .await
+                .unwrap()
+                .map_or_else(Vec::new, |rows| rows.to_vec()),
+            Self::Sorted => {
+                let mut value = Vec::new();
+                encode_i64(&mut value, n);
+                table
+                    .sorted_indexes()
+                    .lookup_range(index, Some(&value), Some(&value))
+                    .await
+                    .unwrap()
+            }
+        }
+    }
+}
+
+/// A transaction stages an insert, an update and a delete while CREATE INDEX
+/// runs, and commits after it.
+///
+/// Red for the regular index while its change to ready gave no new generation:
+/// staging had only captured the rows, the build found them unchanged, and the
+/// commit saw no reason to plan their entries.
+#[tokio::test]
+async fn rows_staged_during_a_build_and_committed_after_it_are_in_the_index() {
+    for build in [Build::Regular, Build::Sorted] {
+        let repo = RepoInstance::new(
+            "staged_during_build".into(),
+            BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
+            vec![TableConfig::new("t")],
+        );
+        let table = repo.get_table("t").await.unwrap();
+        let interner = table.interner().get().await.unwrap();
+        let n: InternerKey = interner.touch_ind("n").unwrap().into_key();
+        let index = interner.touch_ind("by_n").unwrap().into_key().id();
+        table.interner().persist().await.unwrap();
+        let row = |value: i64| {
+            let mut row = new_map();
+            row.insert(n.clone(), InnerValue::Int(value));
+            InnerValue::Map(row)
+        };
+        let changed = table.insert(&row(1)).await.unwrap();
+        let deleted = table.insert(&row(2)).await.unwrap();
+
+        let hook = Arc::new(BackfillPauseHook::new());
+        build.pause(&table, Some(Arc::clone(&hook)));
+        let owner = table.clone();
+        let create = tokio::spawn(async move { build.create(&owner).await });
+        tokio::time::timeout(Duration::from_secs(30), hook.wait_until_parked())
+            .await
+            .unwrap_or_else(|_| panic!("{build:?}: the build did not reach its pause"));
+
+        let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+        let inserted = table.insert_tx(&row(3), Some(&mut tx)).await.unwrap();
+        assert!(table
+            .update_tx(changed, &row(4), Some(&mut tx))
+            .await
+            .unwrap());
+        assert!(table.delete_tx(deleted, Some(&mut tx)).await.unwrap());
+
+        build.pause(&table, None);
+        hook.release();
+        create.await.unwrap();
+        repo.commit_tx(tx).await.unwrap();
+
+        assert_eq!(
+            build.posted(&table, index, 3).await,
+            [inserted],
+            "{build:?}"
+        );
+        assert_eq!(build.posted(&table, index, 4).await, [changed], "{build:?}");
+        for gone in [1, 2] {
+            assert!(
+                build.posted(&table, index, gone).await.is_empty(),
+                "{build:?}: {gone}"
+            );
+        }
+    }
 }

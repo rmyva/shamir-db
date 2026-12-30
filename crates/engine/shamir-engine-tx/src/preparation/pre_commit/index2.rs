@@ -60,8 +60,9 @@ impl RederivePreTxReadFailHook {
     }
 }
 
-/// The current committed value of a staged row, `None` when there is no such
-/// row. A read error must abort the commit, not skip the row (F-73).
+/// The newest applied value of a staged row, `None` when there is no such row:
+/// the one its index entries stand for, visible or not. A read error must
+/// abort the commit, not skip the row (F-73).
 ///
 /// Reads through the version log: the table's `data_store` holds no rows once
 /// versions are kept, and would turn every update into an insert.
@@ -75,7 +76,7 @@ pub(super) async fn read_pre_tx_bytes(
             return Err(err);
         }
     }
-    table.read_one_tx_bytes(rid, None).await
+    table.get_applied_bytes(rid).await
 }
 
 /// F-50 (#869, spike) — Phase 2.7 worker: re-derive index2 posting ops for

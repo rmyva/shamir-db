@@ -79,9 +79,8 @@ pub struct RepoTxGate {
 
     /// Count of currently-open Serializable snapshots. Incremented when
     /// a Serializable tx opens a snapshot; decremented when its
-    /// `SnapshotGuard` drops. Non-tx writes check this atomically:
-    /// if zero, no Serializable tx can observe the footprint, so the
-    /// `record_nontx_ssi_footprint` path is skipped entirely.
+    /// `SnapshotGuard` drops. Diagnostic: a direct write records its SSI
+    /// footprint whatever this says, see `active_serializable_count()`.
     active_serializable_count: Arc<AtomicU64>,
 
     /// A10 in-flight barrier: count of `open_snapshot` /
@@ -115,8 +114,8 @@ pub struct RepoTxGate {
     /// Keyed by `commit_version` (monotonic), so a `range(snapshot..]`
     /// scan visits exactly the tx's conflict window. `scc::TreeIndex`
     /// is lock-free CAS-based — no `RwLock` poisoning and no contention
-    /// on the gate's `commit_lock`. Empty unless at least one
-    /// Serializable tx has committed.
+    /// on the gate's `commit_lock`. Holds the commits a Serializable tx
+    /// validates against and the direct writes a snapshot may still miss.
     commit_write_log: scc::TreeIndex<u64, Arc<CommitWriteRecord>>,
 
     /// Stage D scaffolding: queue of transactions awaiting group-commit.

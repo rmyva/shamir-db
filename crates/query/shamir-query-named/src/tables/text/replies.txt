@@ -1,0 +1,201 @@
+# Types of the replies, written by hand in the form of wire.txt: the dictionary names them without
+# their members (hand-written codecs), or describes them otherwise than the codec writes them. The
+# source of each is its codec below shamir-query-types/src; the tests encode every type with it. A
+# test fails for a type the dictionary describes in the same way, or with a member that is missing here.
+#
+# `envelope`: on the wire {0: number, 1: payload}. `beside=tag`: the members stand in one map with the
+# number, which is member 0. Types without a line have a rule of their own (src/reply/walk).
+
+# wire/preflight/reply/db_response_codec.rs; `Error` is the fault itself.
+struct AsOfVisibilityTimeout | 0 fault ReplyFault | 1 requested u64 | 2 visible_through u64 | 3 blocking_version u64
+
+# ops/batch/req/batch_response.rs: aliases travel as slots, member 6 is retired.
+struct BatchResponse | 0 id CallerId | 1 results Results | 2 execution_plan Vec<Vec<OpAlias>> | 3 edge_provenance Edges skip=TMap::is_empty | 4 execution_time_us u64 | 5 transaction Option<TransactionInfo> default;skip=Option::is_none | 6 interner_delta Retired
+
+# ops/batch/req/transaction_info.rs
+enum TransactionStatus
+- 0 committed unit
+- 1 aborted unit
+- 2 indeterminate unit
+# In an `error`: the fault stands there. `materialized` means nothing here (transaction_info.rs), and
+# there is no `visibility`.
+struct FailedTransaction | 0 tx_id u64 | 1 status TransactionStatus | 2 reason Option<FaultLabel> default;skip=Option::is_none | 3 abort_code Option<u64> default;skip=Option::is_none | 4 error Option<FaultLabel> default;skip=Option::is_none | 5 snapshot_version Option<u64> default;skip=Option::is_none | 6 commit_version Option<u64> default;skip=Option::is_none | 7 materialized Unsaid | 8 visibility Unsaid
+
+# ops/subscription_wire/grant.rs, in the names of the TypeScript client. `subscriptionGrant` is always
+# true on the wire, also when the subscription is refused; the walk writes what is the case.
+enum SubscriptionResultValue untagged
+- 9 Subscribe newtype | 0 0 SubscribeGrant
+- 10 Unsubscribe newtype | 0 0 UnsubscribeGrant
+struct SubscribeGrant | 0 granted Unsaid | 1 sourcesCount u64 | 2 sub Option<u64> | 3 error Option<WireFault>
+struct UnsubscribeGrant | 0 unsubscribeGrant bool | 1 subId u64
+
+# read/receipts/typed_reply_id.rs; 3, 14 and 19 are reserved, 22 to 24 are rows of data.
+enum TypedReplyDto
+- 0 ExportStartReceipt newtype | 0 0 ExportStartReceipt
+- 1 ExportStatusReceipt newtype | 0 0 ExportStatusReceipt
+- 2 ExportCancelReceipt newtype | 0 0 ExportCancelReceipt
+- 4 ChangesSinceResponse newtype | 0 0 ChangesSinceResponse
+- 5 SchemaMigrationApplyResult newtype | 0 0 SchemaMigrationApplyResult
+- 6 SchemaMigrationPlanResult newtype | 0 0 SchemaMigrationPlanResult
+- 7 SchemaMigrationStatusResult newtype | 0 0 SchemaMigrationStatusResult
+- 8 SeedRepositoryStatusLive newtype | 0 0 SeedSubscriptionLiveStatus
+- 11 ListSubscriptions newtype | 0 0 ListSubscriptionsReceipt
+- 12 ListPublications newtype | 0 0 ListPublicationsReceipt
+- 13 ListIndexes newtype | 0 0 ListIndexesReceipt
+- 15 RepoReceipt newtype | 0 0 RepoReceiptDto
+- 16 AccessTree newtype | 0 0 AccessReceiptDto
+- 17 FunctionValidatorReceipt newtype | 0 0 FunctionValidatorReceiptDto
+- 18 SchemaReceipt newtype | 0 0 SchemaReceiptDto
+- 20 BufferConfig newtype | 0 0 BufferConfigReceipt
+- 21 DictionaryReceipt newtype | 0 0 DictionaryReceipt
+- 25 DescribeTable newtype | 0 0 DescribeTableReceipt
+- 26 ListDirectory newtype | 0 0 ListDirectoryReceipt
+- 27 BackupReceipt newtype | 0 0 BackupReceiptDto
+
+# admin/types/schema_migration/protocol/plan.rs
+enum SchemaMigrationOperationKind
+- 1 create_table unit
+- 2 drop_table unit
+- 3 rename_table unit
+- 4 create_index unit
+- 5 drop_index unit
+- 6 rename_index unit
+- 7 set_table_schema unit
+- 8 add_schema_rule unit
+- 9 remove_schema_rule unit
+- 10 create_function unit
+- 11 drop_function unit
+- 12 rename_function unit
+- 13 check_function unit
+- 14 alter_function unit
+- 15 create_validator unit
+- 16 drop_validator unit
+- 17 rename_validator unit
+- 18 bind_validator unit
+- 19 unbind_validator unit
+enum SchemaMigrationRecoveryAdvice
+- 0 resume_under_new_fence unit
+- 1 reconcile unit
+- 2 restore unit
+- 3 unresolved_dependencies unit
+- 4 review_declared_dependencies unit
+
+# admin/types/repl/seed_subscription; a catalogue row is the stored record, which may lack any member.
+enum SeedStatusRow tag=rowKind
+- 0 repository newtype | 0 0 SeedRepositoryLiveStatus
+- 1 catalogue newtype | 0 0 SeedCatalogueLiveStatus
+struct SeedCatalogueLiveStatus | 0 name Option<Leaf> | 1 upstream Option<Leaf> | 2 publication Option<Leaf> | 3 profile Option<Leaf> | 4 binding_version Option<Leaf> | 5 binding_generation Option<Leaf> | 6 binding_destinations Option<Vec<CatalogueDestination>> | 7 state Option<Leaf> | 8 seed_receipt Option<CatalogueReceipt> | 9 resync_from_receipt Option<CatalogueReceipt> | 10 quarantined Option<Leaf> | 11 last_terminal_reason Option<Leaf> | 12 status_message Option<Leaf> | 13 seed_resume_validated Option<Leaf>
+struct CatalogueDestination | 0 db Option<Leaf> | 1 repo Option<Leaf>
+struct CatalogueReceipt | 0 artifact_digest Option<Leaf> | 1 source_db Option<Leaf> | 2 source_repo Option<Leaf> | 3 source_identity Option<CatalogueIdentity> | 4 schema_digest Option<Leaf> | 5 source_version Option<Leaf> | 6 local_baseline Option<Leaf>
+struct CatalogueIdentity | 0 lineage_id Option<Leaf> | 1 history_epoch Option<Leaf>
+
+# read/receipts/service/replication_catalogue.rs
+struct ListSubscriptionsReceipt | 0 subscriptions Vec<SubscriptionCatalogueRow>
+struct SubscriptionCatalogueRow | 0 name String | 1 upstream String | 2 publication String | 3 profile String | 4 binding_version u64 | 5 binding_generation u64 | 6 binding_destinations Vec<BindingDestination> | 7 state String | 8 seed_receipt Option<Option<SeedReceiptRow>> | 9 resync_from_receipt Option<Option<SeedReceiptRow>> | 10 quarantined Option<Option<bool>> | 11 last_terminal_reason Option<Option<String>> | 12 status_message Option<Option<String>> | 13 seed_resume_validated Option<Option<bool>>
+struct BindingDestination | 0 db String | 1 repo String
+struct SeedReceiptRow | 0 artifact_digest String | 1 source_db String | 2 source_repo String | 3 source_identity SeedIdentityRow | 4 schema_digest String | 5 source_version u64 | 6 local_baseline u64
+struct SeedIdentityRow | 0 lineage_id [u8;16] | 1 history_epoch u64
+struct ListPublicationsReceipt | 0 publications Vec<PublicationCatalogueRow>
+struct PublicationCatalogueRow | 0 name String | 1 scopes Vec<PublicationScope>
+struct PublicationScope | 0 db String | 1 repo Option<Option<String>> | 2 table Option<Option<String>>
+
+# read/receipts/base/schema_receipt.rs; `OpTable` stands under the name of the operation.
+enum SchemaReceiptDto envelope
+- 52 set_table_schema newtype | 0 0 SchemaMutationReceipt
+- 53 add_schema_rule newtype | 0 0 SchemaMutationReceipt
+- 54 remove_schema_rule newtype | 0 0 SchemaMutationReceipt
+- 55 get_table_schema newtype | 0 0 SchemaGetReceipt
+struct SchemaGetReceipt | 0 table OpTable | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64
+struct SchemaMutationReceipt | 0 table OpTable | 1 repo Option<Option<String>> | 2 ok Option<Option<bool>> | 3 schema_version u64 | 4 removed Option<Option<bool>>
+struct ListIndexesReceipt | 0 target Unsaid | 1 indexes Vec<SchemaIndexEntry>
+struct SchemaIndexEntry | 0 name String | 1 unique bool | 2 kind Option<Option<String>>
+struct DescribeTableReceipt | 0 table OpTable | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64 | 4 indexes Vec<SchemaIndexEntry> | 5 validators Vec<ValidatorBindingDto> | 6 retention Option<Option<Retention>> | 7 buffer Option<Option<BufferConfigDto>> | 8 owner Option<Option<String>> | 9 group Option<Option<String>> | 10 mode Option<Option<u32>>
+struct ValidatorBindingDto | 0 validator_id String | 1 priority u16
+
+# read/receipts/service/repo_receipt.rs
+enum RepoReceiptDto envelope
+- 0 describe_repo newtype | 0 0 DescribeRepoReceipt
+- 1 alter_repo_durability newtype | 0 0 AlterRepoDurabilityReceipt
+struct DescribeRepoReceipt | 0 describe_repo String | 1 repo String | 2 engine String | 3 path Option<Option<String>> | 4 durability RepoDurability | 5 durability_override Option<Option<RepoDurability>> | 6 lineage_id Option<Option<String>> | 7 history_epoch Option<Option<u64>>
+struct AlterRepoDurabilityReceipt | 0 altered_repo String | 1 altered bool | 2 durability RepoDurability
+struct RepoDurability | 0 wal_commit Option<Option<RepoWalCommit>> | 1 wal_retention_max_bytes Option<Option<u64>> | 2 on_wal_retention_exceeded Option<Option<RepoRetentionOverflow>> | 3 replication_serve Option<Option<RepoReplicationServe>> | 4 changelog_retention_max_age_secs Option<Option<u64>> | 5 changelog_retention_max_bytes Option<Option<u64>>
+enum RepoWalCommit
+- 0 buffered unit
+- 1 synced unit
+enum RepoRetentionOverflow
+- 0 refuse_writes unit
+- 1 declare_gap unit
+enum RepoReplicationServe
+- 0 durable unit
+- 1 completed_reseed unit
+
+# read/receipts/service/access_tree.rs; the resource stands under the name of the operation.
+enum AccessReceiptDto envelope
+- 0 access_tree newtype | 0 0 AccessTreeReceipt
+- 1 chmod newtype | 0 0 ChmodAckReceipt
+- 2 chown newtype | 0 0 ChownAckReceipt
+- 3 chgrp newtype | 0 0 ChgrpAckReceipt
+struct AccessTreeReceipt | 0 resources AccessTreeNode | 1 functions Vec<AccessTreeNode> | 2 principals AccessPrincipals
+struct AccessTreeNode | 0 name String | 1 kind String | 2 owner u64 | 3 owner_name Option<Option<String>> | 4 group Option<Option<u64>> | 5 group_name Option<Option<String>> | 6 mode u32 | 7 setuid bool | 8 children Option<Option<Vec<AccessTreeNode>>> | 9 builtin Option<Option<bool>>
+struct AccessPrincipals | 0 users Vec<AccessPrincipal> | 1 groups Vec<AccessGroup>
+struct AccessPrincipal | 0 id u64 | 1 name String
+struct AccessGroup | 0 id u64 | 1 name String | 2 members Vec<AccessPrincipal>
+struct ChmodAckReceipt | 0 chmod ResourceRef | 1 mode u16
+struct ChownAckReceipt | 0 chown ResourceRef | 1 owner u64
+struct ChgrpAckReceipt | 0 chgrp ResourceRef | 1 group Option<Option<u64>>
+
+# read/receipts/service/describe_function.rs, list_directory.rs
+enum FunctionValidatorReceiptDto envelope
+- 0 describe_function newtype | 0 0 DescribeFunctionReceipt
+- 1 list_validators newtype | 0 0 ListValidatorsReceipt
+struct DescribeFunctionReceipt | 0 name String | 1 lang String | 2 origin Option<Option<String>> | 3 abi Option<Option<u32>> | 4 hash Option<Option<String>> | 5 size Option<Option<u64>> | 6 optimize FunctionTierMode | 7 tier Option<Option<DescribeFunctionTier>> | 8 state DescribeFunctionState | 9 lang_version Option<Option<u32>>
+struct DescribeFunctionTier | 0 tier FunctionTierKind | 1 mode FunctionTierMode | 2 calls_observed u64 | 3 upgrade_state FunctionUpgradeState
+enum FunctionTierKind
+- 0 fast unit
+- 1 optimized unit
+enum FunctionTierMode
+- 0 auto unit
+- 1 now unit
+- 2 never unit
+enum FunctionUpgradeState
+- 0 idle unit
+- 1 scheduled unit
+- 2 failed unit
+- 3 done unit
+- 4 exhausted unit
+enum DescribeFunctionState beside=kind
+- 0 loaded unit
+- 1 unloadable struct | 1 reason String
+- 2 corrupt struct | 1 expected String | 2 actual String
+struct ListValidatorsReceipt | 0 validators Vec<ValidatorBindingRow> | 1 table String
+struct ValidatorBindingRow | 0 validator_id String | 1 priority u16
+enum ListDirectoryReceipt envelope
+- 4 users newtype | 0 0 Vec<UserDirectoryEntry>
+- 5 functions newtype | 0 0 Vec<FunctionDirectoryEntry>
+- 6 validators newtype | 0 0 Vec<ValidatorDirectoryEntry>
+- 7 function_folders newtype | 0 0 Vec<String>
+struct UserDirectoryEntry | 0 name String | 1 principal64 u64 | 2 superuser bool | 3 database Option<Option<String>>
+struct FunctionDirectoryEntry | 0 name String | 1 kind String
+struct ValidatorDirectoryEntry | 0 id String | 1 name String | 2 kind String | 3 bound_in Vec<String>
+
+# read/receipts/service/buffer_config.rs
+struct BufferConfigReceipt | 0 config Option<Option<BufferConfigDto>> | 1 op_kind Unsaid | 2 table OpTable | 3 repo String
+
+# admin/types/ddl/interner_ops.rs; the variant is the operation, its value the repository asked for.
+enum DictionaryReceipt beside=op
+- 60 interner_dump struct | 1 incarnation [u8;16] | 2 epoch u64 | 3 entries Vec<DictionaryEntry>
+- 61 interner_touch struct | 1 incarnation [u8;16] | 2 epoch u64 | 3 mappings Mappings
+
+# read/receipts/base/backup_receipt.rs
+enum BackupReceiptDto envelope
+- 0 start newtype | 0 0 StartBackupReceipt
+- 1 status newtype | 0 0 StatusBackupReceipt
+- 2 cancel newtype | 0 0 CancelBackupReceipt
+struct StartBackupReceipt | 0 backup_id String | 1 destination String
+struct StatusBackupReceipt | 0 backup_id String | 1 destination String | 2 dest_dir Option<Option<String>> | 3 started_at_unix_ns String | 4 running bool | 5 cancel_requested bool | 6 stage String | 7 progress BackupProgress | 8 excluded_repos Vec<String> | 9 repos_in_snapshot u64 | 10 repos_created_during u64 | 11 last_error Option<Option<String>> | 12 schedule Option<Option<BackupSchedule>>
+struct CancelBackupReceipt | 0 cancelled bool
+struct BackupProgress | 0 stage String | 1 failed_stage Option<Option<String>> | 2 started_at_unix_ns String | 3 per_repo Vec<BackupRepoProgress> | 4 last_error Option<Option<String>>
+struct BackupRepoProgress | 0 repo String | 1 bytes_hashed u64 | 2 files_hashed u64
+struct BackupSchedule | 0 enabled bool | 1 interval_seconds u64 | 2 window Option<Option<String>> | 3 keep_last u64 | 4 run_on_start bool | 5 next_run_unix_ns Option<Option<String>> | 6 last_run Option<Option<BackupScheduleLastRun>> | 7 runs BackupScheduleRuns
+struct BackupScheduleLastRun | 0 started_at_unix_ns String | 1 result String | 2 stage String | 3 reason Option<Option<String>>
+struct BackupScheduleRuns | 0 scheduled_started u64 | 1 scheduled_skipped_busy u64 | 2 scheduled_skipped_window u64 | 3 scheduled_failed u64 | 4 scheduled_completed u64 | 5 failure_streak u64 | 6 retention_deleted u64 | 7 retention_failed u64

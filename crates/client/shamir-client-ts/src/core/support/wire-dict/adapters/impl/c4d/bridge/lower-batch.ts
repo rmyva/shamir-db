@@ -483,7 +483,8 @@ function lowerBatchRequest(value: unknown, ctx: BridgeContext, lower: LowerFn): 
       // §7: the wire id is unsigned; any other correlation value stays local.
       const unsigned = (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0)
         || (typeof raw === 'bigint' && raw >= 0n && raw <= 0xffff_ffff_ffff_ffffn);
-      out['id'] = lower('QueryValue', unsigned ? raw : 0, {});
+      // Not a QueryValue: above i64 that would be a text, which the server refuses.
+      out['id'] = unsigned ? raw : 0;
       continue;
     }
     if (key === 'visibility_wait') {

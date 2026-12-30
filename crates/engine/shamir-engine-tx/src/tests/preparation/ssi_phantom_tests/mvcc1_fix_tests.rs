@@ -444,7 +444,9 @@ async fn mvcc1_direct_insert_many_outside_range_does_not_abort_serializable_tx()
 /// narrow IndexRange predicate matching ONLY the second row (age = 42).
 /// At the `TEST_SSI_PRE_COMPLETION_HOOK` seam the footprint already conflicts
 /// with a Serializable snapshot below the batch, yet the sorted range API
-/// still sees no posting. At the `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK`
+/// still sees no posting and no row of the batch is published (#2822: the
+/// window finds the footprint without `last_committed` being raised over the
+/// batch). At the `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK`
 /// seam a snapshot strictly between the batch's versions conflicts too, and
 /// the age=42 posting (ids[1]) is now visible. Commit aborts with
 /// `PhantomConflict` naming `IndexRange`.
@@ -492,12 +494,14 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
         tokio::task::yield_now().await;
     }
 
-    // Footprint published, versions not settled.
+    // Footprint recorded, versions neither settled nor published: a raised
+    // `last_committed` would show the rows, and every direct write still
+    // pending below them, to latest-state reads before their postings.
     assert!(
         gate.commit_log_len() >= 1,
         "footprint must be visible no later than the versions (#2665)"
     );
-    assert!(gate.last_committed() > before);
+    assert_eq!(gate.last_committed(), before);
     assert_eq!(
         gate.visible_floor(),
         before,
@@ -545,9 +549,14 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     }
 
     // Midpoint snapshot: strictly between the batch's versions, still
-    // conflicting with the same IndexRange footprint.
+    // conflicting with the same IndexRange footprint. Only the prefix is
+    // published; the footprint stands at the batch maximum above it.
     let (_tx_b, mid) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
-    assert!(before < mid.version() && mid.version() < gate.last_committed());
+    assert!(
+        before < mid.version() && mid.version() < gate.version_allocation_high_water_mark(),
+        "the snapshot must lie between two versions of the batch"
+    );
+    assert_eq!(gate.last_committed(), mid.version());
     assert!(
         gate.predicate_conflicts(&range_dep, mid.version()),
         "footprint must conflict with the mid-batch IndexRange snapshot"
@@ -567,7 +576,7 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     assert_eq!(mid_ids, vec![ids[1]]);
     assert_eq!(gate.visible_floor(), gate.last_committed());
 
-    // Commit window (snapshot, last_committed] contains the batch.
+    // The commit window above the snapshot contains the batch.
     tbl.insert_tx(&InnerValue::Str("own_write".into()), Some(&mut tx_a))
         .await
         .unwrap();

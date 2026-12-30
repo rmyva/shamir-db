@@ -218,7 +218,9 @@ impl TableManager {
         let mut expected_unique = vec![0u64; unique_defs.len()];
         let mut expected_sorted = vec![0u64; sorted_defs.len()];
 
-        let stream = self.list_stream(FULL_SCAN_BATCH);
+        // The applied rows, as `repair` reads them: a row has its entries before
+        // it is visible, and another table may hold its version back.
+        let stream = self.applied_record_stream(FULL_SCAN_BATCH);
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             for (_id, cow) in batch? {
@@ -610,18 +612,10 @@ impl TableManager {
             .await?;
 
         // Recount counter from the data store.
-        let mut counter_after: u64 = 0;
-        let recount_stream = self.list_stream(FULL_SCAN_BATCH);
-        futures::pin_mut!(recount_stream);
-        while let Some(batch) = recount_stream.next().await {
-            counter_after += batch?.len() as u64;
-        }
-        // S5c-X: we already hold repo admission (`permit`) — use the
+        // S5c-X: we already hold repo admission (`permit`) — `recount` uses the
         // admitted twin; the public `set_to` would re-admit and
         // self-deadlock on the non-reentrant domain mutex.
-        self.counter()
-            .set_to_admitted(counter_after, permit)
-            .await?;
+        let counter_after = self.recount(permit).await?;
 
         // F-50 Step 3b — optionally heal any index2 backend stuck in
         // `Building` (or, R0-D / #1013, `Failed`) state. The self-healing
