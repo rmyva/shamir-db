@@ -1,63 +1,86 @@
 #!/usr/bin/env python3
-"""Generate compact Rust wire tables from the checked-in protocol dictionary."""
+"""Write src/tables/wire.txt from the checked-in wire dictionary.
+
+One line per struct or newtype, one line per enum and per variant; only the
+types a request can reach. The Rust side parses the text once and a test
+compares it with the dictionary again.
+"""
 from __future__ import annotations
+
 import json
+import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[4]
-SOURCE = ROOT / "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
-DEST = ROOT / "crates/query/shamir-query-named/src/tables/generated.rs"
-
-# Explicit contract exceptions are kept adjacent to the generated output, not
-# inferred at runtime. BatchRequest has tombstoned fields and reordered numeric
-# members; QueryEntry has custom flattened serde; BatchOp discriminants use ids.
-OVERRIDES = {
-    "BatchRequest": "#2832: numeric member schedule 0,2-10,13; 1/11/12 tombstones",
-    "QueryEntry": "#2832: explicit numeric members 0..4; public op is flattened",
-    "BatchOp": "#2832: explicit numeric variant ids; 22..25 reserved tombstones",
-    "SelectItem": "#2832: numeric enum uses bare unit id then one-entry payload map",
-    "DVal": "#2832: hand-written numeric encoding and write-slot EXT semantics",
-}
+REPO = Path(__file__).resolve().parents[4]
+SOURCE = REPO / "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
+TARGET = Path(__file__).resolve().parents[1] / "src/tables/wire.txt"
+ROOTS = ["DbRequest"]
+# Serde facts the tables need; the others do not change the shape.
+FACTS = {"default": "default", "skip_serializing_if": "skip", "with": "with"}
 
 
-def rust(s: str) -> str:
-    return json.dumps(s, ensure_ascii=False)
+def type_text(text: str) -> str:
+    return "tombstone" if text.startswith("tombstone") else text.replace(" ", "")
+
+
+def facts_of(field: dict) -> str:
+    out = []
+    for fact in field.get("serde", []):
+        name = FACTS.get(fact["name"])
+        if name is not None:
+            out.append(name + (f"={fact['value']}" if "value" in fact else ""))
+    return ";".join(out)
+
+
+def member(index: int, field: dict) -> str:
+    number = field.get("numeric_id", field.get("id", index))
+    parts = [str(number), field.get("wire", field["name"]), type_text(field["type"])]
+    facts = facts_of(field)
+    return " ".join(parts + ([facts] if facts else []))
+
+
+def members(owner: dict) -> str:
+    return "".join(f" | {member(i, f)}" for i, f in enumerate(owner.get("fields", [])))
+
+
+def form(entry: dict) -> str:
+    facts = {fact["name"]: fact.get("value", "") for fact in entry.get("serde", [])}
+    if "untagged" in facts:
+        return " untagged"
+    return "".join(f" {name}={facts[name]}" for name in ("tag", "content") if name in facts)
+
+
+def reachable(types: dict) -> list[str]:
+    order: list[str] = []
+    pending = list(ROOTS)
+    while pending:
+        name = pending.pop(0)
+        if name in order or name not in types:
+            continue
+        order.append(name)
+        entry = types[name]
+        owners = [entry, *entry.get("variants", [])]
+        for field in (f for owner in owners for f in owner.get("fields", [])):
+            if not field["type"].startswith("tombstone"):
+                pending.extend(re.findall(r"\w+", field["type"]))
+    return order
 
 
 def main() -> None:
-    source = json.loads(SOURCE.read_text(encoding="utf-8"))
-    rows = []
-    for name, ty in source["types"].items():
-        fields = []
-        for index, field in enumerate(ty.get("fields", [])):
-            wire = field.get("wire", field["name"])
-            fields.append(f"Field {{ name: {rust(wire)}, ty: {rust(field['type'])}, index: {index} }}")
-        variants = []
-        for ordinal, variant in enumerate(ty.get("variants", [])):
-            members = []
-            for index, field in enumerate(variant.get("fields", [])):
-                wire = field.get("wire", field["name"])
-                members.append(f"Field {{ name: {rust(wire)}, ty: {rust(field['type'])}, index: {index} }}")
-            vid = variant.get("id", ordinal)
-            variants.append("Variant { name: %s, id: %d, shape: %s, fields: &[ %s ] }" % (
-                rust(variant["wire"]), vid, rust(variant["shape"]), ", ".join(members)))
-        override = OVERRIDES.get(name)
-        if override:
-            rows.append(f"// {override}")
-        rows.append("Type { name: %s, kind: %s, fields: &[ %s ], variants: &[ %s ] }," % (
-            rust(name), rust(ty["kind"]), ", ".join(fields), ", ".join(variants)))
-    body = "//! Generated from wire-dictionary.json; do not hand-edit.\n\n" \
-        "#[derive(Clone, Copy, Debug)]\n" \
-        "pub struct Field { pub name: &'static str, pub ty: &'static str, pub index: u16 }\n" \
-        "#[derive(Clone, Copy, Debug)]\n" \
-        "pub struct Variant { pub name: &'static str, pub id: u16, pub shape: &'static str, pub fields: &'static [Field] }\n" \
-        "#[derive(Clone, Copy, Debug)]\n" \
-        "pub struct Type { pub name: &'static str, pub kind: &'static str, pub fields: &'static [Field], pub variants: &'static [Variant] }\n\n" \
-        "pub static TYPES: &[Type] = &[\n" + "\n".join(rows) + "\n];\n\n" \
-        "pub fn ty(name: &str) -> Option<&'static Type> { TYPES.iter().find(|row| row.name == name) }\n" \
-        "pub fn field(type_name: &str, name: &str) -> Option<&'static Field> { ty(type_name)?.fields.iter().find(|row| row.name == name) }\n" \
-        "pub fn variant(type_name: &str, name: &str) -> Option<&'static Variant> { ty(type_name)?.variants.iter().find(|row| row.name == name) }\n"
-    DEST.write_text(body, encoding="utf-8")
+    types = json.loads(SOURCE.read_text(encoding="utf-8"))["types"]
+    lines = ["# Generated by scripts/generate_tables.py from wire-dictionary.json. Do not edit."]
+    for name in reachable(types):
+        entry = types[name]
+        if entry["kind"] in ("struct", "newtype"):
+            lines.append(f"{entry['kind']} {name}{members(entry)}")
+        elif entry["kind"] == "enum":
+            lines.append(f"enum {name}{form(entry)}")
+            for index, variant in enumerate(entry["variants"]):
+                head = f"- {variant.get('id', index)} {variant['wire']} {variant['shape']}"
+                lines.append(head + members(variant))
+    TARGET.parent.mkdir(parents=True, exist_ok=True)
+    TARGET.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
 
 if __name__ == "__main__":
     main()

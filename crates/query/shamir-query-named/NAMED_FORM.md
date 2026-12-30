@@ -1,29 +1,197 @@
-# Named request form — A1 draft replacement
+# The named form of a request
 
-`shamir-query-named` is a strict, synchronous conversion boundary. It parses a named JSON `DbRequest`, computes repo-qualified `wanted()` field-name sets with read/write intent, and emits numeric MessagePack using only the caller's `Names`. It performs no dictionary dump/touch or other I/O. Missing read names are lowered into the reserved absent-ID range; missing write names are refused. The supplied 16-byte incarnation must match any request scope.
+A named request is the JSON text of one `DbRequest`: the object the TypeScript builders make with
+`.build()`, with field names instead of ids and labels instead of slots. This crate turns it into the
+numeric MessagePack every client sends, which `decode_db_request` then checks like any other request.
 
-## Request shape
+```
+parse(bytes)                 the form is checked, nothing is resolved yet
+NamedRequest::wanted()       the field names per repository, each to read or to register
+NamedRequest::encode(names)  numeric MessagePack, the scope table included
+```
 
-A request is `{ "op": "<DbRequest variant>", ...payload members... }`. Root variants and payload members are closed against `wire-dictionary.json`. Batch ops use one discriminator key, named aliases lower to per-body zero-based numeric slots, and nested batch/for_each inherit the outermost scope list. `scopes` are `[repo, Inc16]` entries and are numeric BatchRequest member 13. Tombstones `interner_epochs`, `result_encoding`, and INSERT `values` are rejected.
+The crate has no dictionary and no I/O. The caller resolves the names between the two steps.
+This text describes requests; replies are the other half of the form.
 
-Field paths are nonempty arrays of text segments only; a key such as `"42"` is looked up as text, never interpreted as an id. Database, repository, table, index, user and function identifiers remain text. INSERT bytes use `records_idmsgpack` (member 2), as unpadded base64url in the request JSON boundary.
+## 1. Shape
 
-## Values and expressions
+1. `op` names the request; its other members stand beside it. Names are the `wire` names of
+   `wire-dictionary.json`.
 
-Plain integers must fit ±(2^53−1). Exact values use a one-key tag: `$i64`, `$u64`, `$big`, `$dec`, `$f64`, `$bin`, `$set`, or `$map`. `$i64`, `$u64`, `$big`, and `$dec` accept exact strings; `$f64` is one of `NaN`, `Infinity`, `-Infinity`, `-0`, or a finite numeric text. `$bin` uses unpadded base64url. A one-key tag map is recognized only in value positions; escaped user maps are represented via `$map`.
+   ```json
+   {
+     "op": "execute",
+     "query_version": 5,
+     "db": "app",
+     "batch": {
+       "id": 1,
+       "queries": {
+         "adults": {
+           "from": "users",
+           "where": {"op": "gte", "field": ["age"], "value": 18}
+         }
+       }
+     }
+   }
+   ```
 
-Filter expression markers `$query`, `$param`, `$fn`, `$expr`, `$cond`, `$event`, and `$ref` are meaningful only in expression positions. Expression strings/identifiers are never dictionary lookups except `$ref` field paths. Unknown expression markers, wrong shape, duplicate JSON keys, trailing JSON, excessive depth/count, bad field path, missing write names, and stale/mismatched incarnation refuse with path, observed shape and expectation context.
+2. The form is strict. An unknown member, a member given twice, a missing member, a value of another
+   type and a number where a name belongs are refused with the place: `$.batch.queries.adults.where.field[0]`.
+3. A member the dictionary gives a default may be left out. One default differs from the dictionary:
+   `return_all` of a batch is `false` when it is left out, as in the TypeScript client, so that
+   `return_result` of each operation decides (itself `true` when left out). `null` is a value only for a
+   member that is an option.
+4. A table is `"users"` in the repository `main`, or `["archive", "users"]`.
+5. Variants: `"serializable"` for one without members, `{"older_than_age": {"age_secs": 60}}` for one
+   with members, and with a tag among its members where the type has one (`op` of a filter, `type` of a
+   select item, `mode` of a page and of `visibility_wait`, `kind` of `temporal`, `list`, `variant` of
+   `repl`). The operations of a migration are `{"operation": "create_index", "payload": {...}}`.
+6. An operation of a batch names itself by one member: `from`, `insert_into`, `update`, `set`,
+   `delete_from`, `create_table` and so on. Two of them in one entry are refused, except `set` inside
+   `update`. Where the member carries no data of its own it is `true`: `{"list_publications": true}`,
+   `{"list_activity": true, "scope": "own", "kind": "all"}`. Beside the operation may stand
+   `return_result`, `after`, `when` and `abort_on_skip`.
+7. Aliases are names. A decimal number is refused as an alias, because it would read as a slot; a leading
+   `@` is no part of an alias, neither where it is given nor where it is used. `after`, `return_only`,
+   `$query` and `$param` name aliases of the same body only. The order of `queries` is the order of the
+   operations.
+8. `id` of a batch is an unsigned number. A text is accepted and stays with the caller: the wire gets 0.
+   `name` of a batch is a label of the caller and is not sent.
 
-## Opaque HMAC
+## 2. Limits
 
-HMAC fields (`hmac`) are opaque strings and are not parsed, normalized, re-encoded, validated for hex, or used to infer a request. They continue to be checked by the existing server HMAC gate over its canonical request form. This crate must not compute, compare, or fabricate a confirmation tag.
+| What | Limit |
+|---|---|
+| Text of the request | 16 MiB |
+| Nesting | 256 levels |
+| Values and member names together | 2,097,152 |
+| Operations of one body | 1,000 |
 
-## Encoding
+They are checked before anything of that size is built. The text is UTF-8 without a byte order mark.
 
-Numeric map keys and enum discriminants follow generated tables. QueryValue tags follow the numeric QueryValue table; field paths map through explicit `Names` into positive FieldIds. If no name-to-id entry exists for a write, encoding fails before bytes are returned. No hash, guessed counter, dictionary request, or fallback to named wire is allowed.
+## 3. Values and tags
 
-Generated structs/enums and member indices are in `src/tables/generated.rs`, generated from the protocol dictionary by `scripts/generate_tables.py`. The exceptions in that script cite #2832 for custom BatchRequest, QueryEntry, BatchOp, SelectItem, and DVal schedules.
+A value JSON cannot carry exactly is an object with exactly one key, a tag:
 
-## Status and deviations
+| Tag | Holds | Example |
+|---|---|---|
+| `$i64` | an integer of `i64` | `{"$i64": "-9007199254740993"}` |
+| `$u64` | an integer of `u64` | `{"$u64": "18446744073709551615"}` |
+| `$big` | any integer | `{"$big": "1208925819614629174706176"}` |
+| `$dec` | an exact decimal, no exponent | `{"$dec": "0.10"}` |
+| `$f64` | a float | `{"$f64": "5"}`, `{"$f64": "-0"}`, `{"$f64": "NaN"}` |
+| `$bin` | bytes, base64url without padding | `{"$bin": "AQID"}` |
+| `$set` | the elements of a set | `{"$set": [1, 2]}` |
+| `$map` | a user map | `{"$map": {"$fn": "just a text"}}` |
 
-The A1 implementation covers strict root parsing, batch/read/write/filter structure, table refs, scope validation, scalar tags, fields and values. The complete TS bridge semantics are not yet represented in the Rust lowering: complex DDL adapters, field/output-slot projection rewrites, complete call/subscription payload mapping, extension-1 executable operands, and all per-type exact byte fixtures remain follow-up parity work. No runtime `include_str!` dictionary ingestion is used; `include_str!` is used only for the named test fixture.
+1. A plain number is an integer within +-(2^53-1) or has a fraction. `5` is the integer. `5.0`, `1e3` and
+   `-0` are refused as values, because JSON readers disagree about them: the float is `{"$f64": "5"}`. A
+   member whose type is a float (`query` of `vector_similarity`, `oversample`) takes every form of a
+   number.
+2. An integer beyond +-(2^53-1) needs a tag. `$i64`, `$u64` and `$big` take texts in the one decimal form:
+   no sign `+`, no leading zeros. A tag may stand wherever its type is asked for, also in members such as
+   `tx_handle` or `expected_version`.
+3. A user map with exactly one key that starts with `$` is always written with `$map`. Without it the map
+   is a tag, an expression, or refused. A map with more keys needs nothing.
+4. Bytes are only `$bin`: 16 bytes for `key` of `get_record` and for a dictionary incarnation. A checksum of
+   a migration may also be an array of 32 numbers. Record ids elsewhere stay texts.
+
+What becomes of a value depends on its place:
+
+| Value | Stored in a record | Compared in a filter | Other expression places |
+|---|---|---|---|
+| `$u64` above `i64` | unsigned integer | its decimal text, compared by value | refused |
+| `$big` beyond 64 bits | refused | its decimal text | refused |
+| `$dec` | its text | its text | its text |
+| `$f64` that is not finite | refused | refused | refused |
+| `$set` | refused | refused | refused |
+| a map, `$map` | a map, its keys are field names | refused | refused |
+
+The wire has no decimals, no sets and no integers beyond 64 bits, so nothing here could be sent exactly.
+
+## 4. Field names
+
+1. A path is an array of names, `["address", "city"]`. Where a field is addressed, one name may stand
+   alone: `"age"` is `["age"]`. A name is never read as a number, `"42"` is the field `42`. Fields of an
+   index, paths of schema rules and grouping keys are always arrays.
+2. The record id is `{"identity": true}`.
+3. In `order_by` and `having` a single name is first looked up among the output columns: the `alias` of a
+   select item, or the label it has without one (the last part of a field, `count`, `sum_total`, the name of
+   a function, `expr`). A column that shows a field under its own name is that field. Two columns of one
+   label are refused. The label stays with the caller, the wire has its number.
+4. Keys of maps in records are field names at any depth, also those of a map in the `key` of a page, in
+   `one_of` and in `functional_args`.
+
+## 5. Expressions
+
+| Expression | Meaning |
+|---|---|
+| `{"$ref": ["age"]}` | a field of the row |
+| `{"$fn": "NOW"}`, `{"$fn": {"name": "math/abs", "args": [1]}}` | a function |
+| `{"$expr": {"op": "add", "args": [1, 2]}}` | an operator |
+| `{"$cond": {"if": {"op": "exists", "field": ["age"]}, "then": 1, "else": 2}}` | a choice |
+| `{"$query": "adults", "path": "[0].name"}` | a result of another operation of this body |
+| `{"$param": "row"}` | a binding of the body this operation is in |
+| `{"$event": "commit_version"}` | a part of the event, in a subscription: `table`, `op`, `key`, `commit_version` |
+
+1. They stand in filters, in arguments of functions and calls, in the `input` of an aggregate, in `bind`, in
+   `over`, in the `default` of a schema rule, and as values of records that are written. A place that takes only data (`key` of a page, `one_of`, `functional_args`) refuses them.
+2. In a written record `$ref` is readable only as an argument of a `$fn`.
+3. The path of `$query`: `[]` every row, `[3]` one row, `.name` a column or a field, `_id` the record id,
+   `count` the number of records. A leading `records` changes nothing. In a nested `batch` the path begins
+   with an alias of it, in a `for_each` with `[turn].alias`. Names in it belong to the repository of the
+   operation that is read.
+
+## 6. Names nobody has written
+
+`wanted()` lists, per repository, every field name and its use.
+
+1. `Read`: the whole request only reads. A name without an id becomes the reserved id no dictionary issues,
+   so it matches nothing.
+2. `Write`: something in the request writes, so all of its names count as written, as the clients do it. The
+   caller registers the missing ones under the rights of the user. A name that still has no id is refused by
+   `encode` with its place.
+3. Names in a subscription are always `Write`: it is compiled once and would never match a name registered
+   later.
+4. A read of the full history asks for `_version` and `_ts` too: the server adds these members only when they
+   have ids.
+
+A repository without names is still listed: it has to be declared. The scope table is made from the
+incarnations the caller gives; a request never carries `scopes` itself. A repository the caller does not know,
+such as one this very batch creates, is left out and judged by the server. `create_cursor` and `get_record`
+need theirs. The condition `when` belongs to the repository of its operation; an operation that names none
+belongs to `main`.
+
+## 7. `hmac`
+
+`hmac` is an opaque text: it is passed on as it is and neither checked nor made here. What it has to hold is a
+matter of the transport and is judged by the gate of the server.
+
+## 8. What the clients know and this form does not
+
+These are forms the TypeScript client makes on the way to the bytes. They carry ids and slots, which depend on
+a dictionary the author of a text does not have, so they are refused: numbers in the place of names,
+`{"repo": ..., "table": ...}`, `variant` in an entry of a batch, `{"output": 0}`, `output_slots`,
+`records_idmsgpack` and `scopes`. The retired members `interner_epochs` and `result_encoding` are refused, too.
+
+Functions whose arguments are keys or paths rather than values (`pick`, `omit`, `has_key`, `exists`,
+`get_path`, `value_nav`) have no named form yet, neither here nor in TypeScript.
+
+## 9. Refusals
+
+`NamedError` has a `kind`, the `path` of the place and a `message` that says what was found and what was
+expected; it shows at most 64 characters of the caller's text.
+
+| Kind | Meaning |
+|---|---|
+| `Json` | the text is not JSON |
+| `Limit` | one of the limits of section 2 |
+| `Shape` | the form or a type is wrong, an alias or a label does not exist |
+| `Name` | a field name or a repository has no id |
+| `Internal` | the tables of this crate contradict themselves |
+
+## 10. Tables
+
+`src/tables/wire.txt` is generated from `wire-dictionary.json` by `scripts/generate_tables.py`; a test
+compares both. Where the dictionary and the codec differ, `src/tables/overrides.rs` corrects it, each
+correction with its reason; a test fails for a correction the dictionary no longer needs.

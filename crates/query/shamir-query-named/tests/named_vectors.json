@@ -1,8 +1,0 @@
-{
-  "description": "Expected named-request numeric MessagePack bytes from the TS bridge seam",
-  "vectors": [
-    {"name": "ping", "json": "{\"op\":\"ping\"}", "hex": "00"},
-    {"name": "unit-refusal-extra", "json": "{\"op\":\"ping\",\"extra\":true}", "refuse": true},
-    {"name": "duplicate-op", "json": "{\"op\":\"ping\",\"op\":\"status\"}", "refuse": true}
-  ]
-}

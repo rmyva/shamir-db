@@ -1,0 +1,76 @@
+//! What the place of a value inherits from the request around it: a port of
+//! `BridgeContext` (`lower-schema.ts`).
+
+use super::batch::{Body, Params};
+use super::read::ReadShape;
+use crate::request::{NameUse, MAIN};
+
+/// The context of one place.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Scope<'s> {
+    /// The repository whose dictionary the field names belong to.
+    pub(super) repo: &'s str,
+    pub(super) usage: NameUse,
+    /// Inside a subscription: it lives on, so its names have to exist.
+    pub(super) subscription: bool,
+    /// Inside a filter: a literal is only compared.
+    pub(super) comparison: bool,
+    pub(super) operand: Operand,
+    /// The operations `$query` and `after` may name.
+    pub(super) body: Option<&'s Body<'s>>,
+    /// The bindings `$param` may name.
+    pub(super) params: Option<&'s Params<'s>>,
+    /// In a nested body: it inherits the scope table of the request.
+    pub(super) nested: bool,
+    pub(super) read: Option<&'s ReadShape<'s>>,
+    /// Where a one-part field name may be the label of an output column.
+    pub(super) outputs: bool,
+    /// The position in the nearest list: the output slot of a select item.
+    pub(super) slot: u64,
+}
+
+/// Whether a value stands in an executable operand of a written record. A
+/// `$ref` is valid there only as an argument of a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operand {
+    Outside,
+    Inside,
+    FunctionArgument,
+}
+
+impl<'s> Scope<'s> {
+    pub(super) fn root(usage: NameUse) -> Self {
+        Self {
+            repo: MAIN,
+            usage,
+            subscription: false,
+            comparison: false,
+            operand: Operand::Outside,
+            body: None,
+            params: None,
+            nested: false,
+            read: None,
+            outputs: false,
+            slot: 0,
+        }
+    }
+
+    /// The scope of an operation on `repo`; without one it stays as it is.
+    pub(super) fn in_repo(self, repo: Option<&'s str>) -> Self {
+        Self {
+            repo: repo.unwrap_or(self.repo),
+            ..self
+        }
+    }
+
+    /// The scope of a part of an operand; outside of one nothing changes.
+    pub(super) fn part_of_operand(self, part: Operand) -> Self {
+        Self {
+            operand: match self.operand {
+                Operand::Outside => Operand::Outside,
+                Operand::Inside | Operand::FunctionArgument => part,
+            },
+            ..self
+        }
+    }
+}

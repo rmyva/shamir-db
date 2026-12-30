@@ -1,17 +1,24 @@
-//! Immutable diagnostic types for the strict named request boundary.
+//! Why a named request was refused, and where.
 
 use std::fmt;
 
+/// The class of a refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NamedErrorKind {
+    /// The body is not JSON.
     Json,
+    /// The body is larger, deeper or fuller than a request may be.
+    Limit,
+    /// A member, a type or a reference is not what stands in this place.
     Shape,
-    Dictionary,
-    Numeric,
-    Adapter,
+    /// A field name or a repository has no dictionary entry.
+    Name,
+    /// The tables of this crate contradict themselves.
+    Internal,
 }
 
+/// A refusal with the path of its place, such as `$.batch.queries.a.where.field`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedError {
     pub kind: NamedErrorKind,
@@ -20,7 +27,7 @@ pub struct NamedError {
 }
 
 impl NamedError {
-    pub(crate) fn at(
+    pub(crate) fn new(
         kind: NamedErrorKind,
         path: impl Into<String>,
         message: impl Into<String>,
@@ -30,18 +37,6 @@ impl NamedError {
             path: path.into(),
             message: message.into(),
         }
-    }
-
-    pub(crate) fn child(&self, child: impl AsRef<str>) -> Self {
-        let child = child.as_ref();
-        let path = if child.starts_with('[') {
-            format!("{}{child}", self.path)
-        } else if self.path == "$" {
-            child.to_owned()
-        } else {
-            format!("{}.{}", self.path, child)
-        };
-        Self::at(self.kind, path, self.message.clone())
     }
 }
 

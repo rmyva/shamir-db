@@ -1,3 +1,8 @@
-//! Unit test manifest.
+//! Tests of the named requests.
 
-pub mod request_tests;
+mod cases;
+mod names_tests;
+mod refusal_tests;
+mod request_tests;
+mod table_tests;
+mod vectors_tests;
