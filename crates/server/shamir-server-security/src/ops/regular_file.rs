@@ -51,6 +51,12 @@ pub(super) fn open_regular(path: &Path) -> io::Result<(File, FileId)> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(not_regular());
     }
+    open_entry(path)
+}
+
+/// The second half of [`open_regular`]: safe by itself when something else has
+/// taken the name since the look at it.
+pub(super) fn open_entry(path: &Path) -> io::Result<(File, FileId)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

@@ -52,6 +52,16 @@ pub struct MetricSample {
     pub quantiles: Vec<MetricQuantile>,
 }
 
+/// The first samples by name and labels, and how many there are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricPage {
+    pub samples: Vec<MetricSample>,
+    /// Samples that match the prefix, also those beyond the limit.
+    pub total: usize,
+    /// The limit has cut the answer.
+    pub truncated: bool,
+}
+
 /// Fail-closed metrics-reader refusals.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MetricReadError {
@@ -93,10 +103,7 @@ pub async fn read_metrics(
     state: &crate::observability::ObservabilityState,
     prefix: &str,
     limit: usize,
-) -> Result<Vec<MetricSample>, MetricReadError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
+) -> Result<MetricPage, MetricReadError> {
     let text = state
         .metrics_exposition()
         .await
@@ -109,20 +116,18 @@ pub fn read_metrics_from_handle(
     handle: &PrometheusHandle,
     prefix: &str,
     limit: usize,
-) -> Result<Vec<MetricSample>, MetricReadError> {
+) -> Result<MetricPage, MetricReadError> {
     read_metrics_from_exposition(&handle.render(), prefix, limit)
 }
 
-/// Parse a Prometheus exposition payload into bounded typed samples.
+/// Parse a Prometheus exposition payload into typed samples. The recorder
+/// prints its series in no fixed order, so all of them are sorted before the
+/// limit cuts: the same limit gives the same series.
 pub fn read_metrics_from_exposition(
     exposition: &str,
     prefix: &str,
     limit: usize,
-) -> Result<Vec<MetricSample>, MetricReadError> {
-    let maximum = limit.min(MAX_SAMPLE_LIMIT);
-    if maximum == 0 {
-        return Ok(Vec::new());
-    }
+) -> Result<MetricPage, MetricReadError> {
     let mut kinds = BTreeMap::new();
     for line in exposition
         .lines()
@@ -159,9 +164,6 @@ pub fn read_metrics_from_exposition(
         }
         let kind = kinds.get(&name).copied().unwrap_or(MetricKind::Gauge);
         let key = (name.clone(), labels.clone());
-        if !samples.contains_key(&key) && samples.len() >= maximum {
-            continue;
-        }
         let sample = samples.entry(key).or_insert_with(|| MetricSample {
             name,
             labels,
@@ -200,7 +202,11 @@ pub fn read_metrics_from_exposition(
             }),
         }
     }
-    let mut output = samples.into_values().collect::<Vec<_>>();
+    let total = samples.len();
+    let mut output = samples
+        .into_values()
+        .take(limit.min(MAX_SAMPLE_LIMIT))
+        .collect::<Vec<_>>();
     for sample in &mut output {
         sample
             .buckets
@@ -209,7 +215,11 @@ pub fn read_metrics_from_exposition(
             .quantiles
             .sort_by(|left, right| left.quantile.total_cmp(&right.quantile));
     }
-    Ok(output)
+    Ok(MetricPage {
+        truncated: output.len() < total,
+        samples: output,
+        total,
+    })
 }
 
 #[derive(Clone, Copy)]

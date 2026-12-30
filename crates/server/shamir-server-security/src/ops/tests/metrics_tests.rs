@@ -18,7 +18,9 @@ fn one_handle_drives_typed_and_prometheus_views() {
         metrics::histogram!("ops_metric_latency_seconds", "area" => "security").record(0.25);
     });
     let rendered = handle.render();
-    let samples = read_metrics_from_handle(&handle, "ops_metric_", 20).expect("typed page");
+    let samples = read_metrics_from_handle(&handle, "ops_metric_", 20)
+        .expect("typed page")
+        .samples;
     assert_eq!(samples.len(), 3);
     assert!(samples.iter().any(|sample| {
         sample.name == "ops_metric_counter_total"
@@ -72,7 +74,9 @@ fn histogram_has_cumulative_buckets_sum_and_count() {
         metrics::histogram!("ops_metric_histogram", "source" => "test").record(1.5);
     });
     let rendered = handle.render();
-    let samples = read_metrics_from_handle(&handle, "ops_metric_histogram", 1).expect("typed page");
+    let samples = read_metrics_from_handle(&handle, "ops_metric_histogram", 1)
+        .expect("typed page")
+        .samples;
     let histogram = &samples[0];
     assert_eq!(histogram.kind, MetricKind::Histogram);
     assert_eq!(histogram.count, Some(2));
@@ -97,12 +101,36 @@ fn prefix_and_zero_limit_bound_results() {
         metrics::gauge!("ops_metric_b").set(2.0);
         metrics::gauge!("other_metric").set(3.0);
     });
-    assert!(read_metrics_from_handle(&handle, "ops_metric_", 0)
-        .expect("zero limit")
-        .is_empty());
+    let none = read_metrics_from_handle(&handle, "ops_metric_", 0).expect("zero limit");
+    assert!(none.samples.is_empty());
+    assert_eq!((none.total, none.truncated), (2, true));
     let page = read_metrics_from_handle(&handle, "ops_metric_", 1).expect("bounded page");
-    assert_eq!(page.len(), 1);
-    assert!(page[0].name.starts_with("ops_metric_"));
+    assert_eq!(page.samples.len(), 1);
+    assert_eq!(page.samples[0].name, "ops_metric_a");
+    assert_eq!((page.total, page.truncated), (2, true));
+    let all = read_metrics_from_handle(&handle, "ops_metric_", 2).expect("whole page");
+    assert_eq!((all.samples.len(), all.total, all.truncated), (2, 2, false));
+}
+
+/// The recorder prints families and series in another order at every render.
+#[test]
+fn a_limit_cuts_the_same_samples_whatever_the_order_of_the_text() {
+    let family = |name: &str, labels: &[&str]| {
+        let series: String = labels
+            .iter()
+            .map(|label| format!("{name}{{l=\"{label}\"}} 1\n"))
+            .collect();
+        format!("# TYPE {name} gauge\n{series}")
+    };
+    let one = family("a", &["1", "2"]) + &family("b", &["1", "2"]) + &family("c", &["1"]);
+    let other = family("c", &["1"]) + &family("b", &["2", "1"]) + &family("a", &["2", "1"]);
+    for limit in 0..=5 {
+        let first = read_metrics_from_exposition(&one, "", limit).expect("one order");
+        let second = read_metrics_from_exposition(&other, "", limit).expect("other order");
+        assert_eq!(first, second);
+        assert_eq!(first.samples.len(), limit);
+        assert_eq!((first.total, first.truncated), (5, limit < 5));
+    }
 }
 
 #[test]
@@ -112,7 +140,8 @@ fn exact_counter_integer_and_regression_are_handled() {
         "exact_",
         5,
     )
-    .expect("exact integer");
+    .expect("exact integer")
+    .samples;
     assert_eq!(parsed[0].value, Some(MetricValue::Counter(u64::MAX)));
     let regression = read_metrics_from_exposition(
         "# TYPE exact_counter counter\nexact_counter 4\nexact_counter 3\n",
@@ -129,7 +158,8 @@ fn summary_preserves_quantiles() {
         "ops_",
         5,
     )
-    .expect("summary");
+    .expect("summary")
+    .samples;
     assert_eq!(parsed[0].kind, MetricKind::Summary);
     assert_eq!(parsed[0].quantiles.len(), 1);
     assert_eq!(parsed[0].count, Some(1));
@@ -137,7 +167,7 @@ fn summary_preserves_quantiles() {
 
 #[test]
 fn family_type_wins_even_when_count_arrives_first() {
-    let page = read_metrics_from_exposition("# TYPE latency summary\nlatency_count 2\nlatency_sum 3\n# TYPE job_count counter\njob_count 17\n", "", 2).expect("page");
+    let page = read_metrics_from_exposition("# TYPE latency summary\nlatency_count 2\nlatency_sum 3\n# TYPE job_count counter\njob_count 17\n", "", 2).expect("page").samples;
     assert_eq!(page[0].name, "job_count");
     assert_eq!(page[0].kind, MetricKind::Counter);
     assert_eq!(page[0].value, Some(MetricValue::Counter(17)));
@@ -157,24 +187,19 @@ async fn metrics_without_http_include_registered_and_live_series() {
     let page = read_metrics(&state, "shamir_active_requests", 1)
         .await
         .expect("live");
-    assert_eq!(page[0].value, Some(MetricValue::Gauge(13.0)));
-    assert_eq!(
-        read_metrics(&state, "shamir_active_", 2)
-            .await
-            .expect("bounded")
-            .len(),
-        2
-    );
-    assert!(read_metrics(&state, "", 0).await.expect("zero").is_empty());
-    assert_eq!(
-        read_metrics(&state, "shamir_degraded_indexes_total", 1)
-            .await
-            .expect("registered")
-            .len(),
-        1
-    );
+    assert_eq!(page.samples[0].value, Some(MetricValue::Gauge(13.0)));
+    let bounded = read_metrics(&state, "shamir_active_", 2)
+        .await
+        .expect("bounded");
+    assert_eq!((bounded.samples.len(), bounded.total), (2, 4));
+    let registered = read_metrics(&state, "shamir_degraded_indexes_total", 1)
+        .await
+        .expect("registered");
+    assert_eq!((registered.samples.len(), registered.truncated), (1, false));
     assert!(owner.shutdown().await);
-    assert!(read_metrics(&state, "", 1).await.is_err());
+    for limit in [0, 1] {
+        assert!(read_metrics(&state, "", limit).await.is_err());
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! never locks, blocks or changes the appender.
 use super::regular_file::{entry_id, open_regular, FileId};
 use crate::security::observability::logging::audit_appender::{
-    archive_name, chain_order, parse_audit_projection, FjallAuditAppender,
+    archive_number, chain_order, parse_audit_projection, FjallAuditAppender,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -14,6 +14,8 @@ const ACTIVE_NAME: &str = "audit.log";
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_RECORDS: usize = 4096;
+/// Empty and unreadable files use up no budget, but each one is opened.
+const MAX_PAGE_FILES: usize = 64;
 
 /// Where the next page goes on: plain numbers, no name, path or content. The
 /// default value is the newest end of the history.
@@ -260,12 +262,13 @@ impl AuditReader {
     /// exception: a page always gets on, so the window of its FIRST row grows
     /// until the row fits, up to one MiB plus a delimiter. `bytes_read` counts
     /// all of it. Finding the files and their order reads no content. A zero
-    /// budget or limit opens nothing.
+    /// budget or limit opens nothing, and one page opens at most 64 files.
     ///
     /// A file that cannot be opened or read is named in the page and skipped,
-    /// also between two pages. A continuation is refused as stale only when
-    /// its file opens and is another or a shorter one, or when no page can
-    /// have written it.
+    /// also between two pages. A continuation is refused as stale when its
+    /// file opens and is another or a shorter one, when the active file it is
+    /// in has lost its name (its rest is in a new archive), or when no page
+    /// can have written it.
     pub fn read_page(
         &self,
         continuation: Option<AuditContinuation>,
@@ -286,7 +289,7 @@ impl AuditReader {
             return Ok(page);
         }
         let (mut opened, mut older) = self.files_of(&mut cursor)?;
-        loop {
+        for files in 1.. {
             let read = match opened {
                 Ok((mut file, id, length)) => {
                     cursor.bind(id, length)?;
@@ -304,12 +307,13 @@ impl AuditReader {
                 return Ok(page);
             };
             cursor = AuditContinuation::at_archive(number);
-            if page.is_full(&limits) {
+            if page.is_full(&limits) || files == MAX_PAGE_FILES {
                 page.continuation = Some(cursor);
-                return Ok(page);
+                break;
             }
             opened = open_file(&path);
         }
+        Ok(page)
     }
 
     pub async fn read_page_blocking(
@@ -334,6 +338,10 @@ impl AuditReader {
             let (active, archives) = self.open_active()?;
             if cursor.file_id.is_none() {
                 cursor.newest_archive = archives.keys().next_back().copied();
+            } else if matches!(&active, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                // Between the two steps of a rotation the rest of the file is
+                // in an archive that is no part of this walk.
+                return Err(stale());
             }
             let newest = cursor.newest_archive;
             let of_walk = archives
@@ -386,7 +394,7 @@ impl AuditReader {
         for entry in fs::read_dir(directory)? {
             let path = entry?.path();
             // A number out of range is no part of a chain: recovery refuses it.
-            if let Ok(Some(number)) = archive_name(&path) {
+            if let Ok(Some(number)) = archive_number(&path) {
                 archives.insert(number, path);
             }
         }

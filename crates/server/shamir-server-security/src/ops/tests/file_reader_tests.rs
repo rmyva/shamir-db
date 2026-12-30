@@ -2,8 +2,10 @@ use std::fs;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::path::Path;
 
-use crate::ops::{FileChange, FileContinuation, LogFileReader, LogFilter};
+use crate::config::LoggingConfig;
+use crate::ops::{FileChange, FileContinuation, LogFileReader, LogFileSource, LogFilter};
 
 const FIRST: &str = "2026-01-01T00:00:00Z  INFO api: first\n";
 const SECOND: &str = "2026-01-01T00:00:01.123Z  WARN api: second\n";
@@ -215,6 +217,61 @@ fn reports_rotation_instead_of_following_replacement() {
         .expect("change");
     assert_eq!(page.change, Some(FileChange::Rotated));
     assert_eq!(page.bytes_read, 0);
+}
+
+fn configured(path: &Path) -> LoggingConfig {
+    LoggingConfig {
+        file: Some(path.to_str().expect("UTF-8 path").to_owned()),
+        ..LoggingConfig::default()
+    }
+}
+
+#[test]
+fn the_source_opens_the_file_that_has_the_name_now() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("server.log");
+    assert!(LogFileSource::resolve(&configured(&path)).is_err());
+    fs::write(&path, FIRST).expect("history");
+    let source = LogFileSource::resolve(&configured(&path)).expect("resolve");
+    let last = |source: &LogFileSource| {
+        source
+            .open()
+            .expect("open")
+            .read_page(None, &LogFilter::default(), 128, 1)
+            .expect("page")
+            .records[0]
+            .message
+            .clone()
+    };
+    assert_eq!(last(&source), "first");
+    fs::rename(&path, dir.path().join("server.log.1")).expect("rotate");
+    fs::write(&path, SECOND).expect("new file");
+    assert_eq!(last(&source), "second");
+}
+
+/// The logger follows a link in the configured path, so the reader must, too;
+/// one that takes the place of the file later is refused.
+#[cfg(unix)]
+#[test]
+fn a_link_is_followed_at_the_start_and_refused_later() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real.log");
+    let link = dir.path().join("link.log");
+    fs::write(&real, FIRST).expect("real file");
+    symlink(&real, &link).expect("configured link");
+    let source = LogFileSource::resolve(&configured(&link)).expect("resolve");
+    let page = source
+        .open()
+        .expect("open")
+        .read_page(None, &LogFilter::default(), 128, 1)
+        .expect("page");
+    assert_eq!(page.records[0].message, "first");
+
+    let secret = dir.path().join("secret");
+    fs::write(&secret, SECOND).expect("other file");
+    fs::remove_file(&real).expect("remove");
+    symlink(&secret, &real).expect("later link");
+    assert!(source.open().is_err());
 }
 
 #[cfg(unix)]

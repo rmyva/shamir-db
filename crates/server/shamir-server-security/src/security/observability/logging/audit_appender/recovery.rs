@@ -397,18 +397,31 @@ fn require_regular(path: &Path) -> Result<(), AuditRecoveryError> {
 /// exactly `u64::MAX`, is a refusal. The `u64::MAX` refusal happens at
 /// boot because the next size rotation would otherwise latch the writer
 /// fail-closed after new records were already synced.
-pub(crate) fn archive_name(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
-    let Some(name) = path.file_name() else {
-        return Ok(None);
-    };
-    let Some(suffix) = name.as_encoded_bytes().strip_prefix(ROTATED_PREFIX) else {
-        return Ok(None);
-    };
-    if suffix.len() != 20 || !suffix.iter().all(u8::is_ascii_digit) {
+pub(super) fn archive_name(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
+    let number = archive_number(path)?;
+    if number.is_none() && rotated_suffix(path).is_some() {
         tracing::warn!(
             ?path,
             "ignoring a non-rotation file in the reserved audit log namespace"
         );
+    }
+    Ok(number)
+}
+
+/// What follows `audit.log.` in the name of `path`.
+fn rotated_suffix(path: &Path) -> Option<&[u8]> {
+    path.file_name()?
+        .as_encoded_bytes()
+        .strip_prefix(ROTATED_PREFIX)
+}
+
+/// [`archive_name`] without the warning, for a caller that lists the directory
+/// at every request.
+pub(crate) fn archive_number(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
+    let Some(suffix) = rotated_suffix(path) else {
+        return Ok(None);
+    };
+    if suffix.len() != 20 || !suffix.iter().all(u8::is_ascii_digit) {
         return Ok(None);
     }
     // 20 ASCII digits, so UTF-8 cannot fail; only overflow can. A suffix

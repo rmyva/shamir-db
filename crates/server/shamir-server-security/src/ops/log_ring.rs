@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
+use shamir_connect::common::crypto::try_random_bytes;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::{DefaultFields, Writer};
@@ -63,7 +64,6 @@ pub struct LogFilter {
     pub from_time_ns: Option<u64>,
     /// Latest event time accepted; unknown file timestamps are excluded.
     pub through_time_ns: Option<u64>,
-    pub after_seq: Option<u64>,
 }
 
 impl LogFilter {
@@ -81,12 +81,12 @@ impl LogFilter {
             && self
                 .through_time_ns
                 .is_none_or(|time| record.time_ns <= time)
-            && self.after_seq.is_none_or(|seq| record.seq > seq)
     }
 }
 
 /// Bounded newest-first collection with monotonic event ids.
 pub struct LogRing {
+    id: u64,
     next_seq: AtomicU64,
     slots: Box<[ArcSwapOption<LogRecord>]>,
 }
@@ -108,7 +108,14 @@ impl LogRing {
         let slots: Box<[ArcSwapOption<LogRecord>]> = (0..lines.min(MAX_LINES))
             .map(|_| ArcSwapOption::empty())
             .collect();
+        let mut id = [0; 8];
+        let id = match try_random_bytes(&mut id) {
+            Ok(()) => u64::from_le_bytes(id),
+            // Logging starts without entropy, too; the time still differs.
+            Err(_) => now_ns(),
+        };
         Self {
+            id,
             next_seq: AtomicU64::new(1),
             slots,
         }
@@ -142,7 +149,7 @@ impl LogRing {
         seq
     }
 
-    fn publish(&self, record: Arc<LogRecord>) {
+    pub(super) fn publish(&self, record: Arc<LogRecord>) {
         let Some(slot_count) = u64::try_from(self.slots.len())
             .ok()
             .filter(|count| *count > 0)
@@ -168,48 +175,58 @@ impl LogRing {
         }
     }
 
-    /// Return a fixed-window snapshot, newest first unless a cursor is supplied.
-    pub fn read(&self, filter: &LogFilter, limit: usize) -> LogRingPage {
+    /// Return a fixed-window snapshot: newest first without a cursor, oldest
+    /// first after one.
+    pub fn read(&self, filter: &LogFilter, after: Option<LogCursor>, limit: usize) -> LogRingPage {
         let head = self.next_seq.load(Ordering::Relaxed).saturating_sub(1);
-        let oldest = head.saturating_sub(self.slots.len() as u64);
+        self.read_at(head, filter, after, limit)
+    }
+
+    /// [`Self::read`] with the newest number as it was read; writers may have
+    /// moved on since.
+    pub(super) fn read_at(
+        &self,
+        head: u64,
+        filter: &LogFilter,
+        after: Option<LogCursor>,
+        limit: usize,
+    ) -> LogRingPage {
+        let count = self.slots.len() as u64;
+        let oldest = head.saturating_sub(count);
+        let restarted = after.is_some_and(|cursor| cursor.ring_id != self.id);
+        let after = after.map(|cursor| if restarted { 0 } else { cursor.seq });
         let mut records = Vec::new();
-        let mut next_seq = filter
-            .after_seq
-            .map_or(oldest, |after| after.min(head).max(oldest));
-        let lost = filter
-            .after_seq
-            .map_or(0, |after| oldest.saturating_sub(after));
-        if let Some(after) = filter.after_seq {
-            if limit > 0 && !self.slots.is_empty() {
-                let mut seq = after.min(head).max(oldest);
-                while seq < head && records.len() < limit.min(10_000) {
-                    let wanted = seq.saturating_add(1);
-                    let index = (wanted % self.slots.len() as u64) as usize;
-                    let Some(record) = self.slots[index].load_full() else {
-                        break;
-                    };
-                    if record.seq != wanted {
-                        break;
-                    }
-                    seq = wanted;
-                    if filter.matches(&record) {
-                        records.push((*record).clone());
-                    }
+        let mut next_seq = after.map_or(oldest, |after| after.clamp(oldest, head));
+        let lost = after.map_or(0, |after| oldest.saturating_sub(after));
+        if after.is_some() {
+            while count > 0 && next_seq < head && records.len() < limit {
+                let wanted = next_seq + 1;
+                // A line that is still being written, or evicted since `head`
+                // was read; the next read counts the latter as lost.
+                let Some(record) = self.slots[(wanted % count) as usize]
+                    .load_full()
+                    .filter(|record| record.seq == wanted)
+                else {
+                    break;
+                };
+                next_seq = wanted;
+                if filter.matches(&record) {
+                    records.push((*record).clone());
                 }
-                next_seq = seq;
             }
-        } else if !self.slots.is_empty() {
+        } else if count > 0 {
             // Scan the whole window even after filling the page. Descending,
             // the lowest publication gap sets the end of the contiguous prefix.
             next_seq = head;
-            for seq in (oldest.saturating_add(1)..=head).rev() {
-                let index = (seq % self.slots.len() as u64) as usize;
-                match self.slots[index].load_full() {
+            for seq in (oldest + 1..=head).rev() {
+                match self.slots[(seq % count) as usize].load_full() {
                     Some(record) if record.seq == seq => {
-                        if records.len() < limit.min(10_000) && filter.matches(&record) {
+                        if records.len() < limit && filter.matches(&record) {
                             records.push((*record).clone());
                         }
                     }
+                    // Evicted since `head` was read: it was there, no gap.
+                    Some(record) if record.seq > seq => {}
                     _ => next_seq = seq - 1,
                 }
             }
@@ -217,17 +234,34 @@ impl LogRing {
         LogRingPage {
             records,
             lost,
-            next_seq,
+            cursor: LogCursor {
+                ring_id: self.id,
+                seq: next_seq,
+            },
+            restarted,
         }
     }
+}
+
+/// Position in one ring. The numbers start again with every process, so a
+/// number without its ring means nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogCursor {
+    pub ring_id: u64,
+    pub seq: u64,
 }
 
 /// A filtered page from the in-memory ring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRingPage {
     pub records: Vec<LogRecord>,
+    /// Lines after the given cursor that this ring no longer holds.
     pub lost: u64,
-    pub next_seq: u64,
+    /// Where the next read goes on.
+    pub cursor: LogCursor,
+    /// The given cursor is of another ring: the server was restarted. The page
+    /// starts at the oldest line; what the ring before held is not counted.
+    pub restarted: bool,
 }
 
 /// Tracing layer that fills the ring. Install it with the filter of the log

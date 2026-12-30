@@ -593,6 +593,10 @@ fn start_metrics(
                             let _ = release.await;
                         }
                         collector.collect();
+                        // Without a scrape nothing else drains the histograms.
+                        if let Some(prom) = &sources.prom {
+                            prom.run_upkeep();
+                        }
                         // #984: degraded-index count — O(indexes) in-memory walk,
                         // zero store reads.
                         if let Some(db) = &sources.db {

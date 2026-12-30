@@ -1,6 +1,6 @@
 //! Bounded reverse reader for the configured diagnostic log file.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -52,6 +52,33 @@ pub struct FileLogPage {
     pub change: Option<FileChange>,
 }
 
+/// The configured log file. The logger follows a link in the configured path,
+/// so the links are resolved once, when the server starts; one that takes the
+/// place of the file later is refused.
+#[derive(Debug, Clone)]
+pub struct LogFileSource {
+    path: PathBuf,
+}
+
+impl LogFileSource {
+    /// Call once at the start of the server, after the logger has opened the
+    /// file. [`io::ErrorKind::NotFound`] means that there is no log file.
+    pub fn resolve(config: &LoggingConfig) -> io::Result<Self> {
+        let path = config.file.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "configured log file is disabled")
+        })?;
+        Ok(Self {
+            path: fs::canonicalize(path)?,
+        })
+    }
+
+    /// Opens the file that has the name now; after a rotation that is another
+    /// one, so open a reader for every request.
+    pub fn open(&self) -> io::Result<LogFileReader> {
+        LogFileReader::open(&self.path)
+    }
+}
+
 /// Data reads stay anchored to the original handle, even after replacement.
 pub struct LogFileReader {
     path: PathBuf,
@@ -60,13 +87,6 @@ pub struct LogFileReader {
 }
 
 impl LogFileReader {
-    pub fn from_config(config: &LoggingConfig) -> io::Result<Self> {
-        let path = config.file.as_deref().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "configured log file is disabled")
-        })?;
-        Self::open(path)
-    }
-
     pub(super) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let (file, identity) = open_regular(path)?;

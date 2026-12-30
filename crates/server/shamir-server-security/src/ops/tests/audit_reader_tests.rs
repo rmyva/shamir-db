@@ -1,5 +1,7 @@
 use crate::audit_appender::FjallAuditAppender;
-use crate::ops::{AuditContinuation, AuditFilter, AuditPage, AuditReader};
+use crate::ops::{
+    AuditContinuation, AuditFilter, AuditPage, AuditReader, LogFilter, LogRing, LogRingLayer,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use shamir_connect::server::audit_chain::{AuditChain, AuditChainWriter};
 use std::fs;
@@ -7,6 +9,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing_subscriber::prelude::*;
 
 const KEY: [u8; 32] = [0x39; 32];
 
@@ -362,6 +365,71 @@ fn only_another_file_under_the_same_name_makes_a_continuation_stale() {
     assert!(reader
         .read_page(in_archive.continuation, &filter, 1024, 9)
         .is_err());
+}
+
+/// The state between the two steps of a rotation: the old name is gone and the
+/// new file is not there yet.
+#[test]
+fn a_continuation_in_an_active_file_that_lost_its_name_is_stale() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(active(dir.path()), [row(1), row(2)].concat()).expect("active");
+    let reader = reader(dir.path());
+    let filter = AuditFilter::default();
+    let first = reader.read_page(None, &filter, 1024, 1).expect("page");
+    assert_eq!(seqs(&first), [2]);
+    fs::rename(active(dir.path()), archive(dir.path(), 1)).expect("rename");
+    assert!(reader
+        .read_page(first.continuation, &filter, 1024, 9)
+        .is_err());
+    // A new walk finds the rows where they are now.
+    let fresh = reader.read_page(None, &filter, 1024, 9).expect("page");
+    assert_eq!(seqs(&fresh), [2, 1]);
+}
+
+#[test]
+fn one_page_opens_a_bounded_number_of_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(archive(dir.path(), 1), row(1)).expect("oldest");
+    for number in 2..=71 {
+        fs::create_dir(archive(dir.path(), number)).expect("does not open");
+    }
+    fs::write(active(dir.path()), row(2)).expect("active");
+    let pages = walk(&reader(dir.path()), 4096, 10);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(seqs(&pages[0]), [2]);
+    // The active file is the 64th.
+    assert_eq!(pages[0].unreadable_files.len(), 63);
+    assert_eq!(pages[1].unreadable_files.len(), 7);
+    assert_eq!(seqs(&pages[1]), [1]);
+}
+
+#[test]
+fn stray_names_are_reported_at_boot_and_not_at_every_page() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stray = format!("{}.gz", archive_name(1));
+    fs::write(dir.path().join(stray), b"packed").expect("stray file");
+    let ring = Arc::new(LogRing::new(64));
+    let warnings = || {
+        let filter = LogFilter {
+            substring: Some("ignoring a non-rotation file".to_owned()),
+            ..LogFilter::default()
+        };
+        ring.read(&filter, None, 64).records.len()
+    };
+    let subscriber = tracing_subscriber::registry().with(LogRingLayer::new(Arc::clone(&ring)));
+    tracing::subscriber::with_default(subscriber, || {
+        let (appender, _) =
+            FjallAuditAppender::open_recovered_strict(dir.path(), &KEY, None).expect("recovery");
+        let at_boot = warnings();
+        assert!(at_boot > 0, "the capture must work");
+        let reader = AuditReader::new(&appender);
+        for _ in 0..3 {
+            reader
+                .read_page(None, &AuditFilter::default(), 1, 1)
+                .expect("page");
+        }
+        assert_eq!(warnings(), at_boot);
+    });
 }
 
 #[test]

@@ -7,14 +7,16 @@ mod metrics;
 mod regular_file;
 
 pub use audit_reader::{AuditContinuation, AuditFilter, AuditPage, AuditReader, AuditRecord};
-pub use file_reader::{FileChange, FileContinuation, FileLogPage, FileLogRecord, LogFileReader};
+pub use file_reader::{
+    FileChange, FileContinuation, FileLogPage, FileLogRecord, LogFileReader, LogFileSource,
+};
 pub use log_ring::{
-    global_log_ring, LogFilter, LogLevel, LogRecord, LogRing, LogRingLayer, LogRingPage,
+    global_log_ring, LogCursor, LogFilter, LogLevel, LogRecord, LogRing, LogRingLayer, LogRingPage,
 };
 pub use metrics::{
     install_metrics_recorder, installed_metrics_handle, read_metrics, read_metrics_from_exposition,
-    read_metrics_from_handle, MetricBucket, MetricKind, MetricQuantile, MetricReadError,
-    MetricSample, MetricValue,
+    read_metrics_from_handle, MetricBucket, MetricKind, MetricPage, MetricQuantile,
+    MetricReadError, MetricSample, MetricValue,
 };
 
 #[cfg(test)]

@@ -20,9 +20,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::byte_budget::ByteBudget;
 use crate::observability::{
-    metrics_handler, spawn_with_byte_budget, spawn_with_prom_handle_for_tests, start_metrics,
-    ActivityMetricsSnapshot, AppState, CancelOnDrop, LoadMetricsSnapshot, ObservabilityHandle,
-    ObservabilityShutdownOutcome, ObservabilityState, OBS_TASK_JOIN_TIMEOUT,
+    metrics_handler, spawn_metrics_only, spawn_with_byte_budget, spawn_with_prom_handle_for_tests,
+    start_metrics, ActivityMetricsSnapshot, AppState, CancelOnDrop, LoadMetricsSnapshot,
+    ObservabilityError, ObservabilityHandle, ObservabilityShutdownOutcome, ObservabilityState,
+    OBS_TASK_JOIN_TIMEOUT,
 };
 use crate::ops::{
     install_metrics_recorder, read_metrics, read_metrics_from_exposition, MetricKind, MetricSample,
@@ -377,8 +378,12 @@ async fn http_route_and_typed_read_give_the_same_families_and_samples() {
         let exposition = state.metrics_exposition().await.expect("exposition");
         assert_eq!(series(http), series(&exposition));
 
-        let from_http = read_metrics_from_exposition(http, "", usize::MAX).expect("HTTP samples");
+        let from_http = read_metrics_from_exposition(http, "", usize::MAX)
+            .expect("HTTP samples")
+            .samples;
         let typed = read_metrics(&state, "", usize::MAX).await.expect("typed");
+        assert!(!typed.truncated);
+        let typed = typed.samples;
         assert_eq!(
             typed.iter().map(shape).collect::<Vec<_>>(),
             from_http.iter().map(shape).collect::<Vec<_>>()
@@ -411,6 +416,47 @@ async fn http_route_and_typed_read_give_the_same_families_and_samples() {
             .any(|sample| sample.name == "ops_http_duration" && sample.kind == duration));
         assert!(owner.shutdown().await);
     }
+}
+
+// Pins that one state has one collection: with and without the HTTP endpoint
+// are alternatives, in both orders, and a stopped one makes room.
+//
+// Mutants killed: "a second start replaces the first" (no error, or the first
+// collection stops answering); "a cancelled collection blocks its successor".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_and_metrics_only_exclude_each_other_over_one_state() {
+    let state = ObservabilityState::new();
+    let http = || {
+        spawn_with_byte_budget(
+            "127.0.0.1:0".parse().expect("addr"),
+            state.clone(),
+            true,
+            None,
+            None,
+            false,
+        )
+    };
+
+    let only = spawn_metrics_only(state.clone(), None, None).expect("metrics only");
+    assert!(matches!(
+        http().await,
+        Err(ObservabilityError::MetricsRunning)
+    ));
+    let page = read_metrics(&state, "shamir_active_", 9).await;
+    assert_eq!(page.expect("the first one still answers").total, 4);
+    assert!(only.shutdown().await);
+
+    let handle = http().await.expect("HTTP after the first one stopped");
+    assert!(matches!(
+        spawn_metrics_only(state.clone(), None, None),
+        Err(ObservabilityError::MetricsRunning)
+    ));
+    let page = read_metrics(&state, "shamir_active_", 9).await;
+    assert_eq!(page.expect("HTTP still answers").total, 4);
+    handle.shutdown().await;
+
+    let again = spawn_metrics_only(state.clone(), None, None).expect("after HTTP");
+    assert!(again.shutdown().await);
 }
 
 // Pins the already-cancelled handler path: with a recorder and database

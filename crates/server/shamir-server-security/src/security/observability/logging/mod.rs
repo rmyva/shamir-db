@@ -44,7 +44,7 @@ use tracing::level_filters::LevelFilter;
 use tracing_appender::non_blocking::{ErrorCounter, NonBlocking};
 use tracing_subscriber::layer::Filter;
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::{fmt, registry, Layer};
+use tracing_subscriber::{fmt, registry, Layer, Registry};
 
 use crate::config::LoggingConfig;
 use crate::ops::{global_log_ring, LogRingLayer};
@@ -488,6 +488,15 @@ pub fn reload(cfg: &LoggingConfig) {
     reopen();
 }
 
+/// Installs the log output and the operator's ring behind ONE mask filter: it
+/// runs once for an event, and both get the same lines.
+fn install(output: impl Layer<Registry> + Send + Sync) {
+    let ring = LogRingLayer::new(global_log_ring());
+    registry()
+        .with(output.and_then(ring).with_filter(MaskFilter))
+        .init();
+}
+
 /// Initialise the global tracing subscriber with an explicit sink mode.
 ///
 /// [`SinkMode::StdoutOnly`] takes exactly the `cfg.file == None` branch: the
@@ -495,8 +504,6 @@ pub fn reload(cfg: &LoggingConfig) {
 pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
     // Set the boot mask from config level.
     set_mask(mask_for(&cfg.level));
-
-    let mask_filter = MaskFilter;
 
     let configured_file = match sink {
         SinkMode::Config => cfg.file.as_deref(),
@@ -516,30 +523,21 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
                 let fmt_layer = fmt::layer()
                     .with_ansi(std::io::stdout().is_terminal())
                     .with_writer(w);
-                registry()
-                    .with(fmt_layer.with_filter(mask_filter))
-                    .with(LogRingLayer::new(global_log_ring()).with_filter(MaskFilter))
-                    .init();
+                install(fmt_layer);
                 return LogGuard::Stdout(g);
             }
         };
         let fmt_layer = fmt::layer()
             .with_ansi(false)
             .with_writer(move || sender.clone());
-        registry()
-            .with(fmt_layer.with_filter(mask_filter))
-            .with(LogRingLayer::new(global_log_ring()).with_filter(MaskFilter))
-            .init();
+        install(fmt_layer);
         LogGuard::File(guard)
     } else {
         let (writer, guard) = counted_stdout();
         let fmt_layer = fmt::layer()
             .with_ansi(std::io::stdout().is_terminal())
             .with_writer(writer);
-        registry()
-            .with(fmt_layer.with_filter(mask_filter))
-            .with(LogRingLayer::new(global_log_ring()).with_filter(MaskFilter))
-            .init();
+        install(fmt_layer);
         LogGuard::Stdout(guard)
     }
 }
