@@ -1,6 +1,8 @@
 //! Filters and the values in them, literals and expressions: a port of
 //! `lower-filter.ts`.
 
+use shamir_query_types::filter::MAX_FILTER_DEPTH;
+
 use crate::json::{clip, tagged, Json, Members, Place, Tagged};
 use crate::lower::engine::{object, text};
 use crate::lower::scope::{Operand, Scope};
@@ -46,7 +48,7 @@ impl<'j> Lowering<'_, 'j> {
         let scope = Scope {
             comparison: true,
             operand: Operand::Outside,
-            ..*scope
+            ..scope.deeper(MAX_FILTER_DEPTH, at)?
         };
         let members = object(json, at)?;
         self.tagged_variant(self.enumeration("Filter")?, "op", members, at, &scope)
@@ -61,7 +63,7 @@ impl<'j> Lowering<'_, 'j> {
         // A value never names an output column.
         let scope = &Scope {
             outputs: false,
-            ..*scope
+            ..scope.deeper(MAX_FILTER_DEPTH, at)?
         };
         let integer = |value: i64| Wire::variant(id::INT, Wire::I64(value));
         let string = |text: &'j str| Wire::variant(id::STRING, Wire::Str(text));
@@ -89,7 +91,8 @@ impl<'j> Lowering<'_, 'j> {
                     Wire::variant(id::FLOAT, Wire::F64(value))
                 }
                 // There is no unsigned literal: a filter compares the decimal
-                // text by value; anywhere else the text could be stored.
+                // text, with a stored integer above `i64` by value; anywhere
+                // else the text could be stored.
                 Some(Tagged::Uint(_) | Tagged::Big(_)) => match self.integer_text(json) {
                     Some(text) if scope.comparison => string(text),
                     _ => {
@@ -129,9 +132,10 @@ impl<'j> Lowering<'_, 'j> {
         let beside =
             |(name, _): &(&str, &Json)| *name != key && !(key == "$query" && *name == "path");
         if let Some((name, _)) = members.iter().find(beside) {
-            return Err(at
-                .key(name)?
-                .refuse(format!("{key:?} takes no such member")));
+            return Err(at.key(name)?.refuse(format!(
+                "{key:?} takes no such member; stored data with this key is written \
+                 {{\"$map\": ...}}"
+            )));
         }
         let here = &at.key(key)?;
         Ok(match key {

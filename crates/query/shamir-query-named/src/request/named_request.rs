@@ -1,6 +1,11 @@
 //! The parsed request and its two walks.
 
+use std::fmt;
 use std::sync::Arc;
+
+use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::wire::preflight::numeric_caps::NumericPreflightError;
+use shamir_query_types::wire::preflight::{decode_db_request, RequestDecodeError};
 
 use super::repos::{reads_only, scope_repos};
 use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
@@ -8,11 +13,14 @@ use crate::json::{self, Json};
 use crate::lower::{reply_root, Lowering};
 use crate::reply::{ReplyPlan, RootPlan};
 use crate::tables::tables;
-use crate::NamedError;
+use crate::{NamedError, NamedErrorKind};
 
-/// A named request that passed the tables: its form is right, its field names
-/// have no ids yet.
-#[derive(Debug, Clone)]
+/// Repositories one request may declare: the decoder refuses more.
+const MAX_REPOS: usize = BatchLimits::CEILING.max_queries;
+
+/// A named request the decoder of the server takes: its form is right, its
+/// field names have no ids yet.
+#[derive(Clone)]
 pub struct NamedRequest {
     root: Json,
     scope_repos: Vec<String>,
@@ -21,7 +29,18 @@ pub struct NamedRequest {
     reply: Arc<RootPlan>,
 }
 
-/// Parse the named JSON of one `DbRequest`.
+/// The values may be passwords and signatures, so none is shown.
+impl fmt::Debug for NamedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NamedRequest")
+            .field("op", &self.op())
+            .field("db", &self.db())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parse the named JSON of one `DbRequest`. A request the decoder of the server
+/// refuses is refused here, before it asks for a name.
 pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
     let root = json::parse(bytes)?;
     let mut request = NamedRequest {
@@ -31,9 +50,12 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
         wanted: Wanted::default(),
         reply: Arc::default(),
     };
-    // The same walk as `encode`, so neither sees a form the other does not.
+    check_repos(&request.scope_repos)?;
+    // The same walk as `encode`, so neither sees a form the other does not. Its
+    // ids are made up, all else is what will be sent.
     let collector = Collector::default();
-    request.lower(&collector)?;
+    let trial = encode(&request.lower(&collector)?)?;
+    decode_db_request(&trial).map_err(|error| undecodable(&error))?;
     let mut named = collector.into_repos();
     request.reply = Arc::new(reply_root(&request.root, tables()?)?);
     for repo in &request.scope_repos {
@@ -44,6 +66,7 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
         request.scope_repos.push(repo.clone());
         request.wanted.repos.insert(repo, names);
     }
+    check_repos(&request.scope_repos)?;
     Ok(request)
 }
 
@@ -84,4 +107,36 @@ impl NamedRequest {
     fn lower(&self, names: &dyn Resolver) -> Result<Wire<'_>, NamedError> {
         Lowering::new(tables()?, names, &self.scope_repos).request(&self.root, self.reads_only)
     }
+}
+
+fn check_repos(repos: &[String]) -> Result<(), NamedError> {
+    if repos.len() <= MAX_REPOS {
+        return Ok(());
+    }
+    Err(NamedError::new(
+        NamedErrorKind::Limit,
+        "$",
+        format!("a request addresses at most {MAX_REPOS} repositories"),
+    ))
+}
+
+/// What the walk has no rule for. The decoder names members by their numbers,
+/// so the place is that of the whole request; its text repeats no value.
+fn undecodable(error: &RequestDecodeError) -> NamedError {
+    let limit = error.nesting_limit().is_some()
+        || matches!(
+            error,
+            RequestDecodeError::TooManyValues
+                | RequestDecodeError::NumericCaps(NumericPreflightError::AliasCapExceeded(_))
+        );
+    let kind = if limit {
+        NamedErrorKind::Limit
+    } else {
+        NamedErrorKind::Shape
+    };
+    NamedError::new(
+        kind,
+        "$",
+        format!("the server refuses this request: {error}"),
+    )
 }

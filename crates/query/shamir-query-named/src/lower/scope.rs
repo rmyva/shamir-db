@@ -3,7 +3,9 @@
 
 use super::batch::{Body, Params};
 use super::read::ReadShape;
+use crate::json::Place;
 use crate::request::{NameUse, MAIN};
+use crate::{NamedError, NamedErrorKind};
 
 /// The context of one place.
 #[derive(Debug, Clone, Copy)]
@@ -20,8 +22,11 @@ pub(super) struct Scope<'s> {
     pub(super) body: Option<&'s Body<'s>>,
     /// The bindings `$param` may name.
     pub(super) params: Option<&'s Params<'s>>,
-    /// In a nested body: it inherits the scope table of the request.
-    pub(super) nested: bool,
+    /// How many operations stand around this body; a nested one inherits the
+    /// scope table of the request.
+    pub(super) bodies: usize,
+    /// How many filters, values or expressions stand around this place.
+    pub(super) nesting: usize,
     pub(super) read: Option<&'s ReadShape<'s>>,
     /// Where a one-part field name may be the label of an output column.
     pub(super) outputs: bool,
@@ -48,7 +53,8 @@ impl<'s> Scope<'s> {
             operand: Operand::Outside,
             body: None,
             params: None,
-            nested: false,
+            bodies: 0,
+            nesting: 0,
             read: None,
             outputs: false,
             slot: 0,
@@ -61,6 +67,21 @@ impl<'s> Scope<'s> {
             repo: repo.unwrap_or(self.repo),
             ..self
         }
+    }
+
+    /// The scope inside the filter, value or expression in this place. The
+    /// server refuses more than `limit` of them in each other.
+    pub(super) fn deeper(self, limit: usize, at: &Place<'_>) -> Result<Self, NamedError> {
+        if self.nesting >= limit {
+            return Err(at.fail(
+                NamedErrorKind::Limit,
+                format!("nested deeper than {limit} levels"),
+            ));
+        }
+        Ok(Self {
+            nesting: self.nesting + 1,
+            ..self
+        })
     }
 
     /// The scope of a part of an operand; outside of one nothing changes.

@@ -8,5 +8,5 @@ mod operation;
 mod plan;
 mod subscribe;
 
-pub(super) use body::{Body, Params};
+pub(super) use body::{base_name, Body, Params};
 pub(crate) use plan::reply_root;

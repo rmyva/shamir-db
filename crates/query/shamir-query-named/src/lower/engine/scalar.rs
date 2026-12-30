@@ -1,7 +1,10 @@
 //! Values of a type that is written as one MessagePack value. The type comes
 //! from the table; a tag is taken where it says the same more exactly.
 
-use crate::json::{tagged, Json, Place, Tagged};
+use serde_json::Value;
+use shamir_query_types::wire::record_id_string;
+
+use crate::json::{clip, tagged, Json, Place, Tagged};
 use crate::request::Wire;
 use crate::NamedError;
 
@@ -11,6 +14,15 @@ fn expected(what: &str, json: &Json, at: &Place<'_>) -> NamedError {
 
 pub(in crate::lower) fn text<'j>(json: &'j Json, at: &Place<'_>) -> Result<&'j str, NamedError> {
     json.as_str().ok_or_else(|| expected("a string", json, at))
+}
+
+/// A record id: the text the decoder takes for one.
+pub(super) fn record_id<'j>(json: &'j Json, at: &Place<'_>) -> Result<&'j str, NamedError> {
+    let id = text(json, at)?;
+    match record_id_string::deserialize(&Value::String(id.to_owned())) {
+        Ok(_) => Ok(id),
+        Err(error) => Err(at.refuse(format!("{:?} is not a record id: {error}", clip(id)))),
+    }
 }
 
 pub(super) fn boolean(json: &Json, at: &Place<'_>) -> Result<bool, NamedError> {

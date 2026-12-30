@@ -114,6 +114,9 @@ impl<'j> Lowering<'_, 'j> {
             (ty, None) => match &field.default {
                 Some(Fallback::Value(value)) => value.clone(),
                 Some(Fallback::Struct(name)) => self.plain(name, Members::EMPTY, here, scope)?,
+                None if field.required => {
+                    return Err(here.refuse("the member is missing; write null if it is meant"));
+                }
                 None if matches!(ty, Ty::Option(_)) => Wire::Nil,
                 None => return Err(here.refuse("the member is missing")),
             },
@@ -137,7 +140,7 @@ impl<'j> Lowering<'_, 'j> {
         at: &Place<'_>,
         scope: &Scope<'_>,
     ) -> Result<Wire<'j>, NamedError> {
-        if scope.nested {
+        if scope.bodies > 0 {
             return Ok(Wire::Array(Vec::new()));
         }
         let mut table = Vec::with_capacity(self.scope_repos.len());

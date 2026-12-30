@@ -4,7 +4,9 @@
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::{BufferConfigDto, BufferConfigPatch, PurgeScope, Retention};
 use shamir_query_types::write::DVal;
-use shamir_query_types::{DurabilityOverride, WalCommitTier, WriteOp};
+use shamir_query_types::{
+    DurabilityOverride, ReplicationServe, RetentionOverflow, WalCommitTier, WriteOp,
+};
 use shamir_types::types::record_id::RecordId;
 
 use super::case::{Case, Dictionary, MAIN_NAMES, SECOND_NAMES};
@@ -25,6 +27,14 @@ fn catalogue() -> Vec<Case> {
         wal_commit: Some(WalCommitTier::Synced),
         wal_retention_max_bytes: std::num::NonZeroU64::new(4096),
         ..DurabilityOverride::default()
+    };
+    let every_durability = DurabilityOverride {
+        wal_commit: Some(WalCommitTier::Buffered),
+        wal_retention_max_bytes: std::num::NonZeroU64::new(1),
+        on_wal_retention_exceeded: Some(RetentionOverflow::DeclareGap),
+        replication_serve: Some(ReplicationServe::CompletedReseed),
+        changelog_retention_max_age_secs: std::num::NonZeroU64::new(60),
+        changelog_retention_max_bytes: std::num::NonZeroU64::new(u64::MAX),
     };
     let config = BufferConfigDto {
         max_bytes: 4096,
@@ -125,6 +135,24 @@ fn catalogue() -> Vec<Case> {
             ddl::alter_repo("main").durability(Some(durability)).build(),
         ),
         Case::operation(
+            "alter_repo with every durability setting",
+            r#"{
+                "alter_repo": "main",
+                "durability": {
+                    "wal_commit": "buffered",
+                    "wal_retention_max_bytes": 1,
+                    "on_wal_retention_exceeded": "declare_gap",
+                    "replication_serve": "completed_reseed",
+                    "changelog_retention_max_age_secs": 60,
+                    "changelog_retention_max_bytes": {"$u64": "18446744073709551615"}
+                }
+            }"#,
+            NONE,
+            ddl::alter_repo("main")
+                .durability(Some(every_durability))
+                .build(),
+        ),
+        Case::operation(
             "describe_repo",
             r#"{
                 "describe_repo": "main"
@@ -173,6 +201,16 @@ fn catalogue() -> Vec<Case> {
             r#"{
                 "describe_table": "users",
                 "repo": "main"
+            }"#,
+            MAIN,
+            ddl::describe_table("users").build(),
+        ),
+        // The reply carries field ids: `main` is declared although only the
+        // default names it.
+        Case::operation(
+            "describe_table without its repository",
+            r#"{
+                "describe_table": "users"
             }"#,
             MAIN,
             ddl::describe_table("users").build(),
@@ -282,6 +320,45 @@ fn indexes() -> Vec<Case> {
                 .unwrap(),
         ),
         Case::operation(
+            "create_index for texts",
+            r#"{
+                "create_index": "by_words",
+                "table": "notes",
+                "fields": [["body"]],
+                "index_type": "fts",
+                "fts_tokenizer": "unicode",
+                "fts_language": "english"
+            }"#,
+            MAIN,
+            ddl::create_index("by_words", "notes")
+                .field("body")
+                .index_type("fts")
+                .fts_tokenizer("unicode")
+                .fts_language("english")
+                .build(&MAIN_NAMES)
+                .unwrap(),
+        ),
+        Case::operation(
+            "create_index with included fields",
+            r#"{
+                "create_index": "by_age",
+                "table": "users",
+                "fields": [["age"]],
+                "sorted": true,
+                "include": [["email"], ["address", "city"]]
+            }"#,
+            MAIN,
+            ddl::create_index("by_age", "users")
+                .field("age")
+                .sorted()
+                .include([
+                    vec!["email".to_owned()],
+                    vec!["address".to_owned(), "city".to_owned()],
+                ])
+                .build(&MAIN_NAMES)
+                .unwrap(),
+        ),
+        Case::operation(
             "drop_index",
             r#"{
                 "drop_index": "by_city",
@@ -334,6 +411,16 @@ fn schemas() -> Vec<Case> {
         )
         .unique()
         .auto_now_add();
+    let mut other_constraints = ddl::field(["tags"])
+        .type_tag("list")
+        .len(3)
+        .min_len(1)
+        .array_of("string")
+        .scalar("text/is_slug")
+        .auto_now()
+        .build(&MAIN_NAMES)
+        .unwrap();
+    other_constraints.keyset_safe = true;
     vec![
         Case::operation(
             "create_table with a schema",
@@ -379,6 +466,28 @@ fn schemas() -> Vec<Case> {
             ddl::set_table_schema("users")
                 .rules([email().build(&MAIN_NAMES).unwrap()])
                 .expected_version(3)
+                .build(),
+        ),
+        Case::operation(
+            "set_table_schema with the other constraints",
+            r#"{
+                "set_table_schema": "users",
+                "schema": [
+                    {
+                        "path": ["tags"],
+                        "type": "list",
+                        "keyset_safe": true,
+                        "len": 3,
+                        "min_len": 1,
+                        "array_of": "string",
+                        "scalar": "text/is_slug",
+                        "auto_now": true
+                    }
+                ]
+            }"#,
+            MAIN,
+            ddl::set_table_schema("users")
+                .rules([other_constraints])
                 .build(),
         ),
         Case::operation(
@@ -438,6 +547,14 @@ fn schemas() -> Vec<Case> {
             MAIN,
             ddl::get_table_schema("users").build(),
         ),
+        Case::operation(
+            "get_table_schema without its repository",
+            r#"{
+                "get_table_schema": "users"
+            }"#,
+            MAIN,
+            ddl::get_table_schema("users").build(),
+        ),
     ]
 }
 
@@ -460,6 +577,28 @@ fn code() -> Vec<Case> {
                 .replace()
                 .secret_grants(["key"])
                 .net_grants(["example.com"])
+                .hmac("aa")
+                .build()
+                .unwrap(),
+        ),
+        Case::operation(
+            "create_function from a module",
+            r#"{
+                "create_function": "text/slug",
+                "wasm": "AQ==",
+                "visibility": "public",
+                "security": "definer",
+                "lang": "wasm",
+                "optimize": "never",
+                "hmac": "aa"
+            }"#,
+            NONE,
+            ddl::create_function("text/slug")
+                .wasm("AQ==")
+                .visibility("public")
+                .security("definer")
+                .lang("wasm")
+                .optimize("never")
                 .hmac("aa")
                 .build()
                 .unwrap(),
@@ -518,6 +657,21 @@ fn code() -> Vec<Case> {
                 .unwrap(),
         ),
         Case::operation(
+            "check_function of a module",
+            r#"{
+                "check_function": {
+                    "wasm": "AQ==",
+                    "optimize": "now"
+                }
+            }"#,
+            NONE,
+            ddl::check_function()
+                .wasm("AQ==")
+                .optimize("now")
+                .build()
+                .unwrap(),
+        ),
+        Case::operation(
             "alter_function",
             r#"{
                 "alter_function": "text/slug",
@@ -554,6 +708,22 @@ fn code() -> Vec<Case> {
             NONE,
             ddl::create_validator("check")
                 .source("shamir", "return true")
+                .build()
+                .unwrap(),
+        ),
+        Case::operation(
+            "create_validator from a module",
+            r#"{
+                "create_validator": "check",
+                "wasm": "AQ==",
+                "replace": true,
+                "hmac": "aa"
+            }"#,
+            NONE,
+            ddl::create_validator("check")
+                .wasm("AQ==")
+                .replace()
+                .hmac("aa")
                 .build()
                 .unwrap(),
         ),
@@ -696,6 +866,14 @@ fn history() -> Vec<Case> {
             }"#,
             MAIN,
             ddl::changes_since(7).limit(25).incarnations().build(),
+        ),
+        Case::operation(
+            "changes_since without its repository",
+            r#"{
+                "changes_since": 7
+            }"#,
+            MAIN,
+            ddl::changes_since(7).build(),
         ),
     ]
 }

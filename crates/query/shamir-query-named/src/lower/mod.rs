@@ -12,3 +12,5 @@ mod value;
 pub(crate) use batch::reply_root;
 pub(crate) use lowering::Lowering;
 pub(crate) use value::EXPRESSIONS;
+#[cfg(test)]
+pub(crate) use value::TARGET_READS;

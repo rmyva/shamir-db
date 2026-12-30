@@ -258,6 +258,8 @@ impl Parser<'_> {
                 .find(|(index, name)| names().take(*index).any(|earlier| earlier == *name))
                 .map(|(_, name)| name)
         } else {
+            // Not seeded (ruling RU8): bounded by the text and by the number of
+            // values, which are counted before a member is kept.
             let mut seen = TFxSet::default();
             names().find(|name| !seen.insert(*name))
         };

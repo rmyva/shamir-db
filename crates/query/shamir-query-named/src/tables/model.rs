@@ -25,11 +25,14 @@ pub(crate) struct Field {
     pub(crate) id: u64,
     pub(crate) name: &'static str,
     pub(crate) ty: Ty,
-    /// What is written when the member is left out; `None`: it is required,
-    /// unless its type is an option.
+    /// What is written when the member is left out; `None`: it has to be
+    /// written, unless its type is an option.
     pub(crate) default: Option<Fallback>,
     /// The value that is never written.
     pub(crate) skip: Option<Wire<'static>>,
+    /// An option that has to be written, `null` included: leaving it out would
+    /// do more than the author may have meant.
+    pub(crate) required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -29,7 +29,7 @@ pub(in crate::lower) struct ReadShape<'j> {
 
 impl<'j> ReadShape<'j> {
     /// The columns of `query`. Two columns of one label are refused: the reply
-    /// could not name them.
+    /// could not name them. So is `*` beside a column, as in the decoder.
     pub(super) fn of(query: Members<'j>, at: &Place<'_>) -> Result<Self, NamedError> {
         let mut shape = Self::default();
         let items = query
@@ -50,7 +50,17 @@ impl<'j> ReadShape<'j> {
 
     fn add_items(&mut self, items: &'j [Json], at: &Place<'_>) -> Result<(), NamedError> {
         let kind_of = |item: &'j Json| item.get("type").and_then(Json::as_str);
-        self.all = items.iter().any(|item| kind_of(item) == Some("all"));
+        let refuse = |index: usize, message: String| -> Result<(), NamedError> {
+            let select = at.key("select")?;
+            let items = select.key("items")?;
+            Err(items.index(index)?.refuse(message))
+        };
+        let star = items.iter().position(|item| kind_of(item) == Some("all"));
+        self.all = star.is_some();
+        if let (Some(index), true) = (star, items.len() > 1) {
+            let message = "\"all\" is the whole record and stands alone, without other columns";
+            return refuse(index, message.to_owned());
+        }
         for (index, item) in items.iter().enumerate() {
             let kind = kind_of(item);
             let source = item.get("path").filter(|_| kind == Some("field"));
@@ -64,12 +74,13 @@ impl<'j> ReadShape<'j> {
                 None => default_label(kind, item),
             };
             if self.visible.contains_key(&label) {
-                let select = at.key("select")?;
-                let items = select.key("items")?;
-                return Err(items.index(index)?.refuse(format!(
-                    "two columns have the label {:?}: give one an alias",
-                    clip(&label)
-                )));
+                return refuse(
+                    index,
+                    format!(
+                        "two columns have the label {:?}: give one an alias",
+                        clip(&label)
+                    ),
+                );
             }
             self.outputs.push((index as u64, label.clone()));
             self.visible.insert(label.clone(), index as u64);

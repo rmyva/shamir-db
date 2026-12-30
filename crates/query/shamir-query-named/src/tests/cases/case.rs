@@ -17,7 +17,7 @@ use crate::{parse, NamedRequest, Names, RepoNames, Wanted};
 pub(in crate::tests) const SECOND: &str = "second";
 
 /// Field names of `main` and their ids, of every width a storage key has.
-const FIELDS: [(&str, u64); 14] = [
+const FIELDS: [(&str, u64); 20] = [
     ("id", 1),
     ("name", 2),
     ("age", 3),
@@ -30,6 +30,12 @@ const FIELDS: [(&str, u64); 14] = [
     ("$i64", 10),
     ("_version", 11),
     ("_ts", 12),
+    ("records", 13),
+    ("count", 14),
+    ("_id", 15),
+    ("$query", 16),
+    ("path", 17),
+    ("note", 18),
     ("city", 300),
     ("zip", 70_000),
 ];

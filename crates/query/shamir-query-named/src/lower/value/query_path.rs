@@ -1,18 +1,16 @@
 //! `$query`: the path into the result of another operation, typed by what that
 //! operation gives; a port of `query-path.ts`.
 
-use std::rc::Rc;
+use shamir_query_types::wire::preflight::raw_cursor::MAX_REQUEST_VALUES;
 
-use shamir_collections::TMap;
-use shamir_query_types::batch::BatchLimits;
-
+use super::target::Level;
 use crate::json::{clip, Json, Members, Place};
+use crate::lower::batch::base_name;
 use crate::lower::engine::text;
-use crate::lower::read::ReadShape;
 use crate::lower::scope::Scope;
 use crate::lower::Lowering;
-use crate::request::{repository_of, Key, Wire, MAIN};
-use crate::NamedError;
+use crate::request::{Key, Wire};
+use crate::{NamedError, NamedErrorKind};
 
 /// Variants of `NavStep` (`read/core/query_ref.rs`).
 mod step {
@@ -23,18 +21,6 @@ mod step {
     pub(super) const COLUMN: u64 = 4;
     pub(super) const IDENTITY: u64 = 5;
     pub(super) const NESTED: u64 = 6;
-}
-
-/// What the path has reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Level {
-    /// The results of a nested body, by alias.
-    Results,
-    /// One such set of results per turn of a loop.
-    Turns,
-    Records,
-    Row,
-    Value,
 }
 
 /// A part of a path text.
@@ -78,107 +64,76 @@ impl<'j> Lowering<'_, 'j> {
         at: &Place<'_>,
         scope: &Scope<'_>,
     ) -> Result<Vec<Wire<'j>>, NamedError> {
-        let mut entry = entry;
-        let mut level = level_of(entry);
+        let mut target = self.target(entry, &Place::ROOT)?;
+        let mut level = target.level;
         let mut steps = Vec::new();
         let mut rest = path;
         while !rest.is_empty() {
             let (token, after) = next_token(rest)
                 .ok_or_else(|| at.refuse(format!("the path is malformed at {:?}", clip(rest))))?;
             rest = after;
-            let name = match token {
-                Token::Name(name) => name,
-                Token::All | Token::Index(_) => {
-                    steps.push(match token {
-                        Token::Index(index) => Wire::variant(step::INDEX, Wire::U64(index)),
-                        _ => Wire::U64(step::ALL),
-                    });
+            let step = match (token, level) {
+                (Token::All | Token::Index(_), _) => {
                     level = match level {
                         Level::Turns => Level::Results,
                         Level::Records => Level::Row,
                         other => other,
                     };
-                    continue;
+                    match token {
+                        Token::Index(index) => Wire::variant(step::INDEX, Wire::U64(index)),
+                        _ => Wire::U64(step::ALL),
+                    }
                 }
-            };
-            let column = match level {
-                Level::Row => self.columns(entry).get(name).copied(),
-                _ => None,
-            };
-            match (level, name) {
-                (Level::Results | Level::Turns, _) => {
-                    let (slot, nested) = nested_entry(entry, name).ok_or_else(|| {
+                (Token::Name(name), Level::Results | Level::Turns) => {
+                    let nested = target.nested.get(base_name(name)).cloned();
+                    let (slot, nested) = nested.ok_or_else(|| {
                         at.refuse(format!("there is no nested operation {:?}", clip(name)))
                     })?;
-                    steps.push(Wire::variant(step::NESTED, Wire::U64(slot)));
-                    entry = nested;
-                    level = level_of(entry);
+                    target = nested;
+                    level = target.level;
+                    Wire::variant(step::NESTED, Wire::U64(slot))
                 }
-                (Level::Records, "records") => {}
-                (Level::Records, "count") => {
-                    steps.push(Wire::U64(step::COUNT));
-                    level = Level::Value;
-                }
-                _ => {
-                    steps.push(match (column, level, name) {
-                        (Some(slot), ..) => Wire::variant(step::COLUMN, Wire::U64(slot)),
+                (Token::Name("records"), Level::Records) => continue,
+                (Token::Name(name), Level::Records | Level::Row | Level::Value) => {
+                    let column = target.columns.get(name).filter(|_| level == Level::Row);
+                    let step = match (column, level, name) {
+                        (Some(slot), ..) => Wire::variant(step::COLUMN, Wire::U64(*slot)),
+                        (None, Level::Records, "count") => Wire::U64(step::COUNT),
                         (None, Level::Row, "_id") => Wire::U64(step::IDENTITY),
                         _ => {
-                            let repo = entry.members().and_then(repository_of).unwrap_or(MAIN);
-                            let id = self.field_id(repo, name, at, scope)?;
+                            let id = self.field_id(&target.repo, name, at, scope)?;
                             Wire::variant(step::FIELD, Wire::U64(id))
                         }
-                    });
+                    };
                     level = Level::Value;
+                    step
                 }
-            }
+            };
+            self.count_step(&step, at)?;
+            steps.push(step);
         }
         Ok(steps)
     }
 
-    /// The output columns of a read, worked out once per entry.
-    fn columns(&self, entry: &Json) -> Rc<TMap<String, u64>> {
-        let address = std::ptr::from_ref(entry) as usize;
-        if let Some(known) = self.columns.borrow().get(&address) {
-            return Rc::clone(known);
+    /// Count a step as the values it is on the wire. Neither the server nor the
+    /// TypeScript client limits one path; what they limit is the request, and
+    /// many paths hold as much as a long one.
+    fn count_step(&self, step: &Wire<'_>, at: &Place<'_>) -> Result<(), NamedError> {
+        // `{variant: number}` is a map, its key and its value.
+        let values = if matches!(step, Wire::Map(_)) { 3 } else { 1 };
+        let total = self.step_values.get() + values;
+        if total > MAX_REQUEST_VALUES {
+            return Err(at.fail(
+                NamedErrorKind::Limit,
+                format!(
+                    "a request holds at most {MAX_REQUEST_VALUES} values, the steps of its \
+                     paths included"
+                ),
+            ));
         }
-        let columns = Rc::new(ReadShape::columns_of(entry));
-        self.columns
-            .borrow_mut()
-            .insert(address, Rc::clone(&columns));
-        columns
+        self.step_values.set(total);
+        Ok(())
     }
-}
-
-/// What an operation gives (`targetOf`).
-fn level_of(entry: &Json) -> Level {
-    if body_of(entry).is_some() {
-        if entry.get("batch").is_some() {
-            Level::Results
-        } else {
-            Level::Turns
-        }
-    } else if entry.get("call").is_some() {
-        Level::Value
-    } else {
-        Level::Records
-    }
-}
-
-fn body_of(entry: &Json) -> Option<Members<'_>> {
-    let body = entry.get("batch").or_else(|| entry.get("for_each"))?;
-    body.get("queries")?.members()
-}
-
-/// The slot and the entry of an alias of a nested body.
-fn nested_entry<'e>(entry: &'e Json, name: &str) -> Option<(u64, &'e Json)> {
-    let base = |name: &'e str| name.strip_prefix('@').unwrap_or(name);
-    let wanted = name.strip_prefix('@').unwrap_or(name);
-    body_of(entry)?
-        .iter()
-        .take(BatchLimits::CEILING.max_queries)
-        .zip(0..)
-        .find_map(|((alias, entry), slot)| (base(alias) == wanted).then_some((slot, entry)))
 }
 
 /// `[]`, `[7]`, `name` or `.name`, and what follows it.

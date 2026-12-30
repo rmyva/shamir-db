@@ -16,8 +16,8 @@ use shamir_query_types::wire::DbRequest;
 use shamir_query_types::write::UpdateReturnMode;
 
 use crate::tables::{
-    parse_member, parse_text, tables, Change, EnumForm, Fallback, Field, Tables, Ty, TypeDef,
-    OVERRIDES, WIRE_TEXT,
+    parse_member, parse_text, tables, Change, EnumForm, Fallback, Field, Shape, Tables, Ty,
+    TypeDef, OVERRIDES, WIRE_TEXT,
 };
 use crate::tests::cases::{
     admin, batches, ddl, filters, migrations, reads, request_of, roots, streams, writes, Case,
@@ -302,6 +302,97 @@ fn the_tables_read_and_name_only_known_types() {
         unknown.extend(names.iter().map(|name| format!("{owner}: {name}")));
     }
     assert!(unknown.is_empty(), "{unknown:?}");
+}
+
+/// The members of every struct and of every variant that has some.
+fn all_members(tables: &Tables) -> Vec<(String, &[Field])> {
+    let mut out = Vec::new();
+    for (owner, def) in &tables.types {
+        match def {
+            TypeDef::Struct(fields) => out.push(((*owner).to_owned(), fields.as_slice())),
+            TypeDef::Enum(def) => {
+                let variants = def.variants.iter();
+                let structs = variants.filter(|variant| variant.shape == Shape::Struct);
+                out.extend(structs.map(|variant| {
+                    let name = format!("{owner}::{}", variant.name);
+                    (name, variant.fields.as_slice())
+                }));
+            }
+            TypeDef::Newtype(_) => {}
+        }
+    }
+    out
+}
+
+/// Options the codec has no default for and that may still be left out, with
+/// what that means. Both narrow the request, or change nothing.
+const MAY_BE_LEFT_OUT: [(&str, &str); 2] = [
+    ("for_user", "the user of the session"),
+    ("hmac", "not confirmed: the server refuses what needs it"),
+];
+
+/// A new option without a default needs a decision: does leaving it out do
+/// more than the author may have meant?
+#[test]
+fn an_option_without_a_default_is_ruled_on() {
+    let mut open = Vec::new();
+    let mut required = Vec::new();
+    for (owner, fields) in all_members(tables().unwrap()) {
+        for field in fields {
+            let name = format!("{owner}.{}", field.name);
+            if field.required {
+                required.push(name);
+            } else if matches!(field.ty, Ty::Option(_))
+                && field.default.is_none()
+                && !MAY_BE_LEFT_OUT
+                    .iter()
+                    .any(|(known, _)| *known == field.name)
+            {
+                open.push(name);
+            }
+        }
+    }
+    assert!(open.is_empty(), "{open:?}");
+    assert_eq!(
+        required,
+        ["DbRequest::kick_sessions.session", "ChgrpOp.group"]
+    );
+}
+
+/// Members that are no part of the form: the walk writes them, or their value
+/// has a form of its own (`$query`, an inserted row).
+const NOT_IN_THE_FORM: [&str; 4] = ["bytes", "output_slots", "scopes", "steps"];
+
+/// Every member is set by a case, as far as its name tells: two types may share
+/// one, and a field of a record may have it too.
+#[test]
+fn every_member_name_has_a_case() {
+    let mut named = TFxSet::default();
+    for case in all() {
+        collect_names(&serde_json::from_str(&case.named).unwrap(), &mut named);
+    }
+    let mut missing = Vec::new();
+    for (owner, fields) in all_members(tables().unwrap()) {
+        for field in fields {
+            if !named.contains(field.name) && !NOT_IN_THE_FORM.contains(&field.name) {
+                missing.push(format!("{owner}.{}", field.name));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+fn collect_names(value: &Value, out: &mut TFxSet<String>) {
+    match value {
+        Value::Object(members) => {
+            for (name, value) in members {
+                out.insert(name.clone());
+                collect_names(value, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_names(item, out)),
+        _ => {}
+    }
 }
 
 /// Every positive case.
