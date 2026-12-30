@@ -3,10 +3,27 @@ use shamir_collections::TFxMap;
 use crate::table_manager::TableManager;
 
 impl TableManager {
-    /// Deferred writes record their SSI footprint before settlement. They do
-    /// not eagerly advance publication; VersionGuard completion advances only
-    /// the contiguous floor, after any lower unfinished write settles.
-    pub(crate) fn record_nontx_ssi_footprint_deferred(
+    /// Record what a direct write W (one row or a whole batch) changed, for the
+    /// predicate check of Serializable transactions. Called while the rows are
+    /// durable and BEFORE the first version of W settles.
+    ///
+    /// Between this call and the last settlement no cycle passes. Let T be a
+    /// Serializable transaction that missed W or a part of it. It holds the
+    /// commit lock from validation to publication and checks every record above
+    /// its snapshot, settled or not, however much of a batch has settled:
+    /// * T validates after this call: it finds the record and aborts.
+    /// * T validates before it: no version of W has settled, no snapshot
+    ///   contains W, T goes before W. A Serializable transaction that sees W
+    ///   later but misses T opens after that validation, so it validates after
+    ///   T has published, finds the footprint or the rows of T and aborts:
+    ///   W -> .. -> T cannot close.
+    ///
+    /// Not skipped when no Serializable snapshot is open: one can open below W
+    /// until W settles. [`Self::retire_nontx_ssi_footprint`] keeps the log from
+    /// growing by a record per write.
+    ///
+    /// Without a repository gate or an `MvccStore` (version `0`) a no-op.
+    pub(crate) fn record_nontx_ssi_footprint(
         &self,
         commit_version: u64,
         index_ops: &[shamir_tx::IndexWriteOp],
@@ -18,6 +35,8 @@ impl TableManager {
             return;
         }
 
+        // Only new postings can enter a predicate's range; `touched` alone
+        // answers a table scan.
         let mut footprint = shamir_tx::TableWriteFootprint {
             touched: true,
             inserted_index_keys: Vec::with_capacity(index_ops.len()),
@@ -33,5 +52,13 @@ impl TableManager {
             commit_version,
             per_table: TFxMap::from_iter([(self.table_token(), footprint)]),
         });
+    }
+
+    /// Drop the footprint of a settled direct write when no snapshot below it
+    /// is open or opening. Otherwise the history sweep drops it later.
+    pub(crate) fn retire_nontx_ssi_footprint(&self, commit_version: u64) {
+        if let Some(cf) = &self.changefeed {
+            cf.gate.retire_commit_writes(commit_version);
+        }
     }
 }

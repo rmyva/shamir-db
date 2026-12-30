@@ -10,10 +10,12 @@ use shamir_storage::types::RecordKey;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
-use crate::support::test_seams::write_barrier_hooks::fire_post_barrier_pre_write_test_hook;
+#[cfg(any(test, feature = "test-util"))]
+use crate::support::guards::owned_write::OwnedWrite;
 #[cfg(any(test, feature = "test-util"))]
 use crate::support::test_seams::write_barrier_hooks::{
-    fire_ssi_post_postings_pre_last_commit_test_hook, fire_ssi_pre_completion_test_hook,
+    fire_post_barrier_pre_write_test_hook, fire_ssi_post_postings_pre_last_commit_test_hook,
+    fire_ssi_pre_completion_test_hook,
 };
 use crate::table_manager::TableManager;
 #[cfg(any(test, feature = "test-util"))]
@@ -109,7 +111,14 @@ impl TableManager {
     // lower post-WAL orphan posting replay needs our writer drain/UWL barrier.
     // Acknowledge only at the end, after explicitly releasing both branches.
 
-    /// Insert returns after index metadata and SSI are complete.
+    /// Insert a row; returns once its version, index postings included, is
+    /// visible.
+    ///
+    /// cancel-safe: yes — a caller that goes away leaves either no write or a
+    /// whole one, see `insert_unacknowledged`. A crash of the process
+    /// is not covered: there is no WAL entry, and `repair()` completes the
+    /// postings of a row it left behind. The same holds for `set` and
+    /// `delete`.
     pub async fn insert(&self, value: &InnerValue) -> DbResult<RecordId> {
         let (id, _version) = self.insert_returning_version(value).await?;
         Ok(id)
@@ -127,10 +136,11 @@ impl TableManager {
     /// (transactional all-or-nothing on nebari / persy / redb;
     /// per-record on backends using the default loop impl).
     ///
-    /// Index maintenance can fail after the data write, and writer
-    /// cancellation can interrupt the subsequent index updates. Either
-    /// can leave rows visible without index entries; do not promote this
-    /// path to production until that gap is repaired.
+    /// A posting that fails after the data write leaves the rows visible
+    /// with partial postings and returns the error, as for one row; a
+    /// cancelled caller does not stop the batch. Unlike a transaction the
+    /// batch is not atomic: its versions settle one by one, so a snapshot
+    /// can show a prefix of its rows.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn insert_many(&self, values: &[InnerValue]) -> DbResult<Vec<RecordId>> {
         let (ids, _version) = self.insert_many_returning_version(values).await?;
@@ -142,10 +152,8 @@ impl TableManager {
     /// version alignment). Returns `0` when no `MvccStore` is attached
     /// or the batch is empty.
     ///
-    /// Index maintenance can fail after the data write, and writer
-    /// cancellation can interrupt the subsequent index updates. Either
-    /// can leave rows visible without index entries; do not promote this
-    /// path to production until that gap is repaired.
+    /// cancel-safe: yes, as `insert_unacknowledged`: validation leaves
+    /// nothing behind, everything from the data write on runs to its end.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) async fn insert_many_unacknowledged(
         &self,
@@ -162,26 +170,7 @@ impl TableManager {
         // batch's unique validation + posting writes when a unique index
         // exists, matching the single-row path's atomicity). Without an index2
         // create in flight and without a unique index, this stays lock-free.
-        //
-        // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
-        // See `writer_drain_barrier` for the memory-model rationale.
-        let mut drain_guard = Some(self.writer_drain.enter_writer());
-        let needs_barrier = self.needs_write_barrier();
-        let _guard = if needs_barrier {
-            drop(drain_guard.take());
-            let guard = self.unique_write_lock.lock().await;
-            if self
-                .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
-            {
-                return Err(DbError::RenameFrozen {
-                    table: self.name.clone(),
-                });
-            }
-            Some(guard)
-        } else {
-            None
-        };
+        let guards = self.direct_write_guards().await?;
 
         // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
         // write. No-op in every non-test build.
@@ -236,6 +225,20 @@ impl TableManager {
             }
         }
 
+        let table = self.clone();
+        let values = stored.into_owned();
+        OwnedWrite::new(async move {
+            let written = table.write_validated_rows(&values).await;
+            drop(guards);
+            written
+        })
+        .await
+    }
+
+    /// The part of the batch insert after its validation. Never call it
+    /// outside an [`OwnedWrite`]: it must run to its end.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn write_validated_rows(&self, values: &[InnerValue]) -> DbResult<(Vec<RecordId>, u64)> {
         // 2. Data-store write. When an MvccStore is attached, route the
         //    whole batch through `set_versioned_many_append_only` (III.4) so
         //    `version_cache` and history archival stay consistent with
@@ -250,7 +253,7 @@ impl TableManager {
         //    #2665: the MVCC route now returns the batch DEFERRED — the
         //    version guards stay armed (versions invisible) while the
         //    counter / index postings and the SSI footprint land below, and
-        //    only `token.complete(...)` publishes them. Ordering guarantee:
+        //    only `token.complete()` publishes them. Ordering guarantee:
         //    footprint visible no later than the versions, and no snapshot
         //    can open at the batch maximum before the postings exist.
         let (ids, batch_version, mut deferred): (Vec<RecordId>, u64, Option<DeferredBatchWrite>) =
@@ -293,28 +296,24 @@ impl TableManager {
                 // with the plan: record a coarse touched-only footprint and
                 // complete the durable batch (never settle without a
                 // footprint, #2665), then propagate the error.
-                if batch_version != 0 {
-                    self.record_nontx_ssi_footprint_deferred(batch_version, &[]);
-                }
+                self.record_nontx_ssi_footprint(batch_version, &[]);
                 if let Some(token) = deferred.take() {
-                    token.complete_owned().await;
+                    token.complete().await;
                 }
                 return Err(e);
             }
         };
 
-        // 3b. Record the SSI footprint BEFORE ANY version guard commits so
-        //     Phase 2-bis validation has the write record while the batch
-        //     settles. Snapshot registration reads the contiguous watermark,
-        //     which stays below the batch until completion; no snapshot can
-        //     open at the batch maximum or between its versions before the
-        //     postings have landed.
-        if batch_version != 0 {
-            self.record_nontx_ssi_footprint_deferred(batch_version, &sorted_ops);
-        }
+        // 3b. Record the SSI footprint BEFORE ANY version guard commits: one
+        //     record at the batch maximum, which every snapshot below or
+        //     inside the batch finds above itself. Snapshot registration
+        //     reads the contiguous watermark, which stays below the batch
+        //     until completion; no snapshot can open at the batch maximum or
+        //     between its versions before the postings have landed.
+        self.record_nontx_ssi_footprint(batch_version, &sorted_ops);
 
-        // #2665 test seam: parks strictly AFTER footprint + publication and
-        // BEFORE the counter/index awaits and version completion.
+        // #2665 test seam: parks strictly AFTER the footprint and BEFORE the
+        // counter/index awaits and version completion.
         fire_ssi_pre_completion_test_hook().await;
 
         // 4. counter + indexes (all in info_store).
@@ -354,12 +353,10 @@ impl TableManager {
             // then publish the batch maximum last.
             token.commit_prefix();
             fire_ssi_post_postings_pre_last_commit_test_hook().await;
-            token.complete_owned().await;
+            token.complete().await;
+            self.retire_nontx_ssi_footprint(batch_version);
         }
         post_result?;
-
-        drop(_guard);
-        drop(drain_guard);
         Ok((ids, batch_version))
     }
 

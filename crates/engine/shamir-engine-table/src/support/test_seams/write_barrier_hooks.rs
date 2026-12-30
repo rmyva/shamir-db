@@ -6,8 +6,9 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-/// Test-only posting failure injection is consumed by completion after this
-/// pause, proving coarse SSI recording and original-error propagation.
+/// Test-only pause of a direct write between its two halves: the row is
+/// durable under a deferred version, postings, footprint and publication are
+/// still to come. Can also make the next posting fail.
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 #[doc(hidden)]

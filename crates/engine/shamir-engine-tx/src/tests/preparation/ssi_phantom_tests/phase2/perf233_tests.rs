@@ -1,4 +1,12 @@
-//! PERF-233: active_serializable_count gates non-tx SSI footprint.
+//! PERF-233: what the SSI footprint of a direct write costs without a
+//! Serializable transaction.
+//!
+//! The write used to skip its footprint while `active_serializable_count` was
+//! zero. That was unsound: a Serializable transaction can open below the write
+//! after the count was read and before the write settles (#2822, see
+//! `direct_write_window_tests`). The footprint is now always recorded and
+//! dropped again when the write settles and no snapshot lies below it. Cost:
+//! one log entry inserted and removed per direct write, and no growth.
 
 use shamir_tx::IsolationLevel;
 use shamir_types::types::value::InnerValue;
@@ -7,21 +15,21 @@ use crate::table::TableConfig;
 
 use super::super::helpers::make_repo;
 
-/// PERF-233 — non-tx insert WITHOUT an active Serializable tx must NOT write
-/// to the commit_write_log (footprint is suppressed by the early-return guard).
+/// PERF-233 — direct inserts WITHOUT an open snapshot must not leave anything
+/// in the commit_write_log; with one they must.
 ///
 /// Sequence:
-///   1. No active Serializable snapshots → non-tx insert → log stays empty.
-///   2. Open Serializable snapshot → non-tx insert → log grows by 1.
-///   3. Drop Serializable guard → count back to 0 → non-tx insert → log stays.
+///   1. No snapshot → direct insert → log stays empty.
+///   2. Open Serializable snapshot → direct insert → log grows by 1.
+///   3. Drop the guard → direct insert → log does not grow.
 #[tokio::test]
-async fn perf233_nontx_footprint_skipped_without_serializable_snapshot() {
+async fn perf233_nontx_footprint_leaves_no_trace_without_serializable_snapshot() {
     let repo = make_repo();
     repo.add_table_for_test(TableConfig::new("t"));
     let tbl = repo.get_table("t").await.unwrap();
     let gate = repo.tx_gate().await.unwrap();
 
-    // --- Phase 1: no Serializable tx open.
+    // --- Phase 1: no snapshot open.
     assert_eq!(
         gate.active_serializable_count(),
         0,
@@ -33,10 +41,10 @@ async fn perf233_nontx_footprint_skipped_without_serializable_snapshot() {
     assert_eq!(
         gate.commit_log_len(),
         0,
-        "footprint must be suppressed when active_serializable_count == 0"
+        "the footprint must go with the settlement when no snapshot is below it"
     );
 
-    // --- Phase 2: open a Serializable snapshot → footprint must be written.
+    // --- Phase 2: open a Serializable snapshot → footprint must stay.
     let (_, ser_guard) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
     assert_eq!(
         gate.active_serializable_count(),
@@ -50,7 +58,7 @@ async fn perf233_nontx_footprint_skipped_without_serializable_snapshot() {
     assert_eq!(
         gate.commit_log_len(),
         log_before + 1,
-        "footprint must be written when active_serializable_count > 0"
+        "footprint must stay while a snapshot below the write is open"
     );
 
     // --- Phase 3: drop the Serializable guard → count returns to 0.
@@ -67,7 +75,7 @@ async fn perf233_nontx_footprint_skipped_without_serializable_snapshot() {
     assert_eq!(
         gate.commit_log_len(),
         log_after_drop,
-        "footprint must again be suppressed once active_serializable_count == 0"
+        "the log must not grow again once no snapshot is open"
     );
 }
 

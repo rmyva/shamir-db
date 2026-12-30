@@ -1,49 +1,63 @@
-use std::borrow::Cow;
+//! Direct (non-transactional) insert, set and delete of one row.
+//!
+//! With an `MvccStore` the order is: row durable under a deferred version,
+//! counter and index postings, SSI footprint, version published. Everything
+//! from the first durable await on belongs to an [`OwnedWrite`], so a caller
+//! that goes away does not stop it.
+
 use std::sync::Arc;
 
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::RecordKey;
-use shamir_tx::{DeferredBatchWrite, DeferredSingleWrite};
+use shamir_tx::{DeferredBatchWrite, DeferredSingleWrite, IndexWriteOp};
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
+use tokio::sync::OwnedMutexGuard;
 
+use crate::support::guards::owned_write::OwnedWrite;
 use crate::support::guards::writer_drain_barrier::WriterDrainGuard;
 use crate::support::test_seams::write_barrier_hooks::fire_post_barrier_pre_write_test_hook;
 use crate::table_manager::TableManager;
 
-enum DirectDeferredWrite {
+/// Holds DDL off until the write is complete: the drain guard on the fast
+/// path, the write lock under a barrier.
+pub(super) type DirectWriteGuards = (Option<WriterDrainGuard>, Option<OwnedMutexGuard<()>>);
+
+/// A durable row whose version is not published yet.
+enum DeferredRow {
+    /// A key that may have older versions.
     Single(DeferredSingleWrite),
-    AppendOnly(DeferredBatchWrite),
+    /// A fresh key: no older version to look up or to vacuum.
+    Fresh(DeferredBatchWrite),
 }
 
-impl DirectDeferredWrite {
-    async fn complete(self) -> DbResult<()> {
+impl DeferredRow {
+    fn version(&self) -> u64 {
+        match self {
+            Self::Single(write) => write.version(),
+            Self::Fresh(write) => write.max_version(),
+        }
+    }
+
+    async fn complete(self) {
         match self {
             Self::Single(write) => write.complete().await,
-            Self::AppendOnly(write) => {
-                write.complete_owned().await;
-                Ok(())
-            }
+            Self::Fresh(write) => write.complete().await,
         }
     }
 }
 
+/// The change of one row as counter and indexes see it.
 enum DirectPostings {
-    Insert(InnerValue),
-    Set {
-        old: Option<InnerValue>,
-        new: InnerValue,
-    },
-    Delete(InnerValue),
+    Created(InnerValue),
+    Updated { old: InnerValue, new: InnerValue },
+    Deleted(InnerValue),
 }
 
 impl TableManager {
-    async fn direct_write_guards(
-        &self,
-    ) -> DbResult<(
-        Option<WriterDrainGuard>,
-        Option<tokio::sync::OwnedMutexGuard<()>>,
-    )> {
+    pub(super) async fn direct_write_guards(&self) -> DbResult<DirectWriteGuards> {
+        // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
+        // See `writer_drain_barrier` for the memory-model rationale.
         let drain = self.writer_drain.enter_writer();
         if !self.needs_write_barrier() {
             return Ok((Some(drain), None));
@@ -73,140 +87,110 @@ impl TableManager {
         Ok(())
     }
 
+    /// The sorted postings of the change, for the SSI footprint. Without a plan
+    /// the footprint still marks the table as touched.
+    fn plan_direct_footprint(
+        &self,
+        id: &RecordId,
+        version: u64,
+        postings: &DirectPostings,
+    ) -> Vec<IndexWriteOp> {
+        let planned = match postings {
+            DirectPostings::Created(value) => {
+                self.sorted_indexes.plan_record_created(id, value, version)
+            }
+            DirectPostings::Updated { old, new } => self
+                .sorted_indexes
+                .plan_record_updated(id, old, new, version),
+            DirectPostings::Deleted(_) => return Vec::new(),
+        };
+        planned.unwrap_or_default()
+    }
+
     async fn apply_direct_postings(
         &self,
-        id: RecordId,
+        id: &RecordId,
         version: u64,
-        postings: DirectPostings,
-    ) -> DbResult<Vec<shamir_tx::IndexWriteOp>> {
+        postings: &DirectPostings,
+    ) -> DbResult<()> {
         match postings {
-            DirectPostings::Insert(value) => {
-                let ssi_ops = self
-                    .sorted_indexes
-                    .plan_record_created(&id, &value, version)
-                    .unwrap_or_default();
+            DirectPostings::Created(value) => {
                 self.counter.increment(1).await?;
-                self.index_manager.on_record_created(&id, &value).await?;
+                self.index_manager.on_record_created(id, value).await?;
                 #[cfg(any(test, feature = "test-util"))]
                 self.fail_direct_posting_if_armed()?;
                 self.index_manager
-                    .on_record_created_unique(&id, &value)
+                    .on_record_created_unique(id, value)
                     .await?;
                 self.sorted_indexes
-                    .on_record_created(&id, &value, version)
+                    .on_record_created(id, value, version)
                     .await?;
-                self.index2_on_insert(&id, &value).await?;
-                Ok(ssi_ops)
+                self.index2_on_insert(id, value).await
             }
-            DirectPostings::Set { old, new } => {
-                if let Some(old) = old {
-                    let ssi_ops = self
-                        .sorted_indexes
-                        .plan_record_updated(&id, &old, &new, version)
-                        .unwrap_or_default();
-                    self.index_manager
-                        .on_record_updated(&id, &old, &new)
-                        .await?;
-                    #[cfg(any(test, feature = "test-util"))]
-                    self.fail_direct_posting_if_armed()?;
-                    self.index_manager
-                        .on_record_updated_unique(&id, &old, &new)
-                        .await?;
-                    self.sorted_indexes
-                        .on_record_updated(&id, &old, &new, version)
-                        .await?;
-                    self.index2_on_update(&id, &old, &new).await?;
-                    Ok(ssi_ops)
-                } else {
-                    let ssi_ops = self
-                        .sorted_indexes
-                        .plan_record_created(&id, &new, version)
-                        .unwrap_or_default();
-                    self.counter.increment(1).await?;
-                    self.index_manager.on_record_created(&id, &new).await?;
-                    #[cfg(any(test, feature = "test-util"))]
-                    self.fail_direct_posting_if_armed()?;
-                    self.index_manager
-                        .on_record_created_unique(&id, &new)
-                        .await?;
-                    self.sorted_indexes
-                        .on_record_created(&id, &new, version)
-                        .await?;
-                    self.index2_on_insert(&id, &new).await?;
-                    Ok(ssi_ops)
-                }
+            DirectPostings::Updated { old, new } => {
+                self.index_manager.on_record_updated(id, old, new).await?;
+                #[cfg(any(test, feature = "test-util"))]
+                self.fail_direct_posting_if_armed()?;
+                self.index_manager
+                    .on_record_updated_unique(id, old, new)
+                    .await?;
+                self.sorted_indexes
+                    .on_record_updated(id, old, new, version)
+                    .await?;
+                self.index2_on_update(id, old, new).await
             }
-            DirectPostings::Delete(old) => {
+            DirectPostings::Deleted(old) => {
                 self.counter.increment(-1).await?;
-                self.index_manager.on_record_deleted(&id, &old).await?;
+                self.index_manager.on_record_deleted(id, old).await?;
                 #[cfg(any(test, feature = "test-util"))]
                 self.fail_direct_posting_if_armed()?;
-                self.index_manager
-                    .on_record_deleted_unique(&id, &old)
-                    .await?;
+                self.index_manager.on_record_deleted_unique(id, old).await?;
                 self.sorted_indexes
-                    .on_record_deleted(&id, &old, version)
+                    .on_record_deleted(id, old, version)
                     .await?;
-                self.index2_on_delete(&id, &old).await?;
-                Ok(Vec::new())
+                self.index2_on_delete(id, old).await
             }
         }
     }
 
-    /// Update counter, postings and SSI before publishing the prepared MVCC
-    /// version. A posting error still publishes the visible row with partial
-    /// postings needing repair, then returns the original error.
-    async fn finish_direct_write_owned(
+    /// Postings and footprint, then the version.
+    ///
+    /// A posting that fails does not hold the version back: the row is durable,
+    /// so it becomes visible with partial postings (`repair()` completes them)
+    /// and the error goes to the caller. The repository goes on.
+    async fn finish_direct_write(
         &self,
         id: RecordId,
-        version: u64,
         postings: DirectPostings,
-        deferred: DirectDeferredWrite,
-        drain: Option<WriterDrainGuard>,
-        barrier: Option<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> DbResult<()> {
-        let manager = self.clone();
-        let mut completion = Box::pin(async move {
-            #[cfg(any(test, feature = "test-util"))]
-            if let Some(hook) = manager.direct_write_postings_pause_hook.load_full() {
-                hook.wait_at_window().await;
-            }
-
-            match manager.apply_direct_postings(id, version, postings).await {
-                Ok(ops) => {
-                    manager.record_nontx_ssi_footprint_deferred(version, &ops);
-                    deferred.complete().await?;
-                    drop(barrier);
-                    drop(drain);
-                    Ok(())
-                }
-                Err(error) => {
-                    manager.record_nontx_ssi_footprint_deferred(version, &[]);
-                    deferred.complete().await?;
-                    drop(barrier);
-                    drop(drain);
-                    Err(error)
-                }
-            }
-        });
-        match futures::poll!(completion.as_mut()) {
-            std::task::Poll::Ready(result) => result,
-            std::task::Poll::Pending => match tokio::spawn(completion).await {
-                Ok(result) => result,
-                Err(error) => Err(DbError::Internal(format!(
-                    "direct-write completion task failed: {error}"
-                ))),
-            },
+        row: DeferredRow,
+    ) -> DbResult<u64> {
+        let version = row.version();
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(hook) = self.direct_write_postings_pause_hook.load_full() {
+            hook.wait_at_window().await;
         }
+        let footprint = self.plan_direct_footprint(&id, version, &postings);
+        let posted = self.apply_direct_postings(&id, version, &postings).await;
+        self.record_nontx_ssi_footprint(version, &footprint);
+        row.complete().await;
+        self.retire_nontx_ssi_footprint(version);
+        posted.map(|()| version)
     }
 
-    pub(crate) async fn direct_insert_unacknowledged(
+    /// Insert `value` under a new id; returns the id and the MVCC version, `0`
+    /// without an `MvccStore`. Does not wait until the version is visible.
+    ///
+    /// cancel-safe: yes — before the row is written nothing remains; from then
+    /// on the write runs to its end and becomes visible without the caller.
+    /// The same holds for set and delete below.
+    pub(crate) async fn insert_unacknowledged(
         &self,
         value: &InnerValue,
     ) -> DbResult<(RecordId, u64)> {
-        self.ensure_repo_readable()?;
-        let value = Cow::into_owned(crate::write::write_helpers::stored_form(value)?);
-        let (drain, barrier) = self.direct_write_guards().await?;
+        let value = crate::write::write_helpers::stored_form(value)?.into_owned();
+        let guards = self.direct_write_guards().await?;
+        // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
+        // write. No-op in every non-test build.
         fire_post_barrier_pre_write_test_hook().await;
         self.validate_vector_write(None, std::slice::from_ref(&value))
             .await?;
@@ -214,89 +198,80 @@ impl TableManager {
             .validate_unique_for_create(&value)
             .await?;
         let id = RecordId::new();
+        let key = RecordKey::from_slice(id.as_bytes());
         let bytes = value
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
-        if let Some(mvcc) = &self.mvcc_store {
-            let deferred = mvcc
-                .set_versioned_many_append_only_deferred(vec![(
-                    RecordKey::from_slice(id.as_bytes()),
-                    bytes,
-                )])
-                .await?;
-            let version = deferred.max_version();
-            self.finish_direct_write_owned(
-                id,
-                version,
-                DirectPostings::Insert(value),
-                DirectDeferredWrite::AppendOnly(deferred),
-                drain,
-                barrier,
-            )
-            .await?;
-            Ok((id, version))
-        } else {
-            self.table
-                .data_store()
-                .set_no_flag(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?;
-            self.apply_direct_postings(id, 0, DirectPostings::Insert(value))
-                .await?;
-            drop(barrier);
-            drop(drain);
-            Ok((id, 0))
-        }
+        let table = self.clone();
+        OwnedWrite::new(async move {
+            let written = async {
+                let postings = DirectPostings::Created(value);
+                let Some(mvcc) = &table.mvcc_store else {
+                    table.table.data_store().set_no_flag(key, bytes).await?;
+                    table.apply_direct_postings(&id, 0, &postings).await?;
+                    return Ok((id, 0));
+                };
+                let row = mvcc
+                    .set_versioned_many_append_only_deferred(vec![(key, bytes)])
+                    .await?;
+                let version = table
+                    .finish_direct_write(id, postings, DeferredRow::Fresh(row))
+                    .await?;
+                Ok((id, version))
+            }
+            .await;
+            drop(guards);
+            written
+        })
+        .await
     }
 
-    pub(crate) async fn direct_delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
-        self.ensure_repo_readable()?;
-        let (drain, barrier) = self.direct_write_guards().await?;
+    /// Delete the row; `false` and version `0` when there is none.
+    pub(crate) async fn delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
+        let guards = self.direct_write_guards().await?;
         fire_post_barrier_pre_write_test_hook().await;
+        // Only NotFound is absence, every other pre-read error fails closed.
         let old = match self.get(id).await {
             Ok(value) => value,
-            Err(DbError::NotFound(_)) => {
-                drop(barrier);
-                drop(drain);
-                return Ok((false, 0));
-            }
+            Err(DbError::NotFound(_)) => return Ok((false, 0)),
             Err(error) => return Err(error),
         };
-        if let Some(mvcc) = &self.mvcc_store {
-            let deferred = mvcc
-                .delete_versioned_deferred(RecordKey::from_slice(id.as_bytes()))
-                .await?;
-            let version = deferred.version();
-            self.finish_direct_write_owned(
-                id,
-                version,
-                DirectPostings::Delete(old),
-                DirectDeferredWrite::Single(deferred),
-                drain,
-                barrier,
-            )
-            .await?;
-            Ok((true, version))
-        } else {
-            let removed = self.table.delete(id).await?;
-            if removed {
-                self.apply_direct_postings(id, 0, DirectPostings::Delete(old))
+        let table = self.clone();
+        OwnedWrite::new(async move {
+            let written = async {
+                let postings = DirectPostings::Deleted(old);
+                let Some(mvcc) = &table.mvcc_store else {
+                    let removed = table.table.delete(id).await?;
+                    if removed {
+                        table.apply_direct_postings(&id, 0, &postings).await?;
+                    }
+                    return Ok((removed, 0));
+                };
+                let row = mvcc
+                    .delete_versioned_deferred(RecordKey::from_slice(id.as_bytes()))
                     .await?;
+                let version = table
+                    .finish_direct_write(id, postings, DeferredRow::Single(row))
+                    .await?;
+                Ok((true, version))
             }
-            drop(barrier);
-            drop(drain);
-            Ok((removed, 0))
-        }
+            .await;
+            drop(guards);
+            written
+        })
+        .await
     }
 
-    pub(crate) async fn direct_set_unacknowledged(
+    /// Write `value` under `id`; `true` when the row is new.
+    pub(crate) async fn set_unacknowledged(
         &self,
         id: RecordId,
         value: &InnerValue,
     ) -> DbResult<(bool, u64)> {
-        self.ensure_repo_readable()?;
-        let value = Cow::into_owned(crate::write::write_helpers::stored_form(value)?);
-        let (drain, barrier) = self.direct_write_guards().await?;
+        let value = crate::write::write_helpers::stored_form(value)?.into_owned();
+        let guards = self.direct_write_guards().await?;
         fire_post_barrier_pre_write_test_hook().await;
+        // Only NotFound is absence, every other pre-read error fails closed.
         let old = match self.get(id).await {
             Ok(value) => Some(value),
             Err(DbError::NotFound(_)) => None,
@@ -313,35 +288,33 @@ impl TableManager {
                 .validate_unique_for_create(&value)
                 .await?;
         }
+        let key = RecordKey::from_slice(id.as_bytes());
         let bytes = value
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
         let created = old.is_none();
-        if let Some(mvcc) = &self.mvcc_store {
-            let deferred = mvcc
-                .set_versioned_deferred(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?;
-            let version = deferred.version();
-            self.finish_direct_write_owned(
-                id,
-                version,
-                DirectPostings::Set { old, new: value },
-                DirectDeferredWrite::Single(deferred),
-                drain,
-                barrier,
-            )
-            .await?;
-            Ok((created, version))
-        } else {
-            self.table
-                .data_store()
-                .set_no_flag(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?;
-            self.apply_direct_postings(id, 0, DirectPostings::Set { old, new: value })
-                .await?;
-            drop(barrier);
-            drop(drain);
-            Ok((created, 0))
-        }
+        let table = self.clone();
+        OwnedWrite::new(async move {
+            let written = async {
+                let postings = match old {
+                    Some(old) => DirectPostings::Updated { old, new: value },
+                    None => DirectPostings::Created(value),
+                };
+                let Some(mvcc) = &table.mvcc_store else {
+                    table.table.data_store().set_no_flag(key, bytes).await?;
+                    table.apply_direct_postings(&id, 0, &postings).await?;
+                    return Ok((created, 0));
+                };
+                let row = mvcc.set_versioned_deferred(key, bytes).await?;
+                let version = table
+                    .finish_direct_write(id, postings, DeferredRow::Single(row))
+                    .await?;
+                Ok((created, version))
+            }
+            .await;
+            drop(guards);
+            written
+        })
+        .await
     }
 }

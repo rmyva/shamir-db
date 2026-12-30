@@ -93,8 +93,8 @@ pub static TEST_PRE_MATERIALIZE_REPO: std::sync::OnceLock<String> = std::sync::O
 /// Phase 6-bis (`record_commit_writes`) is called here BEFORE Phase 6
 /// publish (P2c). The footprint is inserted into the lock-free
 /// `scc::TreeIndex` before `last_committed_version` advances past
-/// `commit_version`, so any future SSI validator scanning up to
-/// `last_committed()` will see this footprint. This moved OUT of
+/// `commit_version`, so any future SSI validator will see this
+/// footprint. This moved OUT of
 /// `commit_lock` — the ordering invariant (footprint visible before
 /// publish) is maintained by sequencing within this function.
 ///

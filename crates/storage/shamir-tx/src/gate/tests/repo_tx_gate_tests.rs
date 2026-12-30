@@ -178,8 +178,7 @@ fn commit_log_window_scan_excludes_at_or_below_snapshot() {
     gate.record_commit_writes(mk(5, 42));
     gate.record_commit_writes(mk(10, 42));
     gate.record_commit_writes(mk(15, 42));
-    // Publish through v=15 so all three records are within
-    // `(snapshot, last_committed]` for appropriate snapshot values.
+    // Publish through v=15: all three records have settled.
     gate.publish_committed_max(15);
 
     // snapshot=10 -> only records with v>10 (i.e. v=15) are visible.
@@ -188,6 +187,87 @@ fn commit_log_window_scan_excludes_at_or_below_snapshot() {
     assert!(!gate.predicate_conflicts(&PredicateDep::TableScan { table_token: 42 }, 15));
     // Disjoint table -> no conflict at any snapshot.
     assert!(!gate.predicate_conflicts(&PredicateDep::TableScan { table_token: 99 }, 0));
+}
+
+/// #2822: a write records its footprint before its first version settles and
+/// publishes nothing. The window must hold it all the same, for a snapshot
+/// below it and for one between two versions of a batch.
+///
+/// Red when the window ends at `last_committed`.
+#[test]
+fn a_recorded_write_conflicts_before_it_settles() {
+    let gate = RepoTxGate::new(4, 1);
+    let first = gate.assign_next_version_guarded();
+    let last = gate.assign_next_version_guarded();
+    assert_eq!((first.version(), last.version()), (5, 6));
+    gate.record_commit_writes(CommitWriteRecord {
+        commit_version: 6,
+        per_table: TFxMap::from_iter([(
+            42,
+            TableWriteFootprint {
+                touched: true,
+                inserted_index_keys: vec![],
+            },
+        )]),
+    });
+    let scan = PredicateDep::TableScan { table_token: 42 };
+    assert_eq!(gate.last_committed(), 4, "nothing is published");
+    assert!(gate.predicate_conflicts(&scan, 4));
+    assert_eq!(
+        gate.predicate_conflicts_batch(std::slice::from_ref(&scan), 4),
+        Some(0)
+    );
+    first.commit();
+    assert_eq!(gate.last_committed(), 5);
+    assert!(gate.predicate_conflicts(&scan, 5));
+    last.commit();
+    assert!(!gate.predicate_conflicts(&scan, 6));
+}
+
+/// #2822: the footprint of a direct write goes with its settlement, but not
+/// while a snapshot below it is open, or can still open there.
+#[tokio::test]
+async fn a_settled_footprint_is_retired_only_above_no_snapshot() {
+    let gate = RepoTxGate::new(4, 1);
+    let record = |version| {
+        gate.record_commit_writes(CommitWriteRecord {
+            commit_version: version,
+            per_table: TFxMap::from_iter([(
+                42,
+                TableWriteFootprint {
+                    touched: true,
+                    inserted_index_keys: vec![],
+                },
+            )]),
+        });
+    };
+
+    let lower = gate.assign_next_version_guarded();
+    let write = gate.assign_next_version_guarded();
+    let version = write.version();
+    record(version);
+    write.commit();
+    gate.retire_commit_writes(version);
+    assert_eq!(
+        gate.commit_log_len(),
+        1,
+        "the floor is still below the write"
+    );
+
+    let reader = gate.open_snapshot_serializable().await;
+    assert!(reader.version() < version);
+    lower.commit();
+    gate.retire_commit_writes(version);
+    assert_eq!(gate.commit_log_len(), 1, "a snapshot below it is open");
+
+    drop(reader);
+    let opening = gate.test_hold_opening_barrier();
+    gate.retire_commit_writes(version);
+    assert_eq!(gate.commit_log_len(), 1, "a snapshot is being opened");
+    drop(opening);
+
+    gate.retire_commit_writes(version);
+    assert_eq!(gate.commit_log_len(), 0);
 }
 
 // ── Phase C inversion: predicate_conflicts_batch must detect the SAME
@@ -489,7 +569,7 @@ fn prune_commit_write_log_drops_only_at_or_below_min() {
     for v in 1..=5 {
         gate.record_commit_writes(mk(v));
     }
-    // Publish through v=5 so all records are in `(snapshot, last_committed]`.
+    // Publish through v=5: all records have settled.
     for version in 1..=5 {
         gate.completion().mark(version, State::Materialized);
     }

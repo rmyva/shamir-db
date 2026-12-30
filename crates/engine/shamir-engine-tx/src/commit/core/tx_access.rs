@@ -162,9 +162,8 @@ impl RepoCore {
     ) -> DbResult<(shamir_tx::TxContext, shamir_tx::SnapshotGuard)> {
         self.horizon.tx_metrics().on_tx_start();
         let gate = self.tx_gate().await?;
-        // Open the snapshot BEFORE constructing TxContext so that any
-        // concurrent non-tx write sees active_serializable_count > 0 for
-        // the full lifetime of this tx's predicate window.
+        // Open the snapshot BEFORE constructing TxContext, which carries its
+        // version.
         let guard = if isolation == shamir_tx::IsolationLevel::Serializable {
             gate.open_snapshot_serializable().await
         } else {

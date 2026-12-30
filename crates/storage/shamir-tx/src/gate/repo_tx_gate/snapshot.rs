@@ -15,8 +15,7 @@ pub(crate) fn min_alive_probe() -> u64 {
 }
 
 /// If the snapshot was opened for a Serializable transaction, also
-/// decrements `active_serializable_count` so non-tx writes stop paying
-/// the SSI-footprint overhead once no Serializable tx is watching.
+/// decrements `active_serializable_count`.
 pub struct SnapshotGuard {
     /// The versions this guard has registered in `active_snapshots`,
     /// paired with whether the registration used a refcount bump
@@ -255,19 +254,11 @@ impl RepoTxGate {
     /// `active_serializable_count` for the lifetime of the guard.
     ///
     /// Must be called instead of `open_snapshot` when opening a snapshot
-    /// for a `Serializable` transaction so that non-tx writes know at
-    /// least one Serializable observer is alive and must record their
-    /// SSI footprint.
+    /// for a `Serializable` transaction, so that the count stays true.
     ///
     /// cancel-safe: same guarantee as `open_snapshot`.
     pub async fn open_snapshot_serializable(&self) -> SnapshotGuard {
         let registered = self.register_snapshot().await;
-        // Increment AFTER the snapshot version is registered so that
-        // any concurrent non-tx write that races with this path already
-        // sees the snapshot version in `active_snapshots` (GC safety).
-        // The increment is AcqRel so it is visible to the non-tx write
-        // that does a Relaxed load — a conservative over-approximation
-        // is fine (the footprint is cheap to write).
         self.active_serializable_count
             .fetch_add(1, Ordering::AcqRel);
         SnapshotGuard {

@@ -538,7 +538,12 @@ impl MvccStore {
             self.inner.gate.fence_writes();
             log::warn!("failed-write cleanup failed ({e}); store requires reopen");
         } else {
-            drop(guards);
+            // Not a plain drop: the fail-closed guard of a deferred write would
+            // ask for a reopen although nothing was written.
+            for guard in guards {
+                guard.settle_proven_unwritten();
+            }
+            self.inner.gate.drain_work().notify_one();
         }
     }
 
@@ -822,10 +827,19 @@ impl MvccStore {
         items: Vec<(RecordKey, Bytes)>,
         wait: bool,
     ) -> DbResult<u64> {
-        if items.is_empty() {
-            return Ok(0);
+        let mut slot = None;
+        let prepared = self
+            .set_versioned_many_append_only_prepare(items, &mut slot)
+            .await;
+        if let Err(error) = prepared {
+            if let Some(failed) = slot {
+                self.compensate_failed_batch(failed).await;
+            }
+            return Err(error);
         }
-        let prepared = self.set_versioned_many_append_only_prepare(items).await?;
+        let Some(prepared) = slot else {
+            return Ok(0); // no items
+        };
         let max_v = prepared.max_version();
         self.set_versioned_many_append_only_settle(prepared).await;
         if wait {

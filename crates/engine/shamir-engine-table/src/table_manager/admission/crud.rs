@@ -8,18 +8,19 @@ use super::WriteOutcome;
 use crate::TableManager;
 
 impl TableManager {
-    /// Direct insert has no WAL/transactional atomicity. The durable MVCC
-    /// version publishes only after its owned metadata and SSI tail completes.
+    /// Direct best-effort/no-WAL insert; visibility does not imply atomicity.
+    /// cancel-safe: yes — no write or a whole one, see `insert_unacknowledged`.
     pub async fn insert_with_receipt(
         &self,
         value: &InnerValue,
         wait: VisibilityWait,
     ) -> DbResult<WriteOutcome<RecordId>> {
-        let (value, version) = self.direct_insert_unacknowledged(value).await?;
+        let (value, version) = self.insert_unacknowledged(value).await?;
         Ok(self.write_receipt(value, version, wait).await)
     }
 
     /// Test-only direct batch insert.
+    /// cancel-safe: yes — no write or the whole batch.
     #[cfg(any(test, feature = "test-util"))]
     pub async fn insert_many_with_receipt(
         &self,
@@ -30,24 +31,26 @@ impl TableManager {
         Ok(self.write_receipt(value, version, wait).await)
     }
 
-    /// Direct best-effort/no-WAL delete. Missing rows do not allocate versions.
+    /// Missing records mint no version and require no timer or registration.
+    /// cancel-safe: yes, as [`Self::insert_with_receipt`].
     pub async fn delete_with_receipt(
         &self,
         id: RecordId,
         wait: VisibilityWait,
     ) -> DbResult<WriteOutcome<bool>> {
-        let (value, version) = self.direct_delete_unacknowledged(id).await?;
+        let (value, version) = self.delete_unacknowledged(id).await?;
         Ok(self.write_receipt(value, version, wait).await)
     }
 
-    /// Direct best-effort/no-WAL set; visibility follows metadata completion.
+    /// Returns true for creation, false for replacement, like set.
+    /// cancel-safe: yes, as [`Self::insert_with_receipt`].
     pub async fn set_with_receipt(
         &self,
         id: RecordId,
         value: &InnerValue,
         wait: VisibilityWait,
     ) -> DbResult<WriteOutcome<bool>> {
-        let (value, version) = self.direct_set_unacknowledged(id, value).await?;
+        let (value, version) = self.set_unacknowledged(id, value).await?;
         Ok(self.write_receipt(value, version, wait).await)
     }
 

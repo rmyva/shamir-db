@@ -1,0 +1,138 @@
+//! An MVCC table with one sorted index on `score`, and a history log that
+//! answers late.
+
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::Stream;
+use shamir_storage::error::{DbError, DbResult};
+use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::types::{KvOp, RecordKey, Store};
+use shamir_tx::{MvccStore, RepoTxGate, Retention};
+use shamir_types::core::interner::InternerKey;
+use shamir_types::core::sort_codec::encode_i64;
+use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
+use tokio::sync::Notify;
+
+use crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook;
+use crate::TableManager;
+
+pub(super) struct ScoreTable {
+    pub(super) table: TableManager,
+    pub(super) gate: Arc<RepoTxGate>,
+    score: InternerKey,
+    /// Interned name of the sorted index.
+    pub(super) by_score: u64,
+}
+
+impl ScoreTable {
+    pub(super) async fn new(history: Arc<dyn Store>) -> Self {
+        let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        let gate = Arc::new(RepoTxGate::fresh());
+        let mvcc = Arc::new(MvccStore::new(history, Arc::clone(&gate)));
+        // Older versions stay for the AS OF reads.
+        mvcc.set_retention(Retention::keep_history()).unwrap();
+        let table = TableManager::create("t".into(), data, info)
+            .await
+            .unwrap()
+            .with_mvcc_store(mvcc)
+            .with_changefeed(Arc::clone(&gate));
+        let interner = table.interner().get().await.unwrap();
+        let score = interner.touch_ind("score").unwrap().into_key();
+        table.interner().persist().await.unwrap();
+        table
+            .create_sorted_index("by_score", &["score"])
+            .await
+            .unwrap();
+        let by_score = table.sorted_indexes().iter_indexes()[0].name_interned;
+        Self {
+            table,
+            gate,
+            score,
+            by_score,
+        }
+    }
+
+    pub(super) fn row(&self, score: i64) -> InnerValue {
+        let mut row = new_map();
+        row.insert(self.score.clone(), InnerValue::Int(score));
+        InnerValue::Map(row)
+    }
+
+    pub(super) async fn insert(&self, score: i64) -> RecordId {
+        self.table.insert(&self.row(score)).await.unwrap()
+    }
+
+    /// The rows the sorted index holds under `score`.
+    pub(super) async fn posted(&self, score: i64) -> Vec<RecordId> {
+        let mut value = Vec::new();
+        encode_i64(&mut value, score);
+        self.table
+            .sorted_indexes()
+            .lookup_range(self.by_score, Some(&value), Some(&value))
+            .await
+            .unwrap()
+    }
+
+    /// Let the next direct write stop between its two halves.
+    pub(super) fn pause_next_write(&self) -> Arc<DirectWritePostingsPauseHook> {
+        let hook = Arc::new(DirectWritePostingsPauseHook::default());
+        self.table
+            .set_direct_write_postings_pause_hook(Some(Arc::clone(&hook)));
+        hook
+    }
+}
+
+/// Like the Fjall worker queue: the batch lands whether or not somebody still
+/// waits for the answer.
+#[derive(Default)]
+pub(super) struct LateAnswerStore {
+    inner: InMemoryStore,
+    hold_next: AtomicBool,
+    pub(super) landed: Notify,
+    pub(super) answer: Notify,
+}
+
+impl LateAnswerStore {
+    pub(super) fn hold_next_answer(&self) {
+        self.hold_next.store(true, Ordering::Release);
+    }
+}
+
+type Rows = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>>;
+
+#[async_trait]
+impl Store for LateAnswerStore {
+    async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
+        self.inner.insert(value).await
+    }
+    async fn set(&self, key: RecordKey, value: Bytes) -> DbResult<bool> {
+        self.inner.set(key, value).await
+    }
+    async fn get(&self, key: RecordKey) -> DbResult<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn remove(&self, key: RecordKey) -> DbResult<bool> {
+        self.inner.remove(key).await
+    }
+    async fn transact(&self, ops: Vec<KvOp>) -> DbResult<()> {
+        self.inner.transact(ops).await?;
+        if self.hold_next.swap(false, Ordering::AcqRel) {
+            self.landed.notify_one();
+            self.answer.notified().await;
+        }
+        Ok(())
+    }
+    fn iter_stream(&self, batch_size: usize) -> Rows {
+        self.inner.iter_stream(batch_size)
+    }
+    fn scan_prefix_stream(&self, prefix: Bytes, batch_size: usize) -> Rows {
+        self.inner.scan_prefix_stream(prefix, batch_size)
+    }
+}

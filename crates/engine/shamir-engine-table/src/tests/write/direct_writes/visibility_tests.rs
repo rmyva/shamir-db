@@ -1,0 +1,129 @@
+//! #2822 — a direct write publishes its version last, also when a posting
+//! failed.
+
+use std::ops::Bound;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use shamir_storage::error::DbError;
+use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_tx::predicate_set::{PredicateDep, SORTED_TAG};
+use shamir_types::core::sort_codec::encode_i64;
+
+use super::support::ScoreTable;
+
+async fn scores() -> ScoreTable {
+    ScoreTable::new(Arc::new(InMemoryStore::new())).await
+}
+
+/// Red in the old order: the version was visible in each pause.
+#[tokio::test]
+async fn insert_set_and_delete_publish_only_after_their_postings() {
+    let scores = scores().await;
+    let gate = &scores.gate;
+
+    let pause = scores.pause_next_write();
+    let (table, row) = (scores.table.clone(), scores.row(1));
+    let insert = tokio::spawn(async move { table.insert(&row).await });
+    pause.wait_until_parked().await;
+    assert_eq!(gate.visible_floor(), 0, "insert is still deferred");
+    pause.release();
+    let id = insert.await.unwrap().unwrap();
+    assert_eq!(gate.visible_floor(), 1, "insert publishes after postings");
+
+    let pause = scores.pause_next_write();
+    let (table, row) = (scores.table.clone(), scores.row(2));
+    let set = tokio::spawn(async move { table.set(id, &row).await });
+    pause.wait_until_parked().await;
+    assert_eq!(gate.visible_floor(), 1, "set is still deferred");
+    pause.release();
+    assert!(!set.await.unwrap().unwrap());
+    assert_eq!(gate.visible_floor(), 2, "set publishes after postings");
+
+    let pause = scores.pause_next_write();
+    let table = scores.table.clone();
+    let delete = tokio::spawn(async move { table.delete(id).await });
+    pause.wait_until_parked().await;
+    assert_eq!(gate.visible_floor(), 2, "delete is still deferred");
+    pause.release();
+    assert!(delete.await.unwrap().unwrap());
+    assert_eq!(gate.visible_floor(), 3, "delete publishes after postings");
+}
+
+/// A posting that fails: the row is visible, the caller gets the error, the
+/// footprint names the planned index key, and the repository goes on.
+///
+/// Red with a footprint built from the postings that landed: it marked only
+/// the table, so a transaction that had read the index range committed.
+#[tokio::test]
+async fn a_failed_posting_publishes_the_row_and_its_whole_footprint() {
+    let scores = scores().await;
+    let (table, gate) = (&scores.table, &scores.gate);
+    let id = scores.insert(8).await;
+    let pause = scores.pause_next_write();
+    let reader = gate.open_snapshot_serializable().await;
+    pause.fail_next_posting();
+
+    let (writer, row) = (table.clone(), scores.row(9));
+    let set = tokio::spawn(async move { writer.set(id, &row).await });
+    pause.wait_until_parked().await;
+    assert_eq!(gate.visible_floor(), 1, "set is deferred before postings");
+    pause.release();
+    let result = set.await.unwrap();
+    table.set_direct_write_postings_pause_hook(None);
+    assert!(
+        matches!(&result, Err(DbError::Internal(message)) if message == "injected direct posting failure"),
+        "{result:?}"
+    );
+
+    assert_eq!(gate.visible_floor(), 2, "the failure strands no version");
+    assert_eq!(table.get(id).await.unwrap(), scores.row(9));
+    let table_token = table.table_token();
+    let bound = |score| {
+        let mut key = vec![SORTED_TAG];
+        key.extend_from_slice(&scores.by_score.to_be_bytes());
+        encode_i64(&mut key, score);
+        Bytes::from(key)
+    };
+    let range = |from, to| PredicateDep::IndexRange {
+        table_token,
+        index_id: scores.by_score,
+        lo: Bound::Included(bound(from)),
+        hi: Bound::Excluded(bound(to)),
+    };
+    let snapshot = reader.version();
+    assert!(gate.predicate_conflicts(&PredicateDep::TableScan { table_token }, snapshot));
+    assert!(gate.predicate_conflicts(&range(9, 10), snapshot));
+    assert!(!gate.predicate_conflicts(&range(100, 200), snapshot));
+
+    // Writes go on, and the repair completes the postings.
+    let next = scores.insert(10).await;
+    assert_eq!(table.get(next).await.unwrap(), scores.row(10));
+    table.repair().await.unwrap();
+    assert_eq!(scores.posted(9).await, [id]);
+    assert!(scores.posted(8).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_write_whose_caller_leaves_between_its_halves_ends_whole() {
+    let scores = scores().await;
+    let gate = &scores.gate;
+    let pause = scores.pause_next_write();
+    let (table, row) = (scores.table.clone(), scores.row(7));
+    let caller = tokio::spawn(async move { table.insert(&row).await });
+
+    pause.wait_until_parked().await;
+    assert_eq!(
+        gate.visible_floor(),
+        0,
+        "the write is deferred while paused"
+    );
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(gate.visible_floor(), 0, "cancellation publishes nothing");
+
+    pause.release();
+    gate.await_visible(1).await;
+    assert_eq!(gate.visible_floor(), 1);
+    assert_eq!(scores.posted(7).await.len(), 1);
+}

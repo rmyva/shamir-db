@@ -444,7 +444,9 @@ async fn mvcc1_direct_insert_many_outside_range_does_not_abort_serializable_tx()
 /// narrow IndexRange predicate matching ONLY the second row (age = 42).
 /// At the `TEST_SSI_PRE_COMPLETION_HOOK` seam the footprint already conflicts
 /// with a Serializable snapshot below the batch, yet the sorted range API
-/// still sees no posting. At the `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK`
+/// still sees no posting and no row of the batch is published (#2822: the
+/// window finds the footprint without `last_committed` being raised over the
+/// batch). At the `TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK`
 /// seam a snapshot strictly between the batch's versions conflicts too, and
 /// the age=42 posting (ids[1]) is now visible. Commit aborts with
 /// `PhantomConflict` naming `IndexRange`.
@@ -492,12 +494,14 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
         tokio::task::yield_now().await;
     }
 
-    // Footprint published, versions not settled.
+    // Footprint recorded, versions neither settled nor published: a raised
+    // `last_committed` would show the rows, and every direct write still
+    // pending below them, to latest-state reads before their postings.
     assert!(
         gate.commit_log_len() >= 1,
         "footprint must be visible no later than the versions (#2665)"
     );
-    assert!(gate.last_committed() > before);
+    assert_eq!(gate.last_committed(), before);
     assert_eq!(
         gate.visible_floor(),
         before,
@@ -545,9 +549,14 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     }
 
     // Midpoint snapshot: strictly between the batch's versions, still
-    // conflicting with the same IndexRange footprint.
+    // conflicting with the same IndexRange footprint. Only the prefix is
+    // published; the footprint stands at the batch maximum above it.
     let (_tx_b, mid) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
-    assert!(before < mid.version() && mid.version() < gate.last_committed());
+    assert!(
+        before < mid.version() && mid.version() < gate.version_allocation_high_water_mark(),
+        "the snapshot must lie between two versions of the batch"
+    );
+    assert_eq!(gate.last_committed(), mid.version());
     assert!(
         gate.predicate_conflicts(&range_dep, mid.version()),
         "footprint must conflict with the mid-batch IndexRange snapshot"
@@ -567,7 +576,7 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
     assert_eq!(mid_ids, vec![ids[1]]);
     assert_eq!(gate.visible_floor(), gate.last_committed());
 
-    // Commit window (snapshot, last_committed] contains the batch.
+    // The commit window above the snapshot contains the batch.
     tbl.insert_tx(&InnerValue::Str("own_write".into()), Some(&mut tx_a))
         .await
         .unwrap();
@@ -584,69 +593,6 @@ async fn mvcc1_deferred_batch_footprint_visible_before_versions_snapshot_below_b
             other
                 .map(|o| format!("Ok({:?})", o.commit_version))
                 .unwrap_or_else(|e| format!("Err({e})"))
-        ),
-    }
-}
-
-/// Three-transaction SSI regression: T records a TableScan predicate, a direct
-/// insert is published, then T2 sees V but not T's staged write. T must conflict.
-#[tokio::test]
-async fn mvcc1_serializable_direct_insert_conflicts_after_later_reader_sees_it() {
-    let repo = make_repo();
-    repo.add_table_for_test(TableConfig::new("t"));
-    let tbl = repo.get_table("t").await.unwrap();
-    let table_token = table_token_for("t");
-
-    // T records the same full-table predicate as the original TableScan test.
-    let (mut tx_a, _ga) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
-    tx_a.record_predicate_shared(PredicateDep::TableScan { table_token });
-
-    // Park the direct insert before postings, SSI publication, and visibility.
-    let hook = std::sync::Arc::new(shamir_engine_table::DirectWritePostingsPauseHook::default());
-    tbl.set_direct_write_postings_pause_hook(Some(std::sync::Arc::clone(&hook)));
-    let writer_table = tbl.clone();
-    let writer = tokio::spawn(async move {
-        writer_table
-            .insert(&InnerValue::Str("phantom".into()))
-            .await
-    });
-    hook.wait_until_parked().await;
-
-    // T stages a write while V is paused, then the direct insert completes.
-    let own_id = tbl
-        .insert_tx(&InnerValue::Str("own_write".into()), Some(&mut tx_a))
-        .await
-        .unwrap();
-    hook.release();
-    let direct_id = writer.await.unwrap().unwrap();
-    tbl.set_direct_write_postings_pause_hook(None);
-
-    let gate = repo.tx_gate().await.unwrap();
-    assert!(
-        gate.commit_log_len() >= 1,
-        "direct insert must appear in commit_write_log"
-    );
-
-    // T2's real point reads see the committed direct row, but not T's overlay.
-    let (tx2, _g2) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
-    assert_eq!(
-        tbl.read_one_tx(direct_id, Some(&tx2)).await.unwrap(),
-        InnerValue::Str("phantom".into())
-    );
-    assert!(matches!(
-        tbl.read_one_tx(own_id, Some(&tx2)).await,
-        Err(shamir_storage::error::DbError::NotFound(_))
-    ));
-
-    match repo.commit_tx(tx_a).await {
-        Err(CommitError::PhantomConflict { dep }) => {
-            assert!(dep.contains("TableScan"), "expected TableScan conflict: {dep}");
-        }
-        other => panic!(
-            "expected PhantomConflict(TableScan), got {:?}",
-            other
-                .map(|outcome| format!("Ok({:?})", outcome.commit_version))
-                .unwrap_or_else(|error| format!("Err({error})"))
         ),
     }
 }

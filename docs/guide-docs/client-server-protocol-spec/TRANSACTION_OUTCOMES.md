@@ -267,26 +267,35 @@ low-level delete still writes a tombstone even for an absent key; missing-record
 no-op semantics belong to TableManager. The lower storage/tx layers use local
 visibility types; engine receipts use the shared query DTO types.
 
-**No durability upgrade:** direct CRUD remains best-effort/no-WAL. For MVCC-backed
-`insert`, `set` and `delete`, durable row data is prepared with its visibility
-version deferred. An owned completion task installs counter, index postings and
-SSI footprint before publishing that version. Cancellation of the caller does
-not cancel that task. If posting maintenance fails after the row write, a coarse
-table-touched SSI footprint is recorded, the row version is still published, and
-the original posting error is returned while postings may be partial; the visible
-row and any partial postings remain for repair. Only an unknown completion-task panic or shutdown,
-cleanup failure, or failure to complete the prepared version fences the
-repository for reopen/repair. Non-MVCC embedded tables retain their existing
-behavior.
+**No durability upgrade:** direct CRUD remains best-effort/no-WAL; data, counters
+and indexes are not a transaction. The row becomes durable first, under a version no
+snapshot contains yet. Its counter, its index entries and its footprint for
+Serializable transactions follow, and the version is published last. So an `AS OF`
+page over a sorted index shows the whole write or nothing of it, and a Serializable
+transaction that missed the write cannot commit behind one that has seen it. A read of
+the latest state outside a snapshot can see the row earlier when a transaction commits
+meanwhile, as it can the rows of another transaction; so can every read of a table
+without MVCC, which has no versions.
 
-There is no new write lock or extra history fsync: the existing single history
-transaction carries row/tombstone and timestamp. Receipts retain their existing
-meaning (commit version plus visibility observation, not WAL/crash durability),
-and direct CRUD still does not promise transactional atomicity, fsync/crash
-durability, `async` index visibility, or bounded end-to-end latency. Implicit/network
-batch receipts are described above; supported SDK receipt adoption covers
-transactional batches since VIS-5a and implicit per-alias receipts plus the typed
-`changes_since` read since VIS-5b.
+- An index entry that fails does not hold the row back: the call returns the error,
+  the row is visible, its index entries may be incomplete until `repair()`, and the
+  repository goes on.
+- A caller cancelled before the row is written leaves nothing behind. After that the
+  write runs to its end without the caller and becomes visible, so observe before
+  writing again. Bound only post-known-outcome observation, never the entire write.
+- Where the outcome cannot be known (the cleanup after a failed append fails, the
+  write panics, or the runtime shuts down in the middle of it) the repository refuses
+  further writes until it is reopened.
+- A process that stops in the middle is not covered. After the reopen the row is
+  absent. Without a WAL entry its version number is issued again, so the row appears
+  with the next write and has no index entries until `repair()`.
+
+A receipt promises neither transactional atomicity, fsync/crash durability, `async`
+index visibility, nor bounded end-to-end latency. Direct writes add no independent
+post-ack brake; existing transactional soft backpressure and execution/admission
+limits are unchanged. Implicit/network batch receipts are described above; supported
+SDK receipt adoption covers transactional batches since VIS-5a and implicit
+per-alias receipts plus the typed `changes_since` read since VIS-5b.
 
 ### Materialization is not durability
 
