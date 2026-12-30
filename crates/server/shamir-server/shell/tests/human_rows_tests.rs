@@ -126,3 +126,57 @@ fn long_row_cell_keeps_the_escape_safe_cap() {
         "the 400-char value must be capped, not rendered whole: {cell_line}"
     );
 }
+
+/// A line of the server log is text, not a document: when, how severe and
+/// where stand before a message of any length.
+#[test]
+fn a_line_of_the_server_log_is_shown_as_text() {
+    let long = "x".repeat(4000);
+    let payload = json!({
+        "records": [
+            {
+                "seq": "7",
+                "time_ns": "1767225600123000000",
+                "level": "warn",
+                "target": "node",
+                "message": "bad\\u001B[2J \"quoted\"",
+                "truncated": false
+            },
+            {
+                "seq": "6",
+                "time_ns": "1709251199999999999",
+                "level": "error",
+                "target": "api",
+                "message": "half",
+                "truncated": true
+            },
+            {
+                "offset": "0",
+                "level": "info",
+                "target": "node",
+                "message": long,
+                "truncated": false
+            }
+        ],
+        "records_returned": "3"
+    });
+    let text = rendered("log", &payload);
+    let line = |label: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(label));
+        line.expect("the line is shown").trim_start().to_owned()
+    };
+    assert_eq!(
+        line("records[0]"),
+        "2026-01-01T00:00:00.123Z WARN  node: bad\\u001B[2J \"quoted\""
+    );
+    assert_eq!(
+        line("records[1]"),
+        "2024-02-29T23:59:59.999Z ERROR api: half [cut]"
+    );
+    let cut = line("records[2]");
+    assert!(cut.starts_with("- INFO  node: xxx"), "{cut}");
+    assert!(cut.ends_with("x..."), "{cut}");
+    assert_eq!(cut.chars().count(), 1003);
+    // The other listings keep their documents.
+    assert!(rendered("audit", &payload).contains("\"level\":\"warn\""));
+}

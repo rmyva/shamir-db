@@ -1,5 +1,6 @@
 //! Deterministic regression for the interactive decline (design §3.2):
-//! `run_interactive`'s sticky `declined` must survive a later `exit`/EOF.
+//! `run_interactive`'s sticky `declined` must survive a later `exit`/EOF. Also
+//! what the loop takes for the loss of its connection.
 //!
 //! The scripted seam IS the real interactive loop (injected stdin, captured
 //! stderr, injected terminal and injected profile root). The decline happens
@@ -10,6 +11,9 @@ use std::ffi::OsString;
 use std::io::Cursor;
 use std::path::Path;
 
+use serde_json::json;
+
+use super::connection_lost;
 use crate::shell::output::ShellError;
 use crate::shell::terminal::secret::{HiddenLineSession, Terminal};
 
@@ -96,4 +100,28 @@ fn confirmed_yes_passes_confirmation_then_profile_load_fails() {
         stderr.contains("error\n") && stderr.contains("code"),
         "the failed profile load must render the fixed human error block: {stderr}"
     );
+}
+
+/// A follow shows its lines also when its connection is gone or silent. The
+/// loop must not keep that connection for the next command.
+#[test]
+fn a_follow_that_lost_its_connection_leaves_none_to_the_loop() {
+    let ended = |id: &str, reason: &str| connection_lost(id, &Ok(json!({ "ended": reason })));
+    assert!(ended("log", "connection_failed"));
+    assert!(ended("log", "timeout_outcome_unknown"));
+    for reason in ["seconds", "lines", "interrupted", "permission_denied"] {
+        assert!(!ended("log", reason), "{reason}");
+    }
+    // A record of the database may have a field of this name.
+    assert!(!ended("data get", "connection_failed"));
+    assert!(!connection_lost("log", &Ok(json!({ "records": [] }))));
+
+    for error in [
+        ShellError::Connection,
+        ShellError::Timeout,
+        ShellError::Interrupted,
+    ] {
+        assert!(connection_lost("ping", &Err(error)), "{error:?}");
+    }
+    assert!(!connection_lost("ping", &Err(ShellError::Denied)));
 }

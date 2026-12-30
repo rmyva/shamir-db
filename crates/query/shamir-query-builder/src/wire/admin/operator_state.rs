@@ -5,9 +5,15 @@
 //! and the exact-key point read `get_record` (P2, NOT a `BatchOp` —
 //! no cursor is created and no cursor path is engaged). Callers never
 //! hand-assemble wire values.
+//!
+//! The server's own log, audit log and metrics are operations of a batch;
+//! each of them has to be the only one of a nontransactional batch and needs a
+//! superuser.
 
 #![warn(missing_docs)]
 
+use shamir_query_types::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
+use shamir_query_types::batch::BatchOp;
 use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::DbRequest;
 use shamir_types::types::record_id::RecordId;
@@ -53,4 +59,22 @@ pub fn get_record(
             incarnation: incarnation.to_vec(),
         }],
     }
+}
+
+/// Build the operation that reads lines of the server log, from memory or from
+/// the log file. The reply is `DbResponse::ReadLog`.
+pub fn read_log(request: ReadLogReq) -> BatchOp {
+    BatchOp::ReadLog(request)
+}
+
+/// Build the operation that reads records of the audit log, newest first. The
+/// server writes a record about it. The reply is `DbResponse::ReadAudit`.
+pub fn read_audit(request: ReadAuditReq) -> BatchOp {
+    BatchOp::ReadAudit(request)
+}
+
+/// Build the operation that reads the current metrics of the server. The reply
+/// is `DbResponse::ServerMetrics`.
+pub fn server_metrics(request: ServerMetricsReq) -> BatchOp {
+    BatchOp::ServerMetrics(request)
 }

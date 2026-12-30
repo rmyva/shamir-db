@@ -999,6 +999,9 @@ await client.cancelTx('my_app', txHandle);
 await client.cancelCursorAdmin('my_app', cursorId);
 await client.listShapeStats('my_app', { repo: 'main' });
 await client.resetShapeStats('my_app', 'main');
+await client.readLog('my_app');                       // superuser, see below
+await client.readAudit('my_app');
+await client.serverMetrics('my_app');
 
 await client.startBackup('my_app', '/backups');       // path on the server
 await client.backupStatus('my_app');
@@ -1164,6 +1167,74 @@ are `bigint`; counts are `number`. Optional fields can be absent (for example,
 `session_handle` on a request row). Activity rows contain metadata only: no
 bearer tokens or prefixes, credentials, request filter values or literals,
 database row contents, or message bodies.
+
+### The server's log, audit log and metrics
+
+Superuser only, read-only, and about the node the client is connected to; the
+database only carries the request.
+
+```ts
+import type { LogRecord, ReadAuditRequest } from '@shamir/client';
+
+// The newest warnings and errors in memory, newest first.
+const page = await client.readLog('my_app', { min_level: 'warn', limit: 50 });
+
+// What was written since, oldest first. The filters go along each time.
+const later = await client.readLog('my_app', { min_level: 'warn', continuation: page.continuation });
+if (later.restarted || later.lost > 0) console.warn('lines are missing in between');
+
+// Every restore of the last day, through all pages.
+const request: ReadAuditRequest = {
+  event: 'restore',
+  from_time_ns: BigInt(Date.now() - 86_400_000) * 1_000_000n,
+};
+do {
+  const audit = await client.readAudit('my_app', request);
+  for (const record of audit.records) console.log(record.seq, record.user, record.result, record.details);
+  request.continuation = audit.continuation;
+} while (request.continuation !== undefined);
+
+const { samples, truncated } = await client.serverMetrics('my_app', { name_prefix: 'shamir_' });
+const show = (line: LogRecord) => `${line.level} ${line.target}: ${line.message}`;
+console.log(page.records.map(show), samples.length, truncated);
+```
+
+- A filter left out lets everything pass. Text filters hold at most 1024 bytes.
+  Times are nanoseconds since the Unix epoch, so a time of today has to be a
+  `bigint`. `limit: 0` is refused, a larger number than the maximum counts as it.
+
+  | Call | Default | Maximum |
+  |---|---|---|
+  | `readLog` | 100 | 1024 |
+  | `readAudit` | 100 | 1000 |
+  | `serverMetrics` | 1000 | 10000 |
+
+- A `continuation` is opaque: send it back unchanged with the same filters (and
+  the same `source`). Only a missing one ends the walk: a page can be empty and
+  still have one. The error `cursor_expired` means that the server can no longer
+  go on from there, because the file was rotated or replaced: begin again without
+  it. `serverMetrics` has none; its `truncated` asks for a longer prefix or a
+  larger limit.
+- `readLog` reads the newest lines, which the server keeps in memory. There the
+  continuation leads to the lines written since, so there always is one: ask again
+  later instead of waiting for the end. `truncated` means that older matching lines
+  were left out and only a larger limit or narrower filters show them. A line can
+  come twice, `seq` tells. `restarted` means that the server started anew.
+- `source: 'file'` reads the log file of the settings from its end to its
+  beginning. `file_change: 'rotated'` means that another file took the name
+  meanwhile: begin again.
+- `readAudit` writes an audit record itself. It returns no authentication codes
+  and does not verify their chain. `damaged_files` and `unreadable_files` name
+  what could not be read. `details` is a value of its own, typed `unknown`. When
+  they are too large, `{ details_left_out_bytes }` says how many bytes were left
+  out.
+- `seq`, `offset`, `time_ns` and `ring_id` are `bigint`; counters are `number`,
+  or `bigint` above 2^53. A `gauge` can be `Infinity` or `NaN`.
+- All three may be repeated after a lost reply. Each has its own kind of reply,
+  so use these methods, not `execute`. The builders `readLog`, `readAudit` and
+  `serverMetrics` make the operation, which has to be the only one of a plain
+  batch: `Batch.build()` and the client refuse it beside another operation, in a
+  transaction, in a nested batch or loop, and in what a subscription delivers.
 
 ### Authentication keys
 

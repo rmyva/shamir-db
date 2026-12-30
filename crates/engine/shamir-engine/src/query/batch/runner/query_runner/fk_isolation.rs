@@ -1,5 +1,6 @@
 use shamir_query_types::batch::BatchError;
 use shamir_query_types::write::{ConflictAction, DVal, InsertConflict, InsertOp, SetOp};
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::interner::Interner;
 
 use crate::query::batch::executor_traits::BatchResolver;
@@ -204,10 +205,11 @@ pub(crate) async fn require_footprint_if_fk_child(
             // this is safe and the right direction for a correctness-gating
             // hook.
             log::warn!(
-                "F-40 fail-closed: require_footprint_if_fk_child: resolve_repo({}) failed ({e}) \
+                "F-40 fail-closed: require_footprint_if_fk_child: resolve_repo({}) failed ({}) \
                  — widening footprint for table_token={table_token} anyway (cannot prove \
                  non-FK-child on discovery failure)",
-                table_ref.repo
+                log_text(&table_ref.repo),
+                log_text(&e)
             );
             tx.require_footprint_for(table_token);
             return;
@@ -231,9 +233,10 @@ pub(crate) async fn require_footprint_if_fk_child(
             // than silently skipping the requirement.
             log::warn!(
                 "F-40 fail-closed: require_footprint_if_fk_child: reverse-FK scan failed for repo \
-                 '{}' ({e}) — widening footprint for table_token={table_token} anyway (cannot prove \
+                 '{}' ({}) — widening footprint for table_token={table_token} anyway (cannot prove \
                  non-FK-child on cache-build failure)",
-                table_ref.repo
+                log_text(&table_ref.repo),
+                log_text(&e)
             );
             tx.require_footprint_for(table_token);
             return;
@@ -305,9 +308,10 @@ pub(crate) async fn implicit_tx_isolation_for_fk_parent(
             // `Snapshot` fallback. See this function's doc comment.
             log::warn!(
                 "F-40 fail-closed: implicit_tx_isolation_for_fk_parent: resolve_repo({}) failed \
-                 ({_e}) — returning Serializable anyway (cannot prove non-FK-parent on discovery \
+                 ({}) — returning Serializable anyway (cannot prove non-FK-parent on discovery \
                  failure)",
-                table_ref.repo
+                log_text(&table_ref.repo),
+                log_text(&_e)
             );
             return shamir_tx::IsolationLevel::Serializable;
         }
@@ -332,7 +336,7 @@ pub(crate) async fn implicit_tx_isolation_for_fk_parent(
                 "F-40 fail-closed: implicit_tx_isolation_for_fk_parent: reverse-FK scan failed for \
                  repo '{}' — returning Serializable anyway (cannot prove non-FK-parent on \
                  cache-build failure)",
-                table_ref.repo
+                log_text(&table_ref.repo)
             );
             return shamir_tx::IsolationLevel::Serializable;
         }

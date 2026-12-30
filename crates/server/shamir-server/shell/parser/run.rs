@@ -26,12 +26,14 @@ use std::iter;
 use std::path::Path;
 
 use clap::Parser as ClapParser;
+use serde_json::Value as Json;
 
 use super::dispatch::dispatch;
 use super::grammar::{command_id, CommandArgs, Mode, ShellArgs};
 use super::help::INTERACTIVE_HELP;
 use super::input::{read_line_bounded, ReadLine};
 use super::session::{end_session, Ctx, Session};
+use crate::shell::commands::LogCli;
 use crate::shell::output::{self, ShellError};
 use crate::shell::terminal;
 use crate::shell::terminal::secret::Terminal;
@@ -238,7 +240,7 @@ fn run_batch(
     }
     let mut session: Option<Session> = None;
     let (id, op, result) = dispatch(shell, Mode::Batch, command, &mut session, runtime, ctx);
-    let lost = connection_lost(&result);
+    let lost = connection_lost(id, &result);
     let exit = output::emit(true, id, op, result);
     if !lost {
         end_session(&mut session, runtime);
@@ -246,17 +248,21 @@ fn run_batch(
     exit
 }
 
-/// Whether the failure leaves nothing to say over this connection.
-fn connection_lost<T>(result: &Result<T, ShellError>) -> bool {
-    matches!(
-        result,
-        Err(ShellError::Connection
-            | ShellError::ConnectionLost
-            | ShellError::WriteLost
-            | ShellError::Timeout
-            | ShellError::HeadWallTime
-            | ShellError::Interrupted)
-    )
+/// Whether the failure leaves nothing to say over this connection. `log
+/// --follow` succeeds with what it has collected and names the failure that has
+/// ended it; Ctrl+C there leaves the connection as it is.
+fn connection_lost(id: &str, result: &Result<Json, ShellError>) -> bool {
+    const LOST: [ShellError; 5] = [
+        ShellError::Connection,
+        ShellError::ConnectionLost,
+        ShellError::WriteLost,
+        ShellError::Timeout,
+        ShellError::HeadWallTime,
+    ];
+    match result {
+        Ok(data) => id == LogCli::ID && LOST.iter().any(|error| data["ended"] == error.code()),
+        Err(error) => *error == ShellError::Interrupted || LOST.contains(error),
+    }
 }
 
 /// The real interactive mode shared by production and the scripted entry;
@@ -326,12 +332,13 @@ fn interactive_loop(
         };
         let (id, _, result) = dispatch(shell, Mode::Interactive, command, session, runtime, ctx);
         if let Some(state) = session.as_mut() {
-            if connection_lost(&result) {
+            if connection_lost(id, &result) {
                 state.live = None;
             }
         }
         // One human record per command; stdout stays silent. Ctrl+C exits
-        // 130 instead of falling back into the input loop.
+        // 130 instead of falling back into the input loop; only `log --follow`
+        // takes it as its end, shows its lines and falls back.
         let interrupted = matches!(result, Err(ShellError::Interrupted));
         if matches!(result, Err(ShellError::ConfirmationRequired)) {
             declined = Some(ShellError::ConfirmationRequired.exit());

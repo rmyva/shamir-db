@@ -267,6 +267,21 @@ impl serde::Serialize for DbResponse {
                 map.serialize_entry(&ids::SESSIONS_ENDED, value)?;
                 map.end()
             }
+            Self::ReadLog(value) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&ids::READ_LOG, value)?;
+                map.end()
+            }
+            Self::ReadAudit(value) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&ids::READ_AUDIT, value)?;
+                map.end()
+            }
+            Self::ServerMetrics(value) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&ids::SERVER_METRICS, value)?;
+                map.end()
+            }
         }
     }
 }
@@ -351,7 +366,10 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                     | ids::AUTH_KEY_REVOKED
                     | ids::SESSIONS_ENDED
                     | ids::REST_SESSION_OPENED
-                    | ids::REST_NONCES_ISSUED => Err(serde::de::Error::custom(
+                    | ids::REST_NONCES_ISSUED
+                    | ids::READ_LOG
+                    | ids::READ_AUDIT
+                    | ids::SERVER_METRICS => Err(serde::de::Error::custom(
                         crate::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_SHAPE,
                     )),
                     _ => Err(serde::de::Error::custom(
@@ -574,6 +592,9 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                         .next_value::<__WireCodecDbResponseAuthKeyRevokedPayload>()
                         .map(|payload| DbResponse::AuthKeyRevoked { kid: payload.kid }),
                     ids::SESSIONS_ENDED => map.next_value().map(DbResponse::SessionsEnded),
+                    ids::READ_LOG => map.next_value().map(DbResponse::ReadLog),
+                    ids::READ_AUDIT => map.next_value().map(DbResponse::ReadAudit),
+                    ids::SERVER_METRICS => map.next_value().map(DbResponse::ServerMetrics),
                     _ => Err(serde::de::Error::custom(
                         crate::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_IDENTIFIER,
                     )),

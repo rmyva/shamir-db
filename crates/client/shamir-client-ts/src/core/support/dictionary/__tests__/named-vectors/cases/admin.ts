@@ -1,7 +1,8 @@
-/** Users, rights, replication, backups, activity and the migrations of the application schema. */
+/** Users, rights, replication, backups, activity, the server's own logs and the migrations of the application schema. */
 
 import {
-  cancelCursorAdmin, cancelRequest, cancelTx, listActivity, listShapeStats, resetShapeStats,
+  cancelCursorAdmin, cancelRequest, cancelTx, listActivity, listShapeStats, readAudit, readLog, resetShapeStats,
+  serverMetrics,
 } from '../../../../../builders/admin/activity/wire.js';
 import {
   accessTree, addGroupMember, chgrp, chmod, chown, createGroup, createUser, dropGroup, dropUser, grantRole, groupId,
@@ -117,6 +118,28 @@ const jobs: readonly NamedCase[] = [
   operation('reset_shape_stats', () => resetShapeStats('main')),
 ];
 
+/** Beyond 2^53, as every time of today in nanoseconds. */
+const times = { from_time_ns: 1_700_000_000_000_000_000n, through_time_ns: 1_700_000_060_000_000_000n };
+
+const server: readonly NamedCase[] = [
+  operation('read_log', () => readLog({
+    source: 'file', min_level: 'warn', target_prefix: 'shamir_server', substring: 'refused', ...times,
+    limit: 50, continuation: 'page-2',
+  }), { covers: ['LogSource:file', 'LogLevel:warn'] }),
+  operation('read_log', () => readLog(), { name: 'read_log of the newest lines' }),
+  ...(['trace', 'debug', 'info', 'error'] as const).map((level) =>
+    operation('read_log', () => readLog({ source: 'ring', min_level: level }), {
+      name: `read_log from ${level}`,
+      covers: ['LogSource:ring', `LogLevel:${level}`],
+    })),
+  operation('read_audit', () => readAudit({
+    ...times, user: 'alice', event: 'restore', result: 'ok', limit: 50, continuation: 'page-2',
+  })),
+  operation('read_audit', () => readAudit(), { name: 'read_audit of the newest records' }),
+  operation('server_metrics', () => serverMetrics({ name_prefix: 'shamir_', limit: 50 })),
+  operation('server_metrics', () => serverMetrics(), { name: 'server_metrics without a filter' }),
+];
+
 const target = { database_identity: RECORD_ID };
 const checksum = (byte: number): number[] => Array<number>(32).fill(byte);
 
@@ -166,4 +189,4 @@ const migrations: readonly NamedCase[] = [
   }),
 ];
 
-export const admin: readonly NamedCase[] = [...access, ...replication, ...jobs, ...migrations];
+export const admin: readonly NamedCase[] = [...access, ...replication, ...jobs, ...server, ...migrations];

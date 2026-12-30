@@ -186,6 +186,9 @@ export async function checkParity(client: ShamirClient): Promise<void> {
   await client.cancelCursorAdmin('db', 1);
   await client.listShapeStats('db', { repo: 'main' });
   await client.resetShapeStats('db', { repo: 'main' });
+  await client.readLog('db');
+  await client.readAudit('db', { user: 'u', from_time_ns: 1n, limit: 10 });
+  await client.serverMetrics('db', { name_prefix: 'shamir_' }, { signal: new AbortController().signal });
   const holds: string[] = (await client.listJournalHolds('db', { repo: 'main' })).map((hold) => hold.id);
   await client.cancelJournalHold('db', { repo: 'main', id: holds[0] ?? 'id' });
 
@@ -269,6 +272,13 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   const users: string[] = activity.rows.map((row) => row.user);
   const shapes: number = (await client.listShapeStats('db', { repo: 'main' })).tracked;
   const backupStage: string = (await client.backupStatus('db')).progress.stage;
+  const log = await client.readLog('db', { source: 'file', min_level: 'warn' });
+  const seqs: (bigint | undefined)[] = log.records.map((line) => line.seq);
+  const next: string | undefined = log.continuation;
+  const audit = await client.readAudit('db');
+  const auditTimes: bigint[] = audit.records.map((record) => record.time_ns);
+  const metric = (await client.serverMetrics('db')).samples[0]?.value;
+  const gauge: number | undefined = metric !== undefined && 'gauge' in metric ? metric.gauge : undefined;
 
   const listed = await client.listAuthKeys();
   const labels: string[] = listed.keys.map((key) => key.label);
@@ -278,6 +288,7 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   console.log(ids, status, touched, pending, version, visible, restReply, restKind, more, rows);
   console.log(changed, changedAt, found, ran, aliases, settled, serverVersion, opId, users, shapes);
   console.log(backupStage, labels, txId, abortCode, snapshot, floor, blocker);
+  console.log(seqs, next, log.truncated, auditTimes, gauge);
 }
 
 void check();

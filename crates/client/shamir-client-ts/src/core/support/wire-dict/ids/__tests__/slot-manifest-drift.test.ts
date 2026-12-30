@@ -166,14 +166,14 @@ function assertFrozen(rows: readonly SlotRow[]): void {
       .sort((left, right) => left - right);
     // The authorized id set per root (`manifest.rs::validate_closure`):
     // the DB roots keep their pinned tombstone holes, the key-admin ids 28-31,
-    // the session-end ids (requests 32-33, response 32) and the REST session
-    // ids (requests 34-35, responses 33-34); DbResponse is a full contiguous
-    // slab again; ReplyRecord is the sparse exception; every other root is the
+    // the session-end ids (requests 32-33, response 32), the REST session
+    // ids (requests 34-35, responses 33-34) and the server's own reads
+    // (responses 35-37); DbResponse is a full contiguous slab again; ReplyRecord is the sparse exception; every other root is the
     // contiguous slab 0..=max.
     const expected = root === 'DbRequest'
       ? [...range(0, 22), ...range(28, 35)]
       : root === 'DbResponse'
-        ? range(0, 34)
+        ? range(0, 37)
         : root === 'ReplyRecord'
           ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 25, 26, 27]
           : ids.map((_id, index) => index);
@@ -249,14 +249,14 @@ const rows = parseManifest(manifestText);
 describe('frozen slot/role manifest', () => {
   it('manifest_shape_is_the_pinned_slot_set_per_root', () => {
     assertFrozen(rows);
-    expect(rows.length, 'frozen manifest size').toBe(135);
+    expect(rows.length, 'frozen manifest size').toBe(138);
   });
 
   it('db_roots_agree_with_the_generated_id_tables', () => {
     assertDbRoot('DbRequest', DB_REQUEST_IDS, DB_REQUEST_COUNT, rows);
     assertDbRoot('DbResponse', DB_RESPONSE_IDS, DB_RESPONSE_COUNT, rows);
     expect(DB_REQUEST_COUNT, 'request root size').toBe(27);
-    expect(DB_RESPONSE_COUNT, 'response root size').toBe(31);
+    expect(DB_RESPONSE_COUNT, 'response root size').toBe(34);
     expect(reservedIds(rows, 'DbRequest'), 'request tombstones').toEqual([13, 14, 15, 16]);
     expect(reservedIds(rows, 'DbResponse'), 'response tombstones').toEqual([7, 8, 9, 10]);
   });

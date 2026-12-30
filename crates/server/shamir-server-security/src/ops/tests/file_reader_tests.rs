@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -247,6 +247,13 @@ fn the_source_opens_the_file_that_has_the_name_now() {
     fs::rename(&path, dir.path().join("server.log.1")).expect("rotate");
     fs::write(&path, SECOND).expect("new file");
     assert_eq!(last(&source), "second");
+}
+
+#[test]
+fn what_is_no_regular_file_is_no_log_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let refused = LogFileSource::resolve(&configured(dir.path())).expect_err("a directory");
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 }
 
 /// The logger follows a link in the configured path, so the reader must, too;

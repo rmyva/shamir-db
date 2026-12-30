@@ -8,6 +8,7 @@
 //! (non-wire) accessors that reconstruct the legacy pair for tests.
 
 use shamir_query_types::wire::{nesting_limit_in, DbResponse, WireFault, WireFaultCode};
+use shamir_types::core::bounded_text::log_text;
 
 /// Map a stable error classification onto the numeric fault-code namespace.
 /// A label with no decision (a function's or a validator's own) maps to the
@@ -386,7 +387,7 @@ fn decode_member_hint(message: &str) -> Option<u64> {
 pub fn validator_refusal_response(fault: &WireFault, message: &str) -> DbResponse {
     tracing::warn!(
         fault = fault.code.label(),
-        cause = %message,
+        cause = %log_text(message),
         "request refused by a structured fault",
     );
     DbResponse::Error {
@@ -418,12 +419,13 @@ pub fn db_error_response(code: impl Into<String>, message: impl std::fmt::Displa
     // its classification, the refused member (when the decoder named one)
     // and the server-owned cause here, at warn, so a bare
     // `WireFault { code, .. }` on the client always has a matching line in
-    // the server log.
+    // the server log. The cause may repeat a text of the request, and the code
+    // may be one of a stored function: both are bounded.
     tracing::warn!(
-        code = %legacy_code,
+        code = %log_text(&legacy_code),
         fault = fault_code.label(),
         member = grammar_member,
-        cause = %message,
+        cause = %log_text(&message),
         "request refused; classified as a wire fault",
     );
     DbResponse::Error {

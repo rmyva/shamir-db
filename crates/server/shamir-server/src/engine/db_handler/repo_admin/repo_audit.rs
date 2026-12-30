@@ -823,6 +823,47 @@ mod refused_read_audit;
 pub(in crate::engine::db_handler) use refused_read_audit::enqueue_refused_read_audit;
 pub(in crate::engine::db_handler) use refused_read_audit::enqueue_typed_read_audit;
 
+/// Writes the event of an operation that must not happen unseen, and waits
+/// until it is on the disk. `false` means that it may not be, and the caller
+/// refuses the operation. The returned writer blocks: call it on the blocking
+/// pool.
+pub(in crate::engine::db_handler) fn required_event(
+    audit: &Arc<AuditChainWriter>,
+    session: &Session,
+    event: &'static str,
+) -> impl FnOnce(Vec<u8>) -> bool + Send + 'static {
+    let audit = Arc::clone(audit);
+    let transport = transport_name(session.transport_kind);
+    let username = session.username.clone();
+    let mut session_prefix = [0u8; 8];
+    session_prefix.copy_from_slice(&session.session_id[..8]);
+    move |details| {
+        let now_ns = match UnixNanos::try_now() {
+            Ok(now) => now.as_u64(),
+            Err(error) => {
+                tracing::error!(%error, event, "audit append skipped: clock unavailable");
+                return false;
+            }
+        };
+        let written = audit
+            .append(
+                event,
+                transport,
+                username,
+                "",
+                session_prefix,
+                "ok",
+                details,
+                now_ns,
+            )
+            .and_then(|_| audit.flush());
+        if let Err(error) = &written {
+            tracing::error!(%error, event, "a required event is not in the audit log");
+        }
+        written.is_ok()
+    }
+}
+
 pub(super) fn repo_audit_observer(
     audit: Arc<AuditChainWriter>,
     session: &Session,

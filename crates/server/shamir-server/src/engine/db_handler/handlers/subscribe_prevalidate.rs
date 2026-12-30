@@ -135,6 +135,12 @@ async fn prevalidate_subscriptions(
                 "a reactive delivery may not run an audited operator action",
             )));
         }
+        if delivers_server_reads(&op.deliver) {
+            return Some(Box::new(crate::db_handler::db_error_response(
+                "unsupported_operation",
+                "a reactive delivery may not read the log, the audit log or the metrics",
+            )));
+        }
         if writes_into_a_source(op) {
             return Some(Box::new(crate::db_handler::db_error_response(
                 "unsupported_operation",
@@ -201,6 +207,21 @@ fn delivers_audited_ops(deliver: &DeliverMode) -> bool {
         matches!(
             visit.entry.op,
             BatchOp::AlterRepo(_) | BatchOp::CancelJournalHold(_)
+        )
+    })
+}
+
+/// The log, the audit log and the metrics are read by a request of their own,
+/// never by the engine that runs a delivery. Reading the audit log is audited,
+/// too.
+fn delivers_server_reads(deliver: &DeliverMode) -> bool {
+    let DeliverMode::Batch(sub) = deliver else {
+        return false;
+    };
+    BatchTreeVisitor::new(&sub.batch.queries).any(|visit| {
+        matches!(
+            visit.entry.op,
+            BatchOp::ReadLog(_) | BatchOp::ReadAudit(_) | BatchOp::ServerMetrics(_)
         )
     })
 }

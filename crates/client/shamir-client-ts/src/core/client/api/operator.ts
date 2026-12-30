@@ -1,7 +1,7 @@
 /**
  * The operator calls of a session: cancellation, shape statistics, operator
- * status, point read, replication pull, journal holds, online backup and
- * logical export.
+ * status, the server's log, audit log and metrics, point read, replication
+ * pull, journal holds, online backup and logical export.
  *
  * PLATFORM-AGNOSTIC.
  */
@@ -12,6 +12,7 @@ import { getRecord as getRecordRequest, operatorStatus as statusRequest } from '
 import { cancelJournalHold, listJournalHolds } from '../../builders/stream/replication.js';
 import type { BatchOpInput, BatchResponse } from '../../types/write/batch.js';
 import type { WireValue } from '../../types/write/write.js';
+import type { ReadAuditReply, ReadLogReply, ServerMetricsReply } from '../../types/access/observe.js';
 import type { JournalHold, ReplRequest, ReplResponse } from '../../types/stream/replication.js';
 import type {
   BackupStatusReceipt,
@@ -57,6 +58,28 @@ export async function listShapeStats(send: Send, db: string, op: BatchOpInput): 
 
 export async function resetShapeStats(send: Send, db: string, op: BatchOpInput): Promise<void> {
   expectKind(await sendOp(send, db, op), 'shape_stats_reset');
+}
+
+/**
+ * A reply whose members stand beside its kind. The kind is dropped in place: a
+ * copy would lose the mark of the members that stay `bigint`.
+ */
+async function ownReply(send: Send, db: string, op: BatchOpInput, kind: string): Promise<Rec> {
+  const reply = expectKind(await sendOp(send, db, op), kind);
+  delete reply['kind'];
+  return reply;
+}
+
+export async function readLog(send: Send, db: string, op: BatchOpInput): Promise<ReadLogReply> {
+  return await ownReply(send, db, op, 'read_log') as unknown as ReadLogReply;
+}
+
+export async function readAudit(send: Send, db: string, op: BatchOpInput): Promise<ReadAuditReply> {
+  return await ownReply(send, db, op, 'read_audit') as unknown as ReadAuditReply;
+}
+
+export async function serverMetrics(send: Send, db: string, op: BatchOpInput): Promise<ServerMetricsReply> {
+  return await ownReply(send, db, op, 'server_metrics') as unknown as ServerMetricsReply;
 }
 
 /** The one typed record an admin op answers with. */

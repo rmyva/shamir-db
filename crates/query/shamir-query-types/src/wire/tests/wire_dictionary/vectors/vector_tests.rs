@@ -12,6 +12,7 @@
 
 use super::subscription_vectors::{observe_reject, roundtrip, Expected, ObserveFn, RoundtripFn};
 use super::vector_parse::{expected_from_name, parse_vector};
+use crate::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use crate::admin::types::function_ops::{
     AlterFunctionOp, CheckFunctionOp, CheckFunctionSpec, CreateFunctionOp, DropFunctionOp,
     RenameFunctionOp,
@@ -88,6 +89,9 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     ("ActivityRow", roundtrip::<ActivityRow>),
     ("ResetShapeStatsReq", roundtrip::<ResetShapeStatsReq>),
     ("ListShapeStatsReq", roundtrip::<ListShapeStatsReq>),
+    ("ReadLogReq", roundtrip::<ReadLogReq>),
+    ("ReadAuditReq", roundtrip::<ReadAuditReq>),
+    ("ServerMetricsReq", roundtrip::<ServerMetricsReq>),
     // Round B2 roots (`roots_side/` oracles): numeric root = one-entry map
     // `{id: payload}`, unit variants as the bare id.
     ("DbRequest", roundtrip::<DbRequest>),

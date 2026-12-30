@@ -31,6 +31,7 @@ use super::config::NodeMode;
 use super::cursor_handlers::error_response;
 use super::handler::{abandon_with_session, SlowExecute};
 use super::handlers::backup_handlers;
+use super::handlers::guards::operator::observe;
 use super::operator_state::table_unavailable_response;
 use super::repo_audit;
 use super::scope_fence;
@@ -149,14 +150,18 @@ impl ShamirDbHandler {
         } else {
             reservation_bytes.min(RESULT_BUDGET_FLOOR)
         };
-        let reservation =
-            self.byte_budget
-                .acquire_for_session_cancellable(session.session_id, upfront, cancel);
-        let guard = tokio::time::timeout(RESPONSE_BUDGET_WAIT, reservation)
-            .await
-            .map_err(|_| server_busy_response())?
-            .ok_or_else(|| error_response(&BatchError::Cancelled))?;
-        let budget_growth = if upfront < reservation_bytes {
+        let (budget, id) = (&self.byte_budget, session.session_id);
+        let guard = if observe::server_read(batch).is_some() {
+            // Never waits: a page of the server's own state takes what is free.
+            budget.try_acquire_for_session(id, 0)
+        } else {
+            let reservation = budget.acquire_for_session_cancellable(id, upfront, cancel);
+            tokio::time::timeout(RESPONSE_BUDGET_WAIT, reservation)
+                .await
+                .map_err(|_| server_busy_response())?
+        }
+        .ok_or_else(|| error_response(&BatchError::Cancelled))?;
+        let budget_growth = if guard.bytes_reserved() < reservation_bytes {
             self.byte_budget.growth(&guard, reservation_bytes, true)
         } else {
             None
@@ -282,6 +287,9 @@ impl ShamirDbHandler {
                     // node-local telemetry, not the batch's data view).
                     BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
                     BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
+                    BatchOp::ReadLog(_) => Some("ReadLog"),
+                    BatchOp::ReadAudit(_) => Some("ReadAudit"),
+                    BatchOp::ServerMetrics(_) => Some("ServerMetrics"),
                     _ => None,
                 };
                 if let Some(name) = control_op {
@@ -541,6 +549,8 @@ impl ShamirDbHandler {
                 } else {
                     error_response(&BatchError::Cancelled)
                 }
+            } else if let Some(read) = observe::server_read(&batch) {
+                on_heap(|| self.read_server(session, &batch, read, &in_flight)).await
             } else {
                 // Always await the DB; dropping it can interrupt a commit.
                 let repo_observer = self

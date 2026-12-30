@@ -176,6 +176,9 @@ pub struct ServerHandle {
     pub(in crate::engine::server) backup_schedule_task: Option<(DropGuard, JoinHandle<()>)>,
     /// Optional observability HTTP server.
     pub(in crate::engine::server) observability: Option<crate::observability::ObservabilityHandle>,
+    /// The collection of the metrics while the HTTP server is off; it stops
+    /// where the HTTP server does.
+    pub(in crate::engine::server) metrics_only: Option<crate::observability::MetricsHandle>,
     /// Periodic meta-snapshot task (M2 — persistent lockout + rate-limit
     /// state). One 60s tick persists BOTH the lockout store and the
     /// rate-limiter buckets. Awaited on shutdown so the fjall `server_meta`
@@ -570,6 +573,9 @@ impl ServerHandle {
         if let Some(obs) = &self.observability {
             obs.cancel();
         }
+        if let Some(metrics) = &self.metrics_only {
+            metrics.cancel();
+        }
         tracing::debug!(stage = "schedule_join", "shutdown stage");
         // Do not abort: an in-flight copy or retention operation must finish
         // cleanup. This is the ORIGINAL position — before the repository flush
@@ -778,6 +784,20 @@ impl ServerHandle {
                     );
                     report.add_error(ERR_OBS_SHUTDOWN.to_string());
                 }
+            }
+        }
+        //    Without the HTTP server the poller stands alone.
+        if let Some(metrics) = self.metrics_only {
+            let (metrics_deadline, _) = early_stage_bound(early_cutoff, OBS_SHUTDOWN_TIMEOUT);
+            if !matches!(
+                tokio::time::timeout_at(metrics_deadline, metrics.shutdown()).await,
+                Ok(true)
+            ) {
+                tracing::warn!(
+                    timeout = ?OBS_SHUTDOWN_TIMEOUT,
+                    "shutdown: the metrics poller is still running",
+                );
+                report.add_error(ERR_OBS_POLLER_RUNNING.to_string());
             }
         }
         // 6. Join meta-snapshot task; its final write may wait on the blocking pool.

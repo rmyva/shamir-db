@@ -140,6 +140,9 @@ fn variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SessionsEnded(_) => "SessionsEnded",
         DbResponse::RestSessionOpened { .. } => "RestSessionOpened",
         DbResponse::RestNoncesIssued { .. } => "RestNoncesIssued",
+        DbResponse::ReadLog(_) => "ReadLog",
+        DbResponse::ReadAudit(_) => "ReadAudit",
+        DbResponse::ServerMetrics(_) => "ServerMetrics",
     }
 }
 
@@ -386,6 +389,13 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
                 ttl_ms: 30_000,
             },
         ),
+        ("ReadLog", 35, DbResponse::ReadLog(Default::default())),
+        ("ReadAudit", 36, DbResponse::ReadAudit(Default::default())),
+        (
+            "ServerMetrics",
+            37,
+            DbResponse::ServerMetrics(Default::default()),
+        ),
     ]
 }
 
@@ -407,7 +417,7 @@ const BLOCKED: &[&str] = &[];
 // ---------------------------------------------------------------------------
 
 #[test]
-fn db_response_numeric_oracle_exhaustive_all_31_variants() {
+fn db_response_numeric_oracle_exhaustive_all_34_variants() {
     assert_eq!(
         BLOCKED.len(),
         0,
@@ -415,7 +425,7 @@ fn db_response_numeric_oracle_exhaustive_all_31_variants() {
     );
 
     let table = samples();
-    assert_eq!(table.len(), 31, "DbResponse must keep 31 variants");
+    assert_eq!(table.len(), 34, "DbResponse must keep 34 variants");
 
     let mut failures: Vec<String> = Vec::new();
 

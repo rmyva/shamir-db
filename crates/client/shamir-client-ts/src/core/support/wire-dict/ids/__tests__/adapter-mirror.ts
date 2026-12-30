@@ -583,6 +583,7 @@ const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // System/Admin(42)/User(73) event frames (`event_tests.rs`,
   // `vectors/numeric_vectors.json`).
   'Actor',
+  'MetricValue', // #2831: the vector `dbresponse-server-metrics` pins both newtype variants.
 ]);
 
 const C4C1_SLICE_ADDITIONS: ReadonlySet<string> = new Set([
@@ -668,6 +669,7 @@ const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'ReplRepoInfo', 'ReplTableInfo',
   'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp',
   'InsertConflict', // round numeric-fktsgen: target is the Vec<IdPath> widening.
+  'MetricSample', 'MetricBucket', 'MetricQuantile', // #2831: `f64` members (vector `dbresponse-server-metrics`).
 ]);
 // Round C4f item 4 addition-gate mirror (of `C4F_SLICE_ADDITIONS` in
 // `../nested-seeds.ts`): a struct closing over `StatusRepository` OR the

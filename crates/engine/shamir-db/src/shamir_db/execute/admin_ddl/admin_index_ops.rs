@@ -6,6 +6,7 @@ use crate::query::batch::{BatchError, BatchOp};
 use crate::query::read::{DdlOpKind, DdlOpState, DdlOpStatus, QueryResult};
 use crate::types::value::QueryValue;
 use log::error;
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
@@ -204,7 +205,8 @@ impl ShamirAdminExecutor {
                 "DDL op #1069: failed to write InProgress status for DROP INDEX '{}': {}. \
                  Crash-safety contract weakened — if this process crashes before Succeeded \
                  is written, polling will not find the op.",
-                op.drop_index, e
+                log_text(&op.drop_index),
+                log_text(&e)
             );
         }
         // Release repo admission BEFORE the DDL itself re-admits — the
@@ -456,7 +458,9 @@ impl ShamirAdminExecutor {
                 "DDL op #1069: failed to write InProgress status for RENAME INDEX '{} → '{}': {}. \
                  Crash-safety contract weakened — if this process crashes before Succeeded \
                  is written, polling will not find the op.",
-                op.rename_index, op.to, e
+                log_text(&op.rename_index),
+                log_text(&op.to),
+                log_text(&e)
             );
         }
         // Release repo admission BEFORE the DDL itself re-admits — the

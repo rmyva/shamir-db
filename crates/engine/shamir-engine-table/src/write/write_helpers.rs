@@ -12,6 +12,7 @@ use shamir_query_types::read::FieldTarget;
 use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::rejected_fault::RejectedFault;
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -220,8 +221,9 @@ pub(crate) fn apply_transforms(
                         Err(e) => {
                             log::warn!(
                                 "computed default for field '{}' failed to \
-                                 evaluate, skipping stamp (fail-open): {e}",
-                                field
+                                 evaluate, skipping stamp (fail-open): {}",
+                                field,
+                                log_text(&e)
                             );
                         }
                     }

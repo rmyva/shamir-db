@@ -238,6 +238,9 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
+/// Columns of a line from its number to its result.
+const COLUMNS_BEFORE_DETAILS: usize = 8;
+
 /// Public fields decoded from an audit line; chain authentication remains local.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuditProjection {
@@ -268,13 +271,70 @@ pub(crate) fn parse_audit_projection(line: &str) -> Result<AuditProjection, Appe
     })
 }
 
+/// The columns before the details, from the beginning of a line that is not
+/// read whole, and where the details begin. `None` when `head` does not have
+/// all of these columns.
+pub(crate) fn parse_audit_head(head: &[u8]) -> Option<(AuditProjection, usize)> {
+    let mut tabs = (0..head.len()).filter(|at| head[*at] == b'\t');
+    let end = tabs.nth(COLUMNS_BEFORE_DETAILS - 1)?;
+    let columns = std::str::from_utf8(&head[..end]).ok()?;
+    let first = first_columns(&mut columns.split('\t')).ok()?;
+    Some((first, end + 1))
+}
+
 /// Parse one fixed-format log line back into an [`AuditEntry`].
 fn line_to_entry(line: &str) -> Result<AuditEntry, AppenderError> {
-    let invalid = |msg: &'static str| {
-        AppenderError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
-    };
-
     let mut cols = line.splitn(11, '\t');
+    let first = first_columns(&mut cols)?;
+
+    let details = URL_SAFE_NO_PAD
+        .decode(
+            cols.next()
+                .ok_or_else(|| invalid("missing details_canonical_msgpack"))?,
+        )
+        .map_err(|_| invalid("details_canonical_msgpack: invalid base64url"))?;
+
+    let prev_hmac_v = URL_SAFE_NO_PAD
+        .decode(cols.next().ok_or_else(|| invalid("missing prev_hmac"))?)
+        .map_err(|_| invalid("prev_hmac: invalid base64url"))?;
+    if prev_hmac_v.len() != 32 {
+        return Err(invalid("prev_hmac not 32 bytes"));
+    }
+    let mut prev_hmac = [0u8; 32];
+    prev_hmac.copy_from_slice(&prev_hmac_v);
+
+    let hmac_v = URL_SAFE_NO_PAD
+        .decode(cols.next().ok_or_else(|| invalid("missing hmac"))?)
+        .map_err(|_| invalid("hmac: invalid base64url"))?;
+    if hmac_v.len() != 32 {
+        return Err(invalid("hmac not 32 bytes"));
+    }
+    let mut hmac = [0u8; 32];
+    hmac.copy_from_slice(&hmac_v);
+
+    Ok(AuditEntry {
+        seq: first.seq,
+        ts_ns: first.ts_ns,
+        event: first.event,
+        transport: first.transport,
+        user: first.user,
+        ip_subnet: first.ip_subnet,
+        session_id_prefix: first.session_id_prefix,
+        result: first.result,
+        details_canonical_msgpack: details,
+        prev_hmac,
+        hmac,
+    })
+}
+
+fn invalid(msg: &'static str) -> AppenderError {
+    AppenderError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+}
+
+/// The [`COLUMNS_BEFORE_DETAILS`]; the details stay empty.
+fn first_columns<'a>(
+    cols: &mut impl Iterator<Item = &'a str>,
+) -> Result<AuditProjection, AppenderError> {
     let seq: u64 = cols
         .next()
         .ok_or_else(|| invalid("missing seq"))?
@@ -304,32 +364,7 @@ fn line_to_entry(line: &str) -> Result<AuditEntry, AppenderError> {
 
     let result = unescape_field(cols.next().ok_or_else(|| invalid("missing result"))?);
 
-    let details = URL_SAFE_NO_PAD
-        .decode(
-            cols.next()
-                .ok_or_else(|| invalid("missing details_canonical_msgpack"))?,
-        )
-        .map_err(|_| invalid("details_canonical_msgpack: invalid base64url"))?;
-
-    let prev_hmac_v = URL_SAFE_NO_PAD
-        .decode(cols.next().ok_or_else(|| invalid("missing prev_hmac"))?)
-        .map_err(|_| invalid("prev_hmac: invalid base64url"))?;
-    if prev_hmac_v.len() != 32 {
-        return Err(invalid("prev_hmac not 32 bytes"));
-    }
-    let mut prev_hmac = [0u8; 32];
-    prev_hmac.copy_from_slice(&prev_hmac_v);
-
-    let hmac_v = URL_SAFE_NO_PAD
-        .decode(cols.next().ok_or_else(|| invalid("missing hmac"))?)
-        .map_err(|_| invalid("hmac: invalid base64url"))?;
-    if hmac_v.len() != 32 {
-        return Err(invalid("hmac not 32 bytes"));
-    }
-    let mut hmac = [0u8; 32];
-    hmac.copy_from_slice(&hmac_v);
-
-    Ok(AuditEntry {
+    Ok(AuditProjection {
         seq,
         ts_ns,
         event,
@@ -338,9 +373,7 @@ fn line_to_entry(line: &str) -> Result<AuditEntry, AppenderError> {
         ip_subnet,
         session_id_prefix,
         result,
-        details_canonical_msgpack: details,
-        prev_hmac,
-        hmac,
+        details_canonical_msgpack: Vec::new(),
     })
 }
 

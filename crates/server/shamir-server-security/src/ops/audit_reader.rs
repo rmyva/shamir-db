@@ -2,7 +2,8 @@
 //! never locks, blocks or changes the appender.
 use super::regular_file::{entry_id, open_regular, FileId};
 use crate::security::observability::logging::audit_appender::{
-    archive_number, chain_order, parse_audit_projection, FjallAuditAppender,
+    archive_number, chain_order, parse_audit_head, parse_audit_projection, AuditProjection,
+    FjallAuditAppender,
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -10,10 +11,22 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Deserialize;
+use shamir_connect::server::audit_chain::MAX_RECORD_BYTES;
+use shamir_types::types::value::QueryValue;
+
 const ACTIVE_NAME: &str = "audit.log";
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_RECORDS: usize = 4096;
+/// Longest row that the appender writes, with its delimiter.
+const MAX_ROW_BYTES: u64 = MAX_RECORD_BYTES as u64 + 1;
+/// Room for the columns before the details of a row that is not read whole.
+const HEAD_BYTES: u64 = 8 * 1024;
+/// The two authentication codes after the details, each with its tab.
+const CODES_BYTES: u64 = 2 * 44;
+/// Far deeper than any event; an edited file must not exhaust the stack.
+const MAX_DETAILS_DEPTH: usize = 64;
 /// Empty and unreadable files use up no budget, but each one is opened.
 const MAX_PAGE_FILES: usize = 64;
 
@@ -27,7 +40,8 @@ pub struct AuditContinuation {
     pub file_id: Option<[u64; 2]>,
     /// Exclusive end of the next backwards window.
     pub offset: u64,
-    /// End of an already reported oversized row while seeking its start.
+    /// End of an already reported row while its start is sought: it is longer
+    /// than any that the appender writes.
     pub discard_end: u64,
     /// Newest archive when the active file was opened. A rotation during the
     /// walk only adds newer ones, which do not belong to it.
@@ -90,6 +104,9 @@ pub struct AuditRecord {
     pub session_id_prefix: [u8; 8],
     pub result: String,
     pub details_canonical_msgpack: Vec<u8>,
+    /// Bytes of the details that were left out: those of a row over one MiB are
+    /// not read, and the details are empty then. Zero for any other record.
+    pub left_out_details: u64,
 }
 #[derive(Debug, Clone, Default)]
 pub struct AuditFilter {
@@ -120,6 +137,8 @@ struct PageLimits<'a> {
 pub struct AuditPage {
     /// Newest first.
     pub records: Vec<AuditRecord>,
+    /// Name of the file that holds the last record.
+    pub last_record_file: Option<String>,
     /// `None` once the whole history has been read.
     pub continuation: Option<AuditContinuation>,
     pub bytes_read: usize,
@@ -139,6 +158,15 @@ impl AuditPage {
     fn name_damage(&mut self, name: &str) {
         if self.damaged_files.last().is_none_or(|last| last != name) {
             self.damaged_files.push(name.to_owned());
+        }
+    }
+
+    fn take(&mut self, record: AuditRecord, name: &str, limits: &PageLimits<'_>) {
+        if limits.filter.matches(&record) {
+            self.records.push(record);
+            if self.last_record_file.as_deref() != Some(name) {
+                self.last_record_file = Some(name.to_owned());
+            }
         }
     }
 
@@ -175,20 +203,80 @@ impl AuditPage {
             let left = &mut bytes[..extra];
             read_at(file, end - size as u64, left, &mut self.bytes_read)?;
         }
-        self.consume(&bytes, cursor, limits);
+        if self.consume(&bytes, cursor, limits) {
+            self.pass_long_row(file, &bytes, cursor, limits)?;
+        }
         Ok(())
     }
 
+    /// Passes the row at the cursor, whose end is in `seen` and which does not
+    /// fit into a window. Its first columns tell who did what and when.
+    fn pass_long_row(
+        &mut self,
+        file: &mut File,
+        seen: &[u8],
+        cursor: &mut AuditContinuation,
+        limits: &PageLimits<'_>,
+    ) -> io::Result<()> {
+        let end = cursor.offset;
+        let (start, found) = self.row_start(file, end, seen.len() as u64)?;
+        cursor.offset = start;
+        let mut record = None;
+        if found {
+            let mut head = vec![0; (end - start).min(HEAD_BYTES) as usize];
+            read_at(file, start, &mut head, &mut self.bytes_read)?;
+            record = parse_long_row(&head, end - start);
+        } else {
+            cursor.discard_end = end;
+        }
+        let name = cursor.file_name();
+        match record {
+            Some(record) if seen.ends_with(b"\n") => self.take(record, &name, limits),
+            _ => {
+                self.too_long_lines += 1;
+                self.name_damage(&name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the row begins that ends at `end` and has no delimiter in its last
+    /// `seen` bytes, or `false` with the place where the search has ended: no
+    /// row of the appender is so long.
+    fn row_start(&mut self, file: &mut File, end: u64, seen: u64) -> io::Result<(u64, bool)> {
+        let mut chunk = vec![0; MAX_PAGE_BYTES];
+        let mut start = end - seen;
+        while start > 0 {
+            if end - start > MAX_ROW_BYTES {
+                return Ok((start, false));
+            }
+            let size = start.min(MAX_PAGE_BYTES as u64) as usize;
+            let part = &mut chunk[..size];
+            start -= size as u64;
+            read_at(file, start, part, &mut self.bytes_read)?;
+            if let Some(i) = part.iter().rposition(|b| *b == b'\n') {
+                return Ok((start + i as u64 + 1, true));
+            }
+        }
+        Ok((0, true))
+    }
+
     // A row is complete only at BOF or after a visible LF. Leave a partial
-    // left edge for the next full window unless even a fresh page cannot fit it.
-    fn consume(&mut self, bytes: &[u8], cursor: &mut AuditContinuation, limits: &PageLimits<'_>) {
+    // left edge for the next full window; `true` when even a fresh page cannot
+    // fit the row at the cursor.
+    fn consume(
+        &mut self,
+        bytes: &[u8],
+        cursor: &mut AuditContinuation,
+        limits: &PageLimits<'_>,
+    ) -> bool {
         let name = cursor.file_name();
         let start = cursor.offset - bytes.len() as u64;
         let mut end = bytes.len();
         if cursor.discard_end != 0 {
             let Some(i) = bytes.iter().rposition(|b| *b == b'\n') else {
                 cursor.offset = start;
-                return;
+                return false;
             };
             end = i + 1;
             cursor.offset = start + end as u64;
@@ -204,31 +292,23 @@ impl AuditPage {
                 .iter()
                 .rposition(|b| *b == b'\n')
                 .map_or(0, |i| i + 1);
+            if end - left > MAX_LINE_BYTES {
+                return true;
+            }
             if left == 0 && start > 0 {
-                if end > MAX_LINE_BYTES {
-                    self.too_long_lines += 1;
-                    self.name_damage(&name);
-                    cursor.discard_end = cursor.offset;
-                    cursor.offset = start;
-                }
                 break;
             }
-            if end - left > MAX_LINE_BYTES {
-                self.too_long_lines += 1;
-                self.name_damage(&name);
-            } else {
-                match parse_record(&bytes[left..end]) {
-                    Some(record) if limits.filter.matches(&record) => self.records.push(record),
-                    Some(_) => {}
-                    None => {
-                        self.damaged_lines += 1;
-                        self.name_damage(&name);
-                    }
+            match parse_record(&bytes[left..end]) {
+                Some(record) => self.take(record, &name, limits),
+                None => {
+                    self.damaged_lines += 1;
+                    self.name_damage(&name);
                 }
             }
             end = left;
             cursor.offset = start + end as u64;
         }
+        false
     }
 }
 
@@ -260,9 +340,13 @@ impl AuditReader {
     ///
     /// Reads at most `byte_budget` bytes (capped at one MiB), with one
     /// exception: a page always gets on, so the window of its FIRST row grows
-    /// until the row fits, up to one MiB plus a delimiter. `bytes_read` counts
-    /// all of it. Finding the files and their order reads no content. A zero
-    /// budget or limit opens nothing, and one page opens at most 64 files.
+    /// until the row fits, up to one MiB plus a delimiter. A longer row is
+    /// passed on the same page: it is read back to its beginning, MiB by MiB,
+    /// and its record comes without the details. Only a row longer than any
+    /// that the appender writes takes several pages and is counted instead.
+    /// `bytes_read` counts all of it. Finding the files and their order reads
+    /// no content. A zero budget or limit opens nothing, and one page opens at
+    /// most 64 files.
     ///
     /// A file that cannot be opened or read is named in the page and skipped,
     /// also between two pages. A continuation is refused as stale when its
@@ -427,7 +511,25 @@ fn read_at(file: &mut File, start: u64, mut bytes: &mut [u8], total: &mut usize)
 fn parse_record(bytes: &[u8]) -> Option<AuditRecord> {
     let line = std::str::from_utf8(bytes.strip_suffix(b"\n")?).ok()?;
     let p = parse_audit_projection(line).ok()?;
+    if !is_one_value(&p.details_canonical_msgpack) {
+        return None;
+    }
+    Some(record_of(p))
+}
+
+/// The record of a row of `length` bytes that begins with `head`.
+fn parse_long_row(head: &[u8], length: u64) -> Option<AuditRecord> {
+    let (first, details_at) = parse_audit_head(head)?;
+    // Three bytes of the details are four characters of the row.
+    let text = length.saturating_sub(details_at as u64 + CODES_BYTES + 1);
     Some(AuditRecord {
+        left_out_details: text / 4 * 3 + text % 4 * 3 / 4,
+        ..record_of(first)
+    })
+}
+
+fn record_of(p: AuditProjection) -> AuditRecord {
+    AuditRecord {
         seq: p.seq,
         time_ns: p.ts_ns,
         event: p.event,
@@ -437,7 +539,17 @@ fn parse_record(bytes: &[u8]) -> Option<AuditRecord> {
         session_id_prefix: p.session_id_prefix,
         result: p.result,
         details_canonical_msgpack: p.details_canonical_msgpack,
-    })
+        left_out_details: 0,
+    }
+}
+
+/// Details are nothing or exactly one MessagePack value.
+fn is_one_value(details: &[u8]) -> bool {
+    let mut decoder = rmp_serde::Deserializer::new(io::Cursor::new(details));
+    decoder.set_max_depth(MAX_DETAILS_DEPTH);
+    details.is_empty()
+        || (QueryValue::deserialize(&mut decoder).is_ok()
+            && decoder.position() == details.len() as u64)
 }
 
 fn stale() -> io::Error {

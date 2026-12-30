@@ -12,6 +12,7 @@ use serde_json::{json, Value as Json};
 use shamir_query_types::write::DVal;
 use shamir_types::types::value::QueryValue;
 
+use super::log_line::log_line;
 use super::ShellError;
 
 /// Projection recursion bound; exceeding it is a typed error, not a stack
@@ -22,6 +23,10 @@ const MAX_PROJECTION_DEPTH: usize = 32;
 /// backed up to a whole escape boundary, so an escape sequence is never cut
 /// mid-sequence.
 const HUMAN_VALUE_MAX_CHARS: usize = 200;
+
+/// The same cap for a line of the server log: its message comes last, so a cut
+/// takes nothing else.
+const HUMAN_LOG_LINE_MAX_CHARS: usize = 1000;
 
 /// Cap for human field labels in `char`s; labels are peer-supplied map keys
 /// (already sanitized), capped with the same escape-safe truncation as
@@ -223,6 +228,9 @@ fn write_human_result(stderr: &mut dyn Write, command: &str, data: &Json) {
             | "data query"
             | "data apply"
             | "data watch"
+            | "log"
+            | "audit"
+            | "metrics"
             | "shapes list"
             | "holds list"
             | "validator list"
@@ -245,9 +253,13 @@ fn write_human_result(stderr: &mut dyn Write, command: &str, data: &Json) {
                     {
                         let label = display_cell(field, HUMAN_LABEL_MAX_CHARS);
                         for (index, element) in items.iter().enumerate() {
+                            let line = log_line(element).filter(|_| command == "log");
                             rows.push((
                                 display_cell(&format!("{label}[{index}]"), HUMAN_LABEL_MAX_CHARS),
-                                human_cell(element),
+                                line.map_or_else(
+                                    || human_cell(element),
+                                    |line| display_cell(&line, HUMAN_LOG_LINE_MAX_CHARS),
+                                ),
                             ));
                         }
                     }

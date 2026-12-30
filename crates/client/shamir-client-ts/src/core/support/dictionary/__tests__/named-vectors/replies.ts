@@ -122,6 +122,9 @@ const REQUEST_OF: Readonly<Record<string, string>> = {
   sessions_ended: 'logout',
   rest_session_opened: 'open_rest_session',
   rest_nonces_issued: 'issue_rest_nonces',
+  read_log: 'read_log',
+  read_audit: 'read_audit',
+  server_metrics: 'server_metrics',
 };
 
 const SCHEMA_OPERATIONS: Readonly<Record<string, string>> = {

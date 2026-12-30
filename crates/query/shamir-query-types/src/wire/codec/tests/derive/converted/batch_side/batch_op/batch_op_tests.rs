@@ -268,6 +268,9 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
         "CancelJournalHold",
         r#"{"cancel_journal_hold":"x","repo":"main"}"#,
     ),
+    ("ReadLog", r#"{"source":"file","limit":1}"#),
+    ("ReadAudit", r#"{"user":"x","limit":1}"#),
+    ("ServerMetrics", r#"{"name_prefix":"x"}"#),
 ];
 
 /// Variants whose payload reaches a type this branch has not converted.
@@ -576,6 +579,9 @@ fn payload_sample(variant: &str, json: &str) -> Result<BatchOp, String> {
         "ResetShapeStats" => BatchOp::ResetShapeStats(parse(json)?),
         "ListJournalHolds" => BatchOp::ListJournalHolds(parse(json)?),
         "CancelJournalHold" => BatchOp::CancelJournalHold(parse(json)?),
+        "ReadLog" => BatchOp::ReadLog(parse(json)?),
+        "ReadAudit" => BatchOp::ReadAudit(parse(json)?),
+        "ServerMetrics" => BatchOp::ServerMetrics(parse(json)?),
         other => return Err(format!("{other}: no payload sample constructor")),
     })
 }
@@ -709,7 +715,10 @@ fn exhaustive(value: &BatchOp) {
         | B::ListShapeStats(_)
         | B::ResetShapeStats(_)
         | B::ListJournalHolds(_)
-        | B::CancelJournalHold(_) => {}
+        | B::CancelJournalHold(_)
+        | B::ReadLog(_)
+        | B::ReadAudit(_)
+        | B::ServerMetrics(_) => {}
     }
 }
 
@@ -717,8 +726,8 @@ fn exhaustive(value: &BatchOp) {
 fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
     let ids = snapshot_ops();
     let cases = samples();
-    assert_eq!(ids.len(), 91);
-    assert_eq!(cases.len(), 91);
+    assert_eq!(ids.len(), 94);
+    assert_eq!(cases.len(), 94);
     assert_eq!(BLOCKED.len(), BLOCKED_COUNT);
     let mut cases = cases.iter();
     for (snapshot_variant, wire_id) in ids.iter() {
@@ -919,8 +928,8 @@ fn batch_op_numeric_rejects_invalid_external_shapes_with_typed_errors() {
         (&[0x81, 0xd0, 0x59, 0x07], |e| {
             matches!(e, StrictIdsError::InvalidIdentifier)
         }),
-        // an unknown unsigned id (95 and above)
-        (&[0x81, 0x5f, 0xc0], |e| {
+        // an unknown unsigned id (98 and above)
+        (&[0x81, 0x62, 0xc0], |e| {
             matches!(e, StrictIdsError::InvalidIdentifier)
         }),
         // the empty map

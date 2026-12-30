@@ -27,6 +27,8 @@ mod listeners;
 mod load_metrics;
 #[path = "support/meta_port.rs"]
 mod meta_port;
+#[path = "support/boot/observability_boot.rs"]
+mod observability_boot;
 
 #[cfg(test)]
 mod tests;

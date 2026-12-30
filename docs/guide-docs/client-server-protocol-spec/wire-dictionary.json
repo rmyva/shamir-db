@@ -1467,6 +1467,51 @@
        "serde": []
       }
      ]
+    },
+    {
+     "name": "ReadLog",
+     "id": 35,
+     "wire": "read_log",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "wire": "0",
+       "type": "ReadLogReply",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "name": "ReadAudit",
+     "id": 36,
+     "wire": "read_audit",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "wire": "0",
+       "type": "ReadAuditReply",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "name": "ServerMetrics",
+     "id": 37,
+     "wire": "server_metrics",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "wire": "0",
+       "type": "ServerMetricsReply",
+       "serde": []
+      }
+     ]
     }
    ]
   },
@@ -5122,6 +5167,48 @@
        "serde": []
       }
      ]
+    },
+    {
+     "id": 95,
+     "name": "ReadLog",
+     "wire": "read_log",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "type": "ReadLogReq",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "id": 96,
+     "name": "ReadAudit",
+     "wire": "read_audit",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "type": "ReadAuditReq",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "id": 97,
+     "name": "ServerMetrics",
+     "wire": "server_metrics",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "type": "ServerMetricsReq",
+       "serde": []
+      }
+     ]
     }
    ],
    "ops": [
@@ -5761,6 +5848,27 @@
       "94"
      ],
      "payload": "CancelJournalHoldOp"
+    },
+    {
+     "variant": "ReadLog",
+     "keys": [
+      "95"
+     ],
+     "payload": "ReadLogReq"
+    },
+    {
+     "variant": "ReadAudit",
+     "keys": [
+      "96"
+     ],
+     "payload": "ReadAuditReq"
+    },
+    {
+     "variant": "ServerMetrics",
+     "keys": [
+      "97"
+     ],
+     "payload": "ServerMetricsReq"
     }
    ]
   },
@@ -22635,6 +22743,997 @@
      "name": "RevokeAll",
      "wire": "revoke_all",
      "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "ReadLogReq": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/log.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "request of read_log; an absent limit is 100, the largest is 1024; a limit of 0 and a text filter above 1024 bytes are refused with invalid_request",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "source",
+     "wire": "source",
+     "type": "Option<LogSource>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "min_level",
+     "wire": "min_level",
+     "type": "Option<LogLevel>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "target_prefix",
+     "wire": "target_prefix",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "substring",
+     "wire": "substring",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "from_time_ns",
+     "wire": "from_time_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "through_time_ns",
+     "wire": "through_time_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "limit",
+     "wire": "limit",
+     "type": "Option<u32>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ],
+     "note": "Stale, because the log file was rotated or became shorter: cursor_expired, start again without it. One of the ring of an earlier start of the server is served, see restarted. No continuation of this source: invalid_request."
+    }
+   ]
+  },
+  "LogSource": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/log.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain unit enum; absent in a request means the ring",
+   "serde": [
+    {
+     "name": "rename_all",
+     "value": "snake_case"
+    }
+   ],
+   "variants": [
+    {
+     "name": "Ring",
+     "wire": "ring",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "File",
+     "wire": "file",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "LogLevel": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/log.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain unit enum, the least severe first",
+   "serde": [
+    {
+     "name": "rename_all",
+     "value": "snake_case"
+    }
+   ],
+   "variants": [
+    {
+     "name": "Trace",
+     "wire": "trace",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Debug",
+     "wire": "debug",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Info",
+     "wire": "info",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Warn",
+     "wire": "warn",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Error",
+     "wire": "error",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "ReadLogReply": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/log.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "reply of read_log; ring_id only for the ring, file_change only for the file",
+   "serde": [],
+   "fields": [
+    {
+     "name": "records",
+     "wire": "records",
+     "type": "Vec<LogRecord>",
+     "serde": []
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ],
+     "note": "Only a missing one ends the reading; a page may be empty and still have one. A line of the ring may come again on the next page, seq tells."
+    },
+    {
+     "name": "ring_id",
+     "wire": "ring_id",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "lost",
+     "wire": "lost",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "restarted",
+     "wire": "restarted",
+     "type": "bool",
+     "serde": []
+    },
+    {
+     "name": "file_change",
+     "wire": "file_change",
+     "type": "Option<LogFileChange>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "damaged_lines",
+     "wire": "damaged_lines",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "too_long_lines",
+     "wire": "too_long_lines",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "bytes_read",
+     "wire": "bytes_read",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "truncated",
+     "wire": "truncated",
+     "type": "bool",
+     "serde": [],
+     "note": "Older lines of the ring pass the filters but were left out by the limit or by the size of the reply, and no continuation leads to them. False for the file and after a continuation."
+    }
+   ]
+  },
+  "LogRecord": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/log.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "a line of the ring has seq, one of the file has offset",
+   "serde": [],
+   "fields": [
+    {
+     "name": "seq",
+     "wire": "seq",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ],
+     "note": "The same number of the same ring_id is the same line."
+    },
+    {
+     "name": "offset",
+     "wire": "offset",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "time_ns",
+     "wire": "time_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "level",
+     "wire": "level",
+     "type": "LogLevel",
+     "serde": []
+    },
+    {
+     "name": "target",
+     "wire": "target",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "message",
+     "wire": "message",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "truncated",
+     "wire": "truncated",
+     "type": "bool",
+     "serde": []
+    }
+   ]
+  },
+  "LogFileChange": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/log.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain unit enum; what happened while the page was read, which has no lines then",
+   "serde": [
+    {
+     "name": "rename_all",
+     "value": "snake_case"
+    }
+   ],
+   "variants": [
+    {
+     "name": "Rotated",
+     "wire": "rotated",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Unavailable",
+     "wire": "unavailable",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "ReadAuditReq": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/audit.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "request of read_audit; an absent limit is 100, the largest is 1000; a limit of 0 and a text filter above 1024 bytes are refused with invalid_request",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "from_time_ns",
+     "wire": "from_time_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "through_time_ns",
+     "wire": "through_time_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "user",
+     "wire": "user",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "event",
+     "wire": "event",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "result",
+     "wire": "result",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "limit",
+     "wire": "limit",
+     "type": "Option<u32>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ],
+     "note": "Stale, because the file in which that page ended was rotated or replaced: cursor_expired, start again without it. No continuation of the audit log: invalid_request."
+    }
+   ]
+  },
+  "ReadAuditReply": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/audit.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "reply of read_audit, newest first; a page cut by the limit or by the size of the reply has a continuation",
+   "serde": [],
+   "fields": [
+    {
+     "name": "records",
+     "wire": "records",
+     "type": "Vec<AuditRecord>",
+     "serde": []
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ],
+     "note": "Only a missing one ends the reading; a page may be empty and still have one."
+    },
+    {
+     "name": "damaged_lines",
+     "wire": "damaged_lines",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "too_long_lines",
+     "wire": "too_long_lines",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "damaged_files",
+     "wire": "damaged_files",
+     "type": "Vec<String>",
+     "serde": []
+    },
+    {
+     "name": "unreadable_files",
+     "wire": "unreadable_files",
+     "type": "Vec<String>",
+     "serde": []
+    },
+    {
+     "name": "bytes_read",
+     "wire": "bytes_read",
+     "type": "u64",
+     "serde": []
+    }
+   ]
+  },
+  "AuditRecord": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/audit.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "one record without its authentication codes; this read does not verify their chain, the server does so when it starts; session_id_prefix is empty outside of a session, details is nil when the event says nothing more",
+   "serde": [],
+   "fields": [
+    {
+     "name": "seq",
+     "wire": "seq",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "time_ns",
+     "wire": "time_ns",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "event",
+     "wire": "event",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "transport",
+     "wire": "transport",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "user",
+     "wire": "user",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "ip_subnet",
+     "wire": "ip_subnet",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "session_id_prefix",
+     "wire": "session_id_prefix",
+     "type": "Vec<u8>",
+     "serde": [
+      {
+       "name": "with",
+       "value": "serde_bytes"
+      }
+     ]
+    },
+    {
+     "name": "result",
+     "wire": "result",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "details",
+     "wire": "details",
+     "type": "Vec<u8>",
+     "serde": [
+      {
+       "name": "with",
+       "value": "serde_bytes"
+      }
+     ],
+     "wire_shape": {
+      "as": "bin<QueryValue>"
+     }
+    }
+   ]
+  },
+  "ServerMetricsReq": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "request of server_metrics; an absent limit is 1000, the largest is 10000; a limit of 0 and a text filter above 1024 bytes are refused with invalid_request",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "name_prefix",
+     "wire": "name_prefix",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "limit",
+     "wire": "limit",
+     "type": "Option<u32>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    }
+   ]
+  },
+  "ServerMetricsReply": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "reply of server_metrics, sorted by name and labels; total counts the samples beyond the limit too",
+   "serde": [],
+   "fields": [
+    {
+     "name": "samples",
+     "wire": "samples",
+     "type": "Vec<MetricSample>",
+     "serde": []
+    },
+    {
+     "name": "total",
+     "wire": "total",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "truncated",
+     "wire": "truncated",
+     "type": "bool",
+     "serde": []
+    }
+   ]
+  },
+  "MetricSample": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "value for a counter and a gauge, buckets for a histogram, quantiles for a summary, sum and count for the last two",
+   "serde": [],
+   "fields": [
+    {
+     "name": "name",
+     "wire": "name",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "labels",
+     "wire": "labels",
+     "type": "Vec<MetricLabel>",
+     "serde": []
+    },
+    {
+     "name": "kind",
+     "wire": "kind",
+     "type": "MetricKind",
+     "serde": []
+    },
+    {
+     "name": "value",
+     "wire": "value",
+     "type": "Option<MetricValue>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "buckets",
+     "wire": "buckets",
+     "type": "Vec<MetricBucket>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Vec::is_empty"
+      }
+     ]
+    },
+    {
+     "name": "sum",
+     "wire": "sum",
+     "type": "Option<f64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "count",
+     "wire": "count",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "quantiles",
+     "wire": "quantiles",
+     "type": "Vec<MetricQuantile>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Vec::is_empty"
+      }
+     ]
+    }
+   ]
+  },
+  "MetricLabel": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain struct",
+   "serde": [],
+   "fields": [
+    {
+     "name": "name",
+     "wire": "name",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "value",
+     "wire": "value",
+     "type": "String",
+     "serde": []
+    }
+   ]
+  },
+  "MetricKind": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain unit enum",
+   "serde": [
+    {
+     "name": "rename_all",
+     "value": "snake_case"
+    }
+   ],
+   "variants": [
+    {
+     "name": "Counter",
+     "wire": "counter",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Gauge",
+     "wire": "gauge",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Histogram",
+     "wire": "histogram",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Summary",
+     "wire": "summary",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "MetricValue": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain externally tagged enum",
+   "serde": [
+    {
+     "name": "rename_all",
+     "value": "snake_case"
+    }
+   ],
+   "variants": [
+    {
+     "name": "Counter",
+     "wire": "counter",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "wire": "0",
+       "type": "u64",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "name": "Gauge",
+     "wire": "gauge",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "wire": "0",
+       "type": "f64",
+       "serde": []
+      }
+     ]
+    }
+   ]
+  },
+  "MetricBucket": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "cumulative; an absent upper_bound is positive infinity",
+   "serde": [],
+   "fields": [
+    {
+     "name": "upper_bound",
+     "wire": "upper_bound",
+     "type": "Option<f64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "count",
+     "wire": "count",
+     "type": "u64",
+     "serde": []
+    }
+   ]
+  },
+  "MetricQuantile": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/types/repl/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "plain struct",
+   "serde": [],
+   "fields": [
+    {
+     "name": "quantile",
+     "wire": "quantile",
+     "type": "f64",
+     "serde": []
+    },
+    {
+     "name": "value",
+     "wire": "value",
+     "type": "f64",
      "serde": []
     }
    ]

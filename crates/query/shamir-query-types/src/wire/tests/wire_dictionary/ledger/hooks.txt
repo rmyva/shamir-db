@@ -1,6 +1,8 @@
 # Exact wire-hook identity inventory.
 # Extracted from the checked-in wire-dictionary snapshot using production owner paths.
 # Rows are sorted unique owner<TAB>hook identities; converted owners are excluded.
+AuditRecord.field.details	with
+AuditRecord.field.session_id_prefix	with
 AuthKeyView.field.public_key	with
 BatchOp	manual_deserialize
 BatchOp	manual_serialize
