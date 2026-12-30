@@ -640,6 +640,12 @@ describe('the mark of a float', () => {
     }
   });
 
+  it('is refused for what is no finite number, null included', () => {
+    for (const value of [NaN, Infinity, null, '5', 5n]) {
+      expect(() => migrationFloat(value as number)).toThrow('float takes a finite number');
+    }
+  });
+
   it('stands on a value that does not change', () => {
     const float = migrationFloat(2);
     expect(() => {

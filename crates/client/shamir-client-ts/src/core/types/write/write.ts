@@ -40,6 +40,18 @@ export type WireValue =
   | WireValue[]
   | { [key: string]: WireValue };
 
+/** Data that no expression may stand in: the key of a page, the values of `oneOf`. */
+export type DataValue =
+  | null
+  | boolean
+  | number
+  | bigint
+  | string
+  /** `float(5)` */
+  | MigrationFloat
+  | DataValue[]
+  | { [key: string]: DataValue };
+
 /**
  * Computed-expression forms (`$fn` / `$ref` / `$query` / `$expr` / `$cond` /
  * `$param`) admitted inside a write-operation value. These mirror the object

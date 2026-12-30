@@ -59,6 +59,10 @@ What changed for those who built from source before is in
 ## Development log before the first release
 
 ### Breaking
+- TypeScript and Node clients: `undefined` in the key of an `upsert`, and as a record of an
+  `insert`, is refused before anything is sent. It was sent as `null`, and such a key finds
+  the record another program has stored with `null` there. A field of a record left
+  `undefined` is still stored as `null` (#2807).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -535,9 +539,9 @@ What changed for those who built from source before is in
   and the error is reported at the field type instead of the enum name (#2740).
 
 ### Added
-- TypeScript and Node clients: `float(5)` is sent as a float wherever a value of a
-  record, a condition or a call stands, and keeps `-0` and `1e300`. A plain `5.0` stays
-  the integer 5, as JavaScript has it (#2807).
+- TypeScript and Node clients: `float(5)` is sent as a float wherever a value stands: in
+  records, conditions, calls, the key of a page, schema rules and constant columns. It
+  keeps `-0` and `1e300`. A plain `5.0` stays the integer 5, as JavaScript has it (#2807).
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
   destinations must resolve under (fail closed: an empty list denies every

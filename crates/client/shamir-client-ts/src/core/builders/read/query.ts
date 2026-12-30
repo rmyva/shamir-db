@@ -27,7 +27,7 @@ import type {
   ReadQuery,
 } from '../../types/read/query.js';
 import type { QueryResult } from '../../types/write/batch.js';
-import type { WireValue } from '../../types/write/write.js';
+import type { DataValue, WireValue } from '../../types/write/write.js';
 import type { ExecCtx } from '../../support/exec-ctx.js';
 import { and, or, filter as filterNs } from './filter.js';
 import { field as selectField } from './select.js';
@@ -67,7 +67,7 @@ export class Query {
   private offsetValue = 0;
   private pageNumber = 1;
   private pageSize = 0;
-  private afterKey: WireValue[] | null = null;
+  private afterKey: DataValue[] | null = null;
   private afterLimit: number | null = null;
   private afterId: string | null = null;
 
@@ -317,7 +317,7 @@ export class Query {
    * no `.after()` method, only an `after` option on `.add()`), but the two
    * concepts share the word so it's worth the cross-reference.
    */
-  after(key: WireValue[], limit?: number, afterId?: string): this {
+  after(key: DataValue[], limit?: number, afterId?: string): this {
     this.paginationMode = 'after';
     this.afterKey = key;
     this.afterLimit = limit ?? null;

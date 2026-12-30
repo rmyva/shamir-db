@@ -726,6 +726,24 @@ test('the named form takes and refuses the same values as in TypeScript', async 
     { ...rule, min: { $f64: '2' }, one_of: [{ $f64: '2' }] });
   assert.deepEqual((await operation(write.insert('items', { qty: [float(5), float(1e300), -0] }))).values,
     [{ qty: [{ $f64: '5' }, { $f64: '1e+300' }, 0] }]);
+
+  const row = '$.batch.queries._.values[0]';
+  const refused = (body, place, message) => assert.rejects(() => operation(body), error =>
+    error.name === 'NamedFormError' && error.code === 'named_form' && error.place === place && message.test(error.reason));
+  const looped = [];
+  looped.push(looped, looped);
+  await refused(write.insert('items', { qty: looped }), `${row}.qty${'[0]'.repeat(256 - 6)}`, /nested deeper than 256/);
+  let deep = 1;
+  for (let level = 0; level < 5_000; level += 1) deep = [deep];
+  await refused(write.insert('items', { qty: deep }), `${row}.qty${'[0]'.repeat(256 - 6)}`, /nested deeper than 256/);
+  // A deep copy that keeps the class.
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(float(5))), { value: 5 });
+  await refused(write.insert('items', { qty: copy }), `${row}.qty`, /call float after copying/);
+  await refused(write.insert('items', [{ qty: 1 }, undefined]), '$.batch.queries._.values[1]', /cannot be undefined/);
+  await refused(write.upsert('items', { id: undefined }, { qty: 1 }), '$.batch.queries._.key.id', /cannot be undefined/);
+  // The same value twice is no loop.
+  const shared = { n: 1 };
+  assert.deepEqual((await operation(write.insert('items', { a: shared, b: [shared] }))).values, [{ a: { n: 1 }, b: [{ n: 1 }] }]);
 });
 
 test('a named reply has the numbers and the errors of this package', async () => {

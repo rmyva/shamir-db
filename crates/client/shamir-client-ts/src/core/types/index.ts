@@ -54,6 +54,7 @@ export type {
 
 export type {
   WireValue,
+  DataValue,
   WriteValue,
   UpdateReturnMode,
   UpdateSelect,

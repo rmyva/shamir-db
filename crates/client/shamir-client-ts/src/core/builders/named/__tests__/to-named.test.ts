@@ -10,7 +10,9 @@ import {
   migrationDdl, migrationFloat, migrationFloat as float, schemaMigration,
 } from '../../admin/schema-migration/model/index.js';
 import { applicationSchemaPlan, schemaMigrationSubmission } from '../../admin/schema-migration/wire.js';
-import { createFunction, createTable, dropFunction, dropTable, field } from '../../ddl/index.js';
+import {
+  createFunction, createTable, dropFunction, dropTable, field, functionalIndex,
+} from '../../ddl/index.js';
 import { createCursor } from '../../read/cursor.js';
 import { filter } from '../../read/filter.js';
 import { Query } from '../../read/query.js';
@@ -18,7 +20,7 @@ import { select, selectExpr } from '../../read/select.js';
 import { replHello } from '../../stream/replication.js';
 import { Batch } from '../../write/batch.js';
 import { call } from '../../write/call.js';
-import { insert, update } from '../../write/write.js';
+import { insert, update, upsert } from '../../write/write.js';
 import type { WriteValue } from '../../../types/write/write.js';
 import { dbRequest, offlineSigner, toNamedRequest, type BatchBody, type NamedBatchOptions } from '../index.js';
 
@@ -213,6 +215,24 @@ describe('a value', () => {
       .toMatchObject({ select: { items: [{ expr: { op: 'literal', value: 0 } }] } });
     expect(operation(createTable('users', { schema: [field(['n']).any().min(-0).max(0.5).build()] })))
       .toMatchObject({ schema: [{ min: 0, max: 0.5 }] });
+  });
+
+  it('of a page, a rule and a constant column is a float when it is given as one', () => {
+    expect(operation(Query.from('users').orderByAsc('score').after([float(1e300)])))
+      .toMatchObject({ pagination: { key: [{ $f64: '1e+300' }] } });
+    const rule = field(['score']).f64().min(float(0)).max(float(0.5)).oneOf([float(5), 5]).build();
+    expect(operation(createTable('users', { schema: [rule] })))
+      .toMatchObject({ schema: [{ min: { $f64: '0' }, max: 0.5, one_of: [{ $f64: '5' }, 5] }] });
+    expect(operation(Query.from('users').select([select.expr(selectExpr.literal(float(5)))])))
+      .toMatchObject({ select: { items: [{ expr: { value: { $f64: '5' } } }] } });
+    expect(operation(functionalIndex('by_n', 'users', ['n'], 'mod', { args: [float(5)] })))
+      .toMatchObject({ functional_args: [{ $f64: '5' }] });
+  });
+
+  it('of a key looks for a record by null only when null is given', () => {
+    expect(operation(upsert('users', { id: null, n: 1n << 63n }, { n: undefined as never }))).toEqual({
+      set: 'users', key: { id: null, n: { $u64: '9223372036854775808' } }, value: { n: null },
+    });
   });
 
   it('that is optional and left undefined is not sent', () => {

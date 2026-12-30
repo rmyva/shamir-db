@@ -24,7 +24,7 @@ import { values } from './cases/values.js';
 import { writes } from './cases/writes.js';
 import { requestCoverage } from './coverage.js';
 import { answerTo, refusalOf, replyCases, replyCoverage, replyRow } from './replies.js';
-import { expectedFrom } from './support/allowed.js';
+import { asWritten, expectedFrom } from './support/allowed.js';
 import { dictionariesJson } from './support/dictionaries.js';
 import { sendRegistering } from './support/names.js';
 import { UNSENDABLE } from './support/unsendable.js';
@@ -161,7 +161,7 @@ describe('fromNamedReply', () => {
     const answer = await answerTo(request, reply.reply);
     const named: unknown = JSON.parse(JSON.stringify(tag(answer, 'reply')));
     // A `bigint` is not equal to a `number`.
-    expect(givenBy(named, request)).toEqual(expectedFrom(answer));
+    expect(givenBy(asWritten(named), request)).toEqual(expectedFrom(answer));
   });
 });
 

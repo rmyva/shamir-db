@@ -204,6 +204,27 @@ describe('a reply', () => {
     });
   });
 
+  it('of a status has the limits of a repository as the client gives them', () => {
+    const limits = {
+      wal_retention_max_bytes: 4096, changelog_retention_max_age_secs: 60,
+      changelog_retention_max_bytes: { $u64: '18446744073709551615' },
+    };
+    const reply = (effective: object, stored: object | null) => ({
+      kind: 'status', status: { role: 'unknown', repositories: [{ db: 'app', repo: 'main', effective, stored }] },
+    });
+    expect(fromNamedReply(reply({ wal_commit: 'synced', ...limits }, limits))).toEqual(reply(
+      {
+        wal_commit: 'synced', wal_retention_max_bytes: 4096n, changelog_retention_max_age_secs: 60n,
+        changelog_retention_max_bytes: 18446744073709551615n,
+      },
+      {
+        wal_retention_max_bytes: 4096n, changelog_retention_max_age_secs: 60n,
+        changelog_retention_max_bytes: 18446744073709551615n,
+      },
+    ));
+    expect(fromNamedReply(reply({}, null))).toEqual(reply({}, null));
+  });
+
   it('of a schema has the default as an expression that can be set again', () => {
     const [record] = recordsOf(batchOf({
       get_table_schema: 'users',
