@@ -1,3 +1,5 @@
+#[cfg(feature = "fjall")]
+pub mod direct_write_reopen_tests;
 pub mod index_rebuild_replay_tests;
 pub mod snapshot_gc;
 #[cfg(debug_assertions)]

@@ -151,9 +151,10 @@ impl RepoCore {
     /// Open a fresh transaction on this repo.
     ///
     /// Returns a `(TxContext, SnapshotGuard)` pair. The guard's lifetime
-    /// must extend at least until commit (or drop = rollback) — drop
-    /// removes the snapshot from the active set so GC can reclaim
-    /// versions older than `min_alive`.
+    /// must extend at least until the commit future is done or dropped (or
+    /// drop = rollback) — drop removes the snapshot from the active set so GC
+    /// can reclaim versions older than `min_alive`. A commit that goes on
+    /// after its future was dropped holds the snapshot itself.
     ///
     /// `repo_id` in the TxContext is populated via `repo_token`.
     pub async fn begin_tx(
@@ -162,9 +163,8 @@ impl RepoCore {
     ) -> DbResult<(shamir_tx::TxContext, shamir_tx::SnapshotGuard)> {
         self.horizon.tx_metrics().on_tx_start();
         let gate = self.tx_gate().await?;
-        // Open the snapshot BEFORE constructing TxContext so that any
-        // concurrent non-tx write sees active_serializable_count > 0 for
-        // the full lifetime of this tx's predicate window.
+        // Open the snapshot BEFORE constructing TxContext, which carries its
+        // version.
         let guard = if isolation == shamir_tx::IsolationLevel::Serializable {
             gate.open_snapshot_serializable().await
         } else {

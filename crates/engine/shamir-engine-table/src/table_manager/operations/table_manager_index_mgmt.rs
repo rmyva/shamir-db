@@ -14,13 +14,6 @@ use crate::table_manager::TableManager;
 use shamir_index::base_index::index_definition::IndexDefinition;
 use shamir_index::base_index::index_info_item::IndexInfoItem;
 
-/// Result structure for #1088 Phase C/D: the SnapshotGuard and pin version
-/// must be returned from Phase B+A and kept alive through Phase C/D.
-pub(crate) struct PhaseBAResult {
-    pub guard: shamir_tx::SnapshotGuard,
-    pub pin: u64,
-}
-
 impl TableManager {
     pub(crate) const CATCHUP_ITERATION_CAP: usize = 10; // RFC v3 §2.4/§6.2 — conservative
                                                         // fixed cap, no tunables precedent

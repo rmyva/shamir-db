@@ -163,13 +163,16 @@ impl TableManager {
                                     let mut matched: Vec<(RecordId, InnerValue)> =
                                         Vec::with_capacity(entries.len());
                                     let mut fallback: Vec<RecordId> = Vec::new();
+                                    // A direct write posts before it publishes.
+                                    let committed = mvcc.current_committed_version();
 
                                     for (id, pv) in &entries {
                                         match decode_covering_projection(pv) {
                                             Some((v, proj))
-                                                if mvcc
-                                                    .live_version(id.as_bytes())
-                                                    .is_some_and(|hwm| hwm == v) =>
+                                                if v <= committed
+                                                    && mvcc
+                                                        .live_version(id.as_bytes())
+                                                        .is_some_and(|hwm| hwm == v) =>
                                             {
                                                 // Posting is fresh — reconstruct the row.
                                                 let mut inner_map = new_map();
@@ -189,8 +192,9 @@ impl TableManager {
                                                 matched.push((*id, InnerValue::Map(inner_map)));
                                             }
                                             _ => {
-                                                // None (corrupt/empty posting) or version mismatch —
-                                                // fall back to a full fetch.
+                                                // None (corrupt/empty posting), version mismatch or
+                                                // a version not visible yet — fall back to a full
+                                                // fetch.
                                                 fallback.push(*id);
                                             }
                                         }

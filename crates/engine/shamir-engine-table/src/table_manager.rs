@@ -2,7 +2,7 @@ use crate::support::guards::row_commit_locks::RowCommitLocks;
 use shamir_engine_repo::RepoWriteDomain;
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::interner_manager::InternerManager;
 use super::persistable::PersistRegistry;
@@ -496,6 +496,15 @@ pub struct TableManager {
     /// stranded `true` by a prior panicking verify).
     #[cfg(any(test, feature = "test-util"))]
     pub(super) verify_call_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only per-table pause of a direct write after its row is durable,
+    /// before or after its SSI footprint, before its postings and publication.
+    /// Shared by clones; absent in production.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) direct_write_postings_pause_hook: Arc<
+        arc_swap::ArcSwapOption<
+            crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook,
+        >,
+    >,
     /// Identity-migration marker (design P34-12 (c)): set when THIS open
     /// ran the blocking base identity migration for this table. The
     /// post-replay re-run (`tx/recovery/v2.rs`) consults it: a table that
@@ -508,6 +517,8 @@ pub struct TableManager {
     pub(crate) index2_built_this_open: Arc<std::sync::OnceLock<Vec<u32>>>,
     /// An open built regular or unique indexes from the rows.
     pub(crate) base_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
+    /// See `shared_handle`. Whoever changes a field above empties it.
+    shared: OnceLock<Arc<TableManager>>,
 }
 
 /// Bundle wiring the non-tx write path to the SSI commit-write log.
@@ -617,9 +628,12 @@ impl Clone for TableManager {
             verify_panic_hook: Arc::clone(&self.verify_panic_hook),
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::clone(&self.verify_call_count),
+            #[cfg(any(test, feature = "test-util"))]
+            direct_write_postings_pause_hook: Arc::clone(&self.direct_write_postings_pause_hook),
             identity_migrated_this_open: Arc::clone(&self.identity_migrated_this_open),
             index2_built_this_open: Arc::clone(&self.index2_built_this_open),
             base_needs_refresh: Arc::clone(&self.base_needs_refresh),
+            shared: self.shared.clone(),
         }
     }
 }
@@ -794,9 +808,12 @@ impl TableManager {
             verify_panic_hook: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-util"))]
+            direct_write_postings_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index2_built_this_open: Arc::default(),
             base_needs_refresh: Arc::default(),
+            shared: OnceLock::new(),
         }
     }
 }

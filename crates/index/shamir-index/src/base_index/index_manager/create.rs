@@ -9,7 +9,7 @@ use shamir_types::types::record_id::RecordId;
 
 use crate::base_index::index_definition::IndexDefinition;
 use crate::base_index::index_keys::{
-    build_index_key_from_record, build_posting_key, is_digest_form,
+    build_index_key_from_record, build_posting_key, is_digest_form, IndexEntry,
 };
 use crate::base_index::write_barrier_flags::REGULAR_INDEX_EXISTS;
 use shamir_types::types::value::InnerValue;
@@ -669,6 +669,10 @@ impl IndexManager {
     /// - Persists the metadata to `info_store`
     ///
     /// This method is used by Phase D of the online build path.
+    ///
+    /// Bumps the generation after the flip: a transaction staged during the
+    /// build has only captured its rows, and its commit must plan their entries
+    /// anew. The caller holds commits out until this returns.
     pub async fn flip_to_ready(&self, name_interned: u64) -> DbResult<()> {
         // Flip in-memory first, then persist (F-72 ordering).
         if let Some(def) = self.indexes.get_index(name_interned) {
@@ -676,6 +680,7 @@ impl IndexManager {
             ready_def.state = crate::state::IndexState::Ready;
             self.indexes.add_index(ready_def);
         }
+        self.bump_generation();
         self.save_index_info().await
     }
 
@@ -710,6 +715,9 @@ impl IndexManager {
                  this name; this build's Ready publication is rejected"
             )));
         }
+        // As in `flip_to_ready`: a failed online build leaves its capture on,
+        // and this may be the rebuild that follows it.
+        self.bump_generation();
         self.save_index_info().await
     }
 
@@ -749,54 +757,33 @@ impl IndexManager {
     /// dirty-set while a build is in-flight; calling those here would just
     /// re-capture instead of writing.
     ///
-    /// `deltas`: one `(record_id, value_at_pin, value_now)` triple per drained
-    /// dirty-set id. `value_at_pin`/`value_now` are `None` when the row did not
-    /// exist at that version (pin: Phase A's scan never saw it and wrote no
-    /// posting for it; now: the row is deleted).
+    /// `deltas`: one `(record_id, entry it has, entry it needs)` triple per
+    /// drained dirty-set id, `None` for no entry.
     pub async fn apply_catchup_batch(
         &self,
         name_interned: u64,
-        deltas: Vec<(RecordId, Option<InnerValue>, Option<InnerValue>)>,
+        deltas: Vec<(RecordId, Option<IndexEntry>, Option<IndexEntry>)>,
     ) -> DbResult<()> {
-        let Some(def) = self.indexes.get_index(name_interned) else {
+        if !self.indexes.contains(name_interned) {
             return Ok(());
-        };
+        }
 
         let mut removes: Vec<RecordKey> = Vec::new();
         let mut sets: Vec<(RecordKey, Bytes)> = Vec::new();
         let mut cache_keys: Vec<Bytes> = Vec::new();
 
-        for (record_id, old_value, new_value) in &deltas {
-            // (key bytes, canonical C) pairs; "unchanged" compares BOTH (the
-            // digest key alone is only a locator — design (a)).
-            let old_key = old_value
-                .as_ref()
-                .and_then(|v| build_index_key_from_record(false, name_interned, v, &def.paths));
-            let new_key = new_value
-                .as_ref()
-                .and_then(|v| build_index_key_from_record(false, name_interned, v, &def.paths));
-
-            match (&old_key, &new_key) {
-                (None, None) => continue,
-                (Some((ok, oc)), Some((nk, nc))) if ok.to_bytes() == nk.to_bytes() && oc == nc => {
-                    continue
-                }
-                _ => {}
+        for (record_id, old, new) in deltas {
+            // Key AND value: the digest key alone is only a locator (design (a)).
+            if old == new {
+                continue;
             }
-            if let Some((ok, _)) = &old_key {
-                let ok = ok.to_bytes();
-                removes.push(build_posting_key(&ok, record_id).into());
-                cache_keys.push(ok.clone());
+            if let Some((key, _)) = old {
+                removes.push(build_posting_key(&key, &record_id).into());
+                cache_keys.push(key);
             }
-            if let Some((nk, nc)) = &new_key {
-                let nk = nk.to_bytes();
-                let value = if is_digest_form(nc) {
-                    Bytes::from(nc.clone())
-                } else {
-                    Bytes::new()
-                };
-                sets.push((build_posting_key(&nk, record_id).into(), value));
-                cache_keys.push(nk.clone());
+            if let Some((key, value)) = new {
+                sets.push((build_posting_key(&key, &record_id).into(), value));
+                cache_keys.push(key);
             }
         }
 

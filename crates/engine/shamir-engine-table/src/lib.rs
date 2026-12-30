@@ -83,7 +83,7 @@ pub use table_manager::transactions::tx_support::refresh_released_unique_cache;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub use support::test_seams::write_barrier_hooks::{
-    PostBarrierPreWriteHook, TEST_POST_BARRIER_PRE_WRITE_HOOK,
+    DirectWritePostingsPauseHook, PostBarrierPreWriteHook, TEST_POST_BARRIER_PRE_WRITE_HOOK,
     TEST_SSI_POST_POSTINGS_PRE_LAST_COMMIT_HOOK, TEST_SSI_PRE_COMPLETION_HOOK,
 };
 #[cfg(any(test, feature = "test-util"))]

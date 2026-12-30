@@ -159,11 +159,11 @@ impl Drainer {
         // The old `len < vis-dur` trigger fired on EVERY interior abort
         // and paid a spurious O(W) wal.recover() that the recover could
         // not fill — aborted versions have no WAL entry.
-        // A present in-flight entry is not a gap: wait for a later pass rather
-        // than decoding WAL segments that cannot make the entry complete.
-        // An unresolved fate also forbids a full WAL decode, even when an
-        // earlier published offer is missing. Already-retained RAM prefixes
+        // An in-flight version is no gap, in the window or not (a direct write
+        // has no frame). An unresolved fate also forbids a full WAL decode, even
+        // when an earlier published offer is missing: retained RAM prefixes
         // below its ceiling can still replay without guessing the frame fate.
+        blocked_by_inflight |= gate.visible_floor() <= dur && !gate.is_orphaned_post_wal(dur + 1);
         if window_entries.is_empty() && !blocked_by_inflight && !blocked_by_unresolved {
             let wal = repo.repo_wal().await?;
             let recovered = wal.recover().await?;

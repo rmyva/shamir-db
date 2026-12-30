@@ -221,33 +221,13 @@ impl RepoTxGate {
         self.raise_published(wm);
     }
 
-    /// Number of currently-open Serializable snapshots.
+    /// Number of currently-open Serializable snapshots (`Relaxed`, diagnostic).
     ///
-    /// Non-tx write paths use this to skip the SSI footprint recording
-    /// when there is no Serializable observer to detect a conflict.
-    /// The load is `Relaxed`.
-    ///
-    /// # Why `Relaxed` is sufficient (audit concurrency §2 item 5)
-    ///
-    /// The earlier justification here ("the tx opened AFTER the write
-    /// committed, so the write is visible as historical data") does NOT
-    /// hold in general. Consider the interleaving: (1) writer reads
-    /// `active_serializable_count == 0` (Relaxed); (2) opener increments
-    /// `active_serializable_count`; (3) opener reads `last_committed` for
-    /// its snapshot version; (4) writer assigns its commit version and
-    /// publishes. This can place the opener's snapshot BEFORE the writer's
-    /// commit even though the writer saw zero observers.
-    ///
-    /// The consequence is, however, BOUNDED: a non-tx write is a blind
-    /// write (no read-validate), so its serial order relative to a
-    /// snapshot that missed it is still valid — the snapshot simply sees
-    /// the write as not-yet-happened, and the write's footprint is not
-    /// needed for that snapshot's predicate validation (the snapshot
-    /// cannot conflict with a write it cannot see). A future
-    /// Dekker-style re-check (Acquire on the counter, Release on
-    /// `last_committed`) would tighten this further but is not required
-    /// for correctness of the serial order; it is tracked as a separate,
-    /// riskier fix.
+    /// Never a reason to skip the SSI footprint of a direct write: a
+    /// Serializable transaction can open below the write after a zero was
+    /// read here and before the write settles. It then misses the write, a
+    /// second transaction sees it, and without the footprint the first one
+    /// commits behind the second: a cycle.
     pub fn active_serializable_count(&self) -> u64 {
         self.active_serializable_count.load(Ordering::Relaxed)
     }

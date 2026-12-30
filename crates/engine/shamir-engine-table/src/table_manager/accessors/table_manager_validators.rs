@@ -304,6 +304,7 @@ impl TableManager {
     /// `None` (validators disabled).
     pub fn set_validator_registry(&mut self, registry: Arc<ValidatorRegistry>) {
         self.validator_registry = Some(registry);
+        self.shared.take();
     }
 
     /// Inject the per-DB scalar resolver (user + builtin layers). Called
