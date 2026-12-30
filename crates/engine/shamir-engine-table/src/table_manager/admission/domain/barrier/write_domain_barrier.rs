@@ -330,6 +330,7 @@ impl TableManager {
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index2_built_this_open: Arc::default(),
             base_needs_refresh: Arc::default(),
+            shared: std::sync::OnceLock::new(),
         };
 
         // What an earlier open left to do (it stopped before the repair).

@@ -195,14 +195,20 @@ impl RepoTxGate {
     /// itself: GC must also include W in its floor (the separate GC-floor
     /// remediation). This method does not settle versions or advance W.
     ///
-    /// cancel-safe: yes — `bump_refcount` has no suspension points, so the
-    /// opening barrier, registration, and guard construction finish in one
-    /// poll. Dropping an unpolled future registers nothing.
+    /// cancel-safe: yes — the registration has no suspension points, so it
+    /// finishes in one poll. Dropping an unpolled future registers nothing.
     pub async fn open_snapshot_at(&self, pin: u64) -> SnapshotGuard {
+        self.hold_snapshot(pin)
+    }
+
+    /// Hold the snapshot `version` once more, for as long as the returned guard
+    /// lives. Another guard of it must still be alive: without one, the rows
+    /// and footprints it needs may be gone already.
+    pub fn hold_snapshot(&self, version: u64) -> SnapshotGuard {
         let _barrier = OpeningBarrier::new(&self.active_snapshots_opening);
         // Allocate before registration so the guard owns every bumped refcount.
-        let registered = vec![pin];
-        self.bump_refcount(pin).await;
+        let registered = vec![version];
+        register(&self.active_snapshots, &self.snapshot_versions, version);
         SnapshotGuard {
             registered,
             snapshots: Arc::clone(&self.active_snapshots),
@@ -395,12 +401,24 @@ impl RepoTxGate {
     /// appears in `active_snapshots` and `min_alive()` returns the true
     /// minimum — GC resumes normally.
     pub fn min_alive(&self) -> u64 {
+        let min = self.min_snapshot();
+        if self.scan_floors_opening.load(Ordering::Acquire) > 0 {
+            return 0;
+        }
+        let guard = scc::Guard::new();
+        self.scan_floor_versions
+            .range(0u64.., &guard)
+            .next()
+            .map_or(min, |(k, _)| min.min(*k))
+    }
+
+    /// [`min_alive`](Self::min_alive) without the scans: the floor of whoever
+    /// may still commit. A scan holds rows but validates nothing.
+    pub(crate) fn min_snapshot(&self) -> u64 {
         // The watermark is read BEFORE the barriers: an opener not seen below
         // reads its floor later, so that floor is not below this one.
         let mut min = self.completion().watermark();
-        if self.active_snapshots_opening.load(Ordering::Acquire) > 0
-            || self.scan_floors_opening.load(Ordering::Acquire) > 0
-        {
+        if self.active_snapshots_opening.load(Ordering::Acquire) > 0 {
             return 0;
         }
         // Bounded lookup: first key of the ordered distinct-version index is
@@ -409,9 +427,6 @@ impl RepoTxGate {
         if let Some((k, _)) = self.snapshot_versions.range(0u64.., &guard).next() {
             #[cfg(test)]
             MIN_ALIVE_PROBE.with(|probe| probe.set(probe.get() + 1));
-            min = min.min(*k);
-        }
-        if let Some((k, _)) = self.scan_floor_versions.range(0u64.., &guard).next() {
             min = min.min(*k);
         }
         min

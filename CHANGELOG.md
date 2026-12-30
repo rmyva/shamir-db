@@ -378,8 +378,9 @@ What changed for those who built from source before is in
 
 ### Fixed
 - An embedded `insert`, `set` or `delete` outside a transaction reaches snapshots and `AS OF` reads only together with its index entries, also when its caller is cancelled, and a Serializable transaction no longer overlooks it.
-- `CREATE INDEX` and `repair()` no longer leave out a row whose version waits for a write of another table, nor a row changed again during an online build; a second embedded `delete` or `set` of such a row no longer counts it twice or keeps an old index entry.
+- `CREATE INDEX` and `repair()` no longer leave out a row whose version waits for a write of another table, nor a row changed again during an online build, nor one that a transaction staged during the build and committed after it; a second embedded `delete` or `set` of such a row no longer counts it twice or keeps an old index entry.
 - After an unclean stop `count` agrees with the rows a read shows, also when an embedded write was cut off in the middle.
+- A Serializable transaction whose caller goes away during its commit still notices the embedded writes it has missed.
 - `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.
 - An index scrape no longer opens tables, survives a table it cannot read and never repeats the old values of a table that is gone: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.
 - `auth_attempts_total{result="admission"}` now starts at zero before the first admission refusal.

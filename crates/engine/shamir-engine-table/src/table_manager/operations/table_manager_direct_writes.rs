@@ -75,6 +75,13 @@ impl TableManager {
         Ok((None, Some(barrier)))
     }
 
+    /// This manager behind one reference count, for a write that may outlive its
+    /// caller: a clone counts up each of the dozens of parts it shares, on
+    /// counters every writer touches. Cloned once per handle.
+    pub(crate) fn shared_handle(&self) -> Arc<TableManager> {
+        Arc::clone(self.shared.get_or_init(|| Arc::new(self.clone())))
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     fn fail_direct_posting_if_armed(&self) -> DbResult<()> {
         if self
@@ -87,24 +94,23 @@ impl TableManager {
         Ok(())
     }
 
-    /// The sorted postings of the change, for the SSI footprint. Without a plan
-    /// the footprint still marks the table as touched.
-    fn plan_direct_footprint(
+    /// The sorted postings of the change: planned once, for the SSI footprint
+    /// and for the index.
+    fn plan_direct_sorted(
         &self,
         id: &RecordId,
         version: u64,
         postings: &DirectPostings,
-    ) -> Vec<IndexWriteOp> {
-        let planned = match postings {
+    ) -> DbResult<Vec<IndexWriteOp>> {
+        match postings {
             DirectPostings::Created(value) => {
                 self.sorted_indexes.plan_record_created(id, value, version)
             }
             DirectPostings::Updated { old, new } => self
                 .sorted_indexes
                 .plan_record_updated(id, old, new, version),
-            DirectPostings::Deleted(_) => return Vec::new(),
-        };
-        planned.unwrap_or_default()
+            DirectPostings::Deleted(old) => self.sorted_indexes.plan_record_deleted(id, old),
+        }
     }
 
     async fn apply_direct_postings(
@@ -112,6 +118,7 @@ impl TableManager {
         id: &RecordId,
         version: u64,
         postings: &DirectPostings,
+        sorted: DbResult<Vec<IndexWriteOp>>,
     ) -> DbResult<()> {
         match postings {
             DirectPostings::Created(value) => {
@@ -123,7 +130,7 @@ impl TableManager {
                     .on_record_created_unique(id, value)
                     .await?;
                 self.sorted_indexes
-                    .on_record_created(id, value, version)
+                    .apply_planned_ops(&sorted?, version)
                     .await?;
                 self.index2_on_insert(id, value).await
             }
@@ -135,7 +142,7 @@ impl TableManager {
                     .on_record_updated_unique(id, old, new)
                     .await?;
                 self.sorted_indexes
-                    .on_record_updated(id, old, new, version)
+                    .apply_planned_ops(&sorted?, version)
                     .await?;
                 self.index2_on_update(id, old, new).await
             }
@@ -146,11 +153,17 @@ impl TableManager {
                 self.fail_direct_posting_if_armed()?;
                 self.index_manager.on_record_deleted_unique(id, old).await?;
                 self.sorted_indexes
-                    .on_record_deleted(id, old, version)
+                    .apply_planned_ops(&sorted?, version)
                     .await?;
                 self.index2_on_delete(id, old).await
             }
         }
+    }
+
+    /// Counter and postings of a table without versions.
+    async fn post_unversioned(&self, id: &RecordId, postings: &DirectPostings) -> DbResult<()> {
+        let sorted = self.plan_direct_sorted(id, 0, postings);
+        self.apply_direct_postings(id, 0, postings, sorted).await
     }
 
     /// Footprint and postings, then the version.
@@ -171,14 +184,17 @@ impl TableManager {
         if let Some(hook) = &hook {
             hook.wait_at_window(false).await;
         }
-        let footprint = self.plan_direct_footprint(&id, version, &postings);
+        let sorted = self.plan_direct_sorted(&id, version, &postings);
         // First, as in the batch: whoever sees a posting finds the footprint.
-        self.record_nontx_ssi_footprint(version, &footprint);
+        // Without a plan it still marks the table as touched.
+        self.record_nontx_ssi_footprint(version, sorted.as_deref().unwrap_or_default());
         #[cfg(any(test, feature = "test-util"))]
         if let Some(hook) = &hook {
             hook.wait_at_window(true).await;
         }
-        let posted = self.apply_direct_postings(&id, version, &postings).await;
+        let posted = self
+            .apply_direct_postings(&id, version, &postings, sorted)
+            .await;
         row.complete().await;
         self.retire_nontx_ssi_footprint();
         posted.map(|()| version)
@@ -209,13 +225,13 @@ impl TableManager {
         let bytes = value
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
-        let table = self.clone();
+        let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {
                 let postings = DirectPostings::Created(value);
                 let Some(mvcc) = &table.mvcc_store else {
                     table.table.data_store().set_no_flag(key, bytes).await?;
-                    table.apply_direct_postings(&id, 0, &postings).await?;
+                    table.post_unversioned(&id, &postings).await?;
                     return Ok((id, 0));
                 };
                 let row = mvcc
@@ -240,14 +256,14 @@ impl TableManager {
         let Some(old) = self.get_applied(id).await? else {
             return Ok((false, 0));
         };
-        let table = self.clone();
+        let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {
                 let postings = DirectPostings::Deleted(old);
                 let Some(mvcc) = &table.mvcc_store else {
                     let removed = table.table.delete(id).await?;
                     if removed {
-                        table.apply_direct_postings(&id, 0, &postings).await?;
+                        table.post_unversioned(&id, &postings).await?;
                     }
                     return Ok((removed, 0));
                 };
@@ -292,7 +308,7 @@ impl TableManager {
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
         let created = old.is_none();
-        let table = self.clone();
+        let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {
                 let postings = match old {
@@ -301,7 +317,7 @@ impl TableManager {
                 };
                 let Some(mvcc) = &table.mvcc_store else {
                     table.table.data_store().set_no_flag(key, bytes).await?;
-                    table.apply_direct_postings(&id, 0, &postings).await?;
+                    table.post_unversioned(&id, &postings).await?;
                     return Ok((created, 0));
                 };
                 let row = mvcc.set_versioned_deferred(key, bytes).await?;

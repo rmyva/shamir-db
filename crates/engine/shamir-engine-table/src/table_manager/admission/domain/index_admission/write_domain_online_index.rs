@@ -2,7 +2,8 @@ use super::TableManager;
 use futures::StreamExt;
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_engine_repo::RepoWritePermit;
-use shamir_index::base_index::index_keys::{build_index_key_from_record, build_posting_key};
+use shamir_index::base_index::index_info_item::IndexInfoItem;
+use shamir_index::base_index::index_keys::{build_posting_key, regular_index_entry, IndexEntry};
 use shamir_storage::error::DbResult;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
@@ -11,8 +12,8 @@ use shamir_types::types::value::InnerValue;
 struct CaughtUpRow {
     /// Version of the row just before it was read, 0 when unknown.
     version: u64,
-    /// What it was then, `None` when absent.
-    value: Option<InnerValue>,
+    /// Its entry then, `None` without one.
+    entry: Option<IndexEntry>,
 }
 
 /// What an online build carries from Phase B+A to its end (#1088).
@@ -20,6 +21,7 @@ pub(crate) struct PhaseBAResult {
     /// Keeps the versions from `pin` on readable; must live through Phase C/D.
     pub guard: shamir_tx::SnapshotGuard,
     pub pin: u64,
+    paths: Vec<IndexInfoItem>,
     caught_up: TFxMap<RecordId, CaughtUpRow>,
 }
 
@@ -109,12 +111,20 @@ impl TableManager {
         // F-72 (#899, P0): register first at Building, durably persist, then
         // backfill. This makes the index planner-invisible until Phase D flips
         // it to Ready, avoiding half-populated index queries.
-        self.index_manager
-            .register_index_at_building(index_def)
-            .await?;
-
-        // #1058: mark in-flight so live write-hooks capture to dirty-set.
+        //
+        // #1058: in-flight first, so that whoever plans against the new
+        // definition captures its rows. Staging does not wait for the barrier:
+        // an update planned between the two would take the old entry away
+        // before Phase A writes it.
         self.index_manager.mark_build_in_flight(name_interned);
+        if let Err(error) = self
+            .index_manager
+            .register_index_at_building(index_def)
+            .await
+        {
+            self.index_manager.clear_build_in_flight(name_interned);
+            return Err(error);
+        }
 
         // P-1060: test seam - pause after mark_build_in_flight, before dropping barrier.
         // At this point: Building is durably persisted, in-flight flag is set,
@@ -216,20 +226,9 @@ impl TableManager {
             let mut cache_index_keys: Vec<bytes::Bytes> = Vec::with_capacity(131_072);
 
             for (record_id, value) in &batch {
-                if let Some((irk, canonical)) =
-                    build_index_key_from_record(false, name_interned, value, &paths)
+                if let Some((index_key, value)) = regular_index_entry(name_interned, value, &paths)
                 {
-                    let index_key = irk.to_bytes();
                     let posting_key = build_posting_key(&index_key, record_id);
-                    // Value: empty for the inline form, canonical `C` for the
-                    // digest form (design P34-12 (a)).
-                    let value = if shamir_index::model::identity::identity_bytes::INLINE_MAX
-                        < canonical.len()
-                    {
-                        bytes::Bytes::from(canonical)
-                    } else {
-                        bytes::Bytes::new()
-                    };
                     posting_writes.push((posting_key, value));
                     cache_index_keys.push(index_key);
                     count += 1;
@@ -280,6 +279,7 @@ impl TableManager {
         Ok(Some(PhaseBAResult {
             guard,
             pin,
+            paths,
             caught_up: TFxMap::default(),
         }))
     }
@@ -413,9 +413,9 @@ impl TableManager {
     }
 
     /// Shared by both: one batched read of `ids` and one `apply_catchup_batch`
-    /// from what their postings stand for (the value at the pin, or the one of
-    /// an earlier round) to the newest applied value. Not to the committed one:
-    /// a captured row may not be visible yet, and it is not captured again.
+    /// from the entries they have (of the value at the pin, or of an earlier
+    /// round) to those of the newest applied value. Not of the committed one: a
+    /// captured row may not be visible yet, and it is not captured again.
     async fn apply_catchup_for_ids(
         &self,
         name_interned: u64,
@@ -447,12 +447,11 @@ impl TableManager {
 
         let mut deltas = Vec::with_capacity(ids.len());
         for ((id, version), now) in ids.iter().zip(versions).zip(at_now) {
-            let row = CaughtUpRow {
-                version,
-                value: now.clone(),
-            };
-            let old = match phase_ba.caught_up.insert(*id, row) {
-                Some(earlier) => earlier.value,
+            let entry_of =
+                |row: &InnerValue| regular_index_entry(name_interned, row, &phase_ba.paths);
+            let entry = now.as_ref().and_then(entry_of);
+            let has = match phase_ba.caught_up.get(id) {
+                Some(earlier) => earlier.entry.clone(),
                 None => at_pin
                     .next()
                     .flatten()
@@ -462,9 +461,16 @@ impl TableManager {
                         shamir_storage::error::DbError::Internal(format!(
                             "Phase C: failed to decode pin-time value: {e}"
                         ))
-                    })?,
+                    })?
+                    .as_ref()
+                    .and_then(entry_of),
             };
-            deltas.push((*id, old, now));
+            let row = CaughtUpRow {
+                version,
+                entry: entry.clone(),
+            };
+            phase_ba.caught_up.insert(*id, row);
+            deltas.push((*id, has, entry));
         }
 
         self.index_manager

@@ -1,12 +1,19 @@
 //! #2822 — the catch-up of an online CREATE INDEX leaves the index as the rows
 //! are, also when a captured row is not visible yet, is captured before it is
-//! applied, or changes again between two rounds.
+//! applied, changes again between two rounds, or is staged as the build begins.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::Stream;
 use shamir_index::base_index::index_definition::IndexDefinition;
 use shamir_index::base_index::index_info_item::IndexInfoItem;
 use shamir_index::state::IndexState;
+use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tx::{MvccStore, RepoTxGate};
@@ -14,6 +21,7 @@ use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
+use tokio::sync::Notify;
 
 use crate::TableManager;
 
@@ -27,8 +35,11 @@ struct Building {
 
 impl Building {
     async fn new() -> Self {
+        Self::over(Arc::new(InMemoryStore::new())).await
+    }
+
+    async fn over(info: Arc<dyn Store>) -> Self {
         let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-        let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         let gate = Arc::new(RepoTxGate::fresh());
         let mvcc = Arc::new(MvccStore::new(history, Arc::clone(&gate)));
@@ -197,4 +208,88 @@ async fn a_row_applied_after_its_round_is_in_the_index() {
         .unwrap();
     assert_eq!(table.get(id).await.unwrap(), row);
     assert_eq!(build.posted("late").await, [id]);
+}
+
+type Rows = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>>;
+
+/// An info store whose next `set` waits.
+#[derive(Default)]
+struct WaitingSet {
+    inner: InMemoryStore,
+    hold_next: AtomicBool,
+    reached: Notify,
+    go: Notify,
+}
+
+#[async_trait]
+impl Store for WaitingSet {
+    async fn insert(&self, value: Bytes) -> DbResult<RecordKey> {
+        self.inner.insert(value).await
+    }
+    async fn set(&self, key: RecordKey, value: Bytes) -> DbResult<bool> {
+        if self.hold_next.swap(false, Ordering::AcqRel) {
+            self.reached.notify_one();
+            self.go.notified().await;
+        }
+        self.inner.set(key, value).await
+    }
+    async fn get(&self, key: RecordKey) -> DbResult<Bytes> {
+        self.inner.get(key).await
+    }
+    async fn remove(&self, key: RecordKey) -> DbResult<bool> {
+        self.inner.remove(key).await
+    }
+    async fn transact(&self, ops: Vec<KvOp>) -> DbResult<()> {
+        self.inner.transact(ops).await
+    }
+    fn iter_stream(&self, batch_size: usize) -> Rows {
+        self.inner.iter_stream(batch_size)
+    }
+    fn scan_prefix_stream(&self, prefix: Bytes, batch_size: usize) -> Rows {
+        self.inner.scan_prefix_stream(prefix, batch_size)
+    }
+}
+
+/// Staging does not wait for the barrier. An update that it plans while the new
+/// definition is being stored must be captured, too.
+///
+/// Red while the capture began after that: the commit took the old entry away,
+/// and the scan at the pin wrote it again afterwards.
+#[tokio::test]
+async fn a_row_planned_while_the_index_is_registered_is_captured() {
+    let info = Arc::new(WaitingSet::default());
+    let build = Building::over(Arc::clone(&info) as Arc<dyn Store>).await;
+    let table = &build.table;
+    let id = table.insert(&build.row("old")).await.unwrap();
+    let permit = table.write_domain.admit().await.unwrap();
+
+    info.hold_next.store(true, Ordering::Release);
+    let mut begin =
+        Box::pin(table.phase_b_a_backfill("by_name", build.definition(), 1000, &permit));
+    tokio::select! {
+        biased;
+        _ = &mut begin => panic!("the build did not store its definition"),
+        reached = tokio::time::timeout(Duration::from_secs(30), info.reached.notified()) => {
+            reached.expect("the build did not store its definition within 30 s");
+        }
+    }
+    let planned = table
+        .index_manager_ref()
+        .plan_record_updated(&id, &build.row("old"), &build.row("new"))
+        .await
+        .unwrap();
+    assert!(
+        planned.is_empty(),
+        "captured instead of planned: {planned:?}"
+    );
+
+    info.go.notify_one();
+    let phase = begin.await.unwrap().expect("the table has a changefeed");
+    table.set(id, &build.row("new")).await.unwrap();
+    table
+        .phase_c_d_catchup_and_publish(build.index, phase, &permit)
+        .await
+        .unwrap();
+    assert_eq!(build.posted("new").await, [id]);
+    assert!(build.posted("old").await.is_empty());
 }

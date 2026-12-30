@@ -225,7 +225,7 @@ impl TableManager {
             }
         }
 
-        let table = self.clone();
+        let table = self.shared_handle();
         let values = stored.into_owned();
         OwnedWrite::new(async move {
             let written = table.write_validated_rows(&values).await;
@@ -326,7 +326,7 @@ impl TableManager {
                 .on_records_created_unique_batch(pairs_iter())
                 .await?;
             self.sorted_indexes
-                .apply_planned_created_ops(&sorted_ops, batch_version)
+                .apply_planned_ops(&sorted_ops, batch_version)
                 .await?;
             // Hoist the `all_backends()` walk out of the per-record loop below —
             // see `index2_on_insert_with_backends`'s doc: the backend set is
@@ -377,10 +377,25 @@ impl TableManager {
     /// for that scan.
     pub async fn count(&self) -> DbResult<usize> {
         self.ensure_repo_readable()?;
-        if !self.counter.is_exact().await? {
-            return Box::pin(self.count_once()).await;
+        if let Some(rows) = self.known_count().await? {
+            return Ok(rows as usize);
         }
-        Ok(self.counter.get().await? as usize)
+        Box::pin(self.count_once()).await
+    }
+
+    /// The count without a scan: the exact counter, or the last scan while no
+    /// version was handed out after it.
+    async fn known_count(&self) -> DbResult<Option<u64>> {
+        if self.counter.is_exact().await? {
+            return self.counter.get().await.map(Some);
+        }
+        Ok(self.counter.remembered(self.allocated_version()))
+    }
+
+    /// The version that every applied row is at or below; 0 without versions.
+    fn allocated_version(&self) -> u64 {
+        self.mvcc_store_ref()
+            .map_or(0, |mvcc| mvcc.allocated_version())
     }
 
     /// Never waits for DDL (the caller may hold what that wait would need):
@@ -396,13 +411,14 @@ impl TableManager {
                 }
             }
         }
-        Ok(self.live_rows(u64::MAX).await? as usize)
+        let version = self.allocated_version();
+        Ok(self.live_rows(version, u64::MAX).await? as usize)
     }
 
     /// [`count`](Self::count) for a caller that holds repository admission.
     pub async fn count_admitted(&self, permit: &RepoWritePermit) -> DbResult<u64> {
-        if self.counter.is_exact().await? {
-            return self.counter.get().await;
+        if let Some(rows) = self.known_count().await? {
+            return Ok(rows);
         }
         Box::pin(async {
             let _barrier = self
@@ -415,40 +431,44 @@ impl TableManager {
 
     /// Writers must be held out.
     async fn settle_count(&self, permit: &RepoWritePermit) -> DbResult<u64> {
-        if self.counter.is_exact().await? {
-            return self.counter.get().await;
+        match self.known_count().await? {
+            Some(rows) => Ok(rows),
+            None => self.recount(permit).await,
         }
-        self.recount(permit).await
     }
 
     /// Count the rows and keep the number. Writers must be held out.
     ///
-    /// The number is not kept while the log holds what a stopped process left
-    /// above the versions issued so far: such a write becomes visible when its
-    /// number is issued again, and the counter does not learn of it.
+    /// It is kept only until the next version while the log holds what a
+    /// stopped process left above the versions issued so far: such a write
+    /// becomes visible when its number is issued again, and the counter does
+    /// not learn of it.
     pub(crate) async fn recount(&self, permit: &RepoWritePermit) -> DbResult<u64> {
-        let rows = self.live_rows(u64::MAX).await?;
-        if self.holds_unissued_version().await? {
+        let version = self.allocated_version();
+        let rows = self.live_rows(version, u64::MAX).await?;
+        if self.holds_version_above(version).await? {
             self.counter.invalidate().await?;
+            self.counter.remember(version, rows);
         } else {
             self.counter.set_to_admitted(rows, permit).await?;
         }
         Ok(rows)
     }
 
-    async fn holds_unissued_version(&self) -> DbResult<bool> {
+    async fn holds_version_above(&self, version: u64) -> DbResult<bool> {
         match self.mvcc_store_ref() {
-            Some(mvcc) => mvcc.holds_unissued_version().await,
+            Some(mvcc) => mvcc.holds_version_above(version).await,
             None => Ok(false),
         }
     }
 
-    /// Records in the newest applied state, stopping once `limit` is reached.
-    async fn live_rows(&self, limit: u64) -> DbResult<u64> {
+    /// Records as of `version`, stopping once `limit` is reached. At the
+    /// allocated version these are all applied ones; above it is only what a
+    /// stopped process left, which no read shows.
+    async fn live_rows(&self, version: u64, limit: u64) -> DbResult<u64> {
         let mut rows = 0u64;
         if let Some(mvcc) = self.mvcc_store_ref() {
-            // Not `u64::MAX`: a stopped write is above it, and no read shows it.
-            let stream = mvcc.snapshot_stream(FULL_SCAN_BATCH, mvcc.allocated_version());
+            let stream = mvcc.snapshot_stream(FULL_SCAN_BATCH, version);
             futures::pin_mut!(stream);
             while rows < limit {
                 let Some(batch) = stream.next().await else {
@@ -480,7 +500,8 @@ impl TableManager {
 
     /// Neither a row nor a stopped write that may still become one.
     async fn holds_no_row(&self) -> DbResult<bool> {
-        Ok(self.live_rows(1).await? == 0 && !self.holds_unissued_version().await?)
+        let version = self.allocated_version();
+        Ok(self.live_rows(version, 1).await? == 0 && !self.holds_version_above(version).await?)
     }
 
     /// Run at table open, before any writer has the manager: an empty table
@@ -573,10 +594,14 @@ impl TableManager {
         }
     }
 
-    /// The newest applied value of a row, visible yet or not: the one the next
-    /// write of the row replaces, and the one its index entries stand for. The
-    /// other reads stop at the committed version, which a pending version of
-    /// another table holds back. For a caller that holds the row or the table.
+    /// The newest applied value of a row, visible yet or not. The other reads
+    /// stop at the committed version, which a pending version of another table
+    /// holds back.
+    ///
+    /// For a caller that holds the row or the table it is the value the next
+    /// write replaces and the index entries stand for. A direct set or delete
+    /// holds neither: two of them that overlap on a row can read the same value,
+    /// and the entries of the first stay.
     #[doc(hidden)]
     pub async fn get_applied_bytes(&self, id: RecordId) -> DbResult<Option<Bytes>> {
         self.ensure_repo_readable()?;

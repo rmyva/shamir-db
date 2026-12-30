@@ -2,7 +2,7 @@ use crate::support::guards::row_commit_locks::RowCommitLocks;
 use shamir_engine_repo::RepoWriteDomain;
 
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::interner_manager::InternerManager;
 use super::persistable::PersistRegistry;
@@ -517,6 +517,8 @@ pub struct TableManager {
     pub(crate) index2_built_this_open: Arc<std::sync::OnceLock<Vec<u32>>>,
     /// An open built regular or unique indexes from the rows.
     pub(crate) base_needs_refresh: Arc<std::sync::atomic::AtomicBool>,
+    /// See `shared_handle`. Whoever changes a field above empties it.
+    shared: OnceLock<Arc<TableManager>>,
 }
 
 /// Bundle wiring the non-tx write path to the SSI commit-write log.
@@ -631,6 +633,7 @@ impl Clone for TableManager {
             identity_migrated_this_open: Arc::clone(&self.identity_migrated_this_open),
             index2_built_this_open: Arc::clone(&self.index2_built_this_open),
             base_needs_refresh: Arc::clone(&self.base_needs_refresh),
+            shared: self.shared.clone(),
         }
     }
 }
@@ -810,6 +813,7 @@ impl TableManager {
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index2_built_this_open: Arc::default(),
             base_needs_refresh: Arc::default(),
+            shared: OnceLock::new(),
         }
     }
 }

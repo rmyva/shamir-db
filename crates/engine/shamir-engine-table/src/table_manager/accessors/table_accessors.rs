@@ -100,6 +100,7 @@ impl TableManager {
     #[doc(hidden)]
     pub fn set_filtered_ann_thresholds_for_test(&mut self, thresholds: Option<(usize, f64)>) {
         self.filtered_ann_thresholds = thresholds;
+        self.shared.take();
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -215,6 +216,7 @@ impl TableManager {
     #[doc(hidden)]
     pub fn set_info_store_for_test(&mut self, store: Arc<dyn Store>) {
         self.info_store = store;
+        self.shared.take();
     }
 
     #[cfg(any(test, feature = "test-util"))]

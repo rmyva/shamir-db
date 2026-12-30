@@ -3,6 +3,7 @@
 //! without having found W's footprint. Each test attacks one interval of W.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_engine_table::DirectWritePostingsPauseHook;
 use shamir_query_types::batch::{VisibilityState, VisibilityWait};
@@ -193,4 +194,43 @@ async fn a_transaction_opened_below_a_finished_direct_write_finds_its_footprint(
     ));
     repo.commit_tx(t2).await.expect("T2 has no conflict");
     assert_phantom(repo.commit_tx(t).await, "T opened below W and missed it");
+}
+
+/// The caller of T leaves while T waits for the commit lock, and takes the
+/// guard of its snapshot along. T goes on alone; W is written and settled
+/// before T validates.
+///
+/// Red while only the caller held the snapshot: W dropped its footprint as one
+/// nobody could ask for, T found no record and committed.
+#[tokio::test]
+async fn a_commit_without_its_caller_still_finds_the_footprint() {
+    let (repo, table) = fixture().await;
+    let gate = repo.tx_gate().await.unwrap();
+    let (t, t_pin, own) = scanner(&repo, &table).await;
+
+    let serial = gate.commit_lock().await;
+    let committer = repo.clone();
+    let caller = tokio::spawn(async move {
+        let _pin = t_pin;
+        committer.commit_tx(t).await
+    });
+    // The commit counts as running once it no longer needs its caller.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while repo.quiesce_commits(Duration::ZERO).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the commit did not reach the commit lock within 30 s");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    table.insert(&text("direct")).await.unwrap();
+    assert_eq!(gate.commit_log_len(), 1, "T still needs the footprint");
+    drop(serial);
+    repo.quiesce_commits(Duration::from_secs(30)).await.unwrap();
+    assert!(
+        matches!(table.get(own).await, Err(DbError::NotFound(_))),
+        "T missed W and must not commit behind it"
+    );
 }

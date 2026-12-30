@@ -894,3 +894,20 @@ fn dropped_version_guard_leaves_a_permit_for_the_drain() {
     // Nobody was parked at the drop: the signal must still be there.
     assert!(signal.notified().now_or_never().is_some());
 }
+
+/// #2822: a scan holds rows, not footprints: it validates nothing.
+#[test]
+fn a_running_scan_keeps_no_footprint() {
+    let gate = RepoTxGate::new(4, 1);
+    let scan = gate.pin_scan(|| gate.last_committed());
+    let write = gate.assign_next_version_guarded();
+    gate.record_commit_writes(CommitWriteRecord {
+        commit_version: write.version(),
+        per_table: TFxMap::from_iter([(42, TableWriteFootprint::default())]),
+    });
+    write.commit();
+    gate.retire_commit_writes();
+    assert_eq!(gate.min_alive(), 4, "the scan holds its rows");
+    assert_eq!(gate.commit_log_len(), 0);
+    drop(scan);
+}

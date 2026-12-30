@@ -51,9 +51,14 @@ pub(super) struct ScoreTable {
 
 impl ScoreTable {
     pub(super) async fn new(history: Arc<dyn Store>) -> Self {
+        Self::open(history, 0).await
+    }
+
+    /// A new table over the rows of `history`, opened at version `last`.
+    pub(super) async fn open(history: Arc<dyn Store>, last: u64) -> Self {
         let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-        let gate = Arc::new(RepoTxGate::fresh());
+        let gate = Arc::new(RepoTxGate::new(last, 1));
         let mvcc = Arc::new(MvccStore::new(history, Arc::clone(&gate)));
         // Older versions stay for the AS OF reads.
         mvcc.set_retention(Retention::keep_history()).unwrap();

@@ -61,13 +61,14 @@ pub(super) struct Doomed {
 }
 
 impl MvccStore {
-    /// Whether the history log holds a version above every one handed out: a
-    /// process that stopped left it, and its number is still to be issued.
+    /// Whether the history log holds a version above `version`. Above the
+    /// highest one handed out, a process that stopped left it, and its number
+    /// is still to be issued.
     ///
     /// One seek. A record id begins with at least 2^32 microseconds, so up to
     /// version 2^40 the commit times stand before the rows.
-    pub async fn holds_unissued_version(&self) -> DbResult<bool> {
-        let Some(next) = self.allocated_version().checked_add(1) else {
+    pub async fn holds_version_above(&self, version: u64) -> DbResult<bool> {
+        let Some(next) = version.checked_add(1) else {
             return Ok(false);
         };
         let above = self

@@ -161,7 +161,7 @@ impl RepoTxGate {
     /// to [`prune_commit_log_below`](Self::prune_commit_log_below).
     pub fn retire_commit_writes(&self) {
         const BATCH: usize = 64;
-        let floor = self.min_alive();
+        let floor = self.min_snapshot();
         for _ in 0..BATCH {
             let guard = scc::Guard::new();
             let Some((version, _)) = self.commit_write_log.range(..=floor, &guard).next() else {

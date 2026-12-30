@@ -137,3 +137,17 @@ async fn a_write_whose_caller_leaves_between_its_halves_ends_whole() {
     assert_eq!(gate.visible_floor(), 1);
     assert_eq!(scores.posted(7).await.len(), 1);
 }
+
+/// A write takes one reference to its table, not a clone with dozens of them.
+#[tokio::test]
+async fn the_writes_of_one_handle_share_one_clone() {
+    let scores = scores().await;
+    let shared = scores.table.shared_handle();
+    assert!(Arc::ptr_eq(&shared, &scores.table.shared_handle()));
+    // A handle that is changed afterwards does not write through the old one.
+    let changed = scores
+        .table
+        .clone()
+        .with_changefeed(Arc::clone(&scores.gate));
+    assert!(!Arc::ptr_eq(&shared, &changed.shared_handle()));
+}

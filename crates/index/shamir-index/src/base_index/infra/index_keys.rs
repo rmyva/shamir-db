@@ -157,6 +157,25 @@ pub fn build_index_key_from_record(
     Some((key, canonical))
 }
 
+/// What a regular index holds for one row: the index key, and the posting
+/// value (empty for the inline form, `C` for the digest form).
+pub type IndexEntry = (Bytes, Bytes);
+
+/// The [`IndexEntry`] of a row, `None` when the index skips it.
+pub fn regular_index_entry(
+    name_interned: u64,
+    rec: &(impl RecordRef + ?Sized),
+    paths: &[IndexInfoItem],
+) -> Option<IndexEntry> {
+    let (key, canonical) = build_index_key_from_record(false, name_interned, rec, paths)?;
+    let value = if is_digest_form(&canonical) {
+        Bytes::from(canonical)
+    } else {
+        Bytes::new()
+    };
+    Some((key.to_bytes(), value))
+}
+
 /// Build the index key from lookup values (`&[InnerValue]` supplied by
 /// the engine's `lookup_by_index`). Uses the SAME encoder as
 /// [`build_index_key_from_record`] so write-path and read-path agree.

@@ -359,14 +359,19 @@ async fn a_version_left_by_a_stopped_process_is_found_until_it_is_issued() {
         mvcc
     };
 
+    async fn unissued(mvcc: &MvccStore) -> bool {
+        let issued = mvcc.allocated_version();
+        mvcc.holds_version_above(issued).await.unwrap()
+    }
+
     let before = open(0);
-    assert!(!before.holds_unissued_version().await.unwrap(), "empty log");
+    assert!(!unissued(&before).await, "empty log");
     let before = write(write(before).await).await;
-    assert!(!before.holds_unissued_version().await.unwrap());
+    assert!(!unissued(&before).await);
     drop(before);
 
     let after = open(1);
-    assert!(after.holds_unissued_version().await.unwrap());
+    assert!(unissued(&after).await);
     let after = write(after).await;
-    assert!(!after.holds_unissued_version().await.unwrap());
+    assert!(!unissued(&after).await);
 }

@@ -289,10 +289,18 @@ without MVCC, which has no versions.
 - Where the outcome cannot be known (the cleanup after a failed append fails, the
   write panics, or the runtime shuts down in the middle of it) the repository refuses
   further writes until it is reopened.
-- A process that stops in the middle is not covered. After the reopen neither a read nor
-  `count` shows the write. Without a WAL entry its version number is issued again, so the
-  write appears with the next one, in `count` as well, and its index entries are wrong
-  until `repair()`. Until then `count` reads the whole table each time.
+- Every later commit in the repository becomes visible only after the write has finished,
+  so one slow index entry delays them all.
+- A process that stops in the middle is not covered: the row is durable, and no WAL entry
+  names its version. If a transaction had committed above that version, the write shows
+  right after the reopen. If not, neither a read nor `count` shows it; its version number
+  is issued again, and it appears with a later write, in `count` as well. Either way its
+  index entries are wrong until `repair()`, and with a unique index a duplicate value can
+  pass until then.
+- The second case also holds for direct writes that were complete and acknowledged, but
+  only since the last drain pass (up to 10 seconds when no transaction commits): after a
+  stop they are hidden until as many versions have been issued again. As long as such
+  writes are hidden, `count` reads the whole table once after each new version.
 
 A receipt promises neither transactional atomicity, fsync/crash durability, `async`
 index visibility, nor bounded end-to-end latency. Direct writes add no independent
