@@ -16,10 +16,17 @@ reason = "wasm-host's guest build workspace includes the sibling SDK macro crate
 
 [[edge]]
 paths = ["docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"]
-crates = ["shamir-query-types", "shamir-client-node"]
+crates = ["shamir-query-types", "shamir-query-named", "shamir-client-node"]
 propagate = "tests"
 flags = ["ts", "live"]
-reason = "Rust query-types tests and TypeScript wire-dictionary tests read the shared protocol dictionary; the Node binding's error_wire target pins the same wire bytes, so a dictionary change must run it too; it is the wire itself, so the live client lanes run as well"
+reason = "Rust query-types tests, the tables of shamir-query-named and TypeScript wire-dictionary tests read the shared protocol dictionary; the Node binding's error_wire target pins the same wire bytes, so a dictionary change must run it too; it is the wire itself, so the live client lanes run as well"
+
+[[edge]]
+paths = ["docs/guide-docs/client-server-protocol-spec/named_vectors.json"]
+crates = ["shamir-query-named"]
+propagate = "tests"
+flags = ["ts"]
+reason = "the TypeScript client makes the named vectors and the Rust named form is judged by them"
 
 [[edge]]
 paths = ["deploy/shamir-db.service"]
