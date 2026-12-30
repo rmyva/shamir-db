@@ -26,8 +26,10 @@ Length-prefixed msgpack:
 ```
 
 - Empty frame (length=0) — graceful close
-- До auth_ok: `length ≤ MAX_PRE_AUTH_FRAME = 4 KB`
-- После auth_ok: `length ≤ MAX_FRAME_SIZE_DATA = 16 MB`
+- До активации сессии сервер принимает `length ≤ MAX_PRE_AUTH_FRAME = 4 KB`, после неё
+  `length ≤ MAX_FRAME_SIZE_DATA = 16 MB`
+- Ответ с session grant — первый кадр сервера, который может быть больше 4 KB; до него
+  клиенту стоит держать предел 4 KB
 - Frame too large → TCP close без reply
 
 ## 3. TLS (tcp+tls)
@@ -82,7 +84,7 @@ client_proof (frame 3)
   ▼
 auth_ok (frame 4): verify server_signature, key continuity, and final identity_sig
   ▼
-[active session — {sid, req} ↔ {rid, res}]
+[active session — signed requests ↔ replies, pushes]
   ▼
 TCP close ИЛИ idle timeout
 ```
@@ -94,32 +96,25 @@ key login and reconnect are described in SESSION_RESUMPTION.md.
 
 ## 6. Session Frame Format
 
-После auth_ok все запросы:
-```
-{
-  "sid": bytes(32),               // session_id из auth_ok
-  "rid": Optional<u32>,           // необязательный клиентский correlation id
-  "req": bytes                    // MessagePack-БАЙТЫ тела запроса, НЕ map конверта
-}
-```
+После активации сессии сервер принимает только подписанные запросы, кадр
+`[4, bin(envelope), bin(proof)]`. Его поля, подпись и счётчик описаны в
+SESSION_RESUMPTION.md §4. Тело запроса лежит в `body` конверта как
+MessagePack-байты, `request_id` — необязательный номер (`u32`), по которому
+клиент узнаёт ответ.
 
-Response — отдельный конверт; поля `error` в самом конверте нет (внешний `error` — третий, самостоятельный конверт ниже), но `res` — это байты application-level тела, и отказ внутри него (например `DbResponse::Error` с `server_busy` от гейта деривации) приходит именно там, а не отдельным `ErrorEnvelope` (`common/messages/envelope.rs:23-32,154-190`; `server/infra/dispatch.rs:213-223`):
-```
-{
-  "rid": Optional<u32>,           // request id для correlation
-  "res": bytes                    // MessagePack-БАЙТЫ тела ответа
-}
-```
+Кадры сервера — массивы MessagePack; первым стоит номер роли, `rid` есть всегда (`nil`,
+если запрос был без номера):
 
-Ошибка — третий, самостоятельный конверт:
-```
-{
-  "rid": Optional<u32>,
-  "error": String                 // generic строка, например "session_invalidated"
-}
-```
+| Кадр | Значение |
+|---|---|
+| `[1, rid, bin]` | ответ: MessagePack-байты тела |
+| `[2, rid, str]` | ошибка сессии одним словом, например `session_invalidated` |
+| `[3, push]` | сообщение подписки (SUBSCRIPTIONS.md) |
 
-Тело `CreateScramUser` (AUTH_PROTOCOL §12.1) кодируется ЦЕЛИКОМ в поле `req` как MessagePack-байты:
+Отказ внутри запроса (например `DbResponse::Error`) приходит в теле ответа `[1, …]`, а не
+кадром `[2, …]`.
+
+Тело `CreateScramUser` (AUTH_PROTOCOL §12.1) кодируется ЦЕЛИКОМ в поле `body` как MessagePack-байты:
 его `op`/`kind`, строка пароля, тег подтверждения, а в ответе — `user_created` или busy-тело, — это поля
 внутреннего объекта, а не поля конверта. Аналогично `res` несёт только байты, а поля ответа лежат внутри них.
 

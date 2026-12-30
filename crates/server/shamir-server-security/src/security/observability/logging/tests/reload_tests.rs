@@ -1,10 +1,12 @@
 use crate::config::LoggingConfig;
 use crate::logging::{
-    batched_file_writer, current_mask, lost_log_lines, reload, reopen, set_mask, BatchedSender,
-    LogMask,
+    batched_file_writer, current_mask, init_for, lost_log_lines, reload, reopen, set_mask,
+    set_namespace_level, BatchedSender, LogGuard, LogMask, SinkMode,
 };
+use crate::ops::{global_log_ring, LogFilter};
 use serial_test::serial;
 use std::io::Write;
+use std::path::Path;
 use tracing::level_filters::LevelFilter;
 use tracing::Level;
 
@@ -89,4 +91,64 @@ fn a_line_the_full_sink_drops_is_counted() {
     sender.write_all(b"dropped").expect("never blocks");
 
     assert!(lost_log_lines() > before);
+}
+
+/// Installs the logging of the process, so each caller needs a process of its
+/// own, which nextest gives to every test.
+fn start_logging(file: Option<&Path>) -> LogGuard {
+    let config = LoggingConfig {
+        level: "info".into(),
+        file: file.map(|path| path.to_str().expect("UTF-8 path").to_owned()),
+        ..Default::default()
+    };
+    let guard = init_for(&config, SinkMode::Config);
+    tracing::info!(target: "ops.init", "shown at info");
+    tracing::debug!(target: "ops.init", "hidden at info");
+    set_namespace_level("ops.init", LevelFilter::DEBUG);
+    tracing::debug!(target: "ops.init", "shown at debug");
+    guard
+}
+
+fn lines_of_the_ring() -> Vec<String> {
+    let filter = LogFilter {
+        target_prefix: Some("ops.init".into()),
+        ..Default::default()
+    };
+    let page = global_log_ring().read(&filter, None, 16);
+    page.records.into_iter().map(|line| line.message).collect()
+}
+
+#[test]
+#[serial]
+fn the_ring_gets_the_lines_of_the_log_file_through_the_same_mask() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("server.log");
+    let guard = start_logging(Some(&path));
+    assert!(matches!(guard, LogGuard::File(_)));
+    assert_eq!(lines_of_the_ring(), ["shown at debug", "shown at info"]);
+    drop(guard);
+    let text = std::fs::read_to_string(&path).expect("log file");
+    let messages: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.split_once(" ops.init: "))
+        .map(|(_, message)| message)
+        .collect();
+    assert_eq!(messages, ["shown at info", "shown at debug"]);
+}
+
+#[test]
+#[serial]
+fn the_ring_is_filled_when_the_log_goes_to_stdout() {
+    let guard = start_logging(None);
+    assert!(matches!(guard, LogGuard::Stdout(_)));
+    assert_eq!(lines_of_the_ring(), ["shown at debug", "shown at info"]);
+}
+
+#[test]
+#[serial]
+fn the_ring_is_filled_when_the_log_file_does_not_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let guard = start_logging(Some(&dir.path().join("missing").join("server.log")));
+    assert!(matches!(guard, LogGuard::Stdout(_)));
+    assert_eq!(lines_of_the_ring(), ["shown at debug", "shown at info"]);
 }
