@@ -1,0 +1,31 @@
+[package]
+name = "shamir-transport-jack"
+version = "0.1.0-alpha.1"
+publish = false
+edition = "2021"
+description = "mcp-jack signed JSON-RPC transport for ShamirDB"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/shamir-db/shamir-db"
+
+[dependencies]
+mcp-jack = { version = "0.1.0", default-features = false, features = ["http"] }
+shamir-collections = { path = "../../foundation/shamir-collections" }
+
+bytes = "1"
+http = "1"
+scc = "3.8"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2.0"
+tokio = { version = "1", features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

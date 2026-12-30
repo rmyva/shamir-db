@@ -238,6 +238,36 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
+/// Public fields decoded from an audit line; chain authentication remains local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditProjection {
+    pub seq: u64,
+    pub ts_ns: u64,
+    pub event: String,
+    pub transport: String,
+    pub user: String,
+    pub ip_subnet: String,
+    pub session_id_prefix: [u8; 8],
+    pub result: String,
+    pub details_canonical_msgpack: Vec<u8>,
+}
+
+/// Decode the appender's fixed line format without exposing chain digests.
+pub(crate) fn parse_audit_projection(line: &str) -> Result<AuditProjection, AppenderError> {
+    let entry = line_to_entry(line.strip_suffix('\r').unwrap_or(line))?;
+    Ok(AuditProjection {
+        seq: entry.seq,
+        ts_ns: entry.ts_ns,
+        event: entry.event,
+        transport: entry.transport,
+        user: entry.user,
+        ip_subnet: entry.ip_subnet,
+        session_id_prefix: entry.session_id_prefix,
+        result: entry.result,
+        details_canonical_msgpack: entry.details_canonical_msgpack,
+    })
+}
+
 /// Parse one fixed-format log line back into an [`AuditEntry`].
 fn line_to_entry(line: &str) -> Result<AuditEntry, AppenderError> {
     let invalid = |msg: &'static str| {
@@ -368,17 +398,30 @@ fn require_regular(path: &Path) -> Result<(), AuditRecoveryError> {
 /// boot because the next size rotation would otherwise latch the writer
 /// fail-closed after new records were already synced.
 pub(super) fn archive_name(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
-    let Some(name) = path.file_name() else {
-        return Ok(None);
-    };
-    let Some(suffix) = name.as_encoded_bytes().strip_prefix(ROTATED_PREFIX) else {
-        return Ok(None);
-    };
-    if suffix.len() != 20 || !suffix.iter().all(u8::is_ascii_digit) {
+    let number = archive_number(path)?;
+    if number.is_none() && rotated_suffix(path).is_some() {
         tracing::warn!(
             ?path,
             "ignoring a non-rotation file in the reserved audit log namespace"
         );
+    }
+    Ok(number)
+}
+
+/// What follows `audit.log.` in the name of `path`.
+fn rotated_suffix(path: &Path) -> Option<&[u8]> {
+    path.file_name()?
+        .as_encoded_bytes()
+        .strip_prefix(ROTATED_PREFIX)
+}
+
+/// [`archive_name`] without the warning, for a caller that lists the directory
+/// at every request.
+pub(crate) fn archive_number(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
+    let Some(suffix) = rotated_suffix(path) else {
+        return Ok(None);
+    };
+    if suffix.len() != 20 || !suffix.iter().all(u8::is_ascii_digit) {
         return Ok(None);
     }
     // 20 ASCII digits, so UTF-8 cannot fail; only overflow can. A suffix

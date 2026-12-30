@@ -18,10 +18,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::byte_budget::ByteBudget;
 use crate::observability::{
-    metrics_handler, spawn_with_byte_budget, spawn_with_prom_handle_for_tests, AppState,
-    CancelOnDrop, ObservabilityHandle, ObservabilityShutdownOutcome, ObservabilityState,
+    metrics_handler, spawn_metrics_only, spawn_with_byte_budget, spawn_with_prom_handle_for_tests,
+    start_metrics, ActivityMetricsSnapshot, AppState, CancelOnDrop, LoadMetricsSnapshot,
+    ObservabilityError, ObservabilityHandle, ObservabilityShutdownOutcome, ObservabilityState,
     OBS_TASK_JOIN_TIMEOUT,
+};
+use crate::ops::{
+    install_metrics_recorder, read_metrics, read_metrics_from_exposition, MetricKind, MetricSample,
 };
 
 /// Bounded await for a shutdown that has nothing left to drain. Real time, no
@@ -267,6 +272,191 @@ async fn shutdown_names_a_wedged_listener_without_hiding_the_poller() {
          ({OBS_TASK_JOIN_TIMEOUT:?}) before it is reported, elapsed {:?}",
         started.elapsed()
     );
+}
+
+/// Every line of an exposition without the value of a sample, sorted: the
+/// recorder prints its families in no fixed order, and process values move.
+fn series(text: &str) -> Vec<&str> {
+    let mut series: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| match line.rsplit_once(' ') {
+            Some((series, _)) if !line.starts_with('#') => series,
+            _ => line,
+        })
+        .collect();
+    series.sort_unstable();
+    series
+}
+
+/// A typed sample without its values.
+fn shape(sample: &MetricSample) -> impl PartialEq + std::fmt::Debug {
+    (
+        (sample.name.clone(), sample.labels.clone(), sample.kind),
+        (
+            sample.value.is_some(),
+            sample.sum.is_some(),
+            sample.count.is_some(),
+        ),
+        sample
+            .buckets
+            .iter()
+            .map(|b| b.upper_bound)
+            .collect::<Vec<_>>(),
+        sample
+            .quantiles
+            .iter()
+            .map(|q| q.quantile)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Lines of the exposition that a typed sample stands for.
+fn lines_of(sample: &MetricSample) -> usize {
+    usize::from(sample.value.is_some())
+        + usize::from(sample.sum.is_some())
+        + usize::from(sample.count.is_some())
+        + sample.buckets.len()
+        + sample.quantiles.len()
+}
+
+// One state, read over the HTTP route and over the typed path: the whole text
+// has the same families and series, and the typed read loses none of them.
+//
+// Mutants killed: "the typed path skips a part of the scrape" (activity, load,
+// budget, database or backup series); "a family is dropped or merged by the
+// parser" (the line count).
+#[tokio::test]
+async fn http_route_and_typed_read_give_the_same_families_and_samples() {
+    // The recorder of the process holds every registered family, but prints
+    // its histograms as summaries; the second one has buckets.
+    let process = install_metrics_recorder().expect("recorder");
+    let bucketed = PrometheusBuilder::new()
+        .set_buckets(&[1.0, 2.0])
+        .expect("bounds")
+        .build_recorder();
+    metrics::with_local_recorder(&bucketed, || {
+        metrics::histogram!("ops_http_duration").record(1.5);
+        metrics::counter!("ops_http_count").increment(7);
+    });
+    metrics::histogram!("ops_http_duration").record(1.5);
+    metrics::counter!("ops_http_count").increment(7);
+    let dir = TempDir::new().expect("tempdir");
+    let db = ShamirDb::init(SystemStoreConfig::Fjall(dir.path().join("system")))
+        .await
+        .expect("init db");
+    let db = Arc::new(db);
+
+    for (prom, duration) in [
+        (process, MetricKind::Summary),
+        (bucketed.handle(), MetricKind::Histogram),
+    ] {
+        let state = ObservabilityState::new();
+        state.set_activity_source(Arc::new(|| ActivityMetricsSnapshot {
+            requests: 13,
+            ..Default::default()
+        }));
+        state.set_load_source(Arc::new(|| LoadMetricsSnapshot {
+            connections_active: 5,
+            ..Default::default()
+        }));
+        let budget = ByteBudget::new(Some(1024));
+        let (app, owner) = start_metrics(
+            state.clone(),
+            Some(prom),
+            Some(budget),
+            Some(Arc::clone(&db)),
+        )
+        .expect("collector");
+
+        let response = metrics_handler(State(app)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let http = std::str::from_utf8(&body).expect("text");
+        let exposition = state.metrics_exposition().await.expect("exposition");
+        assert_eq!(series(http), series(&exposition));
+
+        let from_http = read_metrics_from_exposition(http, "", usize::MAX)
+            .expect("HTTP samples")
+            .samples;
+        let typed = read_metrics(&state, "", usize::MAX).await.expect("typed");
+        assert!(!typed.truncated);
+        let typed = typed.samples;
+        assert_eq!(
+            typed.iter().map(shape).collect::<Vec<_>>(),
+            from_http.iter().map(shape).collect::<Vec<_>>()
+        );
+        let samples = http
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .count();
+        assert_eq!(typed.iter().map(lines_of).sum::<usize>(), samples);
+
+        // Values that nothing moves between the two reads.
+        for (prefix, count) in [
+            ("ops_http_", 2),
+            ("shamir_active_", 4),
+            ("shamir_connections_active", 1),
+            ("shamir_inflight_response_bytes_", 2),
+        ] {
+            let typed: Vec<_> = typed
+                .iter()
+                .filter(|sample| sample.name.starts_with(prefix))
+                .collect();
+            assert_eq!(typed.len(), count, "{prefix}");
+            let http = from_http
+                .iter()
+                .filter(|sample| sample.name.starts_with(prefix));
+            assert!(http.eq(typed), "{prefix}");
+        }
+        assert!(typed
+            .iter()
+            .any(|sample| sample.name == "ops_http_duration" && sample.kind == duration));
+        assert!(owner.shutdown().await);
+    }
+}
+
+// Pins that one state has one collection: with and without the HTTP endpoint
+// are alternatives, in both orders, and a stopped one makes room.
+//
+// Mutants killed: "a second start replaces the first" (no error, or the first
+// collection stops answering); "a cancelled collection blocks its successor".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_and_metrics_only_exclude_each_other_over_one_state() {
+    let state = ObservabilityState::new();
+    let http = || {
+        spawn_with_byte_budget(
+            "127.0.0.1:0".parse().expect("addr"),
+            state.clone(),
+            true,
+            None,
+            None,
+            false,
+        )
+    };
+
+    let only = spawn_metrics_only(state.clone(), None, None).expect("metrics only");
+    assert!(matches!(
+        http().await,
+        Err(ObservabilityError::MetricsRunning)
+    ));
+    let page = read_metrics(&state, "shamir_active_", 9).await;
+    assert_eq!(page.expect("the first one still answers").total, 4);
+    assert!(only.shutdown().await);
+
+    let handle = http().await.expect("HTTP after the first one stopped");
+    assert!(matches!(
+        spawn_metrics_only(state.clone(), None, None),
+        Err(ObservabilityError::MetricsRunning)
+    ));
+    let page = read_metrics(&state, "shamir_active_", 9).await;
+    assert_eq!(page.expect("HTTP still answers").total, 4);
+    handle.shutdown().await;
+
+    let again = spawn_metrics_only(state.clone(), None, None).expect("after HTTP");
+    assert!(again.shutdown().await);
 }
 
 // Pins the already-cancelled handler path: with a recorder and database
