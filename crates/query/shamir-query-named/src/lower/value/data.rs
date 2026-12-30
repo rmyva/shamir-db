@@ -1,6 +1,8 @@
 //! The data of records, keyed by field ids: a port of `lower-value.ts` and of
 //! the row encoding in `lower-batch.ts`.
 
+use shamir_query_types::filter::MAX_FILTER_DEPTH;
+
 use super::filter_value::EXPRESSIONS;
 use crate::json::{clip, tagged, Json, Members, Place, Tagged};
 use crate::lower::engine::object;
@@ -8,6 +10,11 @@ use crate::lower::scope::{Operand, Scope};
 use crate::lower::Lowering;
 use crate::request::{Key, Wire};
 use crate::NamedError;
+
+/// Values inside each other, the outermost included. The decoder of a record
+/// and of the other data gives up at the next one; inserted rows stay opaque
+/// to it until they are stored.
+const MAX_DATA_LEVELS: usize = 65;
 
 /// Where data stands: only a written record may hold expressions.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +51,7 @@ impl<'j> Lowering<'_, 'j> {
         at: &Place<'_>,
         scope: &Scope<'_>,
     ) -> Result<Wire<'j>, NamedError> {
+        let scope = &scope.deeper(MAX_DATA_LEVELS, at)?;
         Ok(match json {
             Json::Null => Wire::Nil,
             Json::Bool(value) => Wire::Bool(*value),
@@ -65,7 +73,7 @@ impl<'j> Lowering<'_, 'j> {
                     if slot == Slot::Written && is_operand(members) {
                         self.executable(json, at, scope)?
                     } else {
-                        refuse_lone_key(members, slot, at)?;
+                        refuse_reserved(members, slot, at)?;
                         self.record_data(members, slot, at, scope)?
                     }
                 }
@@ -124,25 +132,33 @@ impl<'j> Lowering<'_, 'j> {
         at: &Place<'_>,
         scope: &Scope<'_>,
     ) -> Result<Wire<'j>, NamedError> {
-        let scope = &Scope {
+        // An operand is counted on its own, from its root.
+        let root = Scope {
             operand: Operand::Inside,
+            nesting: 0,
             ..*scope
         };
+        let scope = &root.deeper(MAX_FILTER_DEPTH, at)?;
         Ok(Wire::Operand(Box::new(self.expression(json, at, scope)?)))
     }
 }
 
 /// Whether a map is an operand: it has an executable key (`isRowOperandMap`).
-/// `$ref` alone does not run on its own.
 fn is_operand(members: Members<'_>) -> bool {
-    members
-        .iter()
-        .any(|(name, _)| name != "$ref" && EXPRESSIONS.contains(&name))
+    members.iter().any(|(name, _)| is_executable(name))
 }
 
-/// One key that starts with `$` would read as a tag or an expression.
-fn refuse_lone_key(members: Members<'_>, slot: Slot, at: &Place<'_>) -> Result<(), NamedError> {
-    let Some((name, _)) = members.single().filter(|(name, _)| name.starts_with('$')) else {
+/// `$ref` does not run on its own.
+fn is_executable(name: &str) -> bool {
+    name != "$ref" && EXPRESSIONS.contains(&name)
+}
+
+/// One key that starts with `$` would read as a tag or an expression, and an
+/// executable key as an expression whatever stands beside it.
+fn refuse_reserved(members: Members<'_>, slot: Slot, at: &Place<'_>) -> Result<(), NamedError> {
+    let lone = members.single().filter(|(name, _)| name.starts_with('$'));
+    let mut executable = members.iter().filter(|(name, _)| is_executable(name));
+    let Some((name, _)) = lone.or_else(|| executable.next()) else {
         return Ok(());
     };
     let reason = match (slot, EXPRESSIONS.contains(&name)) {
@@ -151,7 +167,7 @@ fn refuse_lone_key(members: Members<'_>, slot: Slot, at: &Place<'_>) -> Result<(
         (_, false) => "is no tag",
     };
     Err(at.refuse(format!(
-        "{:?} {reason}; a map with this one key is written {{\"$map\": ...}}",
+        "{:?} {reason}; data with this key is written {{\"$map\": ...}}",
         clip(name)
     )))
 }

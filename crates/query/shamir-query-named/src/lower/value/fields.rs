@@ -18,7 +18,7 @@ impl<'j> Lowering<'_, 'j> {
     ) -> Result<u64, NamedError> {
         let id = self.names.field(repo, name, scope.usage, at);
         match id {
-            Err(error) if scope.subscription => Err(at.fail(
+            Err(error) if scope.subscription && error.kind == NamedErrorKind::Name => Err(at.fail(
                 NamedErrorKind::Name,
                 format!(
                     "field {:?} cannot be used in a subscription: no record has it yet (write \

@@ -1,6 +1,13 @@
 //! What is refused, where, and with which words.
 
-use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
+use shamir_query_types::batch::BatchLimits;
+use shamir_query_types::filter::{
+    check_filter_depth, check_select_expr_depth, Filter, FilterValue, MAX_FILTER_DEPTH,
+};
+use shamir_query_types::read::{FieldId, FieldTarget, IdPath, SelectExpr, SelectExprValue};
+use shamir_query_types::wire::codec::{wire_decode, wire_encode};
+use shamir_query_types::wire::preflight::raw_cursor::MAX_REQUEST_VALUES;
+use shamir_query_types::write::DVal;
 
 use super::cases::request_of;
 use crate::json::MAX_BYTES;
@@ -19,6 +26,13 @@ fn check(json: &str, path: &str, words: &str) {
     assert_eq!(error.path, path, "{error}\n{json}");
     assert!(error.message.contains(words), "{error}\n{json}");
     assert_eq!(error.kind, NamedErrorKind::Shape, "{error}\n{json}");
+}
+
+/// `json` is beyond a limit at `path`.
+fn check_limit(json: &str, path: &str) {
+    let error = refused(json);
+    assert_eq!(error.kind, NamedErrorKind::Limit, "{error}");
+    assert_eq!(error.path, path, "{error}");
 }
 
 /// The entry `a` of a batch is refused; `path` continues that of the entry.
@@ -101,18 +115,225 @@ fn a_request_beyond_the_limits() {
     assert_eq!(error.path, "$.batch.queries");
 }
 
-/// The deepest JSON the parser takes is walked without a fault of the stack.
+/// `innermost` inside `levels` times `open` and `close`.
+fn nested(levels: usize, open: &str, innermost: &str, close: &str) -> String {
+    format!("{}{innermost}{}", open.repeat(levels), close.repeat(levels))
+}
+
+/// `entry` is accepted where the server's own rule holds, else refused for its
+/// depth at a place that starts with `path`.
+fn check_depth(entry: &str, path: &str, accepted: bool) {
+    let error = parse(request_of(&format!("{{\"a\": {entry}}}")).as_bytes()).err();
+    match error {
+        None => assert!(accepted, "accepted beyond the depth: {entry}"),
+        Some(error) => {
+            assert!(!accepted, "{error}");
+            assert_eq!(error.kind, NamedErrorKind::Limit, "{error}");
+            let start = format!("$.batch.queries.a{path}");
+            assert!(error.path.starts_with(&start), "{error}");
+        }
+    }
+}
+
+/// Written data nests as deep as the server decodes it. An inserted row is the
+/// case that counts: its decoder takes any depth, the table does not.
 #[test]
-fn values_as_deep_as_allowed() {
-    // The root, the batch, the queries, the entry, the rows and the row.
-    let depth = MAX_RAW_WIRE_DEPTH - 6;
-    let value = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
-    let named = request_of(&format!(
-        r#"{{"a": {{"insert_into": "t", "values": [{{"x": {value}}}]}}}}"#
-    ));
-    assert!(parse(named.as_bytes()).is_ok());
-    let deeper = named.replacen("[1]", "[[1]]", 1);
-    assert_eq!(refused(&deeper).kind, NamedErrorKind::Limit);
+fn data_as_deep_as_the_server_stores() {
+    for levels in [MAX_FILTER_DEPTH - 1, MAX_FILTER_DEPTH] {
+        let value = (0..levels).fold(DVal::Int(1), |value, _| DVal::Array(vec![value]));
+        let row = DVal::Map([(FieldId::new(1).unwrap(), value)].into_iter().collect());
+        let accepted = wire_decode::<DVal>(&wire_encode(&row).unwrap()).is_ok();
+        assert_eq!(accepted, levels < MAX_FILTER_DEPTH);
+
+        let value = nested(levels, "[", "1", "]");
+        check_depth(
+            &format!(r#"{{"insert_into": "t", "values": [{{"x": {value}}}]}}"#),
+            ".values[0].x[0]",
+            accepted,
+        );
+        check_depth(
+            &format!(r#"{{"update": "t", "set": {{"x": {value}}}}}"#),
+            ".set.x[0]",
+            accepted,
+        );
+        // A key is a value itself, not a member of a map: one level more.
+        check_depth(
+            &format!(r#"{{"from": "t", "pagination": {{"mode": "After", "key": [[{value}]]}}}}"#),
+            ".pagination.key[0][0]",
+            accepted,
+        );
+    }
+}
+
+#[test]
+fn filters_as_deep_as_the_server_evaluates() {
+    let field = || FieldTarget::Source(IdPath::new(vec![FieldId::new(1).unwrap()]).unwrap());
+    for levels in [MAX_FILTER_DEPTH - 2, MAX_FILTER_DEPTH - 1, MAX_FILTER_DEPTH] {
+        let exists = Filter::Exists { field: field() };
+        let filter = (0..levels).fold(exists, |filter, _| Filter::Not {
+            filter: Box::new(filter),
+        });
+        let exists = r#"{"op": "exists", "field": ["x"]}"#;
+        let named = nested(levels, r#"{"op": "not", "filter": "#, exists, "}");
+        let accepted = check_filter_depth(&filter).is_ok();
+        assert_eq!(accepted, levels < MAX_FILTER_DEPTH);
+        check_depth(
+            &format!(r#"{{"from": "t", "where": {named}}}"#),
+            ".where.filter",
+            accepted,
+        );
+        check_depth(
+            &format!(r#"{{"from": "t", "when": {named}}}"#),
+            ".when.filter",
+            accepted,
+        );
+
+        // A value counts on from its filter.
+        let value = (0..levels).fold(FilterValue::Null, |value, _| {
+            FilterValue::Array(vec![value])
+        });
+        let filter = Filter::Eq {
+            field: field(),
+            value,
+        };
+        let named = nested(levels, "[", "null", "]");
+        check_depth(
+            &format!(
+                r#"{{"from": "t", "where": {{"op": "eq", "field": ["x"], "value": {named}}}}}"#
+            ),
+            ".where.value[0]",
+            check_filter_depth(&filter).is_ok(),
+        );
+    }
+}
+
+#[test]
+fn select_expressions_as_deep_as_the_server_evaluates() {
+    let literal = || SelectExpr::Literal {
+        value: SelectExprValue::Int(1),
+    };
+    for levels in [MAX_FILTER_DEPTH - 1, MAX_FILTER_DEPTH] {
+        let expression = (0..levels).fold(literal(), |left, _| SelectExpr::Add {
+            left: Box::new(left),
+            right: Box::new(literal()),
+        });
+        let accepted = check_select_expr_depth(&expression).is_ok();
+        assert_eq!(accepted, levels < MAX_FILTER_DEPTH);
+        let one = r#"{"op": "literal", "value": 1}"#;
+        let named = nested(
+            levels,
+            &format!(r#"{{"op": "add", "right": {one}, "left": "#),
+            one,
+            "}",
+        );
+        check_depth(
+            &format!(
+                r#"{{"from": "t", "select": {{"items": [{{"type": "expr", "expr": {named}}}]}}}}"#
+            ),
+            ".select.items[0].expr.left",
+            accepted,
+        );
+    }
+}
+
+/// Ten operations inside each other, as the decoder counts them.
+#[test]
+fn bodies_as_deep_as_the_decoder_takes() {
+    let read = r#"{"from": "t"}"#;
+    let nest = |bodies: usize| {
+        nested(
+            bodies,
+            r#"{"batch": {"id": 1, "queries": {"b": "#,
+            read,
+            "}}}",
+        )
+    };
+    check_depth(&nest(9), "", true);
+    check_depth(&nest(10), ".batch.queries.b", false);
+}
+
+/// Bindings and results of one body are capped like its operations.
+#[test]
+fn a_body_with_too_many_bindings_or_results() {
+    let most = BatchLimits::CEILING.max_queries;
+    let bind = |count: usize| {
+        let bind: Vec<String> = (0..count).map(|n| format!("\"p{n}\": 1")).collect();
+        request_of(&format!(
+            r#"{{"a": {{"batch": {{"id": 1, "queries": {{}}}}, "bind": {{{}}}}}}}"#,
+            bind.join(", ")
+        ))
+    };
+    assert!(parse(bind(most).as_bytes()).is_ok());
+    check_limit(&bind(most + 1), "$.batch.queries.a.bind");
+
+    let only = |count: usize| {
+        let results = vec!["\"a\""; count].join(", ");
+        request_of(r#"{"a": {"from": "t"}}"#).replacen(
+            "\"queries\"",
+            &format!("\"return_only\": [{results}], \"queries\""),
+            1,
+        )
+    };
+    assert!(parse(only(most).as_bytes()).is_ok());
+    check_limit(&only(most + 1), "$.batch.return_only");
+}
+
+/// The steps of a path are values of the request, those of all paths together;
+/// one path has no limit of its own.
+#[test]
+fn paths_with_too_many_steps() {
+    let request = |paths: &[String]| {
+        let values: Vec<String> = paths
+            .iter()
+            .map(|path| format!(r#"{{"$query": "b", "path": "{path}"}}"#))
+            .collect();
+        request_of(&format!(
+            r#"{{
+                "a": {{"from": "t", "where": {{"op": "in", "field": ["x"], "values": [{}]}}}},
+                "b": {{"from": "t"}}
+            }}"#,
+            values.join(", ")
+        ))
+    };
+    let place = |index: usize| format!("$.batch.queries.a.where.values[{index}].path");
+
+    let long = ["[0]".repeat(10_000), ".x".repeat(10_000)];
+    assert!(parse(request(&long).as_bytes()).is_ok());
+
+    let every_row = "[]".repeat(MAX_REQUEST_VALUES + 1);
+    check_limit(&request(&[every_row]), &place(0));
+    // A name is three values: a map, its key and the id.
+    let names = ".x".repeat(MAX_REQUEST_VALUES / 3 + 1);
+    check_limit(&request(&[names]), &place(0));
+    let half = "[]".repeat(MAX_REQUEST_VALUES / 2);
+    check_limit(&request(&[half.clone(), half.clone(), half]), &place(2));
+}
+
+/// What only the decoder knows is refused as well, for the whole request.
+#[test]
+fn a_request_only_the_decoder_refuses() {
+    // More names than one touch takes.
+    let names = vec!["\"n\""; 257].join(", ");
+    let touch = format!(
+        r#"{{
+            "interner_touch": "main",
+            "names": [{names}],
+            "incarnation": {{"$bin": "BwcHBwcHBwcHBwcHBwcHBw"}}
+        }}"#
+    );
+    let error = refused(&request_of(&format!("{{\"a\": {touch}}}")));
+    assert_eq!(
+        (error.kind, error.path.as_str()),
+        (NamedErrorKind::Shape, "$")
+    );
+    assert!(error.message.contains("the server refuses"), "{error}");
+
+    // A literal of a filter is three values on the wire and one in the text.
+    let values = vec!["1"; MAX_REQUEST_VALUES / 3 + 1].join(",");
+    let read = format!(
+        r#"{{"from": "t", "where": {{"op": "in", "field": ["x"], "values": [{values}]}}}}"#
+    );
+    check_limit(&request_of(&format!("{{\"a\": {read}}}")), "$");
 }
 
 #[test]
@@ -144,10 +365,42 @@ fn roots() {
         "missing",
     );
     check(
-        r#"{"op": "create_cursor", "db": "app", "query": {"from": "t"}, "page_size": 1, "scopes": []}"#,
+        r#"{"op": "create_cursor", "query_version": 5, "db": "app", "query": {"from": "t"}, "page_size": 1, "scopes": []}"#,
         "$.scopes",
         "does not carry",
     );
+    // Leaving the session out must not end all of them.
+    check(
+        r#"{"op": "kick_sessions", "user": "bob"}"#,
+        "$.session",
+        "missing",
+    );
+}
+
+/// A version the server refuses is named before anything else of the request.
+#[test]
+fn versions_of_the_query_language() {
+    for op in [
+        "execute",
+        "tx_begin",
+        "tx_execute",
+        "tx_commit",
+        "wait_for_visibility",
+        "create_cursor",
+    ] {
+        let place = "$.query_version";
+        check(&format!(r#"{{"op": "{op}"}}"#), place, "missing");
+        check(
+            &format!(r#"{{"op": "{op}", "query_version": 4}}"#),
+            place,
+            "expected version 5, found 4",
+        );
+        check(
+            &format!(r#"{{"op": "{op}", "query_version": "5"}}"#),
+            place,
+            "expected an integer",
+        );
+    }
 }
 
 #[test]
@@ -199,7 +452,9 @@ fn numbers_by_their_declared_type() {
 
 #[test]
 fn batches() {
-    let batch = |members: &str| format!(r#"{{"op": "execute", "db": "app", "batch": {members}}}"#);
+    let batch = |members: &str| {
+        format!(r#"{{"op": "execute", "query_version": 5, "db": "app", "batch": {members}}}"#)
+    };
     check(&batch("[]"), "$.batch", "expected an object");
     check(&batch(r#"{"queries": {}}"#), "$.batch.id", "missing");
     check(&batch(r#"{"id": 1}"#), "$.batch.queries", "missing");
@@ -304,6 +559,8 @@ fn entries() {
         ".chmod",
         "exactly one of",
     );
+    // Leaving the group out must not clear it.
+    check_entry(r#"{"chgrp": {"database": "app"}}"#, ".group", "missing");
     check_entry(
         r#"{"alter_subscription": "s", "action": "set_profile"}"#,
         ".action",
@@ -357,6 +614,34 @@ fn values_that_have_no_form() {
     check_value(r#"{"$weight": 1}"#, "is no tag");
     check_value(r#"{"$ref": "name"}"#, "only as an argument of $fn");
     check_value(r#"{"$fn": "NOW", "$expr": {}}"#, "one expression");
+}
+
+/// A map with an executable key is never stored as data without `$map`.
+#[test]
+fn maps_that_look_like_expressions() {
+    // An operand: it runs, so the operation it names has to exist.
+    check_entry(
+        r#"{"update": "t", "set": {"x": {"$query": "adults", "path": "[0].name"}}}"#,
+        ".set.x.$query",
+        "no operation \"adults\"",
+    );
+    check_entry(
+        r#"{"update": "t", "set": {"x": {"$fn": "x", "note": 1}}}"#,
+        ".set.x.note",
+        "takes no such member",
+    );
+    for key in ["$fn", "$query", "$expr", "$cond", "$param", "$event"] {
+        check_entry(
+            &format!(
+                r#"{{
+                    "add_schema_rule": "t",
+                    "rule": {{"path": ["x"], "type": "any", "one_of": [{{"note": 1, "{key}": "a"}}]}}
+                }}"#
+            ),
+            ".rule.one_of[0]",
+            "only a value may stand here",
+        );
+    }
 }
 
 /// Where only a value may stand an expression is refused.
@@ -426,6 +711,25 @@ fn literals_and_expressions() {
     );
 }
 
+/// Ids are judged here and not only by the decoder, which names no place.
+#[test]
+fn record_ids_that_are_none() {
+    for id in ["", "8DfbjXLth7APvt3qQPgt0", "8Dfb", &"1".repeat(100_000)] {
+        check_entry(
+            &format!(
+                r#"{{"from": "t", "pagination": {{"mode": "After", "key": [1], "after_id": "{id}"}}}}"#
+            ),
+            ".pagination.after_id",
+            "is not a record id",
+        );
+        check_entry(
+            &format!(r#"{{"drop_index": "i", "table": "t", "request_id": "{id}"}}"#),
+            ".request_id",
+            "is not a record id",
+        );
+    }
+}
+
 #[test]
 fn operands_with_a_field_in_the_wrong_place() {
     check_entry(
@@ -473,6 +777,28 @@ fn nested_bodies() {
         &format!("{inner}.$query"),
         "no operation",
     );
+    // Nor the bindings of the body around it.
+    let inner_batch = r#"{
+        "batch": {
+            "id": 1,
+            "queries": {
+                "b": {
+                    "batch": {
+                        "id": 1,
+                        "queries": {
+                            "c": {"call": "f", "params": [{"$param": "p"}]}
+                        }
+                    }
+                }
+            }
+        },
+        "bind": {"p": 1}
+    }"#;
+    check_entry(
+        inner_batch,
+        ".batch.queries.b.batch.queries.c.params[0].$param",
+        "no binding \"p\"",
+    );
     check_entry(&nested(r#"{"0": 1}"#, "1"), ".bind.0", "is a number");
     check_entry(
         &nested(r#"{"p": 1, "@p": 2}"#, "1"),
@@ -504,6 +830,19 @@ fn output_columns() {
         ".select.items[0].alias",
         "found a number",
     );
+    for (items, place) in [
+        (
+            r#"[{"type": "all"}, {"type": "count_all"}]"#,
+            ".select.items[0]",
+        ),
+        (
+            r#"[{"type": "field", "path": ["a"]}, {"type": "all"}]"#,
+            ".select.items[1]",
+        ),
+        (r#"[{"type": "all"}, {"type": "all"}]"#, ".select.items[0]"),
+    ] {
+        check_entry(&select(items), place, "stands alone");
+    }
     check_entry(&select("[7]"), ".select.items[0]", "expected an object");
     check_entry(&select("7"), ".select.items", "expected an array");
     check_entry(

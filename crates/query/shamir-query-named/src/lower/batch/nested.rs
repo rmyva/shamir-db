@@ -23,12 +23,13 @@ impl<'j> Lowering<'_, 'j> {
             Some(bind) => {
                 let at = &at.key("bind")?;
                 let bind = object(bind, at)?;
+                let params = Params::of(bind, at)?;
                 let mut bound = Vec::new();
                 for ((name, value), slot) in bind.iter().zip(0..) {
                     let value = self.filter_value(value, &at.key(name)?, scope)?;
                     bound.push((Key::Id(slot), value));
                 }
-                (Params::of(bind, at)?, bound)
+                (params, bound)
             }
         };
         let mut out = vec![(Key::Id(0), self.body(members, "batch", &params, at, scope)?)];
@@ -75,7 +76,7 @@ impl<'j> Lowering<'_, 'j> {
         let body: &'j Json = members.get(name).ok_or_else(|| missing(here))?;
         let scope = Scope {
             params: Some(params),
-            nested: true,
+            bodies: scope.bodies + 1,
             ..*scope
         };
         self.batch_request(object(body, here)?, here, &scope)

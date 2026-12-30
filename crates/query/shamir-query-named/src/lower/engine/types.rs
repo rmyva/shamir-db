@@ -1,6 +1,8 @@
 //! The dispatcher: every type of the tables, and the types with a rule of
 //! their own.
 
+use shamir_query_types::filter::MAX_FILTER_DEPTH;
+
 use super::{object, scalar};
 use crate::json::{Json, Members, Place};
 use crate::lower::scope::Scope;
@@ -91,8 +93,11 @@ impl<'j> Lowering<'_, 'j> {
             "RequestId" => self.request_id(json, at),
             "Queries" => self.queries(json, at, scope),
             "OpAlias" => self.op_alias(json, at, scope),
-            // Canonical base58 text, judged by the decoder.
-            "RecordId" => Ok(Wire::Str(scalar::text(json, at)?)),
+            "SelectExpr" => {
+                let scope = &scope.deeper(MAX_FILTER_DEPTH, at)?;
+                self.enum_value(self.enumeration(name)?, json, at, scope)
+            }
+            "RecordId" => Ok(Wire::Str(scalar::record_id(json, at)?)),
             "NumDto" | "SelectExprValue" => self.scalar_variant(self.enumeration(name)?, json, at),
             _ => match self.tables.types.get(name) {
                 Some(TypeDef::Struct(_)) => self.record(name, object(json, at)?, at, scope),

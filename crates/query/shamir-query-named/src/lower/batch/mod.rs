@@ -7,4 +7,4 @@ mod nested;
 mod operation;
 mod subscribe;
 
-pub(super) use body::{Body, Params};
+pub(super) use body::{base_name, Body, Params};

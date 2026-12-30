@@ -32,14 +32,19 @@ pub(crate) const MAIN: &str = "main";
 /// `repositoryOfOpMembers` (`lower-batch.ts`).
 const TABLE_MEMBERS: [&str; 5] = ["insert_into", "update", "delete_from", "from", "set"];
 
-/// Operations whose repository is `main` when they do not name one.
-const DEFAULTED: [&str; 6] = [
+/// Operations whose repository is `main` when they do not name one and whose
+/// dictionary has to be declared: their field ids are sent, or come back in the
+/// reply (`keyed_reply_repos` in `ops/batch/ops/scope/repos.rs`).
+const DEFAULTED: [&str; 9] = [
     "call",
     "create_index",
     "create_table",
     "set_table_schema",
     "add_schema_rule",
     "remove_schema_rule",
+    "get_table_schema",
+    "describe_table",
+    "changes_since",
 ];
 
 /// The repositories a request declares, in the order of its scope table.

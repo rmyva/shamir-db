@@ -10,3 +10,5 @@ mod scope;
 mod value;
 
 pub(crate) use lowering::Lowering;
+#[cfg(test)]
+pub(crate) use value::TARGET_READS;

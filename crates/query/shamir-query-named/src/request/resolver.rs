@@ -12,6 +12,9 @@ use crate::{NamedError, NamedErrorKind};
 /// (`dictionary-cache.ts`: `NEVER_ISSUED_FIELD_ID`).
 const NEVER_ISSUED: u64 = u64::MAX;
 
+/// Longest name a dictionary takes, in bytes.
+const MAX_NAME_BYTES: usize = 256;
+
 /// How the walk over a request turns names into ids.
 pub(crate) trait Resolver {
     /// The id of `name` in `repo`.
@@ -30,7 +33,12 @@ pub(crate) trait Resolver {
     fn incarnation(&self, repo: &str) -> Option<[u8; 16]>;
 }
 
-/// Collects the names and hands out ids that are never sent.
+/// Collects the names and hands out ids that are never sent. They differ
+/// within a repository, so that the request can be decoded with them.
+///
+/// The names are the caller's and `THasher` is not seeded (ruling RU8). What
+/// bounds a crafted collision here is the parser: one text of 16 MiB with at
+/// most `MAX_REQUEST_VALUES` names in all, not the 1,000 entries of a batch.
 #[derive(Debug, Default)]
 pub(crate) struct Collector {
     repos: RefCell<TMap<String, TMap<String, NameUse>>>,
@@ -40,6 +48,30 @@ impl Collector {
     pub(crate) fn into_repos(self) -> TMap<String, TMap<String, NameUse>> {
         self.repos.into_inner()
     }
+
+    /// The number of `name` among those of `repo`, from 1.
+    fn remember(&self, repo: &str, name: &str, usage: NameUse) -> u64 {
+        let mut repos = self.repos.borrow_mut();
+        let index = match repos.get_index_of(repo) {
+            Some(index) => index,
+            None => repos.insert_full(repo.to_owned(), TMap::default()).0,
+        };
+        let names = &mut repos[index];
+        let index = match names.get_full_mut(name) {
+            Some((index, _, known)) => {
+                *known = usage.max(*known);
+                index
+            }
+            None => names.insert_full(name.to_owned(), usage).0,
+        };
+        index as u64 + 1
+    }
+}
+
+/// Whether a dictionary takes this name: the rule of
+/// `Interner::validate_registration_name`, which a test compares.
+fn registrable(name: &str) -> bool {
+    !name.is_empty() && name != "*" && !name.contains('\0') && name.len() <= MAX_NAME_BYTES
 }
 
 impl Resolver for Collector {
@@ -48,26 +80,20 @@ impl Resolver for Collector {
         repo: &str,
         name: &str,
         usage: NameUse,
-        _: &Place<'_>,
+        at: &Place<'_>,
     ) -> Result<u64, NamedError> {
-        self.note(repo, name, usage);
-        Ok(1)
+        if usage == NameUse::Write && !registrable(name) {
+            return Err(at.refuse(format!(
+                "{:?} cannot name a field: a name has 1 to {MAX_NAME_BYTES} bytes, no NUL and \
+                 is not \"*\"",
+                clip(name)
+            )));
+        }
+        Ok(self.remember(repo, name, usage))
     }
 
     fn note(&self, repo: &str, name: &str, usage: NameUse) {
-        let mut repos = self.repos.borrow_mut();
-        if !repos.contains_key(repo) {
-            repos.insert(repo.to_owned(), TMap::default());
-        }
-        let Some(names) = repos.get_mut(repo) else {
-            return;
-        };
-        match names.get_mut(name) {
-            Some(known) => *known = usage.max(*known),
-            None => {
-                names.insert(name.to_owned(), usage);
-            }
-        }
+        self.remember(repo, name, usage);
     }
 
     fn incarnation(&self, _: &str) -> Option<[u8; 16]> {

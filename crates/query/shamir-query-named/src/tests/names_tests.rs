@@ -5,6 +5,7 @@ use shamir_query_types::filter::Filter;
 use shamir_query_types::read::FieldTarget;
 use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::DbRequest;
+use shamir_types::core::interner::Interner;
 
 use super::cases::{names_for, request_of, SECOND};
 use crate::{parse, NamedErrorKind, NamedRequest, Names, RepoNames};
@@ -88,6 +89,94 @@ fn a_request_that_writes_asks_to_register() {
             "second: f Write, m Write, n Write, r Write"
         ]
     );
+}
+
+/// The condition `when` belongs to the repository of its operation, and to
+/// `main` where the operation names none.
+#[test]
+fn names_of_a_condition_belong_to_the_operation() {
+    let request = request(
+        r#"{
+            "a": {
+                "insert_into": ["second", "t"],
+                "values": [{"n": 1}],
+                "when": {"op": "exists", "field": ["x"]}
+            },
+            "b": {
+                "drop_user": "bob",
+                "when": {"op": "exists", "field": ["y"]}
+            }
+        }"#,
+    );
+    assert_eq!(
+        asked(&request),
+        ["second: n Write, x Write", "main: y Write"]
+    );
+}
+
+/// As an expression a map has no names of its own, with `$map` it is data and
+/// its keys are fields.
+#[test]
+fn keys_of_a_map_that_looks_like_an_expression() {
+    let asked_by = |value: &str| {
+        asked(&request(&format!(
+            r#"{{
+                "adults": {{"from": "t"}},
+                "a": {{"update": "t", "set": {{"x": {value}}}}}
+            }}"#
+        )))
+    };
+    assert_eq!(
+        asked_by(r#"{"$query": "adults", "path": "[0].name"}"#),
+        ["main: name Write, x Write"]
+    );
+    assert_eq!(
+        asked_by(r#"{"$map": {"$query": "adults", "path": "[0].name"}}"#),
+        ["main: $query Write, path Write, x Write"]
+    );
+    assert_eq!(
+        asked_by(r#"{"$map": {"$fn": "f", "note": 1}}"#),
+        ["main: $fn Write, note Write, x Write"]
+    );
+}
+
+/// A write that names what no dictionary takes is refused before anything is
+/// registered; a read registers nothing and may ask for any name.
+#[test]
+fn names_no_dictionary_takes() {
+    let of_bytes = |count: usize| "n".repeat(count);
+    let names = [
+        String::new(),
+        "*".to_owned(),
+        "**".to_owned(),
+        "a\0b".to_owned(),
+        " ".to_owned(),
+        "$fn".to_owned(),
+        of_bytes(256),
+        of_bytes(257),
+        // Two bytes each: the limit is one of bytes.
+        "\u{e9}".repeat(128),
+        "\u{e9}".repeat(129),
+    ];
+    for name in names {
+        let text = serde_json::to_string(&name).unwrap();
+        let write = request_of(&format!(
+            r#"{{"a": {{"insert_into": "t", "values": [{{{text}: 1, "y": 1}}]}}}}"#
+        ));
+        let refusal = parse(write.as_bytes()).err();
+        let taken = Interner::validate_registration_name(&name).is_ok();
+        assert_eq!(refusal.is_none(), taken, "{name:?}: {refusal:?}");
+        if let Some(error) = refusal {
+            assert_eq!(error.kind, NamedErrorKind::Shape, "{error}");
+            assert!(error.message.contains("cannot name a field"), "{error}");
+        }
+
+        let read = request_of(&format!(
+            r#"{{"a": {{"from": "t", "where": {{"op": "exists", "field": [{text}]}}}}}}"#
+        ));
+        let read = parse(read.as_bytes()).unwrap();
+        assert!(read.wanted().repos["main"].contains_key(&name));
+    }
 }
 
 #[test]
@@ -250,6 +339,24 @@ fn an_id_of_zero_is_refused() {
     assert_eq!(
         request.encode(&names).unwrap_err().kind,
         NamedErrorKind::Name
+    );
+}
+
+/// `Debug` ends up in logs, and a request may hold a password.
+#[test]
+fn debug_shows_no_values() {
+    let request = parse(
+        br#"{
+            "op": "create_scram_user",
+            "name": "alice",
+            "password": "s3cret",
+            "hmac": "cafe"
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        format!("{request:?}"),
+        r#"NamedRequest { op: "create_scram_user", db: None, .. }"#
     );
 }
 

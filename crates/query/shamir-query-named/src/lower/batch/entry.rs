@@ -1,12 +1,15 @@
 //! `BatchRequest`, its `queries` and one entry of them.
 
+use shamir_query_types::batch::MAX_BATCH_OP_DEPTH;
+
+use super::body::MAX_OPERATIONS;
 use super::Body;
 use crate::json::{clip, Json, Members, Place};
 use crate::lower::engine::{object, text, unsigned};
 use crate::lower::scope::Scope;
 use crate::lower::Lowering;
 use crate::request::{repository_of, Key, Wire};
-use crate::NamedError;
+use crate::{NamedError, NamedErrorKind};
 
 /// Members of an entry that stand beside those of its operation.
 const ENTRY_MEMBERS: &[&str] = &["return_result", "after", "when", "abort_on_skip"];
@@ -29,6 +32,13 @@ impl<'j> Lowering<'_, 'j> {
             }
             None => Body::default(),
         };
+        let only = members.get("return_only").and_then(Json::as_array);
+        if only.is_some_and(|aliases| aliases.len() > MAX_OPERATIONS) {
+            return Err(at.key("return_only")?.fail(
+                NamedErrorKind::Limit,
+                format!("a body returns at most {MAX_OPERATIONS} operations"),
+            ));
+        }
         let scope = Scope {
             body: Some(&body),
             ..*scope
@@ -69,6 +79,12 @@ impl<'j> Lowering<'_, 'j> {
         at: &Place<'_>,
         scope: &Scope<'_>,
     ) -> Result<Wire<'j>, NamedError> {
+        if scope.bodies >= MAX_BATCH_OP_DEPTH {
+            return Err(at.fail(
+                NamedErrorKind::Limit,
+                format!("operations nest deeper than {MAX_BATCH_OP_DEPTH} levels"),
+            ));
+        }
         let members = object(json, at)?;
         let operation = members.without(ENTRY_MEMBERS);
         let scope = &scope.in_repo(repository_of(operation));
