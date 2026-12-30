@@ -17,9 +17,11 @@ use super::handle::Handle;
 use super::index_visibility::IndexVisibility;
 use super::into_batch_op::IntoBatchOp;
 use super::isolation::Isolation;
+use super::offline::{is_offline, BatchKind, Numeric};
 use super::try_into_batch_op::TryIntoBatchOp;
 use super::BuildError;
 use crate::dict::{Detached, FieldResolver};
+use crate::query::{Query, QueryBuildError};
 use crate::write::BuilderError;
 
 #[path = "op/ddl_entries.rs"]
@@ -28,12 +30,20 @@ mod ddl_entries;
 #[path = "batch_refs.rs"]
 mod batch_refs;
 
+#[path = "runtime/offline/entries.rs"]
+mod offline_entries;
+
 /// Fluent batch assembler.
 ///
 /// Accumulates query/write entries under string aliases and produces a
 /// [`BatchRequest`].
+///
+/// `K` says what it may become. This is the numeric kind unless a program
+/// without a server asks for the other one
+/// ([`OfflineNames::batch`](super::offline::OfflineNames::batch)), which has no
+/// way to a [`BatchRequest`].
 #[derive(Debug, Clone)]
-pub struct Batch {
+pub struct Batch<K: BatchKind = Numeric> {
     id: u64,
     name: Option<String>,
     transactional: bool,
@@ -53,6 +63,8 @@ pub struct Batch {
     /// to `after`/`when`) — recorded at the call site and surfaced by
     /// [`Batch::try_build`] so a bad registration can never be silently lost.
     pub(crate) deferred_errors: Vec<BuildError>,
+    /// What this kind keeps beside the numeric entries.
+    kind: K,
 }
 
 impl Default for Batch {
@@ -64,6 +76,19 @@ impl Default for Batch {
 impl Batch {
     /// Create an empty batch with default settings.
     pub fn new() -> Self {
+        Self::of(Numeric)
+    }
+
+    /// Create a named batch.
+    pub fn named(name: impl Into<String>) -> Self {
+        let mut b = Self::new();
+        b.name = Some(name.into());
+        b
+    }
+}
+
+impl<K: BatchKind> Batch<K> {
+    pub(in crate::batch) fn of(kind: K) -> Self {
         Self {
             id: 0,
             name: None,
@@ -79,14 +104,8 @@ impl Batch {
             scopes: Vec::new(),
             explicit_scope_repos: Vec::new(),
             deferred_errors: Vec::new(),
+            kind,
         }
-    }
-
-    /// Create a named batch.
-    pub fn named(name: impl Into<String>) -> Self {
-        let mut b = Self::new();
-        b.name = Some(name.into());
-        b
     }
 
     // ── config (chainable) ─────────────────────────────────────────
@@ -112,11 +131,7 @@ impl Batch {
 
     /// Set the isolation level.
     pub fn isolation(&mut self, iso: Isolation) -> &mut Self {
-        self.isolation = Some(match iso {
-            Isolation::Snapshot => WireIsolationLevel::Snapshot,
-            Isolation::Serializable => WireIsolationLevel::Serializable,
-            Isolation::Pessimistic => WireIsolationLevel::Pessimistic,
-        });
+        self.isolation = Some(iso.into());
         self
     }
 
@@ -181,7 +196,9 @@ impl Batch {
         self.limits = limits;
         self
     }
+}
 
+impl Batch {
     /// Set the repo scope table (field-ID wire §B.6, BatchRequest member 13):
     /// one `[repo, Inc]` entry per field/row-bearing repo, at the outermost
     /// batch only; nested batches inherit. Inc is the server-issued 16-byte
@@ -199,6 +216,10 @@ impl Batch {
     pub fn scope_auto(&mut self, scope: &dyn FieldResolver) -> &mut Self {
         for table in scope.scope_tables() {
             let repo = table.repo.clone();
+            if is_offline(&table) {
+                self.deferred_errors.push(BuildError::ForeignNames { repo });
+                continue;
+            }
             self.scopes.retain(|existing| existing.repo != repo);
             if !self.explicit_scope_repos.contains(&repo) {
                 self.explicit_scope_repos.push(repo);
@@ -207,14 +228,23 @@ impl Batch {
         }
         self
     }
+}
 
+impl<K: BatchKind> Batch<K> {
     /// Attach a dictionary scope's repo table entries (FK1 §B.6): one
     /// `[repo, Inc]` entry per repo, replacing any previous *automatic*
     /// entry for that repo. An explicit [`Batch::scopes`] / [`Batch::scope_auto`]
     /// entry always wins and is never replaced here.
+    ///
+    /// A scope of the other kind of batch is a deferred error.
     pub(crate) fn attach_scope_tables(&mut self, tables: impl IntoIterator<Item = ScopeTable>) {
         for table in tables {
-            if self.explicit_scope_repos.contains(&table.repo) {
+            if is_offline(&table) != K::OFFLINE {
+                self.deferred_errors
+                    .push(BuildError::ForeignNames { repo: table.repo });
+                continue;
+            }
+            if K::OFFLINE || self.explicit_scope_repos.contains(&table.repo) {
                 continue;
             }
             self.scopes.retain(|existing| existing.repo != table.repo);
@@ -226,7 +256,9 @@ impl Batch {
     // `interner_epochs` (ambient delta channel) are retired; the builder
     // always emits the numeric grammar with ID-keyed rows and no ambient
     // delta request.
+}
 
+impl Batch {
     // ── entry insertion ────────────────────────────────────────────
 
     /// Add a read query (returned in the response).
@@ -241,41 +273,9 @@ impl Batch {
         self.add_entry(alias, BatchOp::Read(q.into()), true)
     }
 
-    /// Fallible mirror of [`Batch::query`] for the fluent
-    /// [`crate::query::Query`] builder.
-    ///
-    /// Consumes the query's own stored dictionary scope (bound via
-    /// [`crate::query::Query::with_scope`]); an unknown field spelling is a
-    /// typed [`QueryBuildError`] refusal — the builder never allocates an ID
-    /// or touches the network.
-    pub fn try_query(
-        &mut self,
-        alias: impl Into<String>,
-        q: crate::query::Query,
-    ) -> Result<Handle, crate::query::QueryBuildError> {
-        let scopes = q.scope().scope_tables();
-        let op = BatchOp::Read(q.detached().build()?);
-        let handle = self.add_entry(alias, op, true);
-        self.attach_scope_tables(scopes);
-        Ok(handle)
-    }
-
     /// Add a read query (silent — not returned in the response).
     pub fn query_silent(&mut self, alias: impl Into<String>, q: impl Into<ReadQuery>) -> Handle {
         self.add_entry(alias, BatchOp::Read(q.into()), false)
-    }
-
-    /// Fallible silent mirror of [`Batch::try_query`].
-    pub fn try_query_silent(
-        &mut self,
-        alias: impl Into<String>,
-        q: crate::query::Query,
-    ) -> Result<Handle, crate::query::QueryBuildError> {
-        let scopes = q.scope().scope_tables();
-        let op = BatchOp::Read(q.detached().build()?);
-        let handle = self.add_entry(alias, op, false);
-        self.attach_scope_tables(scopes);
-        Ok(handle)
     }
 
     /// Add a read query with explicit ordering dependencies, in one call.
@@ -293,18 +293,56 @@ impl Batch {
     ) -> Handle {
         self.add_entry_after(alias, BatchOp::Read(q.into()), true, after)
     }
+}
+
+impl<K: BatchKind> Batch<K> {
+    /// Fallible mirror of [`Batch::query`] for the fluent
+    /// [`crate::query::Query`] builder.
+    ///
+    /// Consumes the query's own stored dictionary scope (bound via
+    /// [`crate::query::Query::with_scope`]); an unknown field spelling is a
+    /// typed [`QueryBuildError`] refusal — the builder never allocates an ID
+    /// or touches the network.
+    pub fn try_query(
+        &mut self,
+        alias: impl Into<String>,
+        q: Query,
+    ) -> Result<Handle, QueryBuildError> {
+        self.add_query(alias, q, true, &[])
+    }
+
+    /// Fallible silent mirror of [`Batch::try_query`].
+    pub fn try_query_silent(
+        &mut self,
+        alias: impl Into<String>,
+        q: Query,
+    ) -> Result<Handle, QueryBuildError> {
+        self.add_query(alias, q, false, &[])
+    }
 
     /// Fallible mirror of [`Batch::query_after`] for the fluent
     /// [`crate::query::Query`] builder (query's own stored scope).
     pub fn try_query_after(
         &mut self,
         alias: impl Into<String>,
-        q: crate::query::Query,
+        q: Query,
         after: &[&Handle],
-    ) -> Result<Handle, crate::query::QueryBuildError> {
+    ) -> Result<Handle, QueryBuildError> {
+        self.add_query(alias, q, true, after)
+    }
+
+    /// Lower a query through its own scope, register it and declare the scope.
+    fn add_query(
+        &mut self,
+        alias: impl Into<String>,
+        q: Query,
+        return_result: bool,
+        after: &[&Handle],
+    ) -> Result<Handle, QueryBuildError> {
         let scopes = q.scope().scope_tables();
-        let op = BatchOp::Read(q.detached().build()?);
-        let handle = self.add_entry_after(alias, op, true, after);
+        let (query, labels) = q.detached().build_labelled()?;
+        let handle = self.add_entry_after(alias, BatchOp::Read(query), return_result, after);
+        self.kind.keep_labels(handle.slot(), labels);
         self.attach_scope_tables(scopes);
         Ok(handle)
     }
@@ -333,7 +371,7 @@ impl Batch {
         scope: &dyn crate::dict::FieldResolver,
     ) -> Result<Handle, BuilderError> {
         let scopes = scope.scope_tables();
-        let built = BatchOp::Insert(op.build(&Detached(scope))?);
+        let built = BatchOp::Insert(K::codec(|| op.build(&Detached(scope)))?);
         let handle = self.add_entry(alias, built, true);
         self.attach_scope_tables(scopes);
         Ok(handle)
@@ -348,7 +386,7 @@ impl Batch {
         after: &[&Handle],
     ) -> Result<Handle, BuilderError> {
         let scopes = scope.scope_tables();
-        let built = BatchOp::Insert(op.build(&Detached(scope))?);
+        let built = BatchOp::Insert(K::codec(|| op.build(&Detached(scope)))?);
         let handle = self.add_entry_after(alias, built, true, after);
         self.attach_scope_tables(scopes);
         Ok(handle)
@@ -538,7 +576,9 @@ impl Batch {
         let op = CallOp::in_repo(name, repo, params);
         self.add_entry(alias, BatchOp::Call(op), true)
     }
+}
 
+impl Batch {
     // ── nested sub-batch ──────────────────────────────────────────────
 
     /// Embed a nested [`BatchRequest`] with explicit parameter bindings.
@@ -614,7 +654,9 @@ impl Batch {
         };
         self.add_entry(alias, BatchOp::ForEach(op), true)
     }
+}
 
+impl<K: BatchKind> Batch<K> {
     // ── subscriptions ─────────────────────────────────────────────
 
     /// Subscribe to table change events.

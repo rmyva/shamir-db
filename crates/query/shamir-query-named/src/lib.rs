@@ -11,8 +11,16 @@
 //! render(plan, reply, ids, limit)   -> Rendered       what the request did, and the named JSON
 //! ```
 //!
-//! The caller resolves names and ids between the steps; this crate has no
-//! dictionary, no I/O and no async. A request is decoded by
+//! That is the half of the server. A program without a server has the other one:
+//!
+//! ```text
+//! OfflineNames, builder::*          -> OfflineRequest the ordinary builders, names from a local dictionary
+//! to_named_request(request, confirm)-> String         the JSON text a mcp-jack client sends
+//! NamedReply::parse(text)           -> NamedReply     results by alias, or the refusal with its outcome
+//! ```
+//!
+//! The server resolves names and ids between its steps; this crate has no
+//! dictionary of its own, no I/O, no async and needs no client. A request is decoded by
 //! `shamir_query_types::wire::preflight::decode_db_request`, so every check of
 //! the numeric wire applies to it; `parse` runs it too, so no name is asked for
 //! that a refused request would register. A reply is what `encode_reply` of the same
@@ -28,7 +36,19 @@ pub use json::{NamedError, NamedErrorKind};
 pub use reply::{
     render, wanted_ids, IdNames, Ids, Outcome, Rendered, ReplyPlan, RepoIds, WantedIds,
 };
-pub use request::{parse, NameUse, NamedRequest, Names, RepoNames, Wanted};
+pub use request::{
+    parse, to_named_request, Confirm, NameUse, NamedRefusal, NamedReply, NamedReplyError,
+    NamedRequest, NamedResult, Names, RepoNames, Wanted,
+};
+
+/// The query builder, so that a program needs this one dependency.
+pub use shamir_query_builder as builder;
+pub use shamir_query_builder::batch::offline::{Offline, OfflineNames, OfflineRequest, UNSIGNED};
+pub use shamir_query_types::batch::VisibilityWait;
+pub use shamir_query_types::wire::DbRequest;
+pub use shamir_types::codecs::basic::from_query_value;
+pub use shamir_types::types::record_id::RecordId;
+pub use shamir_types::types::value::QueryValue;
 
 #[cfg(test)]
 mod tests;

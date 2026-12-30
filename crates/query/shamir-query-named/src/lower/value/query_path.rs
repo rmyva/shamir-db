@@ -13,14 +13,14 @@ use crate::request::{Key, Wire};
 use crate::{NamedError, NamedErrorKind};
 
 /// Variants of `NavStep` (`read/core/query_ref.rs`).
-mod step {
-    pub(super) const FIELD: u64 = 0;
-    pub(super) const INDEX: u64 = 1;
-    pub(super) const ALL: u64 = 2;
-    pub(super) const COUNT: u64 = 3;
-    pub(super) const COLUMN: u64 = 4;
-    pub(super) const IDENTITY: u64 = 5;
-    pub(super) const NESTED: u64 = 6;
+pub(crate) mod step {
+    pub(crate) const FIELD: u64 = 0;
+    pub(crate) const INDEX: u64 = 1;
+    pub(crate) const ALL: u64 = 2;
+    pub(crate) const COUNT: u64 = 3;
+    pub(crate) const COLUMN: u64 = 4;
+    pub(crate) const IDENTITY: u64 = 5;
+    pub(crate) const NESTED: u64 = 6;
 }
 
 /// A part of a path text.

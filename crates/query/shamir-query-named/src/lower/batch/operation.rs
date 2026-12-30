@@ -4,7 +4,7 @@ use crate::json::{clip, Json, Members, Place};
 use crate::lower::scope::Scope;
 use crate::lower::Lowering;
 use crate::request::{Wire, MAIN};
-use crate::tables::{EnumDef, EnumForm, Ty, TypeDef, Variant};
+use crate::tables::{EnumDef, Ty, Variant};
 use crate::NamedError;
 
 impl<'j> Lowering<'_, 'j> {
@@ -20,8 +20,8 @@ impl<'j> Lowering<'_, 'j> {
             .first()
             .ok_or_else(|| self.contradiction(variant.name))?;
         let payload = match field.ty {
-            Ty::Named(name) if self.has_members(name) => {
-                let members = if self.declares(name, variant.name) {
+            Ty::Named(name) if self.tables.has_members(name) => {
+                let members = if self.tables.declares(name, variant.name) {
                     members
                 } else {
                     // The member only names the operation.
@@ -43,22 +43,6 @@ impl<'j> Lowering<'_, 'j> {
             }
         };
         Ok(Wire::variant(variant.id, payload))
-    }
-
-    fn has_members(&self, name: &str) -> bool {
-        matches!(
-            self.tables.types.get(name),
-            Some(TypeDef::Struct(_) | TypeDef::Enum(_))
-        )
-    }
-
-    /// Whether the payload itself has the member that names the operation.
-    fn declares(&self, name: &str, member: &str) -> bool {
-        match self.tables.types.get(name) {
-            Some(TypeDef::Struct(fields)) => fields.iter().any(|field| field.name == member),
-            Some(TypeDef::Enum(def)) => matches!(def.form, EnumForm::Tagged(tag) if tag == member),
-            _ => false,
-        }
     }
 
     /// `"table"`, or `["repo", "table"]`.

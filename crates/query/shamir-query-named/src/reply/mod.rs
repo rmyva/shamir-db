@@ -10,6 +10,8 @@ mod outcome;
 mod plan;
 mod walk;
 
+pub(crate) use bytes::{member, Entries, Reader, Token};
+pub(crate) use out::Writer;
 pub(crate) use plan::{
     BodyPlan, CallerId, Deed, Effects, Labels, OpKind, OpPlan, RequestPlan, RootPlan,
 };
@@ -17,6 +19,7 @@ pub(crate) use plan::{
 pub use ids::{IdNames, Ids, RepoIds, WantedIds};
 pub use outcome::{Outcome, Rendered};
 pub use plan::ReplyPlan;
+pub(crate) use walk::value_id;
 pub use walk::{render, wanted_ids};
 
 #[cfg(test)]

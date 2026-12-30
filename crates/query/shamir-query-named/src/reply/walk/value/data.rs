@@ -28,7 +28,7 @@ impl<'w> Walk<'w> {
             }
             Token::Map(count) => self.fields_of(None, count, reader, at, scope),
             Token::Ext(REFLECTIVE_KEY, key) => self.reflective_key(key, at),
-            scalar => self.scalar(&scalar, at),
+            scalar => self.out.scalar(&scalar, at),
         }
     }
 
@@ -46,23 +46,7 @@ impl<'w> Walk<'w> {
                 }
                 self.out.close_array(at)
             }
-            scalar => self.scalar(&scalar, at),
-        }
-    }
-
-    fn scalar(&mut self, scalar: &Token<'_>, at: &Place<'_>) -> Result<(), NamedError> {
-        match *scalar {
-            Token::Nil => self.out.null(at),
-            Token::Bool(value) => self.out.boolean(value, at),
-            Token::Uint(value) => self.out.unsigned(value, at),
-            Token::Int(value) => self.out.signed(value, at),
-            Token::Float(value) => self.out.float(value, at),
-            Token::Str(text) => self.out.text(text, at),
-            Token::Bin(bytes) => self.out.bytes(bytes, at),
-            Token::Array(_) | Token::Map(_) | Token::Ext(..) => Err(at.refuse(format!(
-                "the reply has {} where a value belongs",
-                scalar.kind()
-            ))),
+            scalar => self.out.scalar(&scalar, at),
         }
     }
 
@@ -93,7 +77,7 @@ impl<'w> Walk<'w> {
     ) -> Result<(), NamedError> {
         let mut seen = Seen::default();
         for _ in 0..count {
-            let field = self.field_key(reader, at)?;
+            let field = reader.field_key(at)?;
             seen.insert(field, at)?;
             let name = scope.dictionary.name(field, at)?;
             let here = &at.key(name)?;
@@ -101,31 +85,6 @@ impl<'w> Walk<'w> {
             self.data(reader, here, scope)?;
         }
         Ok(())
-    }
-
-    /// The storage key of a field: the fewest of 1, 2, 4 or 8 bytes,
-    /// little-endian.
-    pub(in crate::reply::walk) fn field_key(
-        &self,
-        reader: &mut Reader<'_>,
-        at: &Place<'_>,
-    ) -> Result<u64, NamedError> {
-        let key = reader.bin(at)?;
-        let id = key
-            .iter()
-            .rev()
-            .fold(0, |id: u64, byte| id << 8 | u64::from(*byte));
-        let width = match id {
-            0..=0xff => 1,
-            0x100..=0xffff => 2,
-            0x1_0000..=0xffff_ffff => 4,
-            _ => 8,
-        };
-        if key.len() == width {
-            Ok(id)
-        } else {
-            Err(at.refuse("the reply has bytes that are no key of a field"))
-        }
     }
 
     /// The name of a field that is the value itself: `[scope slot, id]`. The

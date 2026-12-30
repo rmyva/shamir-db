@@ -3607,6 +3607,7 @@ dependencies = [
  "shamir-collections",
  "shamir-connect",
  "shamir-query-builder",
+ "shamir-query-named",
  "shamir-query-types",
  "shamir-transport-ipc",
  "shamir-transport-quic",

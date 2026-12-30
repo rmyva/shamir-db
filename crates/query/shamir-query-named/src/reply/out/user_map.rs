@@ -5,7 +5,7 @@ use crate::lower::EXPRESSIONS;
 /// An object that is being written. Its keys tell whether the request half would
 /// take it for a tag or an expression; that is known only at its end.
 #[derive(Debug)]
-pub(in crate::reply) struct UserMap {
+pub(crate) struct UserMap {
     /// Where it begins in the text.
     start: usize,
     keys: usize,

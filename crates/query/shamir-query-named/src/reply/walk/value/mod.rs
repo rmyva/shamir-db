@@ -3,3 +3,5 @@
 mod data;
 mod filter_value;
 mod path;
+
+pub(crate) use filter_value::id as value_id;

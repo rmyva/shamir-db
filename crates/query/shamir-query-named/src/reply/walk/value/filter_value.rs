@@ -19,24 +19,24 @@ const VALUE: Ty = Ty::Named("FilterValue");
 const UNNAMED: &str = "$unnamed";
 
 /// Variants of `FilterValue` (`read/filter/filter_value.rs`).
-mod id {
-    pub(super) const NULL: u64 = 0;
-    pub(super) const BOOL: u64 = 1;
-    pub(super) const INT: u64 = 2;
-    pub(super) const FLOAT: u64 = 3;
-    pub(super) const BINARY: u64 = 4;
-    pub(super) const STRING: u64 = 5;
-    pub(super) const ARRAY: u64 = 6;
-    pub(super) const FIELD_REF: u64 = 7;
-    pub(super) const QUERY_REF: u64 = 8;
-    pub(super) const FN_CALL: u64 = 9;
-    pub(super) const EXPR: u64 = 10;
-    pub(super) const COND: u64 = 11;
-    pub(super) const PARAM: u64 = 12;
-    pub(super) const LITERAL_KEY: u64 = 13;
-    pub(super) const NAVIGATION: u64 = 14;
-    pub(super) const LITERAL_DOCUMENT: u64 = 15;
-    pub(super) const REACTIVE: u64 = 16;
+pub(crate) mod id {
+    pub(crate) const NULL: u64 = 0;
+    pub(crate) const BOOL: u64 = 1;
+    pub(crate) const INT: u64 = 2;
+    pub(crate) const FLOAT: u64 = 3;
+    pub(crate) const BINARY: u64 = 4;
+    pub(crate) const STRING: u64 = 5;
+    pub(crate) const ARRAY: u64 = 6;
+    pub(crate) const FIELD_REF: u64 = 7;
+    pub(crate) const QUERY_REF: u64 = 8;
+    pub(crate) const FN_CALL: u64 = 9;
+    pub(crate) const EXPR: u64 = 10;
+    pub(crate) const COND: u64 = 11;
+    pub(crate) const PARAM: u64 = 12;
+    pub(crate) const LITERAL_KEY: u64 = 13;
+    pub(crate) const NAVIGATION: u64 = 14;
+    pub(crate) const LITERAL_DOCUMENT: u64 = 15;
+    pub(crate) const REACTIVE: u64 = 16;
 }
 
 impl<'w> Walk<'w> {

@@ -116,4 +116,22 @@ impl Tables {
             _ => None,
         }
     }
+
+    /// Whether the payload of an operation is an object, whose members stand
+    /// among those of the entry.
+    pub(crate) fn has_members(&self, name: &str) -> bool {
+        matches!(
+            self.types.get(name),
+            Some(TypeDef::Struct(_) | TypeDef::Enum(_))
+        )
+    }
+
+    /// Whether the payload itself has the member that names the operation.
+    pub(crate) fn declares(&self, name: &str, member: &str) -> bool {
+        match self.types.get(name) {
+            Some(TypeDef::Struct(fields)) => fields.iter().any(|field| field.name == member),
+            Some(TypeDef::Enum(def)) => matches!(def.form, EnumForm::Tagged(tag) if tag == member),
+            _ => false,
+        }
+    }
 }

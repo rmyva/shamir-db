@@ -22,6 +22,10 @@
 //! the builder produces what goes *inside* an `Execute`, the SDK wraps the
 //! envelope around it. This is by design, not a coverage gap.
 //!
+//! [`OfflineRequest`] is the one place that wraps an envelope: a program
+//! without a server has no SDK to do it. Such a request becomes the named form
+//! of `shamir-query-named` and can become nothing else.
+//!
 //! `cursor` (FG-5a) is a narrow, deliberate exception: `CreateCursor` embeds
 //! a `ReadQuery` (the same query shape `Batch::query` already builds) and
 //! `FetchNext`/`CancelCursor` reference an existing cursor by opaque id with
@@ -37,6 +41,7 @@
 //! - `select`   — `SelectItem` constructors (field / func / agg / …).
 //! - `write`    — Insert / Update / Upsert / Delete + the `Doc` value builder.
 //! - `batch`    — `Batch` + typed `Handle` dependency references.
+//! - `batch::offline` — requests of a program without a server, by name.
 //! - `cursor`   — `DbRequest::{CreateCursor,FetchNext,CancelCursor}` constructors (FG-5a).
 //! - `admin`   — grouped top-level administration builders (a narrow `DbRequest`/`BatchOp` exception), including the R4b activity-view listing.
 //! - `response` — `BatchResponse` extraction helpers.
@@ -69,6 +74,7 @@ pub mod write;
 // Read-side builders are grouped under `read`; every module keeps its
 // original public path via the re-exports below.
 mod read;
+pub use batch::offline::{Offline, OfflineNames, OfflineRequest};
 pub use batch::visibility;
 pub use read::{cursor, filter, query, select, val};
 pub use wire::admin::{

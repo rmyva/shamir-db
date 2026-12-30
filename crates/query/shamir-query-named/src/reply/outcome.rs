@@ -25,6 +25,11 @@ impl Outcome {
             Self::Unknown => "unknown",
         }
     }
+
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        let all = [Self::NotApplied, Self::Applied, Self::Unknown];
+        all.into_iter().find(|outcome| outcome.as_str() == word)
+    }
 }
 
 /// A reply as it is given to the caller.

@@ -5,4 +5,4 @@ mod user_map;
 mod writer;
 
 pub(super) use user_map::UserMap;
-pub(super) use writer::Writer;
+pub(crate) use writer::Writer;
