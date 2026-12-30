@@ -55,8 +55,11 @@
 //! connection instead of the status.
 //!
 //! A peer that goes away does not end a dispatch: the request runs to its end,
-//! only the reply is lost. See [`JackDispatcher::dispatch`] for the cases in
-//! which its future is dropped.
+//! only the reply is lost. The dispatcher learns it from [`JackReceipt`], which
+//! says what "delivered" means. The event does not always tell: the operating
+//! system can take a reply for a peer that is gone, and then it is `Served`.
+//! See [`JackDispatcher::dispatch`] for the cases in which its future is
+//! dropped.
 //!
 //! Events without a row: `IoError` is a failed `accept`, or a connection that
 //! broke before the dispatch, and `Served` also ends a connection that closed
@@ -120,9 +123,13 @@ pub use config::{
     JackAuthenticationRefusal, JackConfigError, JackEncryption, JackLimits, JackServerConfig,
     JackServerEvent, JackServerObserver, JackTimeoutPhase,
 };
+#[cfg(feature = "testsupport")]
+#[doc(hidden)]
+pub use mcp_jack;
+
 pub use dispatch::{
     JackConnectionGate, JackDispatchError, JackDispatchFuture, JackDispatcher, JackKey,
-    JackKeyStore, JackReply, JackServeDeps,
+    JackKeyStore, JackReceipt, JackReply, JackServeDeps,
 };
 pub use nonce::BoundedNonceAdmission;
 pub use server::{serve, JackServeError};

@@ -238,6 +238,7 @@ fn debug_output_names_no_key_no_user_and_no_reply() {
     assert_eq!(format!("{key:?}"), "JackKey { .. }");
     let reply = JackReply {
         json: b"secret".to_vec(),
+        receipt: None,
     };
     assert_eq!(format!("{reply:?}"), "JackReply { bytes: 6, .. }");
 }

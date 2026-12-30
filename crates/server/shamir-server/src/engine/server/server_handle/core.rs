@@ -151,6 +151,8 @@ pub struct ServerHandle {
     pub bound_ipc_paths: Vec<Option<String>>,
     /// Address of the HTTPS REST listener, when `security.rest_listener` is on.
     pub rest_addr: Option<SocketAddr>,
+    /// Address of the mcp-jack listener, when `security.jack_listener` is on.
+    pub jack_addr: Option<SocketAddr>,
     /// Per-listener accept-loop join handles.
     pub(in crate::engine::server) listener_tasks: Vec<JoinHandle<HttpListenerOutcome>>,
     /// Background task scheduler.

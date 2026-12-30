@@ -6,12 +6,13 @@ use std::sync::Arc;
 use shamir_query_types::batch::BatchLimits;
 use shamir_query_types::wire::preflight::numeric_caps::NumericPreflightError;
 use shamir_query_types::wire::preflight::{decode_db_request, RequestDecodeError};
+use shamir_query_types::wire::DbRequest;
 
 use super::repos::{reads_only, scope_repos};
 use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
 use crate::json::{self, Json};
 use crate::lower::{request_plan, Lowering};
-use crate::reply::{ReplyPlan, RequestPlan};
+use crate::reply::{NamedOperation, ReplyPlan, RequestPlan};
 use crate::tables::tables;
 use crate::{NamedError, NamedErrorKind};
 
@@ -42,6 +43,13 @@ impl fmt::Debug for NamedRequest {
 /// Parse the named JSON of one `DbRequest`. A request the decoder of the server
 /// refuses is refused here, before it asks for a name.
 pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
+    parse_with_draft(bytes).map(|(request, _)| request)
+}
+
+/// [`parse`], with the request as the decoder of the server read it on the way.
+/// Its field ids and dictionaries are made up, everything else is what will be
+/// sent: a caller can judge the operations before it registers a name.
+pub fn parse_with_draft(bytes: &[u8]) -> Result<(NamedRequest, DbRequest), NamedError> {
     let root = json::parse(bytes)?;
     let mut request = NamedRequest {
         reads_only: reads_only(&root)?,
@@ -55,7 +63,7 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
     // ids are made up, all else is what will be sent.
     let collector = Collector::default();
     let trial = encode(&request.lower(&collector)?)?;
-    decode_db_request(&trial).map_err(|error| undecodable(&error))?;
+    let draft = decode_db_request(&trial).map_err(|error| undecodable(&error))?;
     let mut named = collector.into_repos();
     request.reply = Arc::new(request_plan(&request.root, tables()?)?);
     for repo in &request.scope_repos {
@@ -67,7 +75,17 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
         request.wanted.repos.insert(repo, names);
     }
     check_repos(&request.scope_repos)?;
-    Ok(request)
+    Ok((request, draft))
+}
+
+/// The requests that have a member `hmac` of their own; in a batch it is the
+/// operations that have it. For a caller that makes the tags and has to know them
+/// all.
+pub fn requests_with_hmac() -> Result<Vec<&'static str>, NamedError> {
+    let requests = tables()?.enumeration("DbRequest");
+    let variants = requests.into_iter().flat_map(|def| &def.variants);
+    let tagged = variants.filter(|variant| variant.fields.iter().any(|field| field.name == "hmac"));
+    Ok(tagged.map(|variant| variant.name).collect())
 }
 
 impl NamedRequest {
@@ -102,6 +120,26 @@ impl NamedRequest {
         let declared = |repo: &String| Some((repo.clone(), names.incarnation(repo)?));
         let scopes = self.scope_repos.iter().filter_map(declared).collect();
         ReplyPlan::new(Arc::clone(&self.reply), scopes)
+    }
+
+    /// The operation of the batch in these slots, one slot for each body from the
+    /// outermost inwards.
+    pub fn operation(&self, slots: &[u64]) -> Option<NamedOperation> {
+        self.reply.operation(slots)
+    }
+
+    /// Whether the request changes something, and sent twice perhaps more than
+    /// once. A transaction or cursor that is only opened does not count.
+    pub fn changes(&self) -> bool {
+        self.reply.effects.changes()
+    }
+
+    /// Whether an administrative operation of the batch takes effect at once, in an
+    /// open transaction too, and is not undone by a rollback. `interner_touch` does
+    /// the same and does not count: done twice it does no more than once, so the
+    /// request can be begun again.
+    pub fn administers(&self) -> bool {
+        self.reply.effects.administers()
     }
 
     fn lower(&self, names: &dyn Resolver) -> Result<Wire<'_>, NamedError> {

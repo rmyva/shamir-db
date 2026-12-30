@@ -28,6 +28,12 @@ fn transport_kind_rejects_unknown_values() {
 }
 
 #[test]
+fn no_peer_can_claim_the_jack_transport() {
+    // It names sessions the server opens itself; a frame with it is refused.
+    assert!(TransportKind::from_u8(TransportKind::Jack.as_u8()).is_err());
+}
+
+#[test]
 fn binding_mode_round_trip_known_values() {
     for mode in [
         BindingMode::None,

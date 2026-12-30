@@ -81,6 +81,15 @@ impl<'a> Place<'a> {
     }
 }
 
+/// The path of the member that `keys` lead to.
+pub(crate) fn path_of<'k>(keys: impl IntoIterator<Item = &'k str>) -> String {
+    let mut path = String::from("$");
+    for key in keys {
+        push_key(&mut path, key);
+    }
+    path
+}
+
 /// Append `.name`, or `["name"]` when the name is not a plain word.
 pub(super) fn push_key(path: &mut String, name: &str) {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '@' | '-');

@@ -14,7 +14,7 @@ Use `ALTER REPO` to patch a repository's durability override. When the audit obs
 структурированные логи, rate-limit, audit trail. Этот этаж — о том, как
 ShamirDB живёт в проде.
 
-Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. The experimental mcp-jack settings are `security.jack_listener.*`; this build has no such listener yet, so `enabled: true` fails startup explicitly. While disabled, it opens no port and creates no key file. `encryption: optional` is restricted to loopback. The `jack-public-key` offline command creates the signing key if absent; share its printed pin over a trusted channel. `key enroll --key-file` accepts the existing 64-hex format or exactly 32 raw seed bytes. See [PR1c migration](./PR1C-MIGRATION.md).
+Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. The experimental mcp-jack settings are `security.jack_listener.*`; `enabled: true` starts the listener and needs `addr` and `audience`. While disabled, it opens no port and creates no key. `encryption: optional` is restricted to loopback. The `jack-public-key` offline command creates the signing key if absent; share its printed pin over a trusted channel. `key enroll --key-file` accepts the existing 64-hex format or exactly 32 raw seed bytes. See [PR1c migration](./PR1C-MIGRATION.md).
 
 ## Границы первого релиза
 
@@ -349,19 +349,94 @@ listeners: [
 
 ### Experimental mcp-jack configuration
 
-mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default, and this build has only its settings, no listener yet. `enabled: true` is refused clearly at startup and by `shamir-server --config <file> check`. A disabled setting opens no port and creates no signing-key file.
+mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default. Disabled, it opens no port and creates no signing key. Enabled, the server takes signed database requests at `addr`: the login key of a request names the account, and each key has one session. A listener that cannot bind fails the start.
 
 | Setting | Default | Meaning / validation |
 |---|---:|---|
-| `security.jack_listener.enabled` | `false` | Must stay false in this build; true is a startup refusal. |
-| `security.jack_listener.addr` | empty | Socket address (`host:port`); when set, a non-empty audience is required. Invalid non-empty addresses are refused. |
+| `security.jack_listener.enabled` | `false` | Whether the listener runs; `true` needs `addr` and `audience`. |
+| `security.jack_listener.addr` | empty | Socket address (`host:port`); when set, a non-empty audience is required. Invalid non-empty addresses are refused. IPv6 is written with two colons, see below. |
 | `security.jack_listener.audience` | empty | Explicit audience, never derived from `Host`; control characters are refused. |
 | `security.jack_listener.encryption` | `required` | `required` or `optional`; optional is accepted only for loopback addresses. |
-| `security.jack_listener.max_request_bytes` | 1 MiB | Positive request-body ceiling. |
-| `security.jack_listener.max_reply_bytes` | 1 MiB | Positive reply-body ceiling. |
-| `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Positive per-key session idle limit. |
+| `security.jack_listener.max_request_bytes` | 1 MiB | Request-body ceiling, 1 byte to 16 MiB. |
+| `security.jack_listener.max_reply_bytes` | 1 MiB | Reply-body ceiling, 1024 bytes to 1 MiB. |
+| `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Per-key session idle limit, 1 to 900 seconds. |
+| `security.jack_listener.max_sessions_per_user` | 8 | Encrypted sessions of one user, 1 to 4096. One more ends the oldest, whose client then opens another; raise it when a user runs more client processes than that. |
+| `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. |
 
-The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
+The upper bounds count for an enabled listener only.
+
+An IPv6 address with a port starts with `[`, which ktav reads as an array. The raw marker `::` after the member name makes it text:
+
+```ktav
+security: {
+    jack_listener: {
+        enabled: true
+        addr:: [::1]:7444
+        audience: db.example.com
+    }
+}
+```
+
+The same login key must not be active at two accounts: the listener then serves none of them, counts it in `shamir_jack_ambiguous_keys_total` and names both accounts in the server log, at most once a minute. Revoke the key at all but one.
+
+**A caller that does not wait.** The client of the mcp-jack SDK gives up after 15 seconds by default, while a request may run for `security.query_limits.max_execution_time_secs` and 30 seconds more. The request goes on without its caller. What the caller has to do then:
+
+1. Give the client a longer timeout than the longest request, or ask for less at once.
+2. After a write, read the data before the write is repeated: it may have happened. The audit log has it as `jack_reply_lost`, with `outcome`: `applied`, `not_applied` or `unknown`.
+3. After a step of a transaction, send `tx_rollback` with the handle, then begin the transaction again. The server also rolls it back by itself, but only when the abandoned step ends, which is as late as a request may run: 90 seconds after its start by default. Until then a `tx_begin` of the same key gets `tx_already_open` with `retryable: false`. `tx_rollback` frees the key at once; when it gets `tx_not_found`, the transaction is over already. The audit log calls a step `unknown` whose transaction another request has ended. Administrative operations of the step, such as `create_table`, have taken effect all the same. After a `tx_begin` nobody knows the handle: begin again. After a commit, read the data first.
+4. After a page of a cursor, open the cursor again: the server has closed it.
+
+The server learns of a caller that has gone from its closed connection. When the caller vanishes without closing it, or in the moment the reply is sent, the transaction ends by itself after 30 seconds without a request and the cursor after 60.
+
+**Destructive operations** need a confirmation, the `hmac` of [Destructive operations and the HMAC gate](./02-durability.md#4-destructive-operations-and-the-hmac-gate). A caller over mcp-jack cannot compute the tag, because it does not know the session. It writes the word `confirm` instead, and the server makes the tag. A request without the word is refused before anything of it runs, and the refusal names every operation that needs it, with its place. The examples are the JSON text a mcp-jack caller sends and gets, not a query built in code.
+
+Refused:
+
+```json
+{
+  "op": "execute",
+  "query_version": 5,
+  "db": "app",
+  "batch": {
+    "id": 1,
+    "queries": {
+      "gone": {"drop_table": "drafts", "repo": "main"}
+    }
+  }
+}
+```
+
+```json
+{
+  "kind": "error",
+  "code": "hmac_required",
+  "message": "not confirmed: add \"hmac\": \"confirm\" to drop_table at $.batch.queries.gone",
+  "outcome": "not_applied",
+  "retryable": false,
+  "request_id": 42,
+  "fault": {"code": "hmac_required"}
+}
+```
+
+Confirmed:
+
+```json
+{
+  "op": "execute",
+  "query_version": 5,
+  "db": "app",
+  "batch": {
+    "id": 1,
+    "queries": {
+      "gone": {"drop_table": "drafts", "repo": "main", "hmac": "confirm"}
+    }
+  }
+}
+```
+
+A refusal names at most 16 operations to confirm and 16 of a migration, and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own. Such a migration is refused also when it would not run, because its `when` does not hold or its loop has no turn.
+
+The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 
 `security.jack_listener` is strict: misspelled or unknown keys fail parsing. See [`LIMITS_REFERENCE.md`](../LIMITS_REFERENCE.md) for the request/reply and idle defaults.
 
@@ -1114,7 +1189,11 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime_seconds, bound_addrs
 | `shamir_connections_limit` | gauge | нет | Глобальный лимит соединений; 0 без ограничения | конфигурация | Проверить лимит |
 | `shamir_connections_rejected_total` | counter | нет | Отказы на глобальном лимите | прирост 0 | Проверить активность и limit |
 | `shamir_connections_rejected_per_ip_total` | counter | нет | Отказы на лимите одного адреса | прирост 0 | Клиенты за прокси, балансировщиком, NAT или мостом Docker приходят с одного адреса: поднять `max_active_connections_per_ip` или поставить 0 |
-| `shamir_listener_failures_total` | counter | `transport` | Остановки QUIC-слушателя и ошибки повторной привязки | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач подряд `/readyz` отвечает 503 |
+| `shamir_listener_failures_total` | counter | `transport=quic\|jack` | Остановки QUIC-слушателя и ошибки повторной привязки; остановка слушателя mcp-jack | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач QUIC подряд и после остановки mcp-jack `/readyz` отвечает 503 |
+| `shamir_jack_requests_total` | counter | `outcome=answered\|refused\|not_run\|not_shown\|lost` | Запросы к базе через mcp-jack: отвечено; отказал сервер; отказано до выполнения; выполнен, но ответ не показан; передан на выполнение, но ответ до вызвавшего не дошёл | в основном `answered` | `not_shown` и `lost` у записи: в журнале аудита событие `jack_reply_lost` с номером запроса |
+| `shamir_jack_connections_total` | counter | `result` | Соединения слушателя mcp-jack: `served` или причина отказа (`auth_*`, `*_limit`, `timeout_*`); `dispatch_cut` — связь оборвалась, когда запрос уже выполнялся | в основном `served` | Рост `auth_*` — чужие или отозванные ключи, часы клиента; `address_*_limit` — нагрузка одного адреса, `key_request_limit` — слишком много одновременных запросов одного ключа (`max_requests_per_key`), `buffer_limit` — слишком много больших тел сразу; `dispatch_cut` — клиент ждёт меньше, чем длится запрос |
+| `shamir_jack_ambiguous_keys_total` | counter | нет | Отказы ключу, который активен у двух учётных записей | 0 | Лог сервера называет обе; отозвать ключ у одной |
+| `shamir_jack_sessions` | gauge | нет | Открытые сессии mcp-jack, по одной на ключ | число работающих ключей | Сверить со списком активности (`transport: jack`) |
 | `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | обычно до cap, возможны превышения | Проверить ожидания и резервы batch |
 | `shamir_inflight_response_bytes_cap` | gauge | нет | Предел бюджета; −1 без ограничения | конфигурация | Проверить конфигурацию |
 | `shamir_response_budget_waiters` | gauge | нет | Ожидающие резервирование байтов | 0 | Проверить used/cap и result caps |

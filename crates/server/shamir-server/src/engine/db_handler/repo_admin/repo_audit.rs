@@ -23,6 +23,7 @@ fn transport_name(kind: TransportKind) -> &'static str {
         TransportKind::WebSocket => "ws",
         TransportKind::Unix => "unix",
         TransportKind::Quic => "quic",
+        TransportKind::Jack => "jack",
     }
 }
 

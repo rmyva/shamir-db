@@ -40,6 +40,11 @@ pub(crate) struct KeyAdminContext<'a> {
 /// How recent the session's primary login must be for key administration.
 pub(crate) const KEY_ADMIN_FRESH_AUTH_WINDOW_NS: u64 = 5 * shamir_connect::common::time::ns::MINUTE;
 
+/// Whether the primary login of `session` allows key administration.
+pub(crate) fn is_fresh_login(session: &Session, now_ns: u64) -> bool {
+    now_ns.saturating_sub(session.created_at_ns) <= KEY_ADMIN_FRESH_AUTH_WINDOW_NS
+}
+
 /// Target account of a key-administration operation.
 struct ResolvedTarget {
     user_id: [u8; 16],
@@ -59,7 +64,9 @@ fn key_admin_channel(session: &Session) -> KeyAdminChannel {
         (TransportKind::WebSocket | TransportKind::Quic, BindingMode::TlsNoExport) => {
             KeyAdminChannel::Browser
         }
-        (TransportKind::Tcp | TransportKind::WebSocket | TransportKind::Quic, _) => {
+        // Every mcp-jack request is signed with a login key of the account.
+        (TransportKind::Jack, _)
+        | (TransportKind::Tcp | TransportKind::WebSocket | TransportKind::Quic, _) => {
             KeyAdminChannel::Native
         }
     }
@@ -130,8 +137,7 @@ fn prepare<'a>(
         )));
     };
 
-    let fresh_primary_auth =
-        now_ns.saturating_sub(ctx.session.created_at_ns) <= KEY_ADMIN_FRESH_AUTH_WINDOW_NS;
+    let fresh_primary_auth = is_fresh_login(ctx.session, now_ns);
     let caller = KeyAdminCaller {
         user_id: ctx.session.user_id,
         superuser: ctx.session.permissions.is_superuser,

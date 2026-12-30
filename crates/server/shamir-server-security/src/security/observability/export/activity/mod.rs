@@ -4,6 +4,7 @@
 //! subfolder room instead of exceeding the parent's 7-entry limit).
 
 mod activity_export;
+pub(crate) mod jack;
 mod load_export;
 pub(crate) mod process;
 #[cfg(test)]

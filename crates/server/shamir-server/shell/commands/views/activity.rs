@@ -89,7 +89,7 @@ const MAX_DB_NAME_BYTES: usize = 255;
 const MAX_OP_KIND_BYTES: usize = 64;
 
 /// Exactly the transports `transport_label` in the server emits.
-const TRANSPORTS: [&str; 4] = ["tcp", "ws", "ipc", "quic"];
+const TRANSPORTS: [&str; 5] = ["tcp", "ws", "ipc", "quic", "jack"];
 
 /// R5 step 4 activity commands.
 #[derive(Debug, Clone)]
@@ -545,7 +545,7 @@ fn is_display_control(character: char) -> bool {
 }
 
 /// One free-text session transport, projected ONLY from the closed set the
-/// server emits (`tcp`, `ws`, `ipc`).
+/// server emits ([`TRANSPORTS`]).
 fn transport_field(raw: &str) -> String {
     if TRANSPORTS.contains(&raw) {
         raw.to_owned()

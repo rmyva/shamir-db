@@ -693,6 +693,7 @@ impl ServerLauncher {
             bound_addrs,
             bound_ipc_paths,
             rest_addr,
+            jack_addr,
             listener_tasks,
             listener_health,
         } = match spawned {
@@ -876,6 +877,7 @@ impl ServerLauncher {
             bound_addrs,
             bound_ipc_paths,
             rest_addr,
+            jack_addr,
             listener_tasks,
             scheduler,
             audit_appender,

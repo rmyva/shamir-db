@@ -9,7 +9,8 @@ use shamir_query_types::admin::observe::{
     LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq, MAX_FILTER_BYTES,
 };
 use shamir_query_types::batch::{BatchOp, BatchRequest};
-use shamir_query_types::filter::FilterValue;
+use shamir_query_types::filter::{Filter, FilterValue};
+use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
 
 use super::observe::support::{alone, answer, execute, handler, refused, session, DB};
@@ -183,6 +184,28 @@ async fn each_of_them_stands_alone_in_a_plain_batch() {
             looped(op),
         ];
         for batch in forms {
+            let code = refused(&handler, &superuser, &execute(batch)).await;
+            assert_eq!(code, WireFaultCode::InvalidRequest, "{name}");
+        }
+    }
+}
+
+/// They run beside the engine, which alone judges a condition: a read with a
+/// false one would run all the same.
+#[tokio::test]
+async fn none_of_them_takes_a_condition_or_a_dependency() {
+    let handler = handler(ServerReads::default()).await;
+    let superuser = session(true);
+    for op in operations() {
+        let name = op.activity_name();
+        let mut conditioned = Batch::new();
+        let read = conditioned.op("read", op.clone());
+        conditioned.when(&read, Filter::And { filters: vec![] });
+        let mut dependent = alone(op);
+        for entry in dependent.queries.values_mut() {
+            entry.after = vec![OpSlot(0)];
+        }
+        for batch in [conditioned.build(), dependent] {
             let code = refused(&handler, &superuser, &execute(batch)).await;
             assert_eq!(code, WireFaultCode::InvalidRequest, "{name}");
         }

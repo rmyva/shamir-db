@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use crate::auth_keys::record::{decode_auth_key, encode_auth_key_key};
-use crate::user_directory::jack_key_id::{jack_key_id, JackKeyLookup};
+use crate::user_directory::jack_key_id::{jack_key_id, JackKeyLookup, JackKeyRecall};
 use crate::user_directory::record::strict_decode_user;
 use crate::user_directory::FjallUserDirectory;
 
@@ -142,6 +142,25 @@ fn assert_matches_scan(directory: &FjallUserDirectory, key_id: &str) {
         .filter(|entry| entry.0 == key_id)
         .cloned()
         .collect();
+    // What the index remembers is the same without a look at the store.
+    match (expected.as_slice(), directory.recall_jack_key(key_id)) {
+        ([], JackKeyRecall::Absent) => {}
+        (
+            [(_, user_id, _, expected_key, _)],
+            JackKeyRecall::One {
+                public_key,
+                user_name,
+            },
+        ) => {
+            assert_eq!(public_key, *expected_key);
+            let state = directory.state_by_user_id(user_id).expect("account");
+            assert_eq!(state.username, *user_name);
+        }
+        (entries, JackKeyRecall::Ambiguous { user_names }) => {
+            assert_eq!(user_names.len(), entries.len());
+        }
+        (entries, recalled) => panic!("{} candidates, {recalled:?}", entries.len()),
+    }
     let actual = directory.lookup_jack_key(key_id);
     match (expected.as_slice(), actual) {
         ([], JackKeyLookup::Absent) => {}

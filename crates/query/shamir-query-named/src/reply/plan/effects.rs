@@ -22,8 +22,8 @@ const READING_REQUESTS: [&str; 6] = [
     "get_ddl_op_status",
 ];
 
-/// Requests that do no more when they are sent twice. Like the next ones they
-/// store nothing: what they open or end is in the memory of the server.
+/// Requests that do no more when they are sent twice. Like the next two lists
+/// they store nothing: what they open or end is in the memory of the server.
 const REPEATABLE_REQUESTS: [&str; 5] = [
     "cancel_cursor",
     "tx_rollback",
@@ -32,15 +32,16 @@ const REPEATABLE_REQUESTS: [&str; 5] = [
     "issue_rest_nonces",
 ];
 
-const UNSTORED_REQUESTS: [&str; 7] = [
+/// Requests that open something for the caller, or read on in it.
+const OPENING_REQUESTS: [&str; 5] = [
     "tx_begin",
     "create_cursor",
     "fetch_next",
     "change_password_challenge",
     "begin_auth_key_enrollment",
-    "logout",
-    "kick_sessions",
 ];
+
+const ENDING_REQUESTS: [&str; 2] = ["logout", "kick_sessions"];
 
 /// Requests with a challenge, which the first try uses up.
 const SPENT_REQUESTS: [&str; 2] = ["change_password_verify", "add_auth_key"];
@@ -149,6 +150,7 @@ pub(crate) struct Effects {
     reach: Reach,
     /// Done twice it does no more than once.
     repeatable: bool,
+    changes: bool,
     in_tx: bool,
     administers: bool,
     migrates: bool,
@@ -162,18 +164,21 @@ impl Effects {
     /// Of a request that is no batch.
     pub(crate) fn of_request(op: &'static str) -> Self {
         let repeatable = REPEATABLE_REQUESTS.contains(&op);
+        let opens = OPENING_REQUESTS.contains(&op);
         let reach = if READING_REQUESTS.contains(&op) {
             Reach::Nothing
         } else if op == "tx_commit" {
             Reach::Commit
-        } else if repeatable || UNSTORED_REQUESTS.contains(&op) {
+        } else if repeatable || opens || ENDING_REQUESTS.contains(&op) {
             Reach::Whole
         } else {
             Reach::Alone(op)
         };
+        let repeatable = repeatable || reach == Reach::Nothing;
         Self {
             reach,
-            repeatable: repeatable || reach == Reach::Nothing,
+            repeatable,
+            changes: !repeatable && !opens,
             ..Self::default()
         }
     }
@@ -181,17 +186,31 @@ impl Effects {
     /// Of a batch, `in_tx` when it runs in a transaction that is open.
     pub(crate) fn of_batch(body: &BodyPlan, in_tx: bool) -> Self {
         let has = |name: &str| any(body, &|op, _| op == name);
+        let changes = any(body, &|_, deed| {
+            matches!(deed, Deed::Writes | Deed::Administers)
+        });
         Self {
             reach: reach_of(body, in_tx),
-            repeatable: !any(body, &|_, deed| {
-                matches!(deed, Deed::Writes | Deed::Administers)
-            }),
+            repeatable: !changes,
+            changes,
             in_tx,
             administers: administers(body),
             migrates: has(MIGRATION),
             calls: has("call"),
             activates: has("subscribe") && !only_subscribes(body),
         }
+    }
+
+    /// Whether the request changes something, and done twice perhaps more than
+    /// once. One that only opens a transaction or a cursor does not.
+    pub(crate) fn changes(&self) -> bool {
+        self.changes
+    }
+
+    /// Whether an operation of the batch commits on its own, in a transaction
+    /// too.
+    pub(crate) fn administers(&self) -> bool {
+        self.administers
     }
 
     /// After a refusal. Only the static check of the scopes names the operation
