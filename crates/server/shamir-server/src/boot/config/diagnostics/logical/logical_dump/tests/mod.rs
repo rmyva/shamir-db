@@ -1,3 +1,4 @@
+mod binding_refusal_tests;
 mod hostile;
 mod offline_tests;
 mod parallel_tests;

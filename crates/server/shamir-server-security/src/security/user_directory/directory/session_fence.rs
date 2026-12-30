@@ -31,11 +31,26 @@ impl FenceNotice<'_> {
 
 impl Drop for FenceNotice<'_> {
     fn drop(&mut self) {
+        self.directory.refresh_jack_accounts(&self.accounts);
         if let Some(fence) = self.directory.session_fence.load_full() {
             for user_id in &self.accounts {
                 fence.account_written(self.directory, user_id);
             }
         }
+    }
+}
+
+/// Refreshes one newly enrolled account in the Jack-key index after the write
+/// lock is released. It deliberately has no session-fence behavior.
+pub(super) struct IndexRefreshNotice<'a> {
+    directory: &'a FjallUserDirectory,
+    user_id: [u8; 16],
+}
+
+impl Drop for IndexRefreshNotice<'_> {
+    fn drop(&mut self) {
+        self.directory
+            .refresh_jack_accounts(std::slice::from_ref(&self.user_id));
     }
 }
 
@@ -49,6 +64,16 @@ impl UserDirectoryState {
 }
 
 impl FjallUserDirectory {
+    /// Prepare an index-only refresh for an attached index. Call under
+    /// `write_lock`; the notice must be dropped after releasing that lock.
+    pub(super) fn index_refresh_notice(&self, user_id: [u8; 16]) -> Option<IndexRefreshNotice<'_>> {
+        self.jack_key_index.get()?;
+        Some(IndexRefreshNotice {
+            directory: self,
+            user_id,
+        })
+    }
+
     /// Install the fence; a later one replaces it.
     pub fn install_session_fence(&self, fence: Box<dyn SessionFence>) {
         self.session_fence.store(Some(Arc::new(fence)));

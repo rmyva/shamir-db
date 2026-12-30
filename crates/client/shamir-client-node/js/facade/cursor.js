@@ -33,8 +33,20 @@ function cursorStream({ CursorIterator, executor, ownError, db, query, pageSize,
       cursor.setPageSize(size);
       return this;
     },
-    return: () => cursor.return(),
-    close: () => cursor.close(),
+    async return() {
+      try {
+        return await cursor.return();
+      } catch (error) {
+        throw ownError(error);
+      }
+    },
+    async close() {
+      try {
+        await cursor.close();
+      } catch (error) {
+        throw ownError(error);
+      }
+    },
     /** Stop here without telling the server. */
     terminate: () => cursor.terminate(),
     [Symbol.asyncIterator]() {

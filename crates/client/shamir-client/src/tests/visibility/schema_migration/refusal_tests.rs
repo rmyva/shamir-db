@@ -25,7 +25,8 @@ use crate::schema_migration::{
 use super::harness::{
     body, bound, client_on, empty_journal_value, head_value, in_flight_value, is_status,
     migration_set, populated_status_value, read_request, respond, respond_admin_payload,
-    respond_db_error, respond_old_server_decoder_refusal, single_admin_op, with_in_flight, DB,
+    respond_db_error, respond_old_server_decoder_refusal, single_admin_op, with_error,
+    with_in_flight, DB,
 };
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationAdminOp;
 use shamir_query_types::wire::{DbResponse, WireFaultCode};
@@ -56,6 +57,94 @@ async fn scripted_status_peer(
         bound(read_request(&mut server_reader)).await.is_none(),
         "no apply or plan reached the wire after the mismatch"
     );
+}
+
+/// Server state codes outrank a contradictory journal event kind for apply.
+#[tokio::test]
+async fn rust_migration_apply_prefers_server_state_code_over_event_kind() {
+    let set = migration_set(&["mig_items"]);
+    let target = super::harness::target();
+
+    for (server_code, event_status, expected_in_doubt) in [
+        ("schema_migration_in_progress", "failed", false),
+        ("schema_migration_in_doubt", "started", true),
+    ] {
+        let status = with_error(
+            with_in_flight(
+                empty_journal_value(),
+                in_flight_value("another_migration", 2, Some(1), 7, event_status, None),
+            ),
+            server_code,
+        );
+        let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+        let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+        let client = client_on(client_reader, client_to_server);
+        let peer = tokio::spawn(async move {
+            let (rid, request) = bound(read_request(&mut server_reader))
+                .await
+                .expect("read the one status request");
+            let (slot, op) = single_admin_op(&request);
+            assert!(matches!(
+                op,
+                SchemaMigrationAdminOp::ApplicationSchemaStatus(_)
+            ));
+            respond_admin_payload(&mut server_writer, rid, slot, &op, status).await;
+            assert!(bound(read_request(&mut server_reader)).await.is_none());
+        });
+
+        let error = bound(client.apply_next(DB, target, &set))
+            .await
+            .expect_err("an unresolved owner is refused before apply");
+        assert_eq!(
+            matches!(&error, MigrationError::InDoubt { .. }),
+            expected_in_doubt,
+            "state code {server_code} must override event kind {event_status}: {error:?}"
+        );
+        if expected_in_doubt {
+            assert!(matches!(error, MigrationError::InDoubt { .. }));
+        } else {
+            assert!(matches!(error, MigrationError::InProgress { .. }));
+        }
+        drop(client);
+        bound(peer).await.expect("status-only peer");
+    }
+}
+
+/// After a restart, code 61 is authoritative even when the retained flight
+/// event still says `started`; plan refuses after the single status read.
+#[tokio::test]
+async fn rust_migration_plan_classifies_restarted_started_event_as_in_doubt() {
+    let set = migration_set(&["mig_items"]);
+    let target = super::harness::target();
+    let status = with_error(
+        with_in_flight(
+            empty_journal_value(),
+            in_flight_value("another_migration", 2, Some(1), 7, "started", None),
+        ),
+        "schema_migration_in_doubt",
+    );
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let (rid, request) = bound(read_request(&mut server_reader))
+            .await
+            .expect("read the one status request");
+        let (slot, op) = single_admin_op(&request);
+        assert!(matches!(
+            op,
+            SchemaMigrationAdminOp::ApplicationSchemaStatus(_)
+        ));
+        respond_admin_payload(&mut server_writer, rid, slot, &op, status).await;
+        assert!(bound(read_request(&mut server_reader)).await.is_none());
+    });
+
+    let error = bound(client.plan(DB, target, &set))
+        .await
+        .expect_err("code 61 classifies a started journal as in doubt after restart");
+    assert!(matches!(error, MigrationError::InDoubt { .. }), "{error:?}");
+    drop(client);
+    bound(peer).await.expect("status-only peer");
 }
 
 /// Lowercase-hex of the drifted journal checksum the typed error carries.

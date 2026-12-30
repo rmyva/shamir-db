@@ -6,8 +6,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use shamir_connect::common::crypto::StoredKey;
+use shamir_connect::common::kdf_params::KdfParams;
+use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::audit_chain::AuditChain;
+use shamir_connect::server::user_record::UserRecord;
+use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 use tempfile::TempDir;
+use zeroize::Zeroizing;
 
 use crate::audit_appender::FjallAuditAppender;
 use crate::backup::{backup, BackupError};
@@ -15,6 +21,10 @@ use crate::backup::{backup, BackupError};
 use crate::restore::RestoreError;
 use crate::restore::{restore_with_record, RestoreRecordError};
 use crate::server_meta::ServerMetaStore;
+use crate::tests::boot::format_stamp::support::{
+    assert_jack_lookups_match_records, jack_fixture_keys,
+};
+use crate::user_directory::FjallUserDirectory;
 
 use super::super::audit_record::OfflineAudit;
 
@@ -77,6 +87,53 @@ fn a_restore_continues_the_audit_chain_of_the_snapshot() {
         expected.push("restore");
         assert_eq!(verified_events(&data), expected);
     }
+}
+
+#[test]
+fn a_restore_quarantines_enrolled_jack_keys_and_rebuilds_lookup() {
+    let temp = source(0);
+    let data = temp.path().join("data");
+    let keys = jack_fixture_keys(&[17, 18]);
+    {
+        let directory = FjallUserDirectory::open(data.join("users")).expect("users");
+        directory
+            .insert(
+                "admin".to_string(),
+                UserRecord {
+                    salt: [3; 16],
+                    stored_key: StoredKey([4; 32]),
+                    server_key: Zeroizing::new([5; 32]),
+                    kdf_params: KdfParams::DEFAULT,
+                    tickets_invalid_before_ns: 0,
+                },
+            )
+            .expect("admin");
+        for (index, public_key) in keys.iter().enumerate() {
+            let enrolled = directory
+                .enroll_auth_key(
+                    "admin",
+                    AuthKeyAlgorithm::Ed25519,
+                    public_key,
+                    &format!("restore-key-{index}"),
+                    "fixture",
+                    1,
+                )
+                .expect("enroll fixture key");
+            assert!(enrolled.key.is_active(), "fixture key starts active");
+        }
+    }
+    let from = snapshot(temp.path());
+    let restored = temp.path().join("restored");
+
+    let (report, unrecorded) = restore_with_record(&from, &restored, true).expect("restore");
+
+    assert_eq!(report.users_quarantined, 1);
+    assert!(unrecorded.is_none(), "{unrecorded:?}");
+    let directory = FjallUserDirectory::open(restored.join("users")).expect("reopen users");
+    directory
+        .attach_jack_key_index()
+        .expect("attach Jack-key index");
+    assert_jack_lookups_match_records(&directory, "admin", &keys);
 }
 
 #[test]

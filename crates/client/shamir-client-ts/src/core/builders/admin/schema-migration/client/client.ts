@@ -16,10 +16,8 @@
  *     the expected predecessor. The plan reply is validated against the
  *     promised migration (protocol version, full metadata, canonical
  *     checksum, exact predecessor) before it is returned. Never writes.
- *     An unresolved journal is refused through the in-flight entry's OWN
- *     status (`in_flight_error` split), never through the blanket
- *     `schema_migration_in_doubt` code the real server also reports for
- *     a merely RUNNING migration.
+ *     Plan and apply refusals classify unresolved flights from server state
+ *     codes 60/61 first, falling back to event kind for older replies.
  *   - `applyNext(db)`: verifies the prefix first, then submits exactly
  *     one ordinal. A matching valid `applied` in-flight head is retried
  *     exactly once with the reported generation and actual predecessor;
@@ -32,25 +30,11 @@
  *     on any transport error is honoured.
  *   - `resolveUnknownApply(attempt)`: validates the token against the set
  *     (exact id / ordinal / canonical checksum), runs ONE read-only
- *     `status` on the token's database and maps the outcome
- *     (`applied` / `ready_to_apply` /
- *     `evidence_unavailable` / `unmatched_unresolved`); a matching
- *     unresolved in-flight head THROWS the typed refusal classified by
- *     the flight's OWN status via the shared `in_flight_error` split:
- *     the uncertain window (`in_doubt` / `failed`) is the
- *     `schema_migration_in_doubt` error carrying `.operationIndex` and
- *     `.reason`; every other event status (running, recovery) is
- *     `schema_migration_in_progress`. A DIFFERENT migration's flight is
- *     never treated as proof of this attempt: a reported `in_doubt` code
- *     beside a non-matching flight is classified by that flight's status,
- *     and — because the TS typed status reader has no reader for the
- *     record's `error` member (key 7; the server always sends it, so the
- *     Rust client throws for an unmatched flight) — an ACTIVELY RUNNING unmatched flight (`started`,
- *     `in_doubt`, `failed`, `operation_intent`, `operation_complete`)
- *     throws the same typed refusal, while a settled unmatched flight
- *     (`recovery_acquired`, …) keeps the established `unmatched_unresolved`
- *     verdict (a later other-flight never shadows a PROVEN applied
- *     attempt — proof-first). Never resends.
+ *     `status` on the token's database and maps the outcome. A matching
+ *     unresolved in-flight head is classified by server state codes 60/61
+ *     first, with event-kind fallback for older replies. A DIFFERENT
+ *     migration's flight is never treated as proof of this attempt. Never
+ *     resends.
  *
  * There is no down/rollback API and no fallback to individual DDL calls.
  * Read-only failures (`status` / `plan` / `resolve`) are typed and thrown,
@@ -65,6 +49,7 @@ import type {
   ApplicationSchemaEntry,
   ChecksumRequest,
   SchemaMigrationApplyResult,
+  SchemaMigrationErrorCode,
   SchemaMigrationInFlightResult,
   SchemaMigrationPlanResult,
   SchemaMigrationPredecessor,
@@ -174,8 +159,10 @@ function setEntryAt(
  */
 export type UnknownApplyResolution =
   /** The attempt's exact id/ordinal/checksum appears in the VALID
-   * reported applied prefix — applied, never resend, even when a later
-   * migration has overtaken the head. */
+   * reported applied prefix. This proof shadows state codes 60/61 only
+   * when a DIFFERENT flight has a STRICTLY GREATER ordinal; every other
+   * applied flight remains subject to applied-head validation. With no
+   * flight and no error, the attempt resolves as applied. */
   | { kind: 'applied'; migrationId: string; ordinal: bigint }
   /** Verified absence: proven coverage, no unresolved event, the head
    * being exactly the attempt's predecessor and the attempt being the
@@ -226,31 +213,34 @@ function appliedHead(raw: SchemaMigrationStatusResult, attempt?: UnknownApply) {
 }
 
 /**
- * The typed refusal for an UNRESOLVED journal head, classified by the
- * in-flight entry's OWN status — the exact mirror of `in_flight_error` in
- * the Rust `apply.rs`: the uncertain window (`in_doubt` / `failed`) is
- * the `schema_migration_in_doubt` error preserving the server's pending
- * operation index and recorded reason when reported. An applied head
- * awaiting release is also in doubt. A running event
- * status (`started`, `operation_intent`, `operation_complete`,
- * `recovery_acquired`, …) is `schema_migration_in_progress` — the
- * migration is unresolved and holds the fence. The real server reports
- * the `schema_migration_in_doubt` CODE for a merely RUNNING migration
- * too, so callers must classify through the flight entry, never through
- * the reported code alone.
+ * The typed refusal for an unresolved journal head. Server state codes
+ * 60/61 take priority; only a legacy status without either code falls
+ * back to the journal event kind.
  */
 function inFlightError(
   flight: SchemaMigrationInFlightResult,
   attempt?: UnknownApply,
+  serverCode?: SchemaMigrationErrorCode,
 ): MigrationError {
-  if (flight.status === 'applied') {
+  const stateCode =
+    serverCode === 'schema_migration_in_progress' ||
+    serverCode === 'schema_migration_in_doubt'
+      ? serverCode
+      : undefined;
+  const code =
+    stateCode ??
+    (flight.status === 'applied' || flight.status === 'in_doubt' || flight.status === 'failed'
+      ? 'schema_migration_in_doubt'
+      : 'schema_migration_in_progress');
+  if (code === 'schema_migration_in_doubt' && flight.status === 'applied') {
     const reason = 'applied head awaits durable fence release; call applyNext to reconcile it';
     return new MigrationError('schema_migration_in_doubt', reason, {
+      ...(stateCode === undefined ? {} : { serverCode: stateCode }),
       reason,
       ...(attempt === undefined ? {} : { attempt }),
     });
   }
-  if (flight.status === 'in_doubt' || flight.status === 'failed') {
+  if (code === 'schema_migration_in_doubt') {
     const index =
       flight.operation_index !== undefined
         ? asBigInt(flight.operation_index)
@@ -265,7 +255,7 @@ function inFlightError(
             ? `migration is in doubt at operation ${index}`
             : 'migration is in doubt';
     return new MigrationError('schema_migration_in_doubt', message, {
-      serverCode: 'schema_migration_in_doubt',
+      serverCode: stateCode ?? 'schema_migration_in_doubt',
       ...(attempt !== undefined ? { attempt } : {}),
       ...(index !== undefined ? { operationIndex: index } : {}),
       ...(reason !== undefined ? { reason } : {}),
@@ -275,7 +265,7 @@ function inFlightError(
     'schema_migration_in_progress',
     `migration is unresolved (${JSON.stringify(flight.status)}); it holds the fence`,
     {
-      serverCode: 'schema_migration_in_progress',
+      serverCode: stateCode ?? 'schema_migration_in_progress',
       ...(attempt !== undefined ? { attempt } : {}),
     },
   );
@@ -514,12 +504,21 @@ export class ApplicationMigrationClient {
   async plan(db: string): Promise<SchemaMigrationPlanResult> {
     const raw = await this.queryStatusRaw(db);
     appliedHead(raw);
+    if (
+      raw.error !== undefined &&
+      (raw.in_flight === undefined ||
+        (raw.error !== 'schema_migration_in_progress' &&
+          raw.error !== 'schema_migration_in_doubt'))
+    ) {
+      throw mapMigrationServerError(
+        raw.error,
+        'the server reported a journal error; no plan is issued',
+      );
+    }
     if (raw.in_flight !== undefined) {
-      // An unresolved journal is refused through the flight entry's OWN
-      // status (`in_flight_error` split): a RUNNING migration reports the
-      // `schema_migration_in_doubt` code on the wire too, but its typed
-      // refusal is `schema_migration_in_progress`.
-      throw inFlightError(raw.in_flight);
+      // The server's state code takes priority over event kind. With no
+      // state code, inFlightError uses event kind as a compatibility fallback.
+      throw inFlightError(raw.in_flight, undefined, raw.error);
     }
     if (raw.error !== undefined) {
       // Any OTHER reported journal error (no in-flight owner) maps typed.
@@ -610,7 +609,7 @@ export class ApplicationMigrationClient {
     if (next === undefined) {
       // A fence that is still held is not "nothing to do": writes stay refused
       // although every local migration is applied.
-      if (flight !== undefined) throw inFlightError(flight);
+      if (flight !== undefined) throw inFlightError(flight, undefined, raw.error);
       if (raw.error !== undefined) {
         throw mapMigrationServerError(
           raw.error,
@@ -666,11 +665,9 @@ export class ApplicationMigrationClient {
       expectedFenceGeneration = flight.fence_generation;
       expectedPredecessor = checkedPredecessor(raw);
     } else if (flight !== undefined) {
-      // Unmatched unresolved entry: classify by the flight's OWN status
-      // (`in_flight_error` split — the uncertain window is in_doubt with
-      // the server's evidence, anything else in_progress holding the
-      // fence), never the blanket wire code.
-      throw inFlightError(flight);
+      // Unmatched unresolved entry: use the server state code first, and
+      // only use the event-kind classification for legacy replies without it.
+      throw inFlightError(flight, undefined, raw.error);
     } else {
       this.set.requireApplicable(next.ordinal);
       if (raw.error !== undefined) {
@@ -833,25 +830,26 @@ export class ApplicationMigrationClient {
         "the status target does not match the attempt's target identity",
       );
     }
-    // Classification order: the attempt's OWN unresolved head first, then
-    // the exact prefix-entry proof, then overtake/others. A matching
-    // flight is THROWN as the typed refusal classified by the flight's
-    // OWN status (shared `in_flight_error` split, attempt token attached)
-    // — never a returned union arm: the caller must reconcile (matching
-    // resume / operator evidence), not pattern-match a verdict.
-    appliedHead(raw, attempt);
+    // Classify a matching attempt first from the status code (legacy event
+    // fallback); exact prefix proof then wins over a later owner's code.
     const flight = raw.in_flight;
     if (
       flight !== undefined &&
       flight.migration_id === attempt.migrationId &&
       asBigInt(flight.ordinal) === attemptOrdinal
     ) {
-      throw inFlightError(flight, attempt);
+      // A code-60 owner holds the fence even if this event says `applied`;
+      // otherwise validate the applied-head shape before reporting doubt.
+      if (flight.status === 'applied' && raw.error !== 'schema_migration_in_progress') {
+        appliedHead(raw, attempt);
+      }
+      throw inFlightError(flight, attempt, raw.error);
     }
     // The attempt's exact entry anywhere in the VALID REPORTED prefix
     // (remote-only verification — the local set may legitimately end
-    // before a later head) proves it applied, even when the head has
-    // since overtaken it.
+    // before a later head) proves it applied. It shadows lifecycle state
+    // codes only for a different flight with a strictly greater ordinal;
+    // every other applied flight still undergoes applied-head validation.
     const attemptInPrefix =
       verifyReportedPrefix(raw).kind === 'verified' &&
       (raw.applied ?? []).some(
@@ -860,21 +858,28 @@ export class ApplicationMigrationClient {
           applied.id === attempt.migrationId &&
           sameChecksum(applied.checksum, attemptChecksum),
       );
-    // A server-reported in-doubt error from a LATER migration does not
-    // shadow a proven applied attempt; any other error maps typed.
+    const laterForeignFlight =
+      flight !== undefined &&
+      flight.migration_id !== attempt.migrationId &&
+      asBigInt(flight.ordinal) > attemptOrdinal;
+    // Exact proof bypasses applied-head validation only for a strictly
+    // later flight owned by a different migration.
+    if (!(attemptInPrefix && laterForeignFlight)) appliedHead(raw, attempt);
+    // A later foreign flight's lifecycle state does not shadow exact proof;
+    // every other server error remains typed.
     if (raw.error !== undefined) {
       const shadowed =
-        raw.error === 'schema_migration_in_doubt' && attemptInPrefix;
+        (raw.error === 'schema_migration_in_progress' ||
+          raw.error === 'schema_migration_in_doubt') &&
+        attemptInPrefix &&
+        laterForeignFlight;
       if (!shadowed) {
         if (
-          raw.error === 'schema_migration_in_doubt' &&
-          raw.in_flight !== undefined
+          raw.in_flight !== undefined &&
+          (raw.error === 'schema_migration_in_doubt' ||
+            raw.error === 'schema_migration_in_progress')
         ) {
-          // The real server reports the in_doubt CODE for a merely
-          // RUNNING other flight too: classify through that flight's OWN
-          // status (not the attempt's, and no applied-attempt proof),
-          // never through the blanket code.
-          throw inFlightError(raw.in_flight);
+          throw inFlightError(raw.in_flight, undefined, raw.error);
         }
         throw mapMigrationServerError(
           raw.error,
@@ -882,26 +887,11 @@ export class ApplicationMigrationClient {
         );
       }
     }
-    if (attemptInPrefix) {
+    if (attemptInPrefix && (flight === undefined || laterForeignFlight)) {
       return { kind: 'applied', migrationId: attempt.migrationId, ordinal: attemptOrdinal };
     }
     const journalOrdinal = asBigInt(raw.last_applied_ordinal);
     if (raw.in_flight !== undefined) {
-      // A DIFFERENT migration's unresolved event: the record's real `error`
-      // member (c4k STATUS_FIELDS key 7, `optErrorSkip`) now decodes and is
-      // classified by the error branch above exactly like Rust `resolve.rs`
-      // (an error reported beside an unmatched flight maps typed,
-      // `schema_migration_in_doubt` classified through the flight's own
-      // status); THIS status-based branch remains only as the fallback for a
-      // legacy server that omits the error member entirely. The
-      // "unmatched flight beside the in_doubt report" branch of the Rust
-      // resolve.rs is approximated through the
-      // flight's OWN actively-running status: an actively running or
-      // uncertain event THROWS the typed refusal (the migration holds the
-      // fence), while a settled one (`recovery_acquired`, …) keeps the
-      // established RETURNED verdict (Rust parity,
-      // `resolve.rs::UnknownApplyResolution::UnmatchedUnresolved`) — a
-      // refusal there would strand callers that pattern-match it.
       const flightStatus = raw.in_flight.status;
       if (
         flightStatus === 'started' ||
