@@ -14,10 +14,21 @@ use tracing_subscriber::prelude::*;
 const KEY: [u8; 32] = [0x39; 32];
 
 fn audit_line(seq: u64, time_ns: u64, event: &str, user: &str, result: &str) -> String {
+    line_with_details(seq, time_ns, event, user, result, b"\xa7details")
+}
+
+fn line_with_details(
+    seq: u64,
+    time_ns: u64,
+    event: &str,
+    user: &str,
+    result: &str,
+    details: &[u8],
+) -> String {
     format!(
         "{seq}\t{time_ns}\t{event}\ttcp\t{user}\t127.0.0.0/24\t{}\t{result}\t{}\t{}\t{}\n",
         URL_SAFE_NO_PAD.encode([seq as u8; 8]),
-        URL_SAFE_NO_PAD.encode(b"details"),
+        URL_SAFE_NO_PAD.encode(details),
         URL_SAFE_NO_PAD.encode([0x11; 32]),
         URL_SAFE_NO_PAD.encode([0x22; 32]),
     )
@@ -473,6 +484,31 @@ fn a_damaged_line_in_the_middle_hides_no_history() {
     assert_eq!(pages[0].damaged_lines, 1);
     assert_eq!(pages[0].damaged_files, [archive_name(2)]);
     assert!(pages[0].unreadable_files.is_empty());
+}
+
+#[test]
+fn details_that_are_not_one_value_make_the_line_damaged() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let with =
+        |seq: u64, details: &[u8]| line_with_details(seq, seq, "login", "alice", "ok", details);
+    let history = [
+        with(1, b""),
+        with(2, b"\xc0"),
+        // Two values, half a text, a reserved marker.
+        with(3, b"\x01\x02"),
+        with(4, b"\xa7det"),
+        with(5, b"\xc1"),
+        // Arrays in arrays, 1000 deep, with nil inside.
+        with(6, &[&[0x91; 1000][..], &[0xc0]].concat()),
+        with(7, b"\x81\xa4user\xa3bob"),
+    ];
+    fs::write(active(dir.path()), history.concat()).expect("active");
+    let page = reader(dir.path())
+        .read_page(None, &AuditFilter::default(), 16 * 1024, 10)
+        .expect("page");
+    assert_eq!(seqs(&page), [7, 2, 1]);
+    assert_eq!(page.damaged_lines, 4);
+    assert_eq!(page.damaged_files, ["audit.log"]);
 }
 
 #[cfg(unix)]

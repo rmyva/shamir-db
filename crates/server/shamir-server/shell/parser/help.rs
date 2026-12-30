@@ -45,6 +45,9 @@ pub(super) const INTERACTIVE_HELP: &str = r#"commands:
   chmod PATH MODE [--yes] | chown PATH OWNER [--yes] | chgrp PATH GROUP [--yes]
   activity sessions [--all] [--limit N] | activity requests [--all] [--limit N] | activity cancel REQUEST_ID [--yes]
   activity transactions [--all] [--limit N] | activity cursors [--all] [--limit N] | activity cancel-tx HANDLE [--yes] | activity cancel-cursor CURSOR_ID [--yes]
+  log [--file] [--level LEVEL] [--target PREFIX] [--contains TEXT] [--from-ns NS] [--through-ns NS] [--limit N] [--after CONTINUATION] [--follow] [--seconds S]
+  audit [--user USER] [--event EVENT] [--result RESULT] [--from-ns NS] [--through-ns NS] [--limit N] [--after CONTINUATION]
+  metrics [PREFIX] [--limit N]
   shapes list REPO [--limit N] | shapes reset REPO [--yes] | ddl status REPO TABLE OP_ID
   holds list REPO | holds cancel REPO ID [--yes]
   logout [--others] [--yes] | kick USER [--session HANDLE] [--yes]
@@ -62,6 +65,7 @@ caution: --secret-env NAME accepts only SHAMIR_SHELL_PASSWORD; an environment va
 The chmod, chown and chgrp mutations require confirmation (interactive `yes` or --yes) and refuse the root resource; the server authorizes every request.
 Every change requires confirmation (interactive `yes` or --yes). A command that destroys data says what is lost before it asks.
 data query, insert, update, delete, upsert and apply, and schema-migration with a migration document, read one JSON document from --file PATH, or in batch mode from standard input (after the password line when --secret-stdin is used). The forms are in the operations guide. Repository names are of the profile database, except where the command names a DATABASE.
+log, audit and metrics need a superuser. log shows the newest lines in the memory of the server first; --after and --follow show later lines in their order and count those the server no longer had in lines_lost. --file reads the log file instead, from its end. --follow collects for --seconds S (10 without it, 50 at most). The server writes an audit record about every audit command.
 Activity cancellation is authorized by the server for the request owner (any of that user's sessions); another session is operationally useful but not an authorization requirement.
 The backup start and cancel commands require confirmation and the --to path is passed to the server unmodified. backup verify, backup restore, backup snapshot, version migrate, export logical, import logical and diag integrity are explained only: the shell prints the manual command, its OS rights and its destructive effects and runs nothing. backup schedule show is a working command. Key login and key enroll read the private key only from --key-file PATH or the no-echo prompt, never from an argument. Key enroll shows the key fingerprint and requires confirmation before committing.
 password change requires --active-keys and confirmation. It reads the current and the new password from the no-echo prompt (the new one twice), or in batch mode with --secret-stdin as two further lines after the login password. It ends every session of the account, this one included: connect again with the new password. After a login with the bootstrap token the current password is that token.

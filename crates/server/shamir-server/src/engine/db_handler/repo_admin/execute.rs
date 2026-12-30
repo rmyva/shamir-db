@@ -31,7 +31,8 @@ use super::config::NodeMode;
 use super::cursor_handlers::error_response;
 use super::handler::{abandon_with_session, SlowExecute};
 use super::handlers::backup_handlers;
-use super::operator_state::{server_read_refusal, table_unavailable_response};
+use super::handlers::guards::operator::observe;
+use super::operator_state::table_unavailable_response;
 use super::repo_audit;
 use super::scope_fence;
 use super::subscribe_handler::{
@@ -544,8 +545,8 @@ impl ShamirDbHandler {
                 } else {
                     error_response(&BatchError::Cancelled)
                 }
-            } else if let Some(refusal) = server_read_refusal(&batch) {
-                refusal
+            } else if let Some(read) = observe::server_read(&batch) {
+                on_heap(|| self.read_server(session, &batch, read, &in_flight)).await
             } else {
                 // Always await the DB; dropping it can interrupt a commit.
                 let repo_observer = self

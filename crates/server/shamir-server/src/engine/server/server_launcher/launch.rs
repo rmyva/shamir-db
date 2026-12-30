@@ -30,8 +30,10 @@ use crate::byte_budget::ByteBudget;
 use crate::config::{Config, ResolvedSchedule};
 use crate::connection::ConnTasks;
 use crate::db_handler::{
-    AdminGlue, CursorLimitsCap, QueryLimitsCap, ShamirDbHandler, SlowQueryConfig, TxLimitsCap,
+    AdminGlue, CursorLimitsCap, QueryLimitsCap, ServerReads, ShamirDbHandler, SlowQueryConfig,
+    TxLimitsCap,
 };
+use crate::observability::ObservabilityState;
 use crate::ports::DirectoryPorts;
 use crate::scheduler::{Scheduler, SchedulerConfig, SchedulerInputs};
 use crate::server::boot_error::BootError;
@@ -48,6 +50,7 @@ use super::helpers::{boot_now_ns, default_node_id, REPL_RECONCILE_INTERVAL};
 use super::http::{rest_nonce_store, BootGuard};
 use super::listeners::{drain_listener_producers, spawn_listeners, ListenerEnv, SpawnedListeners};
 use super::load_metrics::bind_load_source;
+use super::observability_boot::{bind_activity_source, start_metrics};
 
 #[path = "support/rollback_cleanup.rs"]
 mod rollback_cleanup;
@@ -518,6 +521,9 @@ impl ServerLauncher {
         // the first refusal.
         shamir.set_node_read_only(node_mode == crate::db_handler::NodeMode::ReadOnly);
 
+        // Its sources are bound when the listeners are up; until then
+        // `server_metrics` answers that the server is busy.
+        let observability_state = ObservabilityState::new();
         let mut handler_builder = ShamirDbHandler::with_admin(
             shamir.clone(),
             AdminGlue {
@@ -546,7 +552,12 @@ impl ServerLauncher {
             observed_format_epoch,
             format_stamp,
             config.replication.as_ref().and_then(|r| r.node_id.clone()),
-        );
+        )
+        .with_server_reads(ServerReads::of_server(
+            &config.logging,
+            &audit_appender,
+            Arc::clone(&observability_state),
+        ));
         if let Some(gate) = maintenance_gate.as_ref() {
             handler_builder = handler_builder.with_maintenance_gate(gate.clone());
         }
@@ -740,86 +751,34 @@ impl ServerLauncher {
             Some(probe) => probe.stop().await.ok(),
             None => None,
         };
-        // 10. Optional observability HTTP server. Spawned LAST so its
-        //     `/readyz` flips to 200 only after every listener is bound.
+        // 10. The metrics, with the optional observability HTTP server.
+        //     Spawned LAST so its `/readyz` flips to 200 only after every
+        //     listener is bound.
         #[cfg(test)]
         crate::server::fire_pre_observability_registry_probe(&tx_registry_for_rollback).await;
-        let observability_result: Result<
-            Option<crate::observability::ObservabilityHandle>,
-            BootError,
-        > = on_heap(|| async {
-            if config.observability.addr.is_empty() {
-                return Ok::<_, BootError>(None);
-            }
-            let addr: std::net::SocketAddr = config.observability.addr.parse().map_err(|e| {
-                BootError::Bind(format!(
-                    "observability.addr {} invalid: {e}",
-                    config.observability.addr
-                ))
-            })?;
-            let state = crate::observability::ObservabilityState::new();
-            // R4b-1: install the per-server activity gauge source on THIS
-            // server's observability state. The four `shamir_active_*`
-            // gauges are appended per scrape from this handler's
-            // `activity_counts()` mirrors, never written into the
-            // process-global Prometheus recorder — two servers in one
-            // process share that recorder, so a concurrent scrape of one
-            // must never return the other's counts. The source holds the
-            // handler only by `Weak`: the observability state cannot keep
-            // the handler alive past shutdown, and after the handler is
-            // dropped the gauges render zeros instead of a stale server's
-            // mirrors.
-            let handler_for_activity = Arc::downgrade(&handler_concrete);
-            state.set_activity_source(Arc::new(move || {
-                handler_for_activity
-                    .upgrade()
-                    .map_or_else(Default::default, |handler| handler.activity_counts())
-            }));
-            state.set_listener_health(listener_health);
-            bind_load_source(&state, conn_limiter, &session_store, &derivation_gate);
-            // Record what the data-path bound to — `/info` surfaces this.
-            state.set_bound_addrs(bound_addrs.iter().filter_map(|a| *a).collect());
-            // A duplicate global recorder must not stop boot; the fallback
-            // starts the observability listener without a Prometheus handle.
-            // M-tier audit M5: `allow_public_metrics` comes straight from
-            // the parsed config (`ObservabilityConfig::allow_public_metrics`,
-            // default `false`). A non-loopback `addr` is rejected up-front
-            // unless the operator has explicitly opted in.
-            let allow_public_metrics = config.observability.allow_public_metrics;
-            let handle = match super::helpers::spawn_observability(
+        // What both ways of collecting the metrics report about this server.
+        bind_activity_source(&observability_state, &handler_concrete);
+        observability_state.set_listener_health(listener_health);
+        bind_load_source(
+            &observability_state,
+            conn_limiter,
+            &session_store,
+            &derivation_gate,
+        );
+        // Record what the data-path bound to — `/info` surfaces this.
+        observability_state.set_bound_addrs(bound_addrs.iter().filter_map(|a| *a).collect());
+        let observability_result = on_heap(|| {
+            start_metrics(
+                &config.observability,
+                &observability_state,
                 probe_socket.as_ref(),
-                addr,
-                state.clone(),
-                true,
-                Some(byte_budget.clone()),
-                Some(shamir.clone()),
-                allow_public_metrics,
+                &byte_budget,
+                &shamir,
             )
-            .await
-            {
-                Ok(h) => h,
-                Err(crate::observability::ObservabilityError::RecorderInstall(_)) => {
-                    // Recorder already installed (typical in test process):
-                    // re-spawn without trying to install again.
-                    super::helpers::spawn_observability(
-                        probe_socket.as_ref(),
-                        addr,
-                        state.clone(),
-                        false,
-                        Some(byte_budget.clone()),
-                        Some(shamir.clone()),
-                        allow_public_metrics,
-                    )
-                    .await
-                    .map_err(|e| BootError::Bind(format!("observability: {e}")))?
-                }
-                Err(e) => return Err(BootError::Bind(format!("observability: {e}"))),
-            };
-            Ok(Some(handle))
         })
         .await;
-        let observability = match observability_result {
-            Ok(handle) => handle,
+        let (observability, metrics_only) = match observability_result {
+            Ok(handles) => handles,
             Err(error) => {
                 cancel_refusal_audit.close();
                 shutdown_token.cancel();
@@ -904,9 +863,7 @@ impl ServerLauncher {
             crate::server::server_handle::ReplSupervisorTask { handle }
         };
 
-        if let Some(obs) = &observability {
-            obs.state.mark_ready();
-        }
+        observability_state.mark_ready();
         let backup_schedule_task = backup.map(|(resolved, owner)| {
             let shutdown = shutdown_token.clone();
             let handle = spawn_backup(resolved, online_backup_registry, owner, shutdown.clone());
@@ -964,6 +921,7 @@ impl ServerLauncher {
                 }
             }),
             observability,
+            metrics_only,
         })
     }
 }

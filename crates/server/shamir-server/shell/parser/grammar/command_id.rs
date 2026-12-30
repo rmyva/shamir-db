@@ -7,6 +7,7 @@ use super::maintenance::{
     SchemaMigrationCli, VersionCommand,
 };
 use super::security::{KeyCli, PasswordCli, RestCli, RightsCommand};
+use crate::shell::commands::{AuditCli, LogCli, MetricsCli};
 
 /// Stable space-separated command id for the JSON v1 `command` field.
 pub(in crate::shell::parser) fn command_id(command: &Command) -> &'static str {
@@ -64,6 +65,9 @@ pub(in crate::shell::parser) fn command_id(command: &Command) -> &'static str {
             ActivityCli::CancelTx { .. } => "activity cancel-tx",
             ActivityCli::CancelCursor { .. } => "activity cancel-cursor",
         },
+        Command::Log(_) => LogCli::ID,
+        Command::Audit(_) => AuditCli::ID,
+        Command::Metrics(_) => MetricsCli::ID,
         Command::Shapes { action } => action.id(),
         Command::Holds { action } => action.id(),
         Command::Ddl { action } => action.id(),

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use shamir_connect::server::audit_chain::AuditChainWriter;
 use shamir_connect::server::session::{Session, SessionStore};
 use shamir_db::query::read::ReadQuery;
 use shamir_query_types::batch::BatchRequest;
@@ -11,6 +12,7 @@ use shamir_types::core::own_frame::on_heap;
 use super::super::activity::InFlightRequest;
 use super::super::config::SlowQueryConfig;
 use super::super::execute::ExecuteCtx;
+use super::super::handlers::guards::operator::observe::ServerReads;
 use super::core::{DbResponse, ShamirDbHandler};
 use super::export_activity::ExportActivityProjection;
 use crate::boot::config::diagnostics::logical::export_online::OnlineExport;
@@ -34,6 +36,18 @@ pub(in crate::engine::db_handler) struct OperatorBootContext {
 }
 
 impl ShamirDbHandler {
+    pub fn with_audit_writer(mut self, audit: Arc<AuditChainWriter>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// Attach the log file, the audit log and the metrics of the launched
+    /// server. Without them `read_log` still has the lines in memory.
+    pub(in crate::engine) fn with_server_reads(mut self, reads: ServerReads) -> Self {
+        self.server_reads = Arc::new(reads);
+        self
+    }
+
     pub(crate) fn with_online_export(mut self, service: Arc<OnlineExport>) -> Self {
         // Project the live export job into this handler's activity view
         // (same table, same scope/privacy rules as every other job). A

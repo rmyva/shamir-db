@@ -46,6 +46,7 @@ pub use handlers::admin::AdminGlue;
 pub use handlers::dictionary_snapshot::{
     DictionarySnapshotService, DICTIONARY_FRAME_BUDGET, GRANT_ENVELOPE_RESERVE_BYTES,
 };
+pub(in crate::engine) use handlers::guards::operator::observe::ServerReads;
 pub(crate) use repo_audit::CancelRefusalAudit;
 #[cfg(test)]
 pub(crate) use wire_faults::decided_fault_code;

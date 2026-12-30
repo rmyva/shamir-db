@@ -10,10 +10,15 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::Deserialize;
+use shamir_types::types::value::QueryValue;
+
 const ACTIVE_NAME: &str = "audit.log";
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_RECORDS: usize = 4096;
+/// Far deeper than any event; an edited file must not exhaust the stack.
+const MAX_DETAILS_DEPTH: usize = 64;
 /// Empty and unreadable files use up no budget, but each one is opened.
 const MAX_PAGE_FILES: usize = 64;
 
@@ -427,6 +432,9 @@ fn read_at(file: &mut File, start: u64, mut bytes: &mut [u8], total: &mut usize)
 fn parse_record(bytes: &[u8]) -> Option<AuditRecord> {
     let line = std::str::from_utf8(bytes.strip_suffix(b"\n")?).ok()?;
     let p = parse_audit_projection(line).ok()?;
+    if !is_one_value(&p.details_canonical_msgpack) {
+        return None;
+    }
     Some(AuditRecord {
         seq: p.seq,
         time_ns: p.ts_ns,
@@ -438,6 +446,15 @@ fn parse_record(bytes: &[u8]) -> Option<AuditRecord> {
         result: p.result,
         details_canonical_msgpack: p.details_canonical_msgpack,
     })
+}
+
+/// Details are nothing or exactly one MessagePack value.
+fn is_one_value(details: &[u8]) -> bool {
+    let mut decoder = rmp_serde::Deserializer::new(io::Cursor::new(details));
+    decoder.set_max_depth(MAX_DETAILS_DEPTH);
+    details.is_empty()
+        || (QueryValue::deserialize(&mut decoder).is_ok()
+            && decoder.position() == details.len() as u64)
 }
 
 fn stale() -> io::Error {

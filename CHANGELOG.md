@@ -56,6 +56,18 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### Log, audit log and metrics by request
+- A superuser reads the server log, the audit log and the metrics with ordinary requests:
+  `read_log`, `read_audit` and `server_metrics`, in the Rust client under the same names
+  and in the shell as `log` (with `--follow`), `audit` and `metrics`. No access to the disk
+  or to the HTTP port of the node is needed. Anybody else is refused before anything is read.
+- The log comes from the last 1024 lines in memory or from `logging.file`. A client that
+  follows it learns how many lines it has missed and whether the server was restarted.
+- Every read of the audit log is itself recorded in it (`read_audit`: who, which filter, how
+  many records) before the records are given out; without that record the read is refused.
+- The metrics are collected also with `observability.addr: ""`. Before, a server without the
+  HTTP endpoint had none.
+
 ### Breaking
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an

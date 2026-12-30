@@ -108,7 +108,11 @@ pub async fn read_metrics(
         .metrics_exposition()
         .await
         .ok_or(MetricReadError::Unavailable)?;
-    read_metrics_from_exposition(&text, prefix, limit)
+    let prefix = prefix.to_owned();
+    // The text of a large server takes longer than a worker may be held.
+    tokio::task::spawn_blocking(move || read_metrics_from_exposition(&text, &prefix, limit))
+        .await
+        .map_err(|_| MetricReadError::Unavailable)?
 }
 
 /// Read recorder-only series, without per-server scrape sources.
