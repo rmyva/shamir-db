@@ -5,7 +5,7 @@
 //! during import, the ≤36-bytes-per-item-frame overhead bound plus bounded
 //! fixed section/trailer framing, and the 1 GiB scaled variant under the
 //! `SHAMIR_LOGICAL_DUMP_LARGE=1` gate with a 600-second per-operation
-//! budget.
+//! budget, for the import 2.5 times the export of the same run if that is more.
 //!
 //! Memory-bound decision: `shamir-bench-utils` (its peak-mem/peak-RSS
 //! helper) is NOT a dev-dependency of `shamir-server`, and this chunk is
@@ -352,7 +352,8 @@ fn run_streaming_budget_checks(
     // Import into a fresh, empty target; 60 s data budget + 180 s index
     // allowance for the `enable_indexes` table rebuild before publication.
     // The timeout only ends a hang; `import_allowance` judges the time.
-    let hang_limit = caps.import * 2;
+    let allowance = import_allowance(caps.import, export_elapsed);
+    let hang_limit = allowance.max(caps.import * 2);
     let target = root.join("target");
     let args = import_args(&artifact, &target);
     let phase = Instant::now();
@@ -392,7 +393,6 @@ fn run_streaming_budget_checks(
         imported.bytes,
         imported.items
     );
-    let allowance = import_allowance(caps.import, export_elapsed);
     assert!(
         import_elapsed <= allowance,
         "import phase elapsed {import_elapsed:?} exceeded its {allowance:?} allowance (export took \
