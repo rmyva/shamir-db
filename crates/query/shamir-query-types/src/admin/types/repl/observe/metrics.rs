@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerMetricsReq {
-    /// How the name of a metric begins; absent means every metric.
+    /// How the name of a metric begins, at most
+    /// [`MAX_FILTER_BYTES`](super::MAX_FILTER_BYTES); absent means every metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_prefix: Option<String>,
     /// Most samples in the reply: [`Self::DEFAULT_LIMIT`] when absent. A number
-    /// above [`Self::MAX_LIMIT`] counts as that one, 0 is refused.
+    /// above [`Self::MAX_LIMIT`] counts as that one, 0 is refused with
+    /// `invalid_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
