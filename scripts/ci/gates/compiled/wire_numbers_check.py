@@ -11,6 +11,11 @@ now names something else, fails; so does a scope that is gone without a
 register row, a register row that does not match the base, and a freed or
 reused registered number.
 
+The only exceptions are the numberings in ``HISTORICAL_CORRECTIONS``: the
+dictionary described another numbering than its codec there (#2832), and
+exactly the recorded former numbering may turn into exactly the recorded one
+of the codec.
+
 While the protocol major (``CURRENT_QUERY_LANG_VERSION`` in db_message.rs) is
 unchanged, every type reachable from ``TypedReplyDto`` that already existed at
 the base may only gain OPTIONAL numbered members (serde ``default``) — in its
@@ -27,7 +32,6 @@ Exit codes: 0 pass, 1 findings, 2 usage or unreadable input.
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import re
 import subprocess
@@ -60,125 +64,114 @@ STRUCT_FIELD_RE = re.compile(r"pub\s+\w+\s*:\s*([^\n,]+)")
 TUPLE_VARIANT_RE = re.compile(r"^\s*[A-Z][A-Za-z0-9_]*\(([^)]*)\)", re.M)
 
 
-HISTORICAL_AS_OF_VISIBILITY_TIMEOUT = {
-    "name": "AsOfVisibilityTimeout",
-    "id": 2,
-    "wire": "as_of_visibility_timeout",
-    "shape": "struct",
-    "serde": [],
-    "fields": [
-        {"name": "code", "wire": "code", "type": "String", "serde": []},
-        {"name": "message", "wire": "message", "type": "String", "serde": []},
-        {"name": "requested", "wire": "requested", "type": "u64", "serde": []},
+# Numberings that never matched their codec (#2832): scope -> (the names the
+# dictionary had under its numbers, the names the codec has, its retired
+# numbers).  A correction holds only while the base has exactly the former
+# numbering and the head exactly the latter; it is inert once the corrected
+# dictionary is the base.  Nothing may be added here to renumber a codec.
+HISTORICAL_CORRECTIONS = {
+    "DbResponse::AsOfVisibilityTimeout": (
+        ["code", "message", "requested", "visible_through", "blocking_version"],
+        {0: "fault", 1: "requested", 2: "visible_through", 3: "blocking_version"},
+        [],
+    ),
+    "DbResponse::Error": (["code", "message"], {0: "0"}, []),
+    # Every value of these is written as plain MessagePack, without a number.
+    "DVal": (
+        [
+            "Null", "Bool", "Int", "Uint", "Float", "Binary", "String",
+            "Array", "Map", "Executable", "ReflectiveKey",
+        ],
+        {},
+        [],
+    ),
+    "QueryValue": (
+        [
+            "Null", "Bool", "Int", "F64", "Dec", "Big", "Str", "Bin",
+            "List", "Set", "Map",
+        ],
+        {},
+        [],
+    ),
+    "QueryResultValue": (
+        ["Unresolved", "UnresolvedRaw", "Call", "SubBatch", "Loop", "Grant"],
+        {},
+        [],
+    ),
+    "FieldRuleDto": (
+        ["path", "type", "constraints", "keyset_safe"],
+        {0: "path", 1: "type", 2: "keyset_safe", 3: "constraints"},
+        [],
+    ),
+    "FieldTarget": (
+        ["Source", "Output", "RecordIdentity"],
+        {0: "Output", 1: "RecordIdentity"},
+        [],
+    ),
+    "FilterValue::Param": (["name"], {0: "slot"}, []),
+    # A request member the dictionary lacked, not a new one.
+    "GroupBy": (
+        ["fields", "having"],
+        {0: "fields", 1: "having", 2: "output_slots"},
+        [],
+    ),
+    "NavStep": (
+        [
+            "Field", "Index", "IndexFromEnd", "All", "Count",
+            "ProjectedColumn", "Identity", "NestedResult",
+        ],
         {
-            "name": "visible_through",
-            "wire": "visible_through",
-            "type": "u64",
-            "serde": [],
+            0: "Field", 1: "Index", 2: "All", 3: "Count",
+            4: "ProjectedColumn", 5: "Identity", 6: "NestedResult",
         },
+        [],
+    ),
+    "QueryRecord": (
+        ["Direct", "Inserted", "IdBytes"],
+        {22: "Full", 23: "Projection", 24: "Result"},
+        [],
+    ),
+    "TypedReplyDto": (
+        [
+            "ExportStartReceipt", "ExportStatusReceipt", "ExportCancelReceipt",
+            "ChangesSinceResponse", "SchemaMigrationApplyResult",
+            "SchemaMigrationPlanResult", "SchemaMigrationStatusResult",
+            "SeedRepositoryStatusLive",
+        ],
         {
-            "name": "blocking_version",
-            "wire": "blocking_version",
-            "type": "u64",
-            "serde": [],
+            0: "ExportStartReceipt", 1: "ExportStatusReceipt",
+            2: "ExportCancelReceipt", 4: "ChangesSinceResponse",
+            5: "SchemaMigrationApplyResult", 6: "SchemaMigrationPlanResult",
+            7: "SchemaMigrationStatusResult", 8: "SeedRepositoryStatusLive",
+            11: "ListSubscriptions", 12: "ListPublications", 13: "ListIndexes",
+            15: "RepoReceipt", 16: "AccessTree",
+            17: "FunctionValidatorReceipt", 18: "SchemaReceipt",
+            20: "BufferConfig", 21: "DictionaryReceipt", 25: "DescribeTable",
+            26: "ListDirectory", 27: "BackupReceipt",
         },
-    ],
+        [3, 14, 19],
+    ),
 }
-CORRECT_AS_OF_VISIBILITY_TIMEOUT = {
-    "name": "AsOfVisibilityTimeout",
-    "id": 2,
-    "wire": "as_of_visibility_timeout",
-    "shape": "struct",
-    "serde": [],
-    "fields": [
+
+
+def corrected_scopes(base, head):
+    """The scopes whose recorded historical correction is exactly what
+    happened between ``base`` and ``head``."""
+    numbering = [
         {
-            "name": "fault",
-            "wire": "fault",
-            "type": "Box<crate::wire::WireFault>",
-            "serde": [],
-        },
-        {"name": "requested", "wire": "requested", "type": "u64", "serde": []},
-        {
-            "name": "visible_through",
-            "wire": "visible_through",
-            "type": "u64",
-            "serde": [],
-        },
-        {
-            "name": "blocking_version",
-            "wire": "blocking_version",
-            "type": "u64",
-            "serde": [],
-        },
-    ],
-    "wire_shape": {
-        "kind": "numeric-member-map",
-        "keys": "unsigned-positional",
-        "members": {
-            "0": "fault",
-            "1": "requested",
-            "2": "visible_through",
-            "3": "blocking_version",
-        },
-    },
-}
-CORRECT_DB_RESPONSE_ERROR = {
-    "name": "Error",
-    "id": 14,
-    "wire": "error",
-    "shape": "struct",
-    "serde": [],
-    "fields": [
-        {
-            "name": "fault",
-            "wire": "fault",
-            "type": "Box<crate::wire::WireFault>",
-            "serde": [],
+            scope: ({n: names for n, names in numbers(entries).items()}, reserved)
+            for scope, entries, reserved in scopes(dictionary)
         }
-    ],
-    "wire_shape": {
-        "kind": "flat-value",
-        "type": "WireFault",
-        "member_id": 14,
-    },
-}
-HISTORICAL_DB_RESPONSE_ERROR = {
-    "name": "Error",
-    "id": 14,
-    "wire": "error",
-    "shape": "struct",
-    "serde": [],
-    "fields": [
-        {"name": "code", "wire": "code", "type": "String", "serde": []},
-        {"name": "message", "wire": "message", "type": "String", "serde": []},
-    ],
-}
-
-
-def _normalize_historical_as_of_visibility_timeout(dictionary):
-    """Normalize only exact historical DbResponse descriptors."""
-    types = dictionary.get("types", {})
-    db_response = types.get("DbResponse") if isinstance(types, dict) else None
-    variants = db_response.get("variants") if isinstance(db_response, dict) else None
-    if not isinstance(variants, list):
-        return dictionary
-    historical_to_correct = {
-        "AsOfVisibilityTimeout": (
-            HISTORICAL_AS_OF_VISIBILITY_TIMEOUT,
-            CORRECT_AS_OF_VISIBILITY_TIMEOUT,
-        ),
-        "Error": (HISTORICAL_DB_RESPONSE_ERROR, CORRECT_DB_RESPONSE_ERROR),
-    }
-    normalized = None
-    for position, variant in enumerate(variants):
-        descriptor = historical_to_correct.get(variant.get("name"))
-        if descriptor is not None and variant == descriptor[0]:
-            if normalized is None:
-                normalized = copy.deepcopy(dictionary)
-            normalized["types"]["DbResponse"]["variants"][position] = copy.deepcopy(
-                descriptor[1]
-            )
-    return normalized if normalized is not None else dictionary
+        for dictionary in (base, head)
+    ]
+    out = set()
+    for scope, (was, now, retired) in HISTORICAL_CORRECTIONS.items():
+        former = ({number: [name] for number, name in enumerate(was)}, [])
+        latter = ({number: [name] for number, name in now.items()}, retired)
+        found = numbering[0].get(scope), numbering[1].get(scope, ({}, []))
+        if found == (former, latter):
+            out.add(scope)
+    return out
 
 
 def scopes(dictionary):
@@ -219,14 +212,6 @@ def numbers(entries):
 
 def self_findings(dictionary):
     findings = []
-    db_response = dictionary.get("types", {}).get("DbResponse", {})
-    for variant in db_response.get("variants", []):
-        if variant.get("name") == "AsOfVisibilityTimeout" and 4 in variant.get(
-            "reserved", []
-        ):
-            findings.append(
-                "DbResponse::AsOfVisibilityTimeout: reserved number 4 is not allowed"
-            )
     for scope, entries, reserved in scopes(dictionary):
         explicit = sum(1 for e in entries if "id" in e or "numeric_id" in e)
         if explicit not in (0, len(entries)):
@@ -455,12 +440,16 @@ def removed_scope_findings(scope, entries, reserved, row):
 
 
 def compare(base, head, base_major=None, head_major=None, seeds=()):
-    base = _normalize_historical_as_of_visibility_timeout(base)
     findings = self_findings(head) + removal_findings(head)
     if "numbering" not in base:
         return findings
+    corrected = corrected_scopes(base, head)
     findings.extend(
-        reply_optionality_findings(base, head, base_major, head_major, seeds)
+        finding
+        for finding in reply_optionality_findings(
+            base, head, base_major, head_major, seeds
+        )
+        if finding.split(": ", 1)[0] not in corrected
     )
     now = {scope: (numbers(e), set(r)) for scope, e, r in scopes(head)}
     registered = head.get("removed", {})
@@ -471,6 +460,13 @@ def compare(base, head, base_major=None, head_major=None, seeds=()):
         base_removed = {}
     for scope, entries, reserved in scopes(base):
         target = now.get(scope)
+        owner, _, variant = scope.partition("::")
+        # The payload list of a variant a correction took away goes with it.
+        gone = owner in corrected and variant not in (
+            HISTORICAL_CORRECTIONS[owner][1].values()
+        )
+        if scope in corrected or (target is None and gone):
+            continue
         if target is None:
             # The whole list is gone: only legitimate with a register row
             # that pins every number the scope used.

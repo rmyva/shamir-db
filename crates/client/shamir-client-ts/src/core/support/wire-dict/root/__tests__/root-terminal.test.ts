@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 
 import { UnsupportedRootVariantError, WireStrictError } from '../../primitives/errors.js';
 import { generateIdTables } from '../../ids/generate-ids.js';
+import { clientSnapshot } from '../../ids/pinned-member-facts.js';
 import { DB_REQUEST_IDS, DB_REQUEST_PAYLOAD_ENUMS, DB_REQUEST_PAYLOAD_FIELDS, DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_FIELDS } from '../../ids/generated/ids.gen.js';
 import { SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES } from '../../ids/generated/nested.gen.js';
 import { decodeDbRequest, encodeDbRequest } from '../request.js';
@@ -74,7 +75,7 @@ interface SnapshotType {
   readonly fields?: readonly LocalField[];
 }
 
-const snapshot = JSON.parse(readFileSync(new URL('../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json', import.meta.url), 'utf8')) as { readonly types: Record<string, SnapshotType> };
+const snapshot = clientSnapshot(JSON.parse(readFileSync(new URL('../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json', import.meta.url), 'utf8')) as { readonly types: Record<string, SnapshotType> });
 
 const manifestText = readFileSync(new URL('../../../../../../../../query/shamir-query-types/src/wire/tests/wire_dictionary/ledger/wire_dictionary_ledger/removal_register/slot_manifest.txt', import.meta.url), 'utf8');
 
@@ -205,7 +206,7 @@ function terminal(base: string): boolean {
 }
 
 // Round C4m: +the batch request graph adapter family (mirror of `C4M_ADAPTER_ORACLE_SEEDS` in `c4l-seeds.ts`; member bases resolve through the registry, never the slice selection).
-const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp', 'BatchRequest', 'QueryEntry', 'SubBatchOp', 'ForEachOp', 'BatchOp', 'DeliverMode', 'SubscribeOp']);
+const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp', 'BatchRequest', 'QueryEntry', 'SubBatchOp', 'ForEachOp', 'BatchOp', 'DeliverMode', 'SubscribeOp', 'WireFault']);
 
 // Round C4f: the closed BASE58-MEMBER seed — the only slice struct allowed to carry a `crate::wire::record_id_string` `with` on exactly `RecordId` (the `op_id` member of `DdlOpStatus`). A direct base58 `with` on a ROOT payload member gains no admission: it has no closed seed of its own.
 const BASE58_MEMBER_SEEDS: ReadonlySet<string> = new Set(['DdlOpStatus']);
@@ -285,7 +286,8 @@ const C4J_ORACLE_SEEDS: ReadonlySet<string> = new Set(['SchemaMigrationStatusReq
 /**
  * Supported-field membership: no `flatten`, no `deserialize_with` beyond the
  * bytes-neutral `deserialize_tx_isolation`, no `with` beyond `serde_bytes` on
- * exact `Vec<u8>`, the pinned `record_id_wire` on `RecordId`, or — ONLY for a
+ * exact `Vec<u8>`, the pinned `record_id_wire` on `RecordId`, the scope fence
+ * `scope_table_wire` on `Vec<ScopeTable>`, or — ONLY for a
  * caller seeded in `BASE58_MEMBER_SEEDS` — the C4f base58 fact on `RecordId`.
  * A member is admissible when supported and its unwrapped base is terminal,
  * in `slice`, or a closed adapter seed. Shared at MODULE level (ordered
@@ -307,6 +309,7 @@ function memberSupported(field: LocalField, slice: ReadonlySet<string>, allowBas
         (fact.name !== 'with' ||
           (fact.value === 'serde_bytes' && field.type === 'Vec<u8>') ||
           (fact.value === 'record_id_wire' && shortName(field.type) === 'RecordId') ||
+          (fact.value === 'scope_table_wire' && field.type === 'Vec<ScopeTable>') ||
           // Round C4f: the base58 form is admissible ONLY inside the closed
           // `BASE58_MEMBER_SEEDS` structs (not at the root payload level).
           (allowBase58Seed && fact.value === 'crate::wire::record_id_string' && shortName(field.type) === 'RecordId')),
@@ -324,7 +327,7 @@ function memberSupported(field: LocalField, slice: ReadonlySet<string>, allowBas
     // `usize` is terminal (a u64-width index/count on the wire).
     (usizeAsTerminal && base === 'usize') ||
     slice.has(base) ||
-    ADAPTER_SEEDS.has(base)
+    ADAPTER_SEEDS.has(base) || base === 'ScopeTable'
   );
 }
 
@@ -548,7 +551,7 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
   // Round C4k remainder: +`record` (cursor_roots_tests.rs pins the exact
   // root literals `81 1b 81 00 07` NUMERIC / 21 B NAMED).
   // Round C4l: +`batch`/+`tx_batch` (the `Batch`/`TxBatch` payloads ride the adapter-owned `BatchResponse`; `response_tests.rs` BATCH/TX_BATCH_NUMERIC, 64 B at ids 3/16).
-  const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch', 'execute', 'tx_execute']);
+  const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch', 'execute', 'tx_execute', 'as_of_visibility_timeout', 'error']);
   const selected: string[] = [];
   for (const variant of rootVariantsOf(root, snap.types)) {
     if (variant.shape === 'unit' || !variant.fields || variant.fields.length === 0) {
@@ -722,7 +725,7 @@ describe('round C2 terminal payload variants: vectors', () => {
       if (!(wire in PAYLOAD_TABLES[root])) continue;
       const variant = rootVariantsOf(root, snapshot.types).find((candidate) => candidate.wire === wire);
       if (variant?.fields === undefined) continue;
-      const fields = variant.shape === 'newtype' && variant.fields.length === 1 ? snapshot.types[shortName(variant.fields[0]!.type)]?.fields ?? variant.fields : variant.fields;
+      const fields = variant.shape === 'newtype' && variant.fields.length === 1 && !ADAPTER_SEEDS.has(shortName(variant.fields[0]!.type)) ? snapshot.types[shortName(variant.fields[0]!.type)]?.fields ?? variant.fields : variant.fields;
       snapshotDerived += fields.filter((field) => /^Option<.+>$/.test(field.type)).length;
     }
     expect(snapshotDerived).toBe(derived);

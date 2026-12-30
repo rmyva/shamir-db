@@ -122,8 +122,8 @@ describe('round C4k mirror drift', () => {
       expect(table, wire).toBeDefined();
       expect(committedIds.includes(`'${wire}': Object.freeze([`), wire).toBe(true);
     }
-    // create_cursor closes over ReadQuery; cursor_page over QueryResult/CursorId.
-    expect(requestFields['create_cursor']!.map((field) => field.type)).toEqual(['u32', 'string', 'ReadQuery', 'u32']);
+    // create_cursor closes over ReadQuery and the scope fence; cursor_page over QueryResult/CursorId.
+    expect(requestFields['create_cursor']!.map((field) => field.type)).toEqual(['u32', 'string', 'ReadQuery', 'u32', 'ScopeTable']);
     expect(responseFields['cursor_page']!.map((field) => field.type)).toEqual(['CursorId', 'QueryResult', 'bool']);
     expect(responseFields['record']!.map((field) => field.type)).toEqual(['QueryRecord']);
   });

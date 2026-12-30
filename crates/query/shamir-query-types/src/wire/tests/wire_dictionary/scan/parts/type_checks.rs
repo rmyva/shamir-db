@@ -308,7 +308,6 @@ fn check_fields(
             );
         }
     }
-    // source entries after the snapshot's last field: append-only, allowed
 }
 
 fn check_variants(type_name: &str, snap: &SnapshotType, rec: &ScanEntry, mism: &mut Vec<String>) {
@@ -322,10 +321,28 @@ fn check_variants(type_name: &str, snap: &SnapshotType, rec: &ScanEntry, mism: &
             &format!("{} variants", rec.variants.len()),
         );
     }
+    if snap.reserved != rec.reserved_ids {
+        fail(
+            mism,
+            type_name,
+            "retired variant ids",
+            &format!("{:?}", snap.reserved),
+            &format!("{:?}", rec.reserved_ids),
+        );
+    }
     for i in 0..snap.variants.len().min(rec.variants.len()) {
         let snap_variant = &snap.variants[i];
         let src = &rec.variants[i];
         let position = &format!("variant #{i}");
+        if src.id != snap_variant.id {
+            fail(
+                mism,
+                type_name,
+                &format!("{position} (`{}`) id", snap_variant.name),
+                &format!("{:?}", snap_variant.id),
+                &format!("{:?}", src.id),
+            );
+        }
         if !name_matches(&src.name, &snap_variant.name, &src.flags) {
             fail(
                 mism,

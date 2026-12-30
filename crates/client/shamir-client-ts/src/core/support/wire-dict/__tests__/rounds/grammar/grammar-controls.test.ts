@@ -15,6 +15,7 @@ import { StrictReader } from '../../../primitives/reader.js';
 import { WireWriter } from '../../../primitives/writer.js';
 import { SLICE_STRUCTS } from '../../../ids/generated/nested.gen.js';
 import { generateNestedTables } from '../../../ids/generate-nested.js';
+import { clientSnapshot } from '../../../ids/pinned-member-facts.js';
 import { GRAMMAR_NESTED_ACCEPT_VECTORS } from './grammar-standalone.js';
 import { isSliceStruct, readSliceValue, writeSliceValue, sliceDepthBudget } from '../../../root/nested.js';
 
@@ -46,7 +47,7 @@ const snapshotUrl = new URL(
   import.meta.url,
 );
 const committedNestedUrl = new URL('../../../ids/generated/nested.gen.ts', import.meta.url);
-const snapshot = JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot;
+const snapshot = clientSnapshot(JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot);
 const committedNested = readFileSync(committedNestedUrl, 'utf8');
 
 interface VectorRecord {

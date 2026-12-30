@@ -132,6 +132,7 @@ pub(super) fn fixture_snap_type(kind: &str, fields: Vec<SnapField>) -> SnapshotT
         serde: Vec::new(),
         fields,
         variants: Vec::new(),
+        reserved: Vec::new(),
     }
 }
 
@@ -147,6 +148,7 @@ fn fixture_snap_field(name: &str, ty: &str) -> SnapField {
 pub(super) fn fixture_snap_variant(name: &str, shape: &str, fields: Vec<SnapField>) -> SnapVariant {
     SnapVariant {
         name: name.to_string(),
+        id: None,
         shape: shape.to_string(),
         wire: name.to_string(),
         serde: Vec::new(),

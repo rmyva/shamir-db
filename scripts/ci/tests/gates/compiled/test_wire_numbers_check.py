@@ -1,3 +1,4 @@
+import copy
 import json
 import sys
 import unittest
@@ -265,136 +266,88 @@ class WireNumbers(unittest.TestCase):
             check.compare(base, head),
         )
 
-    def test_exact_historical_as_of_timeout_descriptor_is_normalized(self):
-        base = {
-            "numbering": 1,
-            "types": {
-                "DbResponse": {
-                    "variants": [check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT]
-                }
-            },
-        }
-        head = {
-            "numbering": 1,
-            "types": {
-                "DbResponse": {
-                    "variants": [check.CORRECT_AS_OF_VISIBILITY_TIMEOUT]
-                }
-            },
-        }
-        normalized = check._normalize_historical_as_of_visibility_timeout(base)
-        self.assertEqual(
-            normalized["types"]["DbResponse"]["variants"][0],
-            check.CORRECT_AS_OF_VISIBILITY_TIMEOUT,
-        )
-        self.assertEqual(check.compare(base, head), [])
+    def corrected(self, scope):
+        """The dictionaries around one recorded correction (#2832)."""
+        was, now, retired = check.HISTORICAL_CORRECTIONS[scope]
+        owner, _, variant = scope.partition("::")
 
-    def test_near_historical_as_of_timeout_descriptor_is_not_normalized(self):
-        historical = json.loads(json.dumps(check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT))
-        historical["fields"][0]["type"] = "u64"
-        base = {"numbering": 1, "types": {"DbResponse": {"variants": [historical]}}}
-        head = {
-            "numbering": 1,
-            "types": {
-                "DbResponse": {
-                    "variants": [check.CORRECT_AS_OF_VISIBILITY_TIMEOUT]
-                }
-            },
-        }
-        self.assertEqual(
-            check._normalize_historical_as_of_visibility_timeout(base), base
-        )
-        findings = check.compare(base, head)
-        self.assertTrue(
-            any(
-                "DbResponse::AsOfVisibilityTimeout: number 0 was code and now is fault"
-                in finding
-                for finding in findings
-            ),
-            findings,
-        )
+        def around(entries, reserved):
+            listed = {"variants": entries} if entries else {}
+            if variant:
+                inner = {"name": variant, "id": 14, "fields": entries}
+                listed = {"variants": [inner]}
+            elif reserved:
+                listed["reserved"] = reserved
+            return {"numbering": 1, "types": {owner: listed}}
 
-    def test_exact_historical_db_response_error_descriptor_is_normalized(self):
-        base = {
-            "numbering": 1,
-            "types": {
-                "DbResponse": {"variants": [check.HISTORICAL_DB_RESPONSE_ERROR]}
-            },
-        }
-        head = {
-            "numbering": 1,
-            "types": {"DbResponse": {"variants": [check.CORRECT_DB_RESPONSE_ERROR]}},
-        }
-        normalized = check._normalize_historical_as_of_visibility_timeout(base)
-        self.assertEqual(
-            normalized["types"]["DbResponse"]["variants"][0],
-            check.CORRECT_DB_RESPONSE_ERROR,
-        )
-        self.assertEqual(check.compare(base, head), [])
+        base = around([{"name": name} for name in was], [])
+        head = around([{"name": n, "id": i} for i, n in now.items()], retired)
+        return base, head
 
-    def test_near_historical_db_response_error_descriptor_is_not_normalized(self):
-        historical = json.loads(json.dumps(check.HISTORICAL_DB_RESPONSE_ERROR))
-        historical["fields"][0]["type"] = "u64"
-        base = {"numbering": 1, "types": {"DbResponse": {"variants": [historical]}}}
-        head = {
-            "numbering": 1,
-            "types": {"DbResponse": {"variants": [check.CORRECT_DB_RESPONSE_ERROR]}},
-        }
-        self.assertEqual(
-            check._normalize_historical_as_of_visibility_timeout(base), base
-        )
-        findings = check.compare(base, head)
-        self.assertTrue(
-            any(
-                "DbResponse::Error: number 0 was code and now is fault" in finding
-                for finding in findings
-            ),
-            findings,
-        )
+    def test_every_recorded_correction_passes_and_cannot_be_undone(self):
+        for scope in check.HISTORICAL_CORRECTIONS:
+            with self.subTest(scope=scope):
+                base, head = self.corrected(scope)
+                self.assertEqual(check.compare(base, head), [])
+                self.assertEqual(check.compare(head, head), [])
+                if check.HISTORICAL_CORRECTIONS[scope][1]:
+                    self.assertNotEqual(check.compare(head, base), [])
 
-    def test_historical_db_response_variants_compare_to_dictionary_on_disk(self):
-        disk = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
-        disk_variants = {
-            variant["name"]: variant
-            for variant in disk["types"]["DbResponse"]["variants"]
-        }
-        self.assertEqual(
-            disk_variants["AsOfVisibilityTimeout"],
-            check.CORRECT_AS_OF_VISIBILITY_TIMEOUT,
-        )
-        self.assertEqual(disk_variants["Error"], check.CORRECT_DB_RESPONSE_ERROR)
-        base = {
-            "numbering": 1,
-            "types": {
-                "DbResponse": {
-                    "variants": [
-                        check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT,
-                        check.HISTORICAL_DB_RESPONSE_ERROR,
-                    ]
-                }
-            },
-        }
-        self.assertEqual(check.compare(base, disk), [])
-
-    def test_historical_as_of_timeout_descriptor_with_reserved_four_is_not_normalized(self):
-        historical = json.loads(json.dumps(check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT))
-        historical["reserved"] = [4]
-        base = {"numbering": 1, "types": {"DbResponse": {"variants": [historical]}}}
-        normalized = check._normalize_historical_as_of_visibility_timeout(base)
-        self.assertEqual(normalized, base)
-        self.assertTrue(check.compare(base, {"numbering": 1, "types": {"DbResponse": {"variants": [check.CORRECT_AS_OF_VISIBILITY_TIMEOUT]}}}))
-
-    def test_as_of_timeout_cannot_reserve_number_four(self):
-        variant = json.loads(json.dumps(check.CORRECT_AS_OF_VISIBILITY_TIMEOUT))
-        variant["reserved"] = [4]
-        dictionary_with_reserved_four = {
-            "numbering": 1,
-            "types": {"DbResponse": {"variants": [variant]}},
-        }
+    def test_a_correction_covers_only_the_exact_former_numbering(self):
+        base, head = self.corrected("NavStep")
+        base["types"]["NavStep"]["variants"][7]["name"] = "Nested"
         self.assertIn(
-            "DbResponse::AsOfVisibilityTimeout: reserved number 4 is not allowed",
-            check.self_findings(dictionary_with_reserved_four),
+            "NavStep: number 2 was IndexFromEnd and now is All",
+            check.compare(base, head),
         )
+
+    def test_a_correction_covers_only_the_exact_numbering_of_the_codec(self):
+        base, head = self.corrected("NavStep")
+        variants = head["types"]["NavStep"]["variants"]
+        variants[2]["id"], variants[3]["id"] = variants[3]["id"], variants[2]["id"]
+        self.assertIn(
+            "NavStep: number 2 was IndexFromEnd and now is Count",
+            check.compare(base, head),
+        )
+        base, head = self.corrected("TypedReplyDto")
+        head["types"]["TypedReplyDto"]["reserved"] = [3, 14]
+        self.assertIn(
+            "TypedReplyDto: number 4 was SchemaMigrationApplyResult "
+            "and now is ChangesSinceResponse",
+            check.compare(base, head),
+        )
+
+    def test_a_correction_does_not_cover_other_types(self):
+        base, head = self.corrected("FieldTarget")
+        base["types"]["Other"] = copy.deepcopy(base["types"]["FieldTarget"])
+        head["types"]["Other"] = copy.deepcopy(head["types"]["FieldTarget"])
+        self.assertEqual(
+            check.compare(base, head),
+            [
+                "Other: number 0 was Source and now is Output",
+                "Other: number 1 was Output and now is RecordIdentity",
+                "Other: number 2 (RecordIdentity) was removed",
+            ],
+        )
+
+    def test_payload_lists_go_only_with_the_variants_a_correction_took(self):
+        base, head = self.corrected("QueryRecord")
+        base["types"]["QueryRecord"]["variants"][0]["fields"] = [{"name": "0"}]
+        self.assertEqual(check.compare(base, head), [])
+        base, head = self.corrected("TypedReplyDto")
+        base["types"]["TypedReplyDto"]["variants"][0]["fields"] = [{"name": "0"}]
+        self.assertEqual(
+            check.compare(base, head),
+            ["TypedReplyDto::ExportStartReceipt: the whole numbered list was removed"],
+        )
+
+    def test_a_forgotten_request_member_is_no_new_reply_member(self):
+        base, head = self.corrected("GroupBy")
+        base = {**base, "types": {"GroupBy": {"fields": base["types"]["GroupBy"]["variants"]}}}
+        head = {**head, "types": {"GroupBy": {"fields": head["types"]["GroupBy"]["variants"]}}}
+        self.assertEqual(check.compare(base, head, 5, 5, ["GroupBy"]), [])
+        head["types"]["GroupBy"]["fields"][2]["name"] = "slots"
+        self.assertEqual(len(check.compare(base, head, 5, 5, ["GroupBy"])), 1)
 
     def test_committed_dictionary_is_consistent(self):
         head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))

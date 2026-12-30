@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { OPTIONAL_BIN_MEMBER_SEEDS } from '../nested-seeds.js';
+import { clientSnapshot } from '../pinned-member-facts.js';
 
 /** The part of the snapshot the mirror reads. */
 export interface SnapshotType {
@@ -42,7 +43,7 @@ const snapshotUrl = new URL(
   import.meta.url,
 );
 
-export const snapshot = JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot;
+export const snapshot = clientSnapshot(JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot);
 
 /** The closed, independently pinned adapter and module-name mirror. */
 export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
@@ -159,7 +160,7 @@ export const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set([
 // Round numeric-fktsgen mirror of the closed hand-written seed lists.
 const HANDWRITTEN_EXT_ENUM_SEEDS: ReadonlySet<string> = new Set(['SelectItem', 'SelectExpr', 'AggregateField', 'SelectExprValue']);
 const PLAIN_HANDWRITTEN_STRUCT_SEEDS: ReadonlySet<string> = new Set(['UpdateSelect', 'DeleteSelect', 'InsertSelect', 'ReadQuery', 'Select', 'GroupBy', 'OrderBy', 'OrderByItem', 'ForeignKeyDto', 'CompareDto', 'UpdateOp', 'SetOp', 'DeleteOp']);
-const PINNED_WITH_FACTS: Readonly<Record<string, string>> = { pagination_key: 'Vec<DVal>' };
+const PINNED_WITH_FACTS: Readonly<Record<string, string>> = { pagination_key: 'Vec<DVal>', scope_table_wire: 'Vec<ScopeTable>' };
 function fieldRidesPinnedWith(field: { readonly type: string; readonly serde?: readonly { readonly name: string; readonly value?: string }[] }): boolean {
   const facts = (field.serde ?? []).filter((fact) => fact.name === 'with');
   return facts.length === 1 && PINNED_WITH_FACTS[facts[0]!.value ?? ''] === field.type;
