@@ -194,7 +194,7 @@ fn a_line_says_where_it_stands_in_its_source() {
 fn a_log_reply_carries_what_the_ring_and_the_file_report() {
     assert_wire(
         &ReadLogReply::default(),
-        &[0x86, 0, 0x90, 3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0],
+        &[0x87, 0, 0x90, 3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0, 9, 0xc2],
     );
     let full = ReadLogReply {
         records: Vec::new(),
@@ -206,11 +206,12 @@ fn a_log_reply_carries_what_the_ring_and_the_file_report() {
         damaged_lines: 2,
         too_long_lines: 3,
         bytes_read: 4,
+        truncated: true,
     };
     assert_wire(
         &full,
         &[
-            0x89, 0, 0x90, 1, 0xa1, b'c', 2, 7, 3, 1, 4, 0xc3, 5, 1, 6, 2, 7, 3, 8, 4,
+            0x8a, 0, 0x90, 1, 0xa1, b'c', 2, 7, 3, 1, 4, 0xc3, 5, 1, 6, 2, 7, 3, 8, 4, 9, 0xc3,
         ],
     );
 }
@@ -374,12 +375,12 @@ fn a_metrics_reply_says_whether_it_was_cut() {
 #[test]
 fn an_unknown_member_of_a_reply_is_skipped() {
     let read = |bytes: &[u8]| -> DbResponse { wire_decode(bytes).expect("the reply is read") };
-    // {35: {0: [{.., 7: {0: [nil]}}], .., 9: [nil]}}
+    // {35: {0: [{.., 7: {0: [nil]}}], .., 10: [nil]}}
     let row = [
         0x87, 0, 1, 2, 2, 3, 2, 4, 0xa1, b't', 5, 0xa1, b'm', 6, 0xc3, 7, 0x81, 0, 0x91, 0xc0,
     ];
-    let head = [0x81, 35, 0x87, 0, 0x91];
-    let tail = [3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0, 9, 0x91, 0xc0];
+    let head = [0x81, 35, 0x88, 0, 0x91];
+    let tail = [3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0, 9, 0xc2, 10, 0x91, 0xc0];
     let DbResponse::ReadLog(reply) = read(&[&head[..], &row, &tail].concat()) else {
         panic!("not the reply of read_log");
     };
@@ -408,12 +409,14 @@ fn an_unknown_member_of_a_reply_is_skipped() {
 
 #[test]
 fn a_corrupt_reply_is_refused() {
-    // Without `lost`; with `lost` twice; with a text for it.
-    assert_refused::<DbResponse>(&[0x81, 35, 0x85, 0, 0x90, 4, 0xc2, 6, 0, 7, 0, 8, 0]);
+    // Without `lost`; with `lost` twice; with a text for it; without
+    // `truncated`.
+    assert_refused::<DbResponse>(&[0x81, 35, 0x86, 0, 0x90, 4, 0xc2, 6, 0, 7, 0, 8, 0, 9, 0xc2]);
     assert_refused::<DbResponse>(&[
-        0x81, 35, 0x87, 0, 0x90, 3, 0, 3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0,
+        0x81, 35, 0x88, 0, 0x90, 3, 0, 3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0, 9, 0xc2,
     ]);
     assert_refused::<DbResponse>(&[
-        0x81, 35, 0x86, 0, 0x90, 3, 0xa1, b'0', 4, 0xc2, 6, 0, 7, 0, 8, 0,
+        0x81, 35, 0x87, 0, 0x90, 3, 0xa1, b'0', 4, 0xc2, 6, 0, 7, 0, 8, 0, 9, 0xc2,
     ]);
+    assert_refused::<DbResponse>(&[0x81, 35, 0x86, 0, 0x90, 3, 0, 4, 0xc2, 6, 0, 7, 0, 8, 0]);
 }
