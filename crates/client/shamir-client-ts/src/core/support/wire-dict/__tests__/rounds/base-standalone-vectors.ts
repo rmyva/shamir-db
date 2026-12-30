@@ -608,5 +608,40 @@ export const NESTED_BASE_ACCEPT_VECTORS: ReadonlyArray<NestedAcceptRow> = [
       transaction: null,
       interner_delta: {},
     } },
+  // #2831: the requests of the reads of the server itself; every member is an
+  // `Option` that is left out when absent.
+  { name: 'read-log-req-full', type: 'ReadLogReq', expected: {
+      source: 'file',
+      min_level: 'warn',
+      target_prefix: 'shamir_server',
+      substring: 'refused',
+      from_time_ns: 1_700_000_000_000_000_000n,
+      through_time_ns: 1_700_000_060_000_000_000n,
+      limit: 50,
+      continuation: 'AQID',
+    } },
+  { name: 'read-log-req-empty', type: 'ReadLogReq', expected: {
+      source: null,
+      min_level: null,
+      target_prefix: null,
+      substring: null,
+      from_time_ns: null,
+      through_time_ns: null,
+      limit: null,
+      continuation: null,
+    } },
+  { name: 'read-audit-req-full', type: 'ReadAuditReq', expected: {
+      from_time_ns: 1_700_000_000_000_000_000n,
+      through_time_ns: 1_700_000_060_000_000_000n,
+      user: 'alice',
+      event: 'alter_repo',
+      result: 'ok',
+      limit: 50,
+      continuation: 'AQID',
+    } },
+  { name: 'server-metrics-req-full', type: 'ServerMetricsReq', expected: {
+      name_prefix: 'shamir_',
+      limit: 50,
+    } },
 ];
 

@@ -542,7 +542,8 @@ const SERVER_CALLS = [
   'txCommit', 'txRollback', 'waitForVisibility', 'createCursor', 'fetchNext', 'cancelCursor',
   'probeCursorOp', 'streamCursor', 'subscribe', 'subscription', 'getRecord', 'operatorStatus',
   'getDdlOpStatus', 'listActivity', 'cancelRequest', 'cancelTx', 'cancelCursorAdmin',
-  'listShapeStats', 'resetShapeStats', 'listJournalHolds', 'cancelJournalHold', 'changesSince',
+  'listShapeStats', 'resetShapeStats', 'readLog', 'readAudit', 'serverMetrics',
+  'listJournalHolds', 'cancelJournalHold', 'changesSince',
   'resolvePrincipal', 'startBackup', 'backupStatus', 'cancelBackup', 'startExport', 'exportStatus',
   'cancelExport', 'listAuthKeys', 'beginAuthKeyEnrollment', 'addAuthKey', 'revokeAuthKey',
 ];

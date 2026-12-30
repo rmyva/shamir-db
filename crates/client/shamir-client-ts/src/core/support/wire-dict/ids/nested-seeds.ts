@@ -442,6 +442,9 @@ export const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // Round C4l: `ReplRepoInfo` rides the exact `Option<[u8; 16]>` lineage-id member
   // (`repl_response_tests.rs` Hello goldens pin the byte-array form).
   'ReplRepoInfo', 'ReplTableInfo', 'InsertConflict', // Round numeric-fktsgen: InsertConflict.target is the Vec<IdPath> widening (insert_conflict.rs).
+  // `server_metrics` (#2831): `f64` members, `MetricSample` also closes over the seeded
+  // `MetricValue`; the vector `dbresponse-server-metrics` pins the bytes of all three.
+  'MetricSample', 'MetricBucket', 'MetricQuantile',
 ]);
 
 /**

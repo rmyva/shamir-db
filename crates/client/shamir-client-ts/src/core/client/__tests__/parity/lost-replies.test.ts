@@ -53,6 +53,17 @@ describe('timeout', () => {
     expect(error.retryable).toBe(true);
     expect(isOutcomeUnknown(error)).toBe(false);
   });
+
+  it('so do the reads of the server itself, that of the audit log too', async () => {
+    const s = await session(30);
+    const calls = [s.client.readLog('app'), s.client.readAudit('app'), s.client.serverMetrics('app')];
+    for (const failure of calls.map(failureOf)) {
+      const error = await failure;
+      expect(error).toBeInstanceOf(ShamirTimeoutError);
+      expect(error.retryable).toBe(true);
+      expect(isOutcomeUnknown(error)).toBe(false);
+    }
+  });
 });
 
 describe('a transport of the numeric executor', () => {

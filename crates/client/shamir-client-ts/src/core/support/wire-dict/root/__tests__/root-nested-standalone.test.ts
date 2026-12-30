@@ -126,6 +126,9 @@ const C4M_ADAPTER_CONTROL_ACCEPTS: ReadonlyArray<{ name: string; type: string }>
   { name: 'batch-op-drop-db', type: 'BatchOp' },
   { name: 'batch-op-get-buffer-config', type: 'BatchOp' },
   { name: 'batch-op-list-journal-holds', type: 'BatchOp' },
+  { name: 'batch-op-read-audit', type: 'BatchOp' },
+  { name: 'batch-op-read-log', type: 'BatchOp' },
+  { name: 'batch-op-server-metrics', type: 'BatchOp' },
   { name: 'batch-request-minimal', type: 'BatchRequest' },
   { name: 'delivermode-batch', type: 'DeliverMode' },
   { name: 'delivermode-keys', type: 'DeliverMode' },
@@ -415,7 +418,7 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
     // type (the non-vacuous check the old NON_SLICE_FAMILIES rule pinned).
     const c4mFamilyAccepts = vectors.filter(
       (candidate) => candidate.kind === 'accept' && !tableNames.has(candidate.name)
-      && ['batch', 'DeliverMode', 'ForEachOp', 'SubscribeOp'].includes(candidate.family),
+      && ['batch', 'BatchOp', 'DeliverMode', 'ForEachOp', 'SubscribeOp'].includes(candidate.family),
     );
     expect(c4mFamilyAccepts.map((row) => ({ name: row.name, type: row.type }))
       .sort((a, b) => a.name.localeCompare(b.name)))
@@ -460,8 +463,8 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
       'QueryRecord::Direct(Big)', 'QueryRecord::Direct(Dec)', 'QueryRecord::Direct(Set)',
       'Temporal::History',
     ]);
-    // The current standalone table is EXACTLY 326 rows.
-    expect(NESTED_ACCEPT_VECTORS.length).toBe(326);
+    // The current standalone table is EXACTLY 330 rows.
+    expect(NESTED_ACCEPT_VECTORS.length).toBe(330);
   });
 
   it('the retired bare QueryRecord JSON rejects are refused with the decode class', () => {
@@ -648,7 +651,7 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
     // ForeignKeyDto at field-rule members 16/17, SchemaMigrationMetadata,
     // SchemaMigrationPredecessor, SchemaMigrationTarget, ResourceRef) with
     // one nested-duplicate reject each; 73 root accepts / 53 root rejects;
-    // the standalone table is 326 rows).
+    // the standalone table was 326 rows then).
     const accepts = vectors.filter((vector) => vector.kind === 'accept');
     const acceptVectorNames = accepts.map((vector) => vector.name);
     // The exact accept partition: every accept vector is either a standalone
@@ -664,7 +667,7 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
     // vector has any other family (asserted in the sibling test above), so
     // the union below is exhaustive. The `replication` family (the exact three
     // `ReplicatedEvent` accepts) rides the standalone table directly.
-    const OUTSIDE_ACCEPT_FAMILIES = ['root', 'scalar', 'read', 'batch', 'DeliverMode', 'ForEachOp', 'SubscribeOp', 'QueryRecord', 'session-envelope', 'SubscriptionPush', 'SubscriptionData', 'SubscriptionResultValue', 'SubscribeGrant', 'UnsubscribeGrant', 'SubscriptionRecord', 'SubscriptionKeyRecord', 'ReactiveError', 'TypedReplyDto', 'SeedSubscriptionLiveStatus', 'SeedRepositoryLiveStatus', 'SeedCatalogueLiveStatus', 'errors'] as const;
+    const OUTSIDE_ACCEPT_FAMILIES = ['root', 'scalar', 'read', 'batch', 'BatchOp', 'DeliverMode', 'ForEachOp', 'SubscribeOp', 'QueryRecord', 'session-envelope', 'SubscriptionPush', 'SubscriptionData', 'SubscriptionResultValue', 'SubscribeGrant', 'UnsubscribeGrant', 'SubscriptionRecord', 'SubscriptionKeyRecord', 'ReactiveError', 'TypedReplyDto', 'SeedSubscriptionLiveStatus', 'SeedRepositoryLiveStatus', 'SeedCatalogueLiveStatus', 'errors'] as const;
     const expectedAcceptNames = [
       ...NESTED_ACCEPT_VECTORS.map((row) => row.name),
       ...accepts
@@ -672,10 +675,10 @@ describe('round C3 nested slice: standalone family accept vectors (item-4 gap)',
         .map((vector) => vector.name),
     ];
     expect([...new Set(expectedAcceptNames)].sort()).toEqual([...acceptVectorNames].sort());
-    expect(accepts.length).toBe(658); // 1088 vectors = 658 accept / 430 reject, recomputed from the shared Rust JSON (lane #2618 nested-extension round 2: the four nested-unknown accepts ride the DbResponse batch/status/visibility reply payloads and the describe-table `default` expression, plus the tombstone reject).
+    expect(accepts.length).toBe(674); // 1104 vectors = 674 accept / 430 reject (#2831: the 16 rows of the server's own reads); 1088 before them, recomputed from the shared Rust JSON (lane #2618 nested-extension round 2: the four nested-unknown accepts ride the DbResponse batch/status/visibility reply payloads and the describe-table `default` expression, plus the tombstone reject).
     const rootRejects = vectors.filter((candidate) => candidate.kind === 'reject' && candidate.family === 'root');
     expect(rootRejects.length).toBe(54); // recomputed from the shared Rust JSON
-    expect(vectors.length).toBe(1088);
+    expect(vectors.length).toBe(1104);
   });
 
   it('the standalone AggregateField rejects fail through the slice codec (round C4c-1)', () => {

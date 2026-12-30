@@ -73,6 +73,10 @@ export const SLICE_ENUMS = Object.freeze({
   'TransactionStatus': Object.freeze(['Committed', 'Aborted', 'Indeterminate']),
   'AuthKeyAlgorithm': Object.freeze(['ed25519']),
   'ActiveKeysChoice': Object.freeze(['keep_active', 'revoke_all']),
+  'LogSource': Object.freeze(['ring', 'file']),
+  'LogLevel': Object.freeze(['trace', 'debug', 'info', 'warn', 'error']),
+  'LogFileChange': Object.freeze(['rotated', 'unavailable']),
+  'MetricKind': Object.freeze(['counter', 'gauge', 'histogram', 'summary']),
 });
 
 export const SLICE_SPARSE_ENUMS = Object.freeze({
@@ -486,6 +490,17 @@ export const SLICE_EXT_ENUMS = Object.freeze({
       ]) }),
       Object.freeze({ index: 2, wire: 'User', unit: false, newtype: true, fields: Object.freeze([
         Object.freeze({ index: 0, wire: '0', type: 'u64', option: false, serde: [] }),
+      ]) }),
+    ]),
+  }),
+  'MetricValue': Object.freeze({
+    deny: false,
+    variants: Object.freeze([
+      Object.freeze({ index: 0, wire: 'counter', unit: false, newtype: true, fields: Object.freeze([
+        Object.freeze({ index: 0, wire: '0', type: 'u64', option: false, serde: [] }),
+      ]) }),
+      Object.freeze({ index: 1, wire: 'gauge', unit: false, newtype: true, fields: Object.freeze([
+        Object.freeze({ index: 0, wire: '0', type: 'f64', option: false, serde: [] }),
       ]) }),
     ]),
   }),
@@ -1441,6 +1456,133 @@ export const SLICE_STRUCTS = Object.freeze({
       Object.freeze({ index: 5, wire: 'created_at_ns', type: 'u64', option: false, serde: [] }),
       Object.freeze({ index: 6, wire: 'revoked_at_ns', type: 'u64', option: true, serde: [] }),
       Object.freeze({ index: 7, wire: 'credential_version', type: 'u64', option: false, serde: [] }),
+    ]),
+  }),
+  'ReadLogReq': Object.freeze({
+    deny: true,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'source', type: 'LogSource', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 1, wire: 'min_level', type: 'LogLevel', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 2, wire: 'target_prefix', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 3, wire: 'substring', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 4, wire: 'from_time_ns', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 5, wire: 'through_time_ns', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 6, wire: 'limit', type: 'u32', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 7, wire: 'continuation', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    ]),
+  }),
+  'ReadLogReply': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'records', type: 'LogRecord', option: false, vec: true, serde: [] }),
+      Object.freeze({ index: 1, wire: 'continuation', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 2, wire: 'ring_id', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 3, wire: 'lost', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 4, wire: 'restarted', type: 'bool', option: false, serde: [] }),
+      Object.freeze({ index: 5, wire: 'file_change', type: 'LogFileChange', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 6, wire: 'damaged_lines', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 7, wire: 'too_long_lines', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 8, wire: 'bytes_read', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 9, wire: 'truncated', type: 'bool', option: false, serde: [] }),
+    ]),
+  }),
+  'LogRecord': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'seq', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 1, wire: 'offset', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 2, wire: 'time_ns', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 3, wire: 'level', type: 'LogLevel', option: false, serde: [] }),
+      Object.freeze({ index: 4, wire: 'target', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 5, wire: 'message', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 6, wire: 'truncated', type: 'bool', option: false, serde: [] }),
+    ]),
+  }),
+  'ReadAuditReq': Object.freeze({
+    deny: true,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'from_time_ns', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 1, wire: 'through_time_ns', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 2, wire: 'user', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 3, wire: 'event', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 4, wire: 'result', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 5, wire: 'limit', type: 'u32', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 6, wire: 'continuation', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    ]),
+  }),
+  'ReadAuditReply': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'records', type: 'AuditRecord', option: false, vec: true, serde: [] }),
+      Object.freeze({ index: 1, wire: 'continuation', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 2, wire: 'damaged_lines', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 3, wire: 'too_long_lines', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 4, wire: 'damaged_files', type: 'string-array', option: false, serde: [] }),
+      Object.freeze({ index: 5, wire: 'unreadable_files', type: 'string-array', option: false, serde: [] }),
+      Object.freeze({ index: 6, wire: 'bytes_read', type: 'u64', option: false, serde: [] }),
+    ]),
+  }),
+  'AuditRecord': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'seq', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 1, wire: 'time_ns', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 2, wire: 'event', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 3, wire: 'transport', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 4, wire: 'user', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 5, wire: 'ip_subnet', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 6, wire: 'session_id_prefix', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
+      Object.freeze({ index: 7, wire: 'result', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 8, wire: 'details', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
+    ]),
+  }),
+  'ServerMetricsReq': Object.freeze({
+    deny: true,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'name_prefix', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 1, wire: 'limit', type: 'u32', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    ]),
+  }),
+  'ServerMetricsReply': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'samples', type: 'MetricSample', option: false, vec: true, serde: [] }),
+      Object.freeze({ index: 1, wire: 'total', type: 'u64', option: false, serde: [] }),
+      Object.freeze({ index: 2, wire: 'truncated', type: 'bool', option: false, serde: [] }),
+    ]),
+  }),
+  'MetricSample': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'name', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 1, wire: 'labels', type: 'MetricLabel', option: false, vec: true, serde: [] }),
+      Object.freeze({ index: 2, wire: 'kind', type: 'MetricKind', option: false, serde: [] }),
+      Object.freeze({ index: 3, wire: 'value', type: 'MetricValue', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 4, wire: 'buckets', type: 'MetricBucket', option: false, vec: true, dv: [], serde: [['default'], ['skip_serializing_if', 'Vec::is_empty']] }),
+      Object.freeze({ index: 5, wire: 'sum', type: 'f64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 6, wire: 'count', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 7, wire: 'quantiles', type: 'MetricQuantile', option: false, vec: true, dv: [], serde: [['default'], ['skip_serializing_if', 'Vec::is_empty']] }),
+    ]),
+  }),
+  'MetricLabel': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'name', type: 'string', option: false, serde: [] }),
+      Object.freeze({ index: 1, wire: 'value', type: 'string', option: false, serde: [] }),
+    ]),
+  }),
+  'MetricBucket': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'upper_bound', type: 'f64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+      Object.freeze({ index: 1, wire: 'count', type: 'u64', option: false, serde: [] }),
+    ]),
+  }),
+  'MetricQuantile': Object.freeze({
+    deny: false,
+    fields: Object.freeze([
+      Object.freeze({ index: 0, wire: 'quantile', type: 'f64', option: false, serde: [] }),
+      Object.freeze({ index: 1, wire: 'value', type: 'f64', option: false, serde: [] }),
     ]),
   }),
 });

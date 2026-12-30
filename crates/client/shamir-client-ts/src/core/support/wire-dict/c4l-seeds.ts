@@ -246,4 +246,7 @@ export const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'Temporal',
   // C4l: the ReplResponse enum has its own root payload table after the Rust response goldens.
   'ReplResponse',
+  // `server_metrics` (#2831): the vector `dbresponse-server-metrics` pins both newtype
+  // variants (`81 00 <u64>` a counter, `81 01 <f64>` a gauge).
+  'MetricValue',
 ]);

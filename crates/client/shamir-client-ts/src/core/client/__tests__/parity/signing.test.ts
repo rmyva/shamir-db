@@ -98,6 +98,7 @@ describe('public surface', () => {
       'cancelRequest', 'cancelTx', 'cancelCursorAdmin', 'listShapeStats', 'resetShapeStats',
       'startBackup', 'backupStatus', 'cancelBackup', 'startExport', 'exportStatus', 'cancelExport',
       'operatorStatus', 'getRecord', 'replHello', 'replPull', 'listJournalHolds', 'cancelJournalHold',
+      'readLog', 'readAudit', 'serverMetrics',
     ] as const) {
       expect(typeof publicEntry[name], name).toBe('function');
     }

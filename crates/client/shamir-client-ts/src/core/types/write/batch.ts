@@ -32,6 +32,7 @@ import type { ReadQuery, ExplainPlan } from '../read/query.js';
 import type { InsertOp, UpdateOp, SetOp, DeleteOp } from './write.js';
 import type { DdlOp } from '../schema/ddl.js';
 import type { AdminOp } from '../access/admin.js';
+import type { ObserveOp } from '../access/observe.js';
 import type { OperatorOp } from '../access/operator.js';
 import type { ReplicationOp } from '../stream/replication.js';
 import type { CallOp } from './call.js';
@@ -85,6 +86,7 @@ export type BatchOpInput =
   | UnsubscribeOp
   | ListActivityOp
   | OperatorOp
+  | ObserveOp
   | ReplicationOp
   /**
    * Application-schema migration admin ops (R1c step 3b) — the three-key

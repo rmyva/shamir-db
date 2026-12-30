@@ -259,6 +259,30 @@ export type {
 } from './access/operator.js';
 
 export type {
+  LogLevel,
+  LogSource,
+  LogFileChange,
+  ReadLogRequest,
+  ReadLogOp,
+  LogRecord,
+  ReadLogReply,
+  ReadAuditRequest,
+  ReadAuditOp,
+  AuditRecord,
+  ReadAuditReply,
+  ServerMetricsRequest,
+  ServerMetricsOp,
+  MetricKind,
+  MetricValue,
+  MetricLabel,
+  MetricBucket,
+  MetricQuantile,
+  MetricSample,
+  ServerMetricsReply,
+  ObserveOp,
+} from './access/observe.js';
+
+export type {
   CursorId,
   CreateCursorRequest,
   FetchNextRequest,

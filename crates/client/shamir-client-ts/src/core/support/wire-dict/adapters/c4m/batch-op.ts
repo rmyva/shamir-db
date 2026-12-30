@@ -139,6 +139,9 @@ export const BATCH_OP_VARIANTS: readonly (readonly [string, string])[] = [
   ['reset_shape_stats', 'ResetShapeStatsReq'],
   ['list_journal_holds', 'ListJournalHoldsOp'],
   ['cancel_journal_hold', 'CancelJournalHoldOp'],
+  ['read_log', 'ReadLogReq'],
+  ['read_audit', 'ReadAuditReq'],
+  ['server_metrics', 'ServerMetricsReq'],
 ];
 
 function decodeError(message: string): WireStrictError {

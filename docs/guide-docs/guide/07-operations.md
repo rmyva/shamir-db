@@ -4898,6 +4898,55 @@ async fn clear_shapes(control: &Client, db: &str, repo: &str) -> Result<(), Clie
 
 Листинг и сброс — единственная операция отдельного нетранзакционного пакета. Вложение в `Batch` или `ForEach` запрещено. Сброс и все три операции отмены также не допускают `when` и `after`. Нарушение этих правил — `invalid_request`.
 
+## Лог, аудит и метрики из программы
+
+Пакеты `@shamir/client` и `@shamir/client-node` читают лог сервера, журнал аудита и метрики методами `readLog`, `readAudit` и `serverMetrics`. Нужен суперпользователь. База только проводит запрос: ответ — о том узле, к которому подключён клиент.
+
+```ts
+import { LogRecord, ReadAuditRequest } from '@shamir/client';
+
+const show = (lines: LogRecord[]) => {
+  for (const line of lines) console.log(line.time_ns, line.level, line.target, line.message);
+};
+
+// Новейшие предупреждения и ошибки из памяти сервера, новейшие первыми.
+const page = await client.readLog('app', { min_level: 'warn', limit: 50 });
+show(page.records);
+if (page.truncated) console.warn('более старые строки не вошли');
+
+// Позже: то, что записано с тех пор, в порядке записи.
+const newer = await client.readLog('app', { min_level: 'warn', continuation: page.continuation });
+if (newer.restarted || newer.lost > 0) console.warn('между страницами есть пропуск');
+show(newer.records);
+
+// Все восстановления за сутки. Обход кончается только без continuation.
+const request: ReadAuditRequest = {
+  event: 'restore',
+  from_time_ns: BigInt(Date.now() - 86_400_000) * 1_000_000n,
+};
+do {
+  const audit = await client.readAudit('app', request);
+  for (const record of audit.records) console.log(record.seq, record.user, record.result, record.details);
+  request.continuation = audit.continuation;
+} while (request.continuation !== undefined);
+
+const metrics = await client.serverMetrics('app', { name_prefix: 'shamir_query_' });
+for (const sample of metrics.samples) console.log(sample.name, sample.labels, sample.value ?? sample.count);
+```
+
+| Метод | `limit` без указания | Наибольший `limit` | Фильтры |
+|---|---|---|---|
+| `readLog` | 100 | 1024 | `source`, `min_level`, `target_prefix`, `substring`, `from_time_ns`, `through_time_ns` |
+| `readAudit` | 100 | 1000 | `user`, `event`, `result`, `from_time_ns`, `through_time_ns` |
+| `serverMetrics` | 1000 | 10000 | `name_prefix` |
+
+* **Продолжение.** `continuation` — непрозрачный текст: его возвращают без изменений, с теми же фильтрами и тем же `source`. Пустая страница ещё может его иметь. У `readLog` из памяти он есть всегда и ведёт к новым строкам: для слежения запрос повторяют через паузу, а не до конца. У `serverMetrics` его нет: при `truncated: true` уточните начало имени или увеличьте `limit`.
+* **`cursor_expired`.** Место, к которому вело продолжение, исчезло: файл ротировали или заменили. Начните обход заново без `continuation`. После перезапуска сервера `readLog` из памяти отвечает не ошибкой, а `restarted: true`.
+* **Повтор строки.** Строка из памяти может прийти второй раз, если во время чтения ещё записывалась более ранняя. Её узнают по `seq` при том же `ring_id`.
+* **Числа.** `seq`, `offset`, `time_ns` и `ring_id` — всегда `bigint`. Счётчики — `number`, а выше 2^53 `bigint`. Нынешнее время в наносекундах не помещается в `number`: задавайте его как `bigint`.
+* **Проверка до отправки.** Текстовый фильтр длиннее 1024 байт, `limit: 0` и неизвестное поле отклоняет сам клиент. Каждая операция должна быть единственной в обычном пакете: рядом с другой операцией, в транзакции, во вложенном пакете, в цикле и в доставке подписки её не отправляют.
+* **Обрыв связи.** Все три запроса можно повторять. Повторный `readAudit` оставит в журнале аудита ещё одну запись о чтении.
+
 ## Куда дальше
 
 | Упёрся в… | Поднимайся на |

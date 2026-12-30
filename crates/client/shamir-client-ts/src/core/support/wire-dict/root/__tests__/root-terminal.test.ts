@@ -145,6 +145,10 @@ const SAMPLES: Readonly<Record<string, Record<string, unknown>>> = {
 
 const ADDED_NAMES = Object.keys(SAMPLES);
 
+/** JSON for comparisons and messages, with the large integers JSON refuses. */
+const shown = (value: unknown): string =>
+  JSON.stringify(value, (_key, item: unknown) => (typeof item === 'bigint' ? `${item}n` : item));
+
 const rootVectors = vectors.filter((vector) => vector.family === 'root');
 const rootAccepts = rootVectors.filter((vector) => vector.kind === 'accept');
 
@@ -280,7 +284,9 @@ const C4J_ORACLE_SEEDS: ReadonlySet<string> = new Set(['SchemaMigrationStatusReq
   // are pinned inside the `repl_response_tests.rs` Hello goldens); its
   // `[u8; 16]` byte-array member is a MEMBER-grammar terminal the generic
   // `memberSupported` does not classify.
-  'ReplRepoInfo']);
+  'ReplRepoInfo',
+  // #2831: `f64` members and a newtype enum, pinned by `dbresponse-server-metrics`.
+  'MetricSample']);
 
 /**
  * Supported-field membership: no `flatten`, no `deserialize_with` beyond the
@@ -684,8 +690,8 @@ describe('round C2 terminal payload variants: vectors', () => {
           const someForm: Record<string, unknown> = { ...decoded, [field.wire]: someValueOf(field) };
           const someBytes = encodeOf(type)(someForm);
           const someDecoded = decodeOf(type)(someBytes);
-          if (JSON.stringify(someDecoded) !== JSON.stringify(someForm)) {
-            failures.push(`${type}.${wire}.${field.wire}: Some decoded ${JSON.stringify(someDecoded)} != ${JSON.stringify(someForm)}`);
+          if (shown(someDecoded) !== shown(someForm)) {
+            failures.push(`${type}.${wire}.${field.wire}: Some decoded ${shown(someDecoded)} != ${shown(someForm)}`);
             continue;
           }
           if (hexOf(encodeOf(type)(someDecoded)) !== hexOf(someBytes)) {
@@ -695,8 +701,8 @@ describe('round C2 terminal payload variants: vectors', () => {
           const noneForm: Record<string, unknown> = { ...decoded, [field.wire]: null };
           const noneBytes = encodeOf(type)(noneForm);
           const noneDecoded = decodeOf(type)(noneBytes);
-          if (JSON.stringify(noneDecoded) !== JSON.stringify(noneForm)) {
-            failures.push(`${type}.${wire}.${field.wire}: None decoded ${JSON.stringify(noneDecoded)} != ${JSON.stringify(noneForm)}`);
+          if (shown(noneDecoded) !== shown(noneForm)) {
+            failures.push(`${type}.${wire}.${field.wire}: None decoded ${shown(noneDecoded)} != ${shown(noneForm)}`);
             continue;
           }
           if (hexOf(encodeOf(type)(noneDecoded)) !== hexOf(noneBytes)) {

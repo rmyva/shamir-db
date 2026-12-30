@@ -20,13 +20,15 @@
  * Enum members that the public API reads by their SERDE tag are inverted
  * too: `VisibilityState` (`{variant:"pending",…}` → `{state:"pending",…}`,
  * the shape `validateTransactionVisibility` requires), `ActivityRow`
- * (`kind`), and the externally tagged `DdlOpKind`/`DdlOpState`
+ * (`kind`), and the externally tagged `DdlOpKind`/`DdlOpState`/`MetricValue`
  * (`{variant,…}` → `{variant:{…}}`). A user DATA map is never walked by
  * these rules — only declared service-owned members are.
  */
 
 import { wireFaultLabel } from '../../../../primitives/fault-codes.js';
 import { WireStrictError } from '../../../../primitives/errors.js';
+import { StrictReader } from '../../../../primitives/reader.js';
+import { setNamed } from '../../../../../dictionary/field-map.js';
 import { fieldFaults } from '../../../../../errors.js';
 import { structTable } from './lower-schema.js';
 import { keepBigInt, pendingPositions, position } from '../../../../../../visibility/positions.js';
@@ -71,7 +73,7 @@ export function projectData(value: unknown): unknown {
 
 /**
  * Inverse of the EXTERNALLY tagged named rule (`At`, `SubAction`,
- * `DdlOpKind`, `DdlOpState`, `PurgeScope`): a unit variant is already the
+ * `DdlOpKind`, `DdlOpState`, `PurgeScope`, `MetricValue`): a unit variant is already the
  * wire string, a newtype variant `{variant, 0: payload}` becomes
  * `{variant: payload}`, a struct variant `{variant, …members}` becomes
  * `{variant: {…members}}`.
@@ -282,6 +284,64 @@ function projectOperatorStatus(value: unknown): unknown {
   };
 }
 
+// ── `read_log`, `read_audit` and `server_metrics` ───────────────────
+
+/** Each struct of a list through `project`. */
+function structs(value: unknown, project: (item: Record<string, unknown>) => unknown): unknown {
+  return Array.isArray(value) ? value.map((item) => (isRecord(item) ? project(item) : item)) : value;
+}
+
+/** A struct without its absent members; the `exact` ones are `bigint` for every host. */
+function exactStruct(value: Record<string, unknown>, exact: readonly string[]): Record<string, unknown> {
+  const out = withoutNulls(value) as Record<string, unknown>;
+  for (const member of exact) {
+    if (member in out) out[member] = position(out[member]);
+  }
+  return keepBigInt(out, exact);
+}
+
+/** A generic MessagePack value as plain data. */
+function plainValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => plainValue(item));
+  if (!isRecord(value)) return value;
+  for (const float of ['f64', 'f32']) {
+    if (typeof value[float] === 'number') return value[float];
+  }
+  const entries = mapEntries(value);
+  if (entries === undefined) {
+    throw new WireStrictError('decode', 'AuditRecord: details take texts for keys and no extension value');
+  }
+  const out: Record<string, unknown> = {};
+  for (const entry of entries) setNamed(out, entry.key, plainValue(entry.value));
+  return out;
+}
+
+/**
+ * `AuditRecord`: `details` is one MessagePack value inside a BIN. The generic
+ * reader keeps an integer above `i64` a `bigint`; as `QueryValue` it is a text.
+ */
+function projectAuditRecord(value: Record<string, unknown>): unknown {
+  const out = exactStruct(value, ['seq', 'time_ns']);
+  if (out['details'] instanceof Uint8Array) {
+    const reader = new StrictReader(out['details']);
+    out['details'] = plainValue(reader.readValue());
+    reader.finish();
+  }
+  return out;
+}
+
+/** `MetricSample`: `value` is externally tagged; an empty list is skipped, as on the named path. */
+function projectMetricSample(value: Record<string, unknown>): unknown {
+  const out = withoutNulls(value) as Record<string, unknown>;
+  for (const member of ['buckets', 'quantiles']) {
+    const list = out[member];
+    if (Array.isArray(list) && list.length === 0) delete out[member];
+  }
+  if ('buckets' in out) out['buckets'] = structs(out['buckets'], withoutNulls);
+  if ('value' in out) out['value'] = projectExternalEnum(out['value']);
+  return out;
+}
+
 /** `DdlOpStatus`: `kind` and `state` are externally tagged enums. */
 function projectDdlOpStatus(value: unknown): unknown {
   if (!isRecord(value)) return value;
@@ -321,6 +381,14 @@ export function projectDbReply(response: Record<string, unknown>): Record<string
       return { ...response, page: projectActivityPage(response['page']) };
     case 'status':
       return { ...response, status: projectOperatorStatus(response['status']) };
+    case 'read_log': {
+      const line = (item: Record<string, unknown>): unknown => exactStruct(item, ['seq', 'offset', 'time_ns']);
+      return exactStruct({ ...response, records: structs(response['records'], line) }, ['ring_id']);
+    }
+    case 'read_audit':
+      return exactStruct({ ...response, records: structs(response['records'], projectAuditRecord) }, []);
+    case 'server_metrics':
+      return { ...response, samples: structs(response['samples'], projectMetricSample) };
     case 'ddl_op_status':
       return response['status'] === null || response['status'] === undefined
         ? response
