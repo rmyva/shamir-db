@@ -158,7 +158,7 @@ pub struct TableManager {
     /// (no lock). `tokio::sync::Mutex` because the guard lives across
     /// `.await` points.
     pub(super) unique_write_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Row locks of the commits; shared by every clone of this manager.
+    /// Row locks of the writes; shared by every clone of this manager.
     pub(super) row_commit_locks: Arc<RowCommitLocks>,
     /// F-69 (#896, P0): the SINGLE packed atomic backing the whole
     /// write-barrier predicate — see

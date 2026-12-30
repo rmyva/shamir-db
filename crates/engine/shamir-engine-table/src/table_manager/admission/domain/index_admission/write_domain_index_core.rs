@@ -77,11 +77,11 @@ impl TableManager {
                 // table. See `TableManager::begin_write_barrier` and
                 // `writer_drain_barrier`'s "F-70" doc section.
                 let (_barrier, _uwl_guard) = self
-                    .begin_write_barrier_admitted(
+                    .begin_build_barrier_admitted(
                         shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE,
                         permit,
                     )
-                    .await;
+                    .await?;
                 self.write_domain.sync_wal().await?;
                 // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
                 // holding `ddl_admission` (via the barrier above) — see
@@ -177,11 +177,11 @@ impl TableManager {
         // Tables without unique indexes pay this harmlessly (no contention);
         // this is a low-frequency DDL operation.
         let (_barrier, _uwl_guard) = self
-            .begin_write_barrier_admitted(
+            .begin_build_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::UNIQUE_INDEX_CREATE,
                 permit,
             )
-            .await;
+            .await?;
         self.write_domain.sync_wal().await?;
         self.create_unique_index_body(name, paths, permit).await
     }

@@ -379,6 +379,8 @@ What changed for those who built from source before is in
 ### Fixed
 - An embedded `insert`, `set` or `delete` outside a transaction reaches snapshots and `AS OF` reads only together with its index entries, also when its caller is cancelled, and a Serializable transaction no longer overlooks it.
 - `CREATE INDEX` and `repair()` no longer leave out a row whose version waits for a write of another table, nor a row changed again during an online build, nor one that a transaction staged during the build and committed after it; a second embedded `delete` or `set` of such a row no longer counts it twice or keeps an old index entry.
+- Two embedded writes of one row at the same time, or one beside the commit of a transaction, no longer leave a wrong `count`, an index entry of a value that is gone, or a write that is undone although it had succeeded.
+- `CREATE INDEX`, `repair()` and `count` no longer miss the rows of a commit that broke off after its journal entry and is applied later.
 - After an unclean stop `count` agrees with the rows a read shows, also when an embedded write was cut off in the middle.
 - A Serializable transaction whose caller goes away during its commit still notices the embedded writes it has missed.
 - `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.

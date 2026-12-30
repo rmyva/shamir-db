@@ -1,3 +1,4 @@
+use super::barriers::UnreplayedRow;
 use super::TableManager;
 use futures::StreamExt;
 use shamir_collections::{TFxMap, TFxSet};
@@ -69,12 +70,15 @@ impl TableManager {
         // `REGULAR_INDEX_CREATE`, drain in-flight fast-path writers, THEN take
         // `unique_write_lock`. This order is load-bearing (see F-70 deadlock
         // proof in `writer_drain_barrier.rs` and `f70_lock_order_inversion_tests.rs`).
+        //
+        // No commit that broke off is left below the pin: the scan could miss
+        // its rows, and nothing captures them.
         let (_barrier, _uwl_guard) = self
-            .begin_write_barrier_admitted(
+            .begin_build_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE,
                 permit,
             )
-            .await;
+            .await?;
         self.write_domain.sync_wal().await?;
 
         // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
@@ -376,7 +380,7 @@ impl TableManager {
         if dirty.is_empty() {
             return Ok(false);
         }
-        self.apply_catchup_for_ids(name_interned, &dirty, phase_ba)
+        self.apply_catchup_for_ids(name_interned, &dirty, phase_ba, &TFxMap::default())
             .await?;
         Ok(true)
     }
@@ -385,16 +389,22 @@ impl TableManager {
     /// rows that changed after their round. A transaction captures its rows
     /// while it plans them, before they are applied, so a round may take them
     /// too early.
+    ///
+    /// A commit that broke off since Phase B is applied after the build: the
+    /// drain waits for the admission that the build holds. Its rows come from
+    /// its journal entry.
     async fn catch_up_rest(
         &self,
         name_interned: u64,
         phase_ba: &mut PhaseBAResult,
     ) -> DbResult<()> {
+        let unreplayed = self.unreplayed_rows()?;
         let mut rest: TFxSet<RecordId> = self
             .index_manager
             .drain_dirty_set(name_interned)
             .into_iter()
             .collect();
+        rest.extend(unreplayed.keys().copied());
         if let Some(mvcc) = self.mvcc_store_ref() {
             rest.extend(
                 phase_ba
@@ -408,19 +418,21 @@ impl TableManager {
             return Ok(());
         }
         let rest: Vec<RecordId> = rest.into_iter().collect();
-        self.apply_catchup_for_ids(name_interned, &rest, phase_ba)
+        self.apply_catchup_for_ids(name_interned, &rest, phase_ba, &unreplayed)
             .await
     }
 
     /// Shared by both: one batched read of `ids` and one `apply_catchup_batch`
     /// from the entries they have (of the value at the pin, or of an earlier
-    /// round) to those of the newest applied value. Not of the committed one: a
-    /// captured row may not be visible yet, and it is not captured again.
+    /// round) to those of the newest applied value, or of a newer one in
+    /// `unreplayed`. Not of the committed one: a captured row may not be visible
+    /// yet, and it is not captured again.
     async fn apply_catchup_for_ids(
         &self,
         name_interned: u64,
         ids: &[RecordId],
         phase_ba: &mut PhaseBAResult,
+        unreplayed: &TFxMap<RecordId, UnreplayedRow>,
     ) -> DbResult<()> {
         let mvcc = self.mvcc_store_ref().ok_or_else(|| {
             shamir_storage::error::DbError::Internal(
@@ -449,7 +461,11 @@ impl TableManager {
         for ((id, version), now) in ids.iter().zip(versions).zip(at_now) {
             let entry_of =
                 |row: &InnerValue| regular_index_entry(name_interned, row, &phase_ba.paths);
-            let entry = now.as_ref().and_then(entry_of);
+            let newest = match unreplayed.get(id) {
+                Some(row) if row.version > version => row.value.as_ref(),
+                _ => now.as_ref(),
+            };
+            let entry = newest.and_then(entry_of);
             let has = match phase_ba.caught_up.get(id) {
                 Some(earlier) => earlier.entry.clone(),
                 None => at_pin

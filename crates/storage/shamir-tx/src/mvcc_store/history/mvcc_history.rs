@@ -318,6 +318,7 @@ impl MvccStore {
                     vacuum_anchor: 0,
                     reserved_by: 0,
                     removed: false,
+                    overtook: false,
                 });
             }
         }
@@ -847,6 +848,22 @@ impl MvccStore {
     pub async fn get_at(&self, key: &[u8], snapshot_version: u64) -> DbResult<Option<Bytes>> {
         let cur_v = self.current_version(key);
         self.resolve_read(key, snapshot_version, cur_v).await
+    }
+
+    /// [`get_at`](Self::get_at) and the version the bytes belong to: of a
+    /// removed row that of its removal, `0` when the row never was. Not
+    /// [`version_of`](Self::version_of) the row, which names a write before its
+    /// bytes are there.
+    pub async fn get_at_versioned(
+        &self,
+        key: &[u8],
+        snapshot_version: u64,
+    ) -> DbResult<(u64, Option<Bytes>)> {
+        let cur_v = self.current_version(key);
+        let found = self.resolve_entry(key, snapshot_version, cur_v).await?;
+        Ok(found.map_or((0, None), |(version, val)| {
+            (version, (!val.is_empty()).then_some(val))
+        }))
     }
 
     /// cancel-safe: yes — read-only (same as [`Self::get_at`], applied to

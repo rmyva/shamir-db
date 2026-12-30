@@ -508,11 +508,11 @@ impl TableManager {
             // completes strictly before this span begins, regardless of how
             // long the span itself then holds the lock for.
             let (_barrier, _uwl_guard) = self
-                .begin_write_barrier_admitted(
+                .begin_build_barrier_admitted(
                     shamir_index::base_index::write_barrier_flags::UNIQUE_INDEX_CREATE,
                     permit,
                 )
-                .await;
+                .await?;
             self.write_domain.sync_wal().await?;
 
             self.index_manager
@@ -649,12 +649,14 @@ impl TableManager {
         // fix, nothing serialized this rename against a concurrent CREATE/
         // DROP/RENAME on the same table's sorted family.
         if is_sorted {
+            // The drain would write the entries of a commit that broke off
+            // under the old name.
             let (_barrier, _uwl_guard) = self
-                .begin_write_barrier_admitted(
+                .begin_build_barrier_admitted(
                     shamir_index::base_index::write_barrier_flags::SORTED_INDEX_CREATE,
                     permit,
                 )
-                .await;
+                .await?;
             self.write_domain.sync_wal().await?;
             // #1067: thread op_id + the resolved string names down so the
             // terminal DdlOpStatus write (inside rename_index_sorted, before

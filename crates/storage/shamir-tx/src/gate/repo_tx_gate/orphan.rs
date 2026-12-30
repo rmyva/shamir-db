@@ -1,7 +1,10 @@
 //! Post-WAL orphan bookkeeping, unresolved-transfer handover, and write fencing.
 use super::RepoTxGate;
 use super::Unresolved;
-use shamir_wal::WalEntryV2;
+use super::VisibleOutcome;
+use bytes::Bytes;
+use shamir_types::types::record_id::RecordId;
+use shamir_wal::{WalEntryV2, WalOpV2, WalTicketState};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -79,6 +82,94 @@ impl RepoTxGate {
 
     pub fn writes_fenced(&self) -> bool {
         self.writes_fenced.load(Ordering::Acquire)
+    }
+
+    /// The highest version of a commit that broke off after its WAL frame and
+    /// is not applied yet: an orphan, or a frame whose fate is open. Such a
+    /// commit holds no lock and no writer-drain guard any more, and the drain
+    /// applies its rows beside every write barrier.
+    ///
+    /// A commit registers itself here before it gives its guards back, so with
+    /// the writers of a table held out none of its commits is missing.
+    pub fn unreplayed_commit(&self) -> Option<u64> {
+        // First: a version settled after this read is reported once too often.
+        let settled = self.visible_floor();
+        let mut last = 0;
+        // Before the orphans: a frame found written moves there, never back.
+        self.wal_unresolved.iter_sync(|version, _| {
+            last = last.max(*version);
+            true
+        });
+        self.orphaned_post_wal.iter_sync(|version, _| {
+            last = last.max(*version);
+            true
+        });
+        (last > settled).then_some(last)
+    }
+
+    /// Wait until the drain has applied, or found unwritten, every commit that
+    /// [`unreplayed_commit`](Self::unreplayed_commit) names. The drain can need
+    /// the repository admission and the write barrier of a table: hold neither.
+    ///
+    /// cancel-safe: yes, as `await_visible`.
+    pub async fn await_replayed_commits(&self) -> VisibleOutcome {
+        while let Some(version) = self.unreplayed_commit() {
+            if self.await_visible(version).await == VisibleOutcome::ReopenRequired {
+                return VisibleOutcome::ReopenRequired;
+            }
+        }
+        VisibleOutcome::Visible
+    }
+
+    /// The rows of one table that the commits of
+    /// [`unreplayed_commit`](Self::unreplayed_commit) write: version, row, new
+    /// value (`None`: removed). Rows that are applied by now can be among them.
+    /// `None` when it is not known what will be applied.
+    pub fn unreplayed_rows(&self, table_token: u64) -> Option<Vec<(u64, RecordId, Option<Bytes>)>> {
+        let mut entries = Vec::new();
+        let mut known = true;
+        // The order of `unreplayed_commit`.
+        self.wal_unresolved.iter_sync(|version, (ticket, entry)| {
+            match ticket.state() {
+                WalTicketState::Written | WalTicketState::Acked => {
+                    entries.push((*version, Arc::clone(entry)));
+                }
+                WalTicketState::Failed => {}
+                _ => known = false,
+            }
+            known
+        });
+        for version in self.orphaned_post_wal_versions() {
+            match self.orphan_entry(version) {
+                Some(entry) => entries.push((version, entry)),
+                // Applied and forgotten between the two reads.
+                None if !self.is_orphaned_post_wal(version) => {}
+                None => known = false,
+            }
+        }
+        if !known {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for (version, entry) in &entries {
+            for op in &entry.ops {
+                match op {
+                    WalOpV2::Put {
+                        table_id_interned,
+                        rid,
+                        body,
+                    } if *table_id_interned == table_token => {
+                        rows.push((*version, *rid, Some(body.clone())));
+                    }
+                    WalOpV2::Delete {
+                        table_id_interned,
+                        rid,
+                    } if *table_id_interned == table_token => rows.push((*version, *rid, None)),
+                    _ => {}
+                }
+            }
+        }
+        Some(rows)
     }
 
     /// Highest version ever registered as a post-WAL orphan (zero if none).

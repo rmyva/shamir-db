@@ -112,8 +112,12 @@ pub(in crate::tx) async fn materialize(
     uwl_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     drain_guards: Vec<crate::table::writer_drain_barrier::WriterDrainGuard>,
 ) -> (PostPublishState, Option<Arc<shamir_tx::ChangelogEvent>>) {
+    // A local goes before the parameters: a commit that breaks off here is an
+    // orphan before its lock and drain guards are given back, and work that
+    // holds the writers out finds it (`RepoTxGate::unreplayed_commit`).
+    let own_version = version_guard;
     let tx_id = tx.tx_id.0;
-    let commit_version = version_guard.version();
+    let commit_version = own_version.version();
     let mut ok = true;
 
     // The existing hook follows 5a; opt in to park before any data is visible.
@@ -287,7 +291,7 @@ pub(in crate::tx) async fn materialize(
     // WAL acceptance is not completion: only fully visible projections let W
     // pass this version. Vector delta failure remains recovery bookkeeping.
     fire_pre_visibility_publish_hook(repo).await;
-    let changefeed_event = settle_visible(repo, version_guard, prepared_journal, visible);
+    let changefeed_event = settle_visible(repo, own_version, prepared_journal, visible);
 
     // Phase 6 settles inline success; on deferral the orphan remains pending.
     // A crash still leaves the inflight WAL entry for recovery.

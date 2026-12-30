@@ -263,8 +263,8 @@ pub(in crate::tx) async fn pre_commit_prelock(
         }
     }
 
-    // Phase 2.52: the rows of the other tables. Held with the table
-    // locks until Phase 5c has written the index entries.
+    // Phase 2.52: the rows of the tables that not all writers lock whole. Held
+    // with the table locks until Phase 5c has written the index entries.
     let row_guards = lock_staged_rows(
         tx,
         repo,

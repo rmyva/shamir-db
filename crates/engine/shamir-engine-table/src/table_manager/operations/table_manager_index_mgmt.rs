@@ -45,7 +45,7 @@ impl TableManager {
             self.reject_create_while_drop_in_flight(&op.create_index)
                 .await?;
         }
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build().await?;
         self.create_index_v2_admitted(op, &permit).await
     }
 
@@ -206,7 +206,7 @@ impl TableManager {
     /// `false` a moment before the flag went up — same pattern as
     /// `create_index_v2`.
     pub async fn create_index(&self, name: &str, paths: &[&str]) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build().await?;
         self.create_index_admitted(name, paths, &permit).await
     }
 
@@ -227,7 +227,7 @@ impl TableManager {
     /// # Errors
     /// Returns `DbError::UniqueIndexCreationFailed` if duplicate values exist.
     pub async fn create_unique_index(&self, name: &str, paths: &[&str]) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build().await?;
         self.create_unique_index_admitted(name, paths, &permit)
             .await
     }
@@ -986,7 +986,7 @@ impl TableManager {
         new_name: &str,
         op_id: Option<shamir_types::types::record_id::RecordId>,
     ) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build().await?;
         self.rename_index_admitted(old_name, new_name, op_id, &permit)
             .await
     }

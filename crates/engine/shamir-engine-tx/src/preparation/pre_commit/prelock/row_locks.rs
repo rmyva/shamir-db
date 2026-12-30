@@ -8,16 +8,22 @@ use tokio::sync::OwnedMutexGuard;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
 
-/// Lock every staged row of an indexed table, so that no other commit of the
-/// row runs between reading its current value and writing its index entries.
+/// Lock every staged row of an indexed table, so that no other write of the
+/// row, a commit or a direct one, runs between reading its current value and
+/// writing its index entries.
 ///
 /// The rows of a table without indexes are locked too, unless all of them are
 /// new: another commit may have to find out whether a row has changed (see
 /// [`refuse_changed_rows`]).
 ///
-/// `locked_tables` (sorted) are held whole by this commit already. Tables and
-/// rows are taken in one order by every commit, after all table locks, and a
-/// commit that holds row locks waits for no table lock: no cycle is possible.
+/// Of the `locked_tables` (sorted), which this commit holds whole, only those
+/// with a unique index need no row locks: all their writers take the table
+/// lock. The others were taken because of a running DDL, and a writer that
+/// began before it or after it holds its row and not the table.
+///
+/// Tables and rows are taken in one order by every commit, after all table
+/// locks, and a commit that holds row locks waits for no table lock; neither
+/// does a direct write, which holds one row: no cycle is possible.
 pub(super) async fn lock_staged_rows(
     tx: &TxContext,
     repo: &RepoCore,
@@ -27,9 +33,7 @@ pub(super) async fn lock_staged_rows(
     let mut tables: Vec<u64> = tx
         .write_set
         .iter()
-        .filter(|(token, staging)| {
-            !staging.is_empty() && locked_tables.binary_search(token).is_err()
-        })
+        .filter(|(_, staging)| !staging.is_empty())
         .map(|(token, _)| *token)
         .collect();
     tables.sort_unstable();
@@ -39,6 +43,12 @@ pub(super) async fn lock_staged_rows(
         let Some(table) = repo.table_by_token_if_live(token).await else {
             continue;
         };
+        // Neither changes while this commit holds the table.
+        if locked_tables.binary_search(&token).is_ok()
+            && table.index_manager_ref().has_unique_indexes()
+        {
+            continue;
+        }
         // A single operation that read no row has only new ones.
         if !table.has_any_index() && tx.implicit && !tx.rows_are_guarded() {
             continue;

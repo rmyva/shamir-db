@@ -277,12 +277,18 @@ the latest state outside a snapshot can see the row earlier when a transaction c
 meanwhile, as it can the rows of another transaction; so can every read of a table
 without MVCC, which has no versions.
 
+- A set or a delete holds its row against every other write of it, a direct one or the
+  commit of a transaction, from the moment it reads the old value until its version is
+  published. Two writes of one row therefore come one after the other, each with the count
+  and the index entries that follow from the one before. An insert gets a new id, so it has
+  nothing to wait for.
 - While a delete runs, or a set that changes an indexed field, a read through an index
   may already miss the row that a read by its id still returns: the old index entry goes
   before the version is published.
 - An index entry that fails does not hold the row back: the call returns the error,
   the row is visible, its index entries may be incomplete until `repair()`, and the
   repository goes on.
+- A write whose append fails is not there: the row keeps its value and its version.
 - A caller cancelled before the row is written leaves nothing behind. After that the
   write runs to its end without the caller and becomes visible, so observe before
   writing again. Bound only post-known-outcome observation, never the entire write.
@@ -301,6 +307,10 @@ without MVCC, which has no versions.
   only since the last drain pass (up to 10 seconds when no transaction commits): after a
   stop they are hidden until as many versions have been issued again. As long as such
   writes are hidden, `count` reads the whole table once after each new version.
+- A row that such writes have replaced twice is hidden as a whole, also when a transaction
+  wrote it long before: unless the table keeps a history, only one version beside the
+  newest is left, and both are hidden. A row written again after the stop can fall back to
+  its hidden version once the number of that version has been issued.
 
 A receipt promises neither transactional atomicity, fsync/crash durability, `async`
 index visibility, nor bounded end-to-end latency. Direct writes add no independent
@@ -313,7 +323,10 @@ per-alias receipts plus the typed `changes_since` read since VIS-5b.
 
 `materialized` describes the projection outcome, **not a visibility field**.
 `false` (`Deferred`) can mean a projection was deferred to idempotent online
-orphan replay or cold recovery on repository open. A visibility acknowledgement
+orphan replay or cold recovery on repository open. `CREATE INDEX`, `repair()` and the
+renaming of a unique or a sorted index wait until the replay has applied such commits; when
+one breaks off right before they hold the writers out, they are refused, change nothing and
+can be repeated. `count` answers meanwhile and keeps no number. A visibility acknowledgement
 that expires or observes reopen leaves materialization untouched. It is **not
 an abort**, nor a
 next-open-only or bounded visibility guarantee. Do not replay the transaction

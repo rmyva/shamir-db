@@ -442,10 +442,15 @@ impl TableManager {
     /// It is kept only until the next version while the log holds what a
     /// stopped process left above the versions issued so far: such a write
     /// becomes visible when its number is issued again, and the counter does
-    /// not learn of it.
+    /// not learn of it. It is not kept at all beside a commit that broke off:
+    /// the drain applies its rows during the scan or after it.
     pub(crate) async fn recount(&self, permit: &RepoWritePermit) -> DbResult<u64> {
+        let unreplayed = self.has_unreplayed_commit();
         let version = self.allocated_version();
         let rows = self.live_rows(version, u64::MAX).await?;
+        if unreplayed {
+            return Ok(rows);
+        }
         if self.holds_version_above(version).await? {
             self.counter.invalidate().await?;
             self.counter.remember(version, rows);
@@ -500,6 +505,9 @@ impl TableManager {
 
     /// Neither a row nor a stopped write that may still become one.
     async fn holds_no_row(&self) -> DbResult<bool> {
+        if self.has_unreplayed_commit() {
+            return Ok(false);
+        }
         let version = self.allocated_version();
         Ok(self.live_rows(version, 1).await? == 0 && !self.holds_version_above(version).await?)
     }
@@ -599,9 +607,7 @@ impl TableManager {
     /// holds back.
     ///
     /// For a caller that holds the row or the table it is the value the next
-    /// write replaces and the index entries stand for. A direct set or delete
-    /// holds neither: two of them that overlap on a row can read the same value,
-    /// and the entries of the first stay.
+    /// write replaces and the index entries stand for.
     #[doc(hidden)]
     pub async fn get_applied_bytes(&self, id: RecordId) -> DbResult<Option<Bytes>> {
         self.ensure_repo_readable()?;

@@ -181,9 +181,17 @@ fn a_direct_write_stopped_below_a_commit_shows_after_the_open() {
         let (first, later) = before.block_on(async {
             let (repo, first) = run_until_the_stop(&path, kind).await;
             let table = repo.get_table("t").await.unwrap();
-            let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
             let value = row(&table, 30).await;
-            let later = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
+            // Two rows can share a row lock, and the stopped write keeps its own.
+            let (tx, _pin, later) = loop {
+                let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+                let later = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
+                let rows = [first.to_bytes(), later.to_bytes()];
+                let locks = table.row_commit_locks();
+                if locks.of_rows(rows.iter().map(|row| row.as_ref())).len() == 2 {
+                    break (tx, pin, later);
+                }
+            };
             repo.commit_tx_with_options(tx, VisibilityWait::Bounded { timeout_ms: 0 })
                 .await
                 .unwrap();

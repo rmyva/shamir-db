@@ -4,6 +4,11 @@
 //! footprint, counter and index postings, version published. Everything from
 //! the first durable await on belongs to an [`OwnedWrite`], so a caller that
 //! goes away does not stop it.
+//!
+//! A set or delete holds the lock of its row, which the commits take too, from
+//! the read of the old value to the end of the write: the old value is the one
+//! it replaces, the counter and the entries follow from it. An insert has a new
+//! id and takes none.
 
 use std::sync::Arc;
 
@@ -73,6 +78,14 @@ impl TableManager {
             });
         }
         Ok((None, Some(barrier)))
+    }
+
+    /// Keep every other write of the row out. `RowCommitLocks` names the order
+    /// of the locks; the guards above come first.
+    async fn lock_row(&self, id: &RecordId) -> OwnedMutexGuard<()> {
+        Arc::clone(self.row_commit_locks.of_row(id.as_bytes()))
+            .lock_owned()
+            .await
     }
 
     /// This manager behind one reference count, for a write that may outlive its
@@ -253,6 +266,7 @@ impl TableManager {
     pub(crate) async fn delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
         let guards = self.direct_write_guards().await?;
         fire_post_barrier_pre_write_test_hook().await;
+        let row_guard = self.lock_row(&id).await;
         let Some(old) = self.get_applied(id).await? else {
             return Ok((false, 0));
         };
@@ -276,6 +290,7 @@ impl TableManager {
                 Ok((true, version))
             }
             .await;
+            drop(row_guard);
             drop(guards);
             written
         })
@@ -291,6 +306,7 @@ impl TableManager {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
         let guards = self.direct_write_guards().await?;
         fire_post_barrier_pre_write_test_hook().await;
+        let row_guard = self.lock_row(&id).await;
         let old = self.get_applied(id).await?;
         self.validate_vector_write(old.as_ref(), std::slice::from_ref(&value))
             .await?;
@@ -327,6 +343,7 @@ impl TableManager {
                 Ok((created, version))
             }
             .await;
+            drop(row_guard);
             drop(guards);
             written
         })
