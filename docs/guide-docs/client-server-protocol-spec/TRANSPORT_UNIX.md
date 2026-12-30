@@ -112,7 +112,7 @@ client_proof (frame 3)
   ▼
 auth_ok (frame 4): verify server_signature, key continuity, and final identity_sig
   ▼
-[active session — {sid, req} ↔ {rid, res}]
+[active session — signed requests ↔ replies, pushes]
   ▼
 close / idle timeout
 ```
@@ -122,21 +122,8 @@ connection, as on TCP.
 
 ## 7. Session Frame Format
 
-Идентично TRANSPORT_TCP.md §6 — без изменений (транспорт-независимый
-слой):
-```
-{
-  "sid": bytes(32),
-  "req": { ... }
-}
-```
-Response:
-```
-{
-  "rid": Optional<u32>,
-  "res": { ... } | "error": "..."
-}
-```
+Идентично TRANSPORT_TCP.md §6 (транспорт-независимый слой): подписанный запрос
+по SESSION_RESUMPTION.md §4 и кадры сервера `[1, …]`, `[2, …]`, `[3, …]`.
 
 
 ## 8. Endpoint addressing

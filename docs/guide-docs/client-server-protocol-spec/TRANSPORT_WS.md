@@ -70,7 +70,8 @@ WS close 1000
 
 ## 5. Session Frame Format
 
-Идентично TRANSPORT_TCP §6 — `{sid, req}` ↔ `{rid, res}` в msgpack-binary WS message.
+Идентично TRANSPORT_TCP §6: подписанный запрос (SESSION_RESUMPTION §4) и кадры сервера, каждый в
+одном binary WS message.
 
 ## 6. Close Codes
 

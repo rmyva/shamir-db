@@ -101,7 +101,7 @@ bytes; the server sends no typed error.
 
 `rotation_in_progress` — **присутствует** в auth_ok только когда `server_ed25519_priv_previous` ещё активен (в течение 7-day overlap после `rotateServerIdentity`). См. §6.5 для процедуры обработки клиентом.
 
-The positional MessagePack `auth_ok` keeps its original 8 fields when neither hint is present. If either hint is present, it has 10 fields: slot 8 is `rotation_in_progress` (payload or `nil`) and slot 9 is `kdf_upgrade_required` (`true` or `nil`). Rust client decoder compatibility is not part of this wire contract; current clients handle hint-bearing replies.
+The server always writes the positional MessagePack `auth_ok` with 11 fields: slots 0 to 6 are `server_signature` to `resumption_expires_at_ns` in the order above, slot 7 the query version of the server, slot 8 `rotation_in_progress` (payload or `nil`), slot 9 `kdf_upgrade_required` (`true` or `nil`) and slot 10 the field dictionaries, which are always empty here: they come with the activation grant (SESSION_RESUMPTION.md).
 
 ### 2.5. `error` (Server → Client)
 

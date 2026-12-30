@@ -20,8 +20,7 @@
 //!   `process_*` series (CPU seconds, RSS, threads, fd count, disk I/O)
 //!   driven by `metrics-process`, plus application-level counters and
 //!   gauges registered by other modules. A background poller refreshes
-//!   the process metrics every 5 s; HTTP requests just render the
-//!   recorder's current snapshot (~ns work).
+//!   the process metrics every 5 s; both readers sample live sources on demand.
 //!
 //! * **`/info`** — named MessagePack server-info snapshot for operator tooling.
 //!   The HTTP body uses `application/msgpack`, not human-readable text.
@@ -37,7 +36,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -49,7 +48,7 @@ use axum::{
     routing::get,
     Router,
 };
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::PrometheusHandle;
 use metrics_process::Collector;
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -121,6 +120,8 @@ type PollerParkSlot = (
 /// `/readyz` reads it.
 #[derive(Debug)]
 pub struct ObservabilityState {
+    /// Sources of the running collection, which its poller owns.
+    metrics: ArcSwapOption<Weak<AppState>>,
     pub ready: AtomicBool,
     pub started_at: std::time::Instant,
     pub bound_addrs: ArcSwap<Vec<SocketAddr>>,
@@ -152,6 +153,7 @@ pub struct ObservabilityState {
 impl ObservabilityState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            metrics: ArcSwapOption::empty(),
             ready: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             bound_addrs: ArcSwap::from_pointee(Vec::new()),
@@ -283,6 +285,8 @@ impl ObservabilityState {
 /// Errors raised by [`spawn`].
 #[derive(Debug, thiserror::Error)]
 pub enum ObservabilityError {
+    #[error("metrics already running for this server")]
+    MetricsRunning,
     /// Couldn't bind the HTTP listener.
     #[error("observability bind: {0}")]
     Bind(std::io::Error),
@@ -304,10 +308,7 @@ pub enum ObservabilityError {
     NonLoopbackBindRejected(SocketAddr),
 }
 
-/// Handle of the recorder this module installed for the process, if any.
-/// First-touch only; every later `install_recorder = true` spawn reuses it
-/// (the global recorder behind it is process-wide anyway).
-static INSTALLED_PROM_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+pub use probe_runtime::{spawn_metrics_only, MetricsHandle};
 
 /// Spawn the observability HTTP server.
 ///
@@ -445,41 +446,19 @@ async fn spawn_over(
         return Err(ObservabilityError::NonLoopbackBindRejected(addr));
     }
 
-    // 1. Set up the Prometheus recorder (if we're allowed to install one).
-    //    `install_recorder()` builds a recorder and `set_global_recorder`s
-    //    it in one shot; succeeds at most once per process, so a later
-    //    `install_recorder = true` spawn REUSES the handle recorded in
-    //    `INSTALLED_PROM_HANDLE` instead of failing and degrading to
-    //    `prom = None` (a permanent 503 on `/metrics`) — e.g. a launcher
-    //    retry after a lost port race. Tests spawning multiple servers in
-    //    one process pass `install_recorder = false` for the second+ one.
     let prom_handle = if install_recorder {
-        if let Some(existing) = INSTALLED_PROM_HANDLE.get() {
-            Some(existing.clone())
-        } else {
-            let builder = PrometheusBuilder::new();
-            match builder.install_recorder() {
-                Ok(h) => {
-                    let _ = INSTALLED_PROM_HANDLE.set(h.clone());
-                    Some(h)
-                }
-                Err(e) => return Err(ObservabilityError::RecorderInstall(e.to_string())),
-            }
-        }
+        Some(
+            crate::ops::install_metrics_recorder()
+                .map_err(|e| ObservabilityError::RecorderInstall(e.to_string()))?,
+        )
     } else {
-        None
+        crate::ops::installed_metrics_handle()
     };
 
     spawn_serving(socket, state, prom_handle, byte_budget, shamir_db).await
 }
 
-async fn spawn_serving(
-    socket: ProbeSocket<'_>,
-    state: Arc<ObservabilityState>,
-    prom_handle: Option<PrometheusHandle>,
-    byte_budget: Option<ByteBudget>,
-    shamir_db: Option<Arc<shamir_db::ShamirDb>>,
-) -> Result<ObservabilityHandle, ObservabilityError> {
+fn register_metrics() -> Collector {
     // 2. Process metrics collector — describes + collects standard
     // `process_*` series.
     let collector = Collector::default();
@@ -537,12 +516,17 @@ async fn spawn_serving(
     // (~30-50 µs of work). The first collect() is invoked synchronously
     // so /metrics returns useful data immediately.
     collector.collect();
+    collector
+}
 
-    // 4. Bind the socket BEFORE any task is spawned: a bind failure must not
-    //    leave a live poller behind. The launch rollback can only cancel what
-    //    it was handed, and a task spawned before the fallible bind is not
-    //    among the handle's fields yet (finding: a rolled-back observability
-    //    binding used to leave its 5 s poller running on a surviving runtime).
+async fn spawn_serving(
+    socket: ProbeSocket<'_>,
+    state: Arc<ObservabilityState>,
+    prom_handle: Option<PrometheusHandle>,
+    byte_budget: Option<ByteBudget>,
+    shamir_db: Option<Arc<shamir_db::ShamirDb>>,
+) -> Result<ObservabilityHandle, ObservabilityError> {
+    // Bind before spawning so a failed bind cannot leak the poller.
     let listener = match socket {
         ProbeSocket::Bind(addr) => TcpListener::bind(addr).await,
         // The caller keeps its handle: a retry needs it again.
@@ -552,6 +536,16 @@ async fn spawn_serving(
     let bound_addr = listener.local_addr().map_err(ObservabilityError::Bind)?;
     tracing::info!(bound_addr = %bound_addr, "observability HTTP server bound");
 
+    let (app_state, owner) = start_metrics(state.clone(), prom_handle, byte_budget, shamir_db)?;
+    serve_http(listener, bound_addr, state, app_state, owner)
+}
+
+fn start_metrics(
+    state: Arc<ObservabilityState>,
+    prom: Option<PrometheusHandle>,
+    byte_budget: Option<ByteBudget>,
+    db: Option<Arc<shamir_db::ShamirDb>>,
+) -> Result<(AppState, MetricsHandle), ObservabilityError> {
     // F-68b (#922): `CancellationToken`, not `Notify::notify_waiters()` — see
     // `ObservabilityHandle::shutdown`'s doc comment (`lifecycle/handle.rs`) for the
     // lossy-`Notify` missed-wakeup bug this replaced (confirmed root cause of
@@ -559,9 +553,19 @@ async fn spawn_serving(
     // `server/server_handle.rs`'s `shutdown_token` doc comment.
     let shutdown = CancellationToken::new();
     let shutdown_for_poller = shutdown.clone();
-    let shamir_db_clone = shamir_db.clone();
-    #[cfg(test)]
-    let poller_park_state = state.clone();
+    let app = AppState {
+        state: state.clone(),
+        prom,
+        byte_budget,
+        db,
+        shutdown: shutdown.clone(),
+    };
+    // The poller keeps the sources alive; the state only points back weakly.
+    let sources = Arc::new(app.clone());
+    if !state.claim_metrics(&sources) {
+        return Err(ObservabilityError::MetricsRunning);
+    }
+    let collector = register_metrics();
     let poller_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         // Burn the immediate first tick — we already collected once.
@@ -581,7 +585,7 @@ async fn spawn_serving(
                     let collect_tick = async {
                         #[cfg(test)]
                         let (park_release, tick_finished) =
-                            match poller_park_state.take_poller_park() {
+                            match sources.state.take_poller_park() {
                                 Some((release, finished)) => (Some(release), Some(finished)),
                                 None => (None, None),
                             };
@@ -590,9 +594,13 @@ async fn spawn_serving(
                             let _ = release.await;
                         }
                         collector.collect();
+                        // Without a scrape nothing else drains the histograms.
+                        if let Some(prom) = &sources.prom {
+                            prom.run_upkeep();
+                        }
                         // #984: degraded-index count — O(indexes) in-memory walk,
                         // zero store reads.
-                        if let Some(ref db) = shamir_db_clone {
+                        if let Some(db) = &sources.db {
                             let degraded = db.degraded_index_count().await;
                             metrics::gauge!("shamir_degraded_indexes_total")
                                 .set(degraded as f64);
@@ -612,14 +620,23 @@ async fn spawn_serving(
         }
     });
 
-    // 5. Build the router.
-    let app_state = AppState {
-        state: state.clone(),
-        prom: prom_handle,
-        db: shamir_db,
-        byte_budget,
-        shutdown: shutdown.clone(),
-    };
+    Ok((
+        app,
+        MetricsHandle {
+            shutdown: CancelOnDrop(shutdown),
+            task: poller_task,
+        },
+    ))
+}
+
+fn serve_http(
+    listener: TcpListener,
+    bound_addr: SocketAddr,
+    state: Arc<ObservabilityState>,
+    app_state: AppState,
+    owner: MetricsHandle,
+) -> Result<ObservabilityHandle, ObservabilityError> {
+    let shutdown = app_state.shutdown.clone();
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -634,9 +651,9 @@ async fn spawn_serving(
     Ok(ObservabilityHandle {
         bound_addr,
         state,
-        shutdown_on_drop: CancelOnDrop(shutdown),
+        shutdown_on_drop: owner.shutdown,
         listener_task: Some(listener_task),
-        poller_task: Some(poller_task),
+        poller_task: Some(owner.task),
     })
 }
 
@@ -688,75 +705,80 @@ async fn readyz(State(s): State<AppState>) -> Response {
 
 async fn metrics_handler(State(s): State<AppState>) -> Response {
     match &s.prom {
-        Some(h) => {
-            // The database sample below is the only part of a scrape that can
-            // take real time, and `axum::serve`'s graceful shutdown WAITS for
-            // this handler: a cancelled server must not stay reachable (and
-            // must not keep an `Arc<ShamirDb>` alive) for the length of the
-            // await. Race the whole sample against the server's own token, so
-            // the answer is a prompt 503 — same body and status as the
-            // not-ready path — instead of a held database.
-            let sample_db = async {
-                #[cfg(test)]
-                if let Some(release) = s.state.take_metrics_park() {
-                    let _ = release.await;
-                }
-                if let Some(db) = &s.db {
-                    sample_gate_metrics(db);
-                    return sample_index_interner_metrics(db).await;
-                }
-                Vec::new()
-            };
-            let index_snapshots = tokio::select! {
-                biased;
-                () = s.shutdown.cancelled() => {
-                    return (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response();
-                }
-                sampled = sample_db => sampled,
-            };
-            record_functions_metrics();
-            record_replication_metrics();
-            export::activity::process::record_process_counters();
-            export::record_process_budget_metrics();
-            // ONE snapshot per scrape for the whole backup family: the
-            // counters/active/bytes go through the shared recorder, while the
-            // four LAST-VALUE gauges are rendered from this same snapshot
-            // straight into the body below (`render_backup_scrape_gauges`).
-            // They are never stored in the shared recorder, so an older
-            // overlapping scrape cannot republish an older value.
-            let backup_snapshot = backup_scrape_snapshot();
-            if let Some(snapshot) = backup_snapshot.as_ref() {
-                record_backup_metrics(snapshot);
-            }
-            // R4b-1: the four `shamir_active_*` gauges are rendered from
-            // THIS server's per-state source and appended after the
-            // process-global recorder's text. They never go through the
-            // shared recorder, so a concurrent scrape of another server
-            // in the same process cannot return those counts here.
-            let activity_series = render_activity_series(&s.state.activity_snapshot());
-            let mut rendered = with_index_entries(h.render(), &index_snapshots);
-            rendered.push_str(&activity_series);
-            render_load_series(
-                &mut rendered,
-                s.state.load_snapshot(),
-                s.byte_budget.as_ref(),
-            );
-            if let Some(snapshot) = backup_snapshot.as_ref() {
-                // A leading newline if the previous body did not end with one,
-                // so the first appended `# TYPE` line starts on its own line.
-                if !rendered.ends_with('\n') {
-                    rendered.push('\n');
-                }
-                rendered.push_str(&render_backup_scrape_gauges(snapshot));
-            }
-            (StatusCode::OK, rendered).into_response()
-        }
+        Some(h) => match render_metrics(&s, h).await {
+            Some(text) => (StatusCode::OK, text).into_response(),
+            None => (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response(),
+        },
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "metrics recorder not installed\n",
         )
             .into_response(),
     }
+}
+
+async fn render_metrics(s: &AppState, h: &PrometheusHandle) -> Option<String> {
+    // The database sample below is the only part of a scrape that can
+    // take real time, and `axum::serve`'s graceful shutdown WAITS for
+    // this handler: a cancelled server must not stay reachable (and
+    // must not keep an `Arc<ShamirDb>` alive) for the length of the
+    // await. Race the whole sample against the server's own token, so
+    // the answer is a prompt 503 — same body and status as the
+    // not-ready path — instead of a held database.
+    let sample_db = async {
+        #[cfg(test)]
+        if let Some(release) = s.state.take_metrics_park() {
+            let _ = release.await;
+        }
+        if let Some(db) = &s.db {
+            sample_gate_metrics(db);
+            return sample_index_interner_metrics(db).await;
+        }
+        Vec::new()
+    };
+    let index_snapshots = tokio::select! {
+        biased;
+        () = s.shutdown.cancelled() => {
+            return None;
+        }
+        sampled = sample_db => sampled,
+    };
+    record_functions_metrics();
+    record_replication_metrics();
+    export::activity::process::record_process_counters();
+    export::record_process_budget_metrics();
+    // ONE snapshot per scrape for the whole backup family: the
+    // counters/active/bytes go through the shared recorder, while the
+    // four LAST-VALUE gauges are rendered from this same snapshot
+    // straight into the body below (`render_backup_scrape_gauges`).
+    // They are never stored in the shared recorder, so an older
+    // overlapping scrape cannot republish an older value.
+    let backup_snapshot = backup_scrape_snapshot();
+    if let Some(snapshot) = backup_snapshot.as_ref() {
+        record_backup_metrics(snapshot);
+    }
+    // R4b-1: the four `shamir_active_*` gauges are rendered from
+    // THIS server's per-state source and appended after the
+    // process-global recorder's text. They never go through the
+    // shared recorder, so a concurrent scrape of another server
+    // in the same process cannot return those counts here.
+    let activity_series = render_activity_series(&s.state.activity_snapshot());
+    let mut rendered = with_index_entries(h.render(), &index_snapshots);
+    rendered.push_str(&activity_series);
+    render_load_series(
+        &mut rendered,
+        s.state.load_snapshot(),
+        s.byte_budget.as_ref(),
+    );
+    if let Some(snapshot) = backup_snapshot.as_ref() {
+        // A leading newline if the previous body did not end with one,
+        // so the first appended `# TYPE` line starts on its own line.
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str(&render_backup_scrape_gauges(snapshot));
+    }
+    Some(rendered)
 }
 
 #[derive(Serialize)]
