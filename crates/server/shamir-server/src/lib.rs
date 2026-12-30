@@ -27,9 +27,9 @@ pub(crate) use shamir_sync as sync;
 pub(crate) use boot::maintenance_lock;
 pub(crate) use boot::transactions_config;
 pub use boot::{
-    access_tree, backup_online, bootstrap, config, logical_dump, logical_import, observability,
-    offline_access, quarantine_release, restore, runtime, scheduler, server_key, service,
-    superuser_recovery, version,
+    access_tree, backup_online, bootstrap, config, jack_public_key, logical_dump, logical_import,
+    observability, offline_access, quarantine_release, restore, runtime, scheduler, server_key,
+    service, superuser_recovery, version,
 };
 pub use connection::conn_limiter;
 pub use durability::{backup, tx_registry};

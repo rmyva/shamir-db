@@ -722,15 +722,36 @@ pub fn verify_retention_candidate_cancellable(
     Ok(())
 }
 
+pub(super) fn manifest_digest(raw: &[u8]) -> String {
+    hex::encode(Sha256::digest(raw))
+}
+
 /// Crate-private unleased verify of the EXACT snapshot the online writer just published (the
 /// protocol's self-verification of the child it wrote). The writer cannot lease the child it is
 /// still writing; this entry takes that one path, so the self-check never waits behind
 /// retention's exclusive lease and can never unlease an older sibling — any other verify stays
 /// on the leased [`verify_manifest`]. Not exported past the backup module: only
-/// `run_online_backup` may call it. Unit return — the protocol only needs the refusal, never
-/// the report.
-pub(super) fn verify_writer_snapshot(snapshot_dir: &Path) -> Result<(), BackupError> {
-    verify_manifest_impl(&fs::canonicalize(snapshot_dir)?).map(drop)
+/// `run_online_backup` may call it. Returns the digest of the exact manifest bytes it verified.
+pub(super) fn verify_writer_snapshot(snapshot_dir: &Path) -> Result<String, WriterSnapshotError> {
+    let canonical = fs::canonicalize(snapshot_dir).map_err(WriterSnapshotError::Read)?;
+    let manifest_path = canonical.join(MANIFEST_FILE_NAME);
+    let mut file = open_strict(&manifest_path).map_err(WriterSnapshotError::Read)?;
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(WriterSnapshotError::Read)?;
+    // Decode separately: the shared raw verifier folds decode failures into verify-failed.
+    online_manifest::decode(&raw).map_err(WriterSnapshotError::Decode)?;
+    verify_manifest_raw(&canonical, raw.as_bytes()).map_err(WriterSnapshotError::Verify)?;
+    Ok(manifest_digest(raw.as_bytes()))
+}
+
+/// Writer self-verification keeps manifest I/O/decode diagnostics separate from
+/// snapshot-content failures so the online protocol can preserve its reason classes.
+#[derive(Debug)]
+pub(super) enum WriterSnapshotError {
+    Read(io::Error),
+    Decode(online_manifest::ManifestError),
+    Verify(BackupError),
 }
 
 /// Provision the lease marker ([`SNAPSHOT_LEASE_FILE_NAME`]) at the root of

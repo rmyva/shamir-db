@@ -75,6 +75,7 @@ fn make_config(temp: &TempDir, max_conns: usize) -> Config {
             auth_init_rate_per_second: 1000,
             export_root: None,
             rest_listener: None,
+            jack_listener: Default::default(),
         },
         audit: Default::default(),
         observability: shamir_server::config::ObservabilityConfig {

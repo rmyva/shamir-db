@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+
+use shamir_sync::replication_seed::{AclItem, DatabaseItem, LogicalValue, ResourceRef, TableItem};
 use tokio_util::sync::CancellationToken;
 
 use super::super::super::{import, LogicalImportArgs, LogicalImportError};
+use super::super::preflight::validate_acls;
 
 #[test]
 fn logical_import_entry_rejects_portability_rules_before_target_mutation() {
@@ -59,4 +63,49 @@ fn logical_import_entry_accepts_system_and_ordinary_name_rules() {
             "{name:?}: {error}"
         );
     }
+}
+
+#[test]
+fn acl_table_validation_rejects_separator_collision() {
+    let database = DatabaseItem {
+        name: "db".into(),
+        owner: None,
+        group: None,
+        mode: 0o755,
+        settings: Vec::new(),
+    };
+    let table = TableItem {
+        repository: "a/b".into(),
+        name: "c".into(),
+        enable_indexes: false,
+        schema_version: 0,
+        schema: LogicalValue::Null,
+        schema_validator: None,
+        buffer_ttl_ms: None,
+        buffer_settings: None,
+        retention: None,
+        owner: None,
+        group: None,
+        mode: 0o755,
+    };
+    let tables = BTreeMap::from([("a/b/c".to_owned(), table)]);
+    let acl = AclItem {
+        resource: ResourceRef {
+            database: "db".into(),
+            repository: Some("a".into()),
+            table: Some("b/c".into()),
+            object: None,
+        },
+        owner: None,
+        group: None,
+        mode: 0o755,
+        grants: Vec::new(),
+    };
+    let acls = BTreeMap::from([(
+        vec!["db".into(), "a".into(), "b/c".into(), String::new()],
+        acl,
+    )]);
+
+    let error = validate_acls(&database, &BTreeMap::new(), &tables, &[], &acls).unwrap_err();
+    assert!(error.to_string().contains("does not resolve"), "{error}");
 }

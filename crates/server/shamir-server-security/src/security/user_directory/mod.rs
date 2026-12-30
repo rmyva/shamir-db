@@ -34,6 +34,8 @@
 
 mod derive_scram_record;
 mod directory;
+#[path = "directory/key_admin/jack/id.rs"]
+mod jack_key_id;
 mod record;
 mod scram_gate;
 #[cfg(test)]
@@ -43,6 +45,7 @@ pub use derive_scram_record::{
     derive_scram_record, derive_scram_record_gated, derive_scram_record_in,
 };
 pub use directory::{FjallUserDirectory, SessionFence};
+pub use jack_key_id::{jack_key_id, JackKeyLookup};
 #[cfg(test)]
 pub(crate) use record::project_user_ids_to_principal64;
 #[cfg(test)]
