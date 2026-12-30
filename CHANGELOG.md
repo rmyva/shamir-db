@@ -64,9 +64,15 @@ What changed for those who built from source before is in
   of the function (`Content-Length`, `Transfer-Encoding`, `Connection` and the like) are
   set by the client. The default `User-Agent` is `shamir-db`, trailers after a chunked
   body are dropped, and the texts of transport errors changed. A `Host` header that
-  differs from the url is refused, as are more than 1024 request headers. On Windows
-  revoked certificates are no longer detected, and a public root certificate that is
-  not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
+  differs from the url is refused, as are more than 1024 request headers. HTTPS now
+  uses native platform certificate verification and trust: Windows applies its native
+  distrust and dynamic-root behavior and may download public roots on demand; macOS
+  uses the system SSL trust policy; Linux uses native roots with WebPKI verification.
+  Revocation is platform-dependent and not a strict guarantee. Platform verification
+  may consult certificate-provided issuer, CRL or OCSP URLs outside the HTTP egress
+  allowlist, including private addresses. `SSL_CERT_FILE` and `SSL_CERT_DIR` replace
+  the trust source on Linux only, and changing them requires a server restart.
+  `CurlNetGateway` is now `HttpNetGateway`.
 - Administrative shell: a write whose connection was lost after it was sent ends
   with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
   code 2, which a script could take for a connection that never opened.

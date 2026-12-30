@@ -103,6 +103,9 @@ exceptions = [
     # for distributing trusted CA bundles and imposes only attribution. Scoped
     # to this one crate rather than blanket-allowed repo-wide.
     { allow = ["CDLA-Permissive-2.0"], name = "webpki-roots", version = "*" },
+    # The same data as full certificates; a WebAssembly-only dependency of
+    # `rustls-platform-verifier`, in the lock file but in no build of ours.
+    { allow = ["CDLA-Permissive-2.0"], name = "webpki-root-certs", version = "*" },
 ]
 
 [bans]
