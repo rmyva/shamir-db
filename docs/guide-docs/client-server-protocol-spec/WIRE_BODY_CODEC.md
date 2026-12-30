@@ -10,6 +10,21 @@ The numeric dictionary applies to the database protocol roots documented there. 
 
 A variant or field has the number in its `id` (or `numeric_id`) where the dictionary writes one, else its position in the list; `reserved` lists numbers that are retired for good. Unit variants use their numeric variant id; payload variants and struct fields follow the numeric grammar described by the dictionary and its semantics document. Consult the dictionary rather than constructing wire messages from named Rust/SDK identifiers.
 
+## Hand-written wire shapes: member keys, unions and byte markers
+
+`impl: "hand_written"` entries are normative contract data too. Their machine-readable `wire_shape` objects sit beside ordinary fields and variants; adapter-owned bytes that cannot be represented by ordinary fields are stated there instead of inferred from `shape`. Audit sources are Rust codecs, TS `ids/pinned-member-facts.ts` and root adapters, plus pinned Rust/TS vectors.
+
+* `DbRequest` uses bare unsigned ids for unit requests and one-entry unsigned-id maps for payload requests. `CreateCursor` id 17 and `GetRecord` id 22 require member 4 `scopes`, an array of `[repo: str, incarnation: bin16]` pairs. `GetRecord.key` is exactly 16-byte MessagePack BIN, not an integer array.
+* `DbResponse` uses one-entry numeric external maps for payloads and bare unsigned ids for units. `AsOfVisibilityTimeout` id 2 carries `{0: fault, 1: requested, 2: visible_through, 3: blocking_version}`, with member 0 a complete `WireFault`. `Error` id 14 is flat `{14: WireFault}`, without a field wrapper. Id 4 is not reserved within variant 2; it is not a member of that payload.
+* A `BatchOp` uses its hand-written one-entry unsigned-id map dispatch table (retired ids 22–25 remain reserved). `SubscriptionData` tags are 0 Records, 1 Keys, 2 ReactiveSuccess (bare `BatchResponse`), 3 ReactiveError. `SubscriptionResultValue` tags are 9 Subscribe / 10 Unsubscribe, not declaration indices; 0–8 are the record-only hole. `PushKind` is a bare unsigned scalar (Event=0, Gap=1, SlowConsumer=2, Ready=3, Closed=4). `SelectExpr`, `SelectExprValue`, `AggregateField`, and `FilterValue` have distinct marker grammars, recorded in their `wire_shape` entries.
+* `SubscriptionPush` is a numeric member map `{0 kind, 1 sub, 2 seq, 3 data?, 4 gap_at?}`. Optional members are omitted, never nil. `data` must be MessagePack BIN and its contents decode separately as a complete `SubscriptionData` root. Event requires data and forbids `gap_at`; Gap forbids data; control kinds carry neither.
+* `DVal` is a self-describing literal tree: nil, boolean, integer, float, BIN, string, array or map. Document-map keys are BIN of canonical little-endian field ids at widths 1/2/4/8. In write-slot context only, `Executable` is MessagePack EXT type +1 with a numeric `FilterValue` payload; `ReflectiveKey` is EXT type +2 with `(scope, field)`. Literal slots reject both extensions. Row 22 is a BIN carrying a `DVal` map; row 23 is an output-slot map; row 24 is a non-map `DVal`.
+* `WireFault` is an unsigned-key map with required code member 0, forbidden/reserved member 1 and sparse optional members 2–10. Unknown/duplicate keys fail; leaf-fault arrays are nonempty, capped at 32, and leaf entries cannot use member 10.
+
+The root-field and adapter rows retain ordinary `type` / serde facts alongside machine-readable shape details. Marker provenance, opaque BIN boundaries and contextual unions must not be reduced to implied positional shapes.
+
+Do not infer a handwritten codec's grammar from `shape` alone. Read codec sources and pinned numeric vectors when extending entries.
+
 ## What may change without a new query version
 
 * Numbers are only appended. A removed member or variant keeps its number in

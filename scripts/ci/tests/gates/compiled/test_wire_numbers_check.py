@@ -265,9 +265,141 @@ class WireNumbers(unittest.TestCase):
             check.compare(base, head),
         )
 
+    def test_exact_historical_as_of_timeout_descriptor_is_normalized(self):
+        base = {
+            "numbering": 1,
+            "types": {
+                "DbResponse": {
+                    "variants": [check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT]
+                }
+            },
+        }
+        head = {
+            "numbering": 1,
+            "types": {
+                "DbResponse": {
+                    "variants": [check.CORRECT_AS_OF_VISIBILITY_TIMEOUT]
+                }
+            },
+        }
+        normalized = check._normalize_historical_as_of_visibility_timeout(base)
+        self.assertEqual(
+            normalized["types"]["DbResponse"]["variants"][0],
+            check.CORRECT_AS_OF_VISIBILITY_TIMEOUT,
+        )
+        self.assertEqual(check.compare(base, head), [])
+
+    def test_near_historical_as_of_timeout_descriptor_is_not_normalized(self):
+        historical = json.loads(json.dumps(check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT))
+        historical["fields"][0]["type"] = "u64"
+        base = {"numbering": 1, "types": {"DbResponse": {"variants": [historical]}}}
+        head = {
+            "numbering": 1,
+            "types": {
+                "DbResponse": {
+                    "variants": [check.CORRECT_AS_OF_VISIBILITY_TIMEOUT]
+                }
+            },
+        }
+        self.assertEqual(
+            check._normalize_historical_as_of_visibility_timeout(base), base
+        )
+        findings = check.compare(base, head)
+        self.assertTrue(
+            any(
+                "DbResponse::AsOfVisibilityTimeout: number 0 was code and now is fault"
+                in finding
+                for finding in findings
+            ),
+            findings,
+        )
+
+    def test_exact_historical_db_response_error_descriptor_is_normalized(self):
+        base = {
+            "numbering": 1,
+            "types": {
+                "DbResponse": {"variants": [check.HISTORICAL_DB_RESPONSE_ERROR]}
+            },
+        }
+        head = {
+            "numbering": 1,
+            "types": {"DbResponse": {"variants": [check.CORRECT_DB_RESPONSE_ERROR]}},
+        }
+        normalized = check._normalize_historical_as_of_visibility_timeout(base)
+        self.assertEqual(
+            normalized["types"]["DbResponse"]["variants"][0],
+            check.CORRECT_DB_RESPONSE_ERROR,
+        )
+        self.assertEqual(check.compare(base, head), [])
+
+    def test_near_historical_db_response_error_descriptor_is_not_normalized(self):
+        historical = json.loads(json.dumps(check.HISTORICAL_DB_RESPONSE_ERROR))
+        historical["fields"][0]["type"] = "u64"
+        base = {"numbering": 1, "types": {"DbResponse": {"variants": [historical]}}}
+        head = {
+            "numbering": 1,
+            "types": {"DbResponse": {"variants": [check.CORRECT_DB_RESPONSE_ERROR]}},
+        }
+        self.assertEqual(
+            check._normalize_historical_as_of_visibility_timeout(base), base
+        )
+        findings = check.compare(base, head)
+        self.assertTrue(
+            any(
+                "DbResponse::Error: number 0 was code and now is fault" in finding
+                for finding in findings
+            ),
+            findings,
+        )
+
+    def test_historical_db_response_variants_compare_to_dictionary_on_disk(self):
+        disk = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
+        disk_variants = {
+            variant["name"]: variant
+            for variant in disk["types"]["DbResponse"]["variants"]
+        }
+        self.assertEqual(
+            disk_variants["AsOfVisibilityTimeout"],
+            check.CORRECT_AS_OF_VISIBILITY_TIMEOUT,
+        )
+        self.assertEqual(disk_variants["Error"], check.CORRECT_DB_RESPONSE_ERROR)
+        base = {
+            "numbering": 1,
+            "types": {
+                "DbResponse": {
+                    "variants": [
+                        check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT,
+                        check.HISTORICAL_DB_RESPONSE_ERROR,
+                    ]
+                }
+            },
+        }
+        self.assertEqual(check.compare(base, disk), [])
+
+    def test_historical_as_of_timeout_descriptor_with_reserved_four_is_not_normalized(self):
+        historical = json.loads(json.dumps(check.HISTORICAL_AS_OF_VISIBILITY_TIMEOUT))
+        historical["reserved"] = [4]
+        base = {"numbering": 1, "types": {"DbResponse": {"variants": [historical]}}}
+        normalized = check._normalize_historical_as_of_visibility_timeout(base)
+        self.assertEqual(normalized, base)
+        self.assertTrue(check.compare(base, {"numbering": 1, "types": {"DbResponse": {"variants": [check.CORRECT_AS_OF_VISIBILITY_TIMEOUT]}}}))
+
+    def test_as_of_timeout_cannot_reserve_number_four(self):
+        variant = json.loads(json.dumps(check.CORRECT_AS_OF_VISIBILITY_TIMEOUT))
+        variant["reserved"] = [4]
+        dictionary_with_reserved_four = {
+            "numbering": 1,
+            "types": {"DbResponse": {"variants": [variant]}},
+        }
+        self.assertIn(
+            "DbResponse::AsOfVisibilityTimeout: reserved number 4 is not allowed",
+            check.self_findings(dictionary_with_reserved_four),
+        )
+
     def test_committed_dictionary_is_consistent(self):
         head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
         self.assertEqual(check.self_findings(head), [])
+
 
 
 class ReplyOptionalityTests(unittest.TestCase):

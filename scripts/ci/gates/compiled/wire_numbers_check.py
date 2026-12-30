@@ -27,6 +27,7 @@ Exit codes: 0 pass, 1 findings, 2 usage or unreadable input.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import subprocess
@@ -57,6 +58,127 @@ MAJOR_RE = re.compile(r"CURRENT_QUERY_LANG_VERSION\s*:\s*u32\s*=\s*(\d+)")
 TYPE_RE = re.compile(r"\b[A-Z][A-Za-z0-9_]*\b")
 STRUCT_FIELD_RE = re.compile(r"pub\s+\w+\s*:\s*([^\n,]+)")
 TUPLE_VARIANT_RE = re.compile(r"^\s*[A-Z][A-Za-z0-9_]*\(([^)]*)\)", re.M)
+
+
+HISTORICAL_AS_OF_VISIBILITY_TIMEOUT = {
+    "name": "AsOfVisibilityTimeout",
+    "id": 2,
+    "wire": "as_of_visibility_timeout",
+    "shape": "struct",
+    "serde": [],
+    "fields": [
+        {"name": "code", "wire": "code", "type": "String", "serde": []},
+        {"name": "message", "wire": "message", "type": "String", "serde": []},
+        {"name": "requested", "wire": "requested", "type": "u64", "serde": []},
+        {
+            "name": "visible_through",
+            "wire": "visible_through",
+            "type": "u64",
+            "serde": [],
+        },
+        {
+            "name": "blocking_version",
+            "wire": "blocking_version",
+            "type": "u64",
+            "serde": [],
+        },
+    ],
+}
+CORRECT_AS_OF_VISIBILITY_TIMEOUT = {
+    "name": "AsOfVisibilityTimeout",
+    "id": 2,
+    "wire": "as_of_visibility_timeout",
+    "shape": "struct",
+    "serde": [],
+    "fields": [
+        {
+            "name": "fault",
+            "wire": "fault",
+            "type": "Box<crate::wire::WireFault>",
+            "serde": [],
+        },
+        {"name": "requested", "wire": "requested", "type": "u64", "serde": []},
+        {
+            "name": "visible_through",
+            "wire": "visible_through",
+            "type": "u64",
+            "serde": [],
+        },
+        {
+            "name": "blocking_version",
+            "wire": "blocking_version",
+            "type": "u64",
+            "serde": [],
+        },
+    ],
+    "wire_shape": {
+        "kind": "numeric-member-map",
+        "keys": "unsigned-positional",
+        "members": {
+            "0": "fault",
+            "1": "requested",
+            "2": "visible_through",
+            "3": "blocking_version",
+        },
+    },
+}
+CORRECT_DB_RESPONSE_ERROR = {
+    "name": "Error",
+    "id": 14,
+    "wire": "error",
+    "shape": "struct",
+    "serde": [],
+    "fields": [
+        {
+            "name": "fault",
+            "wire": "fault",
+            "type": "Box<crate::wire::WireFault>",
+            "serde": [],
+        }
+    ],
+    "wire_shape": {
+        "kind": "flat-value",
+        "type": "WireFault",
+        "member_id": 14,
+    },
+}
+HISTORICAL_DB_RESPONSE_ERROR = {
+    "name": "Error",
+    "id": 14,
+    "wire": "error",
+    "shape": "struct",
+    "serde": [],
+    "fields": [
+        {"name": "code", "wire": "code", "type": "String", "serde": []},
+        {"name": "message", "wire": "message", "type": "String", "serde": []},
+    ],
+}
+
+
+def _normalize_historical_as_of_visibility_timeout(dictionary):
+    """Normalize only exact historical DbResponse descriptors."""
+    types = dictionary.get("types", {})
+    db_response = types.get("DbResponse") if isinstance(types, dict) else None
+    variants = db_response.get("variants") if isinstance(db_response, dict) else None
+    if not isinstance(variants, list):
+        return dictionary
+    historical_to_correct = {
+        "AsOfVisibilityTimeout": (
+            HISTORICAL_AS_OF_VISIBILITY_TIMEOUT,
+            CORRECT_AS_OF_VISIBILITY_TIMEOUT,
+        ),
+        "Error": (HISTORICAL_DB_RESPONSE_ERROR, CORRECT_DB_RESPONSE_ERROR),
+    }
+    normalized = None
+    for position, variant in enumerate(variants):
+        descriptor = historical_to_correct.get(variant.get("name"))
+        if descriptor is not None and variant == descriptor[0]:
+            if normalized is None:
+                normalized = copy.deepcopy(dictionary)
+            normalized["types"]["DbResponse"]["variants"][position] = copy.deepcopy(
+                descriptor[1]
+            )
+    return normalized if normalized is not None else dictionary
 
 
 def scopes(dictionary):
@@ -97,6 +219,14 @@ def numbers(entries):
 
 def self_findings(dictionary):
     findings = []
+    db_response = dictionary.get("types", {}).get("DbResponse", {})
+    for variant in db_response.get("variants", []):
+        if variant.get("name") == "AsOfVisibilityTimeout" and 4 in variant.get(
+            "reserved", []
+        ):
+            findings.append(
+                "DbResponse::AsOfVisibilityTimeout: reserved number 4 is not allowed"
+            )
     for scope, entries, reserved in scopes(dictionary):
         explicit = sum(1 for e in entries if "id" in e or "numeric_id" in e)
         if explicit not in (0, len(entries)):
@@ -325,6 +455,7 @@ def removed_scope_findings(scope, entries, reserved, row):
 
 
 def compare(base, head, base_major=None, head_major=None, seeds=()):
+    base = _normalize_historical_as_of_visibility_timeout(base)
     findings = self_findings(head) + removal_findings(head)
     if "numbering" not in base:
         return findings
