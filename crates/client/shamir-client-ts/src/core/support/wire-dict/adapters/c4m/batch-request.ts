@@ -252,7 +252,13 @@ export const BATCH_REQUEST_ADAPTER: WireDictAdapter = {
     if (record['id'] === undefined) throw new TypeError('BatchRequest named-form value requires "id"');
     if (record['queries'] === undefined) throw new TypeError('BatchRequest named-form value requires "queries"');
     const entries: { index: number; write: () => void }[] = [];
-    entries.push({ index: 0, write: () => sliceCodec().write(writer, 'QueryValue', record['id'], budget) });
+    const id = record['id'];
+    entries.push({
+      index: 0,
+      write: () => (typeof id === 'bigint' && id >= 0n
+        ? writer.writeUnsigned(id)
+        : sliceCodec().write(writer, 'QueryValue', id, budget)),
+    });
     entries.push({ index: 2, write: () => writer.writeBool(record['transactional'] === true) });
     if (!isNone(record['isolation'])) {
       entries.push({ index: 3, write: () => sliceCodec().write(writer, 'IsolationLevel', record['isolation'], budget) });

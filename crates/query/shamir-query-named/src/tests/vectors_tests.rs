@@ -1,6 +1,5 @@
 //! Bytes this crate did not make: the shared vectors of the wire dictionary and
-//! the corpus the TypeScript client writes of its own requests. The corpus has
-//! no rows yet (#2833), so nothing here compares the port with TypeScript.
+//! the corpus the TypeScript client writes of its own requests.
 //!
 //! `named_vectors.json`: `request` rows give bytes, `refused` rows a place,
 //! `reply` rows the text for the bytes. A dictionary is
@@ -139,16 +138,9 @@ fn judge_all(corpus: &Json) -> Result<(), String> {
     }
 }
 
-/// Without rows this compares NOTHING with TypeScript, and passes only until
-/// #2833 lands. The first row turns the strict form on; the name then goes.
 #[test]
-fn typescript_corpus_is_empty_until_2833_and_judged_strictly_after() {
-    let corpus = corpus();
-    if list(&corpus, "vectors").is_empty() {
-        eprintln!("named_vectors.json is EMPTY: no request of the TypeScript client was compared");
-        return;
-    }
-    assert_eq!(judge_all(&corpus), Ok(()));
+fn every_row_of_the_typescript_client_is_read_and_written_as_there() {
+    judge_all(&corpus()).unwrap_or_else(|wrong| panic!("{wrong}"));
 }
 
 /// Rows of the builder matrix that are refused, and where. They hold what the
