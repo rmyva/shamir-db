@@ -2,7 +2,7 @@
 //! and from the numeric wire.
 //!
 //! ```text
-//! parse(bytes)                      -> NamedRequest   strict JSON, checked against the tables
+//! parse(bytes)                      -> NamedRequest   strict JSON, checked against the tables and the decoder
 //! NamedRequest::wanted()            -> Wanted         field names per repository, read or write
 //! NamedRequest::encode(names)       -> Vec<u8>        numeric MessagePack, scopes included
 //!
@@ -14,7 +14,8 @@
 //! The caller resolves names and ids between the steps; this crate has no
 //! dictionary, no I/O and no async. A request is decoded by
 //! `shamir_query_types::wire::preflight::decode_db_request`, so every check of
-//! the numeric wire applies to it; a reply is what `encode_reply` of the same
+//! the numeric wire applies to it; `parse` runs it too, so no name is asked for
+//! that a refused request would register. A reply is what `encode_reply` of the same
 //! module writes. The form is described in `NAMED_FORM.md`.
 
 mod json;

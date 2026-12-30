@@ -122,7 +122,7 @@ const PLAIN_ADAPTERS: [&str; 11] = [
     "crate::wire::record_id_string::option",
 ];
 
-/// Read `id name type [facts]`.
+/// Read `id name type [facts]`. The fact `required` stands in overrides only.
 pub(crate) fn parse_member(text: &'static str) -> Option<Field> {
     let mut parts = text.split(' ');
     let id = parts.next()?.parse().ok()?;
@@ -135,10 +135,12 @@ pub(crate) fn parse_member(text: &'static str) -> Option<Field> {
         ty: Ty::parse(ty)?,
         default: None,
         skip: None,
+        required: false,
     };
     for fact in facts.split(';').filter(|fact| !fact.is_empty()) {
         match fact.split_once('=') {
             None if fact == "default" => field.default = Some(defaults::of_type(&field.ty)?),
+            None if fact == "required" => field.required = true,
             Some(("default", function)) => {
                 field.default = Some(defaults::of_function(function)?);
             }

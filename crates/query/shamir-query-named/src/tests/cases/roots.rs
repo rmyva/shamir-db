@@ -3,7 +3,7 @@
 
 use shamir_query_builder::wire::admin::get_record;
 use shamir_query_builder::{cursor, filter, Query};
-use shamir_query_types::batch::BatchRequest;
+use shamir_query_types::batch::{BatchRequest, IsolationLevel, VisibilityWait};
 use shamir_query_types::wire::{DbRequest, ReplRequest};
 use shamir_types::types::record_id::RecordId;
 
@@ -103,35 +103,56 @@ fn sessions() -> Vec<Case> {
 
 fn transactions() -> Vec<Case> {
     vec![
-        Case::vector(
-            "dbrequest-wait-for-visibility",
+        // The shared vectors of these three carry versions the server refuses.
+        Case::request(
+            "wait_for_visibility",
             r#"{
                 "op": "wait_for_visibility",
-                "query_version": 4,
+                "query_version": 5,
                 "db": "db0",
                 "repo": "main",
                 "version": 42,
                 "visibility_wait": {"mode": "bounded", "timeout_ms": 250}
             }"#,
+            DbRequest::WaitForVisibility {
+                query_version: 5,
+                db: "db0".to_owned(),
+                repo: "main".to_owned(),
+                version: 42,
+                visibility_wait: VisibilityWait::Bounded { timeout_ms: 250 },
+            },
         ),
-        Case::vector(
-            "dbrequest-tx-begin",
+        Case::request(
+            "tx_begin",
             r#"{
                 "op": "tx_begin",
+                "query_version": 5,
                 "db": "db0",
                 "repo": "main",
                 "isolation": "serializable"
             }"#,
+            DbRequest::TxBegin {
+                query_version: 5,
+                db: "db0".to_owned(),
+                repo: "main".to_owned(),
+                isolation: Some(IsolationLevel::Serializable),
+            },
         ),
-        Case::vector(
-            "dbrequest-tx-commit-some-strict",
+        Case::request(
+            "tx_commit",
             r#"{
                 "op": "tx_commit",
-                "query_version": 4,
+                "query_version": 5,
                 "db": "db0",
                 "tx_handle": 9,
                 "visibility_wait": {"mode": "strict"}
             }"#,
+            DbRequest::TxCommit {
+                query_version: 5,
+                visibility_wait: Some(VisibilityWait::Strict),
+                db: "db0".to_owned(),
+                tx_handle: 9,
+            },
         ),
         Case::vector(
             "dbrequest-tx-rollback",

@@ -1,5 +1,6 @@
 //! Bytes this crate did not make: the shared vectors of the wire dictionary and
-//! the corpus the TypeScript client writes of its own requests.
+//! the corpus the TypeScript client writes of its own requests. The corpus has
+//! no rows yet (#2833), so nothing here compares the port with TypeScript.
 //!
 //! `named_vectors.json`: `request` rows give bytes, `refused` rows a place,
 //! `reply` rows the text for the bytes. A dictionary is
@@ -15,23 +16,14 @@ use super::reply_vectors;
 use crate::json::{self, Json};
 use crate::{parse, NamedErrorKind, Names, RepoNames, Wanted};
 
-/// The rows, or none while the corpus is not there yet. The reader keeps the
-/// order of the members, which numbers the operations.
-fn corpus() -> Option<Json> {
+/// The corpus; a missing file fails. The reader keeps the order of the members,
+/// which numbers the operations.
+fn corpus() -> Json {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../docs/guide-docs/client-server-protocol-spec/named_vectors.json"
     );
-    let Ok(text) = read_to_string(path) else {
-        eprintln!("note: named_vectors.json does not exist yet, nothing is compared");
-        return None;
-    };
-    let corpus = json::parse(text.as_bytes()).unwrap();
-    if list(&corpus, "vectors").is_empty() {
-        eprintln!("note: named_vectors.json has no rows yet, nothing is compared");
-        return None;
-    }
-    Some(corpus)
+    json::parse(read_to_string(path).unwrap().as_bytes()).unwrap()
 }
 
 pub(super) fn list<'j>(json: &'j Json, member: &str) -> &'j [Json] {
@@ -97,14 +89,14 @@ pub(super) fn render(json: &Json) -> String {
 
 /// What is wrong with a row; the corpus may leave out the `$.` of a place.
 fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
-    let named = render(row.get("named").unwrap());
+    let named = render(row.get("named").ok_or("the row has no named form")?);
     match text(row, "kind") {
         Some("request") => {
             let names = names_of(dictionary_of(row, corpus));
             let bytes = parse(named.as_bytes())
                 .and_then(|request| request.encode(&names))
                 .map_err(|error| format!("refused: {error}"))?;
-            let expected = text(row, "hex").unwrap();
+            let expected = text(row, "hex").ok_or("the row has no bytes")?;
             if hex(&bytes) == expected {
                 Ok(())
             } else {
@@ -112,7 +104,7 @@ fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
             }
         }
         Some("refused") => {
-            let place = text(row, "place").unwrap();
+            let place = text(row, "place").ok_or("the row has no place")?;
             let place = place.strip_prefix("$.").unwrap_or(place);
             match parse(named.as_bytes()) {
                 Err(error) if error.path.strip_prefix("$.") == Some(place) => Ok(()),
@@ -121,23 +113,42 @@ fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
             }
         }
         Some("reply") => reply_vectors::judge(row, corpus),
-        kind => Err(format!("a row of the kind {kind:?}")),
+        kind => Err(format!("a row of the kind {kind:?} is not judged")),
     }
 }
 
-#[test]
-fn requests_and_replies_of_the_typescript_client() {
-    let Some(corpus) = corpus() else {
-        return;
-    };
-    let wrong: Vec<String> = list(&corpus, "vectors")
+/// The strict form: every row is right, and requests are among them.
+fn judge_all(corpus: &Json) -> Result<(), String> {
+    let rows = list(corpus, "vectors");
+    let wrong: Vec<String> = rows
         .iter()
         .filter_map(|row| {
-            let error = judge(row, &corpus).err()?;
-            Some(format!("{}: {error}", text(row, "name").unwrap()))
+            let error = judge(row, corpus).err()?;
+            Some(format!("{}: {error}", text(row, "name").unwrap_or("?")))
         })
         .collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    if !wrong.is_empty() {
+        return Err(wrong.join("\n"));
+    }
+    let requests = rows
+        .iter()
+        .filter(|row| text(row, "kind") == Some("request"));
+    match requests.count() {
+        0 => Err("no request was compared".to_owned()),
+        _ => Ok(()),
+    }
+}
+
+/// Without rows this compares NOTHING with TypeScript, and passes only until
+/// #2833 lands. The first row turns the strict form on; the name then goes.
+#[test]
+fn typescript_corpus_is_empty_until_2833_and_judged_strictly_after() {
+    let corpus = corpus();
+    if list(&corpus, "vectors").is_empty() {
+        eprintln!("named_vectors.json is EMPTY: no request of the TypeScript client was compared");
+        return;
+    }
+    assert_eq!(judge_all(&corpus), Ok(()));
 }
 
 /// Rows of the builder matrix that are refused, and where. They hold what the
@@ -178,7 +189,7 @@ fn requests_of_the_builder_matrix() {
         let wire = row.get("wire").unwrap();
         let named = match wire.get("queries") {
             Some(_) => format!(
-                r#"{{"op": "execute", "db": "app", "batch": {}}}"#,
+                r#"{{"op": "execute", "query_version": 5, "db": "app", "batch": {}}}"#,
                 render(wire)
             ),
             None => request_of(&format!(r#"{{"a": {}}}"#, render(wire))),
@@ -237,7 +248,8 @@ fn the_worked_request_of_the_dictionary() {
     );
 }
 
-/// The corpus runner itself: it judges a right row, a wrong one and a refusal.
+/// The corpus runner itself: it judges a right row, a wrong one, a refusal, and
+/// a corpus that compares nothing.
 #[test]
 fn the_runner_judges_a_row() {
     let request = request_of(
@@ -273,12 +285,17 @@ fn the_runner_judges_a_row() {
                 ]
             }}"#
         );
-        let corpus = json::parse(text.as_bytes()).unwrap();
-        judge(&list(&corpus, "vectors")[0], &corpus)
+        judge_all(&json::parse(text.as_bytes()).unwrap())
     };
     assert_eq!(corpus("request", &hex(&bytes), ""), Ok(()));
     assert!(corpus("request", "00", "").is_err());
     assert!(corpus("refused", "", "$.batch").is_err());
+    assert!(corpus("requests", &hex(&bytes), "").is_err());
+    for vectors in ["[]", r#"[{"name": "row", "kind": "reply", "named": {}}]"#] {
+        let text = format!(r#"{{"dictionaries": {{}}, "vectors": {vectors}}}"#);
+        let nothing = json::parse(text.as_bytes()).unwrap();
+        assert!(judge_all(&nothing).is_err(), "{vectors}");
+    }
 }
 
 #[test]

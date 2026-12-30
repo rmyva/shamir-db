@@ -37,6 +37,8 @@ const SLOT: &str = "the wire carries the ordinal of the item, the label stays wi
 const WRITE_SLOT: &str = "a write slot takes executable operands (ops/write/operand.rs)";
 const RETURNING: &str = "one-segment field paths or the record id (ops/write/types.rs)";
 const FIELD_PATH: &str = "a path of field ids, not of texts (admin/types/db/schema_ops.rs)";
+const WIDER: &str = "left out it would reach further than one may have meant, and both clients \
+     always write it";
 const FLAT_RULE: &str = "the wire struct `FieldRuleWire` is flat (admin/types/db/schema_ops.rs)";
 const BESIDE: &str = "read together with what stands beside it in the named form \
      (bridge/project-result.ts)";
@@ -53,6 +55,8 @@ const fn of(owner: &'static str, change: Change, reason: &'static str) -> Overri
 pub(crate) const OVERRIDES: &[Override] = &[
     of("DbRequest::create_cursor", Add("4 scopes Scopes"), SCOPES),
     of("DbRequest::get_record", Add("4 scopes Scopes"), SCOPES),
+    of("DbRequest::kick_sessions", Set("1 session Option<u64> required"), WIDER),
+    of("ChgrpOp", Set("1 group Option<u64> required"), WIDER),
     of("BatchRequest", Add("13 scopes Scopes skip=Vec::is_empty"), SCOPES),
     of("BatchRequest", Drop(1), RETIRED),
     of("BatchRequest", Drop(11), RETIRED),

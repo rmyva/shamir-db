@@ -177,6 +177,32 @@ fn rights() -> Vec<Case> {
                 .unwrap(),
         ),
         Case::operation(
+            "chmod of a repository",
+            r#"{
+                "chmod": {"store": ["app", "main"]},
+                "mode": 448,
+                "hmac": "aa"
+            }"#,
+            NONE,
+            ddl::chmod(ddl::res::store("app", "main"), 448)
+                .hmac("aa")
+                .build()
+                .unwrap(),
+        ),
+        Case::operation(
+            "chown of the compiler",
+            r#"{
+                "chown": {"compiler": true},
+                "owner": 1,
+                "hmac": "aa"
+            }"#,
+            NONE,
+            ddl::chown(ddl::res::compiler(), 1)
+                .hmac("aa")
+                .build()
+                .unwrap(),
+        ),
+        Case::operation(
             "chown",
             r#"{
                 "chown": {"function_folder": ["reports", "daily"]},
@@ -260,6 +286,15 @@ fn lists() -> Vec<Case> {
             }"#,
             NONE,
             ddl::list_function_folders().build(),
+        ),
+        Case::operation(
+            "list function_folders of a folder",
+            r#"{
+                "list": "function_folders",
+                "parent": "reports"
+            }"#,
+            NONE,
+            ddl::list_function_folders().parent("reports").build(),
         ),
     ]
 }
@@ -443,7 +478,7 @@ fn node() -> Vec<Case> {
         scope: ActivityScope::Own,
         kind: ActivityKind::Requests,
         limit: Some(10),
-        continuation: None,
+        continuation: Some("page-2".to_owned()),
     };
     let shapes = ListShapeStatsReq {
         repo: "main".to_owned(),
@@ -485,13 +520,15 @@ fn node() -> Vec<Case> {
                 "database": "app",
                 "repo": "main",
                 "table": "users",
-                "schema_only": true
+                "schema_only": true,
+                "include_artifacts": true
             }"#,
             MAIN,
             ddl::start_export("app")
                 .repo("main")
                 .table("users")
                 .schema_only(true)
+                .include_artifacts(true)
                 .build(),
         ),
         Case::operation(
@@ -516,7 +553,8 @@ fn node() -> Vec<Case> {
                 "list_activity": true,
                 "scope": "own",
                 "kind": "requests",
-                "limit": 10
+                "limit": 10,
+                "continuation": "page-2"
             }"#,
             NONE,
             list_activity(activity),
@@ -572,8 +610,8 @@ pub(in crate::tests) fn migrations() -> Vec<Case> {
     let target = SchemaMigrationTarget {
         database_identity: "8DfbjXLth7APvt3qQPgtf".parse::<RecordId>().unwrap(),
     };
-    let predecessor = || SchemaMigrationPredecessor {
-        migration_id: None,
+    let predecessor = |migration_id: Option<&str>| SchemaMigrationPredecessor {
+        migration_id: migration_id.map(str::to_owned),
         ordinal: 0,
         checksum: [0; 32],
     };
@@ -603,6 +641,7 @@ pub(in crate::tests) fn migrations() -> Vec<Case> {
                 "protocol_version": 1,
                 "target": {{"database_identity": "8DfbjXLth7APvt3qQPgtf"}},
                 "expected_predecessor": {{
+                    "migration_id": "m0",
                     "ordinal": 0,
                     "checksum": {}
                 }},
@@ -663,7 +702,7 @@ pub(in crate::tests) fn migrations() -> Vec<Case> {
             application_schema_plan(SchemaMigrationPlanRequest {
                 protocol_version: 1,
                 target,
-                expected_predecessor: predecessor(),
+                expected_predecessor: predecessor(Some("m0")),
                 migrations: vec![step(index)],
             }),
         ),
@@ -710,7 +749,7 @@ pub(in crate::tests) fn migrations() -> Vec<Case> {
             apply_application_schema_migration(SchemaMigrationApplyRequest {
                 protocol_version: 1,
                 target,
-                expected_predecessor: predecessor(),
+                expected_predecessor: predecessor(None),
                 expected_fence_generation: 4,
                 migration: step(
                     ddl::remove_schema_rule("users", ["email"])

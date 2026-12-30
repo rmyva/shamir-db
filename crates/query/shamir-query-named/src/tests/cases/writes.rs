@@ -382,6 +382,40 @@ fn values() -> Vec<Case> {
                 )),
             ]),
         ),
+        // With `$map` a map is data, whatever stands beside its `$` key.
+        Case::operation(
+            "update with maps that look like expressions with more keys",
+            r#"{
+                "update": "users",
+                "set": {
+                    "body": {"$map": {"$query": "adults", "path": "[0].name"}},
+                    "tags": [{"$map": {"$fn": "x", "note": 1}}]
+                }
+            }"#,
+            MAIN,
+            BatchOp::Update(shamir_query_types::write::UpdateOp {
+                update: TableRef::new("users"),
+                where_clause: None,
+                set: map(vec![
+                    (
+                        "body",
+                        map(vec![
+                            ("$query", DVal::String("adults".to_owned())),
+                            ("path", DVal::String("[0].name".to_owned())),
+                        ]),
+                    ),
+                    (
+                        "tags",
+                        DVal::Array(vec![map(vec![
+                            ("$fn", DVal::String("x".to_owned())),
+                            ("note", DVal::Int(1)),
+                        ])]),
+                    ),
+                ]),
+                select: None,
+                expected_version: None,
+            }),
+        ),
         Case::operation(
             "set and update with computed values",
             r#"{
@@ -419,7 +453,15 @@ pub(in crate::tests) fn batches() -> Vec<Case> {
 fn options() -> Vec<Case> {
     let limits = BatchLimits {
         max_queries: 20,
-        ..BatchLimits::default()
+        max_dependency_depth: 5,
+        max_execution_time_secs: 6,
+        max_result_size: 7000,
+        max_nesting_depth: 2,
+        max_iterations: 9,
+        max_total_queries: 21,
+        max_total_work: 22,
+        max_page_size: 23,
+        max_offset: 24,
     };
     let second = QueryEntry {
         return_result: false,
@@ -470,13 +512,24 @@ fn options() -> Vec<Case> {
                         }
                     },
                     "return_only": ["add"],
-                    "limits": {"max_queries": 20}
+                    "limits": {
+                        "max_queries": 20,
+                        "max_dependency_depth": 5,
+                        "max_execution_time_secs": 6,
+                        "max_result_size": 7000,
+                        "max_nesting_depth": 2,
+                        "max_iterations": 9,
+                        "max_total_queries": 21,
+                        "max_total_work": 22,
+                        "max_page_size": 23,
+                        "max_offset": 24
+                    }
                 }
             }"#,
             request(batch),
         ),
         // A text id stays with the caller; a left-out `return_all` lets
-        // `return_result` of each entry decide.
+        // `return_result` of each entry decide; a left-out limit is the default.
         Case::request(
             "batch with the defaults",
             r#"{
@@ -487,13 +540,18 @@ fn options() -> Vec<Case> {
                     "id": "setup",
                     "queries": {
                         "all": {"from": "users"}
-                    }
+                    },
+                    "limits": {"max_queries": 20}
                 }
             }"#,
             request(
                 body([entry(read("users"))])
                     .with_id(0)
-                    .with_return_all(false),
+                    .with_return_all(false)
+                    .with_limits(BatchLimits {
+                        max_queries: 20,
+                        ..BatchLimits::default()
+                    }),
             ),
         ),
     ]

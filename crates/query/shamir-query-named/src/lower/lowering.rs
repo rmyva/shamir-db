@@ -1,16 +1,21 @@
 //! The walk itself and the request root.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use shamir_collections::{TFxMap, TMap};
+use shamir_collections::TFxMap;
+use shamir_query_types::wire::CURRENT_QUERY_LANG_VERSION;
 
-use super::engine::object;
+use super::engine::{object, unsigned};
 use super::scope::Scope;
-use crate::json::{clip, Json, Place};
+use super::value::Target;
+use crate::json::{clip, Json, Members, Place};
 use crate::request::{repository_of, NameUse, Resolver, Wire};
 use crate::tables::{Shape, Tables, Ty};
 use crate::{NamedError, NamedErrorKind};
+
+/// The member that names the version of the query language.
+const VERSION: &str = "query_version";
 
 /// One walk over a request. It is the same for collecting the names and for
 /// encoding; only the resolver differs.
@@ -19,9 +24,10 @@ pub(crate) struct Lowering<'n, 'j> {
     pub(super) names: &'n dyn Resolver,
     /// The repositories to declare, in the order of the scope table.
     pub(super) scope_repos: &'j [String],
-    /// The output columns of the reads `$query` went through, by the address of
-    /// the entry: the request does not move during the walk.
-    pub(super) columns: RefCell<TFxMap<usize, Rc<TMap<String, u64>>>>,
+    /// The operations `$query` went through, by the address of their entry.
+    pub(super) targets: RefCell<TFxMap<usize, Rc<Target>>>,
+    /// The values the steps of all `$query` paths take on the wire.
+    pub(super) step_values: Cell<usize>,
 }
 
 impl<'n, 'j> Lowering<'n, 'j> {
@@ -34,7 +40,8 @@ impl<'n, 'j> Lowering<'n, 'j> {
             tables,
             names,
             scope_repos,
-            columns: RefCell::default(),
+            targets: RefCell::default(),
+            step_values: Cell::new(0),
         }
     }
 
@@ -61,6 +68,10 @@ impl<'n, 'j> Lowering<'n, 'j> {
                 def.names()
             ))
         })?;
+        // Another version may have another shape, so this is judged first.
+        if variant.fields.iter().any(|field| field.name == VERSION) {
+            current_version(members, at)?;
+        }
         let usage = if reads_only {
             NameUse::Read
         } else {
@@ -96,5 +107,23 @@ impl<'n, 'j> Lowering<'n, 'j> {
             "$",
             format!("the tables do not describe {name:?} as expected"),
         )
+    }
+}
+
+/// The server takes its own version only, and one that is left out is 0.
+fn current_version(members: Members<'_>, at: &Place<'_>) -> Result<(), NamedError> {
+    let at = &at.key(VERSION)?;
+    let Some(version) = members.get(VERSION) else {
+        return Err(at.refuse(format!(
+            "the member is missing; expected {CURRENT_QUERY_LANG_VERSION}"
+        )));
+    };
+    let version = unsigned(version, u32::MAX.into(), at)?;
+    if version == u64::from(CURRENT_QUERY_LANG_VERSION) {
+        Ok(())
+    } else {
+        Err(at.refuse(format!(
+            "expected version {CURRENT_QUERY_LANG_VERSION}, found {version}"
+        )))
     }
 }

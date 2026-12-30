@@ -2,11 +2,11 @@
 
 use shamir_query_builder::select::{AggFunc, AggregateField};
 use shamir_query_builder::{filter, select, val, OrderDirection, Query};
-use shamir_query_types::batch::BatchOp;
+use shamir_query_types::batch::{BatchOp, BatchRequest};
 use shamir_query_types::filter::{Filter, FilterExprOp, FilterValue};
 use shamir_query_types::read::{
-    At, FieldTarget, GroupBy, IdPath, NullsOrder, OrderBy, OrderByItem, OutputSlot, ReadQuery,
-    SelectExpr, SelectExprValue, SelectItem,
+    At, FieldTarget, GroupBy, IdPath, NavStep, NullsOrder, OpSlot, OrderBy, OrderByItem,
+    OutputSlot, ReadQuery, SelectExpr, SelectExprValue, SelectItem,
 };
 use shamir_query_types::write::DVal;
 
@@ -314,7 +314,7 @@ fn expressions() -> Vec<Case> {
 }
 
 pub(in crate::tests) fn reads() -> Vec<Case> {
-    [selections(), groups(), pages(), times()]
+    [selections(), groups(), pages(), times(), result_paths()]
         .into_iter()
         .flatten()
         .collect()
@@ -687,4 +687,73 @@ fn times() -> Vec<Case> {
                 .unwrap_build(),
         ),
     ]
+}
+
+/// Paths into results whose fields and columns are named like parts of one.
+fn result_paths() -> Vec<Case> {
+    let field = |name: &str| NavStep::Field(MAIN_NAMES.field(name));
+    let column = |slot: u64| NavStep::ProjectedColumn(OutputSlot(slot));
+    let mut grouped = users().select([select::count_all(0)]).unwrap_build();
+    grouped.group_by = Some(GroupBy {
+        fields: vec![path(&["address", "city"])],
+        having: None,
+        output_slots: vec![OutputSlot(1)],
+    });
+    let renamed = users()
+        .select([select::field_as(&MAIN_NAMES, "name", 0).unwrap()])
+        .unwrap_build();
+    let values = [
+        // `records` and `count` are parts of a result only before a row.
+        val::qref_steps(0, vec![NavStep::Index(0), field("records")]),
+        val::qref_steps(0, vec![NavStep::All, field("count")]),
+        val::qref_steps(0, vec![NavStep::Index(1), field("records")]),
+        // `_id` is the record id only in the row itself.
+        val::qref_steps(0, vec![NavStep::Index(0), field("address"), field("_id")]),
+        // A grouping key is a column by its last part.
+        val::qref_steps(1, vec![NavStep::Index(0), column(1)]),
+        val::qref_steps(1, vec![NavStep::Index(0), column(0)]),
+        val::qref_steps(1, vec![NavStep::Index(0), NavStep::Identity]),
+        // A column of that name hides the record id.
+        val::qref_steps(2, vec![NavStep::Index(0), column(0)]),
+    ];
+    let reading = ReadQuery::new("users").filter(filter::in_(&MAIN_NAMES, "age", values).unwrap());
+    let queries = [users().unwrap_build(), grouped, renamed, reading];
+    let batch = queries.into_iter().zip(0..).fold(
+        BatchRequest::default().with_id(1),
+        |batch, (query, slot)| batch.with_query(OpSlot(slot), query.into()),
+    );
+    vec![Case::batch(
+        "$query into fields and columns named like parts of a result",
+        r#"{
+            "source": {"from": "users"},
+            "groups": {
+                "from": "users",
+                "select": {"items": [{"type": "count_all"}]},
+                "group_by": {"fields": [["address", "city"]]}
+            },
+            "renamed": {
+                "from": "users",
+                "select": {"items": [{"type": "field", "path": ["name"], "alias": "_id"}]}
+            },
+            "reading": {
+                "from": "users",
+                "where": {
+                    "op": "in",
+                    "field": ["age"],
+                    "values": [
+                        {"$query": "source", "path": "[0].records"},
+                        {"$query": "source", "path": "[].count"},
+                        {"$query": "source", "path": "records.records[1].records"},
+                        {"$query": "source", "path": "[0].address._id"},
+                        {"$query": "groups", "path": "[0].city"},
+                        {"$query": "groups", "path": "[0].count"},
+                        {"$query": "groups", "path": "[0]._id"},
+                        {"$query": "renamed", "path": "[0]._id"}
+                    ]
+                }
+            }
+        }"#,
+        MAIN,
+        batch,
+    )]
 }

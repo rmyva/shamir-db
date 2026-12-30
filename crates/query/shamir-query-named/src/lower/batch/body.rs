@@ -7,8 +7,9 @@ use shamir_query_types::batch::BatchLimits;
 use crate::json::{clip, Json, Members, Place};
 use crate::{NamedError, NamedErrorKind};
 
-/// Operations one body may hold: the decoder refuses more.
-const MAX_OPERATIONS: usize = BatchLimits::CEILING.max_queries;
+/// Operations one body may hold, and as many bindings: the decoder refuses
+/// more.
+pub(super) const MAX_OPERATIONS: usize = BatchLimits::CEILING.max_queries;
 
 /// One operation of a body, by its alias.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +57,12 @@ pub(in crate::lower) struct Params<'j>(TMap<&'j str, u64>);
 
 impl<'j> Params<'j> {
     pub(super) fn of(bind: Members<'j>, at: &Place<'_>) -> Result<Self, NamedError> {
+        if bind.iter().nth(MAX_OPERATIONS).is_some() {
+            return Err(at.fail(
+                NamedErrorKind::Limit,
+                format!("a body takes at most {MAX_OPERATIONS} bindings"),
+            ));
+        }
         let mut params = Self::default();
         for ((name, _), slot) in bind.iter().zip(0..) {
             let param = checked_name(name, &at.key(name)?)?;
@@ -79,7 +86,7 @@ impl<'j> Params<'j> {
 }
 
 /// A leading `@` marks an alias where it is read and is no part of it.
-fn base_name(name: &str) -> &str {
+pub(in crate::lower) fn base_name(name: &str) -> &str {
     name.strip_prefix('@').unwrap_or(name)
 }
 
