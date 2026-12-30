@@ -6,15 +6,19 @@
 //!
 //! | Condition | HTTP/client result | Observer event | Dispatch |
 //! |---|---|---|---|
-//! | Accepted request and successful wrapped reply | Signed HTTP 200; structured content | `Served` | Once |
-//! | Authentication refused by the SDK | SDK HTTP refusal; unsigned 401 surfaces as `Unauthenticated` | `AuthenticationRefused(reason)` | Never |
-//! | Replay refused | HTTP 401; `Unauthenticated` | `AuthenticationRefused(Replay)` | Never |
-//! | Verification capacity reached | HTTP 503; unsigned response surfaces as `Protocol(missing_auth)` with status 0 | `RequestLimit` | Never |
-//! | Full nonce store | HTTP 503; unsigned response surfaces as `Protocol(missing_auth)` with status 0 | `AuthenticationRefused(Unavailable)` | Never |
-//! | Pre-start nonce refused | HTTP 503; unsigned response surfaces as `Protocol(missing_auth)` with status 0 | `AuthenticationRefused(Unavailable)` | Never |
-//! | HTTP request head or body exceeds its configured bound | HTTP parser refusal or HTTP 413 | `HeadLimit` or `BodyLimit` | Never |
-//! | Wrapped reply exceeds its configured bound | Signed HTTP 200 JSON-RPC `-32603`, “Reply limit exceeded; request was executed” | `ReplyLimit` | Once |
-//! | Dispatch deadline expires | Signed HTTP 200 JSON-RPC `-32603`; outcome may be unknown | `Timeout(Dispatch)` | Once, possibly incomplete |
+//! | Successful wrapped reply | Signed HTTP 200; structured content | `Served` | Once |
+//! | Non-POST / missing or repeated `Jack-Auth` | HTTP 405 / 401 | `RequestRefused` / `AuthenticationRefused(Missing or Malformed)` | Never |
+//! | Declared body over `max_body_bytes` / shared buffer exhausted | HTTP 413 / 503 | `BodyLimit` / `BufferLimit` | Never |
+//! | Invalid dispatcher reply / dispatcher failure | Signed HTTP 200 JSON-RPC `-32603`; invalid reply was executed, failure outcome is unknown | `InvalidDispatcherReply` / `DispatchFailed` | Executed / Unknown |
+//! | Authentication or replay refused; pre-start signature refused | HTTP 401 / 503 for unavailable nonce admission | `AuthenticationRefused(reason)` | Never |
+//! | Verification capacity / request-head cap | HTTP 503 / parser refusal | `RequestLimit` / `HeadLimit` | Never |
+//! | Oversized reply / dispatch deadline | Signed HTTP 200 JSON-RPC `-32603`; timeout outcome may be unknown | `ReplyLimit` / `Timeout(Dispatch)` | Executed / Maybe |
+//!
+//! Initialization accepts protocol versions `2025-11-25` and `2025-06-18`.
+//! A missing JSON-RPC id is accepted with HTTP 202 only for `notifications/*`;
+//! all other id-less methods are invalid requests. Pre-start signatures are
+//! refused; optional encryption also refuses plaintext requests for the first
+//! 30 seconds because the transport cannot identify their encryption mode.
 //!
 //! Limits and event meanings are public so callers can distinguish an
 //! unexecuted refusal from a request that ran but could not return its reply.

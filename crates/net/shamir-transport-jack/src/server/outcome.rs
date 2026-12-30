@@ -56,6 +56,9 @@ outcome_mappings! {
     (JackServerEvent::AuthenticationRefused(JackAuthenticationRefusal::Decryption) => 29 => JackServerEvent::AuthenticationRefused(JackAuthenticationRefusal::Decryption)),
     (JackServerEvent::AuthenticationRefused(JackAuthenticationRefusal::SessionLimit) => 30 => JackServerEvent::AuthenticationRefused(JackAuthenticationRefusal::SessionLimit)),
     (JackServerEvent::HeadLimit => 31 => JackServerEvent::HeadLimit),
+    (JackServerEvent::BufferLimit => 32 => JackServerEvent::BufferLimit),
+    (JackServerEvent::InvalidDispatcherReply => 33 => JackServerEvent::InvalidDispatcherReply),
+    (JackServerEvent::DispatchFailed => 34 => JackServerEvent::DispatchFailed),
 }
 
 pub(super) fn mark_outcome(outcome: &AtomicU8, event: JackServerEvent) {

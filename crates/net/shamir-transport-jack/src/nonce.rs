@@ -1,7 +1,7 @@
 //! Bounded volatile replay admission for mcp-jack signatures.
 
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mcp_jack::server::nonce::{NonceAdmissionError, NonceDecision};
 use scc::HashMap;
@@ -15,6 +15,7 @@ pub struct BoundedNonceAdmission {
     per_key_limit: usize,
     count: AtomicUsize,
     last_purge: AtomicI64,
+    purge_gate: Mutex<()>,
 }
 
 impl BoundedNonceAdmission {
@@ -30,13 +31,13 @@ impl BoundedNonceAdmission {
             per_key_limit,
             count: AtomicUsize::new(0),
             last_purge: AtomicI64::new(i64::MIN),
+            purge_gate: Mutex::new(()),
         })
     }
 
-    /// Purges expired entries and returns the retained count.
-    pub fn purge(&self, now: i64) -> usize {
+    fn purge_entries(&self, newest: i64) -> usize {
         self.entries.retain_sync(|(kid, _), until| {
-            if *until >= now {
+            if *until >= newest {
                 return true;
             }
             if let Some(counter) = self.per_key.read_sync(kid, |_, count| Arc::clone(count)) {
@@ -49,6 +50,16 @@ impl BoundedNonceAdmission {
             counter.load(Ordering::Acquire) != 0 || Arc::strong_count(counter) > 1
         });
         self.count.load(Ordering::Acquire)
+    }
+
+    /// Purges expired entries and returns the retained count.
+    pub fn purge(&self, now: i64) -> usize {
+        let _purge_guard = self
+            .purge_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.last_purge.fetch_max(now, Ordering::AcqRel);
+        self.purge_entries(self.last_purge.load(Ordering::Acquire))
     }
 
     /// Retained nonce count (reserved slots are included).
@@ -68,21 +79,9 @@ impl BoundedNonceAdmission {
         counter.fetch_sub(1, Ordering::AcqRel);
     }
 
-    fn maybe_purge(&self, now: i64) {
-        let last = self.last_purge.load(Ordering::Acquire);
-        if now > last
-            && self
-                .last_purge
-                .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.purge(now);
-        }
-    }
-
     fn cleanup_key_counter(&self, key_id: &str) {
         let _ = self.per_key.remove_if_sync(key_id, |current| {
-            current.load(Ordering::Acquire) == 0 && Arc::strong_count(current) == 1
+            current.load(Ordering::Acquire) == 0 && Arc::strong_count(current) <= 2
         });
     }
 
@@ -93,9 +92,17 @@ impl BoundedNonceAdmission {
         nonce: &str,
         now: i64,
         retain_until: i64,
-    ) -> Result<mcp_jack::server::nonce::NonceDecision, mcp_jack::server::nonce::NonceAdmissionError>
-    {
-        self.maybe_purge(now);
+    ) -> Result<NonceDecision, NonceAdmissionError> {
+        let _purge_guard = self
+            .purge_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous_purge = self.last_purge.fetch_max(now, Ordering::AcqRel);
+        let newest_purge = self.last_purge.load(Ordering::Acquire);
+        if now > previous_purge {
+            self.purge_entries(newest_purge);
+        }
+
         let key = (key_id.to_owned(), nonce.to_owned());
         match self.entries.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut entry) => {
@@ -106,6 +113,9 @@ impl BoundedNonceAdmission {
                 Ok(NonceDecision::Recorded)
             }
             scc::hash_map::Entry::Vacant(entry) => {
+                if retain_until < newest_purge {
+                    return Err(NonceAdmissionError::Unavailable);
+                }
                 let per_key = self
                     .per_key
                     .entry_sync(key_id.to_owned())
