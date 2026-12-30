@@ -38,6 +38,18 @@ async function withPeer() {
   const reply = await new ShamirClient().execute('default', batch);
   assert.equal(reply.id, 'mk');
   assert.deepEqual(sent, ['default']);
+  await namedForm(batch);
+}
+
+// Without a client: the named form a mcp-jack client carries.
+async function namedForm(batch) {
+  const { fromNamedReply, toNamedRequest, ShamirDbError } = require('@shamir/client-node');
+  const named = await toNamedRequest(batch, { db: 'default' });
+  assert.deepEqual(named.batch.queries, { mk: { create_db: 'shop' } });
+  await assert.rejects(
+    () => fromNamedReply({ kind: 'error', code: 'exists', message: 'Exists', outcome: 'not_applied', retryable: false }),
+    (error) => error instanceof ShamirDbError && error.code === 'exists' && error.outcome === 'not_applied',
+  );
 }
 
 const mode = process.argv[2];

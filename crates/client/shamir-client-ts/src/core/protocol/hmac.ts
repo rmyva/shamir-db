@@ -30,6 +30,8 @@ const REQUEST_TAGS:ReadonlySet<string>=new Set(['set_superuser','set_replicator'
 const OP_TAGS=(Object.keys(TAGS) as Array<keyof typeof TAGS>).filter(k=>!REQUEST_TAGS.has(k));
 /** `true` for a batch operation that has canonical bytes, so it can be signed. */
 export function hasCanonicalForm(op:object):boolean{return OP_TAGS.some(k=>k in op);}
+/** `true` for a request root that has canonical bytes. */
+export function hasCanonicalRequest(op:string):boolean{return REQUEST_TAGS.has(op);}
 function opTag(op:BatchCanonicalOp):keyof typeof TAGS {const found=OP_TAGS.find(k=>k in op);if(!found)throw new TypeError('unsupported canonical operation');return found;}
 /**
  * Whole-operation canonical v2 bytes of a batch operation; `db` is the database

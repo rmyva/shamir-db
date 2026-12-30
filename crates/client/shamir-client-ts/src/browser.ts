@@ -119,7 +119,7 @@ export {
   isCursorHandleLost,
   RETRYABLE_ERROR_CODES,
 } from './core/support/errors.js';
-export type { FaultClientAction, FieldFault, PendingRotation } from './core/support/errors.js';
+export type { FaultClientAction, FieldFault, PendingRotation, RequestOutcome } from './core/support/errors.js';
 export type { CallOptions } from './core/client/client.js';
 export type { RotationInProgress } from './core/protocol/protocol.js';
 // The client signs gated operations itself (`client.signOp`); these are for special cases.

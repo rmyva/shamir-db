@@ -1,11 +1,11 @@
 /** One case -> one `request` row: the named object of the builder and the bytes the client sends. */
 
+import { toNamedRequest, type RootRequest } from '../../../../builders/named/index.js';
 import { encodeDbRequest } from '../../../wire-dict/root/request.js';
 import { lowerForWire } from '../../dictionary-execute.js';
 import { NumericSession } from '../../numeric/session.js';
 import { cacheOf, readOnlyServer, type DictionaryName } from './support/dictionaries.js';
 import { namesOfRequest, noResults } from './support/names.js';
-import { tag } from './tags.js';
 
 export interface NamedCase {
   readonly name: string;
@@ -46,7 +46,7 @@ export async function requestRow(testCase: NamedCase): Promise<Row> {
     db: 'app',
     dictionary,
     covers: testCase.covers,
-    named: tag(request, 'form'),
+    named: toNamedRequest(request as RootRequest),
     hex: hexOf(await requestBytes(request, dictionary)),
     names: await namesOfRequest(request),
   };

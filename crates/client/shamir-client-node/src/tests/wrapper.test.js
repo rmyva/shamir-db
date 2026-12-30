@@ -681,3 +681,50 @@ test('a fault code of a newer server keeps its number', async () => {
     error instanceof wrapper.ShamirDbError && error.code === code
     && !error.retryable && wrapper.isOutcomeUnknown(error));
 });
+
+test('a request becomes the named form without a client', async () => {
+  const { Batch, ddl, offlineSigner, Query, write } = await import('@shamir/client');
+  const query = Query.from('items');
+  assert.deepEqual(await wrapper.toNamedRequest(query, { db: 'shop' }), {
+    op: 'execute', query_version: 5, db: 'shop', batch: { id: 1, queries: { _: { from: 'items' } } },
+  });
+  // The caller may go on with its objects: they are copied before the first await.
+  const row = { qty: 1n << 60n, body: Buffer.from([251, 255]) };
+  const pending = wrapper.toNamedRequest(write.insert('items', row), { db: 'shop' });
+  row.qty = 0n;
+  assert.deepEqual((await pending).batch.queries._.values, [
+    { qty: { $i64: '1152921504606846976' }, body: { $bin: '-_8' } },
+  ]);
+  const drop = Batch.create().add('gone', ddl.dropTable(offlineSigner, 'shop', 'main', 'old'));
+  assert.equal((await wrapper.toNamedRequest(drop, { db: 'shop' })).batch.queries.gone.hmac, undefined);
+  assert.equal((await wrapper.toNamedRequest(drop, { db: 'shop', confirm: true })).batch.queries.gone.hmac, 'confirm');
+  await assert.rejects(() => wrapper.toNamedRequest(query), { code: 'named_form', place: '$.db' });
+});
+
+test('a named reply has the numbers and the errors of this package', async () => {
+  const committed = {
+    tx_id: 1, status: 'committed', snapshot_version: 41, commit_version: 42, materialized: true, visibility: { state: 'visible' },
+  };
+  const reply = await wrapper.fromNamedReply(JSON.stringify({ kind: 'tx_committed', transaction: committed }));
+  assert.deepEqual(reply.transaction, { ...committed, tx_id: 1n, snapshot_version: 41n, commit_version: 42n });
+  const keys = [{
+    kid: 'k', algorithm: 'ed25519', public_key: { $bin: 'AQI' }, fingerprint: 'fp', label: 'l',
+    created_at_ns: 1000, revoked_at_ns: null, credential_version: 4,
+  }];
+  assert.equal((await wrapper.fromNamedReply({ kind: 'auth_keys_listed', keys })).keys[0].credential_version, 4);
+
+  const refusal = {
+    kind: 'error',
+    code: 'validation',
+    message: 'Validation failed',
+    outcome: 'unknown',
+    retryable: false,
+    details: [{ code: 'type_mismatch', repo: 'main', path: ['age'] }],
+  };
+  await assert.rejects(() => wrapper.fromNamedReply(refusal), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'validation' && error.outcome === 'unknown'
+    && !error.retryable && wrapper.isOutcomeUnknown(error)
+    && error.faults[0].fields[0] === 'age' && error.reply.details.length === 1);
+  await assert.rejects(() => wrapper.fromNamedReply('{'), error =>
+    error.code === 'named_form' && wrapper.isOutcomeUnknown(error));
+});

@@ -56,3 +56,4 @@ export { BatchAliasError } from './write/batch-alias-error.js';
 export * from './write/handle.js';
 export * from './stream/subscribe.js';
 export * from './read/cursor.js';
+export * from './named/index.js';

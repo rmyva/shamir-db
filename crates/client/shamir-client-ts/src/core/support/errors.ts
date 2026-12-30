@@ -142,6 +142,12 @@ export function dbFaultDetail(code: string, limit?: unknown): string {
   return typeof limit === 'number' || typeof limit === 'bigint' ? `${text} (limit ${limit})` : text;
 }
 
+/**
+ * What a refused request left: nothing, all of it (only a later step failed),
+ * or nobody knows, so read before anything is repeated.
+ */
+export type RequestOutcome = 'not_applied' | 'applied' | 'unknown';
+
 /** Required client recovery action for the dedicated M1 wire fault codes. */
 export type FaultClientAction =
   | 'correct_or_refresh_selection'
@@ -397,6 +403,10 @@ export class ShamirDbError extends Error {
    * a batch that applies operation by operation; then `retryable` is `false`.
    */
   declare readonly unknownOutcome?: boolean;
+  /** What the refused request left on the server; only a named reply tells it (`fromNamedReply`). */
+  declare readonly outcome?: RequestOutcome;
+  /** The members of that reply: `details` and `fault` with names, `transaction`, `request_id`. */
+  declare readonly reply?: Readonly<Record<string, unknown>>;
 
   constructor(code: string, detail: string, faults: readonly FieldFault[] = []) {
     super(`db error [${code}]: ${detail}`);

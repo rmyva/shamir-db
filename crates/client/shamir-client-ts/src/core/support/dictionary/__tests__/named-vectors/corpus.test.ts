@@ -6,7 +6,9 @@
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { NamedFormError } from '../../../../builders/named/index.js';
 import { expression } from '../../../../builders/read/expression.js';
+import { filter } from '../../../../builders/read/filter.js';
 import { ShamirDbError } from '../../../errors.js';
 import { DictionaryFieldError } from '../../dictionary-cache.js';
 import { hexOf, requestBytes, requestRow, type NamedCase, type Row } from './build-row.js';
@@ -21,10 +23,9 @@ import { requestCoverage } from './coverage.js';
 import { answerTo, replyCases, replyCoverage, replyRow } from './replies.js';
 import { dictionariesJson } from './support/dictionaries.js';
 import { sendRegistering } from './support/names.js';
-import type { Place } from './support/places.js';
 import { UNSENDABLE } from './support/unsendable.js';
 import { visible } from './support/visible.js';
-import { tag, untag } from './tags.js';
+import { tag, untag, type Place } from './tags.js';
 
 const CORPUS = new URL(
   '../../../../../../../../../docs/guide-docs/client-server-protocol-spec/named_vectors.json',
@@ -167,9 +168,16 @@ describe('tags', () => {
     ['written', { $i64: '9007199254740992' }, 1n << 53n],
     ['written', { $i64: '-9223372036854775808' }, -(1n << 63n)],
     ['form', { $u64: '9223372036854775808' }, 1n << 63n],
-    ['expression', { $big: '18446744073709551616' }, 1n << 64n],
-    ['expression', { $big: '-9223372036854775809' }, -(1n << 63n) - 1n],
+    ['filter', { op: 'eq', field: ['n'], value: { $big: '18446744073709551616' } }, filter.eq('n', 1n << 64n)],
+    [
+      'filter',
+      { op: 'in', field: ['n'], values: [{ $big: '-9223372036854775809' }] },
+      filter.in_('n', [-(1n << 63n) - 1n]),
+    ],
     ['data', 1.25, 1.25],
+    ['written', { $f64: '-0' }, -0],
+    ['float', { $f64: '1e+300' }, 1e300],
+    ['float', 5, 5],
     ['reply', { $f64: 'NaN' }, NaN],
     ['reply', { $f64: '-Infinity' }, -Infinity],
     ['reply', { $f64: '-0' }, -0],
@@ -192,8 +200,8 @@ describe('tags', () => {
     expect(visible(untag(json, place))).toEqual(visible(value));
   });
 
-  it('of a float the client does not send as one are refused', () => {
-    for (const value of [NaN, Infinity, -0, 1e300]) expect(() => tag(value, 'written')).toThrow(TypeError);
+  it('of a float that is not finite or has lost digits are refused', () => {
+    for (const value of [NaN, Infinity, 1e300]) expect(() => tag(value, 'written')).toThrow(NamedFormError);
   });
 
   it('tell a member that is not sent from a stored null', () => {

@@ -25,6 +25,7 @@
 //      subscriptions, point reads, operator calls, login keys and signing.
 //   9. **db(name)** (the facade of `@shamir/client`), receipts and
 //      `{ signal }` per call (`facade/`).
+//  10. **toNamedRequest / fromNamedReply** — the named form for mcp-jack.
 //
 // **Why a JS-side wrapper (task #519):** napi-rs 3.x async `#[napi]` fns
 // hard-pin the error type to `napi::Error<Status>`, so a structured error
@@ -481,6 +482,7 @@ function ownError(error) {
     const { unknownOutcome, retryable, clientAction } = error;
     Object.assign(own, { unknownOutcome, retryable, clientAction });
   }
+  if (error.outcome !== undefined) Object.assign(own, { outcome: error.outcome, reply: publicNumbers(error.reply) });
   if (error.transaction !== undefined) own.transaction = publicNumbers(error.transaction);
   return own;
 }
@@ -942,6 +944,23 @@ async function reconcileReceipts(receipts, observe) {
   return sdk.reconcileReceipts(receipts, observe);
 }
 
+/** `toNamedRequest` of `@shamir/client`; the request is copied before anything is awaited. */
+async function toNamedRequest(request, options) {
+  const copy = snapshot(typeof request?.build === 'function' ? request.build() : request);
+  const sdk = await loadSdk();
+  return sdk.toNamedRequest(copy, options);
+}
+
+/** `fromNamedReply` of `@shamir/client`, with the numbers and the errors of this package. */
+async function fromNamedReply(reply) {
+  const sdk = await loadSdk();
+  try {
+    return publicNumbers(sdk.fromNamedReply(reply));
+  } catch (error) {
+    throw ownError(error);
+  }
+}
+
 Object.assign(ShamirClient.prototype, operations({
   native: native.ShamirClient.prototype,
   executorFor,
@@ -967,4 +986,6 @@ module.exports = {
   faultCodeClientAction,
   executeWithReceipts,
   reconcileReceipts,
+  toNamedRequest,
+  fromNamedReply,
 };
