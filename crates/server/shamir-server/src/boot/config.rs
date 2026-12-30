@@ -88,10 +88,13 @@ mod backup_schedule;
 mod backup_schedule_tests;
 mod check;
 pub mod diagnostics;
+mod jack_listener;
 mod limits;
 mod sections;
 #[cfg(test)]
 mod tests;
+
+pub use jack_listener::{JackEncryptionConfig, JackListenerConfig};
 
 pub use backup_schedule::{
     BackupRetentionConfig, BackupScheduleConfig, DailyWindow, ResolvedSchedule,
@@ -269,6 +272,11 @@ pub struct SecurityConfig {
     #[serde(default)]
     #[serde(deserialize_with = "sections::cursors")]
     pub cursors: CursorLimitsConfig,
+    /// Experimental mcp-jack listener settings. Disabled until its server
+    /// implementation is available; enabled configuration is refused.
+    #[serde(default)]
+    #[serde(deserialize_with = "sections::jack_listener")]
+    pub jack_listener: JackListenerConfig,
     /// Per-subnet `auth_init` rate limit (token-bucket, spec §8).
     /// Each `/24` IPv4 or `/64` IPv6 subnet gets this many tokens per
     /// second. Default 10. Must be in `1..=100_000`.
@@ -326,6 +334,7 @@ impl Default for SecurityConfig {
             auth_init_rate_per_second: default_auth_init_rate_per_second(),
             export_root: None,
             rest_listener: None,
+            jack_listener: JackListenerConfig::default(),
         }
     }
 }
@@ -777,6 +786,7 @@ impl Config {
         if let Some(rest) = &self.security.rest_listener {
             validate_rest_listener(rest)?;
         }
+        jack_listener::validate(&self.security.jack_listener)?;
 
         Ok(())
     }

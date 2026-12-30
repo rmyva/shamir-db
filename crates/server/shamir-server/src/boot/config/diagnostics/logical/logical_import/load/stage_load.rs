@@ -3,9 +3,10 @@
 //! database/repositories/tables with their exported settings, then stream
 //! the records — through a fixed pool of loader workers over bounded chunk
 //! channels (`load/parallel.rs`) or, when a test commit
-//! boundary is armed, through the original fully serial path, which keeps
-//! the boundary's deterministic positions. The per-record machinery lives
-//! in `load/record.rs` and is shared by both paths.
+//! boundary is armed, through the serial path, which commits each finished
+//! repository before continuing and keeps boundary positions deterministic.
+//! The per-record machinery lives in `load/record.rs` and is shared by both
+//! paths.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -345,7 +346,7 @@ async fn load_records(
         let mut context = LoadContext::new(boundary, cap_bytes);
         let result = load_records_serial(home, db_name, artifact, cancel, &mut context)
             .await
-            .map(|(records, interners)| {
+            .map(|(records, interners, _peak_open_transactions)| {
                 (
                     records,
                     interners,
@@ -420,15 +421,17 @@ pub(super) fn counter_fields_for_test(counters: Option<(u64, u64, u64, u64)>) ->
 }
 
 /// The original fully serial record-load path, retained for the armed test
-/// commit boundary: one artifact cursor, one shared context, deterministic
-/// commit positions.
+/// boundary: one artifact cursor, one shared context, deterministic commit
+/// positions. A repository's tail is committed before the first row
+/// of the next repository is staged, so only one repository transaction stays
+/// open at a time.
 async fn load_records_serial(
     home: &ShamirDb,
     db_name: &str,
     artifact: &Path,
     cancel: &CancellationToken,
     context: &mut LoadContext<'_>,
-) -> Result<(u64, BTreeMap<String, InternerManager>), LogicalImportError> {
+) -> Result<(u64, BTreeMap<String, InternerManager>, usize), LogicalImportError> {
     let db = home
         .get_db(db_name)
         .ok_or_else(|| load("database disappeared during load".to_string()))?;
@@ -436,14 +439,25 @@ async fn load_records_serial(
     let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
         .map_err(|e| record::artifact_err(e, cancel))?;
     let mut caches = record::LoadCaches::default();
+    let mut peak_open_transactions = 0;
     loop {
         let started = Instant::now();
         let result = reader.next_item();
         context.timings.read_ms += started.elapsed();
         match result.map_err(|e| record::artifact_err(e, cancel))? {
             Some(PortableItem::Record(record)) => {
+                if let Some(previous) = caches
+                    .txs
+                    .keys()
+                    .next()
+                    .filter(|previous| previous.as_str() != record.repository.as_str())
+                    .cloned()
+                {
+                    record::commit_remaining(&previous, &mut caches, context, cancel).await?;
+                }
                 let position = context.stats.records + 1;
                 record::load_record(&db, record, &mut caches, cancel, context, position).await?;
+                peak_open_transactions = peak_open_transactions.max(caches.txs.len());
             }
             Some(_) => continue,
             None => break,
@@ -453,7 +467,22 @@ async fn load_records_serial(
     for name in repos {
         record::commit_remaining(&name, &mut caches, context, cancel).await?;
     }
-    Ok((context.stats.records, caches.interners))
+    Ok((
+        context.stats.records,
+        caches.interners,
+        peak_open_transactions,
+    ))
+}
+
+#[cfg(test)]
+pub(super) async fn load_records_serial_for_test(
+    home: &ShamirDb,
+    db_name: &str,
+    artifact: &Path,
+    cancel: &CancellationToken,
+    context: &mut LoadContext<'_>,
+) -> Result<(u64, BTreeMap<String, InternerManager>, usize), LogicalImportError> {
+    load_records_serial(home, db_name, artifact, cancel, context).await
 }
 
 fn load(message: String) -> LogicalImportError {

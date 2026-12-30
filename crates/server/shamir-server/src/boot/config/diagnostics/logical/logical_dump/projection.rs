@@ -3,6 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
+use shamir_db::engine::db_instance::logical_export::LogicalTable;
+use shamir_db::DbResult;
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{
     AclItem, IdentityItem, IdentityKind, LogicalValue, ResourceRef, SettingItem, SettingKey,
@@ -18,6 +20,32 @@ pub(super) const LEFT_OUT: &str = "not exported by design: credentials, roles an
 
 /// Offline only: the live job refuses such a database instead.
 pub(super) const LEFT_OUT_JOURNAL: &str = "not exported: the schema migration journal";
+
+pub(in crate::boot::config::diagnostics::logical) async fn logical_table_refusal(
+    table: &LogicalTable<'_>,
+) -> DbResult<Option<&'static str>> {
+    let indexed = table.regular_indexes().next().is_some()
+        || table.unique_indexes().next().is_some()
+        || !table.sorted_indexes().is_empty()
+        || table.next_index2(0).await?.is_some();
+    Ok(if indexed {
+        Some("logical-export index descriptors are not implemented")
+    } else {
+        binding_refusal(!table.bindings().is_empty(), !table.transforms().is_empty())
+    })
+}
+
+/// Either kind alone is enough to refuse.
+pub(super) fn binding_refusal(bindings: bool, transforms: bool) -> Option<&'static str> {
+    (bindings || transforms)
+        .then_some("logical-export validator/FK/transform bindings are not implemented")
+}
+
+pub(in crate::boot::config::diagnostics::logical) fn repository_has_default_durability(
+    durability: Option<&QueryValue>,
+) -> bool {
+    matches!(durability, None | Some(QueryValue::Null))
+}
 
 /// Allowlisted projections only. Never serialize catalogue rows or credentials.
 pub(super) struct Projection {
