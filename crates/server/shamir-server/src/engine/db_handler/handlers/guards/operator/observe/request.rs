@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use shamir_connect::server::session::Session;
-use shamir_query_types::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
+use shamir_query_types::admin::observe::{
+    ReadAuditReq, ReadLogReq, ServerMetricsReq, MAX_FILTER_BYTES,
+};
 use shamir_query_types::batch::{BatchError, BatchOp, BatchRequest};
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbResponse;
@@ -17,9 +19,6 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::db_handler::activity::{server_busy_response, InFlightRequest};
 use crate::db_handler::cursor_handlers::error_response;
 use crate::db_handler::{db_error_response, DisconnectCancel, ShamirDbHandler};
-
-/// Longest text of a filter. No target, event or account name comes near it.
-const MAX_FILTER_BYTES: usize = 1024;
 
 /// Bytes of the reply around its body: a map of one entry with its number.
 const ENVELOPE_BYTES: usize = 8;
@@ -159,7 +158,7 @@ pub(super) fn check_filters<const N: usize>(
             .is_some_and(|text| text.len() > MAX_FILTER_BYTES)
     };
     if texts.iter().any(too_long) {
-        return Err(invalid("a filter is longer than 1024 bytes"));
+        return Err(invalid("a text filter is too long"));
     }
     Ok(())
 }
@@ -170,8 +169,9 @@ pub(super) trait Page: Serialize {
 
     fn records(&mut self) -> &mut Vec<Self::Record>;
 
-    /// Count a record that is left out, because no reply has room for it.
-    fn skip(&mut self);
+    /// The only record has no room even alone, by `over` bytes: shorten it, or
+    /// leave it out and count it.
+    fn squeeze(&mut self, over: usize);
 }
 
 /// How large the reply may become, and whether anybody still waits for it.
@@ -184,7 +184,7 @@ impl Room {
     /// Read with fewer and fewer records until the page has room. The server
     /// keeps nothing between two reads, so a page is cut by reading it again:
     /// its continuation belongs to its last record. A record without room even
-    /// alone is counted and left behind, or the reading would never get on.
+    /// alone does not stop the reading, see [`Page::squeeze`].
     pub(super) fn fit<P: Page>(
         &self,
         mut limit: usize,
@@ -202,8 +202,7 @@ impl Room {
                 return Ok(page);
             }
             if records.len() == 1 {
-                records.clear();
-                page.skip();
+                page.squeeze(bytes.saturating_sub(self.cap));
                 return Ok(page);
             }
             limit = kept.max(1);

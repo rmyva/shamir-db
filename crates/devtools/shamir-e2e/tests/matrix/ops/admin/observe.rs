@@ -98,6 +98,7 @@ async fn the_log_is_read(admin: &Client) {
         .await
         .expect("the newest lines");
     assert_eq!(messages(&first), ["two", "one"]);
+    assert!(!first.truncated);
     ring.push(3, Level::Info, TARGET, "three");
     let second = admin
         .read_log("default", of_the_test(first.continuation))

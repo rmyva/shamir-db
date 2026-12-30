@@ -138,6 +138,7 @@ fn a_line_of_the_log_cannot_write_to_the_terminal() {
         "records_returned": "1",
         "lines_lost": "0",
         "restarted": false,
+        "truncated": false,
         "damaged_lines": "0",
         "too_long_lines": "0",
         "continuation": "next"

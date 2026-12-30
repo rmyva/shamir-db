@@ -5,7 +5,9 @@
 use shamir_db::access::{principal64, Actor};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{read_audit, read_log, server_metrics};
-use shamir_query_types::admin::observe::{LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq};
+use shamir_query_types::admin::observe::{
+    LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq, MAX_FILTER_BYTES,
+};
 use shamir_query_types::batch::{BatchOp, BatchRequest};
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
@@ -47,7 +49,7 @@ fn looped(op: BatchOp) -> BatchRequest {
 
 /// Requests that a superuser is refused for what they say.
 fn malformed() -> Vec<BatchOp> {
-    let long = Some("x".repeat(1025));
+    let long = Some("x".repeat(MAX_FILTER_BYTES + 1));
     let unknown = Some("not a continuation".to_owned());
     vec![
         read_log(ReadLogReq {

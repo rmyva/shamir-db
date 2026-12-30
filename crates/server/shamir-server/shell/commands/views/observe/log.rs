@@ -112,6 +112,7 @@ impl LogCli {
 pub(super) struct Notes {
     lost: u64,
     restarted: bool,
+    truncated: bool,
     damaged: u64,
     too_long: u64,
     file_change: Option<LogFileChange>,
@@ -121,6 +122,7 @@ impl Notes {
     fn add(&mut self, reply: &ReadLogReply) {
         self.lost += reply.lost;
         self.restarted |= reply.restarted;
+        self.truncated |= reply.truncated;
         self.damaged += reply.damaged_lines;
         self.too_long += reply.too_long_lines;
         self.file_change = reply.file_change;
@@ -229,6 +231,7 @@ pub(super) fn project(
         "records_returned": lines.len().to_string(),
         "lines_lost": notes.lost.to_string(),
         "restarted": notes.restarted,
+        "truncated": notes.truncated,
         "damaged_lines": notes.damaged.to_string(),
         "too_long_lines": notes.too_long.to_string(),
         "continuation": continuation.as_deref().map(output::sanitize),

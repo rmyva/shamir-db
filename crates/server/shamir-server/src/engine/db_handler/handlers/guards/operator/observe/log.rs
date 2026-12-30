@@ -48,13 +48,8 @@ impl ShamirDbHandler {
                 };
                 let ring = Arc::clone(&self.server_reads.ring);
                 self.in_turn_off_worker(&cancel, move || {
-                    let read = |lines| Ok(ring_page(&ring, &filter, after, lines));
-                    let mut page = room.fit(lines, read)?;
-                    // Passed over for its size, and nothing leads back to it.
-                    if after.is_none() && page.too_long_lines > 0 {
-                        mark_left_out(&mut page);
-                    }
-                    Ok(DbResponse::ReadLog(page))
+                    room.fit(lines, |lines| Ok(ring_page(&ring, &filter, after, lines)))
+                        .map(DbResponse::ReadLog)
                 })
                 .await
             }
@@ -101,28 +96,17 @@ fn ring_page(
 ) -> ReadLogReply {
     let first = after.is_none();
     let mut page = ring.read(filter, after, lines + usize::from(first));
-    let left_out = first && page.records.len() > lines;
+    let truncated = first && page.records.len() > lines;
     page.records.truncate(lines);
-    let mut reply = ReadLogReply {
+    ReadLogReply {
         records: page.records.into_iter().map(from_ring).collect(),
         continuation: Some(Continuation::Ring(page.cursor).encode()),
         ring_id: Some(page.cursor.ring_id),
         lost: page.lost,
         restarted: page.restarted,
+        truncated,
         ..ReadLogReply::default()
-    };
-    if left_out {
-        mark_left_out(&mut reply);
     }
-    reply
-}
-
-/// Lines of the ring that pass the filters are not in the reply, and no
-/// continuation leads to them.
-// PENDING #2804: the body becomes `reply.truncated = true` as soon as the wire
-// has that member; the two callers stay as they are.
-fn mark_left_out(reply: &mut ReadLogReply) {
-    let _ = reply;
 }
 
 /// The file is opened anew for every page: after a rotation another one has the
@@ -211,7 +195,30 @@ impl Page for ReadLogReply {
         &mut self.records
     }
 
-    fn skip(&mut self) {
-        self.too_long_lines += 1;
+    /// The ring cuts its long lines anyway, so one more cut says what the record
+    /// can say. A line of the file is counted like the other long ones.
+    fn squeeze(&mut self, over: usize) {
+        if self.ring_id.is_none() {
+            self.records.clear();
+            self.too_long_lines += 1;
+            return;
+        }
+        for line in &mut self.records {
+            let over = shorten(&mut line.message, over);
+            shorten(&mut line.target, over);
+            line.truncated = true;
+        }
     }
+}
+
+/// Takes `over` bytes off the end of `text`, whole characters only. Returns how
+/// many are still over when the text was shorter.
+fn shorten(text: &mut String, over: usize) -> usize {
+    let before = text.len();
+    let mut end = before.saturating_sub(over);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    over.saturating_sub(before - end)
 }

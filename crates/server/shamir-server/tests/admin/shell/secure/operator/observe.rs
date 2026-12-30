@@ -17,6 +17,7 @@ fn shell_reads_the_log_the_audit_log_and_the_metrics() {
     assert_eq!(newest["records_returned"], "1");
     assert_eq!(newest["records"][0]["message"], "two");
     assert_eq!(newest["records"][0]["level"], "warn");
+    assert_eq!(newest["truncated"], false);
     let after = newest["continuation"].as_str().expect("a continuation");
 
     ring.push(3, LogLevel::Info, TARGET, "three");

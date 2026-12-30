@@ -166,7 +166,8 @@ impl Page for ReadAuditReply {
         &mut self.records
     }
 
-    fn skip(&mut self) {
+    fn squeeze(&mut self, _over: usize) {
+        self.records.clear();
         self.too_long_lines += 1;
     }
 }

@@ -80,6 +80,7 @@ async fn the_ring_goes_on_with_the_lines_written_since() {
     assert_eq!(first.records[0].seq, Some(3));
     assert_eq!(first.records[0].time_ns, Some(3));
     assert_eq!(first.records[0].offset, None);
+    assert!(first.truncated, "line 1 is older, and nothing leads to it");
 
     write(&ring, 4..=6);
     let second = log(&handler, after(&first, 2)).await;
@@ -94,6 +95,31 @@ async fn the_ring_goes_on_with_the_lines_written_since() {
         assert_eq!((page.lost, page.restarted), (0, false));
         assert_eq!(page.ring_id, first.ring_id);
         assert_eq!((page.file_change, page.bytes_read), (None, 0));
+    }
+    assert!(![second, third, last].iter().any(|page| page.truncated));
+}
+
+/// The first page says whether older lines that pass the filters are missing.
+#[tokio::test]
+async fn a_first_page_that_holds_all_matching_lines_is_not_cut() {
+    let (handler, ring) = over_ring(64).await;
+    write(&ring, 1..=9);
+    ring.push(10, Level::Warn, "node", "a warning");
+    ring.push(11, Level::Warn, "node", "a warning");
+    for (min_level, limit, truncated) in [
+        (None, 11, false),
+        (None, 10, true),
+        (Some(LogLevel::Warn), 2, false),
+        (Some(LogLevel::Warn), 1, true),
+        (Some(LogLevel::Error), 1, false),
+    ] {
+        let request = ReadLogReq {
+            min_level,
+            limit: Some(limit),
+            ..ReadLogReq::default()
+        };
+        let page = log(&handler, request).await;
+        assert_eq!(page.truncated, truncated, "{min_level:?} up to {limit}");
     }
 }
 
@@ -173,13 +199,14 @@ async fn a_reply_without_room_has_fewer_lines_and_loses_none() {
         page = log_of(ask_within(&handler, request, 5000).await);
         assert!((1..=4).contains(&page.records.len()), "{numbers:?}");
         numbers.extend(page.records.iter().filter_map(|line| line.seq));
-        assert_eq!(page.lost, 0);
+        assert_eq!((page.lost, page.truncated), (0, false));
     }
     assert_eq!(numbers, (1..=30).collect::<Vec<_>>());
 
     // Without a continuation the newest lines stay.
     let newest = log_of(ask_within(&handler, read_log(ReadLogReq::default()), 5000).await);
     assert_eq!(newest.records[0].seq, Some(30));
+    assert!(newest.truncated);
     assert!((1..=4).contains(&newest.records.len()));
 }
 
@@ -254,7 +281,31 @@ async fn a_continuation_of_another_source_is_refused() {
     }
 }
 
-/// A line that no reply has room for is counted and does not stop the walk.
+/// The place of the next page does not lead back to a line of the ring, so a
+/// long one comes cut.
+#[tokio::test]
+async fn a_line_of_the_ring_without_room_even_alone_comes_cut() {
+    let (handler, ring) = over_ring(8).await;
+    let empty = log(&handler, ReadLogReq::default()).await;
+    ring.push(1, Level::Info, "node", &"\u{5d0}".repeat(1500));
+    write(&ring, 2..=2);
+    let request = read_log(after(&empty, 9));
+    let first = log_of(ask_within(&handler, request, 1000).await);
+    let [line] = first.records.as_slice() else {
+        panic!("one line has room: {first:?}");
+    };
+    assert_eq!((line.seq, line.truncated), (Some(1), true));
+    assert_eq!(line.target, "node");
+    assert!((700..1000).contains(&line.message.len()));
+    assert!(line.message.chars().all(|letter| letter == '\u{5d0}'));
+    assert_eq!(first.too_long_lines, 0, "only lines of the file count");
+    let second = log_of(ask_within(&handler, read_log(after(&first, 9)), 1000).await);
+    assert_eq!(messages(&second), ["line 2"]);
+    assert!(!second.records[0].truncated);
+}
+
+/// A line of the file that no reply has room for is counted and does not stop
+/// the walk.
 #[tokio::test]
 async fn a_line_without_room_even_alone_is_passed_over() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -274,4 +325,6 @@ async fn a_line_without_room_even_alone_is_passed_over() {
     }
     assert_eq!(seen, ["third", "first"]);
     assert_eq!((too_long, continuation), (1, None));
+    let whole = log(&handler, of_file(1, None)).await;
+    assert!(!whole.truncated, "the continuation leads to the rest");
 }
