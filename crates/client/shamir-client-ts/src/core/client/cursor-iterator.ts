@@ -89,7 +89,7 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
   private hasMore = true;
   /** Set once the cursor is known to be closed (drained or explicitly closed). */
   private done = false;
-  /** A fetch whose reply was lost: the server position is unknown. */
+  /** A fetch or open whose reply was lost: the server position is unknown. */
   private lost: Error | undefined;
   /**
    * CR-C1 (R-10): internal serialization chain for `next()`. Two overlapping
@@ -176,10 +176,19 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
     for (;;) {
       if (this.position >= this.buffer.length) {
         if (this._cursorId === undefined) {
-          // First call: open the cursor.
-          const resp = await this.sendRequest(createCursor(this.db, this.query, this.pageSize));
-          if (this.done) return { done: true, value: undefined };
-          this.applyPage(resp);
+          if (this.lost !== undefined) throw this.lost;
+          try {
+            const resp = await this.sendRequest(createCursor(this.db, this.query, this.pageSize));
+            if (this.done) return { done: true, value: undefined };
+            this.applyPage(resp);
+          } catch (err) {
+            if ((err as { unknownOutcome?: unknown } | null)?.unknownOutcome === true) {
+              this.lost = err as Error;
+            }
+            // Without the marker, this failure is not treated as a lost reply;
+            // leave the iterator open so the caller may try opening again.
+            throw this.lost ?? err;
+          }
         } else if (this.hasMore) {
           // Fetching again would skip the lost page: end with the same error.
           if (this.lost !== undefined) throw this.lost;
@@ -282,6 +291,11 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
   }
 
   private async doReturn(): Promise<IteratorResult<CursorRecord>> {
+    if (this._cursorId === undefined && this.lost !== undefined) {
+      // The server may have created a cursor before its reply was lost. The
+      // caller must be told that close could not establish or cancel it.
+      throw this.lost;
+    }
     if (!this.done && this._cursorId !== undefined) {
       this.done = true;
       try {

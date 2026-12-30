@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use shamir_query_builder::batch::Batch;
+use shamir_query_builder::cursor::create_cursor;
 use shamir_query_builder::ddl;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::{TransactionInfo, TransactionStatus};
@@ -253,6 +254,13 @@ fn a_read_that_lost_its_reply_leaves_nothing_unknown() {
     writes.create_db("d", ddl::create_db("shop"));
     let read = execute(&mut reads);
     let write = execute(&mut writes);
+    let cursor = create_cursor(
+        "app",
+        Query::from("items").unwrap_build(),
+        10,
+        "main",
+        [0; 16],
+    );
 
     let lost = || {
         [
@@ -267,6 +275,11 @@ fn a_read_that_lost_its_reply_leaves_nothing_unknown() {
     for error in lost() {
         let error = error.of_request(&read);
         assert!(!error.is_outcome_unknown(), "{error}");
+    }
+    for error in lost() {
+        let error = error.of_request(&cursor);
+        assert!(error.is_outcome_unknown(), "create cursor: {error}");
+        assert!(!error.is_retryable(), "create cursor: {error}");
     }
     for error in lost() {
         let error = error.of_request(&write);
