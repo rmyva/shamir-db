@@ -42,7 +42,7 @@ fn the_text_is_that_of_the_dictionary() {
     let dictionary = dictionary();
     let types = &dictionary["types"];
     let mut lines = vec![WIRE_TEXT.lines().next().unwrap().to_owned()];
-    for name in reachable(types) {
+    for name in reachable(types, &["DbRequest", "DbResponse", "TypedReplyDto"]) {
         let entry = &types[name.as_str()];
         let kind = entry["kind"].as_str().unwrap();
         match kind {
@@ -65,10 +65,9 @@ fn the_text_is_that_of_the_dictionary() {
 }
 
 /// Type names in the order the script visits them.
-fn reachable(types: &Value) -> Vec<String> {
+fn reachable(types: &Value, roots: &[&str]) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
-    let roots = ["DbRequest", "DbResponse", "TypedReplyDto"];
-    let mut pending = VecDeque::from(roots.map(str::to_owned));
+    let mut pending: VecDeque<String> = roots.iter().map(|root| (*root).to_owned()).collect();
     while let Some(name) = pending.pop_front() {
         let entry = &types[name.as_str()];
         if entry.is_null() || order.contains(&name) {
@@ -231,8 +230,7 @@ fn default_variants_are_those_of_the_rust_types() {
 /// Types with a rule and without a table: of `Lowering` (`engine/types.rs`), of
 /// the replies (`walk/engine/types.rs`), and the map of the bindings, which the
 /// rule of its struct reads.
-const RULED: [&str; 24] = [
-    "AbortReason",
+const RULED: [&str; 25] = [
     "CallerId",
     "DictionaryEntry",
     "Edges",
@@ -245,7 +243,9 @@ const RULED: [&str; 24] = [
     "OpAlias",
     "OpTable",
     "OutputSlots",
+    "PackedRecord",
     "Queries",
+    "RecordKey",
     "ReplyFault",
     "RequestId",
     "ResultValue",
@@ -304,10 +304,15 @@ fn the_tables_read_and_name_only_known_types() {
     assert!(unknown.is_empty(), "{unknown:?}");
 }
 
-/// The members of every struct and of every variant that has some.
-fn all_members(tables: &Tables) -> Vec<(String, &[Field])> {
+/// The members of every struct and of every variant that has some, of those a
+/// request can hold.
+fn request_members(tables: &Tables) -> Vec<(String, &[Field])> {
+    let of_requests = reachable(&dictionary()["types"], &["DbRequest"]);
     let mut out = Vec::new();
     for (owner, def) in &tables.types {
+        if !of_requests.iter().any(|name| name == owner) {
+            continue;
+        }
         match def {
             TypeDef::Struct(fields) => out.push(((*owner).to_owned(), fields.as_slice())),
             TypeDef::Enum(def) => {
@@ -337,7 +342,7 @@ const MAY_BE_LEFT_OUT: [(&str, &str); 2] = [
 fn an_option_without_a_default_is_ruled_on() {
     let mut open = Vec::new();
     let mut required = Vec::new();
-    for (owner, fields) in all_members(tables().unwrap()) {
+    for (owner, fields) in request_members(tables().unwrap()) {
         for field in fields {
             let name = format!("{owner}.{}", field.name);
             if field.required {
@@ -372,7 +377,7 @@ fn every_member_name_has_a_case() {
         collect_names(&serde_json::from_str(&case.named).unwrap(), &mut named);
     }
     let mut missing = Vec::new();
-    for (owner, fields) in all_members(tables().unwrap()) {
+    for (owner, fields) in request_members(tables().unwrap()) {
         for field in fields {
             if !named.contains(field.name) && !NOT_IN_THE_FORM.contains(&field.name) {
                 missing.push(format!("{owner}.{}", field.name));

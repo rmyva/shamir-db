@@ -2,29 +2,43 @@
 
 use std::sync::Arc;
 
-use super::{BodyPlan, RootPlan};
+use super::{BodyPlan, Effects, RequestPlan, RootPlan};
 
 /// What the reply to one request is named by: the labels of its columns, its
 /// nested bodies, the repositories of its operations and the dictionaries it
-/// declared. A copy is cheap.
+/// declared. It also knows what a refused request may leave on the server. A
+/// copy is cheap.
 ///
 /// The pages of a cursor are named by the plan of the request that opened it:
 /// keep that plan with the cursor and use it for the replies to `fetch_next`,
 /// whose own plan names no rows.
 #[derive(Debug, Clone)]
 pub struct ReplyPlan {
-    root: Arc<RootPlan>,
+    request: Arc<RequestPlan>,
     /// The scope table of the request: repositories and dictionary instances.
     scopes: Vec<(String, [u8; 16])>,
 }
 
 impl ReplyPlan {
-    pub(crate) fn new(root: Arc<RootPlan>, scopes: Vec<(String, [u8; 16])>) -> Self {
-        Self { root, scopes }
+    pub(crate) fn new(request: Arc<RequestPlan>, scopes: Vec<(String, [u8; 16])>) -> Self {
+        Self { request, scopes }
+    }
+
+    /// The database of the request, whose repositories [`WantedIds`] names. A
+    /// `fetch_next` has none: it is in the plan of the request that opened the
+    /// cursor.
+    ///
+    /// [`WantedIds`]: crate::WantedIds
+    pub fn db(&self) -> Option<&str> {
+        self.request.db.as_deref()
     }
 
     pub(in crate::reply) fn root(&self) -> &RootPlan {
-        &self.root
+        &self.request.root
+    }
+
+    pub(in crate::reply) fn effects(&self) -> &Effects {
+        &self.request.effects
     }
 
     /// The operations of the request, when it was a batch.

@@ -4,7 +4,7 @@
 use shamir_query_types::wire::WireFaultCode;
 
 use crate::json::Place;
-use crate::reply::bytes::{Entries, Reader};
+use crate::reply::bytes::{member, Entries, Reader};
 use crate::NamedError;
 
 /// A fault with the numbers of the wire. It is read as a whole, because the
@@ -33,15 +33,27 @@ impl Fault {
         Self::members(reader, false, at)
     }
 
+    /// A fault of which only the code is known.
+    pub(super) fn of_code(code: u64) -> Self {
+        Self {
+            code,
+            ..Self::default()
+        }
+    }
+
     fn members(reader: &mut Reader<'_>, leaf: bool, at: &Place<'_>) -> Result<Self, NamedError> {
-        let mut fault = Self::default();
+        let code = member(*reader, 0, at)?;
+        let mut code = code.ok_or_else(|| at.refuse("the reply has a fault without its code"))?;
+        let mut fault = Self::of_code(code.number(at)?);
+        // Of a code this version does not know no member is read: it may have
+        // another type and another meaning.
+        if fault.known().is_none() {
+            reader.skip(at)?;
+            return Ok(fault);
+        }
         let mut entries = Entries::open(reader, at)?;
         while let Some(number) = entries.next(reader, at)? {
             let member = match number {
-                0 => {
-                    fault.code = reader.number(at)?;
-                    continue;
-                }
                 1 => return Err(at.refuse("member 1 of a fault is retired")),
                 2 => &mut fault.repo,
                 3 | 4 => {
@@ -73,18 +85,7 @@ impl Fault {
             };
             *member = Some(reader.number(at)?);
         }
-        if !entries.seen(0) {
-            return Err(at.refuse("the reply has a fault without its code"));
-        }
-        // Of a code this version does not know no member is told: its meaning
-        // may differ. Among other refusals it says nothing.
-        if fault.known().is_none() {
-            let code = fault.code;
-            fault = Self {
-                code,
-                ..Self::default()
-            };
-        }
+        // Among other refusals one with an unknown code says nothing.
         fault.faults.retain(|leaf| leaf.known().is_some());
         Ok(fault)
     }

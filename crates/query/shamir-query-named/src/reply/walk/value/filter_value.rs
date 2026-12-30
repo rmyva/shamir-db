@@ -15,6 +15,9 @@ const EXPRESSION: Ty = Ty::Named("FilterExpr");
 const CHOICE: Ty = Ty::Named("Cond");
 const VALUE: Ty = Ty::Named("FilterValue");
 
+/// Marks what cannot be written.
+const UNNAMED: &str = "$unnamed";
+
 /// Variants of `FilterValue` (`read/filter/filter_value.rs`).
 mod id {
     pub(super) const NULL: u64 = 0;
@@ -25,10 +28,15 @@ mod id {
     pub(super) const STRING: u64 = 5;
     pub(super) const ARRAY: u64 = 6;
     pub(super) const FIELD_REF: u64 = 7;
+    pub(super) const QUERY_REF: u64 = 8;
     pub(super) const FN_CALL: u64 = 9;
     pub(super) const EXPR: u64 = 10;
     pub(super) const COND: u64 = 11;
+    pub(super) const PARAM: u64 = 12;
+    pub(super) const LITERAL_KEY: u64 = 13;
+    pub(super) const NAVIGATION: u64 = 14;
     pub(super) const LITERAL_DOCUMENT: u64 = 15;
+    pub(super) const REACTIVE: u64 = 16;
 }
 
 impl<'w> Walk<'w> {
@@ -70,10 +78,29 @@ impl<'w> Walk<'w> {
             id::EXPR => self.expression("$expr", &EXPRESSION, reader, at, scope),
             id::COND => self.expression("$cond", &CHOICE, reader, at, scope),
             id::LITERAL_DOCUMENT => self.document(reader, at, scope),
-            // References into a batch, and the keys and paths of functions that
-            // have no named form in a request either.
-            _ => Err(at.refuse("the reply has an expression without a named form")),
+            _ => {
+                reader.skip(at)?;
+                self.unnamed(number, at)
+            }
         }
+    }
+
+    /// An expression without a named form: references into a batch, and the keys
+    /// and paths `has_key` and its like take. The request half refuses the mark,
+    /// and the rest of the reply is still told.
+    fn unnamed(&mut self, number: u64, at: &Place<'_>) -> Result<(), NamedError> {
+        let what = match number {
+            id::QUERY_REF => "query",
+            id::PARAM => "param",
+            id::LITERAL_KEY => "key",
+            id::NAVIGATION => "path",
+            id::REACTIVE => "event",
+            _ => "expression",
+        };
+        self.out.open_object(at)?;
+        self.out.key(UNNAMED, at)?;
+        self.out.text(what, at)?;
+        self.out.close_object(at)
     }
 
     /// `{key: body}` for `{0: body}`.

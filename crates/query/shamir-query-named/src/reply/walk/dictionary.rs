@@ -70,13 +70,17 @@ impl<'w> Dictionary<'w> {
         self.known(id).ok_or_else(|| {
             let repo = clip(self.repo);
             let declared = self.declared.as_ref();
+            let mut kind = NamedErrorKind::Name;
             let message = match self.names {
-                Names::Foreign(given) => format!(
-                    "field id {id} of repository {repo:?} belongs to the incarnation {}, and the \
-                     names given are those of {}",
-                    shown(declared),
-                    shown(Some(&given))
-                ),
+                Names::Foreign(given) => {
+                    kind = NamedErrorKind::Replaced;
+                    format!(
+                        "field id {id} of repository {repo:?} belongs to the incarnation {}, and \
+                         the names given are those of {}: the repository was replaced",
+                        shown(declared),
+                        shown(Some(&given))
+                    )
+                }
                 Names::Given(given) => format!(
                     "field id {id} has no name in repository {repo:?}, incarnation {}",
                     shown(declared.or(Some(&given.incarnation)))
@@ -87,7 +91,7 @@ impl<'w> Dictionary<'w> {
                     shown(declared)
                 ),
             };
-            at.fail(NamedErrorKind::Name, message)
+            at.fail(kind, message)
         })
     }
 

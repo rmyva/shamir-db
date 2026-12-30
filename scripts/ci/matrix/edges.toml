@@ -48,10 +48,13 @@ flags = ["ts"]
 reason = "the Rust client, the named form, TypeScript and Node tests read the same error replies of a newer server"
 
 [[edge]]
-paths = ["crates/client/shamir-client-ts/src/core/support/errors.ts"]
+paths = [
+  "crates/client/shamir-client-ts/src/core/client/api/repeatable.ts",
+  "crates/client/shamir-client-ts/src/core/support/errors.ts",
+]
 crates = ["shamir-query-named"]
 propagate = "tests"
-reason = "a test of the named form compares its words for the fault codes with those of the TypeScript client"
+reason = "tests of the named form compare its words for the fault codes, and its lists of what a refused request may have left, with those of the TypeScript client"
 
 [[edge]]
 paths = ["docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md"]

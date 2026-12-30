@@ -1,16 +1,19 @@
 //! One record of a result: a row of data or a typed reply
 //! (`read/core/results/query_record.rs`).
 
-use shamir_collections::TFxMap;
+use std::cell::RefCell;
+
+use shamir_types::types::record_id::RecordId;
 
 use crate::json::Place;
 use crate::reply::bytes::{Entries, Reader, Seen, Token};
 use crate::reply::ids::RECORD_ID;
-use crate::reply::out::UserMap;
-use crate::reply::walk::dictionary::Scope;
+use crate::reply::out::{UserMap, Writer};
+use crate::reply::walk::dictionary::{Dictionary, Scope, Source};
 use crate::reply::walk::root::Walk;
 use crate::reply::{Labels, OpKind};
-use crate::NamedError;
+use crate::request::MAIN;
+use crate::{NamedError, NamedErrorKind};
 
 /// Numbers of the rows of data; the typed replies have the others.
 const FULL: u64 = 22;
@@ -90,6 +93,57 @@ impl<'w> Walk<'w> {
         Ok(false)
     }
 
+    /// The key of a stored record: the text its rows have as `_id`.
+    pub(in crate::reply::walk) fn record_key(
+        &mut self,
+        reader: &mut Reader<'_>,
+        at: &Place<'_>,
+    ) -> Result<(), NamedError> {
+        let key = reader.bytes(at)?;
+        match <[u8; 16]>::try_from(key.as_ref()) {
+            Ok(id) => self.out.text(&RecordId(id).to_string(), at),
+            Err(_) => self.out.bytes(&key, at),
+        }
+    }
+
+    /// A stored record as it lies in the journal, which is how a row of data
+    /// travels too. What is no record stays bytes.
+    pub(in crate::reply::walk) fn packed_record(
+        &mut self,
+        reader: &mut Reader<'_>,
+        at: &Place<'_>,
+        scope: &Scope<'w>,
+    ) -> Result<(), NamedError> {
+        let bytes = &reader.bytes(at)?;
+        if self.is_record(bytes, at, scope) {
+            self.full_row(None, &mut Reader::new(bytes), at, scope)
+        } else {
+            self.out.bytes(bytes, at)
+        }
+    }
+
+    /// Whether the bytes are one map of fields: walked once without a text and
+    /// without names. Only another form is no record, a limit is met again.
+    fn is_record(&self, bytes: &[u8], at: &Place<'_>, scope: &Scope<'w>) -> bool {
+        let unasked = RefCell::default();
+        let names = Source::Wanted(&unasked);
+        let mut probe = Walk {
+            tables: self.tables,
+            plan: self.plan,
+            names,
+            out: Writer::silent(),
+        };
+        let scope = &Scope {
+            op: scope.op,
+            dictionary: Dictionary::of(names, self.plan, MAIN),
+        };
+        let reader = &mut Reader::new(bytes);
+        let read = probe
+            .full_row(None, reader, at, scope)
+            .and_then(|()| reader.finish(at));
+        !matches!(read, Err(error) if error.kind == NamedErrorKind::Shape)
+    }
+
     /// The columns of a projection: `{_id, label: value}`.
     fn projected_row(
         &mut self,
@@ -100,29 +154,20 @@ impl<'w> Walk<'w> {
         scope: &Scope<'w>,
     ) -> Result<(), NamedError> {
         let count = reader.map_len(at)?;
-        let taken = match labels.overlapping() {
-            true => Some(last_of_each(labels, count, *reader, at)?),
-            false => None,
+        // A column of that label takes the place of the record id.
+        let id = match labels.record_id() {
+            Some(slot) if has_slot(slot, count, *reader, at)? => None,
+            _ => id,
         };
-        let id = id.filter(|_| {
-            !taken
-                .as_ref()
-                .is_some_and(|taken| taken.contains_key(RECORD_ID))
-        });
         let map = &mut self.out.open_user_map(at)?;
         self.record_id(map, id, at)?;
         let mut seen = Seen::default();
         for _ in 0..count {
             let slot = reader.number(at)?;
             seen.insert(slot, at)?;
-            let label = label(labels, slot, at)?;
-            if taken
-                .as_ref()
-                .is_some_and(|taken| taken.get(label) != Some(&slot))
-            {
-                reader.skip(at)?;
-                continue;
-            }
+            let label = labels.get(slot).ok_or_else(|| {
+                at.refuse(format!("the reply has the unknown output slot {slot}"))
+            })?;
             let here = &at.key(label)?;
             self.out.user_key(map, label, here)?;
             self.data(reader, here, scope)?;
@@ -168,24 +213,17 @@ fn row<'b>(
     Ok((value, id))
 }
 
-/// The slot that keeps each label of a row: the last one, as in the client.
-fn last_of_each<'l>(
-    labels: &'l Labels,
+fn has_slot(
+    slot: u64,
     count: usize,
     mut reader: Reader<'_>,
     at: &Place<'_>,
-) -> Result<TFxMap<&'l str, u64>, NamedError> {
-    let mut last = TFxMap::default();
+) -> Result<bool, NamedError> {
     for _ in 0..count {
-        let slot = reader.number(at)?;
-        last.insert(label(labels, slot, at)?, slot);
+        if reader.number(at)? == slot {
+            return Ok(true);
+        }
         reader.skip(at)?;
     }
-    Ok(last)
-}
-
-fn label<'l>(labels: &'l Labels, slot: u64, at: &Place<'_>) -> Result<&'l str, NamedError> {
-    labels
-        .get(slot)
-        .ok_or_else(|| at.refuse(format!("the reply has the unknown output slot {slot}")))
+    Ok(false)
 }

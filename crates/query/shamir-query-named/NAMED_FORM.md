@@ -162,7 +162,9 @@ is less, while `ne` and `not_in` find it. Smaller numbers are compared with a pl
 3. In `order_by` and `having` a single name is first looked up among the output columns: the `alias` of a
    select item, or the label it has without one (the last part of a field, `count`, `sum_total`, the name of
    a function, `expr`). A column that shows a field under its own name is that field. Two columns of one
-   label are refused. The label stays with the caller, the wire has its number. `{"type": "all"}` is the
+   label are refused, also when one of them is a grouping key, whose label is the last part of its path: the
+   server would fill both with one of the values. A key that is selected as a field has the label of that
+   column. The label stays with the caller, the wire has its number. `{"type": "all"}` is the
    whole record and stands alone, without other columns.
 4. Keys of maps in records are field names at any depth, also those of a map in the `key` of a page, in
    `one_of` and in `functional_args`.
@@ -192,8 +194,8 @@ is less, while `ne` and `not_in` find it. Smaller numbers are compared with a pl
 
 `wanted()` lists, per repository, every field name and its use.
 
-1. `Read`: the whole request only reads. A name without an id becomes the reserved id no dictionary issues,
-   so it matches nothing.
+1. `Read`: the whole request only reads. A name without an id becomes a reserved id no dictionary issues, one
+   for each name of a repository, so it matches nothing.
 2. `Write`: something in the request writes, so all of its names count as written, as the clients do it. The
    caller registers the missing ones under the rights of the user. A name that still has no id is refused by
    `encode` with its place. A name no dictionary takes is refused by `parse`: an empty one, `*`, one with a
@@ -237,7 +239,8 @@ expected; it shows at most 64 characters of the caller's text.
 | `Json` | the text is not JSON |
 | `Limit` | one of the limits of section 2 |
 | `Shape` | the form or a type is wrong, an alias or a label does not exist, no dictionary takes a name |
-| `Name` | a field name or a repository has no id |
+| `Name` | a field name or a repository has no id, a field id of a reply has no name |
+| `Replaced` | only for a reply: the dictionary was replaced, see section 13 |
 | `Internal` | the tables of this crate contradict themselves |
 
 The place is `$` where only the decoder of the server knows the rule: it names members by their numbers.
@@ -254,12 +257,13 @@ the dictionary has by now, and for a member that is missing here.
 ## 11. Replies
 
 The reply to a named request is the JSON text of one `DbResponse`: the object the TypeScript client gives
-its caller, with the exact values of section 3.
+its caller, with the exact values of section 3. Section 16 lists where it differs.
 
 ```
 NamedRequest::reply_plan(names)     what the reply is named by; the names are those given to encode
+ReplyPlan::db()                     the database whose dictionaries name the ids
 wanted_ids(plan, bytes)             the field ids per repository that need a name
-render(plan, bytes, ids, max_bytes) the named JSON
+render(plan, bytes, ids, max_bytes) the outcome of the request, and the named JSON or why there is none
 ```
 
 `bytes` is the numeric reply as the server sends it. The plan comes from the request, because the wire has
@@ -267,7 +271,8 @@ only slots: aliases of operations, labels of output columns, nested bodies, repo
 names an operation was about. The caller reads the names between the two steps from the dictionaries whose
 `incarnation` `wanted_ids` tells.
 
-1. `kind` names the reply; its other members stand beside it:
+1. `kind` names the reply; its other members stand beside it. `error` is the one kind for a request that was
+   refused or did not commit, see section 14:
 
    ```json
    {
@@ -286,20 +291,24 @@ names an operation was about. The caller reads the names between the two steps f
    ```
 
 2. `results`, `execution_plan` and `edge_provenance` have the aliases of the request, without a leading `@`.
-   An operation whose result was not asked for is not in `results`. A text `id` of the batch comes back.
+   An operation whose result was not asked for is not in `results`. `id` is that of the request, a text too.
 3. A row is an object. `_id` is the record id; a field or a column of that name takes its place. A whole
-   record has its field names, a projection the labels of section 4. A grouping key and a column of the same
-   label: the key is given.
+   record has its field names, a projection the labels of section 4.
 4. `value` of a result is the object of aliases of a nested `batch`, one such object per turn of a
-   `for_each`, what a function returned, or the grant of a subscription:
+   `for_each`, what a function returned, or the answer to a subscription:
    `{"subscriptionGrant": true, "sourcesCount": 1, "sub": 9}`, `{"unsubscribeGrant": true, "subId": 9}`.
 5. An administrative operation gives one record: its members by the table all clients share
    (`ADMIN_REPLY_MEMBERS`), or its typed reply. The replies of exports, of `changes_since`, of migrations and
    of `replication_status` keep the number that tells them, `typedReply`. `chmod`, `chown` and `chgrp`
    repeat the resource in the form of the request. The rules of a table are written as `set_table_schema`
    takes them.
-6. A member without a value is left out or `null`, as in the TypeScript client: left out in results,
-   pages, explanations, transactions, activity and rules, `null` in the others.
+6. A member without a value is left out or `null`, as in the TypeScript client:
+   1. left out in results, pages, explanations, transactions, activity, rules, settings of durability and
+      receipts of schema changes;
+   2. as the server sent it, left out or `null`, in the replies of backups, access rights, directories,
+      functions, `describe_repo`, `describe_table`, subscriptions and publications, in stored catalogue rows,
+      in the records of `changes_since` and in the answer to a `subscribe`;
+   3. `null` in the others.
 7. Members this version does not know are passed over; a variant it does not know is refused.
 
 ## 12. Values in replies
@@ -312,30 +321,58 @@ same value.
 2. A map that would read as a tag or as an expression stands in `$map`, by the rule of section 3. It holds
    for everything whose names the user chose: rows, maps in them, aliases.
 3. The wire has no decimals and no sets, so `$dec`, `$big` and `$set` are never written.
-4. `changes_since` gives keys and values of records as `$bin`: the client that asks for them reads them with
-   the dictionary itself.
+4. In `changes_since` the `key` of a change is the text rows have as `_id`, and `value` is the record with its
+   field names. Only what is no record stays `$bin`. `events` of a `repl` pull stay `$bin` too: they are a
+   packed journal for a follower, which reads it with the dictionary of each event.
 5. A value of a function that is the name of a field is that name.
-6. A document as the `default` of a schema rule is written with `$map`, but no request takes it there. A
-   default that is a reference into a batch has no form and is refused.
+6. A document as the `default` of a schema rule is written with `$map`, but no request takes it there. A part
+   of a default that has no named form is `{"$unnamed": "key"}`: the literal keys and paths of `has_key`,
+   `pick`, `omit`, `exists`, `get_path` and `value_nav` (`key`, `path`), and references that mean nothing
+   outside of a request (`query`, `param`, `event`). A request with this mark is refused, so such a rule is
+   not set again without it.
+
+**`_id` is not a field.** It is the record id that stands beside the fields. In a written record the server
+takes `_id` for a name like any other: a row that is sent back with it is stored with a field `_id`, and from
+then on that field hides the record id in every reply. A program that writes rows back does it like this:
+
+1. It takes `_id` out of the row and keeps it apart.
+2. It addresses the record by it, and gives the row without `_id`:
+
+   ```json
+   {
+     "update": "users",
+     "where": {"op": "eq", "field": {"identity": true}, "value": "8C2kCzsB2fJy9MiZos1mS"},
+     "set": {"name": "Ada", "age": 38}
+   }
+   ```
+
+3. It leaves tags as they are: `{"$f64": "5"}` and `{"$map": ...}` are the exact values.
 
 ## 13. Names of ids
 
 1. An id is never written in the place of a name. An id without a name is refused with its repository, the
-   incarnation and the id; so are names of another incarnation than the one the request declared, because
-   after a replacement the same id is another field.
+   incarnation and the id. The kind of the refusal says what helps:
+
+   | Kind | What happened | What helps |
+   |---|---|---|
+   | `Name` | the id has no name in what was given | reading the dictionary again and calling `render` with it |
+   | `Replaced` | the names are of another incarnation than the request declared | nothing: the same id is another field now |
+
 2. The one exception is a fault: there the refusal matters more, see section 14.
 3. `create_cursor` names the rows of all pages: keep its plan with the cursor and use it for the replies to
-   `fetch_next`. The plan of `fetch_next` itself names no rows.
+   `fetch_next`. The plan of `fetch_next` itself names no rows and has no database.
 
-## 14. Refusals of the server
+## 14. Refusals and what they leave
 
-A refusal is an ordinary reply:
+A request that was refused, and a transaction that was not committed, is an `error`:
 
 ```json
 {
   "kind": "error",
   "code": "validation",
   "message": "Validation failed",
+  "outcome": "not_applied",
+  "retryable": false,
   "details": [{"code": "type_mismatch", "repo": "main", "path": ["age"]}],
   "fault": {
     "code": "validation",
@@ -346,14 +383,70 @@ A refusal is an ordinary reply:
 
 1. `code` is the word of the fault code, `message` what it means, in the words of the TypeScript client, with
    `(limit N)` when the fault has a limit. `details` are the refused fields, if there are any.
-2. `fault` has all of the fault: `code`, `repo`, `path` as names, `op_trace` as aliases from the outer body
+2. `outcome` is what this request left on the server, and what a program does next:
+
+   | `outcome` | Meaning | What to do |
+   |---|---|---|
+   | `not_applied` | nothing of it: the server gives this answer before the first change, or a transaction undid all of it | send it again when `retryable` is `true`; otherwise correct what `code` names first |
+   | `applied` | all of it was written, only a later step failed | go on as after a success, and do not send it again |
+   | `unknown` | some, all or nothing of it is in effect | read what it was to change, and send only what is missing |
+
+   `not_applied` needs a proof, `unknown` does not. Where the server gives a code before the first change and
+   also later, the outcome is `unknown`:
+
+   1. A batch that is not transactional commits operation by operation, yet one error answers it all. Only the
+      codes from before the first operation are `not_applied`: the version, the declared dictionaries, the
+      database, the rights of an administrator, a node that only reads, a migration that runs or is in doubt.
+      A batch that only reads and subscribes leaves nothing after any refusal.
+   2. A transactional batch, and a single operation on records, apply as a whole. They are `unknown` for the
+      codes of a commit whose end the server does not know (`wal_requires_reopen`, `wal_durability`,
+      `internal`), for `cancelled` and `result_too_large`, and for `unknown_table` and `server_busy` when a
+      `subscribe` stands beside a write: subscriptions start after the commit. After a `timeout` nothing is
+      left: the deadline counts up to the commit.
+   3. Administrative operations and requests have several steps and commit on their own, in a transaction too.
+      `rename_index` can leave both indexes, `create_scram_user` a user without its roles, `drop_db` a part of
+      the tables. They are `not_applied` for what is checked first: a missing right, a name that is taken or
+      not there, a schema version that is another one.
+   4. In an open transaction (`tx_execute`) the operations on records wait for the commit, so a refused batch
+      is `not_applied` for every code this version knows. If it had already staged something, the transaction
+      can only be rolled back: every later batch and the commit get `tx_rollback_only`. If it had staged
+      nothing, the transaction goes on.
+      `timeout`, `cancelled`, `tx_too_large` and `result_too_large` end it.
+   5. `tx_commit` is `unknown` for `tx_not_found`: it may be the second try of a commit whose reply was lost.
+
+   The outcome is that of the request that was answered. `already_exists` can be the work of an earlier try
+   whose reply was lost.
+3. `retryable` says that the same request can succeed later without anything else being done: at once or after
+   a pause. It is `false` when a write may be in effect; operations that do no more when they run twice, such
+   as `cancel_request`, are no writes here. It is also `false`
+   1. when the request belongs to the leader (`read_only_replica` and its like);
+   2. after a refused or failed `tx_commit`: the program begins a new transaction and repeats all of it, but
+      not the administrative operations it sent by `tx_execute`, which have taken effect;
+   3. in an open transaction, unless the batch only reads and the code is `server_busy`: a write may have been
+      staged before the refusal, and then the transaction can only be rolled back;
+   4. for requests whose challenge is used up (`change_password_verify`, `add_auth_key`).
+4. A commit that did not happen or may not have, and a transactional batch that was rolled back, also have
+   `transaction`: `tx_id`, `status` (`aborted`, `indeterminate`), `reason` or `error` as a code, `abort_code`,
+   `snapshot_version`, `commit_version`. The results of such a batch are empty.
+5. `fault` has all of the fault: `code`, `repo`, `path` as names, `op_trace` as aliases from the outer body
    inwards, `column` as a label, `row_index`, `iteration_index`, `grammar_member`, `numeric_limit`, `faults`.
-3. What cannot be named keeps its number under another member: `path_ids`, `repo_slot`, `op_slots`,
-   `column_slot`.
-4. The code of a newer server is `unknown_fault(N)`, without its other members.
-5. The same fault stands in the replies that carry one: `as_of_visibility_timeout`, a refused subscription, a
-   failed index build, a migration in doubt. A transaction has only the code, in `reason` or `error`, and the
-   refused fields in `faults`. A refusal of `repl` has its number, `fault_code`.
+6. What cannot be named keeps its number under another member: `repo_slot`, `op_slots`, `column_slot`. A path
+   with an unknown field has `null` in its place, and `path_ids` has the ids of the whole path.
+7. The code of a newer server is `unknown_fault(N)`, without its other members.
+
+These replies refuse something and are no `error`:
+
+| Reply | What tells it |
+|---|---|
+| `kind` `as_of_visibility_timeout` | the kind itself; it has `code`, `message`, `outcome`, `retryable` and `fault` like an `error` |
+| `kind` `repl` with `variant` `error` | `fault_code`, a number: this reply is for a follower |
+| the answer to a `subscribe` in a batch | `"subscriptionGrant": false` and the fault in `error`; the other operations ran |
+| `kind` `ddl_op_status`, and `ddl_status` of a result | `state` or the member is `{"failed": {"fault": ...}}` |
+| the replies of migrations | `error`, and `in_doubt_reason` in `in_flight` |
+| `export_status`, `backup_status` | `failure`; `last_error` and `failed_stage` |
+| `kind` `visibility_observed`, `visibility` of a transaction | `state` `pending`: committed, and not to be read yet |
+| a committed transaction with a warning | `error` and `fault` in the transaction or in the `receipt` of a result |
+| an operation whose `when` did not hold | `"skipped": true` |
 
 ## 15. Limits of replies
 
@@ -364,24 +457,36 @@ A refusal is an ordinary reply:
 
 A reply that is cut off, has another type than its member, a number twice or a length it does not hold is
 refused with the place. Nothing is allocated by a declared length. The kinds of `NamedError` are those of
-section 9; `Name` is an id without a name.
+section 9.
+
+**An error of `wanted_ids` or `render` is not a refusal of the request: by then it has run.** `render` tells its
+`outcome` with or without a text, also for a reply over the limit and for one `wanted_ids` refused:
+`Applied` for a success, the `outcome` of section 14 for a refusal. When the reply cannot be read at all it is
+`Unknown`, or `NotApplied` for a request that changes nothing.
 
 ## 16. Where a reply differs from the TypeScript client
 
 | Here | There | Why |
 |---|---|---|
-| `path` of a fault has names, `path_ids` the ids without one | `path` has ids, `fields` the names | a reader of the text has no dictionary |
+| a commit that failed and a batch that was rolled back are `error` | `commit` throws, a batch keeps its kind | a reader of `kind` must not take a failure for a success |
+| `outcome`, for every refusal | `unknownOutcome`, only where it is so | a text has no methods to ask |
+| `unknown` for `wal_requires_reopen`, for a write beside a `subscribe` and for administrative operations and `tx_commit` without a proof | not told | something may have changed |
+| `retryable` is `false` for the codes of a node that only reads, in an open transaction and after a commit | `true` by the code alone | the same request is refused again |
+| `unknown` for operations that may be repeated (`cancel_request`), and for a write refused as `cancelled` or `result_too_large` | not told | something may have changed |
+| `not_applied` for a request that only reads, whatever the code | `internal` and `timeout` count as unknown | nothing can be left |
+| `not_applied` for a transaction after `timeout` and `schema_migration_in_doubt` | unknown | both come before the commit |
+| no `clientAction` | what the application should do next | `code`, `message`, `outcome` and `retryable` have to do |
+| `path` of a fault has names | `path` has ids, `fields` the names | a reader of the text has no dictionary |
 | `details` and `message` stand in the reply | an exception has them | a text has no exceptions |
-| every fault has one form | some have only the number of the code | one form to read |
+| every fault has one form, and all of it stands beside its code | some have only the code | a limit or a field would be lost |
+| a refused subscription has `"subscriptionGrant": false` | `true` | it is no grant |
+| `key` and `value` of `changes_since` are named | bytes, which `name_record` of the Rust client names | the ids inside mean nothing to a reader |
+| `{"$unnamed": ...}` in a default | the variant of the codec | a mark no request takes |
 | whole floats have `$f64` | a number | JavaScript does not tell them apart |
 | a field as a value is its name | a scope and an id | as in the Rust client |
 | no `variant` in the resource of `chmod` | `variant` | the form of the request |
 | `interner_dump` and `interner_touch` have `incarnation` | also the raw members `0` to `3` and `typedReply` | the client keeps them for itself |
-| `$map` around ambiguous maps | the bare object | sent back it would run |
 
-## 17. What has been compared
-
-The tests compare the bytes with those of the Rust builder and with the shared vectors of the wire dictionary
-(`numeric_vectors.json`), and decode every request with `decode_db_request`. The bytes the TypeScript client
-sends have not been compared yet: its corpus, `named_vectors.json`, has no rows (#2833). Where this text says "as
-in the TypeScript client", its source was read.
+Where `repeatable.ts` and `client_action.rs` differ, the more careful one holds: an error about a time that
+cannot be read (`as_of_future_version`, `resync_required` and their like) in a batch that commits operation by
+operation is `unknown`, as in TypeScript; and so is `write_committed_visibility_pending` there.

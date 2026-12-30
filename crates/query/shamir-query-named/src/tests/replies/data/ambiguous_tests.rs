@@ -31,7 +31,7 @@ fn read(fields: Fields<'_>, row: DVal) -> String {
     let reply = batch_with(QueryResult::records_only(vec![QueryRecord::Full(
         row, None,
     )]));
-    let text = String::from_utf8(render(&plan, &reply, &ids, 1 << 12).unwrap()).unwrap();
+    let text = String::from_utf8(render(&plan, &reply, &ids, 1 << 12).text.unwrap()).unwrap();
     let (_, text) = text.split_once(r#""records":["#).unwrap();
     let (text, _) = text.split_once(r#"]}},"execution_plan":"#).unwrap();
     text.to_owned()

@@ -16,20 +16,17 @@ type Path<'j> = Vec<&'j str>;
 pub(in crate::lower) struct ReadShape<'j> {
     /// `SELECT *`: the rows are whole records.
     all: bool,
-    /// Label -> slot for the clauses of the read itself; the first one wins.
-    visible: TMap<Cow<'j, str>, u64>,
-    /// Label -> slot for `$query`; a grouping key hides a column of its name.
+    /// Label -> slot of every column the rows of the reply can have.
     labels: TMap<Cow<'j, str>, u64>,
     /// The source field of each item; `None` for a computed one.
     sources: Vec<Option<Path<'j>>>,
     group_slots: Vec<u64>,
-    /// Every column the rows of the reply can have, in the order of the slots.
-    outputs: Vec<(u64, Cow<'j, str>)>,
 }
 
 impl<'j> ReadShape<'j> {
-    /// The columns of `query`. Two columns of one label are refused: the reply
-    /// could not name them. So is `*` beside a column, as in the decoder.
+    /// The columns of `query`. Two columns of one label are refused, grouping
+    /// keys among them: the server fills both with one of the values. So is `*`
+    /// beside a column, as in the decoder.
     pub(super) fn of(query: Members<'j>, at: &Place<'_>) -> Result<Self, NamedError> {
         let mut shape = Self::default();
         let items = query
@@ -44,7 +41,7 @@ impl<'j> ReadShape<'j> {
                 shape.sources.push(None);
             }
         }
-        shape.add_group_keys(query);
+        shape.add_group_keys(query, at)?;
         Ok(shape)
     }
 
@@ -73,7 +70,7 @@ impl<'j> ReadShape<'j> {
                 Some(alias) => Cow::Borrowed(alias),
                 None => default_label(kind, item),
             };
-            if self.visible.contains_key(&label) {
+            if self.labels.contains_key(&label) {
                 return refuse(
                     index,
                     format!(
@@ -82,23 +79,21 @@ impl<'j> ReadShape<'j> {
                     ),
                 );
             }
-            self.outputs.push((index as u64, label.clone()));
-            self.visible.insert(label.clone(), index as u64);
             self.labels.insert(label, index as u64);
         }
         Ok(())
     }
 
     /// A grouping key takes the slot of the item that selects it, or the next
-    /// free one.
-    fn add_group_keys(&mut self, query: Members<'j>) {
+    /// free one. Its label is the last part of its path.
+    fn add_group_keys(&mut self, query: Members<'j>, at: &Place<'_>) -> Result<(), NamedError> {
         let keys = query
             .get("group_by")
             .and_then(|group| group.get("fields"))
             .and_then(Json::as_array)
             .unwrap_or_default();
         if keys.is_empty() {
-            return;
+            return Ok(());
         }
         let mut selected: TMap<&[&str], u64> = TMap::default();
         for (source, slot) in self.sources.iter().zip(0..) {
@@ -107,7 +102,7 @@ impl<'j> ReadShape<'j> {
             }
         }
         let mut next = self.sources.len() as u64;
-        for path in keys.iter().map(path_of) {
+        for (index, path) in keys.iter().map(path_of).enumerate() {
             let reused = path
                 .as_ref()
                 .and_then(|path| selected.get(path.as_slice()).copied());
@@ -117,12 +112,20 @@ impl<'j> ReadShape<'j> {
             }
             self.group_slots.push(next);
             if let Some(label) = path.and_then(|path| path.last().copied()) {
-                self.visible.entry(Cow::Borrowed(label)).or_insert(next);
+                if self.labels.contains_key(label) {
+                    let group = at.key("group_by")?;
+                    let fields = group.key("fields")?;
+                    return Err(fields.index(index)?.refuse(format!(
+                        "another column has the label of this key, {:?}: select the key as a \
+                         field, with an alias where another column has its name",
+                        clip(label)
+                    )));
+                }
                 self.labels.insert(Cow::Borrowed(label), next);
-                self.outputs.push((next, Cow::Borrowed(label)));
             }
             next += 1;
         }
+        Ok(())
     }
 
     pub(super) fn is_all(&self) -> bool {
@@ -138,7 +141,7 @@ impl<'j> ReadShape<'j> {
     /// addressed as the field it is.
     pub(in crate::lower) fn output_of(&self, field: &Json) -> Option<u64> {
         let path = path_of(field).filter(|path| path.len() == 1 && !self.all)?;
-        let slot = *self.visible.get(*path.first()?)?;
+        let slot = *self.labels.get(*path.first()?)?;
         // Beyond the items are the grouping keys, which are fields.
         let source = self.sources.get(usize::try_from(slot).ok()?)?;
         (*source != Some(path)).then_some(slot)
@@ -150,8 +153,8 @@ impl<'j> ReadShape<'j> {
         at: &Place<'_>,
     ) -> Result<Option<Vec<(u64, String)>>, NamedError> {
         let shape = Self::of(query, at)?;
-        let columns = shape.outputs.into_iter();
-        let columns = columns.map(|(slot, label)| (slot, label.into_owned()));
+        let columns = shape.labels.into_iter();
+        let columns = columns.map(|(label, slot)| (slot, label.into_owned()));
         Ok((!shape.all).then(|| columns.collect()))
     }
 

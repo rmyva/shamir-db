@@ -7,6 +7,7 @@ use shamir_query_types::admin::types::{
 };
 use shamir_query_types::read::TypedReplyDto;
 use shamir_types::access::Actor;
+use shamir_types::types::record_id::RecordId;
 
 use super::receipts::{shared, text, written, Typed};
 
@@ -51,6 +52,18 @@ pub(super) fn exports() -> Vec<Typed> {
             r#"{"typedReply": 2, "cancelled": true}"#,
         ),
     ]
+}
+
+/// A record of the journal: its id and the bytes it is stored as.
+fn put(value: &[u8]) -> ChangesSinceRecordChange {
+    let id: RecordId = "8C2kCzsB2fJy9MiZos1mS".parse().unwrap();
+    ChangesSinceRecordChange {
+        table: text("users"),
+        key: id.0.to_vec(),
+        op: ChangeOpKind::Put,
+        value: Some(value.to_vec()),
+        incarnation: None,
+    }
 }
 
 pub(super) fn changes() -> Vec<Typed> {
@@ -102,6 +115,89 @@ pub(super) fn changes() -> Vec<Typed> {
                 ],
                 "gap_at": null,
                 "visible_through": 15
+            }"#,
+        ),
+        written(
+            "changes with their records",
+            r#"{"changes_since": 1}"#,
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
+                changes_since: 1,
+                events: vec![ChangesSinceEvent {
+                    repo: text("main"),
+                    commit_version: 2,
+                    tx_id: 3,
+                    actor: Actor::System,
+                    timestamp_ns: 4,
+                    changes: vec![
+                        // {name: "ann", body: {$fn: 1}}
+                        put(&[
+                            0x82, 0xc4, 1, 2, 0xa3, b'a', b'n', b'n', 0xc4, 1, 8, 0x81, 0xc4, 1, 9,
+                            1,
+                        ]),
+                        put(&[0x80]),
+                        // No records: a number, a map with a byte behind it, one
+                        // with a text for a key, and one that is cut off.
+                        put(&[5]),
+                        put(&[0x81, 0xc4, 1, 2, 1, 0]),
+                        put(&[0x81, 0xa1, b'a', 1]),
+                        put(&[0x82, 0xc4, 1, 2, 1]),
+                    ],
+                }],
+                gap_at: None,
+                visible_through: Some(2),
+            }),
+            r#"{
+                "typedReply": 4,
+                "changes_since": 1,
+                "events": [
+                    {
+                        "repo": "main",
+                        "commit_version": 2,
+                        "tx_id": 3,
+                        "actor": "System",
+                        "timestamp_ns": 4,
+                        "changes": [
+                            {
+                                "table": "users",
+                                "key": "8C2kCzsB2fJy9MiZos1mS",
+                                "op": "Put",
+                                "value": {"name": "ann", "body": {"$map": {"$fn": 1}}}
+                            },
+                            {
+                                "table": "users",
+                                "key": "8C2kCzsB2fJy9MiZos1mS",
+                                "op": "Put",
+                                "value": {}
+                            },
+                            {
+                                "table": "users",
+                                "key": "8C2kCzsB2fJy9MiZos1mS",
+                                "op": "Put",
+                                "value": {"$bin": "BQ"}
+                            },
+                            {
+                                "table": "users",
+                                "key": "8C2kCzsB2fJy9MiZos1mS",
+                                "op": "Put",
+                                "value": {"$bin": "gcQBAgEA"}
+                            },
+                            {
+                                "table": "users",
+                                "key": "8C2kCzsB2fJy9MiZos1mS",
+                                "op": "Put",
+                                "value": {"$bin": "gaFhAQ"}
+                            },
+                            {
+                                "table": "users",
+                                "key": "8C2kCzsB2fJy9MiZos1mS",
+                                "op": "Put",
+                                "value": {"$bin": "gsQBAgE"}
+                            }
+                        ]
+                    }
+                ],
+                "gap_at": null,
+                "visible_through": 2
             }"#,
         ),
         written(

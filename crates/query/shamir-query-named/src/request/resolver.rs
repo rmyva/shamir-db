@@ -4,12 +4,14 @@ use std::cell::RefCell;
 
 use shamir_collections::TMap;
 
-use super::{NameUse, Names, RepoNames};
+use super::{NameUse, Names, RepoNames, Wanted};
 use crate::json::{clip, Place};
 use crate::{NamedError, NamedErrorKind};
 
 /// The id no dictionary issues: a name nobody has written, in a read
-/// (`dictionary-cache.ts`: `NEVER_ISSUED_FIELD_ID`).
+/// (`dictionary-cache.ts`: `NEVER_ISSUED_FIELD_ID`). Further such names of a
+/// repository count down from it, in the order of the names as there: one id for
+/// two names would be one column or one key twice, which the decoder refuses.
 const NEVER_ISSUED: u64 = u64::MAX;
 
 /// Longest name a dictionary takes, in bytes.
@@ -103,7 +105,34 @@ impl Resolver for Collector {
 
 /// Looks the names up in what the caller resolved.
 #[derive(Debug)]
-pub(crate) struct Lookup<'n>(pub(crate) &'n Names);
+pub(crate) struct Lookup<'n> {
+    names: &'n Names,
+    /// The names of a request nobody has written, per repository, in order.
+    absent: TMap<&'n str, Vec<&'n str>>,
+}
+
+impl<'n> Lookup<'n> {
+    /// `wanted` is what the request with these `names` asks for.
+    pub(crate) fn new(names: &'n Names, wanted: &'n Wanted) -> Self {
+        let absent = wanted.repos.iter().filter_map(|(repo, asked)| {
+            let known = &names.repo(repo)?.ids;
+            let asked = asked.keys().map(String::as_str);
+            let mut absent: Vec<&str> = asked.filter(|name| !known.contains_key(*name)).collect();
+            absent.sort_unstable();
+            Some((repo.as_str(), absent))
+        });
+        Self {
+            names,
+            absent: absent.collect(),
+        }
+    }
+
+    /// The place of `name` among the names nobody has written.
+    fn absent(&self, repo: &str, name: &str) -> u64 {
+        let names = self.absent.get(repo).map_or(&[][..], Vec::as_slice);
+        names.partition_point(|known| *known < name) as u64
+    }
+}
 
 impl Resolver for Lookup<'_> {
     fn field(
@@ -114,7 +143,7 @@ impl Resolver for Lookup<'_> {
         at: &Place<'_>,
     ) -> Result<u64, NamedError> {
         let refuse = |message: String| at.fail(NamedErrorKind::Name, message);
-        let known: &RepoNames = self.0.repo(repo).ok_or_else(|| {
+        let known: &RepoNames = self.names.repo(repo).ok_or_else(|| {
             refuse(format!(
                 "repository {:?} has no dictionary, so its field names have no ids",
                 clip(repo)
@@ -127,7 +156,7 @@ impl Resolver for Lookup<'_> {
                 clip(repo)
             ))),
             Some(id) => Ok(*id),
-            None if usage == NameUse::Read => Ok(NEVER_ISSUED),
+            None if usage == NameUse::Read => Ok(NEVER_ISSUED - self.absent(repo, name)),
             None => Err(refuse(format!(
                 "field {:?} of repository {:?} is not registered",
                 clip(name),
@@ -139,6 +168,6 @@ impl Resolver for Lookup<'_> {
     fn note(&self, _: &str, _: &str, _: NameUse) {}
 
     fn incarnation(&self, repo: &str) -> Option<[u8; 16]> {
-        self.0.incarnation(repo)
+        self.names.incarnation(repo)
     }
 }

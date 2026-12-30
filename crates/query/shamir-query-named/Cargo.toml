@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 shamir-query-types = { path = "../shamir-query-types", default-features = false }
 shamir-collections = { path = "../../foundation/shamir-collections" }
+shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 # Single string and number tokens; the structure is walked without recursion.
 serde_json = "1"
 base64 = "0.22"
@@ -16,7 +17,6 @@ rmp = "0.8.15"
 
 [dev-dependencies]
 shamir-query-builder = { path = "../shamir-query-builder" }
-shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 
 [lib]
 doctest = false

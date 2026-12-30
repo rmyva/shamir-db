@@ -4,5 +4,5 @@
 mod entries;
 mod reader;
 
-pub(super) use entries::{Entries, Seen};
+pub(super) use entries::{member, Entries, Seen};
 pub(super) use reader::{Reader, Token};

@@ -817,6 +817,47 @@ fn nested_bodies() {
     );
 }
 
+/// The server fills both columns with one of the values, so neither is lost in
+/// silence.
+#[test]
+fn a_grouping_key_with_the_label_of_another_column() {
+    let words = "another column has the label";
+    check_entry(
+        r#"{
+            "from": "t",
+            "select": {"items": [{"type": "count_all", "alias": "city"}]},
+            "group_by": {"fields": [["age"], ["address", "city"]]}
+        }"#,
+        ".group_by.fields[1]",
+        words,
+    );
+    check_entry(
+        r#"{
+            "from": "t",
+            "select": {"items": [{"type": "count_all"}]},
+            "group_by": {"fields": [["home", "city"], ["work", "city"]]}
+        }"#,
+        ".group_by.fields[1]",
+        words,
+    );
+    // The key takes the label of the column that selects it.
+    let request = request_of(
+        r#"{
+            "a": {
+                "from": "t",
+                "select": {
+                    "items": [
+                        {"type": "count_all", "alias": "city"},
+                        {"type": "field", "path": ["address", "city"], "alias": "home"}
+                    ]
+                },
+                "group_by": {"fields": [["address", "city"]]}
+            }
+        }"#,
+    );
+    assert!(parse(request.as_bytes()).is_ok());
+}
+
 #[test]
 fn output_columns() {
     let select = |items: &str| format!(r#"{{"from": "t", "select": {{"items": {items}}}}}"#);

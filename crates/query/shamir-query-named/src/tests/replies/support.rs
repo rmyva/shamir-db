@@ -52,7 +52,7 @@ pub(in crate::tests) fn plan_of(request: &str) -> ReplyPlan {
 /// The text of `reply` by the plan of its request.
 pub(in crate::tests) fn by_plan(plan: &ReplyPlan, reply: &[u8]) -> Result<String, NamedError> {
     let wanted = wanted_ids(plan, reply)?;
-    let text = render(plan, reply, &ids_for(&wanted), LIMIT)?;
+    let text = render(plan, reply, &ids_for(&wanted), LIMIT).text?;
     Ok(String::from_utf8(text).unwrap())
 }
 
@@ -82,7 +82,7 @@ pub(in crate::tests) fn unhex(text: &str) -> Vec<u8> {
 
 /// The bytes of a vector the Rust codec, TypeScript and Node share.
 pub(in crate::tests) fn vector(name: &str) -> Vec<u8> {
-    unhex(&vector_hex(name))
+    unhex(vector_hex(name))
 }
 
 pub(in crate::tests) fn encoded(reply: &DbResponse) -> Vec<u8> {

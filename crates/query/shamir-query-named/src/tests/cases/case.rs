@@ -2,6 +2,7 @@
 
 use std::fs::read_to_string;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use serde_json::Value;
 use shamir_query_builder::dict::{DictError, FieldResolver};
@@ -209,7 +210,7 @@ impl Case {
         let bytes = self.encode();
         let expected = match &self.expected {
             Expected::Request(request) => hex(&wire_encode(request).unwrap()),
-            Expected::Vector(name) => vector_hex(name),
+            Expected::Vector(name) => vector_hex(name).to_owned(),
         };
         assert_eq!(hex(&bytes), expected, "{}: other bytes", self.name);
         let decoded = decode_db_request(&bytes)
@@ -240,21 +241,25 @@ pub(in crate::tests) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The vectors the Rust codec, TypeScript and Node share.
-pub(in crate::tests) fn vectors() -> Vec<Value> {
+/// Read once: the file is large, and most cases take their bytes from it.
+static VECTORS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
     );
     serde_json::from_str(&read_to_string(path).unwrap()).unwrap()
+});
+
+/// The vectors the Rust codec, TypeScript and Node share.
+pub(in crate::tests) fn vectors() -> &'static [Value] {
+    &VECTORS
 }
 
 /// The bytes of one of them.
-pub(in crate::tests) fn vector_hex(name: &str) -> String {
+pub(in crate::tests) fn vector_hex(name: &str) -> &'static str {
     vectors()
         .iter()
         .find(|vector| vector["name"] == name && vector["kind"] == "accept")
         .and_then(|vector| vector["hex"].as_str())
         .unwrap_or_else(|| panic!("there is no vector {name}"))
-        .to_owned()
 }

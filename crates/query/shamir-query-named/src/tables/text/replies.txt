@@ -17,12 +17,16 @@ enum TransactionStatus
 - 0 committed unit
 - 1 aborted unit
 - 2 indeterminate unit
+# In an `error`: the fault stands there. `materialized` means nothing here (transaction_info.rs), and
+# there is no `visibility`.
+struct FailedTransaction | 0 tx_id u64 | 1 status TransactionStatus | 2 reason Option<FaultLabel> default;skip=Option::is_none | 3 abort_code Option<u64> default;skip=Option::is_none | 4 error Option<FaultLabel> default;skip=Option::is_none | 5 snapshot_version Option<u64> default;skip=Option::is_none | 6 commit_version Option<u64> default;skip=Option::is_none | 7 materialized Unsaid | 8 visibility Unsaid
 
-# ops/subscription_wire/grant.rs, in the names of the TypeScript client.
+# ops/subscription_wire/grant.rs, in the names of the TypeScript client. `subscriptionGrant` is always
+# true on the wire, also when the subscription is refused; the walk writes what is the case.
 enum SubscriptionResultValue untagged
 - 9 Subscribe newtype | 0 0 SubscribeGrant
 - 10 Unsubscribe newtype | 0 0 UnsubscribeGrant
-struct SubscribeGrant | 0 subscriptionGrant bool | 1 sourcesCount u64 | 2 sub Option<u64> | 3 error Option<WireFault>
+struct SubscribeGrant | 0 granted Unsaid | 1 sourcesCount u64 | 2 sub Option<u64> | 3 error Option<WireFault>
 struct UnsubscribeGrant | 0 unsubscribeGrant bool | 1 subId u64
 
 # read/receipts/typed_reply_id.rs; 3, 14 and 19 are reserved, 22 to 24 are rows of data.
