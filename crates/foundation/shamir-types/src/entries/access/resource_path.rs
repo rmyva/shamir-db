@@ -1,11 +1,13 @@
 use std::fmt;
 
+use crate::core::bounded_text::{bounded_text, LOG_TEXT_BYTES};
 use crate::entries::resource_path_ref::ResourcePathRef;
 
 /// Escape control characters at diagnostic boundaries without changing path identity.
+/// A longer value than [`LOG_TEXT_BYTES`] is cut and says so: a request names it.
 pub fn escape_resource_diagnostic(value: &str) -> String {
     let mut escaped = String::new();
-    for ch in value.chars() {
+    for ch in bounded_text(value, LOG_TEXT_BYTES).chars() {
         if ch.is_control() {
             escaped.extend(ch.escape_default());
         } else {

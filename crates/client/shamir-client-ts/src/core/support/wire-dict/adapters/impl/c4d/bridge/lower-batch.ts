@@ -15,7 +15,7 @@
  *   batch}` — the wire key differs because `SubBatchOp` already owns
  *   `batch`), `SubscribeOp`/`DeliverMode` and `TableRef`.
  *
- * The 95 discriminator keys come from the adapter's own closed variant
+ * The 94 discriminator keys come from the adapter's own closed variant
  * table (`adapters/c4m/batch-op.ts` `BATCH_OP_VARIANTS`), which the
  * existing drift test pins against the Rust `op_kind!` macro, so a new
  * public constructor without a lowering path cannot slip through: an
@@ -26,7 +26,8 @@
  * using the adapter's `{variant, ...payload}` form. Nested migration payloads
  * still resolve through their declared generated/adapter types and refuse
  * unsupported members rather than passing them through.
- * `list_activity`, `list_shape_stats` and `reset_shape_stats` are different:
+ * `list_activity`, `list_shape_stats`, `reset_shape_stats`, `read_log`,
+ * `read_audit` and `server_metrics` are different:
  * their marker is routing data only and is removed before lowering.
  */
 
@@ -38,6 +39,8 @@ import { sliceCodec } from '../../../slice-codec.js';
 import { fieldIdToKey, writeDValNumber } from '../../c4e/dval.js';
 import { OperandExt } from '../../c4j/query-value.js';
 import { DictionaryFieldError } from '../../../../../dictionary/dictionary-cache.js';
+import { isMigrationFloat } from '../../../../../../builders/admin/schema-migration/model/float.js';
+import { isExpression } from '../../../../../../builders/read/expression.js';
 import { dictionaryFor, withRepository } from '../field-path.js';
 import { refTargets } from '../query-path.js';
 import {
@@ -66,7 +69,9 @@ export const BATCH_OP_DISCRIMINATOR_KEYS: ReadonlySet<string> = new Set(
 const BARE_U64_PAYLOADS: ReadonlySet<string> = new Set(['u64', 'RequestExecId', 'CursorId']);
 
 /** Ops whose public discriminator only routes: it is not a payload member. */
-const MARKER_ONLY: ReadonlySet<string> = new Set(['list_activity', 'list_shape_stats', 'reset_shape_stats']);
+const MARKER_ONLY: ReadonlySet<string> = new Set([
+  'list_activity', 'list_shape_stats', 'reset_shape_stats', 'read_log', 'read_audit', 'server_metrics',
+]);
 
 /** The QueryValue write-operand slots, keyed by BatchOp discriminator.
  * `insert_into` is NOT one anymore: its rows lower to id-keyed msgpack
@@ -277,6 +282,13 @@ function repositoryOfOpMembers(value: Record<string, unknown>): string | undefin
   return undefined;
 }
 
+/** The key of an upsert looks for a record: `null` for a missing value would find another one. */
+function refuseMissing(value: unknown): void {
+  if (value === undefined) shapeError('SetOp.key: a required member cannot be undefined');
+  if (typeof value !== 'object' || value === null || value instanceof Uint8Array || isExpression(value)) return;
+  for (const member of Array.isArray(value) ? value : Object.values(value)) refuseMissing(member);
+}
+
 /** Lower one flat BatchOp into the adapter's discriminated object. */
 export function lowerBatchOp(value: unknown, ctx: BridgeContext, lower: LowerFn): Record<string, unknown> {
   if (!isPlainRecord(value)) shapeError('BatchOp requires a "variant"-discriminated object');
@@ -327,6 +339,7 @@ export function lowerBatchOp(value: unknown, ctx: BridgeContext, lower: LowerFn)
     }
     return { variant: wire, [wire]: { variant: operation, ...payload } };
   }
+  if (wire === 'set') refuseMissing(members['key']);
   const operandSlot = OPERAND_SLOTS[wire] !== undefined;
   const opCtx = withRepository(ctx, repositoryOfOpMembers(value));
   const lowered = lower(payloadType, members, operandSlot ? { ...opCtx, operandSlot: true } : opCtx);
@@ -650,6 +663,8 @@ function lowerInsertOp(value: unknown, ctx: BridgeContext, lower: LowerFn): Reco
       if (dictionary === undefined) {
         shapeError('InsertOp values requires a dictionary scope: field names are lowered to FieldIds, never a placeholder');
       }
+      // Of a record a field may be missing, not the record.
+      if (raw.includes(undefined)) shapeError('InsertOp.values: a required member cannot be undefined');
       out['records_idmsgpack'] = raw.map((row) => lowerInsertRowWithTouch(row, dictionary as BridgeDictionary, lower, rowCtx));
       continue;
     }
@@ -721,6 +736,10 @@ function writeRowValue(writer: WireWriter, value: unknown, dictionary: BridgeDic
     writer.writeBin(value);
     return;
   }
+  if (isMigrationFloat(value)) {
+    writer.writeF64(value.value);
+    return;
+  }
   if (typeof value === 'string') {
     writer.writeStr(value);
     return;
@@ -756,14 +775,14 @@ function writeRowValue(writer: WireWriter, value: unknown, dictionary: BridgeDic
 /** Encode one row into its id-keyed msgpack BIN (`records_idmsgpack` item). */
 function encodeInsertRow(row: unknown, dictionary: BridgeDictionary, lower: LowerFn, ctx: BridgeContext): Uint8Array {
   const writer = new WireWriter();
-  writeRowValue(writer, row === undefined ? null : row, dictionary, lower, ctx);
+  writeRowValue(writer, row, dictionary, lower, ctx);
   return writer.finish();
 }
 
 /** Collect the data-map key spellings of one row (skipping operand subtrees,
  * whose names are function/parameter names, not dictionary spellings). */
 function collectRowSpellings(value: unknown, out: string[]): void {
-  if (value === null || value === undefined || !Array.isArray(value) && (typeof value !== 'object' || value instanceof Uint8Array)) {
+  if (value === null || typeof value !== 'object' || value instanceof Uint8Array || isMigrationFloat(value)) {
     return;
   }
   if (Array.isArray(value)) {

@@ -1,7 +1,8 @@
-# Types of the replies, written by hand in the form of wire.txt: the dictionary names them without
-# their members (hand-written codecs), or describes them otherwise than the codec writes them. The
-# source of each is its codec below shamir-query-types/src; the tests encode every type with it. A
-# test fails for a type the dictionary describes in the same way, or with a member that is missing here.
+# Types of the replies, written by hand in the form of wire.txt, where the named form is not the one of
+# the dictionary: other words, members the request has to name, or an envelope that wire.txt does not
+# tell. The source of each is its codec below shamir-query-types/src; the tests encode every type with
+# it. A test fails for a type the dictionary describes in the same way, or with a member that is missing
+# here.
 #
 # `envelope`: on the wire {0: number, 1: payload}. `beside=tag`: the members stand in one map with the
 # number, which is member 0. Types without a line have a rule of their own (src/reply/walk).
@@ -89,16 +90,6 @@ struct CatalogueDestination | 0 db Option<Leaf> | 1 repo Option<Leaf>
 struct CatalogueReceipt | 0 artifact_digest Option<Leaf> | 1 source_db Option<Leaf> | 2 source_repo Option<Leaf> | 3 source_identity Option<CatalogueIdentity> | 4 schema_digest Option<Leaf> | 5 source_version Option<Leaf> | 6 local_baseline Option<Leaf>
 struct CatalogueIdentity | 0 lineage_id Option<Leaf> | 1 history_epoch Option<Leaf>
 
-# read/receipts/service/replication_catalogue.rs
-struct ListSubscriptionsReceipt | 0 subscriptions Vec<SubscriptionCatalogueRow>
-struct SubscriptionCatalogueRow | 0 name String | 1 upstream String | 2 publication String | 3 profile String | 4 binding_version u64 | 5 binding_generation u64 | 6 binding_destinations Vec<BindingDestination> | 7 state String | 8 seed_receipt Option<Option<SeedReceiptRow>> | 9 resync_from_receipt Option<Option<SeedReceiptRow>> | 10 quarantined Option<Option<bool>> | 11 last_terminal_reason Option<Option<String>> | 12 status_message Option<Option<String>> | 13 seed_resume_validated Option<Option<bool>>
-struct BindingDestination | 0 db String | 1 repo String
-struct SeedReceiptRow | 0 artifact_digest String | 1 source_db String | 2 source_repo String | 3 source_identity SeedIdentityRow | 4 schema_digest String | 5 source_version u64 | 6 local_baseline u64
-struct SeedIdentityRow | 0 lineage_id [u8;16] | 1 history_epoch u64
-struct ListPublicationsReceipt | 0 publications Vec<PublicationCatalogueRow>
-struct PublicationCatalogueRow | 0 name String | 1 scopes Vec<PublicationScope>
-struct PublicationScope | 0 db String | 1 repo Option<Option<String>> | 2 table Option<Option<String>>
-
 # read/receipts/base/schema_receipt.rs; `OpTable` stands under the name of the operation.
 enum SchemaReceiptDto envelope
 - 52 set_table_schema newtype | 0 0 SchemaMutationReceipt
@@ -110,15 +101,11 @@ struct SchemaMutationReceipt | 0 table OpTable | 1 repo Option<Option<String>> |
 struct ListIndexesReceipt | 0 target Unsaid | 1 indexes Vec<SchemaIndexEntry>
 struct SchemaIndexEntry | 0 name String | 1 unique bool | 2 kind Option<Option<String>>
 struct DescribeTableReceipt | 0 table OpTable | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64 | 4 indexes Vec<SchemaIndexEntry> | 5 validators Vec<ValidatorBindingDto> | 6 retention Option<Option<Retention>> | 7 buffer Option<Option<BufferConfigDto>> | 8 owner Option<Option<String>> | 9 group Option<Option<String>> | 10 mode Option<Option<u32>>
-struct ValidatorBindingDto | 0 validator_id String | 1 priority u16
 
 # read/receipts/service/repo_receipt.rs
 enum RepoReceiptDto envelope
 - 0 describe_repo newtype | 0 0 DescribeRepoReceipt
 - 1 alter_repo_durability newtype | 0 0 AlterRepoDurabilityReceipt
-struct DescribeRepoReceipt | 0 describe_repo String | 1 repo String | 2 engine String | 3 path Option<Option<String>> | 4 durability RepoDurability | 5 durability_override Option<Option<RepoDurability>> | 6 lineage_id Option<Option<String>> | 7 history_epoch Option<Option<u64>>
-struct AlterRepoDurabilityReceipt | 0 altered_repo String | 1 altered bool | 2 durability RepoDurability
-struct RepoDurability | 0 wal_commit Option<Option<RepoWalCommit>> | 1 wal_retention_max_bytes Option<Option<u64>> | 2 on_wal_retention_exceeded Option<Option<RepoRetentionOverflow>> | 3 replication_serve Option<Option<RepoReplicationServe>> | 4 changelog_retention_max_age_secs Option<Option<u64>> | 5 changelog_retention_max_bytes Option<Option<u64>>
 enum RepoWalCommit
 - 0 buffered unit
 - 1 synced unit
@@ -135,11 +122,6 @@ enum AccessReceiptDto envelope
 - 1 chmod newtype | 0 0 ChmodAckReceipt
 - 2 chown newtype | 0 0 ChownAckReceipt
 - 3 chgrp newtype | 0 0 ChgrpAckReceipt
-struct AccessTreeReceipt | 0 resources AccessTreeNode | 1 functions Vec<AccessTreeNode> | 2 principals AccessPrincipals
-struct AccessTreeNode | 0 name String | 1 kind String | 2 owner u64 | 3 owner_name Option<Option<String>> | 4 group Option<Option<u64>> | 5 group_name Option<Option<String>> | 6 mode u32 | 7 setuid bool | 8 children Option<Option<Vec<AccessTreeNode>>> | 9 builtin Option<Option<bool>>
-struct AccessPrincipals | 0 users Vec<AccessPrincipal> | 1 groups Vec<AccessGroup>
-struct AccessPrincipal | 0 id u64 | 1 name String
-struct AccessGroup | 0 id u64 | 1 name String | 2 members Vec<AccessPrincipal>
 struct ChmodAckReceipt | 0 chmod ResourceRef | 1 mode u16
 struct ChownAckReceipt | 0 chown ResourceRef | 1 owner u64
 struct ChgrpAckReceipt | 0 chgrp ResourceRef | 1 group Option<Option<u64>>
@@ -148,8 +130,6 @@ struct ChgrpAckReceipt | 0 chgrp ResourceRef | 1 group Option<Option<u64>>
 enum FunctionValidatorReceiptDto envelope
 - 0 describe_function newtype | 0 0 DescribeFunctionReceipt
 - 1 list_validators newtype | 0 0 ListValidatorsReceipt
-struct DescribeFunctionReceipt | 0 name String | 1 lang String | 2 origin Option<Option<String>> | 3 abi Option<Option<u32>> | 4 hash Option<Option<String>> | 5 size Option<Option<u64>> | 6 optimize FunctionTierMode | 7 tier Option<Option<DescribeFunctionTier>> | 8 state DescribeFunctionState | 9 lang_version Option<Option<u32>>
-struct DescribeFunctionTier | 0 tier FunctionTierKind | 1 mode FunctionTierMode | 2 calls_observed u64 | 3 upgrade_state FunctionUpgradeState
 enum FunctionTierKind
 - 0 fast unit
 - 1 optimized unit
@@ -167,16 +147,11 @@ enum DescribeFunctionState beside=kind
 - 0 loaded unit
 - 1 unloadable struct | 1 reason String
 - 2 corrupt struct | 1 expected String | 2 actual String
-struct ListValidatorsReceipt | 0 validators Vec<ValidatorBindingRow> | 1 table String
-struct ValidatorBindingRow | 0 validator_id String | 1 priority u16
 enum ListDirectoryReceipt envelope
 - 4 users newtype | 0 0 Vec<UserDirectoryEntry>
 - 5 functions newtype | 0 0 Vec<FunctionDirectoryEntry>
 - 6 validators newtype | 0 0 Vec<ValidatorDirectoryEntry>
 - 7 function_folders newtype | 0 0 Vec<String>
-struct UserDirectoryEntry | 0 name String | 1 principal64 u64 | 2 superuser bool | 3 database Option<Option<String>>
-struct FunctionDirectoryEntry | 0 name String | 1 kind String
-struct ValidatorDirectoryEntry | 0 id String | 1 name String | 2 kind String | 3 bound_in Vec<String>
 
 # read/receipts/service/buffer_config.rs
 struct BufferConfigReceipt | 0 config Option<Option<BufferConfigDto>> | 1 op_kind Unsaid | 2 table OpTable | 3 repo String
@@ -191,11 +166,3 @@ enum BackupReceiptDto envelope
 - 0 start newtype | 0 0 StartBackupReceipt
 - 1 status newtype | 0 0 StatusBackupReceipt
 - 2 cancel newtype | 0 0 CancelBackupReceipt
-struct StartBackupReceipt | 0 backup_id String | 1 destination String
-struct StatusBackupReceipt | 0 backup_id String | 1 destination String | 2 dest_dir Option<Option<String>> | 3 started_at_unix_ns String | 4 running bool | 5 cancel_requested bool | 6 stage String | 7 progress BackupProgress | 8 excluded_repos Vec<String> | 9 repos_in_snapshot u64 | 10 repos_created_during u64 | 11 last_error Option<Option<String>> | 12 schedule Option<Option<BackupSchedule>>
-struct CancelBackupReceipt | 0 cancelled bool
-struct BackupProgress | 0 stage String | 1 failed_stage Option<Option<String>> | 2 started_at_unix_ns String | 3 per_repo Vec<BackupRepoProgress> | 4 last_error Option<Option<String>>
-struct BackupRepoProgress | 0 repo String | 1 bytes_hashed u64 | 2 files_hashed u64
-struct BackupSchedule | 0 enabled bool | 1 interval_seconds u64 | 2 window Option<Option<String>> | 3 keep_last u64 | 4 run_on_start bool | 5 next_run_unix_ns Option<Option<String>> | 6 last_run Option<Option<BackupScheduleLastRun>> | 7 runs BackupScheduleRuns
-struct BackupScheduleLastRun | 0 started_at_unix_ns String | 1 result String | 2 stage String | 3 reason Option<Option<String>>
-struct BackupScheduleRuns | 0 scheduled_started u64 | 1 scheduled_skipped_busy u64 | 2 scheduled_skipped_window u64 | 3 scheduled_failed u64 | 4 scheduled_completed u64 | 5 failure_streak u64 | 6 retention_deleted u64 | 7 retention_failed u64

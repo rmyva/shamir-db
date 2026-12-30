@@ -13,6 +13,8 @@
 
 mod boot_error;
 mod bootstrap_mode;
+mod jack;
+#[path = "server_launcher/support/boot/meta_sinks.rs"]
 mod meta_sinks;
 mod server_handle;
 mod server_launcher;

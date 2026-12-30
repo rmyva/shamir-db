@@ -12,16 +12,19 @@ pub enum JobKind {
     LockRelease,
     /// The removal of a closed result cursor.
     CursorCleanup,
+    /// A read of the server log or of the audit log.
+    ServerRead,
 }
 
 impl JobKind {
     /// Every kind, in declaration order.
-    pub const ALL: [JobKind; 5] = [
+    pub const ALL: [JobKind; 6] = [
         JobKind::ScramDerivation,
         JobKind::OnlineBackup,
         JobKind::DirectoryWrite,
         JobKind::LockRelease,
         JobKind::CursorCleanup,
+        JobKind::ServerRead,
     ];
 
     /// The operator-facing label.
@@ -32,6 +35,7 @@ impl JobKind {
             Self::DirectoryWrite => "user directory write",
             Self::LockRelease => "record lock release",
             Self::CursorCleanup => "cursor cleanup",
+            Self::ServerRead => "log or audit read",
         }
     }
 }

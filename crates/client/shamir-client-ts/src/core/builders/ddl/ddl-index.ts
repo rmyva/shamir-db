@@ -37,7 +37,7 @@ export function createIndex(
     fts_tokenizer?: string;
     fts_language?: string;
     functional_op?: string;
-    functional_args?: import('../../types/write/write.js').WireValue[];
+    functional_args?: import('../../types/write/write.js').DataValue[];
     vector_dim?: number;
     vector_metric?: string;
     /** V5.2 #411 — `"sq8"` enables SQ8 scalar quantization. Opt-in. */
@@ -411,7 +411,7 @@ export function functionalIndex(
   field: string[],
   func: string,
   opts?: {
-    args?: import('../../types/write/write.js').WireValue[];
+    args?: import('../../types/write/write.js').DataValue[];
     repo?: string;
     if_not_exists?: boolean;
   },

@@ -1,7 +1,7 @@
 use crate::config::LoggingConfig;
 use crate::logging::{
-    batched_file_writer, current_mask, init_for, lost_log_lines, reload, reopen, set_mask,
-    set_namespace_level, BatchedSender, LogGuard, LogMask, SinkMode,
+    batched_file_writer, current_mask, init_for, log_file, lost_log_lines, reload, reopen,
+    set_mask, set_namespace_level, BatchedSender, LogGuard, LogMask, SinkMode,
 };
 use crate::ops::{global_log_ring, LogFilter};
 use serial_test::serial;
@@ -125,6 +125,7 @@ fn the_ring_gets_the_lines_of_the_log_file_through_the_same_mask() {
     let path = dir.path().join("server.log");
     let guard = start_logging(Some(&path));
     assert!(matches!(guard, LogGuard::File(_)));
+    assert_eq!(log_file(), Some(path.as_path()));
     assert_eq!(lines_of_the_ring(), ["shown at debug", "shown at info"]);
     drop(guard);
     let text = std::fs::read_to_string(&path).expect("log file");
@@ -141,6 +142,7 @@ fn the_ring_gets_the_lines_of_the_log_file_through_the_same_mask() {
 fn the_ring_is_filled_when_the_log_goes_to_stdout() {
     let guard = start_logging(None);
     assert!(matches!(guard, LogGuard::Stdout(_)));
+    assert_eq!(log_file(), None);
     assert_eq!(lines_of_the_ring(), ["shown at debug", "shown at info"]);
 }
 
@@ -150,5 +152,6 @@ fn the_ring_is_filled_when_the_log_file_does_not_open() {
     let dir = tempfile::tempdir().expect("tempdir");
     let guard = start_logging(Some(&dir.path().join("missing").join("server.log")));
     assert!(matches!(guard, LogGuard::Stdout(_)));
+    assert_eq!(log_file(), None);
     assert_eq!(lines_of_the_ring(), ["shown at debug", "shown at info"]);
 }

@@ -21,14 +21,12 @@ import type { StrictReader } from '../primitives/reader.js';
 import type { WireWriter } from '../primitives/writer.js';
 
 // ---------------------------------------------------------------------------
-// GetRecord (numeric round). The generated `DB_REQUEST_PAYLOAD_FIELDS
-// ['get_record']` table predates the scope fence: the Rust variant
-// (db_message.rs GetRecord) gained the mandatory member 4 `scopes`
+// GetRecord (numeric round). The mandatory member 4 `scopes`
 // (`with = "scope_table_wire"`: an array of exact 2-tuples
-// `[repo: str, incarnation: bin16]`), and member 3 `key` is the STRICT
-// `record_id_wire` form — a msgpack bin-8 (0xc4) of exactly 16 bytes,
-// never str/array. Because `ids/generated` is read-only, the variant is
-// implemented locally here as a full payload reader/encoder override.
+// `[repo: str, incarnation: bin16]`) has no table codec, and member 3 `key`
+// is the STRICT `record_id_wire` form — a msgpack bin-8 (0xc4) of exactly 16
+// bytes, never str/array. The variant is therefore implemented here as a full
+// payload reader/encoder override of `DB_REQUEST_PAYLOAD_FIELDS['get_record']`.
 // ---------------------------------------------------------------------------
 
 const GET_RECORD_STRINGS: readonly string[] = Object.freeze(['db', 'repo', 'table']);
@@ -163,9 +161,9 @@ function writeGetRecord(writer: WireWriter, value: unknown): void {
 }
 
 // ---------------------------------------------------------------------------
-// CreateCursor (numeric round, v5 scope fence). The generated
-// `DB_REQUEST_PAYLOAD_FIELDS['create_cursor']` table predates the mandatory
-// member 4 `scopes` (`with = "scope_table_wire"`): an array of exact
+// CreateCursor (numeric round, v5 scope fence). The mandatory member 4
+// `scopes` of `DB_REQUEST_PAYLOAD_FIELDS['create_cursor']`
+// (`with = "scope_table_wire"`) has no table codec: an array of exact
 // 2-tuples `[repo: str, incarnation: bin16]` (`wire/db_message.rs` 309-326,
 // 497-600; `cursor_roots_tests.rs` 24-75). Member 0 `query_version`
 // defaults to 0 when absent; members 1 `db`, 2 `query` (ReadQuery),
@@ -293,7 +291,7 @@ const DEPTH_BUDGET = SLICE_DEPTH_BUDGET;
 const PAYLOAD_READERS: RootPayloadReaders = {
   ...payloadReadersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET),
   ...payloadEnumReadersFromTables(PAYLOAD_ENUM_TABLES, SLICE_CODEC, DEPTH_BUDGET),
-  // Numeric round: `get_record` gains the mandatory scope fence (member 4).
+  // The scope fence (member 4 of both) has no table codec.
   'get_record': (reader: StrictReader) => readGetRecord(reader),
   'create_cursor': (reader: StrictReader) => readCreateCursor(reader),
 };

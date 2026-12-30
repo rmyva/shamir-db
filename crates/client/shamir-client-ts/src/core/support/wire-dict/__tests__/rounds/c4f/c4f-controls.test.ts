@@ -15,6 +15,7 @@ import { ADAPTER_MEMBER_STRUCT_SEEDS, BASE58_MEMBER_STRUCT_SEEDS, C4F_SLICE_ADDI
 import { SLICE_STRUCTS, SLICE_ADAPTERS, SLICE_EXT_ENUMS } from '../../../ids/generated/nested.gen.js';
 import { DB_RESPONSE_PAYLOAD_FIELDS } from '../../../ids/generated/ids.gen.js';
 import { generateNestedTables } from '../../../ids/generate-nested.js';
+import { clientSnapshot } from '../../../ids/pinned-member-facts.js';
 import { SLICE, memberAdmissible, sliceSelection } from '../../../ids/__tests__/adapter-mirror.js';
 
 /** The part of the snapshot the mutated-snapshot control reads. */
@@ -39,7 +40,7 @@ const snapshotUrl = new URL(
   import.meta.url,
 );
 const committedNestedUrl = new URL('../../../ids/generated/nested.gen.ts', import.meta.url);
-const snapshot = JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot;
+const snapshot = clientSnapshot(JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot);
 const committedNested = readFileSync(committedNestedUrl, 'utf8');
 
 interface StructFieldRow {

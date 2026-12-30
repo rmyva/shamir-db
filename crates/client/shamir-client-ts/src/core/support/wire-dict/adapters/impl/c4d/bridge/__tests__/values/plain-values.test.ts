@@ -8,13 +8,16 @@ import { describe, expect, it } from 'vitest';
 
 import '../../../../../../root/request.js';
 import { lowerDbRequest } from '../../db-bridge.js';
+import { migrationFloat as float } from '../../../../../../../../builders/admin/schema-migration/model/float.js';
 import { expression } from '../../../../../../../../builders/read/expression.js';
 import { filter } from '../../../../../../../../builders/read/filter.js';
 import { Query } from '../../../../../../../../builders/read/query.js';
+import { select, selectExpr } from '../../../../../../../../builders/read/select.js';
 import { insert, update, upsert } from '../../../../../../../../builders/write/write.js';
 import { addSchemaRule, field } from '../../../../../../../../builders/ddl/index.js';
 import { DictionaryCache, RepoDictionaryScope } from '../../../../../../../dictionary/dictionary-cache.js';
 
+import type { WriteValue } from '../../../../../../../../types/write/write.js';
 import type { BridgeDictionary } from '../../lower-schema.js';
 
 function scope(): BridgeDictionary {
@@ -53,9 +56,12 @@ class Hidden {
   }
 }
 
+/** What a deep copy makes that keeps the class. */
+const copiedFloat: unknown = Object.assign(Object.create(Object.getPrototypeOf(float(5)) as object), { value: 5 });
+
 const ODD: readonly unknown[] = [
   new Date(0), new Map([['a', 1]]), new Set([1]), new Float32Array(1), /a/, new Hidden(),
-  { toJSON: () => 'x' },
+  { toJSON: () => 'x' }, copiedFloat,
 ];
 
 const SLOTS: readonly (readonly [string, (value: never) => object])[] = [
@@ -98,6 +104,28 @@ describe('bridge: a value that is no plain value', () => {
     // A one-entry map under `a`: fixmap, key bin, fixmap, not the marker cb.
     expect(nested![0]).toBe(0x81);
     expect(nested!.includes(0xcb)).toBe(false);
+  });
+});
+
+describe('a missing value', () => {
+  const missing = undefined as never;
+
+  it('is refused in the key of an upsert, where null would find another record', () => {
+    const keys: readonly WriteValue[] = [{ a: missing }, { a: 1, b: missing }, { a: { b: [missing] } }, missing];
+    for (const key of keys) {
+      expect(() => lowered(upsert('t', key, { b: 1 }))).toThrow(/a required member cannot be undefined/);
+    }
+    expect(() => lowered(upsert('t', { a: null }, { b: 1 }))).not.toThrow();
+  });
+
+  it('is refused as a record', () => {
+    expect(() => lowered(insert('t', [{ a: 1 }, missing]))).toThrow(/a required member cannot be undefined/);
+  });
+
+  it('is null as a field of a record', () => {
+    expect(lowered(insert('t', { a: missing }))).toEqual(lowered(insert('t', { a: null })));
+    expect(lowered(upsert('t', { a: 1 }, { b: missing }))).toEqual(lowered(upsert('t', { a: 1 }, { b: null })));
+    expect(lowered(update('t').set({ a: [missing] }).build())).toEqual(lowered(update('t').set({ a: [null] }).build()));
   });
 });
 
@@ -167,6 +195,29 @@ describe('float and unsigned members', () => {
       const where = filter.vectorSimilarity(['a'], [1], 2, { oversample: bad });
       expect(() => lowered(Query.from('t').where(where).build())).toThrow(/finite/);
     }
+  });
+
+  it('writes what float() returns as a float in every slot', () => {
+    const [row] = lowered(insert('t', { a: float(5) }))['records_idmsgpack'] as Uint8Array[];
+    expect([...row!].slice(-9)).toEqual([0xcb, 0x40, 0x14, 0, 0, 0, 0, 0, 0]);
+    expect(lowered(update('t').set({ a: [float(-0), 5] }).build())['set'])
+      .toEqual({ entries: [{ key: 1n, value: [{ f64: -0 }, 5] }] });
+    const read = lowered(Query.from('t').where(filter.in_('a', [float(5), float(1e300), 5])).build());
+    expect(read['where']).toMatchObject({
+      values: [{ variant: 'Float', value: 5 }, { variant: 'Float', value: 1e300 }, { variant: 'Int', value: 5 }],
+    });
+    const rule = field(['a']).f64().min(float(5)).max(5).oneOf([float(5), { b: float(-0) }]).build();
+    expect(lowered(addSchemaRule('t', rule))['rule']).toMatchObject({
+      min: { variant: 'F64', '0': 5 },
+      max: { variant: 'Int', '0': 5 },
+      one_of: [{ f64: 5 }, { entries: [{ key: 2n, value: { f64: -0 } }] }],
+    });
+    const page = lowered(Query.from('t').orderByAsc('a').after([float(5), 5]).build());
+    expect(page['pagination']).toMatchObject({ key: [{ f64: 5 }, 5] });
+    const constants = [select.expr(selectExpr.literal(float(5)), 'x'), select.expr(selectExpr.literal(5), 'y')];
+    expect(lowered(Query.from('t').select(constants).build())['select']).toMatchObject({
+      items: [{ expr: { value: { variant: 'Float', '0': 5 } } }, { expr: { value: { variant: 'Int', '0': 5 } } }],
+    });
   });
 
   it('writes litU64 above i64::MAX as the number', () => {

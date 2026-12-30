@@ -84,9 +84,8 @@ export type MigrationLiteral =
 /**
  * A field rule as accepted inside a migration body. Identical to the plain
  * `FieldRuleDto` except the Rust-admitted migration-only value types:
- *   - `min` / `max` widen to {@link MigrationNumBound} (the plain DTO keeps
- *     `NumDto = number` and is NOT widened — coordinated decision, see brief
- *     §Layout / "do not widen");
+ *   - `min` / `max` widen to {@link MigrationNumBound} (adds `bigint` over
+ *     the plain `NumDto`);
  *   - `len` / `max_len` / `min_len` are Rust `u64` — `number | bigint` per
  *     the package's existing u64 convention;
  *   - `one_of` / `default` accept {@link MigrationLiteral} (adds `bigint`,

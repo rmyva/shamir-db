@@ -1,3 +1,4 @@
+import copy
 import json
 import sys
 import unittest
@@ -265,9 +266,163 @@ class WireNumbers(unittest.TestCase):
             check.compare(base, head),
         )
 
+    def corrected(self, scope):
+        """The dictionaries around one recorded correction (#2832)."""
+        was, now, retired = check.HISTORICAL_CORRECTIONS[scope]
+        owner, _, variant = scope.partition("::")
+
+        def around(entries, reserved):
+            listed = {"variants": entries} if entries else {}
+            if variant:
+                inner = {"name": variant, "id": 14, "fields": entries}
+                listed = {"variants": [inner]}
+            elif reserved:
+                listed["reserved"] = reserved
+            return {"numbering": 1, "types": {owner: listed}}
+
+        base = around([{"name": name} for name in was], [])
+        head = around([{"name": n, "id": i} for i, n in now.items()], retired)
+        return base, head
+
+    def test_every_recorded_correction_passes_and_cannot_be_undone(self):
+        for scope in check.HISTORICAL_CORRECTIONS:
+            with self.subTest(scope=scope):
+                base, head = self.corrected(scope)
+                self.assertEqual(check.compare(base, head), [])
+                self.assertEqual(check.compare(head, head), [])
+                if check.HISTORICAL_CORRECTIONS[scope][1]:
+                    self.assertNotEqual(check.compare(head, base), [])
+
+    def test_a_correction_covers_only_the_exact_former_numbering(self):
+        base, head = self.corrected("NavStep")
+        base["types"]["NavStep"]["variants"][7]["name"] = "Nested"
+        self.assertIn(
+            "NavStep: number 2 was IndexFromEnd and now is All",
+            check.compare(base, head),
+        )
+
+    def test_a_correction_covers_only_the_exact_numbering_of_the_codec(self):
+        base, head = self.corrected("NavStep")
+        variants = head["types"]["NavStep"]["variants"]
+        variants[2]["id"], variants[3]["id"] = variants[3]["id"], variants[2]["id"]
+        self.assertIn(
+            "NavStep: number 2 was IndexFromEnd and now is Count",
+            check.compare(base, head),
+        )
+        base, head = self.corrected("TypedReplyDto")
+        head["types"]["TypedReplyDto"]["reserved"] = [3, 14]
+        self.assertIn(
+            "TypedReplyDto: number 4 was SchemaMigrationApplyResult "
+            "and now is ChangesSinceResponse",
+            check.compare(base, head),
+        )
+
+    def test_a_correction_does_not_cover_other_types(self):
+        base, head = self.corrected("FieldTarget")
+        base["types"]["Other"] = copy.deepcopy(base["types"]["FieldTarget"])
+        head["types"]["Other"] = copy.deepcopy(head["types"]["FieldTarget"])
+        self.assertEqual(
+            check.compare(base, head),
+            [
+                "Other: number 0 was Source and now is Output",
+                "Other: number 1 was Output and now is RecordIdentity",
+                "Other: number 2 (RecordIdentity) was removed",
+            ],
+        )
+
+    def test_payload_lists_go_only_with_the_variants_a_correction_took(self):
+        base, head = self.corrected("QueryRecord")
+        base["types"]["QueryRecord"]["variants"][0]["fields"] = [{"name": "0"}]
+        self.assertEqual(check.compare(base, head), [])
+        base, head = self.corrected("TypedReplyDto")
+        base["types"]["TypedReplyDto"]["variants"][0]["fields"] = [{"name": "0"}]
+        self.assertEqual(
+            check.compare(base, head),
+            ["TypedReplyDto::ExportStartReceipt: the whole numbered list was removed"],
+        )
+
+    def test_a_forgotten_request_member_is_no_new_reply_member(self):
+        base, head = self.corrected("GroupBy")
+        base = {**base, "types": {"GroupBy": {"fields": base["types"]["GroupBy"]["variants"]}}}
+        head = {**head, "types": {"GroupBy": {"fields": head["types"]["GroupBy"]["variants"]}}}
+        self.assertEqual(check.compare(base, head, 5, 5, ["GroupBy"]), [])
+        head["types"]["GroupBy"]["fields"][2]["name"] = "slots"
+        self.assertEqual(len(check.compare(base, head, 5, 5, ["GroupBy"])), 1)
+
     def test_committed_dictionary_is_consistent(self):
         head = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
         self.assertEqual(check.self_findings(head), [])
+
+
+
+class WireShapes(unittest.TestCase):
+    """What the ordinary rule does not describe may not change unnoticed."""
+
+    def setUp(self):
+        self.base = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
+        self.head = copy.deepcopy(self.base)
+
+    def shape(self, name, member=None):
+        entry = self.head["types"][name]
+        if member is not None:
+            entry = next(f for f in entry["fields"] if f["name"] == member)
+        return entry["wire_shape"]
+
+    def assert_one_finding(self, place):
+        findings = check.compare(self.base, self.head)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertTrue(findings[0].startswith(place + ": "), findings)
+
+    def test_a_flattened_struct_keeps_its_first_number(self):
+        self.shape("FieldRuleDto", "constraints")["flatten"] = 4
+        self.assert_one_finding("FieldRuleDto.constraints")
+
+    def test_an_extension_keeps_its_type(self):
+        self.shape("DVal")["bare"]["Executable"] = "ext3<FilterValue>"
+        self.assert_one_finding("DVal")
+
+    def test_a_tag_keeps_its_form(self):
+        self.shape("RepoReceiptDto")["tagged"] = "members"
+        self.assert_one_finding("RepoReceiptDto")
+
+    def test_a_shared_number_does_not_move(self):
+        self.shape("NavStep")["shared"]["IndexFromEnd"] = ["ProjectedColumn", "i64"]
+        self.assert_one_finding("NavStep")
+
+    def test_a_tuple_keeps_its_order(self):
+        self.shape("ScopeTable")["as"] = "(bin16, String)"
+        self.assert_one_finding("ScopeTable")
+
+    def test_a_split_variant_keeps_its_numbers(self):
+        self.shape("SchemaReceiptDto")["split"]["Mutation"].reverse()
+        self.assert_one_finding("SchemaReceiptDto")
+
+    def test_a_shape_is_neither_dropped_nor_put_on_an_old_member(self):
+        del self.head["types"]["RecordId"]["wire_shape"]
+        self.assert_one_finding("RecordId")
+        self.head = copy.deepcopy(self.base)
+        self.head["types"]["CreateDbOp"]["fields"][0]["wire_shape"] = {"as": "bin"}
+        self.assert_one_finding("CreateDbOp.create_db")
+
+    def test_new_variants_forms_types_and_places_pass(self):
+        value = self.shape("DVal")
+        value["bare"]["Decimal"] = "ext3<String>"
+        value["only_in"]["Map"].pop()
+        self.shape("QueryValue")["bare"]["Big"].append("bin")
+        self.shape("TableRef")["one_of"].append("u64")
+        self.head["types"]["NewReply"] = {
+            "kind": "struct",
+            "wire_shape": {"as": "bin"},
+            "fields": [],
+        }
+        self.assertEqual(check.compare(self.base, self.head), [])
+
+    def test_a_base_without_the_vocabulary_is_not_compared(self):
+        for entry in self.base["types"].values():
+            holders = [entry] + entry.get("variants", [])
+            for holder in [entry] + [f for h in holders for f in h.get("fields", [])]:
+                holder.pop("wire_shape", None)
+        self.assertEqual(check.compare(self.base, self.head), [])
 
 
 class ReplyOptionalityTests(unittest.TestCase):

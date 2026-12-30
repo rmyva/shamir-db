@@ -358,12 +358,20 @@ await client.cancelCursorAdmin('shop', cursorId);
 await client.listShapeStats('shop', { repo: 'main', limit: 50 });
 await client.resetShapeStats('shop', { repo: 'main' });
 
+// Лог сервера, журнал аудита и метрики этого узла (superuser).
+const log = await client.readLog('shop', { min_level: 'warn', limit: 50 });
+const newer = await client.readLog('shop', { min_level: 'warn', continuation: log.continuation });
+const audit = await client.readAudit('shop', { user: 'bob' });
+const metrics = await client.serverMetrics('shop', { name_prefix: 'shamir_' });
+
 // Удержания журнала для первой загрузки реплик (superuser).
 const holds = await client.listJournalHolds('shop', { repo: 'main' });
 if (holds.length > 0) await client.cancelJournalHold('shop', { repo: 'main', id: holds[0].id });
 ```
 
-У `list_activity`, отмен и статистики форм свой вид ответа: через `execute` они не идут, нужны методы выше.
+У `list_activity`, отмен, статистики форм, чтения лога, аудита и метрик свой вид ответа: через `execute` они не идут, нужны методы выше.
+
+`continuation` непрозрачен: его возвращают без изменений и с теми же фильтрами. Обход кончается только там, где его нет: пустая страница ещё может его иметь. `ShamirDbError` с `code: 'cursor_expired'` — продолжить с этого места нельзя, обход начинают заново без него. `seq`, `offset`, `time_ns` и `ring_id` — всегда `bigint`, счётчики — `number`, пока точны. Время в наносекундах задают как `bigint`. Остальные правила — в [руководстве по эксплуатации](./07-operations.md#лог-аудит-и-метрики-из-программы).
 
 ## Ключи входа
 

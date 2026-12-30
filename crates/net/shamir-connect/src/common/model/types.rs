@@ -42,6 +42,10 @@ pub enum TransportKind {
     /// QUIC transport, native and browser (WebTransport) profile (spec
     /// TRANSPORT_QUIC.md).
     Quic = 0x04,
+    /// Signed mcp-jack requests over HTTP. It has no handshake of its own, so no
+    /// frame carries this value and [`TransportKind::from_u8`] refuses it; it
+    /// names the sessions of that listener in the audit log and in activity.
+    Jack = 0x05,
 }
 
 impl TransportKind {

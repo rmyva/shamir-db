@@ -10,7 +10,7 @@ import { Batch } from '../batch.js';
 import { Query } from '../../read/query.js';
 import { write } from '../write.js';
 import { filter } from '../../read/filter.js';
-import { Handle, RowRef } from '../../handle.js';
+import { Handle, RowRef } from '../handle.js';
 import type {
   BatchResponse,
   BatchRequest,

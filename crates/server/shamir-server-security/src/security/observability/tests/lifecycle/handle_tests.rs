@@ -375,7 +375,7 @@ async fn http_route_and_typed_read_give_the_same_families_and_samples() {
             .await
             .expect("body");
         let http = std::str::from_utf8(&body).expect("text");
-        let exposition = state.metrics_exposition().await.expect("exposition");
+        let exposition = state.metrics_rendering().await.expect("exposition")();
         assert_eq!(series(http), series(&exposition));
 
         let from_http = read_metrics_from_exposition(http, "", usize::MAX)

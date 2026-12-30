@@ -122,8 +122,8 @@ describe('round C4k mirror drift', () => {
       expect(table, wire).toBeDefined();
       expect(committedIds.includes(`'${wire}': Object.freeze([`), wire).toBe(true);
     }
-    // create_cursor closes over ReadQuery; cursor_page over QueryResult/CursorId.
-    expect(requestFields['create_cursor']!.map((field) => field.type)).toEqual(['u32', 'string', 'ReadQuery', 'u32']);
+    // create_cursor closes over ReadQuery and the scope fence; cursor_page over QueryResult/CursorId.
+    expect(requestFields['create_cursor']!.map((field) => field.type)).toEqual(['u32', 'string', 'ReadQuery', 'u32', 'ScopeTable']);
     expect(responseFields['cursor_page']!.map((field) => field.type)).toEqual(['CursorId', 'QueryResult', 'bool']);
     expect(responseFields['record']!.map((field) => field.type)).toEqual(['QueryRecord']);
   });
@@ -169,6 +169,7 @@ const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'Pagination', 'SelectItem', // round C4j2 mirror: pagination_tests.rs 65-380 and select_item_tests.rs 109-617 pin every accept/reject frame
   'Temporal', // round C4k remainder mirror: the ReadQuery goldens (read_query_tests.rs 21-432) pin the Temporal frames (FULL_NUMERIC `07 81 01 81 00 81 00 09` = AsOf{at: Version(9)}); closes over the already-slice At/OrderDirection enums
   'ReplResponse', // round C4l mirror: the ReplResponse goldens (repl_response_tests.rs — Hello with nonempty publications, Pull and Error) pin the frames; admitted through the dedicated verdict bypass in `sliceSelection`
+  'MetricValue', // #2831: the vector `dbresponse-server-metrics` pins both newtype variants.
 ]);
 
 describe('externally tagged enum tables drift (round C4a)', () => {

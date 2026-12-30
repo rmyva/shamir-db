@@ -509,3 +509,52 @@ fn strict_shutdown_completes_inside_a_local_set_a1d5c9e3() {
     assert_eq!(appender.final_close_attempts(), 1);
     drop(appender);
 }
+
+/// The flusher is first: it has the event of a read that waits for its flush,
+/// and cannot write it. The empty buffer behind it is no success.
+#[tokio::test]
+async fn a_flush_behind_a_failed_one_fails_too() {
+    let dir = TempDir::new().unwrap();
+    let appender = FjallAuditAppender::open_batched(dir.path(), Duration::from_secs(3600)).unwrap();
+    appender.append_entry(&entry(1)).unwrap();
+    appender.arm_fail_next_flush();
+    let taken = Arc::new(Barrier::new(2));
+    let behind = Arc::new(Barrier::new(2));
+    *appender.after_extract_hook.lock() = Some({
+        let (taken, behind) = (taken.clone(), behind.clone());
+        Arc::new(move || {
+            taken.wait();
+            behind.wait();
+        })
+    });
+    let flusher = {
+        let appender = appender.clone();
+        std::thread::spawn(move || appender.flush_blocking())
+    };
+    taken.wait();
+    *appender.gate_contention_hook.lock() = Some(Arc::new(move || {
+        behind.wait();
+    }));
+    let read = {
+        let appender = appender.clone();
+        std::thread::spawn(move || appender.flush_blocking())
+    };
+    assert!(flusher.join().unwrap().is_err());
+    assert!(read.join().unwrap().is_err());
+}
+
+/// The same when the first flush does not even end in order.
+#[tokio::test]
+async fn a_flush_that_panics_closes_the_log() {
+    let dir = TempDir::new().unwrap();
+    let appender = FjallAuditAppender::open_batched(dir.path(), Duration::from_secs(3600)).unwrap();
+    appender.append_entry(&entry(1)).unwrap();
+    *appender.after_extract_hook.lock() = Some(Arc::new(|| panic!("in the middle of a flush")));
+    let first = {
+        let appender = appender.clone();
+        std::thread::spawn(move || appender.flush_blocking())
+    };
+    assert!(first.join().is_err(), "the flush panics");
+    assert!(appender.flush_blocking().is_err());
+    assert!(appender.append_entry(&entry(2)).is_err());
+}

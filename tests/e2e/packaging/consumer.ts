@@ -17,10 +17,14 @@ import {
   ShamirAbortError,
   executeWithReceipts,
   faultCodeClientAction,
+  fromNamedReply,
   isRetryableCode,
   reconcileReceipts,
+  toNamedRequest,
   type BatchResponse,
   type CursorStream,
+  type NamedReply,
+  type NamedRequest,
   type Subscription,
   type SubscriptionPush,
   type TransactionInfo,
@@ -186,6 +190,9 @@ export async function checkParity(client: ShamirClient): Promise<void> {
   await client.cancelCursorAdmin('db', 1);
   await client.listShapeStats('db', { repo: 'main' });
   await client.resetShapeStats('db', { repo: 'main' });
+  await client.readLog('db');
+  await client.readAudit('db', { user: 'u', from_time_ns: 1n, limit: 10 });
+  await client.serverMetrics('db', { name_prefix: 'shamir_' }, { signal: new AbortController().signal });
   const holds: string[] = (await client.listJournalHolds('db', { repo: 'main' })).map((hold) => hold.id);
   await client.cancelJournalHold('db', { repo: 'main', id: holds[0] ?? 'id' });
 
@@ -269,6 +276,13 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   const users: string[] = activity.rows.map((row) => row.user);
   const shapes: number = (await client.listShapeStats('db', { repo: 'main' })).tracked;
   const backupStage: string = (await client.backupStatus('db')).progress.stage;
+  const log = await client.readLog('db', { source: 'file', min_level: 'warn' });
+  const seqs: (bigint | undefined)[] = log.records.map((line) => line.seq);
+  const next: string | undefined = log.continuation;
+  const audit = await client.readAudit('db');
+  const auditTimes: bigint[] = audit.records.map((record) => record.time_ns);
+  const metric = (await client.serverMetrics('db')).samples[0]?.value;
+  const gauge: number | undefined = metric !== undefined && 'gauge' in metric ? metric.gauge : undefined;
 
   const listed = await client.listAuthKeys();
   const labels: string[] = listed.keys.map((key) => key.label);
@@ -278,6 +292,27 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   console.log(ids, status, touched, pending, version, visible, restReply, restKind, more, rows);
   console.log(changed, changedAt, found, ran, aliases, settled, serverVersion, opId, users, shapes);
   console.log(backupStage, labels, txId, abortCode, snapshot, floor, blocker);
+  console.log(seqs, next, log.truncated, auditTimes, gauge);
+}
+
+// The named form, for a caller without a connection: type-level only, never called.
+export async function checkNamedForm(
+  callTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>,
+): Promise<void> {
+  const args: NamedRequest = await toNamedRequest({}, { db: 'db', confirm: true });
+  const reply: NamedReply = await fromNamedReply(await callTool('request', args), args);
+  if (reply.kind === 'batch') {
+    const ids: (string | undefined)[] = reply.response.results.r.records.map((row) => row._id);
+    console.log(ids);
+  } else if (reply.kind === 'tx_opened') {
+    const snapshot: bigint = reply.snapshot_version;
+    console.log(snapshot, reply.tx_handle);
+  }
+  const error = new ShamirDbError();
+  const outcome: 'not_applied' | 'applied' | 'unknown' | undefined = error.outcome;
+  const names: readonly string[] | undefined = error.faults[0]?.fields;
+  const status: 'committed' | 'aborted' | 'indeterminate' | undefined = error.transaction?.status;
+  console.log(args.op, outcome, names, status, error.reply?.request_id);
 }
 
 void check();

@@ -5,8 +5,11 @@ use zeroize::Zeroizing;
 use shamir_connect::common::credential::{build_auth_key_enrollment_transcript, UserPublicKey};
 use shamir_connect::common::username::NormalizedUsername;
 use shamir_query_builder::ddl;
+use shamir_query_types::admin::observe::{
+    ReadAuditReply, ReadAuditReq, ReadLogReply, ReadLogReq, ServerMetricsReply, ServerMetricsReq,
+};
 use shamir_query_types::admin::JournalHoldInfo;
-use shamir_query_types::batch::BatchResponse;
+use shamir_query_types::batch::{BatchOp, BatchResponse};
 use shamir_query_types::read::receipts::{
     BackupReceiptDto, CancelBackupReceipt, StartBackupReceipt, StatusBackupReceipt, TypedReplyDto,
 };
@@ -433,5 +436,72 @@ impl Client {
                 "expected AuthKeyRevoked, got {other:?}"
             ))),
         }
+    }
+}
+
+/// Reads of the server itself: each is the only operation of its batch and has a
+/// reply of its own, not a batch reply. All three need a superuser.
+impl Client {
+    /// Read lines of the server log, from memory or from the log file. To follow
+    /// the log, send the continuation of each reply with the next request.
+    pub async fn read_log(
+        &self,
+        db: &str,
+        request: ReadLogReq,
+    ) -> Result<ReadLogReply, ClientError> {
+        let op = shamir_query_builder::read_log(request);
+        match self.sole_operation(db, "read_log", op).await? {
+            DbResponse::ReadLog(reply) => Ok(reply),
+            _ => Err(ClientError::Protocol("expected ReadLog response".into())),
+        }
+    }
+
+    /// Read records of the audit log, newest first. The server writes a record
+    /// about every such request.
+    pub async fn read_audit(
+        &self,
+        db: &str,
+        request: ReadAuditReq,
+    ) -> Result<ReadAuditReply, ClientError> {
+        let op = shamir_query_builder::read_audit(request);
+        match self.sole_operation(db, "read_audit", op).await? {
+            DbResponse::ReadAudit(reply) => Ok(reply),
+            _ => Err(ClientError::Protocol("expected ReadAudit response".into())),
+        }
+    }
+
+    /// Read the current metrics of the server as typed samples.
+    pub async fn server_metrics(
+        &self,
+        db: &str,
+        request: ServerMetricsReq,
+    ) -> Result<ServerMetricsReply, ClientError> {
+        let op = shamir_query_builder::server_metrics(request);
+        match self.sole_operation(db, "server_metrics", op).await? {
+            DbResponse::ServerMetrics(reply) => Ok(reply),
+            _ => Err(ClientError::Protocol(
+                "expected ServerMetrics response".into(),
+            )),
+        }
+    }
+
+    /// The reply to `op` as the only operation of a nontransactional batch.
+    async fn sole_operation(
+        &self,
+        db: &str,
+        alias: &str,
+        op: BatchOp,
+    ) -> Result<DbResponse, ClientError> {
+        let mut batch = shamir_query_builder::batch::Batch::new();
+        batch.op(alias, op);
+        let batch = batch
+            .try_build()
+            .map_err(crate::error::client_batch_error)?;
+        self.roundtrip(&DbRequest::Execute {
+            query_version: u32::from(self.server_query_version()),
+            db: db.to_string(),
+            batch,
+        })
+        .await
     }
 }

@@ -98,6 +98,19 @@ impl ShamirDb {
         Some(repo.has_table(table_name))
     }
 
+    /// Whether `actor` may run every operation of `request`: the check each
+    /// execution begins with, and nothing else of it.
+    pub async fn check_batch_rights(
+        &self,
+        request: &BatchRequest,
+        actor: Actor,
+        db_name: &str,
+    ) -> Result<(), BatchError> {
+        self.authorize_batch(request, actor, db_name)
+            .await
+            .map(drop)
+    }
+
     pub(crate) async fn authorize_batch<'r>(
         &self,
         request: &'r BatchRequest,

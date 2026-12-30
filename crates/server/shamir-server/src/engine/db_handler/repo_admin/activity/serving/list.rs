@@ -129,6 +129,7 @@ fn transport_label(kind: TransportKind) -> &'static str {
         TransportKind::WebSocket => "ws",
         TransportKind::Unix => "ipc",
         TransportKind::Quic => "quic",
+        TransportKind::Jack => "jack",
     }
 }
 

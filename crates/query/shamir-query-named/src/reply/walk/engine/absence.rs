@@ -18,7 +18,7 @@ pub(super) enum Absence {
 }
 
 /// Structs whose empty members the client leaves out.
-const LEFT_OUT: [&str; 12] = [
+const LEFT_OUT: [&str; 17] = [
     "ActivityPage",
     "ActivityRow",
     "BatchResponse",
@@ -27,8 +27,13 @@ const LEFT_OUT: [&str; 12] = [
     "FailedTransaction",
     "FieldRuleDto",
     "FnCall",
+    "LogRecord",
+    "MetricBucket",
+    "MetricSample",
     "PaginationInfo",
     "QueryResult",
+    "ReadAuditReply",
+    "ReadLogReply",
     "SchemaMutationReceipt",
     "TransactionInfo",
 ];

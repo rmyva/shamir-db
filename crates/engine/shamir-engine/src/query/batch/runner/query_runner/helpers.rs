@@ -8,6 +8,7 @@ use shamir_query_types::read::{FieldId, IdPath, OpSlot};
 use shamir_query_types::wire::{nesting_limit_in, WireFault, WireFaultCode};
 use shamir_storage::error::DbError;
 use shamir_storage::rejected_fault::RejectedFault;
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::common::{new_map_wc, TMap};
 use shamir_types::types::value::{InnerValue, QueryValue};
@@ -322,7 +323,8 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
         BatchError::QueryError { code, .. } => {
             let Some(code) = code.as_deref() else {
                 log::warn!(
-                    "uncoded batch query error on a plan-stage abort ({error}); mapping to the safe `internal` wire fault"
+                    "uncoded batch query error on a plan-stage abort ({}); mapping to the safe `internal` wire fault",
+                    log_text(error)
                 );
                 return TransactionAbortReason::Internal;
             };
@@ -529,7 +531,9 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 Some(reason) => reason,
                 None => {
                     log::warn!(
-                        "unregistered batch-error code {code:?} on a plan-stage abort ({error}); mapping to the safe `internal` wire fault"
+                        "unregistered batch-error code {:?} on a plan-stage abort ({}); mapping to the safe `internal` wire fault",
+                        log_text(code),
+                        log_text(error)
                     );
                     TransactionAbortReason::Internal
                 }

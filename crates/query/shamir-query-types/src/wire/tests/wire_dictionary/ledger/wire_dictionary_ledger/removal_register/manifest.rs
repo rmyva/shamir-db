@@ -436,6 +436,9 @@ fn db_response_id(name: &str) -> Result<u64, String> {
         "SessionsEnded" => Ok(response_ids::SESSIONS_ENDED),
         "RestSessionOpened" => Ok(response_ids::REST_SESSION_OPENED),
         "RestNoncesIssued" => Ok(response_ids::REST_NONCES_ISSUED),
+        "ReadLog" => Ok(response_ids::READ_LOG),
+        "ReadAudit" => Ok(response_ids::READ_AUDIT),
+        "ServerMetrics" => Ok(response_ids::SERVER_METRICS),
         other => Err(format!(
             "DbResponse variant `{other}` has no explicit response id"
         )),

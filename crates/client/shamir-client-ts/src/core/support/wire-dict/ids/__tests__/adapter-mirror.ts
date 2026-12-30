@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { OPTIONAL_BIN_MEMBER_SEEDS } from '../nested-seeds.js';
+import { clientSnapshot } from '../pinned-member-facts.js';
 
 /** The part of the snapshot the mirror reads. */
 export interface SnapshotType {
@@ -42,7 +43,7 @@ const snapshotUrl = new URL(
   import.meta.url,
 );
 
-export const snapshot = JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot;
+export const snapshot = clientSnapshot(JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot);
 
 /** The closed, independently pinned adapter and module-name mirror. */
 export const ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = {
@@ -159,7 +160,7 @@ export const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set([
 // Round numeric-fktsgen mirror of the closed hand-written seed lists.
 const HANDWRITTEN_EXT_ENUM_SEEDS: ReadonlySet<string> = new Set(['SelectItem', 'SelectExpr', 'AggregateField', 'SelectExprValue']);
 const PLAIN_HANDWRITTEN_STRUCT_SEEDS: ReadonlySet<string> = new Set(['UpdateSelect', 'DeleteSelect', 'InsertSelect', 'ReadQuery', 'Select', 'GroupBy', 'OrderBy', 'OrderByItem', 'ForeignKeyDto', 'CompareDto', 'UpdateOp', 'SetOp', 'DeleteOp']);
-const PINNED_WITH_FACTS: Readonly<Record<string, string>> = { pagination_key: 'Vec<DVal>' };
+const PINNED_WITH_FACTS: Readonly<Record<string, string>> = { pagination_key: 'Vec<DVal>', scope_table_wire: 'Vec<ScopeTable>' };
 function fieldRidesPinnedWith(field: { readonly type: string; readonly serde?: readonly { readonly name: string; readonly value?: string }[] }): boolean {
   const facts = (field.serde ?? []).filter((fact) => fact.name === 'with');
   return facts.length === 1 && PINNED_WITH_FACTS[facts[0]!.value ?? ''] === field.type;
@@ -582,6 +583,7 @@ const EXT_ENUM_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // System/Admin(42)/User(73) event frames (`event_tests.rs`,
   // `vectors/numeric_vectors.json`).
   'Actor',
+  'MetricValue', // #2831: the vector `dbresponse-server-metrics` pins both newtype variants.
 ]);
 
 const C4C1_SLICE_ADDITIONS: ReadonlySet<string> = new Set([
@@ -667,6 +669,7 @@ const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   'ReplRepoInfo', 'ReplTableInfo',
   'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp',
   'InsertConflict', // round numeric-fktsgen: target is the Vec<IdPath> widening.
+  'MetricSample', 'MetricBucket', 'MetricQuantile', // #2831: `f64` members (vector `dbresponse-server-metrics`).
 ]);
 // Round C4f item 4 addition-gate mirror (of `C4F_SLICE_ADDITIONS` in
 // `../nested-seeds.ts`): a struct closing over `StatusRepository` OR the

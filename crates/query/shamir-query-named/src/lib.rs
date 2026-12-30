@@ -34,11 +34,12 @@ mod tables;
 
 pub use json::{NamedError, NamedErrorKind};
 pub use reply::{
-    render, wanted_ids, IdNames, Ids, Outcome, Rendered, ReplyPlan, RepoIds, WantedIds,
+    passes_later, render, wanted_ids, IdNames, Ids, NamedOperation, Outcome, Rendered, ReplyPlan,
+    RepoIds, WantedIds,
 };
 pub use request::{
-    parse, to_named_request, Confirm, NameUse, NamedRefusal, NamedReply, NamedReplyError,
-    NamedRequest, NamedResult, Names, RepoNames, Wanted,
+    parse, parse_with_draft, requests_with_hmac, to_named_request, Confirm, NameUse, NamedRefusal,
+    NamedReply, NamedReplyError, NamedRequest, NamedResult, Names, RepoNames, Wanted,
 };
 
 /// The query builder, so that a program needs this one dependency.

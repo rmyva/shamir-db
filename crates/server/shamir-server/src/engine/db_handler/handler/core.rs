@@ -110,6 +110,7 @@ use super::super::cursor_handlers::{error_code, error_response};
 use super::super::cursor_support::{authorize_cursor_read, resolve_repo};
 use super::super::handlers::guards::auth_key_challenges::AuthKeyEnrollmentChallenges;
 use super::super::handlers::guards::identity_admin;
+use super::super::handlers::guards::operator::observe::ServerReads;
 use super::super::operator_state::table_unavailable_response;
 use super::super::repo_audit::CancelRefusalAudit;
 use super::OperatorBootContext;
@@ -288,6 +289,8 @@ pub struct ShamirDbHandler {
     /// via [`Self::with_operator_boot`]. `None` for handlers built
     /// outside the server boot path (unit tests).
     pub(in crate::engine::db_handler) operator_boot: Option<OperatorBootContext>,
+    /// What `read_log`, `read_audit` and `server_metrics` read.
+    pub(in crate::engine::db_handler) server_reads: Arc<ServerReads>,
     /// Test-only seam: parks `reset_shape_stats` at the commit claim so a
     /// test can race a cancellation against it. `None` in production (a
     /// `#[cfg(test)]` field — no runtime cost, no production surface).
@@ -310,11 +313,6 @@ pub struct ShamirDbHandler {
 impl ShamirDbHandler {
     pub(crate) fn cancel_refusal_audit(&self) -> Arc<CancelRefusalAudit> {
         Arc::clone(&self.cancel_refusal_audit)
-    }
-
-    pub fn with_audit_writer(mut self, audit: Arc<AuditChainWriter>) -> Self {
-        self.audit = Some(audit);
-        self
     }
 
     /// Test-only: install the shape-reset pause seam (see
@@ -376,6 +374,7 @@ impl ShamirDbHandler {
             background_jobs: Arc::default(),
             online_export: None,
             operator_boot: None,
+            server_reads: Arc::default(),
             auth_key_challenges: Arc::new(AuthKeyEnrollmentChallenges::new()),
             rest_control: Arc::default(),
             #[cfg(test)]
@@ -427,6 +426,7 @@ impl ShamirDbHandler {
             background_jobs,
             online_export: None,
             operator_boot: None,
+            server_reads: Arc::default(),
             auth_key_challenges: Arc::new(AuthKeyEnrollmentChallenges::new()),
             rest_control: Arc::default(),
             #[cfg(test)]

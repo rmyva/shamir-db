@@ -5,6 +5,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import { soleOpMisuse } from '../../../builders/write/sole-op.js';
 import { lowerDbRequest } from '../../wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import type { BridgeDictionary } from '../../wire-dict/adapters/impl/c4d/bridge/lower-schema.js';
 import { decodeSubscriptionData } from '../../wire-dict/adapters/impl/c4k/subscription/data.js';
@@ -401,12 +402,16 @@ export class NumericSession {
   }
 
   /**
-   * Stays synchronous up to `send` when nothing has to be learned. A request
+   * Stays synchronous up to `send` when nothing has to be learned. A batch in
+   * which an operation has to stand alone and does not is refused. A request
    * refused for a stale or undeclared dictionary, or a transaction aborted for
    * it, is re-lowered and sent once more.
    */
   send(req: object, send: Send): Promise<Rec> {
     const record = req as Rec;
+    // Before a name of the batch is registered.
+    const misuse = soleOpMisuse(record['batch'], record['op'] === 'tx_execute');
+    if (misuse !== undefined) return Promise.reject(new ShamirDbError('validation', misuse));
     // The abort or the refusal released a transaction on a replaced repository.
     const again = (first: () => Rec) => this.attempt(record, send, true).catch((error: unknown) => {
       if (codeOf(error) !== 'tx_not_found') throw error;

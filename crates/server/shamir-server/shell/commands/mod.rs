@@ -1,9 +1,9 @@
 //! Shell command modules.
 //!
-//! `views/` carries the catalogue, activity and job commands, `state/` the
-//! state and narrow data views, `rights/` the rights, key and session
-//! commands, `maintenance/` the maintenance commands, `manage/` the
-//! administrative changes and `data/` the document commands.
+//! `views/` carries the catalogue, activity and job commands and the reads of
+//! the server itself, `state/` the state and narrow data views, `rights/` the
+//! rights, key and session commands, `maintenance/` the maintenance commands,
+//! `manage/` the administrative changes and `data/` the document commands.
 //! Declarations and re-exports ONLY in this file.
 
 #[path = "rights/access.rs"]
@@ -19,6 +19,8 @@ pub(in crate::shell) mod jobs;
 pub(in crate::shell) mod keys;
 pub(in crate::shell) mod maintenance;
 pub(in crate::shell) mod manage;
+#[path = "views/observe/mod.rs"]
+pub(in crate::shell) mod observe;
 #[path = "rights/password.rs"]
 pub(in crate::shell) mod password;
 #[path = "rights/selector.rs"]
@@ -33,6 +35,7 @@ pub(in crate::shell) use catalogue::Catalogue;
 pub(in crate::shell) use jobs::JobsCommand;
 pub(in crate::shell) use keys::KeyCommand;
 pub(in crate::shell) use maintenance::MaintenanceCommand;
+pub(in crate::shell) use observe::{AuditCli, LogCli, MetricsCli};
 pub(in crate::shell) use password::PasswordChange;
 pub(in crate::shell) use session::SessionCommand;
 pub(in crate::shell) use state::{RestCommand, StateCommand};

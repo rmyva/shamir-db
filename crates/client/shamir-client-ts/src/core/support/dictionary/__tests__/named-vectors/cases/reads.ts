@@ -1,5 +1,6 @@
 /** Filters, expressions, references, columns, groups, order, pages and time. */
 
+import { migrationFloat as float } from '../../../../../builders/admin/schema-migration/model/float.js';
 import { filter } from '../../../../../builders/read/filter.js';
 import { Query } from '../../../../../builders/read/query.js';
 import * as select from '../../../../../builders/read/select.js';
@@ -49,6 +50,8 @@ const filters: readonly NamedCase[] = [
   where('fts with a limit', ['Filter:fts'], () => ({ ...filter.fts('body', 'red fox'), limit: 5 }) as unknown as Filter),
   where('vector_similarity', ['Filter:vector_similarity'], () =>
     filter.vectorSimilarity('embedding', [0.1, 1, -2.5], 5, { efSearch: 64, oversample: 2 })),
+  where('vector_similarity of floats that look like integers', ['Filter:vector_similarity'], () =>
+    filter.vectorSimilarity('embedding', [1, 2 ** 60, -0], 5)),
   where('computed', ['Filter:computed'], () => filter.computed('mod', 'age', 'eq', 1, [2])),
   where('field', ['Filter:field'], () => filter.fieldEq('name', filter.ref('email'))),
   where('and, or, not', ['Filter:and', 'Filter:or', 'Filter:not'], () => filter.and(
@@ -72,6 +75,7 @@ const literals: readonly NamedCase[] = [
   literal('int beyond 2^53', 'Int', -(1n << 53n)),
   literal('least i64', 'Int', -(1n << 63n)),
   literal('float', 'Float', 1.25),
+  literal('whole float', 'Float', float(5)),
   literal('bytes', 'Binary', bytes(3)),
   literal('text', 'String', 'Ada'),
   literal('list', 'Array', [null, true, 3, [1.5]]),

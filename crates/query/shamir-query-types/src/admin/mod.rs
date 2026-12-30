@@ -5,6 +5,7 @@ pub mod activity;
 pub mod backup;
 pub mod shape_stats;
 pub mod types;
+pub use types::observe;
 pub use types::schema_migration;
 
 #[cfg(test)]

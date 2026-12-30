@@ -49,7 +49,7 @@ import type { SchemaMigrationBody } from '../../../types/schema/migration-body.j
 import { BRIDGE_HANDLERS } from '../../../support/wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import { createTypeLowering } from '../../../support/wire-dict/adapters/impl/c4d/bridge/lower-schema.js';
 import { MigrationDictionaries } from './canonical/dictionary.js';
-import { MigrationFloat } from './model/float.js';
+import { isMigrationFloat } from './model/float.js';
 
 // ── Numeric IdPath lowering ─────────────────────────────────────────
 
@@ -76,14 +76,14 @@ const lower = createTypeLowering(BRIDGE_HANDLERS);
 
 /** A `default` literal; `MigrationFloat` keeps the float variant of an integral value. */
 function lowerDefault(value: unknown): unknown {
-  if (value instanceof MigrationFloat) return { variant: 'Float', value: value.value };
+  if (isMigrationFloat(value)) return { variant: 'Float', value: value.value };
   if (Array.isArray(value)) return { variant: 'Array', value: value.map(lowerDefault) };
   return lower('FilterValue', value);
 }
 
 /** A `min` / `max` bound, under the same float rule. */
 function lowerBound(value: unknown): unknown {
-  return value instanceof MigrationFloat
+  return isMigrationFloat(value)
     ? { variant: 'F64', '0': value.value }
     : lower('NumDto', value);
 }
@@ -91,7 +91,7 @@ function lowerBound(value: unknown): unknown {
 /** A `one_of` member; map keys are field names, written as their ids. */
 function lowerMember(value: unknown, repo: unknown, dictionaries: MigrationDictionaries): unknown {
   if (Array.isArray(value)) return value.map((item) => lowerMember(item, repo, dictionaries));
-  if (value instanceof MigrationFloat) return { f64: value.value };
+  if (isMigrationFloat(value)) return { f64: value.value };
   if (typeof value !== 'object' || value === null || value instanceof Uint8Array) return value;
   const entries = Object.entries(value).map(([name, member]) => ({
     key: lowerPath([name], repo, dictionaries)[0],

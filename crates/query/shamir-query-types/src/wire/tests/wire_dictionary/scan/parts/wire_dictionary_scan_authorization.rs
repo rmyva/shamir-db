@@ -40,6 +40,11 @@ const REGISTERED_HELPER_TARGETS: &[(&str, &str, &str)] = &[
         "serde_bytes",
         "AuthKeyView",
     ),
+    (
+        "admin::types::repl::observe::audit",
+        "serde_bytes",
+        "AuditRecord",
+    ),
     ("wire::db_message", "record_id_wire", "DbRequest"),
     ("wire::db_message", "deserialize_tx_isolation", "DbRequest"),
     ("wire::db_message", "scope_table_wire", "DbRequest"),

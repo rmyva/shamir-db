@@ -270,10 +270,12 @@ test('a REST session takes the batches execute takes and types its failures', as
 });
 
 test('integers and binary are sent exactly, as they were at the call', async () => {
-  const { Batch, write } = await builders();
+  const { Batch, float, write } = await builders();
   const client = start('dump_named', 'ack');
   const blob = Buffer.from([1, 2, 3]);
-  const value = { id: 'a', min: MIN_I64, max: MAX_U64, blob, wide: 4294967296 };
+  const value = {
+    id: 'a', min: MIN_I64, max: MAX_U64, blob, wide: 4294967296, ratio: float(5), odd: [float(1e300)],
+  };
   const pending = client.execute('shop', Batch.create('w')
     .add('w', write.upsert('items', { id: 'a' }, value))
     .build());
@@ -281,7 +283,8 @@ test('integers and binary are sent exactly, as they were at the call', async () 
   value.min = 0;
   await pending;
   const bytes = sent[1].bytes.toString('hex');
-  for (const expected of ['d38000000000000000', 'cfffffffffffffffff', 'c403010203', 'cf0000000100000000']) {
+  for (const expected of ['d38000000000000000', 'cfffffffffffffffff', 'c403010203', 'cf0000000100000000',
+    'cb4014000000000000', 'cb7e37e43c8800759c']) {
     assert.ok(bytes.includes(expected), expected);
   }
 });
@@ -300,6 +303,22 @@ test('an object that is no plain value is refused, never sent as a map', async (
     await assert.rejects(() => client.execute('shop', batch),
       error => error instanceof wrapper.ShamirDbError && error.code === 'validation' &&
         /plain objects only/.test(error.message));
+    assert.ok(sent.length <= 1);
+  }
+});
+
+test('a missing value in a key, a missing record and a copied float are refused', async () => {
+  const { Batch, float, write } = await builders();
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(float(5))), { value: 5 });
+  for (const [op, reason] of [
+    [write.upsert('items', { id: undefined }, { id: 'a' }), /a required member cannot be undefined/],
+    [write.insert('items', [{ id: 'a' }, undefined]), /a required member cannot be undefined/],
+    [write.upsert('items', { id: 'a' }, { ratio: copy }), /call float after copying/],
+  ]) {
+    const client = start('dump_named');
+    await assert.rejects(() => client.execute('shop', Batch.create('w').add('w', op).build()),
+      error => error instanceof wrapper.ShamirDbError && error.code === 'validation' && reason.test(error.message));
+    // At most the dictionary is asked for.
     assert.ok(sent.length <= 1);
   }
 });
@@ -834,6 +853,65 @@ test('the backup and export calls are one execute request each', async () => {
       error instanceof wrapper.ShamirDbError && error.code === 'unsupported_operation');
   }
   assert.deepEqual(sent.map(s => decodeRequest(s.bytes).op), new Array(6).fill('execute'));
+});
+
+test('the log, the audit log and the metrics of the server are one execute request each', async () => {
+  const { reply, decodeRequest } = await codec();
+  const line = { level: 'warn', target: 'shamir_server', message: 'refused', truncated: false };
+  const counts = { damaged_lines: 0, too_long_lines: 0, bytes_read: 0 };
+  const event = { event: 'restore', transport: 'tcp', user: 'alice', ip_subnet: '', result: 'ok' };
+  const client = start(
+    reply({
+      kind: 'read_log', records: [{ ...line, seq: 1n, time_ns: 5n }], continuation: 'next', ring_id: 7n,
+      lost: 3n, restarted: false, ...counts, truncated: true,
+    }),
+    reply({
+      kind: 'read_audit',
+      // The details are nil as MessagePack.
+      records: [{ ...event, seq: 2n, time_ns: 5n, session_id_prefix: new Uint8Array(8).fill(1), details: Uint8Array.of(0xc0) }],
+      ...counts, damaged_files: [], unreadable_files: ['audit.log.1'],
+    }),
+    reply({
+      kind: 'server_metrics',
+      samples: [{ name: 'shamir_lag', labels: [], kind: 'gauge', value: { variant: 'gauge', 0: 1.5 } }],
+      total: 1n, truncated: false,
+    }),
+  );
+  // Identities, positions and times are `bigint` also when small, counters are numbers.
+  assert.deepStrictEqual(await client.readLog('shop', { min_level: 'warn', from_time_ns: 5n }), {
+    records: [{ ...line, seq: 1n, time_ns: 5n }], continuation: 'next', ring_id: 7n,
+    lost: 3, restarted: false, ...counts, truncated: true,
+  });
+  const audit = await client.readAudit('shop');
+  const [{ session_id_prefix: prefix, ...record }] = audit.records;
+  assert.deepEqual(Array.from(prefix), new Array(8).fill(1));
+  assert.deepStrictEqual({ ...audit, records: [record] }, {
+    records: [{ ...event, seq: 2n, time_ns: 5n, details: null }],
+    ...counts, damaged_files: [], unreadable_files: ['audit.log.1'],
+  });
+  assert.deepStrictEqual(await client.serverMetrics('shop', { name_prefix: 'shamir_' }), {
+    samples: [{ name: 'shamir_lag', labels: [], kind: 'gauge', value: { gauge: 1.5 } }], total: 1, truncated: false,
+  });
+  const ops = sent.map(s => decodeRequest(s.bytes).batch.queries['0'].op);
+  assert.deepEqual(ops.map(op => op.variant), ['read_log', 'read_audit', 'server_metrics']);
+  assert.deepEqual([ops[0].min_level, ops[0].from_time_ns, ops[2].name_prefix], ['warn', 5, 'shamir_']);
+});
+
+test('the reads of the server itself are refused where they cannot work', async () => {
+  const { reply } = await codec();
+  const { readLog, readAudit, Query } = await builders();
+  const own = code => error => error instanceof wrapper.ShamirDbError && error.code === code;
+  // A stale continuation: the walk begins again without it.
+  await assert.rejects(() => start(reply({ kind: 'error', code: 'cursor_expired' })).readAudit('shop', { continuation: 'old' }),
+    error => own('cursor_expired')(error) && wrapper.isCursorHandleLost(error) && !wrapper.isOutcomeUnknown(error));
+  const client = start();
+  await assert.rejects(() => client.readLog('shop', { limit: 0 }), RangeError);
+  await assert.rejects(() => client.readLog('shop', { from_time_ns: Date.now() * 1e6 }), RangeError);
+  // Joined by hand: `Batch.build` refuses these itself.
+  const beside = { id: 1, queries: { a: readLog(), b: Query.from('items').build() } };
+  await assert.rejects(() => client.execute('shop', beside), own('validation'));
+  await assert.rejects(() => client.txExecute('shop', 1, { id: 1, queries: { a: readAudit() } }), own('validation'));
+  assert.equal(sent.length, 0);
 });
 
 test('signOp tags an operation with the key of this session', async () => {

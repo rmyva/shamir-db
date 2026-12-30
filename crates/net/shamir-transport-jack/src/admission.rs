@@ -83,6 +83,7 @@ impl AddressAdmission {
         Ok(AddressToken {
             owner: Arc::clone(self),
             host,
+            address,
         })
     }
 
@@ -159,9 +160,15 @@ impl AddressAdmission {
 pub struct AddressToken {
     owner: Arc<AddressAdmission>,
     host: IpAddr,
+    address: IpAddr,
 }
 
 impl AddressToken {
+    /// The address the connection came from; the quotas count its host.
+    pub(crate) fn address(&self) -> IpAddr {
+        self.address
+    }
+
     /// Takes `bytes` from the share of the host, or nothing when they do not fit.
     pub(crate) fn take_body_bytes(&self, bytes: usize) -> bool {
         self.owner.take_body_bytes(self.host, bytes)

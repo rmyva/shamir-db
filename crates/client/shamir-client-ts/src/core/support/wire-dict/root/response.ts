@@ -24,16 +24,15 @@ import {
 import type { WireWriter } from '../primitives/writer.js';
 
 // ---------------------------------------------------------------------------
-// WireFault (numeric round: DbResponse::Error payload). The generated
-// `DB_RESPONSE_PAYLOAD_FIELDS['error']` table still carries the retired
-// `{code: string, message: string}` shape; the Rust codec is authoritative:
+// WireFault (numeric round: DbResponse::Error payload). The payload is the
+// fault itself, not a map around it
+// (`DB_RESPONSE_PAYLOAD_FIELDS['error']` names the type):
 // `WireFault` (wire/scalars/wire_fault.rs) is a keyed map with numeric member
 // slots — 0 code (a fault code), 1 FORBIDDEN, 2 repo, 3 path, 4 op_trace,
 // 5 row_index, 6 column, 7 iteration_index, 8 grammar_member, 9 numeric_limit,
 // 10 faults (leaf faults, top level only). Every malformed frame is the
 // `decode` class (signed markers included); duplicate/unknown/forbidden
-// members and the one-level nesting bound are refused. Because
-// `ids/generated` is read-only, this table is pinned locally here.
+// members and the one-level nesting bound are refused.
 // ---------------------------------------------------------------------------
 
 const MAX_LEAF_FAULTS = 32;
@@ -263,13 +262,10 @@ function writeWireFault(writer: WireWriter, value: unknown): void {
 }
 
 // ---------------------------------------------------------------------------
-// AsOfVisibilityTimeout (numeric round). The generated
-// `DB_RESPONSE_PAYLOAD_FIELDS['as_of_visibility_timeout']` still carries the
-// retired `{0: code string, 1: message string, 2-4 u64}` shape; the Rust
-// variant (db_message.rs `AsOfVisibilityTimeout`) is a keyed map with
-// numeric member slots — 0 fault (`WireFault`), 1 requested (u64),
-// 2 visible_through (u64), 3 blocking_version (u64). Because
-// `ids/generated` is read-only, this variant is pinned locally here. Every
+// AsOfVisibilityTimeout (numeric round). The Rust variant (db_message.rs
+// `AsOfVisibilityTimeout`) is a keyed map with numeric member slots —
+// 0 fault (`WireFault`), 1 requested (u64), 2 visible_through (u64),
+// 3 blocking_version (u64). The fault is read by the reader above. Every
 // malformed frame is the `decode` class: duplicates, missing members
 // (Rust `missing_field`) and rejected member keys. Unknown member indexes
 // are skipped (their value still fully parsed), like the derived structs
@@ -353,12 +349,9 @@ const PAYLOAD_READERS: RootPayloadReaders = {
   // DurabilityOverride in the status reply) inherits the tolerance.
   ...payloadReadersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET, true),
   ...payloadEnumReadersFromTables(PAYLOAD_ENUM_TABLES, SLICE_CODEC, DEPTH_BUDGET, true),
-  // Numeric round: the `error` payload is the Rust `WireFault` map, not the
-  // retired `{code, message}` struct the generated table pins.
+  // The `error` payload is the Rust `WireFault` map itself.
   'error': (reader: StrictReader) => readWireFault(reader),
-  // Numeric round: the `as_of_visibility_timeout` payload is the Rust
-  // `{fault: WireFault, requested, visible_through, blocking_version}` map,
-  // not the retired `{code, message, ...}` struct the generated table pins.
+  // The `as_of_visibility_timeout` payload carries the same fault map.
   'as_of_visibility_timeout': (reader: StrictReader) => readAsOfVisibilityTimeout(reader),
 };
 const PAYLOAD_ENCODERS: RootPayloadEncoders = {

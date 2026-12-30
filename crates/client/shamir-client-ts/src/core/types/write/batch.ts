@@ -32,6 +32,7 @@ import type { ReadQuery, ExplainPlan } from '../read/query.js';
 import type { InsertOp, UpdateOp, SetOp, DeleteOp } from './write.js';
 import type { DdlOp } from '../schema/ddl.js';
 import type { AdminOp } from '../access/admin.js';
+import type { ObserveOp } from '../access/observe.js';
 import type { OperatorOp } from '../access/operator.js';
 import type { ReplicationOp } from '../stream/replication.js';
 import type { CallOp } from './call.js';
@@ -85,6 +86,7 @@ export type BatchOpInput =
   | UnsubscribeOp
   | ListActivityOp
   | OperatorOp
+  | ObserveOp
   | ReplicationOp
   /**
    * Application-schema migration admin ops (R1c step 3b) — the three-key
@@ -319,6 +321,9 @@ export interface TransactionInfo {
   /** Required when committed; absent when aborted. Never defaults to visible. */
   visibility?: VisibilityState;
 }
+
+/** The `transaction` of an error; a named reply does not tell its `materialized`. */
+export type UncommittedTransaction = Omit<TransactionInfo, 'materialized'> & { materialized?: boolean };
 
 /**
  * Per-repo interner delta returned by the server in a `BatchResponse`

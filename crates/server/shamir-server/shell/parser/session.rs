@@ -419,12 +419,15 @@ pub(super) fn check_secret_conflict(shell: &ShellArgs) -> Result<(), ShellError>
     Ok(())
 }
 
-/// Connectors own the dial and handshake budgets; this only adds Ctrl+C.
+/// Connectors own the dial and handshake budgets; this only adds Ctrl+C. A
+/// `future` that handles Ctrl+C itself has the first word: `log --follow` ends
+/// with what it has collected.
 /// cancel-safe: NO — the caller abandons the client on cancellation.
 pub(super) async fn interruptible<T>(
     future: impl Future<Output = Result<T, ShellError>>,
 ) -> Result<T, ShellError> {
     tokio::select! {
+        biased;
         outcome = future => outcome,
         _ = tokio::signal::ctrl_c() => Err(ShellError::Interrupted),
     }

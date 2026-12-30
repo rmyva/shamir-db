@@ -18,7 +18,7 @@ pub(crate) use plan::{
 
 pub use ids::{IdNames, Ids, RepoIds, WantedIds};
 pub use outcome::{Outcome, Rendered};
-pub use plan::ReplyPlan;
+pub use plan::{passes_later, NamedOperation, ReplyPlan};
 pub(crate) use walk::value_id;
 pub use walk::{render, wanted_ids};
 

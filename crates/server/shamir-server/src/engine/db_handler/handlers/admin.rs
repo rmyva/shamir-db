@@ -652,6 +652,7 @@ fn audit_origin(session: &Session) -> (&'static str, [u8; 8]) {
         TransportKind::WebSocket => "ws",
         TransportKind::Unix => "unix",
         TransportKind::Quic => "quic",
+        TransportKind::Jack => "jack",
     };
     let mut sid_prefix = [0u8; 8];
     sid_prefix.copy_from_slice(&session.session_id[..8]);

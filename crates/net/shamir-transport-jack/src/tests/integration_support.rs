@@ -21,7 +21,7 @@ use crate::admission::AddressAdmission;
 use crate::server::{request_handler, serve_connection, serve_from, OutcomeGuard, RequestHandler};
 use crate::{
     JackConnectionGate, JackDispatchError, JackDispatcher, JackEncryption, JackKey, JackKeyStore,
-    JackReply, JackServeDeps, JackServerConfig, JackServerEvent, JackServerObserver,
+    JackReceipt, JackReply, JackServeDeps, JackServerConfig, JackServerEvent, JackServerObserver,
 };
 
 pub(super) const AUDIENCE: &str = "https://jack.test/mcp";
@@ -94,6 +94,40 @@ impl JackServerObserver for Observer {
     }
 }
 
+/// Counts the replies that were delivered and those that were not.
+#[derive(Clone, Default)]
+pub(super) struct Receipts {
+    pub(super) delivered: Arc<AtomicUsize>,
+    pub(super) lost: Arc<AtomicUsize>,
+}
+
+impl Receipts {
+    /// (delivered, lost)
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
+        (count(&self.delivered), count(&self.lost))
+    }
+}
+
+struct Receipt {
+    receipts: Receipts,
+    delivered: bool,
+}
+
+impl JackReceipt for Receipt {
+    fn delivered(mut self: Box<Self>) {
+        self.delivered = true;
+    }
+}
+
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        let Receipts { delivered, lost } = &self.receipts;
+        let counter = if self.delivered { delivered } else { lost };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Answers with `reply`, else with the arguments, unless it is told to fail or to panic.
 #[derive(Default)]
 pub(super) struct Dispatch {
@@ -105,15 +139,21 @@ pub(super) struct Dispatch {
     pub(super) calls: Arc<AtomicUsize>,
     /// Calls that came to their end.
     pub(super) completed: Arc<AtomicUsize>,
+    pub(super) receipts: Receipts,
+    /// Where the calls came from.
+    pub(super) peers: Arc<Mutex<Vec<IpAddr>>>,
 }
 
 impl JackDispatcher for Dispatch {
     fn dispatch<'a>(
         &'a self,
         _verified_key_id: &'a str,
+        peer: IpAddr,
         arguments: &'a [u8],
     ) -> crate::dispatch::JackDispatchFuture<'a> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.peers.lock().unwrap().push(peer);
+        let receipts = self.receipts.clone();
         let reply = self.reply.clone();
         let failure = self.failure;
         let entered = self.entered.clone();
@@ -133,6 +173,10 @@ impl JackDispatcher for Dispatch {
                 Some(failure) => Err(failure),
                 None => Ok(JackReply {
                     json: reply.unwrap_or_else(|| arguments.to_vec()),
+                    receipt: Some(Box::new(Receipt {
+                        receipts,
+                        delivered: false,
+                    })),
                 }),
             }
         })
@@ -147,6 +191,7 @@ pub(super) struct TestServer {
     pub(super) shutdown: CancellationToken,
     pub(super) task: tokio::task::JoinHandle<Result<(), crate::JackServeError>>,
     pub(super) calls: Arc<AtomicUsize>,
+    pub(super) receipts: Receipts,
     observer: Observer,
 }
 
@@ -163,24 +208,40 @@ impl TestServer {
     /// Waits until `expected` was reported `count` times. A connection reports once, so the
     /// count tells its event from those of earlier connections.
     pub(super) async fn wait_for_events(&self, expected: JackServerEvent, count: usize) {
-        let reported = tokio::time::timeout(PATIENCE, async {
+        let reported = self
+            .wait_until(|events| events.iter().filter(|event| **event == expected).count() >= count)
+            .await;
+        assert!(
+            reported,
+            "waited for {count} of {expected:?}, got {:?}",
+            self.observer.events()
+        );
+    }
+
+    /// Waits until `count` connections have ended, in whatever way.
+    pub(super) async fn wait_for_ends(&self, count: usize) {
+        assert!(
+            self.wait_until(|events| events.len() >= count).await,
+            "waited for the end of {count} connections, got {:?}",
+            self.observer.events()
+        );
+    }
+
+    /// Whether the reported events fulfil `done` in time.
+    async fn wait_until(&self, done: impl Fn(&[JackServerEvent]) -> bool) -> bool {
+        tokio::time::timeout(PATIENCE, async {
             loop {
                 let notified = self.observer.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let events = self.observer.events();
-                if events.iter().filter(|event| **event == expected).count() >= count {
+                if done(&self.observer.events()) {
                     return;
                 }
                 notified.await;
             }
         })
-        .await;
-        assert!(
-            reported.is_ok(),
-            "waited for {count} of {expected:?}, got {:?}",
-            self.observer.events()
-        );
+        .await
+        .is_ok()
     }
 }
 
@@ -268,6 +329,7 @@ pub(super) async fn start_server_options(
     let shutdown = CancellationToken::new();
     let attempted = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
+    let receipts = Receipts::default();
     let task = tokio::spawn(serve_from(
         listener,
         config,
@@ -282,6 +344,7 @@ pub(super) async fn start_server_options(
                 entered: control.entered,
                 release: control.release,
                 calls: Arc::clone(&calls),
+                receipts: receipts.clone(),
                 ..Dispatch::default()
             }),
             gate: Arc::new(Gate {
@@ -301,6 +364,7 @@ pub(super) async fn start_server_options(
         shutdown,
         task,
         calls,
+        receipts,
         observer,
     }
 }

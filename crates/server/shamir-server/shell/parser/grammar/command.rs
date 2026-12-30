@@ -11,6 +11,7 @@ use crate::shell::commands::manage::{
     DbCli, DdlCli, FunctionCli, GroupCli, HoldsCli, IndexCli, ReplicationCli, RepoCli, RoleCli,
     SchemaCli, ShapesCli, TableCli, UserCli, ValidatorCli,
 };
+use crate::shell::commands::{AuditCli, LogCli, MetricsCli};
 
 /// The command grammar; no free-form tail, so extra argv tokens are usage refusals.
 #[derive(clap::Subcommand)]
@@ -154,6 +155,12 @@ pub(in crate::shell::parser) enum Command {
         #[command(subcommand)]
         action: ActivityCli,
     },
+    /// Lines of the server log (superuser).
+    Log(LogCli),
+    /// Records of the audit log (superuser).
+    Audit(AuditCli),
+    /// The current metrics of the server (superuser).
+    Metrics(MetricsCli),
     /// Query-shape statistics.
     Shapes {
         #[command(subcommand)]

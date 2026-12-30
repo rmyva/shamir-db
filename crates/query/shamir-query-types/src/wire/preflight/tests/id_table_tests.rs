@@ -1,8 +1,8 @@
 //! Wire-dictionary snapshot pin of the [`IDS`] table: every constant must
 //! equal the dictionary number of the matching entry in
 //! `docs/guide-docs/client-server-protocol-spec/wire-dictionary.json` —
-//! the explicit `id` where the list carries one, the declaration position
-//! otherwise.
+//! the explicit number where the list carries one, the declaration position
+//! otherwise. The constants of retired numbers must be in `reserved`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -43,7 +43,7 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
     // (type, list key, declared name, pinned constant) — each constant must
     // equal the entry's dictionary number: the explicit `id` where the list
     // carries one, the declaration position otherwise.
-    let list_pins: [(&str, &str, &str, u64); 35] = [
+    let list_pins: [(&str, &str, &str, u64); 31] = [
         ("DbRequest", "variants", "Ping", IDS.db_request_ping),
         ("DbRequest", "variants", "Execute", IDS.db_request_execute),
         (
@@ -53,7 +53,6 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
             IDS.db_request_tx_execute,
         ),
         ("BatchRequest", "fields", "id", IDS.batch_request_id),
-        ("BatchRequest", "fields", "name", IDS.batch_request_name),
         (
             "BatchRequest",
             "fields",
@@ -103,18 +102,6 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
             IDS.batch_request_return_only,
         ),
         ("BatchRequest", "fields", "limits", IDS.batch_request_limits),
-        (
-            "BatchRequest",
-            "fields",
-            "interner_epochs",
-            IDS.batch_request_interner_epochs,
-        ),
-        (
-            "BatchRequest",
-            "fields",
-            "result_encoding",
-            IDS.batch_request_result_encoding,
-        ),
         ("QueryEntry", "fields", "op", IDS.query_entry_op),
         (
             "QueryEntry",
@@ -144,12 +131,6 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
             "fields",
             "insert_into",
             IDS.insert_op_insert_into,
-        ),
-        (
-            "InsertOp",
-            "fields",
-            "values",
-            IDS.insert_op_values_tombstone,
         ),
         (
             "InsertOp",
@@ -218,7 +199,27 @@ fn id_table_matches_wire_dictionary_declaration_positions() {
             &mut failures,
         );
     }
-    // InsertOp.values is pinned to field position 1 as a retired tombstone.
+    for (type_name, member, retired) in [
+        ("BatchRequest", "name", IDS.batch_request_name),
+        (
+            "BatchRequest",
+            "interner_epochs",
+            IDS.batch_request_interner_epochs,
+        ),
+        (
+            "BatchRequest",
+            "result_encoding",
+            IDS.batch_request_result_encoding,
+        ),
+        ("InsertOp", "values", IDS.insert_op_values_tombstone),
+    ] {
+        let reserved = types[type_name]["reserved"].as_array();
+        if !reserved.is_some_and(|ids| ids.contains(&retired.into())) {
+            failures.push(format!(
+                "{type_name}: the number {retired} of the retired {member} is not reserved"
+            ));
+        }
+    }
     assert!(
         failures.is_empty(),
         "snapshot pin failures:\n{}",
@@ -274,16 +275,17 @@ fn pin_variant_field(
 }
 
 /// Find an entry's dictionary number by its `name` member: the explicit
-/// `id` when the list carries one, the array position otherwise.
+/// number when the list carries one, the array position otherwise.
 fn declaration_index(entries: Option<&Vec<serde_json::Value>>, name: &str) -> Option<u64> {
     entries.and_then(|entries| {
         entries
             .iter()
             .position(|entry| entry.get("name").and_then(serde_json::Value::as_str) == Some(name))
             .map(|position| {
-                entries[position]
-                    .get("id")
-                    .and_then(serde_json::Value::as_u64)
+                let explicit = ["id", "numeric_id"].iter();
+                explicit
+                    .filter_map(|key| entries[position].get(key))
+                    .find_map(serde_json::Value::as_u64)
                     .unwrap_or(position as u64)
             })
     })

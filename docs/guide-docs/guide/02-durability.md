@@ -289,6 +289,9 @@ removing publications, subscriptions and replication profiles, for
 `createFunction` and `createValidator` — with `replace`, `security: 'definer'`
 or `secret_grants`.
 
+A caller over mcp-jack writes `"hmac": "confirm"` instead of a tag: see
+[mcp-jack in the operations guide](./07-operations.md#experimental-mcp-jack-configuration).
+
 In the TS and Node builders the signer is the first argument `client`; for
 `dropFunction`, `dropValidator`, `createFunction` and `createValidator` it is the
 option `signer: client`; in Rust there are signing builders and

@@ -12,6 +12,7 @@
 
 use super::subscription_vectors::{observe_reject, roundtrip, Expected, ObserveFn, RoundtripFn};
 use super::vector_parse::{expected_from_name, parse_vector};
+use crate::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use crate::admin::types::function_ops::{
     AlterFunctionOp, CheckFunctionOp, CheckFunctionSpec, CreateFunctionOp, DropFunctionOp,
     RenameFunctionOp,
@@ -88,6 +89,9 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     ("ActivityRow", roundtrip::<ActivityRow>),
     ("ResetShapeStatsReq", roundtrip::<ResetShapeStatsReq>),
     ("ListShapeStatsReq", roundtrip::<ListShapeStatsReq>),
+    ("ReadLogReq", roundtrip::<ReadLogReq>),
+    ("ReadAuditReq", roundtrip::<ReadAuditReq>),
+    ("ServerMetricsReq", roundtrip::<ServerMetricsReq>),
     // Round B2 roots (`roots_side/` oracles): numeric root = one-entry map
     // `{id: payload}`, unit variants as the bare id.
     ("DbRequest", roundtrip::<DbRequest>),
@@ -749,7 +753,7 @@ const REJECT_TABLE: &[(&str, ObserveFn)] = &[
 /// dispatch through the sibling tables; the concatenated view keeps the
 /// "every accept/reject type appears exactly once and every entry is
 /// exercised" guarantees over the full set.
-fn accept_table() -> Vec<(&'static str, RoundtripFn)> {
+pub(super) fn accept_table() -> Vec<(&'static str, RoundtripFn)> {
     subscription_vectors::accept_table(TABLE)
         .into_iter()
         .chain(write_vectors::ACCEPT_TABLE.iter().copied())
@@ -760,6 +764,18 @@ fn reject_table() -> Vec<(&'static str, ObserveFn)> {
     subscription_vectors::reject_table(REJECT_TABLE)
         .into_iter()
         .chain(write_vectors::REJECT_TABLE.iter().copied())
+        .collect()
+}
+
+/// Name, type and bytes of every accepted vector.
+pub(super) fn accept_vectors() -> Vec<(String, String, Vec<u8>)> {
+    let parsed: Vec<serde_json::Value> =
+        serde_json::from_str(VECTORS_JSON).expect("numeric_vectors.json must be a JSON array");
+    let vectors = parsed.iter().map(parse_vector);
+    vectors
+        .map(|vector| vector.expect("a well-formed vector"))
+        .filter(|vector| vector.kind == "accept")
+        .map(|vector| (vector.name, vector.ty, vector.bytes))
         .collect()
 }
 
@@ -826,7 +842,7 @@ fn wire_dictionary_numeric_vectors() {
                 ));
                 continue;
             };
-            match roundtrip(&v.bytes) {
+            match roundtrip(&v.bytes).map(|sent| sent.bytes) {
                 Ok(reencoded) if reencoded == twin.bytes => {}
                 Ok(reencoded) => failures.push(format!(
                     "`{}`: nil-form re-encode must be the bare id of the twin `{}` ({:02x?}), got {:02x?}",
@@ -837,7 +853,7 @@ fn wire_dictionary_numeric_vectors() {
             continue;
         }
         let expected = v.canonical_bytes.as_deref().unwrap_or(&v.bytes);
-        match roundtrip(&v.bytes) {
+        match roundtrip(&v.bytes).map(|sent| sent.bytes) {
             Ok(reencoded) if reencoded == expected => {}
             Ok(reencoded) => failures.push(format!(
                 "`{}`: re-encode mismatch: expected {:02x?}, got {:02x?}",

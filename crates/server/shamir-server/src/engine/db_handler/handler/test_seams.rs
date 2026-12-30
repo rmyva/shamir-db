@@ -399,11 +399,21 @@ impl ShamirDbHandler {
         reached: Arc<tokio::sync::Barrier>,
         resume: Arc<tokio::sync::Barrier>,
     ) -> Self {
+        self.pause_commit(tx_handle, reached, resume);
+        self
+    }
+
+    /// The same on a handler that is shared already.
+    pub(in crate::engine) fn pause_commit(
+        &self,
+        tx_handle: u64,
+        reached: Arc<tokio::sync::Barrier>,
+        resume: Arc<tokio::sync::Barrier>,
+    ) {
         *self
             .commit_handoff_pause
             .lock()
             .expect("commit pause mutex poisoned") = Some((tx_handle, reached, resume));
-        self
     }
 
     /// Pause the matching commit once, then clear the per-handler seam.

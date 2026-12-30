@@ -9,7 +9,7 @@ use crate::reply::walk::root::Walk;
 use crate::tables::Ty;
 use crate::NamedError;
 
-const PATH: Ty = Ty::Named("FieldPath");
+const PATH: Ty = Ty::Named("FieldTarget");
 const FUNCTION: Ty = Ty::Named("FnCall");
 const EXPRESSION: Ty = Ty::Named("FilterExpr");
 const CHOICE: Ty = Ty::Named("Cond");

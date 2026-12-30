@@ -220,5 +220,23 @@ class CliValidationAndFormatTest(unittest.TestCase):
                     diff.assert_called_once_with("HEAD^..HEAD", root)
 
 
+
+class HistoricalEdgesTest(unittest.TestCase):
+    def test_an_edge_names_a_crate_that_an_older_commit_does_not_have(self):
+        metadata = {"packages": [package("a", "crates/a")]}
+        config = {"canary": ["a"], "edge": [
+            {"paths": ["docs/wire.json"], "crates": ["a", "newer"], "flags": ["ts"], "reason": "both read it"},
+            {"paths": ["docs/named.json"], "crates": ["newer"], "reason": "only the newer one reads it"},
+        ]}
+        with self.assertRaises(ValueError):
+            select_matrix(["docs/wire.json"], metadata, ROOT, lambda path: None, config)
+        known = cli.edges_known_to(config, metadata)
+        self.assertEqual([edge["crates"] for edge in known["edge"]], [["a"], []])
+        selected = select_matrix(["docs/wire.json", "docs/named.json"], metadata, ROOT, lambda path: None, known)
+        self.assertEqual({item["name"] for item in selected["crates"]}, {"a"})
+        self.assertTrue(selected["flags"]["ts"])
+        self.assertEqual(config["edge"][0]["crates"], ["a", "newer"])
+
+
 if __name__ == "__main__":
     unittest.main()

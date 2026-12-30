@@ -126,7 +126,7 @@ security: {
         ## Per-source-IP cap on simultaneously-active connections.
         max_active_connections_per_ip: 100
     }
-    ## Experimental mcp-jack is disabled. This build has no such listener; enabling is refused.
+    ## Experimental mcp-jack listener, disabled. IPv6: `addr:: [::1]:7444`.
     jack_listener: {
         enabled: false
         addr: 127.0.0.1:7444

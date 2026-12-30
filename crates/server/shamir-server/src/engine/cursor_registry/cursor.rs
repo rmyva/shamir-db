@@ -33,10 +33,11 @@
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use shamir_db::engine::table::TableRegistration;
+use shamir_query_named::ReplyPlan;
 use shamir_query_types::read::ReadQuery;
 use shamir_tx::SnapshotGuard;
 use shamir_types::types::record_id::RecordId;
@@ -347,6 +348,8 @@ pub struct Cursor {
     dictionary: Option<[u8; 16]>,
     /// The table the cursor was opened on.
     table: Option<CursorTable>,
+    /// What names the rows of every page, for a caller that speaks field names.
+    reply_plan: OnceLock<ReplyPlan>,
 }
 
 impl Cursor {
@@ -394,7 +397,19 @@ impl Cursor {
             activity: None,
             dictionary: None,
             table: None,
+            reply_plan: OnceLock::new(),
         }
+    }
+
+    /// Keep the plan of the request that opened the cursor for its later pages.
+    /// It goes with the cursor.
+    pub(crate) fn keep_reply_plan(&self, plan: ReplyPlan) {
+        let _ = self.reply_plan.set(plan);
+    }
+
+    /// The plan of [`Self::keep_reply_plan`], if one was kept.
+    pub(crate) fn reply_plan(&self) -> Option<&ReplyPlan> {
+        self.reply_plan.get()
     }
 
     /// R4b-1: attach safe activity metadata at construction time (builder

@@ -81,9 +81,12 @@ export const DB_RESPONSE_IDS = Object.freeze({
   'sessions_ended': Object.freeze({ id: 32, unit: false, rust: 'SessionsEnded' }),
   'rest_session_opened': Object.freeze({ id: 33, unit: false, rust: 'RestSessionOpened' }),
   'rest_nonces_issued': Object.freeze({ id: 34, unit: false, rust: 'RestNoncesIssued' }),
+  'read_log': Object.freeze({ id: 35, unit: false, rust: 'ReadLog' }),
+  'read_audit': Object.freeze({ id: 36, unit: false, rust: 'ReadAudit' }),
+  'server_metrics': Object.freeze({ id: 37, unit: false, rust: 'ServerMetrics' }),
 });
 
-export const DB_RESPONSE_COUNT = 31;
+export const DB_RESPONSE_COUNT = 34;
 
 export const DB_REQUEST_PAYLOAD_FIELDS = Object.freeze({
   'wait_for_visibility': Object.freeze([
@@ -151,6 +154,7 @@ export const DB_REQUEST_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'db', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 2, wire: 'query', type: 'ReadQuery', option: false, serde: [] }),
     Object.freeze({ index: 3, wire: 'page_size', type: 'u32', option: false, serde: [] }),
+    Object.freeze({ index: 4, wire: 'scopes', type: 'ScopeTable', option: false, vec: true, serde: [['with', 'scope_table_wire']] }),
   ]),
   'fetch_next': Object.freeze([
     Object.freeze({ index: 0, wire: 'cursor_id', type: 'CursorId', option: false, serde: [] }),
@@ -170,6 +174,7 @@ export const DB_REQUEST_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'repo', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 2, wire: 'table', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 3, wire: 'key', type: 'RecordId', option: false, serde: [['with', 'record_id_wire']] }),
+    Object.freeze({ index: 4, wire: 'scopes', type: 'ScopeTable', option: false, vec: true, serde: [['with', 'scope_table_wire']] }),
   ]),
   'list_auth_keys': Object.freeze([
     Object.freeze({ index: 0, wire: 'for_user', type: 'string', option: true, serde: [] }),
@@ -212,11 +217,10 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'visibility', type: 'VisibilityState', option: false, serde: [] }),
   ]),
   'as_of_visibility_timeout': Object.freeze([
-    Object.freeze({ index: 0, wire: 'code', type: 'string', option: false, serde: [] }),
-    Object.freeze({ index: 1, wire: 'message', type: 'string', option: false, serde: [] }),
-    Object.freeze({ index: 2, wire: 'requested', type: 'u64', option: false, serde: [] }),
-    Object.freeze({ index: 3, wire: 'visible_through', type: 'u64', option: false, serde: [] }),
-    Object.freeze({ index: 4, wire: 'blocking_version', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 0, wire: 'fault', type: 'WireFault', option: false, serde: [] }),
+    Object.freeze({ index: 1, wire: 'requested', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 2, wire: 'visible_through', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 3, wire: 'blocking_version', type: 'u64', option: false, serde: [] }),
   ]),
   'batch': Object.freeze([
     Object.freeze({ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }),
@@ -240,8 +244,7 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 0, wire: 'page', type: 'ShapeStatsPage', option: false, serde: [] }),
   ]),
   'error': Object.freeze([
-    Object.freeze({ index: 0, wire: 'code', type: 'string', option: false, serde: [] }),
-    Object.freeze({ index: 1, wire: 'message', type: 'string', option: false, serde: [] }),
+    Object.freeze({ index: 0, wire: '0', type: 'WireFault', option: false, serde: [] }),
   ]),
   'tx_opened': Object.freeze([
     Object.freeze({ index: 0, wire: 'tx_handle', type: 'u64', option: false, serde: [] }),
@@ -314,6 +317,32 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
   'rest_nonces_issued': Object.freeze([
     Object.freeze({ index: 0, wire: 'nonces', type: 'bytes', option: false, serde: [['with', 'serde_bytes']] }),
     Object.freeze({ index: 1, wire: 'ttl_ms', type: 'u32', option: false, serde: [] }),
+  ]),
+  'read_log': Object.freeze([
+    Object.freeze({ index: 0, wire: 'records', type: 'LogRecord', option: false, vec: true, serde: [] }),
+    Object.freeze({ index: 1, wire: 'continuation', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    Object.freeze({ index: 2, wire: 'ring_id', type: 'u64', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    Object.freeze({ index: 3, wire: 'lost', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 4, wire: 'restarted', type: 'bool', option: false, serde: [] }),
+    Object.freeze({ index: 5, wire: 'file_change', type: 'LogFileChange', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    Object.freeze({ index: 6, wire: 'damaged_lines', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 7, wire: 'too_long_lines', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 8, wire: 'bytes_read', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 9, wire: 'truncated', type: 'bool', option: false, serde: [] }),
+  ]),
+  'read_audit': Object.freeze([
+    Object.freeze({ index: 0, wire: 'records', type: 'AuditRecord', option: false, vec: true, serde: [] }),
+    Object.freeze({ index: 1, wire: 'continuation', type: 'string', option: true, dv: null, serde: [['default'], ['skip_serializing_if', 'Option::is_none']] }),
+    Object.freeze({ index: 2, wire: 'damaged_lines', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 3, wire: 'too_long_lines', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 4, wire: 'damaged_files', type: 'string-array', option: false, serde: [] }),
+    Object.freeze({ index: 5, wire: 'unreadable_files', type: 'string-array', option: false, serde: [] }),
+    Object.freeze({ index: 6, wire: 'bytes_read', type: 'u64', option: false, serde: [] }),
+  ]),
+  'server_metrics': Object.freeze([
+    Object.freeze({ index: 0, wire: 'samples', type: 'MetricSample', option: false, vec: true, serde: [] }),
+    Object.freeze({ index: 1, wire: 'total', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 2, wire: 'truncated', type: 'bool', option: false, serde: [] }),
   ]),
 });
 

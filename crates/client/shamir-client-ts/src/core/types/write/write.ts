@@ -17,6 +17,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import type { MigrationFloat } from '../../builders/admin/schema-migration/model/float.js';
 import type { TableRefWire } from '../read/query.js';
 import type { Filter, FilterValue, EventField } from '../read/filter.js';
 
@@ -38,6 +39,18 @@ export type WireValue =
   | string
   | WireValue[]
   | { [key: string]: WireValue };
+
+/** Data that no expression may stand in: the key of a page, the values of `oneOf`. */
+export type DataValue =
+  | null
+  | boolean
+  | number
+  | bigint
+  | string
+  /** `float(5)` */
+  | MigrationFloat
+  | DataValue[]
+  | { [key: string]: DataValue };
 
 /**
  * Computed-expression forms (`$fn` / `$ref` / `$query` / `$expr` / `$cond` /
@@ -87,6 +100,8 @@ export type WriteValue =
   | number
   | bigint
   | string
+  /** `float(5)` */
+  | MigrationFloat
   | WriteValue[]
   | ComputedExpr
   | { [key: string]: WriteValue };

@@ -310,8 +310,8 @@ fn unknown_operation_key_is_rejected_by_both_decoders() {
         "{msgpack_err}"
     );
     // An unknown numeric member is refused on the numeric channel too:
-    // variant key 99 (0x63) is outside the BatchOp dispatch table.
-    let unknown_variant: &[u8] = &[0x81, 0x63, 0x01];
+    // variant key 127 (0x7f) is outside the BatchOp dispatch table.
+    let unknown_variant: &[u8] = &[0x81, 0x7f, 0x01];
     assert!(
         shamir_query_types::wire::codec::wire_decode::<BatchOp>(unknown_variant).is_err(),
         "unknown numeric variant key must be refused"
