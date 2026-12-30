@@ -416,6 +416,43 @@ test('a cursor carries its scope fence and yields named rows page by page', asyn
   assert.equal(decodeRequest(sent[2].bytes).op, 'fetch_next');
 });
 
+test('a Node cursor abort before send stays known and sends nothing', async () => {
+  const client = start();
+  const controller = new AbortController();
+  controller.abort('before send');
+  const cursor = await client.streamCursor('shop', await byId(), 1, { signal: controller.signal });
+
+  await assert.rejects(cursor.next(), error =>
+    error instanceof wrapper.ShamirAbortError && error.unknownOutcome === false);
+  assert.equal(sent.length, 0);
+});
+
+test('a Node cursor abort after create_cursor send is unknown and prevents reopening', async () => {
+  const { decodeRequest } = await codec();
+  let createCursorSent;
+  const sentCreateCursor = new Promise(resolve => { createCursorSent = resolve; });
+  const client = start('dump_named', () => {
+    createCursorSent();
+    return new Promise(() => {});
+  });
+  const controller = new AbortController();
+  const cursor = await client.streamCursor('shop', await byId(), 1, { signal: controller.signal });
+  const pending = cursor.next();
+  await sentCreateCursor;
+  assert.equal(sent.length, 2);
+  assert.equal(decodeRequest(sent[1].bytes).op, 'create_cursor');
+
+  controller.abort('after send');
+  await assert.rejects(pending, error =>
+    error instanceof wrapper.ShamirAbortError && error.unknownOutcome === true && error.retryable === false);
+  const count = sent.length;
+  await assert.rejects(cursor.next(), error =>
+    error instanceof wrapper.ShamirAbortError && error.unknownOutcome === true && error.retryable === false);
+  await assert.rejects(cursor.close(), error =>
+    error instanceof wrapper.ShamirAbortError && error.unknownOutcome === true && error.retryable === false);
+  assert.equal(sent.length, count);
+});
+
 test('a point read declares its repo and returns a named row', async () => {
   const { reply, record, decodeRequest } = await codec();
   const client = start('dump_named', reply({ kind: 'record', record }));

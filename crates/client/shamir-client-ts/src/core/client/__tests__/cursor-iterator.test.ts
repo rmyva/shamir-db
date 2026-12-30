@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { CursorIterator, type SendCursorRequest } from '../cursor-iterator.js';
 import type { ReadQuery } from '../../types/read/query.js';
-import { ShamirDbError } from '../../support/errors.js';
+import { ShamirDbError, ConnectionLostError, ShamirTimeoutError } from '../../support/errors.js';
 
 /** Minimal `ReadQuery` fixture — the iterator never inspects its shape. */
 const query = { from: { repo: 'main', table: 'items' } } as unknown as ReadQuery;
@@ -75,6 +75,64 @@ describe('CursorIterator', () => {
     expect(createCursorCalls).toBe(1);
     expect(r1).toEqual({ done: false, value: { id: 'a' } });
     expect(r2).toEqual({ done: false, value: { id: 'b' } });
+  });
+
+  it('does not retain a create_cursor failure whose outcome is marked known', async () => {
+    const lost = new ConnectionLostError(new Error('peer eof'), false);
+    const sendRequest: SendCursorRequest = vi.fn(async () => { throw lost; });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+
+    await expect(iter.next()).rejects.toBe(lost);
+    await expect(iter.next()).rejects.toBe(lost);
+    await expect(iter.close()).resolves.toBeUndefined();
+    expect(sendRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it('remembers a sent request timeout with unknown outcome and never retries', async () => {
+    const lost = new ShamirTimeoutError('request', 100, true);
+    const sendRequest: SendCursorRequest = vi.fn(async () => { throw lost; });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+
+    await expect(iter.next()).rejects.toBe(lost);
+    await expect(iter.next()).rejects.toBe(lost);
+    await expect(iter.close()).rejects.toBe(lost);
+    expect(lost.unknownOutcome).toBe(true);
+    expect(lost.retryable).toBe(false);
+    expect(sendRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not guess that an unmarked request timeout lost create_cursor', async () => {
+    const timeout = new ShamirTimeoutError('request', 100, false);
+    let createCursorCalls = 0;
+    const sendRequest: SendCursorRequest = vi.fn(async () => {
+      createCursorCalls += 1;
+      if (createCursorCalls === 1) throw timeout;
+      return page(8, [{ id: 'retried' }], false);
+    });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+
+    await expect(iter.next()).rejects.toBe(timeout);
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { id: 'retried' } });
+    expect(createCursorCalls).toBe(2);
+  });
+
+  it('retries a definite create_cursor refusal without claiming uncertainty', async () => {
+    const refused = new ShamirDbError('cursor_limit_exceeded', 'cursor limit exceeded');
+    let createCursorCalls = 0;
+    const sendRequest: SendCursorRequest = vi.fn(async (req: object) => {
+      if ((req as { op: string }).op !== 'create_cursor') throw new Error('unexpected request');
+      createCursorCalls += 1;
+      if (createCursorCalls === 1) throw refused;
+      return page(9, [{ id: 'retried' }], false);
+    });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+
+    await expect(iter.next()).rejects.toBe(refused);
+    await expect(iter.next()).resolves.toEqual({ done: false, value: { id: 'retried' } });
+    await expect(iter.next()).resolves.toEqual({ done: true, value: undefined });
+    await expect(iter.close()).resolves.toBeUndefined();
+    expect(refused.unknownOutcome).toBeUndefined();
+    expect(createCursorCalls).toBe(2);
   });
 
   it('close() before next() queues ahead of next() without creating a cursor', async () => {

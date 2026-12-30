@@ -16,14 +16,14 @@
 
 use shamir_query_builder::application_schema_plan;
 use shamir_query_types::admin::types::schema_migration::{
-    SchemaMigrationPlanRequest, SchemaMigrationPlanResult, SchemaMigrationPredecessor,
-    SchemaMigrationStatusResult, SchemaMigrationTarget,
+    SchemaMigrationErrorCode, SchemaMigrationPlanRequest, SchemaMigrationPlanResult,
+    SchemaMigrationPredecessor, SchemaMigrationStatusResult, SchemaMigrationTarget,
 };
 use shamir_query_types::batch::BatchOp;
 
 use crate::Client;
 
-use super::apply::{applied_head, RELEASE_PENDING};
+use super::apply::{applied_head, in_flight_error, RELEASE_PENDING};
 use super::error::MigrationError;
 use super::set::ApplicationMigrationSet;
 use super::status::{admin_record, execute_admin, query_status_raw, PROTOCOL_VERSION};
@@ -57,18 +57,26 @@ impl Client {
             });
         }
         if let Some(code) = raw.error {
-            return Err(MigrationError::from_result_code(
-                code,
-                String::from("the server reported a journal error; no plan is issued"),
-            ));
+            if raw.in_flight.is_none()
+                || !matches!(
+                    code,
+                    SchemaMigrationErrorCode::SchemaMigrationInProgress
+                        | SchemaMigrationErrorCode::SchemaMigrationInDoubt
+                )
+            {
+                return Err(MigrationError::from_result_code(
+                    code,
+                    String::from("the server reported a journal error; no plan is issued"),
+                ));
+            }
         }
-        if raw.in_flight.is_some() {
-            // Documented server behavior: plan rejects an unresolved journal.
-            return Err(MigrationError::InDoubt {
-                message: String::from(
-                    "an unresolved migration holds the journal; the server will not issue a plan",
-                ),
-            });
+        if let Some(flight) = raw.in_flight.as_ref() {
+            return Err(in_flight_error(
+                &flight.status,
+                raw.error,
+                flight.operation_index,
+                decoded.in_doubt_reason.as_deref(),
+            ));
         }
         // Refused before any send: a set SHORTER than the journal is a
         // beyond-set condition (head_check-equivalent), a fully covered set

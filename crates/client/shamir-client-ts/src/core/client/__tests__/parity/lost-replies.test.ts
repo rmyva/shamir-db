@@ -321,6 +321,69 @@ describe('cursor', () => {
     expect(() => cursor.setPageSize(0)).toThrow(RangeError);
   });
 
+  it('a queued create_cursor timeout stays known, then the next call opens it', async () => {
+    const s = await session(30);
+    let releaseDrain!: () => void;
+    let drainedCalls = 0;
+    Object.assign(s.socket, {
+      drained: () => {
+        drainedCalls += 1;
+        if (drainedCalls === 1) return new Promise<void>((resolve) => { releaseDrain = resolve; });
+        return undefined;
+      },
+    });
+
+    const queued = s.client.ping();
+    await request(s);
+    reply(s, { kind: 'pong' });
+    const cursor = s.client.streamCursor('app', Query.from('items'), 1);
+    const first = failureOf(cursor.next());
+    await expect(queued).resolves.toMatchObject({ kind: 'pong' });
+    const timeout = await first;
+    expect(timeout).toBeInstanceOf(ShamirTimeoutError);
+    expect(timeout.unknownOutcome).toBe(false);
+    expect(timeout.retryable).toBe(true);
+    expect(s.requestFrames()).toHaveLength(1);
+
+    releaseDrain();
+    const retry = cursor.next();
+    expect(await request(s, 2)).toMatchObject({ op: 'create_cursor' });
+    reply(s, page('opened', false), 2);
+    expect(await retry).toMatchObject({ done: false, value: { name: 'opened' } });
+    expect(s.requestFrames()).toHaveLength(2);
+  });
+
+  it('aborting before create_cursor is sent stays known and sends nothing', async () => {
+    const s = await session();
+    const controller = new AbortController();
+    controller.abort('before send');
+    const cursor = s.client.streamCursor('app', Query.from('items'), 1, { signal: controller.signal });
+
+    const error = await failureOf(cursor.next());
+    expect(error).toBeInstanceOf(ShamirAbortError);
+    expect(error.unknownOutcome).toBe(false);
+    expect(s.requestFrames()).toHaveLength(0);
+    expect(await failureOf(cursor.next())).toMatchObject({ unknownOutcome: false });
+    expect(s.requestFrames()).toHaveLength(0);
+  });
+
+  it('aborting a sent create_cursor leaves an unknown outcome and blocks reopen', async () => {
+    const s = await session();
+    const controller = new AbortController();
+    const cursor = s.client.streamCursor('app', Query.from('items'), 1, { signal: controller.signal });
+    const pending = failureOf(cursor.next());
+    expect(await request(s)).toMatchObject({ op: 'create_cursor' });
+
+    controller.abort('after send');
+    const error = await pending;
+    expect(error).toBeInstanceOf(ShamirAbortError);
+    expect(error.unknownOutcome).toBe(true);
+    expect(error.retryable).toBe(false);
+    expect(await failureOf(cursor.next())).toBe(error);
+    expect(s.requestFrames()).toHaveLength(1);
+    await expect(failureOf(cursor.close())).resolves.toBe(error);
+  });
+
   it('a lost fetch is not repeated, and close still cancels the cursor', async () => {
     const s = await session();
     const controller = new AbortController();
