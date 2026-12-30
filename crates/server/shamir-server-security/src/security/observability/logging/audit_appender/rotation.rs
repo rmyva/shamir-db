@@ -27,14 +27,17 @@ use std::time::{Duration, SystemTime};
 const SECS_PER_DAY: u64 = 86400;
 
 /// Rotation policy plus the boot-derived archive suffix order used by the
-/// retention sweep. The public [`super::RotationPolicy`] is unchanged; this
-/// private wrapper only carries the extra precomputed order alongside it.
+/// retention sweep and by the operator's reader. The public
+/// [`super::RotationPolicy`] is unchanged; this private wrapper only
+/// carries the extra precomputed order alongside it.
 pub(super) struct RotationState {
-    pub(super) policy: super::RotationPolicy,
+    /// `None` without a size cap: the active file never rotates.
+    pub(super) policy: Option<super::RotationPolicy>,
     /// Archive SUFFIX numbers in verified first-record sequence order,
     /// present only when that order is inverted relative to the suffix
-    /// names (legacy wall-clock-rolled-back archives) and retention is
-    /// enabled; `None` keeps the sweep's ascending-suffix order.
+    /// names (legacy wall-clock-rolled-back archives); `None` keeps the
+    /// ascending-suffix order. A raw opener discovers it only for its own
+    /// retention sweep.
     pub(super) legacy_archive_order: Option<Vec<u64>>,
 }
 
@@ -55,8 +58,13 @@ impl RotationState {
         max_size_bytes: Option<u64>,
         initial_size: u64,
         retention_days: u32,
-    ) -> Option<Self> {
-        let max_size_bytes = max_size_bytes?;
+    ) -> Self {
+        let Some(max_size_bytes) = max_size_bytes else {
+            return Self {
+                policy: None,
+                legacy_archive_order: None,
+            };
+        };
         let order = if retention_days == 0 {
             None
         } else {
@@ -70,26 +78,53 @@ impl RotationState {
                         %error,
                         "audit archive discovery failed; retention pruning disabled"
                     );
-                    return Some(Self {
-                        policy: super::RotationPolicy {
+                    return Self {
+                        policy: Some(super::RotationPolicy {
                             max_size_bytes,
                             current_size: std::sync::atomic::AtomicU64::new(initial_size),
                             retention_days: 0,
-                        },
+                        }),
                         legacy_archive_order: None,
-                    });
+                    };
                 }
             }
         };
-        Some(Self {
-            policy: super::RotationPolicy {
+        Self {
+            policy: Some(super::RotationPolicy {
                 max_size_bytes,
                 current_size: std::sync::atomic::AtomicU64::new(initial_size),
                 retention_days,
-            },
+            }),
             legacy_archive_order: order,
-        })
+        }
     }
+}
+
+impl FjallAuditAppender {
+    /// The active file and the `legacy` argument of [`chain_order`] for the
+    /// archives beside it, so that a reader opens none to find its place.
+    pub(crate) fn history(&self) -> (&Path, Option<&[u64]>) {
+        (
+            &self.log_path,
+            self.rotation.legacy_archive_order.as_deref(),
+        )
+    }
+}
+
+/// The one definition of the chain order of archives, oldest first: the
+/// boot-verified `legacy` suffixes in their authoritative sequence order,
+/// then the rest by ascending suffix. A suffix named in `legacy` that is no
+/// longer in the listing (pruned earlier) is simply absent.
+pub(crate) fn chain_order<T>(mut archives: BTreeMap<u64, T>, legacy: Option<&[u64]>) -> Vec<T> {
+    // Materialized eagerly: the remove pass borrows the listing mutably
+    // before it is consumed into the suffix-ordered remainder.
+    let mut order: Vec<T> = legacy
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|suffix| archives.remove(suffix))
+        .collect();
+    order.extend(archives.into_values());
+    order
 }
 
 /// Make the rename of a rotation (or an unlink) durable in the containing
@@ -189,7 +224,7 @@ fn next_archive_suffix(archives: &BTreeMap<u64, PathBuf>) -> Option<u64> {
 /// that no anchor covers yet, so the appender must go fail-closed. Prune
 /// failures alone stay best-effort (housekeeping).
 ///
-/// `legacy_archive_order` — the exact archive SUFFIX numbers of the
+/// `RotationState::legacy_archive_order` — the exact archive SUFFIX numbers of the
 /// boot-discovered archives, already sorted by the authoritative
 /// first-record sequence (boot recovery is the ordering authority and
 /// precomputes this; the slice carries no sequence values). The sweep
@@ -206,7 +241,6 @@ fn next_archive_suffix(archives: &BTreeMap<u64, PathBuf>) -> Option<u64> {
 pub(super) fn rotate_locked(
     appender: &FjallAuditAppender,
     current: &mut File,
-    legacy_archive_order: Option<&[u64]>,
 ) -> Result<(), AppenderError> {
     current.flush()?;
     current.sync_all()?;
@@ -238,8 +272,8 @@ pub(super) fn rotate_locked(
     // Reopen the ACTIVE file into the caller's handle before anything else
     // can write, so no byte can ever land in the archived file.
     *current = FjallAuditAppender::open_log(&appender.log_path)?;
-    if let Some(rot) = &appender.rotation {
-        rot.policy.current_size.store(0, Ordering::Relaxed);
+    if let Some(policy) = &appender.rotation.policy {
+        policy.current_size.store(0, Ordering::Relaxed);
     }
     // (7) Flush the newly reopened writable ACTIVE handle (once, inside
     // `dir_sync` — meaningful on Windows, where a read-only handle sync
@@ -252,9 +286,10 @@ pub(super) fn rotate_locked(
     appender.persist_anchor_and_meta()?;
     tracing::info!(rotated = %rotated.display(), "audit log rotated");
 
-    if let Some(rot) = &appender.rotation {
-        if rot.policy.retention_days != 0 {
-            sweep_retention(archives, rot.policy.retention_days, legacy_archive_order);
+    if let Some(policy) = &appender.rotation.policy {
+        if policy.retention_days != 0 {
+            let legacy = appender.rotation.legacy_archive_order.as_deref();
+            sweep_retention(archives, policy.retention_days, legacy);
         }
     }
     Ok(())
@@ -313,25 +348,10 @@ pub(super) fn rotate_locked(
 /// rotation that already anchored. Unreadable, non-regular or
 /// unknown-mtime candidates are never removed; the delete pass only ever
 /// stops, it never upgrades a suspect entry to a deletion.
-fn sweep_retention(
-    mut archives: BTreeMap<u64, PathBuf>,
-    retention_days: u32,
-    legacy: Option<&[u64]>,
-) {
+fn sweep_retention(archives: BTreeMap<u64, PathBuf>, retention_days: u32, legacy: Option<&[u64]>) {
     let max_age = Duration::from_secs(u64::from(retention_days) * SECS_PER_DAY);
     let now = SystemTime::now();
-    // Chain order: boot-verified suffixes by authoritative sequence first,
-    // then the post-boot remainder by ascending suffix. A suffix named in
-    // `legacy` that is no longer on disk (pruned earlier) is simply absent.
-    // (Materialized eagerly: the remove pass borrows the listing mutably
-    // before it is consumed into the suffix-ordered remainder.)
-    let mut order: Vec<PathBuf> = legacy
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|suffix| archives.remove(suffix))
-        .collect();
-    order.extend(archives.into_values());
-    let mut order = order.into_iter();
+    let mut order = chain_order(archives, legacy).into_iter();
     for path in order.by_ref() {
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             tracing::warn!(

@@ -169,8 +169,9 @@ filter = "package(shamir-connect) and test(/.*scram.*/)"
 slow-timeout = { period = "10s", terminate-after = 6 }   # Argon2-bound; kill at 60 s.
 
 # The 1 GiB logical-dump budget test runs only under SHAMIR_LOGICAL_DUMP_LARGE=1
-# (manual and scheduled CI runs). Inner phase caps total 50 min: fixture build
-# 1200s plus export, verify, and import at 600s each. The outer wait (600s × 10
+# (manual and scheduled CI runs). Inner phase caps total 65 min: fixture build
+# 1200s, export and verify 600s each, import 1500s (its hang limit; the test
+# judges the time against 600s or the speed of the machine). The outer wait (600s × 10
 # = 100 min) bounds fixture construction plus the entire test, not just import;
 # the job cap is 120 min. Its phase timings (LOGICAL_DUMP_PHASE lines) are the
 # measurement, so a passing run prints its output too.
