@@ -383,6 +383,14 @@ def _validate_range(spec: str, root: str, label: str = "range") -> tuple[str, st
     return _validate_ref(first, root), _validate_ref(second, root)
 
 
+def edges_known_to(edge_config: dict, metadata: dict) -> dict:
+    """Today's edges without the crates that an older commit does not have yet."""
+    names = {package["name"] for package in metadata["packages"]}
+    edges = [dict(edge, crates=[name for name in edge.get("crates", ()) if name in names])
+             for edge in edge_config.get("edge", ())]
+    return dict(edge_config, edge=edges)
+
+
 def _backtest(revision_range: str, edge_config: dict, root: str):
     base_ref, head_ref = _validate_range(revision_range, root, "--backtest")
     commits = _git(["rev-list", "--first-parent", "--reverse", f"{base_ref}..{head_ref}"], root).splitlines()
@@ -430,7 +438,7 @@ def _backtest(revision_range: str, edge_config: dict, root: str):
         if "Cargo.toml" in changed:
             base_manifest_paths = [path for path in base_snapshot.paths if path.endswith("Cargo.toml")]
             all_manifest_text.update(base_snapshot.read_many(base_manifest_paths))
-        new = select_matrix(changed, historical, root, provider, edge_config,
+        new = select_matrix(changed, historical, root, provider, edges_known_to(edge_config, historical),
                             lock_base=base_text.get("Cargo.lock"), lock_head=head_text.get("Cargo.lock"),
                             manifest_base=base_text.get("Cargo.toml"), manifest_head=head_text.get("Cargo.toml"),
                             nextest_base=base_text.get(".config/nextest.toml"), nextest_head=head_text.get(".config/nextest.toml"),
