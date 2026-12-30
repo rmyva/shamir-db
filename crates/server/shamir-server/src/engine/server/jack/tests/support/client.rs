@@ -1,8 +1,12 @@
 //! The client of the mcp-jack SDK over a loopback socket.
+//!
+//! The requests of these tests are JSON text and not built: the named form that a
+//! caller writes is what they are about.
 
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,23 +22,27 @@ use shamir_transport_jack::mcp_jack::encryption::Encryption;
 /// Only a failure waits this long.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// One request per connection, read until the server closes it.
-struct Loopback;
+/// One request per connection, read until the server closes it. After
+/// `patience_ms` without an answer it closes the connection.
+struct Loopback {
+    patience_ms: Arc<AtomicU64>,
+}
 
 impl Transport for Loopback {
     fn round_trip(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        exchange(&request).map_err(|error| TransportError::Transport(error.to_string()))
+        let patience = Duration::from_millis(self.patience_ms.load(Ordering::SeqCst));
+        exchange(&request, patience).map_err(|error| TransportError::Transport(error.to_string()))
     }
 }
 
-fn exchange(request: &HttpRequest) -> Result<HttpResponse, Box<dyn Error>> {
+fn exchange(request: &HttpRequest, patience: Duration) -> Result<HttpResponse, Box<dyn Error>> {
     let (host, path) = request
         .url
         .strip_prefix("http://")
         .and_then(|rest| rest.split_once('/'))
         .ok_or("not a plain HTTP URL with a path")?;
     let mut stream = TcpStream::connect(host)?;
-    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_read_timeout(Some(patience))?;
     stream.set_write_timeout(Some(PATIENCE))?;
     let mut head = format!("{} /{path} HTTP/1.1\r\nhost: {host}\r\n", request.method);
     for (name, value) in &request.headers {
@@ -72,7 +80,10 @@ fn exchange(request: &HttpRequest) -> Result<HttpResponse, Box<dyn Error>> {
 
 /// A caller with one login key.
 #[derive(Clone)]
-pub(in crate::engine::server::jack::tests) struct JackClient(Arc<Client>);
+pub(in crate::engine::server::jack::tests) struct JackClient {
+    client: Arc<Client>,
+    patience_ms: Arc<AtomicU64>,
+}
 
 impl JackClient {
     /// Pins `answer_key` and encrypts, as the listener demands by default.
@@ -83,6 +94,10 @@ impl JackClient {
         answer_key: [u8; 32],
     ) -> Self {
         let audience = audience.to_owned();
+        let patience_ms = Arc::new(AtomicU64::new(PATIENCE.as_millis() as u64));
+        let transport = Arc::new(Loopback {
+            patience_ms: Arc::clone(&patience_ms),
+        });
         let client = tokio::task::spawn_blocking(move || {
             let signer = Arc::new(InMemorySigner::from_seed(&seed).expect("signer"));
             RpcClientBuilder::new(
@@ -90,21 +105,34 @@ impl JackClient {
                 audience,
                 signer,
                 answer_key,
-                Arc::new(Loopback),
+                transport,
             )
             .encryption(Encryption::Required)
             .try_build()
             .expect("client")
             .with_era(ClientEra::Legacy)
         });
-        Self(Arc::new(client.await.expect("build client")))
+        Self {
+            client: Arc::new(client.await.expect("build client")),
+            patience_ms,
+        }
+    }
+
+    /// Send `request` and give up at once. The connection is closed then; what
+    /// was sent is sent.
+    pub(in crate::engine::server::jack::tests) async fn give_up(&self, request: &str) {
+        self.patience_ms.store(1, Ordering::SeqCst);
+        let given_up = self.try_ask(request).await;
+        self.patience_ms
+            .store(PATIENCE.as_millis() as u64, Ordering::SeqCst);
+        assert!(given_up.is_err(), "answered before the caller gave up");
     }
 
     pub(in crate::engine::server::jack::tests) async fn try_ask(
         &self,
         request: &str,
     ) -> Result<Value, ClientError> {
-        let client = Arc::clone(&self.0);
+        let client = Arc::clone(&self.client);
         let request = request.to_owned();
         let call = move || client.call_tool_raw_str("request", Some(&request));
         tokio::task::spawn_blocking(call).await.expect("call")

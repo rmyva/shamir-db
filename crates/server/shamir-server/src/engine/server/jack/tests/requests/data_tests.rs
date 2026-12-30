@@ -6,9 +6,11 @@ use std::sync::Arc;
 use futures_util::FutureExt as _;
 use serde_json::json;
 use shamir_db::access::{principal64, Actor};
+use shamir_query_named::parse_with_draft;
 use shamir_types::access::{ResourceMeta, ResourcePath};
 
 use super::super::support::{assert_not_applied, replace_main, rows, JackServer};
+use crate::engine::server::jack::request::may_repeat;
 
 const ADA: &str = r#"{
     "ada": {
@@ -150,6 +152,45 @@ async fn an_operation_only_a_superuser_may_run_registers_no_name() {
     server.stop().await;
 }
 
+/// Transactions end by themselves after half a minute, so this is common.
+#[tokio::test]
+async fn a_step_of_a_transaction_that_is_over_registers_no_name() {
+    let server = JackServer::start().await;
+    let alice = server.caller("alice", false).await;
+    let step = r#"{
+        "op": "tx_execute",
+        "query_version": 5,
+        "db": "app",
+        "tx_handle": 4711,
+        "batch": {
+            "id": 1,
+            "queries": {"add": {"insert_into": "users", "values": [{"wasted_name": 1}]}}
+        }
+    }"#;
+    let reply = alice.ask(step).await;
+    assert_eq!(reply["code"], "tx_not_found", "{reply}");
+    assert!(server.registered(&["wasted_name"]).await.is_empty());
+    server.stop().await;
+}
+
+/// The rules of the form come before the names too.
+#[tokio::test]
+async fn a_batch_of_a_wrong_form_registers_no_name() {
+    let server = JackServer::start().await;
+    let root = server.caller("root", true).await;
+    let reply = root
+        .batch(
+            r#"{
+                "add": {"insert_into": "users", "values": [{"wasted_name": 1}]},
+                "stop": {"cancel_tx": 4711}
+            }"#,
+        )
+        .await;
+    assert_eq!(reply["code"], "invalid_request", "{reply}");
+    assert!(server.registered(&["wasted_name"]).await.is_empty());
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn a_repository_that_is_not_there_is_named_in_the_refusal() {
     let server = JackServer::start().await;
@@ -218,6 +259,69 @@ async fn a_dictionary_that_keeps_moving_is_not_tried_a_third_time() {
     assert_eq!(given.load(Ordering::SeqCst), 2);
 
     server.stop().await;
+}
+
+/// A function can have written before its own request found a dictionary that
+/// moved, and its code is the same. So a batch with a call runs at most once.
+#[tokio::test]
+async fn a_batch_with_a_call_is_never_sent_twice() {
+    let server = JackServer::start().await;
+    let root = server.caller("root", true).await;
+    root.batch(ADA).await;
+
+    let given = Arc::new(AtomicUsize::new(0));
+    let (shamir, count) = (Arc::clone(&server.shamir), Arc::clone(&given));
+    server.services.before_handler.set(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        let shamir = Arc::clone(&shamir);
+        async move { replace_main(&shamir).await }.boxed()
+    });
+    let reply = root
+        .batch(
+            r#"{
+                "add": {"insert_into": "users", "values": [{"name": "Ada"}]},
+                "report": {"call": "report", "params": [], "after": ["add"]}
+            }"#,
+        )
+        .await;
+    assert_eq!(reply["code"], "dictionary_mismatch", "{reply}");
+    assert_eq!(given.load(Ordering::SeqCst), 1);
+    server.stop().await;
+}
+
+/// Only what cannot have run anything yet may be sent again.
+#[test]
+fn only_plain_reads_and_writes_are_sent_again() {
+    let batch = |op: &str, handle: &str, queries: &str| {
+        format!(
+            r#"{{
+                "op": "{op}",
+                "query_version": 5,
+                "db": "app"{handle},
+                "batch": {{"id": 1, "queries": {queries}}}
+            }}"#
+        )
+    };
+    let repeats = |text: String| {
+        let (_, request) = parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        may_repeat(&request)
+    };
+    let plain = r#"{
+        "add": {"insert_into": "users", "values": [{"n": 1}]},
+        "all": {"from": "users"}
+    }"#;
+    assert!(repeats(batch("execute", "", plain)));
+    // The repository of a transaction is gone with its dictionary.
+    assert!(!repeats(batch("tx_execute", r#", "tx_handle": 1"#, plain)));
+
+    let call = r#"{"call": "report", "params": []}"#;
+    let nested = format!(r#"{{"batch": {{"id": 1, "queries": {{"one": {call}}}}}}}"#);
+    let harmless = r#"{"batch": {"id": 1, "queries": {"all": {"from": "users"}}}}"#;
+    let define = r#"{"create_table": "orders", "repo": "main"}"#;
+    for other in [call, &nested, harmless, define] {
+        let queries = format!(r#"{{"all": {{"from": "users"}}, "other": {other}}}"#);
+        assert!(!repeats(batch("execute", "", &queries)), "{other}");
+    }
 }
 
 fn user_id(server: &JackServer, name: &str) -> [u8; 16] {

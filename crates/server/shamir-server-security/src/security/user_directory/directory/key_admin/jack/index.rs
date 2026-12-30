@@ -1,7 +1,7 @@
 //! Concurrent index of currently usable Jack authentication keys.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use fjall::Keyspace;
 use scc::hash_index::Entry as IndexEntry;
@@ -11,7 +11,7 @@ use shamir_connect::common::error::{Error, Result};
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 
 use crate::auth_keys::record::decode_auth_key;
-use crate::user_directory::jack_key_id::{jack_key_id, JackKeyLookup, JackKeyMatch};
+use crate::user_directory::jack_key_id::{jack_key_id, JackKeyLookup, JackKeyMatch, JackKeyRecall};
 use crate::user_directory::record::strict_decode_user;
 
 use super::FjallUserDirectory;
@@ -20,6 +20,8 @@ use super::FjallUserDirectory;
 struct JackKeyHint {
     user_id: [u8; 16],
     kid: String,
+    public_key: [u8; 32],
+    user_name: Arc<str>,
 }
 
 type AccountEntries = Vec<(String, JackKeyHint)>;
@@ -68,6 +70,30 @@ impl FjallUserDirectory {
             let entries = self.read_jack_account(user_id).unwrap_or_default();
             replace_account(index, user_id, entries);
         }
+    }
+
+    /// What the index remembers of an identifier. Reads no store, so it can be asked before
+    /// the caller has proven anything.
+    pub fn recall_jack_key(&self, key_id: &str) -> JackKeyRecall {
+        let recall = |_: &String, hints: &Vec<JackKeyHint>| match hints.as_slice() {
+            [] => JackKeyRecall::Absent,
+            [first, others @ ..] if others.iter().all(|hint| hint.user_id == first.user_id) => {
+                JackKeyRecall::One {
+                    public_key: first.public_key,
+                    user_name: Arc::clone(&first.user_name),
+                }
+            }
+            hints => {
+                let names = hints.iter().map(|hint| Arc::clone(&hint.user_name));
+                let mut user_names: Vec<_> = names.collect();
+                user_names.dedup();
+                JackKeyRecall::Ambiguous { user_names }
+            }
+        };
+        self.jack_key_index
+            .get()
+            .and_then(|index| index.by_key_id.peek_with(key_id, recall))
+            .unwrap_or(JackKeyRecall::Absent)
     }
 
     /// Resolve an identifier after rechecking each hint against authoritative state.
@@ -165,6 +191,7 @@ impl FjallUserDirectory {
             return None;
         }
 
+        let user_name: Arc<str> = username.into();
         let mut entries = Vec::new();
         for guard in self.auth_keys.prefix(&user_id[..]) {
             let (stored_key, value) = match guard.into_inner() {
@@ -200,6 +227,8 @@ impl FjallUserDirectory {
                     JackKeyHint {
                         user_id: *user_id,
                         kid: record.kid,
+                        public_key,
+                        user_name: Arc::clone(&user_name),
                     },
                 ));
             }
@@ -227,6 +256,7 @@ impl FjallUserDirectory {
 }
 
 struct BuildAccount {
+    user_name: Arc<str>,
     credential_epoch: u64,
     disabled: bool,
     quarantined: bool,
@@ -239,9 +269,13 @@ fn build_index(users: &Keyspace, auth_keys: &Keyspace) -> Result<JackIndex> {
     let index = JackIndex::new();
     let mut users_by_id = BTreeMap::new();
     for guard in users.iter() {
-        let (_, blob) = guard
+        let (name, blob) = guard
             .into_inner()
             .map_err(|error| Error::Encoding(format!("Jack-key index users iteration: {error}")))?;
+        let Ok(user_name) = std::str::from_utf8(name.as_ref()) else {
+            tracing::warn!("Jack-key index username decode failed");
+            continue;
+        };
         let user = match strict_decode_user(blob.as_ref()) {
             Ok(user) => user,
             Err(_) => {
@@ -255,6 +289,7 @@ fn build_index(users: &Keyspace, auth_keys: &Keyspace) -> Result<JackIndex> {
         users_by_id.insert(
             user_id,
             BuildAccount {
+                user_name: user_name.into(),
                 credential_epoch: user.credential_epoch,
                 disabled: user.disabled,
                 quarantined: user.credentials_quarantined,
@@ -308,6 +343,8 @@ fn build_index(users: &Keyspace, auth_keys: &Keyspace) -> Result<JackIndex> {
                     JackKeyHint {
                         user_id,
                         kid: record.kid,
+                        public_key,
+                        user_name: Arc::clone(&account.user_name),
                     },
                 ));
             }

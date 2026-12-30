@@ -12,6 +12,11 @@
 //! Off by default (`security.jack_listener`): then no port is open, no key
 //! exists and the directory keeps no index of mcp-jack key ids.
 //!
+//! A request runs to its end without its caller. The transport tells whether the
+//! reply was delivered ([`shamir_transport_jack::JackReceipt`]); without it the
+//! transaction or cursor of the request ends, as with the connection of the
+//! other transports.
+//!
 //! A refusal of this module is a named reply of the kind `error` with
 //! `outcome` (`not_applied`, `applied`, `unknown`), `retryable` and
 //! `request_id`, the number the activity view and the slow-query log show as

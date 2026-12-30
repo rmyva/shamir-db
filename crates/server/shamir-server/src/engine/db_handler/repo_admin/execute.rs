@@ -27,10 +27,8 @@ use crate::tables_registry::TablesRegistry;
 
 use super::activity::server_busy_response;
 use super::admin::{check_destructive_hmacs, refused_admin_op};
-use super::config::NodeMode;
 use super::cursor_handlers::error_response;
 use super::handler::{abandon_with_session, SlowExecute};
-use super::handlers::backup_handlers;
 use super::operator_state::table_unavailable_response;
 use super::repo_audit;
 use super::scope_fence;
@@ -236,10 +234,6 @@ impl ShamirDbHandler {
         // visibility waits AND derives the batch's op-kind summary —
         // BEFORE admission, the budget wait and any writes, and without
         // scanning the tree a second time.
-        enum PreFlightError {
-            Db(shamir_db::DbError),
-            ActivityForm(&'static str, &'static str),
-        }
         let mut single_activity: Option<ListActivityReq> = None;
         let mut single_cancel: Option<RequestExecId> = None;
         let mut single_cancel_tx: Option<u64> = None;
@@ -257,125 +251,35 @@ impl ShamirDbHandler {
         // ever enters the summary.
         let mut seen_op: Option<&'static str> = None;
         let mut uniform_ops = true;
-        let policy = (|| {
-            let wait = self
-                .transactions
-                .resolve_commit_wait(batch.visibility_wait)
-                .map_err(PreFlightError::Db)?;
-            for visit in BatchTreeVisitor::new(&batch.queries) {
-                // R4b-1 — classification rides the same walk: static
-                // discriminant names only.
-                let name = visit.entry.op.activity_name();
-                match seen_op {
-                    None => seen_op = Some(name),
-                    Some(prev) if prev != name => uniform_ops = false,
-                    _ => {}
-                }
-                let op = &visit.entry.op;
-                let control_op = match op {
-                    BatchOp::ListActivity(_) => Some("ListActivity"),
-                    BatchOp::CancelRequest(_) => Some("CancelRequest"),
-                    BatchOp::CancelTx(_) => Some("CancelTx"),
-                    BatchOp::CancelCursorAdmin(_) => Some("CancelCursorAdmin"),
-                    // R4b step 4: a shape listing or wipe is never
-                    // transactional and never nested (it addresses
-                    // node-local telemetry, not the batch's data view).
-                    BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
-                    BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
-                    _ => None,
-                };
-                if let Some(name) = control_op {
-                    let reason = if visit.body_depth().is_some() {
-                        Some("cannot be nested inside a Batch/ForEach body")
-                    } else if batch.transactional {
-                        Some("is not allowed inside a transactional batch")
-                    } else if batch.queries.len() != 1 {
-                        Some("must be the ONLY operation of its batch")
-                    } else if matches!(
-                        op,
-                        BatchOp::CancelRequest(_)
-                            | BatchOp::CancelTx(_)
-                            | BatchOp::CancelCursorAdmin(_)
-                            // A reset mutates local registry state, so it
-                            // carries the cancels' no-conditions rule; a
-                            // listing follows `ListActivity` and may carry
-                            // `when`/`after` like any other single op.
-                            | BatchOp::ResetShapeStats(_)
-                    ) && (visit.entry.when.is_some() || !visit.entry.after.is_empty())
-                    {
-                        Some("does not support execution conditions or dependencies")
-                    } else {
-                        None
-                    };
-                    if let Some(reason) = reason {
-                        return Err(PreFlightError::ActivityForm(name, reason));
-                    }
-                }
-                // Visit container bodies separately.
-                let nested = match op {
-                    BatchOp::ListActivity(req) => {
-                        single_activity = Some(req.clone());
-                        None
-                    }
-                    BatchOp::CancelRequest(id) => {
-                        single_cancel = Some(*id);
-                        None
-                    }
-                    BatchOp::CancelTx(handle) => {
-                        single_cancel_tx = Some(*handle);
-                        None
-                    }
-                    BatchOp::CancelCursorAdmin(id) => {
-                        single_cancel_cursor = Some(*id);
-                        None
-                    }
-                    BatchOp::ListShapeStats(req) => {
-                        single_list_shapes = Some(req.clone());
-                        None
-                    }
-                    BatchOp::ResetShapeStats(req) => {
-                        single_reset_shapes = Some(req.clone());
-                        None
-                    }
-                    BatchOp::Batch(sub) => sub.batch.visibility_wait,
-                    BatchOp::ForEach(fe) => fe.batch.visibility_wait,
-                    _ => None,
-                };
-                if let Some(nested) = nested {
-                    self.transactions
-                        .resolve_wait(nested)
-                        .map_err(PreFlightError::Db)?;
-                    if batch.transactional
-                        && matches!(
-                            nested,
-                            shamir_query_types::batch::VisibilityWait::Bounded { .. }
-                        )
-                    {
-                        return Err(PreFlightError::Db(
-                            shamir_db::DbError::VisibilityWaitInvalid {
-                                reason:
-                                    "bounded visibility is unsupported by nested Batch/ForEach bodies"
-                                        .into(),
-                            },
-                        ));
-                    }
-                }
-            }
-            Ok(wait)
-        })();
-        match policy {
+        match self.transactions.resolve_commit_wait(batch.visibility_wait) {
             Ok(wait) => batch.visibility_wait = Some(wait),
-            Err(PreFlightError::Db(e)) => {
+            Err(e) => {
                 return crate::db_handler::db_error_response(
                     "visibility_wait_invalid",
                     e.to_string(),
                 );
             }
-            Err(PreFlightError::ActivityForm(name, reason)) => {
-                return crate::db_handler::db_error_response(
-                    "invalid_request",
-                    format!("{name} {reason}"),
-                );
+        }
+        for visit in BatchTreeVisitor::new(&batch.queries) {
+            // R4b-1 — classification rides the same walk: static
+            // discriminant names only.
+            let name = visit.entry.op.activity_name();
+            match seen_op {
+                None => seen_op = Some(name),
+                Some(prev) if prev != name => uniform_ops = false,
+                _ => {}
+            }
+            if let Err(refusal) = self.operation_form(&batch, &visit) {
+                return *refusal;
+            }
+            match &visit.entry.op {
+                BatchOp::ListActivity(req) => single_activity = Some(req.clone()),
+                BatchOp::CancelRequest(id) => single_cancel = Some(*id),
+                BatchOp::CancelTx(handle) => single_cancel_tx = Some(*handle),
+                BatchOp::CancelCursorAdmin(id) => single_cancel_cursor = Some(*id),
+                BatchOp::ListShapeStats(req) => single_list_shapes = Some(req.clone()),
+                BatchOp::ResetShapeStats(req) => single_reset_shapes = Some(req.clone()),
+                _ => {}
             }
         }
 
@@ -388,34 +292,8 @@ impl ShamirDbHandler {
             );
         }
 
-        // Read-only replica gate. A `ReadOnly` node rejects any client write
-        // — client writes must go to the leader. Read/introspection ops pass
-        // through. `is_write()` is exhaustive, so any new `BatchOp` variant
-        // is automatically classified and the author must decide read vs
-        // write. This is a no-op when `node_mode == ReadWrite` (the default).
-        // R1: include leader_addr for client redirect. R1c (§4.5): a
-        // follower has no consistent journal+schema view, so EVERY
-        // application-schema arm (status included) is refused first with
-        // the stable `schema_migration_follower_read_only` code.
-        if self.node_mode == NodeMode::ReadOnly {
-            for visit in
-                BatchTreeVisitor::new(&batch.queries).filter(|visit| visit.body_depth().is_none())
-            {
-                let (alias, entry) = (visit.op.0.to_string(), visit.entry);
-                if matches!(entry.op, BatchOp::ApplicationSchema(_)) {
-                    return crate::db_handler::db_error_response(
-                        "schema_migration_follower_read_only",
-                        format!(
-                            "query '{}': application-schema operations are refused on a \
-                             follower/read replica (no consistent journal+schema view)",
-                            alias
-                        ),
-                    );
-                }
-                if entry.op.is_write() || subpre::delivers_writes(&entry.op) {
-                    return backup_handlers::follower_write_refusal(&entry.op, &alias);
-                }
-            }
+        if let Some(refusal) = self.follower_refusal(&batch) {
+            return refusal;
         }
 
         // HMAC policy gate. Every operation classified as gated by the

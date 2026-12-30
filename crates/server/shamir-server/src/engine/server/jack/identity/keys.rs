@@ -1,5 +1,6 @@
 //! The login keys of the user directory as the key store of the transport.
 
+use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_transport_jack::{JackKey, JackKeyStore};
 
 use super::super::observe::count_ambiguous_key;
-use crate::user_directory::{FjallUserDirectory, JackKeyLookup};
+use crate::user_directory::{FjallUserDirectory, JackKeyLookup, JackKeyRecall};
 
 /// The account behind a key id and its key, as the directory has them now.
 #[derive(Debug)]
@@ -18,12 +19,14 @@ pub(in crate::engine::server::jack) struct KeyHolder {
     pub(in crate::engine::server::jack) credential_epoch: u64,
 }
 
-/// Looks keys up in the index of the directory, which checks each against the
-/// stored account and key.
+/// The keys of the directory. Before the signature is checked they come from
+/// memory, afterwards from the stored account and key.
 pub(in crate::engine::server::jack) struct DirectoryKeys {
     user_dir: Arc<FjallUserDirectory>,
     /// When the last ambiguous key was logged.
     ambiguous_logged_ns: AtomicU64,
+    /// Stands for the name of an account that is not there.
+    nobody: Arc<str>,
 }
 
 impl DirectoryKeys {
@@ -31,6 +34,7 @@ impl DirectoryKeys {
         Self {
             user_dir,
             ambiguous_logged_ns: AtomicU64::new(0),
+            nobody: Arc::from("nobody"),
         }
     }
 
@@ -51,7 +55,10 @@ impl DirectoryKeys {
                 credential_epoch,
             }),
             JackKeyLookup::Ambiguous { user_ids } => {
-                self.report_ambiguous(&user_ids);
+                let states = user_ids.iter();
+                let states = states.filter_map(|id| self.user_dir.state_by_user_id(id));
+                let names: Vec<Arc<str>> = states.map(|state| state.username.into()).collect();
+                self.report_ambiguous(&names);
                 None
             }
         }
@@ -59,7 +66,7 @@ impl DirectoryKeys {
 
     /// The key id is asked for before the signature is checked, so whoever knows
     /// it can cause this: every use is counted, one a minute is logged.
-    fn report_ambiguous(&self, user_ids: &[[u8; 16]]) {
+    fn report_ambiguous(&self, accounts: &[Arc<str>]) {
         count_ambiguous_key();
         let Ok(now) = UnixNanos::try_now() else {
             return;
@@ -68,29 +75,37 @@ impl DirectoryKeys {
         let taken =
             self.ambiguous_logged_ns
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, due);
-        if taken.is_err() {
-            return;
+        if taken.is_ok() {
+            tracing::warn!(
+                ?accounts,
+                "mcp-jack key refused: more than one account has it active; revoke it at all but \
+                 one"
+            );
         }
-        let accounts: Vec<String> = user_ids
-            .iter()
-            .filter_map(|user_id| self.user_dir.state_by_user_id(user_id))
-            .map(|state| state.username)
-            .collect();
-        tracing::warn!(
-            ?accounts,
-            "mcp-jack key refused: more than one account has it active; revoke it at all but one"
-        );
     }
 }
 
+/// Asked before anything of a request is proven, so it reads no store and does
+/// the same work for a key that is not there. What it says is checked again by
+/// [`DirectoryKeys::holder`] when the request is dispatched.
 impl JackKeyStore for DirectoryKeys {
     fn lookup(&self, key_id: &str) -> Option<JackKey> {
-        let holder = self.holder(key_id)?;
-        let state = self.user_dir.state_by_user_id(&holder.user_id)?;
-        Some(JackKey {
+        let (known, public_key, user_name) = match self.user_dir.recall_jack_key(key_id) {
+            JackKeyRecall::One {
+                public_key,
+                user_name,
+            } => (true, public_key, user_name),
+            JackKeyRecall::Absent => (false, [0; 32], Arc::clone(&self.nobody)),
+            JackKeyRecall::Ambiguous { user_names } => {
+                self.report_ambiguous(&user_names);
+                (false, [0; 32], Arc::clone(&self.nobody))
+            }
+        };
+        let key = black_box(JackKey {
             key_id: key_id.to_owned(),
-            public_key: holder.public_key,
-            user_name: state.username,
-        })
+            public_key,
+            user_name: user_name.as_ref().to_owned(),
+        });
+        known.then_some(key)
     }
 }

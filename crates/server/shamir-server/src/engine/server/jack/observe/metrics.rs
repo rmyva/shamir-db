@@ -21,7 +21,7 @@ pub(in crate::engine::server::jack) enum RequestOutcome {
     NotRun,
     /// It ran, and its reply cannot be shown.
     NotShown,
-    /// The caller was gone before the reply was ready, or its time was up.
+    /// The handler was given it, and the caller did not get the reply.
     Lost,
 }
 
@@ -84,13 +84,16 @@ const fn connection_result(event: JackServerEvent) -> &'static str {
         JackServerEvent::AddressActiveLimit => "address_active_limit",
         JackServerEvent::AddressRateLimit => "address_rate_limit",
         JackServerEvent::RequestLimit => "request_limit",
+        JackServerEvent::KeyRequestLimit => "key_request_limit",
         JackServerEvent::BufferLimit => "buffer_limit",
+        JackServerEvent::AddressBufferLimit => "address_buffer_limit",
         JackServerEvent::HeadLimit => "head_limit",
         JackServerEvent::BodyLimit => "body_limit",
         JackServerEvent::ReplyLimit => "reply_limit",
         JackServerEvent::RequestRefused => "request_refused",
         JackServerEvent::InvalidDispatcherReply => "invalid_reply",
         JackServerEvent::DispatchFailed => "dispatch_failed",
+        JackServerEvent::DispatchCut => "dispatch_cut",
         JackServerEvent::Cancellation => "cancelled",
         JackServerEvent::IoError => "io_error",
         JackServerEvent::Timeout(phase) => match phase {

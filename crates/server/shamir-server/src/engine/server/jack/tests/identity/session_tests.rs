@@ -1,16 +1,19 @@
 //! One session per key: opened once, counted, ended when idle.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Barrier};
 
 use futures_util::future::join_all;
 use shamir_connect::common::credential::{HolderVerifier, UserPublicKey};
 use shamir_connect::common::crypto::Ed25519Keypair;
-use shamir_connect::common::time::UnixNanos;
+use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_connect::common::transcript::SessionBindingProfile;
 use shamir_connect::common::types::{BindingMode, TransportKind};
+use shamir_connect::server::audit_chain::AuditEntry;
 use shamir_connect::server::family::snapshot::{
     NewFamily, MAX_ADMISSIONS_PER_FAMILY, MAX_FAMILIES_PER_USER, SESSION_IDLE_TTL_NS,
 };
+use shamir_connect::server::ACTIVE_WINDOW_NS;
 use shamir_server_security::jack_key_id;
 
 use super::super::support::{assert_not_applied, audited, seed_of, JackServer};
@@ -19,6 +22,13 @@ use crate::engine::server::jack::identity::{
 };
 
 const PING: &str = r#"{"op": "ping"}"#;
+
+/// The network of every caller over the loopback interface.
+const LOOPBACK: &str = "V4([127, 0, 0])";
+
+fn details_of(entry: &AuditEntry) -> serde_json::Value {
+    rmp_serde::from_slice(&entry.details_canonical_msgpack).expect("details")
+}
 
 /// Sessions of their own over the stores of `server`, and alice's key in them.
 struct Direct {
@@ -42,6 +52,8 @@ impl Direct {
         self.keys.holder(&self.key_id).expect("the key of alice")
     }
 }
+
+const HOME: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// Return once the clock shows a later time than now.
 fn let_the_clock_move() {
@@ -86,10 +98,11 @@ async fn the_requests_of_a_key_share_one_session_named_in_the_audit() {
         (entry.user.as_str(), entry.result.as_str()),
         ("alice", "key_login")
     );
-    assert_eq!(entry.transport, "jack");
-    let details: serde_json::Value =
-        rmp_serde::from_slice(&entry.details_canonical_msgpack).expect("details");
-    assert_eq!(details["kid"], kid);
+    assert_eq!(
+        (entry.transport.as_str(), entry.ip_subnet.as_str()),
+        ("jack", LOOPBACK)
+    );
+    assert_eq!(details_of(entry)["kid"], kid);
     // The family is open for this listener alone.
     let identity = server.services.families.family_ids_of_user(&alice_id)[0];
     let family = server.services.families.snapshot_of(&identity);
@@ -97,6 +110,56 @@ async fn the_requests_of_a_key_share_one_session_named_in_the_audit() {
         family.expect("family").audience,
         "jack:https://db.example.test/mcp"
     );
+    server.stop().await;
+}
+
+/// A stolen key that is used while its owner's session is open leaves a trace
+/// of where.
+#[tokio::test]
+async fn a_key_used_from_another_network_is_told_once_for_each() {
+    let server = JackServer::start().await;
+    server.caller("alice", false).await;
+    let direct = Direct::new(&server, u64::MAX);
+    for peer in [
+        "127.0.0.1",
+        "203.0.113.5",
+        "127.0.0.1",
+        // The network of the second.
+        "203.0.113.9",
+        "2001:db8::1",
+    ] {
+        let peer = peer.parse().expect("an address");
+        let admitted = direct
+            .sessions
+            .admit(&direct.key_id, &direct.holder(), peer);
+        admitted.expect("a place");
+    }
+    let used = audited(&server.audit, "auth_success");
+    let told: Vec<(&str, &str)> = used
+        .iter()
+        .map(|entry| (entry.result.as_str(), entry.ip_subnet.as_str()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("key_login", LOOPBACK),
+            ("new_network", "V4([203, 0, 113])"),
+            ("new_network", "V6([32, 1, 13, 184, 0, 0, 0, 0])"),
+        ]
+    );
+    assert!(used
+        .iter()
+        .all(|entry| entry.session_id_prefix == used[0].session_id_prefix));
+
+    // The holder of the key cannot fill the log with addresses.
+    for network in 0..64 {
+        let peer = IpAddr::from([198, 51, network, 1]);
+        let admitted = direct
+            .sessions
+            .admit(&direct.key_id, &direct.holder(), peer);
+        admitted.expect("a place");
+    }
+    assert_eq!(audited(&server.audit, "auth_success").len(), 16);
     server.stop().await;
 }
 
@@ -114,7 +177,7 @@ async fn first_requests_at_once_open_one_session() {
         tokio::task::spawn_blocking(move || {
             let holder = direct.holder();
             start.wait();
-            let admitted = direct.sessions.admit(&direct.key_id, &holder);
+            let admitted = direct.sessions.admit(&direct.key_id, &holder, HOME);
             *admitted.expect("a place").identity().as_bytes()
         })
     });
@@ -137,7 +200,9 @@ async fn an_unused_session_ends_and_a_used_one_does_not() {
     let direct = Direct::new(&server, 0);
     let families = &server.services.families;
 
-    let running = direct.sessions.admit(&direct.key_id, &direct.holder());
+    let running = direct
+        .sessions
+        .admit(&direct.key_id, &direct.holder(), HOME);
     let running = running.expect("a place");
     let first = *running.identity();
     let_the_clock_move();
@@ -152,10 +217,14 @@ async fn an_unused_session_ends_and_a_used_one_does_not() {
     assert!(sessions.peek(first.as_bytes()).is_none());
 
     // Without a sweep the next request finds the idle session and replaces it.
-    let second = direct.sessions.admit(&direct.key_id, &direct.holder());
+    let second = direct
+        .sessions
+        .admit(&direct.key_id, &direct.holder(), HOME);
     let second = *second.expect("a place").identity();
     let_the_clock_move();
-    let third = direct.sessions.admit(&direct.key_id, &direct.holder());
+    let third = direct
+        .sessions
+        .admit(&direct.key_id, &direct.holder(), HOME);
     let third = *third.expect("a place").identity();
     assert_ne!(second, third);
     assert!(!families.has_family(&second));
@@ -186,9 +255,10 @@ async fn an_account_with_all_its_sessions_in_use_is_told_to_wait() {
     server.enroll("alice", seed_of("alice"));
     let alice = server.client(seed_of("alice")).await;
     let families = &server.services.families;
+    // A session gives way when nothing has used it for a minute.
+    let now = UnixNanos::now().0 - ACTIVE_WINDOW_NS - ns::SECOND;
     let mut in_use = Vec::new();
     for _ in 0..MAX_FAMILIES_PER_USER {
-        let now = UnixNanos::now().0;
         let opened = families.open_family(family_of(alice_id), now);
         let permit = families.admit(&opened.expect("open").handle, now);
         in_use.push(permit.expect("admit"));
@@ -198,11 +268,66 @@ async fn an_account_with_all_its_sessions_in_use_is_told_to_wait() {
     assert_not_applied(&refused, "server_busy");
     assert_eq!(refused["retryable"], true, "{refused}");
     assert_eq!(families.user_family_count(&alice_id), MAX_FAMILIES_PER_USER);
+    // Told once a minute, however often the key comes back.
+    assert_not_applied(&alice.ask(PING).await, "server_busy");
+    let failed = audited(&server.audit, "auth_failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        (failed[0].user.as_str(), failed[0].ip_subnet.as_str()),
+        ("alice", LOOPBACK)
+    );
+    assert_eq!(details_of(&failed[0])["reason"], "session_limit");
 
-    // An unused session gives way.
-    in_use.pop();
+    // An unused session gives way, and the audit log says which.
+    let unused = in_use.pop().expect("a permit");
+    let sid = unused.snapshot().internal_identity;
+    drop(unused);
     assert_eq!(alice.ask(PING).await["kind"], "pong");
     assert_eq!(families.user_family_count(&alice_id), MAX_FAMILIES_PER_USER);
+    let evicted = audited(&server.audit, "session_evicted");
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].session_id_prefix, sid.as_bytes()[..8]);
+    assert_eq!(
+        (evicted[0].user.as_str(), evicted[0].result.as_str()),
+        ("alice", "max_sessions_lru")
+    );
+    server.stop().await;
+}
+
+/// The new session takes the place of one old one, in the families and in the
+/// rows, and ends no second one.
+#[tokio::test]
+async fn a_new_session_ends_only_the_one_whose_place_it_takes() {
+    let server = JackServer::start().await;
+    server.caller("alice", false).await;
+    let long_ago = UnixNanos::now().0 - 2 * ACTIVE_WINDOW_NS;
+    let mut first = None;
+    let mut open = Vec::new();
+    for n in 0..MAX_FAMILIES_PER_USER as u64 {
+        let direct = Direct::new(&server, u64::MAX);
+        let admitted =
+            direct
+                .sessions
+                .admit_at(&direct.key_id, &direct.holder(), HOME, long_ago + n);
+        let identity = *admitted.expect("a place").identity();
+        first.get_or_insert(identity);
+        open.push(direct);
+    }
+    let direct = Direct::new(&server, u64::MAX);
+    let admitted = direct
+        .sessions
+        .admit(&direct.key_id, &direct.holder(), HOME);
+    admitted.expect("a place");
+
+    assert_eq!(
+        server.services.families.family_count(),
+        MAX_FAMILIES_PER_USER
+    );
+    assert_eq!(server.services.sessions.len(), MAX_FAMILIES_PER_USER);
+    let evicted = audited(&server.audit, "session_evicted");
+    assert_eq!(evicted.len(), 1);
+    let first = first.expect("sixteen sessions");
+    assert_eq!(evicted[0].session_id_prefix, first.as_bytes()[..8]);
     server.stop().await;
 }
 
@@ -213,14 +338,20 @@ async fn a_key_with_too_many_running_requests_is_told_to_wait() {
     let direct = Direct::new(&server, u64::MAX);
     let mut running = Vec::new();
     for _ in 0..MAX_ADMISSIONS_PER_FAMILY {
-        let admitted = direct.sessions.admit(&direct.key_id, &direct.holder());
+        let admitted = direct
+            .sessions
+            .admit(&direct.key_id, &direct.holder(), HOME);
         running.push(admitted.expect("a place"));
     }
-    let refused = direct.sessions.admit(&direct.key_id, &direct.holder());
+    let refused = direct
+        .sessions
+        .admit(&direct.key_id, &direct.holder(), HOME);
     assert_eq!(refused.err(), Some(SessionRefusal::TooManyRequests));
 
     running.pop();
-    let admitted = direct.sessions.admit(&direct.key_id, &direct.holder());
+    let admitted = direct
+        .sessions
+        .admit(&direct.key_id, &direct.holder(), HOME);
     assert!(admitted.is_ok());
     server.stop().await;
 }

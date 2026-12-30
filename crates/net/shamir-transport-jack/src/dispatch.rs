@@ -61,11 +61,31 @@ pub enum JackDispatchError {
     Forbidden,
 }
 
+/// Learns whether the caller got a reply. The listener calls [`Self::delivered`] or drops the
+/// receipt without the call, so a lost reply is handled in `Drop`. Both happen on the task of the
+/// connection when it ends and must not block.
+///
+/// *Delivered* means that all of these hold:
+///
+/// 1. the connection carried this reply, not an error in its place;
+/// 2. the peer had not ended its side when the reply was about to be written. A client that gives
+///    up closes its socket, and the operating system would still take the bytes for it. A peer
+///    that ends only its sending side looks the same: it gets its reply, which counts as lost;
+/// 3. every byte of the reply was handed to the operating system.
+///
+/// It does not mean that the peer read the reply. One that vanishes without closing, or closes
+/// while the reply is on its way, still counts as reached.
+pub trait JackReceipt: Send {
+    /// The reply was delivered.
+    fn delivered(self: Box<Self>);
+}
+
 /// Opaque exact JSON returned by the database handler.
-#[derive(Clone, PartialEq, Eq)]
 pub struct JackReply {
     /// Complete raw DbResponse JSON object.
     pub json: Vec<u8>,
+    /// Told what became of the reply, for a dispatcher that has to know.
+    pub receipt: Option<Box<dyn JackReceipt>>,
 }
 
 /// Shows the size only: the reply is data of the database.
@@ -84,11 +104,12 @@ pub type JackDispatchFuture<'a> =
 /// Dispatches raw tool arguments under a signature-verified caller key id.
 pub trait JackDispatcher: Send + Sync {
     /// Receives exact `tools/call.params.arguments` JSON bytes and returns raw structured reply JSON.
+    /// `peer` is the address the connection came from.
     ///
     /// # Cancellation
     ///
     /// The listener keeps polling the future when the peer goes away: the request then runs to
-    /// its end and only the reply is lost ([`JackServerEvent::DispatchCut`]). It drops the
+    /// its end and only the reply is lost, which [`JackReply::receipt`] tells. It drops the
     /// future, at whatever `.await` it stands, in three cases:
     ///
     /// 1. `dispatch_timeout` is over; the caller is told that the outcome is unknown;
@@ -98,11 +119,11 @@ pub trait JackDispatcher: Send + Sync {
     /// Work that must not stop halfway belongs into a task that the implementation owns and
     /// ends at its own shutdown. The listener starts none, so none can outlive it.
     ///
-    /// [`JackServerEvent::DispatchCut`]: crate::JackServerEvent::DispatchCut
     /// [`serve`]: crate::serve
     fn dispatch<'a>(
         &'a self,
         verified_key_id: &'a str,
+        peer: IpAddr,
         arguments: &'a [u8],
     ) -> JackDispatchFuture<'a>;
 }

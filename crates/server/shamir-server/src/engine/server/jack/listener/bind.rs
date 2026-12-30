@@ -152,7 +152,7 @@ impl Run {
             metrics::counter!("shamir_listener_failures_total", "transport" => "jack").increment(1);
             health.lost();
         }
-        // Each connection is closed, which has told its request to end.
+        // The transport waits for no request any longer, which cuts the last ones.
         running.close();
         running.wait().await;
         sessions.end_all();

@@ -6,7 +6,8 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_server_security::jack_key_id;
 use shamir_transport_jack::{
-    JackAuthenticationRefusal, JackServerEvent, JackServerObserver as _, JackTimeoutPhase,
+    JackAuthenticationRefusal, JackKeyStore as _, JackReceipt as _, JackServerEvent,
+    JackServerObserver as _, JackTimeoutPhase,
 };
 
 use super::support::{audited, enroll_key, insert_user, kept_audit};
@@ -42,28 +43,41 @@ fn connections_and_requests_are_counted_by_what_became_of_them() {
             JackServerEvent::Served,
             JackServerEvent::AuthenticationRefused(JackAuthenticationRefusal::UnknownKey),
             JackServerEvent::Timeout(JackTimeoutPhase::Dispatch),
+            JackServerEvent::DispatchCut,
+            JackServerEvent::KeyRequestLimit,
+            JackServerEvent::AddressBufferLimit,
         ] {
             TransportMetrics.on_event(event);
         }
-        let mut answered = RequestRecord::new(Arc::clone(&writer), 1);
-        answered.ended(RequestOutcome::Answered);
-        drop(answered);
-        // Dropped half way.
-        drop(RequestRecord::new(writer, 2));
+        let answered = |request_id| {
+            let mut record = Box::new(RequestRecord::new(Arc::clone(&writer), request_id));
+            record.starts(None);
+            record.ended(RequestOutcome::Answered);
+            record
+        };
+        answered(1).delivered();
+        // The same, but its reply did not reach the caller.
+        drop(answered(2));
+        // Cut before the handler had it.
+        drop(RequestRecord::new(Arc::clone(&writer), 3));
     });
     for line in [
         "shamir_jack_connections_total{result=\"served\"} 2",
         "shamir_jack_connections_total{result=\"auth_unknown_key\"} 1",
         "shamir_jack_connections_total{result=\"timeout_dispatch\"} 1",
+        "shamir_jack_connections_total{result=\"dispatch_cut\"} 1",
+        "shamir_jack_connections_total{result=\"key_request_limit\"} 1",
+        "shamir_jack_connections_total{result=\"address_buffer_limit\"} 1",
         "shamir_jack_requests_total{outcome=\"answered\"} 1",
         "shamir_jack_requests_total{outcome=\"lost\"} 1",
+        "shamir_jack_requests_total{outcome=\"not_run\"} 1",
         "shamir_jack_requests_total{outcome=\"not_shown\"} 0",
         "shamir_jack_ambiguous_keys_total 0",
         "shamir_jack_sessions 2",
     ] {
         assert_shows(&text, line);
     }
-    // Neither reached the handler, so nothing was lost that the log must tell.
+    // No write is among them, so nothing was lost that the log must tell.
     assert!(audited(&audit, "jack_reply_lost").is_empty());
 }
 
@@ -79,7 +93,7 @@ fn a_key_of_two_accounts_is_counted_each_time() {
     let keys = DirectoryKeys::new(Arc::new(users));
     let shared = jack_key_id(&Ed25519Keypair::from_seed(&[7; 32]).public_bytes());
     let text = scraped(|| {
-        assert!(keys.holder(&shared).is_none());
+        assert!(keys.lookup(&shared).is_none());
         assert!(keys.holder(&shared).is_none());
     });
     assert_shows(&text, "shamir_jack_ambiguous_keys_total 2");

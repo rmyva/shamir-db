@@ -3,6 +3,10 @@
 
 use shamir_collections::TMap;
 use shamir_query_builder::ddl;
+use shamir_query_named::parse_with_draft;
+use shamir_query_types::admin::types::schema_migration::{
+    SchemaMigrationAdminOp, SchemaMigrationOp,
+};
 use shamir_query_types::batch::{BatchOp, BatchRequest, BatchTreeVisitor, ForEachOp, SubBatchOp};
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::hmac::{
@@ -202,4 +206,80 @@ fn any_other_value_is_refused() {
         let mut request = batch_of(vec![drop_op("confirm"), drop_op(hmac)]);
         assert!(confirm(&mut request, &KEY).is_err(), "{hmac:?}");
     }
+}
+
+/// A migration takes no tag, and the server refuses a gated operation in it. The
+/// word is still not passed on, and another value is still refused.
+#[test]
+fn a_migration_gets_neither_the_word_nor_a_tag() {
+    let migrate = |hmac: &str| {
+        let text = format!(
+            r#"{{
+                "op": "execute",
+                "query_version": 5,
+                "db": "app",
+                "batch": {{
+                    "id": 1,
+                    "queries": {{
+                        "migrate": {{
+                            "application_schema": true,
+                            "operation": "apply_application_schema_migration",
+                            "payload": {{
+                                "protocol_version": 1,
+                                "target": {{"database_identity": "8DfbjXLth7APvt3qQPgtf"}},
+                                "expected_predecessor": {{
+                                    "ordinal": 0,
+                                    "checksum": {{
+                                        "$bin": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                                    }}
+                                }},
+                                "expected_fence_generation": 4,
+                                "migration": {{
+                                    "metadata": {{
+                                        "id": "m1",
+                                        "ordinal": 1,
+                                        "display_name": "first",
+                                        "canonical_version": 1
+                                    }},
+                                    "function_dependencies": [],
+                                    "operations": [
+                                        {{
+                                            "operation": "drop_table",
+                                            "payload": {{
+                                                "drop_table": "users",
+                                                "repo": "main",
+                                                "hmac": "{hmac}"
+                                            }}
+                                        }}
+                                    ],
+                                    "checksum": {{
+                                        "$bin": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+        let (_, request) = parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        request
+    };
+    let mut request = migrate("confirm");
+    confirm(&mut request, &KEY).expect("nothing to refuse");
+    let DbRequest::Execute { batch, .. } = &request else {
+        unreachable!("written above");
+    };
+    let op = &batch.queries.values().next().expect("one").op;
+    let BatchOp::ApplicationSchema(SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(apply)) =
+        op
+    else {
+        panic!("no migration: {op:?}");
+    };
+    let SchemaMigrationOp::DropTable(dropped) = &apply.migration.operations[0] else {
+        panic!("another operation: {apply:?}");
+    };
+    assert_eq!(dropped.hmac, None);
+
+    assert!(confirm(&mut migrate("00"), &KEY).is_err());
 }

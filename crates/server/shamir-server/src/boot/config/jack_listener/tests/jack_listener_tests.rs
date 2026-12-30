@@ -58,6 +58,8 @@ fn absent_and_disabled_jack_settings_default_without_enabling_listener() {
     assert_eq!(disabled.security.jack_listener.max_request_bytes, 1_048_576);
     assert_eq!(disabled.security.jack_listener.max_reply_bytes, 1_048_576);
     assert_eq!(disabled.security.jack_listener.idle_timeout_secs, 900);
+    assert_eq!(disabled.security.jack_listener.max_sessions_per_user, 8);
+    assert_eq!(disabled.security.jack_listener.max_requests_per_key, 16);
 }
 
 #[test]
@@ -102,23 +104,36 @@ fn an_ipv6_address_with_a_port_is_written_after_two_colons() {
     assert!(ktav::from_str::<Config>(&plain).is_err());
 }
 
+fn enabled_with(member: &str) -> Config {
+    parse(&format!(
+        "        enabled: true\n        addr: 127.0.0.1:7444\n        audience: db.example.com\n        {member}\n"
+    ))
+}
+
 #[test]
-fn limits_beyond_what_the_clients_and_the_sessions_take_are_refused() {
+fn limits_beyond_what_the_listener_takes_are_refused_when_it_is_enabled() {
     for (member, most) in [
         ("max_request_bytes", 16 * 1024 * 1024),
         ("max_reply_bytes", 1024 * 1024),
         ("idle_timeout_secs", 900),
+        ("max_sessions_per_user", 4096),
+        ("max_requests_per_key", 64),
     ] {
-        parse(&format!("        {member}: {most}\n"))
+        enabled_with(&format!("{member}: {most}"))
             .validate()
             .expect("the highest value");
-        let error = parse(&format!("        {member}: {}\n", most + 1)).validate();
+        let above = format!("{member}: {}", most + 1);
+        let error = enabled_with(&above).validate();
         assert!(
             matches!(&error, Err(ConfigError::Validation(message)) if message.contains(member)),
             "{error:?}"
         );
+        // A file from before the listener existed still starts.
+        parse(&format!("        {above}\n"))
+            .validate()
+            .expect("a disabled listener");
     }
-    let error = parse("        max_reply_bytes: 1023\n").validate();
+    let error = enabled_with("max_reply_bytes: 1023").validate();
     assert!(error.is_err(), "a refusal would not fit");
 }
 
@@ -131,6 +146,8 @@ fn the_transport_gets_the_settings() {
         "        audience: db.example.com\n",
         "        max_request_bytes: 4096\n",
         "        max_reply_bytes: 2048\n",
+        "        max_sessions_per_user: 5\n",
+        "        max_requests_per_key: 3\n",
     ));
     let transport = cfg.security.jack_listener.transport(60);
     let transport = transport.expect("valid settings");
@@ -139,6 +156,8 @@ fn the_transport_gets_the_settings() {
     let limits = transport.limits();
     assert_eq!(limits.max_body_bytes, 4096);
     assert_eq!(limits.max_response_bytes, 2048);
+    assert_eq!(limits.max_sessions_per_user, 5);
+    assert_eq!(limits.requests_per_key(), 3);
     assert!(limits.dispatch_timeout > Duration::from_secs(60));
 }
 
@@ -154,6 +173,8 @@ fn disabled_jack_rejects_bad_address_audience_encryption_and_sizes() {
         ("        max_request_bytes: 0\n", "max_request_bytes"),
         ("        max_reply_bytes: 0\n", "max_reply_bytes"),
         ("        idle_timeout_secs: 0\n", "idle_timeout_secs"),
+        ("        max_sessions_per_user: 0\n", "max_sessions_per_user"),
+        ("        max_requests_per_key: 0\n", "max_requests_per_key"),
     ] {
         let cfg: Config = ktav::from_str(&config(body)).expect("hostile value still parses");
         let error = cfg.validate().expect_err("invalid value must be refused");

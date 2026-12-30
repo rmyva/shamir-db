@@ -104,7 +104,7 @@ async fn a_text_that_is_no_request_is_refused_with_its_place() {
 #[tokio::test]
 async fn a_reply_over_the_limit_says_that_the_write_ran() {
     let server = JackServer::start_with(|config| {
-        config.security.jack_listener.max_reply_bytes = 1024;
+        config.security.jack_listener.max_reply_bytes = 2048;
     })
     .await;
     let alice = server.caller("alice", false).await;

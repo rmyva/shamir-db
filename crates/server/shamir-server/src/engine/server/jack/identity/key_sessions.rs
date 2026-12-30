@@ -1,28 +1,36 @@
 //! One session family per key: opened by the first request, used by the later
 //! ones, ended like the session of any other client.
 
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use scc::hash_index::Entry;
-use scc::HashIndex;
+use scc::{HashIndex, HashMap};
 use shamir_collections::THasher;
 use shamir_connect::common::credential::{HolderVerifier, UserPublicKey};
 use shamir_connect::common::handle::{SessionHandle, SessionIdentity};
-use shamir_connect::common::time::UnixNanos;
+use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_connect::common::transcript::SessionBindingProfile;
 use shamir_connect::common::types::{BindingMode, TransportKind};
 use shamir_connect::frames::session::listener_profile_name;
 use shamir_connect::server::dispatch::RequestHandler as _;
 use shamir_connect::server::family::error::FamilyError;
 use shamir_connect::server::family::snapshot::NewFamily;
+use shamir_connect::server::lockout::{subnet_of, Subnet};
 use shamir_connect::server::session::MAX_SESSIONS_PER_USER;
 use shamir_connect::server::{Admission, Session, SessionPermissions};
 use shamir_server_security::background::JobKind;
 
 use super::super::listener::JackServices;
-use super::super::observe::{audit_session_opened, show_sessions};
+use super::super::observe::{
+    audit_login_refused, audit_new_network, audit_session_evicted, audit_session_opened,
+    show_sessions, subnet_name, Origin,
+};
 use super::{AdmittedRequest, KeyHolder};
+
+/// Networks one session is told to be used from; further ones are not recorded.
+const MAX_NETWORKS: usize = 16;
 
 /// The session a key has now.
 pub(super) struct KeySession {
@@ -33,6 +41,9 @@ pub(super) struct KeySession {
     /// Never leaves the server, so no other connection can take the family over.
     handle: SessionHandle,
     last_used_ns: AtomicU64,
+    /// Where its requests came from, for the audit log.
+    networks: HashIndex<Subnet, (), THasher>,
+    network_count: AtomicUsize,
 }
 
 impl KeySession {
@@ -48,6 +59,20 @@ impl KeySession {
         if let Ok(now) = UnixNanos::try_now() {
             self.last_used_ns.fetch_max(now.0, Ordering::Relaxed);
         }
+    }
+
+    /// Whether this is the first request from the network of `peer`. False once
+    /// [`MAX_NETWORKS`] are known: the holder of a key decides how many there are.
+    fn is_new_network(&self, peer: IpAddr) -> bool {
+        let network = subnet_of(peer);
+        if self.networks.contains(&network)
+            || self.network_count.load(Ordering::Relaxed) >= MAX_NETWORKS
+            || self.networks.insert_sync(network, ()).is_err()
+        {
+            return false;
+        }
+        self.network_count.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Whether the session was opened for exactly this account, key and epoch.
@@ -73,6 +98,25 @@ pub(in crate::engine::server::jack) enum SessionRefusal {
     Unavailable,
 }
 
+impl SessionRefusal {
+    /// The word of the audit log for a login that failed; `None` for a refusal
+    /// of the request alone.
+    fn failed_login(self) -> Option<&'static str> {
+        match self {
+            Self::NotAdmitted => Some("not_admitted"),
+            Self::SessionLimit => Some("session_limit"),
+            Self::TooManyRequests | Self::RateLimited | Self::Unavailable => None,
+        }
+    }
+}
+
+/// A session just opened, with what the audit log is told of it.
+struct Opening {
+    entry: Arc<KeySession>,
+    user: String,
+    evicted: Vec<SessionIdentity>,
+}
+
 /// What a request finds at the session it wants to use.
 enum Entrance {
     Admitted(AdmittedRequest),
@@ -90,6 +134,8 @@ pub(in crate::engine::server::jack) struct KeySessions {
     idle_limit_ns: u64,
     by_key: HashIndex<String, Arc<KeySession>, THasher>,
     open: AtomicUsize,
+    /// When a refused login of a key was last written to the audit log.
+    refused_ns: HashMap<String, u64, THasher>,
 }
 
 impl KeySessions {
@@ -104,29 +150,104 @@ impl KeySessions {
             idle_limit_ns,
             by_key: HashIndex::with_hasher(THasher::default()),
             open: AtomicUsize::new(0),
+            refused_ns: HashMap::with_hasher(THasher::default()),
         }
     }
 
-    /// Admit one request of `key_id` to the session of the key, opening one
-    /// when there is none.
+    /// Admit one request of `key_id` from `peer` to the session of the key,
+    /// opening one when there is none.
     pub(in crate::engine::server::jack) fn admit(
         &self,
         key_id: &str,
         holder: &KeyHolder,
+        peer: IpAddr,
     ) -> Result<AdmittedRequest, SessionRefusal> {
-        let now_ns = UnixNanos::try_now()
-            .map_err(|_| SessionRefusal::Unavailable)?
-            .as_u64();
+        let now = UnixNanos::try_now().map_err(|_| SessionRefusal::Unavailable)?;
+        self.admit_at(key_id, holder, peer, now.0)
+    }
+
+    /// [`Self::admit`] at a given time.
+    pub(in crate::engine::server::jack) fn admit_at(
+        &self,
+        key_id: &str,
+        holder: &KeyHolder,
+        peer: IpAddr,
+        now_ns: u64,
+    ) -> Result<AdmittedRequest, SessionRefusal> {
+        let admitted = self.admit_unaudited(key_id, holder, peer, now_ns);
+        if let Err(Some(reason)) = admitted.as_ref().map_err(|refusal| refusal.failed_login()) {
+            let user = self.services.user_dir.state_by_user_id(&holder.user_id);
+            let user = user.map_or_else(String::new, |state| state.username);
+            self.audit_refused(key_id, &user, reason, peer, now_ns);
+        }
+        admitted
+    }
+
+    fn admit_unaudited(
+        &self,
+        key_id: &str,
+        holder: &KeyHolder,
+        peer: IpAddr,
+        now_ns: u64,
+    ) -> Result<AdmittedRequest, SessionRefusal> {
         // A session that ended since the last request is replaced, once.
         for _ in 0..2 {
-            let entry = self.current_or_open(key_id, holder, now_ns)?;
+            let entry = self.current_or_open(key_id, holder, peer, now_ns)?;
             match self.enter(&entry, holder, now_ns) {
-                Entrance::Admitted(admitted) => return Ok(admitted),
+                Entrance::Admitted(admitted) => {
+                    self.note_network(&admitted, &entry, peer, now_ns);
+                    return Ok(admitted);
+                }
                 Entrance::Refused(refusal) => return Err(refusal),
                 Entrance::Ended => self.end(key_id, &entry),
             }
         }
         Err(SessionRefusal::NotAdmitted)
+    }
+
+    /// A key that is used from elsewhere while its session is open leaves a
+    /// trace too.
+    fn note_network(
+        &self,
+        admitted: &AdmittedRequest,
+        entry: &KeySession,
+        peer: IpAddr,
+        now_ns: u64,
+    ) {
+        if entry.is_new_network(peer) {
+            let origin = Origin {
+                user: &admitted.session().username,
+                kid: &entry.kid,
+                subnet: &subnet_name(peer),
+                now_ns,
+            };
+            audit_new_network(&self.services.audit, origin, entry.identity.as_bytes());
+        }
+    }
+
+    /// The audit record of a signed request that got no session, at most one a
+    /// minute for each key.
+    pub(in crate::engine::server::jack) fn audit_refused(
+        &self,
+        key_id: &str,
+        user: &str,
+        reason: &'static str,
+        peer: IpAddr,
+        now_ns: u64,
+    ) {
+        let mut told = self.refused_ns.entry_sync(key_id.to_owned()).or_insert(0);
+        if now_ns.saturating_sub(*told.get()) < ns::MINUTE {
+            return;
+        }
+        *told.get_mut() = now_ns;
+        drop(told);
+        let origin = Origin {
+            user,
+            kid: "",
+            subnet: &subnet_name(peer),
+            now_ns,
+        };
+        audit_login_refused(&self.services.audit, origin, key_id, reason);
     }
 
     fn enter(&self, entry: &Arc<KeySession>, holder: &KeyHolder, now_ns: u64) -> Entrance {
@@ -173,34 +294,48 @@ impl KeySessions {
         &self,
         key_id: &str,
         holder: &KeyHolder,
+        peer: IpAddr,
         now_ns: u64,
     ) -> Result<Arc<KeySession>, SessionRefusal> {
         let known = |_: &String, entry: &Arc<KeySession>| Arc::clone(entry);
         if let Some(entry) = self.by_key.peek_with(key_id, known) {
             return Ok(entry);
         }
-        let (entry, user) = match self.by_key.entry_sync(key_id.to_owned()) {
+        let opening = match self.by_key.entry_sync(key_id.to_owned()) {
             Entry::Occupied(occupied) => return Ok(Arc::clone(occupied.get())),
             Entry::Vacant(vacant) => {
-                let (entry, user) = self.open(holder, now_ns)?;
-                vacant.insert_entry(Arc::clone(&entry));
-                (entry, user)
+                let opening = self.open(holder, peer, now_ns)?;
+                vacant.insert_entry(Arc::clone(&opening.entry));
+                opening
             }
         };
+        let Opening {
+            entry,
+            user,
+            evicted,
+        } = opening;
         show_sessions(self.open.fetch_add(1, Ordering::AcqRel) + 1);
-        let sid = entry.identity.as_bytes();
-        audit_session_opened(&self.services.audit, &user, &entry.kid, sid, now_ns);
+        let origin = Origin {
+            user: &user,
+            kid: &entry.kid,
+            subnet: &subnet_name(peer),
+            now_ns,
+        };
+        for identity in &evicted {
+            audit_session_evicted(&self.services.audit, origin, identity.as_bytes());
+        }
+        audit_session_opened(&self.services.audit, origin, entry.identity.as_bytes());
         self.record_key_use(holder, now_ns);
         Ok(entry)
     }
 
-    /// Open the family and its session row as a key login does. Returns the
-    /// name of the account beside the session.
+    /// Open the family and its session row as a key login does.
     fn open(
         &self,
         holder: &KeyHolder,
+        peer: IpAddr,
         now_ns: u64,
-    ) -> Result<(Arc<KeySession>, String), SessionRefusal> {
+    ) -> Result<Opening, SessionRefusal> {
         let JackServices {
             families,
             sessions,
@@ -218,9 +353,11 @@ impl KeySessions {
                 }
                 _ => SessionRefusal::Unavailable,
             })?;
-        for evicted in &opened.evicted {
-            self.release(evicted);
+        // First, so that the row of the new session finds the place of the old one.
+        for identity in &opened.evicted {
+            self.release(identity);
         }
+        let mut evicted = opened.evicted;
         let identity = opened.internal_identity;
         let user = state.username.clone();
         let session = Session::new(
@@ -233,9 +370,11 @@ impl KeySessions {
             now_ns,
         );
         match sessions.admit(*identity.as_bytes(), session, now_ns, MAX_SESSIONS_PER_USER) {
-            Admission::Admitted { evicted, .. } => {
-                for sid in &evicted {
-                    self.release(&SessionIdentity::from_bytes(*sid));
+            Admission::Admitted { evicted: rows, .. } => {
+                for sid in &rows {
+                    let row = SessionIdentity::from_bytes(*sid);
+                    self.release(&row);
+                    evicted.push(row);
                 }
             }
             Admission::Rejected(_) => {
@@ -259,8 +398,16 @@ impl KeySessions {
             identity,
             handle: opened.handle,
             last_used_ns: AtomicU64::new(now_ns),
+            networks: HashIndex::with_hasher(THasher::default()),
+            network_count: AtomicUsize::new(0),
         };
-        Ok((Arc::new(entry), user))
+        // Told by the record of the opening.
+        entry.is_new_network(peer);
+        Ok(Opening {
+            entry: Arc::new(entry),
+            user,
+            evicted,
+        })
     }
 
     fn new_family(&self, holder: &KeyHolder) -> NewFamily {
@@ -323,6 +470,8 @@ impl KeySessions {
         self.end_where(|entry| {
             self.is_idle(entry, now.0) || !self.services.families.has_family(&entry.identity)
         });
+        self.refused_ns
+            .retain_sync(|_, told| now.0.saturating_sub(*told) < ns::MINUTE);
     }
 
     /// End every session. For the end of the listener, once no request runs.

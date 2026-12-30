@@ -1,10 +1,11 @@
 //! Whose request it is, and that a revocation counts from the next request on.
 
 use serde_json::Value;
-use shamir_connect::common::time::UnixNanos;
+use shamir_connect::common::time::{ns, UnixNanos};
 use shamir_transport_jack::mcp_jack::client::ClientError;
+use shamir_transport_jack::JackDispatchError;
 
-use super::super::support::{audited, seed_of, JackServer};
+use super::super::support::{audited, seed_of, Direct, JackServer, PEER};
 
 const PING: &str = r#"{"op": "ping"}"#;
 
@@ -155,6 +156,58 @@ async fn a_disabled_user_is_unknown_from_the_next_request_on() {
     assert_eq!(server.services.families.family_count(), 0);
     assert_unknown(alice.try_ask(PING).await);
     server.stop().await;
+}
+
+/// The transport knows the keys from memory, the request asks the store. A key
+/// that is revoked between the two runs nothing.
+#[tokio::test]
+async fn a_key_revoked_behind_the_transport_runs_nothing() {
+    let direct = Direct::start().await;
+    let holder = direct.keys.holder(&direct.key_id);
+    let kid = holder.expect("the key of alice").kid;
+    revoke(&direct.server, "alice", &kid);
+    for _ in 0..2 {
+        let refused = direct.try_call(PING).await;
+        assert_eq!(refused.err(), Some(JackDispatchError::Forbidden));
+    }
+    let failed = audited(&direct.server.audit, "auth_failed");
+    assert_eq!(failed.len(), 1, "one record a minute");
+    let details: Value =
+        rmp_serde::from_slice(&failed[0].details_canonical_msgpack).expect("details");
+    assert_eq!(details["reason"], "key_not_active");
+    assert_eq!(details["key_id"], direct.key_id);
+    direct.server.stop().await;
+}
+
+/// Key administration needs a login of the last five minutes. A caller without a
+/// connection is told how to get one.
+#[tokio::test]
+async fn an_old_session_is_told_how_to_administer_keys() {
+    let direct = Direct::start().await;
+    let holder = direct
+        .keys
+        .holder(&direct.key_id)
+        .expect("the key of alice");
+    let long_ago = UnixNanos::now().0 - 6 * ns::MINUTE;
+    let opened = direct
+        .sessions
+        .admit_at(&direct.key_id, &holder, PEER, long_ago);
+    drop(opened.expect("a place"));
+
+    let list = r#"{"op": "list_auth_keys"}"#;
+    let refused = direct.ask(list).await;
+    assert_eq!(refused["code"], "permission_denied", "{refused}");
+    assert_eq!(refused["outcome"], "not_applied", "{refused}");
+    let message = refused["message"].as_str().expect("a message");
+    assert!(message.contains("`logout`"), "{message}");
+
+    let ended = direct
+        .ask(r#"{"op": "logout", "other_sessions": false}"#)
+        .await;
+    assert_eq!(ended["kind"], "sessions_ended", "{ended}");
+    let listed = direct.ask(list).await;
+    assert_eq!(listed["kind"], "auth_keys_listed", "{listed}");
+    direct.server.stop().await;
 }
 
 fn revoke(server: &JackServer, name: &str, kid: &str) {

@@ -49,6 +49,14 @@ pub struct JackListenerConfig {
     /// session has. Default 15 minutes.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Encrypted sessions one user may have; one more ends the oldest, so give
+    /// each process of a user its own. At most 4096. Default 8.
+    #[serde(default = "default_max_sessions_per_user")]
+    pub max_sessions_per_user: usize,
+    /// Requests of one key that may run at once; one more is refused before it
+    /// runs. At most 64. Default 16.
+    #[serde(default = "default_max_requests_per_key")]
+    pub max_requests_per_key: usize,
 }
 
 impl Default for JackListenerConfig {
@@ -61,6 +69,8 @@ impl Default for JackListenerConfig {
             max_request_bytes: default_max_request_bytes(),
             max_reply_bytes: default_max_reply_bytes(),
             idle_timeout_secs: default_idle_timeout_secs(),
+            max_sessions_per_user: default_max_sessions_per_user(),
+            max_requests_per_key: default_max_requests_per_key(),
         }
     }
 }
@@ -75,6 +85,16 @@ fn default_max_reply_bytes() -> usize {
 
 fn default_idle_timeout_secs() -> u64 {
     15 * 60
+}
+
+/// That of the transport.
+fn default_max_sessions_per_user() -> usize {
+    JackLimits::default().max_sessions_per_user
+}
+
+/// That of the transport.
+fn default_max_requests_per_key() -> usize {
+    JackLimits::default().requests_per_key()
 }
 
 /// The largest text a request in the named form may have.
@@ -116,6 +136,8 @@ impl JackListenerConfig {
                 .max_buffered_bytes
                 .max(self.max_request_bytes.saturating_mul(4)),
             max_response_bytes: self.max_reply_bytes,
+            max_sessions_per_user: self.max_sessions_per_user,
+            max_requests_per_key: Some(self.max_requests_per_key),
             dispatch_timeout: Duration::from_secs(max_execution_secs)
                 .saturating_add(TIME_BESIDE_EXECUTION),
             max_requests_per_address: REQUESTS_PER_ADDRESS_AND_MINUTE,
@@ -137,24 +159,20 @@ impl JackListenerConfig {
     }
 }
 
-/// Validate the settings, also those of a disabled listener.
+/// Validate the settings. Those of a disabled listener are checked for what is
+/// wrong in any case, so that a file from before the listener still starts.
 pub(super) fn validate(config: &JackListenerConfig) -> Result<(), ConfigError> {
-    if !(1..=MAX_REQUEST_BYTES).contains(&config.max_request_bytes) {
-        return Err(refused(format_args!(
-            "max_request_bytes must be in 1..={MAX_REQUEST_BYTES}"
-        )));
-    }
-    if !REPLY_BYTES.contains(&config.max_reply_bytes) {
-        return Err(refused(format_args!(
-            "max_reply_bytes must be in {}..={}",
-            REPLY_BYTES.start(),
-            REPLY_BYTES.end()
-        )));
-    }
-    if !(1..=MAX_IDLE_SECS).contains(&config.idle_timeout_secs) {
-        return Err(refused(format_args!(
-            "idle_timeout_secs must be in 1..={MAX_IDLE_SECS}"
-        )));
+    let at_least_one = [
+        ("max_request_bytes", config.max_request_bytes == 0),
+        ("max_reply_bytes", config.max_reply_bytes == 0),
+        ("idle_timeout_secs", config.idle_timeout_secs == 0),
+        ("max_sessions_per_user", config.max_sessions_per_user == 0),
+        ("max_requests_per_key", config.max_requests_per_key == 0),
+    ];
+    for (name, is_zero) in at_least_one {
+        if is_zero {
+            return Err(refused(format_args!("{name} must be greater than 0")));
+        }
     }
     if config.audience.chars().any(char::is_control) {
         return Err(refused("audience must not contain control characters"));
@@ -176,6 +194,45 @@ pub(super) fn validate(config: &JackListenerConfig) -> Result<(), ConfigError> {
     if config.encryption == JackEncryptionConfig::Optional && !addr.ip().is_loopback() {
         return Err(refused("encryption=optional requires a loopback addr"));
     }
+    if !config.enabled {
+        return Ok(());
+    }
+    validate_bounds(config)?;
     // What the transport itself refuses, before the server starts.
     config.transport(0).map(drop)
+}
+
+/// The bounds a running listener needs.
+fn validate_bounds(config: &JackListenerConfig) -> Result<(), ConfigError> {
+    let transport = JackLimits::default();
+    let limits = [
+        (
+            "max_request_bytes",
+            config.max_request_bytes,
+            1..=MAX_REQUEST_BYTES,
+        ),
+        ("max_reply_bytes", config.max_reply_bytes, REPLY_BYTES),
+        (
+            "max_sessions_per_user",
+            config.max_sessions_per_user,
+            1..=transport.max_sessions_total,
+        ),
+        (
+            "max_requests_per_key",
+            config.max_requests_per_key,
+            1..=transport.max_requests,
+        ),
+    ];
+    for (name, value, allowed) in limits {
+        if !allowed.contains(&value) {
+            let (least, most) = (allowed.start(), allowed.end());
+            return Err(refused(format_args!("{name} must be in {least}..={most}")));
+        }
+    }
+    if config.idle_timeout_secs > MAX_IDLE_SECS {
+        return Err(refused(format_args!(
+            "idle_timeout_secs must be in 1..={MAX_IDLE_SECS}"
+        )));
+    }
+    Ok(())
 }

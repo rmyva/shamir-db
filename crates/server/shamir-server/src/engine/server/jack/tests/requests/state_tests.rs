@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::super::support::{rows, JackClient, JackServer};
+use super::super::support::{assert_not_applied, rows, users_in, JackClient, JackServer};
 
 async fn begin(client: &JackClient) -> u64 {
     let reply = client
@@ -188,5 +188,121 @@ async fn a_cancelled_cursor_is_gone_with_its_plan() {
     assert_eq!(reply["kind"], "error", "{reply}");
     assert_eq!(reply["code"], "cursor_not_found", "{reply}");
 
+    server.stop().await;
+}
+
+/// Rows of one user, the text of each as long as told.
+async fn insert_texts(client: &JackClient, lengths: &[usize]) {
+    for (n, length) in lengths.iter().enumerate() {
+        let text = "x".repeat(*length);
+        let added = client
+            .batch(&format!(
+                r#"{{
+                    "add": {{
+                        "insert_into": "users",
+                        "values": [{{"n": {n}, "text": "{text}"}}],
+                        "return_result": false
+                    }}
+                }}"#
+            ))
+            .await;
+        assert_eq!(added["kind"], "batch", "{added}");
+    }
+}
+
+/// A listener whose replies are at most 1,792 bytes long.
+async fn terse_server() -> JackServer {
+    JackServer::start_with(|config| {
+        config.security.jack_listener.max_reply_bytes = 2048;
+    })
+    .await
+}
+
+const TEXTS: &str = r#"{
+    "op": "create_cursor",
+    "query_version": 5,
+    "db": "app",
+    "query": {
+        "from": "users",
+        "select": {
+            "items": [{"type": "field", "path": ["text"], "alias": "text"}]
+        },
+        "order_by": {"items": [{"field": "n"}]}
+    },
+    "page_size": 1
+}"#;
+
+/// The bookmark is past the page that cannot be shown. The next one would hide
+/// that rows are missing.
+#[tokio::test]
+async fn a_page_over_the_reply_limit_closes_its_cursor() {
+    let server = terse_server().await;
+    let alice = server.caller("alice", false).await;
+    insert_texts(&alice, &[1, 4096, 1]).await;
+    let cursors = server.services.handler.cursor_registry();
+
+    let page = alice.ask(TEXTS).await;
+    assert_eq!(page["kind"], "cursor_page", "{page}");
+    let cursor = page["cursor_id"].as_u64().expect("a cursor");
+    let next = format!(r#"{{"op": "fetch_next", "cursor_id": {cursor}}}"#);
+    let refused = alice.ask(&next).await;
+    assert_not_applied(&refused, "result_too_large");
+    assert_eq!(refused["retryable"], false, "{refused}");
+    let message = refused["message"].as_str().expect("a message");
+    assert!(message.contains("the cursor was closed"), "{message}");
+    assert!(message.contains("`page_size`"), "{message}");
+
+    assert!(cursors.is_empty());
+    let refused = alice.ask(&next).await;
+    assert_eq!(refused["code"], "cursor_not_found", "{refused}");
+    server.stop().await;
+}
+
+/// Nobody was told the id of the cursor, so it must not stay open.
+#[tokio::test]
+async fn a_first_page_over_the_reply_limit_leaves_no_cursor() {
+    let server = terse_server().await;
+    let alice = server.caller("alice", false).await;
+    insert_texts(&alice, &[4096, 1]).await;
+    assert_not_applied(&alice.ask(TEXTS).await, "result_too_large");
+    assert!(server.services.handler.cursor_registry().is_empty());
+    server.stop().await;
+}
+
+/// The writes of the step only wait for the commit, so "applied" would be wrong
+/// and "not applied" is made true.
+#[tokio::test]
+async fn a_step_over_the_reply_limit_rolls_its_transaction_back() {
+    let server = terse_server().await;
+    let alice = server.caller("alice", false).await;
+    insert_texts(&alice, &[4096]).await;
+    let handle = begin(&alice).await;
+    let refused = alice
+        .ask(&format!(
+            r#"{{
+                "op": "tx_execute",
+                "query_version": 5,
+                "db": "app",
+                "tx_handle": {handle},
+                "batch": {{
+                    "id": 1,
+                    "queries": {{
+                        "add": {{"insert_into": "users", "values": [{{"n": 1}}]}},
+                        "all": {{"from": "users"}}
+                    }}
+                }}
+            }}"#
+        ))
+        .await;
+    assert_not_applied(&refused, "result_too_large");
+    let message = refused["message"].as_str().expect("a message");
+    assert!(message.contains("rolled back"), "{message}");
+
+    assert!(server.services.handler.tx_registry().is_empty());
+    let commit =
+        format!(r#"{{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": {handle}}}"#);
+    let refused = alice.ask(&commit).await;
+    assert_eq!(refused["code"], "tx_not_found", "{refused}");
+    assert_eq!(users_in(&server.shamir).await, 1);
     server.stop().await;
 }

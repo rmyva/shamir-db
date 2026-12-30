@@ -1,5 +1,5 @@
 use shamir_connect::server::session::Session;
-use shamir_db::query::batch::{BatchError, BatchOp, BatchRequest};
+use shamir_db::query::batch::{BatchError, BatchRequest};
 use shamir_query_types::batch::{BatchTreeVisitor, IsolationLevel, VisibilityWait};
 use shamir_query_types::wire::WireFaultCode;
 use shamir_types::access::{Action, ResourcePath};
@@ -13,42 +13,14 @@ use crate::byte_budget::{
 use crate::tx_registry::{InteractiveTx, TxAbortRelease, TxRegistryError};
 
 use super::activity::server_busy_response;
-use super::admin::{check_destructive_hmacs, is_coarse_admin_gate_exempt};
 use super::handler::{
     abandon_with_session, DbResponse, DisconnectCancel, ParkedCommitCleanup, ShamirDbHandler,
     INTERACTIVE_TX_MAX_LIFETIME,
 };
+use super::native_handler::tx_handle_refusal;
 use super::scope_fence;
 
 use crate::db_handler::config::NodeMode;
-
-/// RV-SERVER-C73466A7: `execute`'s read-only replica gate applied to the
-/// interactive path (same contract, same classifier). A `ReadOnly` node
-/// still SERVES reads inside transactions — the card explicitly preserves
-/// permitted reads (P0.md, "сохранении actor DAC и разрешённых reads") —
-/// so a tx batch is rejected with the existing `read_only_replica` error
-/// only when it contains a mutating operation, classified by the SAME
-/// `BatchOp::is_write` visitor the non-transactional `execute` uses
-/// (`handler.rs`). No-op for `ReadWrite`.
-fn read_only_tx_write_gate(node_mode: NodeMode, batch: &BatchRequest) -> Option<DbResponse> {
-    if node_mode != NodeMode::ReadOnly {
-        return None;
-    }
-    for visit in BatchTreeVisitor::new(&batch.queries).filter(|visit| visit.body_depth().is_none())
-    {
-        let (alias, entry) = (visit.op.0.to_string(), visit.entry);
-        if entry.op.is_write() {
-            return Some(crate::db_handler::db_error_response(
-                "read_only_replica",
-                format!(
-                    "query '{}' is a write; this node is a read-only replica",
-                    alias
-                ),
-            ));
-        }
-    }
-    None
-}
 
 impl ShamirDbHandler {
     /// The releaser a newly parked [`InteractiveTx`] must carry: it is bound to
@@ -279,129 +251,10 @@ impl ShamirDbHandler {
         batch: BatchRequest,
         client_rid: Option<u32>,
     ) -> DbResponse {
-        if let Err(e) = crate::version::check_query_lang(query_version) {
-            return crate::db_handler::db_error_response(
-                "unsupported_query_version",
-                e.to_string(),
-            );
-        }
-
-        // R3-2b — an online-export operation is NEVER valid inside an
-        // interactive transaction. Reject EVERY form (standalone, mixed
-        // with other ops, or nested inside a Batch/ForEach body at any
-        // depth) HERE, before the read-only gate, before the in-flight
-        // registration and before any admission lock or partial mutation —
-        // and reject unauthorized callers before reporting the invalid form.
-        if BatchTreeVisitor::new(&batch.queries).any(|visit| {
-            matches!(
-                visit.entry.op,
-                shamir_query_types::batch::BatchOp::StartExport(_)
-                    | shamir_query_types::batch::BatchOp::ExportStatus(_)
-                    | shamir_query_types::batch::BatchOp::CancelExport(_)
-            )
-        }) {
-            if let Some(refusal) = super::export_gate::scram_superuser_refusal(session) {
-                return refusal;
-            }
-            return crate::db_handler::db_error_response(
-                "online_export_invalid_form",
-                "online export operations require a standalone, \
-                          nontransactional, top-level single-operation batch",
-            );
-        }
-
-        if let Some(resp) = read_only_tx_write_gate(self.node_mode, &batch) {
-            return resp;
-        }
-
-        // R4b-1 — a listing is never transactional. Reject EVERY form
-        // (nested in a Batch/ForEach body, mixed with other ops, or
-        // standalone) here, BEFORE admission and before the ctx lock is
-        // taken, mirroring the `execute` pre-flight. The snapshot of an
-        // interactive tx must never serve an operator view that is
-        // explicitly nontransactional. The SAME walk derives the batch's
-        // op-kind summary (static discriminant names only) AND detects a
-        // nested visibility_wait (folded walk, R4b-1 follow-up);
-        // precedence is preserved — an activity control op anywhere in the tree
-        // is rejected DURING the walk, before the post-walk
-        // visibility_wait check runs.
-        let mut seen_op: Option<&'static str> = None;
-        let mut uniform_ops = true;
-        let mut nested_visibility_wait = false;
-        for visit in BatchTreeVisitor::new(&batch.queries) {
-            let control_op = match &visit.entry.op {
-                BatchOp::ListActivity(_) => Some("ListActivity"),
-                BatchOp::CancelRequest(_) => Some("CancelRequest"),
-                BatchOp::CancelTx(_) => Some("CancelTx"),
-                BatchOp::CancelCursorAdmin(_) => Some("CancelCursorAdmin"),
-                // R4b step 4: a shape listing or wipe is never transactional
-                // (node-local telemetry outside the snapshot), and a reset
-                // must never be applied under an open transaction's view of
-                // the repository.
-                BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
-                BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
-                _ => None,
-            };
-            if let Some(op) = control_op {
-                return crate::db_handler::db_error_response(
-                    "invalid_request",
-                    format!("{op} is not allowed inside a transactional batch"),
-                );
-            }
-            let name = visit.entry.op.activity_name();
-            match seen_op {
-                None => seen_op = Some(name),
-                Some(prev) if prev != name => uniform_ops = false,
-                _ => {}
-            }
-            match &visit.entry.op {
-                shamir_query_types::batch::BatchOp::Batch(sub) => {
-                    nested_visibility_wait |= sub.batch.visibility_wait.is_some();
-                }
-                shamir_query_types::batch::BatchOp::ForEach(fe) => {
-                    nested_visibility_wait |= fe.batch.visibility_wait.is_some();
-                }
-                // Only container operations carry nested BatchRequest options.
-                _ => {}
-            }
-        }
-        let tx_batch_op_kind = match (seen_op, uniform_ops) {
-            (Some(name), true) => name,
-            _ => "write",
+        let tx_batch_op_kind = match self.tx_batch_form(session, query_version, db_name, &batch) {
+            Ok(op_kind) => op_kind,
+            Err(refusal) => return *refusal,
         };
-        if batch.visibility_wait.is_some() || nested_visibility_wait {
-            return crate::db_handler::db_error_response(
-                "validation",
-                "visibility_wait is commit-only; use TxCommit",
-            );
-        }
-
-        // Admin / auth gate. An explicit 4-op allowlist (`List`,
-        // `AccessTree`, `DescribeTable`, `GetTableSchema` — task #553, see
-        // `is_coarse_admin_gate_exempt`) is exempted from this coarse
-        // block; each still runs its own real per-table/per-path
-        // authorization further down the stack.
-        if !session.permissions.is_superuser {
-            for visit in
-                BatchTreeVisitor::new(&batch.queries).filter(|visit| visit.body_depth().is_none())
-            {
-                let (alias, entry) = (visit.op.0.to_string(), visit.entry);
-                if entry.op.is_admin() && !is_coarse_admin_gate_exempt(&entry.op) {
-                    return crate::db_handler::db_error_response(
-                        "permission_denied",
-                        format!("query '{}' requires superuser (admin/auth op)", alias),
-                    );
-                }
-            }
-        }
-
-        // Destructive-op HMAC gate (same "did you mean it" guard as `execute`).
-        if let Err((alias, code, message)) = check_destructive_hmacs(session, db_name, &batch) {
-            return crate::db_handler::db_error_response(
-                code,
-                format!("query '{}': {}", alias, message),
-            );
-        }
 
         // Missing scopes are refused before any admission.
         let actor = super::handler::session_actor(session);
@@ -435,18 +288,7 @@ impl ShamirDbHandler {
             .acquire_owned(tx_handle, &session.session_id)
         {
             Ok(acquired) => acquired,
-            Err(TxRegistryError::TxNotFound) => {
-                return crate::db_handler::db_error_response(
-                    "tx_not_found",
-                    format!("no open transaction for handle {}", tx_handle),
-                );
-            }
-            Err(_) => {
-                return crate::db_handler::db_error_response(
-                    "tx_forbidden",
-                    "transaction handle does not belong to this session",
-                )
-            }
+            Err(error) => return tx_handle_refusal(&error, tx_handle),
         };
 
         // The lease prevents idle reap only. Never follow a reused handle.
@@ -771,18 +613,7 @@ impl ShamirDbHandler {
 
         let it = match self.tx_registry.get_owned(tx_handle, &session.session_id) {
             Ok(it) => it,
-            Err(TxRegistryError::TxNotFound) => {
-                return crate::db_handler::db_error_response(
-                    "tx_not_found",
-                    format!("no open transaction for handle {}", tx_handle),
-                );
-            }
-            Err(_) => {
-                return crate::db_handler::db_error_response(
-                    "tx_forbidden",
-                    "transaction handle does not belong to this session",
-                )
-            }
+            Err(error) => return tx_handle_refusal(&error, tx_handle),
         };
         if it.db() != db_name {
             return crate::db_handler::db_error_response(
@@ -905,18 +736,7 @@ impl ShamirDbHandler {
     ) -> DbResponse {
         let it = match self.tx_registry.get_owned(tx_handle, &session.session_id) {
             Ok(it) => it,
-            Err(TxRegistryError::TxNotFound) => {
-                return crate::db_handler::db_error_response(
-                    "tx_not_found",
-                    format!("no open transaction for handle {}", tx_handle),
-                );
-            }
-            Err(_) => {
-                return crate::db_handler::db_error_response(
-                    "tx_forbidden",
-                    "transaction handle does not belong to this session",
-                )
-            }
+            Err(error) => return tx_handle_refusal(&error, tx_handle),
         };
         if it.db() != db_name {
             return crate::db_handler::db_error_response(

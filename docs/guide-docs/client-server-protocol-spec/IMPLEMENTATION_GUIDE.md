@@ -299,9 +299,9 @@ Audit-line (одна запись на строку, no inner whitespace в prod
 
 **Sessions:** `session_evicted{reason}`.
 
-**Вход и переподключение:** `auth_success` и `auth_failed`; для входа по ключу и переподключения результат равен `key_login` и `reconnect`. Первая сессия ключа на слушателе mcp-jack записывается так же (transport `jack`, в `details` — `kid` ключа, `ip_subnet` пуст).
+**Вход и переподключение:** `auth_success` и `auth_failed`; для входа по ключу и переподключения результат равен `key_login` и `reconnect`. Открытие сессии ключа на слушателе mcp-jack записывается так же (transport `jack`, в `details` — `kid` ключа). Сессия у ключа одна, поэтому первый запрос из другой сети в той же сессии — ещё одна запись `auth_success` с `result: new_network`, не более 16 сетей на сессию. `auth_failed` там — запрос с верной подписью, не получивший сессии: в `details` — `key_id` и `reason` (`key_not_active`, `not_admitted`, `session_limit`), не чаще раза в минуту на ключ. Отказы до проверки подписи видны только в метриках.
 
-**Потерянный ответ:** `jack_reply_lost` — запись (write) через mcp-jack могла выполниться, а вызвавший ответа не получил: `result: lost` (не дождался) или `not_shown` (ответ не поместился), в `details` — `kid`, `request_id`, `operation`.
+**Потерянный ответ:** `jack_reply_lost` — запись (write) через mcp-jack могла выполниться, а вызвавший ответа не получил: `result: lost` (не дождался) или `not_shown` (ответ не поместился), в `details` — `kid`, `request_id`, `operation`; `ended: transaction` значит, что транзакция отменена и записи не было.
 
 **Rotation** (не реализовано: команд нет): `rotate_server_identity`, `rotate_server_secret`, `rotate_audit_chain_key`.
 

@@ -10,4 +10,8 @@ mod off_worker;
 #[cfg(test)]
 pub(in crate::engine::server::jack) use confirm::confirm;
 pub(in crate::engine::server::jack) use dispatcher::RequestDispatcher;
+#[cfg(test)]
+pub(in crate::engine::server::jack) use flow::Call;
 pub(in crate::engine::server::jack) use flow::{FlowLimits, RequestFlow};
+#[cfg(test)]
+pub(in crate::engine::server::jack) use kinds::may_repeat;

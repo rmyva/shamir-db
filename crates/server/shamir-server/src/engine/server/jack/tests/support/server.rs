@@ -349,6 +349,12 @@ pub(in crate::engine::server::jack::tests) fn audited(
     entries
 }
 
+/// The rows of the table `users`, as the database counts them.
+pub(in crate::engine::server::jack::tests) async fn users_in(shamir: &ShamirDb) -> usize {
+    let table = shamir.get_table("app", "main", "users").await;
+    table.expect("table").count().await.expect("count")
+}
+
 async fn add_main(shamir: &ShamirDb) {
     let config = RepoConfig::new("main", BoxRepoFactory::in_memory())
         .add_table(TableConfig::new("users"))

@@ -56,6 +56,35 @@ pub(super) fn may_change(request: &DbRequest) -> bool {
     }
 }
 
+/// Whether the request may be sent once more after `dictionary_mismatch`.
+///
+/// Nothing of it has run then. The server gives this code where it compares the
+/// declared dictionaries with the live ones, before the first operation:
+/// `scope_fence::preflight` and `PinnedRepos::bind` for a batch, `resolve_repo`
+/// for a cursor and a point read. A repository that is replaced later is
+/// `repository_replaced`. There is one other source: a function whose own
+/// database request got the code passes it on, after the function and the
+/// operations before it have written. So a batch is repeated only when all its
+/// operations are plain reads and writes of records; one that calls a function,
+/// has steps of its own or defines something is not. A transaction is bound to
+/// the repository that is gone, so its batch is not repeated either.
+pub(in crate::engine::server::jack) fn may_repeat(request: &DbRequest) -> bool {
+    match request {
+        DbRequest::Execute { batch, .. } => batch.queries.values().all(|entry| {
+            matches!(
+                entry.op,
+                BatchOp::Read(_)
+                    | BatchOp::Insert(_)
+                    | BatchOp::Update(_)
+                    | BatchOp::Set(_)
+                    | BatchOp::Delete(_)
+            )
+        }),
+        DbRequest::CreateCursor { .. } | DbRequest::GetRecord { .. } => true,
+        _ => false,
+    }
+}
+
 const SUBSCRIPTION: &str = "a subscription needs an open connection, and a mcp-jack request has \
      none: poll the changes with the operation `changes_since`";
 const EXPORT: &str = "an export ends with the connection that started it, and a mcp-jack request \
@@ -66,6 +95,10 @@ const PASSWORD: &str = "a password is changed in a session that was opened with 
      or a client that logs in with user and password";
 const REST: &str = "a REST session belongs to a client with a connection; over mcp-jack each \
      request is signed by itself, so send the request here";
+/// Said instead of "requires a fresh primary login", which a caller without a
+/// connection cannot act on.
+pub(super) const NEW_LOGIN: &str = "login keys are administered only within 5 minutes after the \
+     login: send `logout`, then this request again, which opens a new session";
 const UNKNOWN: &str = "this request is not carried over mcp-jack: use a client with a connection";
 
 /// Why the listener does not carry the request, with the way out; `None` for

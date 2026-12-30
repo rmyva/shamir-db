@@ -6,7 +6,7 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use tokio::sync::Notify;
 
-use super::super::support::JackServer;
+use super::super::support::{users_in, JackServer};
 
 /// Only a failure waits this long.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -57,8 +57,7 @@ async fn shutdown_answers_what_runs_and_ends_what_is_open() {
         .await
         .expect("a request outlived the listener");
     // The write was not only answered but done.
-    let table = shamir.get_db("app").and_then(|db| db.get_repo("main"));
-    assert!(table.expect("repository").has_table("users"));
+    assert_eq!(users_in(&shamir).await, 1);
     assert!(bob.try_ask(r#"{"op": "ping"}"#).await.is_err());
 }
 
