@@ -782,8 +782,9 @@ impl AuditChainWriter {
 
     /// Make the events appended so far durable, for a caller that must not go
     /// on before its event is on the disk: [`Self::append`] leaves that to the
-    /// appender, which may write in batches. Blocks the calling thread, but no
-    /// other append.
+    /// appender, which may write in batches. Blocks the calling thread. Other
+    /// appends go on meanwhile, except that every 1000th writes a checkpoint: it
+    /// waits for this flush, and the appends after it wait for that one.
     ///
     /// A failure counts as one lost event and latches the writer like a failed
     /// append.

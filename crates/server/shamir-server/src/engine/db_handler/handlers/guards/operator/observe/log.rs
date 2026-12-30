@@ -38,7 +38,7 @@ impl ShamirDbHandler {
             from_time_ns: request.from_time_ns,
             through_time_ns: request.through_time_ns,
         };
-        let cancel = Arc::clone(&room.cancel);
+        let (cancel, deadline) = (Arc::clone(&room.cancel), room.deadline);
         match request.source.unwrap_or(LogSource::Ring) {
             LogSource::Ring => {
                 let after = match after {
@@ -48,7 +48,7 @@ impl ShamirDbHandler {
                 };
                 let ring = Arc::clone(&self.server_reads.ring);
                 let places = &self.server_reads.memory_places;
-                self.in_turn_off_worker(places, &cancel, move || {
+                self.in_turn_off_worker(places, &cancel, deadline, move || {
                     room.fit(lines, |lines| Ok(ring_page(&ring, &filter, after, lines)))
                         .map(DbResponse::ReadLog)
                 })
@@ -64,7 +64,7 @@ impl ShamirDbHandler {
                     return Err(no_file("the server writes no log file"));
                 };
                 let places = &self.server_reads.file_places;
-                self.in_turn_off_worker(places, &cancel, move || {
+                self.in_turn_off_worker(places, &cancel, deadline, move || {
                     room.fit(lines, |lines| {
                         let page = file_page(&file, &filter, after, lines).map_err(|error| {
                             match error.kind() {

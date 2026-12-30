@@ -15,8 +15,8 @@ pub use log_ring::{
 };
 pub use metrics::{
     install_metrics_recorder, installed_metrics_handle, read_metrics, read_metrics_from_exposition,
-    read_metrics_from_handle, MetricBucket, MetricKind, MetricPage, MetricQuantile,
-    MetricReadError, MetricSample, MetricValue,
+    read_metrics_from_handle, read_metrics_in, MetricBucket, MetricKind, MetricPage,
+    MetricQuantile, MetricReadError, MetricSample, MetricValue,
 };
 
 #[cfg(test)]

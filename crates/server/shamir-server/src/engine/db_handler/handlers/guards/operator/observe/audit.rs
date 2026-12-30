@@ -81,9 +81,9 @@ impl ShamirDbHandler {
         };
         let reader = Arc::clone(reader);
         let record_read = required_event(writer, session, "read_audit");
-        let cancel = Arc::clone(&room.cancel);
+        let (cancel, deadline) = (Arc::clone(&room.cancel), room.deadline);
         let places = &self.server_reads.file_places;
-        self.in_turn_off_worker(places, &cancel, move || {
+        self.in_turn_off_worker(places, &cancel, deadline, move || {
             let page = room.fit(records, |records| {
                 audit_page(&reader, &filter, after, records).map_err(|error| match error.kind() {
                     // The file was removed, or a rotation has moved the rest of

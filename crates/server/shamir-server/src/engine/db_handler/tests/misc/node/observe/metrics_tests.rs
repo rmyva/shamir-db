@@ -1,12 +1,15 @@
 //! `server_metrics` over a collection that has no HTTP endpoint.
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use shamir_query_builder::wire::admin::server_metrics;
 use shamir_query_types::admin::observe::{
     MetricKind, MetricValue, ServerMetricsReply, ServerMetricsReq,
 };
 use shamir_query_types::wire::{DbResponse, WireFaultCode};
+use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use super::support::{ask, ask_within, handler, refusal};
 use crate::db_handler::{ServerReads, ShamirDbHandler};
@@ -125,4 +128,46 @@ async fn a_foreign_recorder_leaves_nothing_to_read() {
         refusal(&handler, request()).await,
         WireFaultCode::UnsupportedOperation
     );
+}
+
+/// The text of the metrics is written off the worker, and it goes on when the
+/// client is gone: until it ends it counts as a running read, also for shutdown.
+#[tokio::test]
+async fn a_request_that_is_given_up_keeps_its_place_until_the_work_ends() {
+    let state = ObservabilityState::new();
+    let (started, running) = oneshot::channel();
+    let (end, ended) = mpsc::channel::<()>();
+    let started = Mutex::new(Some(started));
+    let ended = Mutex::new(ended);
+    // The source is asked in the middle of the writing.
+    state.set_activity_source(Arc::new(move || {
+        if let Some(started) = started.lock().expect("started").take() {
+            let _ = started.send(());
+        }
+        let _ = ended.lock().expect("ended").recv();
+        ActivityMetricsSnapshot::default()
+    }));
+    let owner = spawn_metrics_only(Arc::clone(&state), None, None).expect("the collection");
+    let reads = ServerReads {
+        metrics: Some(state),
+        ..ServerReads::default()
+    };
+    let places = Arc::clone(&reads.memory_places);
+    let all = places.available_permits();
+    let handler = handler(reads).await;
+    let mut read = Box::pin(ask(&handler, server_metrics(ServerMetricsReq::default())));
+    tokio::select! {
+        reply = &mut read => panic!("the text is not written yet: {reply:?}"),
+        started = running => started.expect("the text is being written"),
+    }
+    drop(read);
+    assert_eq!(places.available_permits(), all - 1);
+    assert_eq!(handler.background_jobs.live(), 1);
+
+    end.send(()).expect("the text is being written");
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    let settled = handler.background_jobs.settle(hang_guard);
+    settled.await.expect("the text is written");
+    assert_eq!(places.available_permits(), all);
+    assert!(owner.shutdown().await);
 }

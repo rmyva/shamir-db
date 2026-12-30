@@ -7,6 +7,7 @@ use shamir_db::query::read::ReadQuery;
 use shamir_query_types::batch::BatchRequest;
 use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::CursorId;
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::own_frame::on_heap;
 
 use super::super::activity::InFlightRequest;
@@ -187,12 +188,12 @@ impl SlowExecute<'_> {
         tracing::warn!(
             elapsed_us = elapsed_us,
             threshold_us = threshold_us,
-            db = self.db,
+            db = log_text(self.db).as_str(),
             user = self.user,
             queries = self.queries,
             request_exec_id = self.request_exec_id,
             client_rid = ?self.client_rid,
-            outcome = outcome,
+            outcome = log_text(outcome).as_str(),
             "slow query",
         );
     }
@@ -241,7 +242,7 @@ impl ShamirDbHandler {
             elapsed_us = elapsed_us,
             threshold_us = self.slow_query.threshold_us,
             request = slow.request,
-            db = slow.db,
+            db = log_text(slow.db).as_str(),
             user = slow.user,
             queries = slow.queries,
             client_rid = ?slow.client_rid,

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use shamir_query_types::admin::observe::{
     LogFileChange, LogLevel, LogRecord, LogSource, ReadLogReply, ReadLogReq,
 };
+use shamir_query_types::wire::WireFaultCode;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
 use super::work::{collect, plan, ObserveWork, Page};
@@ -21,7 +22,8 @@ use crate::shell::output::{self, ShellError};
 const MAX_FOLLOW_SECONDS: u32 = 50;
 /// How long `--follow` waits without `--seconds`.
 const FOLLOW_SECONDS: u32 = 10;
-/// Between two requests of `--follow` that have caught up with the log.
+/// Between two requests of `--follow` that have caught up with the log, and
+/// after a reply that the server had no room for.
 const FOLLOW_PAUSE: Duration = Duration::from_secs(1);
 /// Most lines that one `--follow` collects.
 const MAX_FOLLOW_LINES: usize = 10_000;
@@ -122,6 +124,8 @@ pub(super) struct Notes {
     damaged: u64,
     too_long: u64,
     file_change: Option<LogFileChange>,
+    /// Replies to `--follow` that the server had no room for.
+    busy: u64,
     /// Why `--follow` has ended: `seconds`, `lines`, or the code of the error.
     ended: Option<&'static str>,
 }
@@ -190,7 +194,8 @@ pub(super) async fn follow(
 /// Repeats the request after the lines it has seen and counts those that the
 /// server no longer had. A line that was still being written holds back the
 /// place to go on, so later lines come again: their number tells. After the
-/// first reply no error hides what was collected.
+/// first reply no error hides what was collected, and a busy server is asked
+/// again.
 pub(super) async fn follow_until<F, Fut>(
     interrupted: impl Future<Output = ()>,
     mut ask: F,
@@ -217,32 +222,38 @@ where
                 reply.unwrap_or(Err(ShellError::Timeout))
             }
         };
-        let reply = match reply {
-            Ok(reply) => reply,
+        let pause = match reply {
+            Ok(reply) => {
+                answered = true;
+                notes.add(&reply);
+                if reply.restarted {
+                    seen.clear();
+                }
+                let mut page = page_of(reply);
+                if newest_first {
+                    page.records.reverse();
+                }
+                page.records
+                    .retain(|line| line.seq.is_none_or(|seq| seen.insert(seq)));
+                let caught_up = page.records.is_empty() || newest_first;
+                lines.append(&mut page.records);
+                request.continuation = page.continuation;
+                caught_up
+            }
+            Err(ShellError::Fault(WireFaultCode::ServerBusy)) if answered => {
+                notes.busy += 1;
+                true
+            }
             Err(error) if answered => break error.code(),
             Err(error) => return Err(error),
         };
-        answered = true;
-        notes.add(&reply);
-        if reply.restarted {
-            seen.clear();
-        }
-        let mut page = page_of(reply);
-        if newest_first {
-            page.records.reverse();
-        }
-        page.records
-            .retain(|line| line.seq.is_none_or(|seq| seen.insert(seq)));
-        let caught_up = page.records.is_empty() || newest_first;
-        lines.append(&mut page.records);
-        request.continuation = page.continuation;
         if lines.len() >= MAX_FOLLOW_LINES {
             break "lines";
         }
         if Instant::now() >= deadline {
             break "seconds";
         }
-        if caught_up {
+        if pause {
             let next = deadline.min(Instant::now() + FOLLOW_PAUSE);
             tokio::select! {
                 biased;
@@ -294,6 +305,7 @@ pub(super) fn project(
     }
     if let Some(ended) = notes.ended {
         out["ended"] = json!(ended);
+        out["busy_replies"] = json!(notes.busy.to_string());
     }
     Ok(out)
 }

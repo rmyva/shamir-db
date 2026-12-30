@@ -1,7 +1,7 @@
 //! The common path of the three reads: arguments, a place among the running
 //! reads, cancellation and the size of the reply.
 
-use std::future::Future;
+use std::future::{pending, Future};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use shamir_query_types::wire::DbResponse;
 use shamir_server_security::background::JobKind;
 use shamir_tx::CancelHandle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::byte_budget::RESPONSE_BUDGET_WAIT;
 use crate::db_handler::activity::{server_busy_response, InFlightRequest};
@@ -59,9 +59,11 @@ impl ShamirDbHandler {
         read: ServerRead<'_>,
         in_flight: &InFlightRequest,
     ) -> DbResponse {
+        let limits = batch.limits.clamped_to(&self.execution_policy().caps);
         let room = Room {
             cap: self.batch_reply_caps(batch).0,
             cancel: Arc::clone(in_flight.cancel_handle()),
+            deadline: Deadline::of(limits.max_execution_time_secs),
         };
         let answer = match read {
             ServerRead::Log(request) => self.read_log(request, room).await,
@@ -75,12 +77,14 @@ impl ShamirDbHandler {
         }
     }
 
-    /// Run `read` when one of the few `places` is free, until it ends or the
-    /// request is cancelled. `read` keeps the place as long as it works.
+    /// Run `read` when one of the few `places` is free, until it ends, the
+    /// request is cancelled or its time is over. `read` keeps the place as long
+    /// as it works, also when nobody waits for it any more.
     pub(super) async fn in_turn<F>(
         &self,
         places: &Arc<Semaphore>,
         cancel: &Arc<CancelHandle>,
+        deadline: Deadline,
         read: impl FnOnce(OwnedSemaphorePermit) -> F,
     ) -> Answer
     where
@@ -101,6 +105,11 @@ impl ShamirDbHandler {
             biased;
             () = cancel.wait_cancelled() => Err(cancelled()),
             answer = answer => answer,
+            () = deadline.passed() => {
+                // The read stops as soon as it looks.
+                cancel.abandon();
+                Err(deadline.refusal())
+            }
         };
         gone.disarm();
         answer
@@ -112,9 +121,10 @@ impl ShamirDbHandler {
         &self,
         places: &Arc<Semaphore>,
         cancel: &Arc<CancelHandle>,
+        deadline: Deadline,
         read: impl FnOnce() -> Answer + Send + 'static,
     ) -> Answer {
-        self.in_turn(places, cancel, |place| async move {
+        self.in_turn(places, cancel, deadline, |place| async move {
             let Some(job) = self.background_jobs.try_start(JobKind::ServerRead) else {
                 return Err(Box::new(server_busy_response()));
             };
@@ -127,6 +137,40 @@ impl ShamirDbHandler {
                 .unwrap_or_else(|_| Err(failed("the read has panicked")))
         })
         .await
+    }
+}
+
+/// When the client has to have its answer: `max_execution_time_secs` of the
+/// request, not more than the server allows. A read cannot be interrupted, so
+/// only the waiting for it ends.
+#[derive(Clone, Copy)]
+pub(super) struct Deadline {
+    /// `None` is further away than the clock can tell.
+    at: Option<Instant>,
+    budget_secs: u64,
+}
+
+impl Deadline {
+    /// 0 counts as one second, as in the engine.
+    pub(super) fn of(budget_secs: u64) -> Self {
+        let budget = Duration::from_secs(budget_secs.max(1));
+        Self {
+            at: Instant::now().checked_add(budget),
+            budget_secs,
+        }
+    }
+
+    async fn passed(self) {
+        match self.at {
+            Some(at) => sleep_until(at).await,
+            None => pending().await,
+        }
+    }
+
+    fn refusal(self) -> Box<DbResponse> {
+        Box::new(error_response(&BatchError::ExecutionTimedOut {
+            budget_secs: self.budget_secs,
+        }))
     }
 }
 
@@ -185,12 +229,13 @@ pub(super) trait Page: Serialize {
     fn squeeze(&mut self, over: usize);
 }
 
-/// How large the reply may become, and whether anybody still waits for it. The
+/// How large the reply may become, and how long anybody waits for it. The
 /// budget of the server for all replies is not waited for: a page takes what is
 /// free of it.
 pub(super) struct Room {
     pub(super) cap: usize,
     pub(super) cancel: Arc<CancelHandle>,
+    pub(super) deadline: Deadline,
 }
 
 impl Room {

@@ -1225,7 +1225,9 @@ console.log(page.records.map(show), samples.length, truncated);
   meanwhile: begin again.
 - `readAudit` writes an audit record itself. It returns no authentication codes
   and does not verify their chain. `damaged_files` and `unreadable_files` name
-  what could not be read. `details` is a value of its own, typed `unknown`.
+  what could not be read. `details` is a value of its own, typed `unknown`. When
+  they are too large, `{ details_left_out_bytes }` says how many bytes were left
+  out.
 - `seq`, `offset`, `time_ns` and `ring_id` are `bigint`; counters are `number`,
   or `bigint` above 2^53. A `gauge` can be `Infinity` or `NaN`.
 - All three may be repeated after a lost reply. Each has its own kind of reply,

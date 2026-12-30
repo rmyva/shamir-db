@@ -19,12 +19,13 @@ use shamir_query_types::batch::BatchOp;
 use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_server_security::ops::{LogLevel, LogRing};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{pause, Instant};
+use tokio::time::{pause, resume, Instant};
 
 use super::support::{
     alone, ask, execute, handler, log, log_file, messages, refusal, refused, session,
 };
 use crate::byte_budget::ByteBudget;
+use crate::db_handler::config::QueryLimitsCap;
 use crate::db_handler::{ServerReads, ShamirDbHandler};
 use crate::observability::{spawn_metrics_only, ActivityMetricsSnapshot, ObservabilityState};
 
@@ -198,6 +199,26 @@ async fn the_wait_for_a_place_ends_with_server_busy() {
     let code = refusal(&handler, read_log(ReadLogReq::default())).await;
     assert_eq!(code, WireFaultCode::ServerBusy);
     assert_eq!(began.elapsed().as_secs(), 30);
+}
+
+/// The wait counts, too: neither the request nor the server allows more.
+#[tokio::test]
+async fn the_time_limit_of_a_request_includes_its_wait() {
+    for (asked, allowed) in [(2, u64::MAX), (20, 2)] {
+        let (handler, _places, _taken) = crowded().await;
+        let handler = handler.with_query_limits(QueryLimitsCap {
+            max_execution_time_secs: allowed,
+            ..QueryLimitsCap::UNLIMITED
+        });
+        let mut batch = alone(read_log(ReadLogReq::default()));
+        batch.limits.max_execution_time_secs = asked;
+        pause();
+        let began = Instant::now();
+        let code = refused(&handler, &session(true), &execute(batch)).await;
+        assert_eq!(code, WireFaultCode::Timeout);
+        assert_eq!(began.elapsed().as_secs(), 2);
+        resume();
+    }
 }
 
 #[tokio::test]

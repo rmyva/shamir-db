@@ -157,7 +157,7 @@
 | Статус оператора | да: `operator_status` | да: `operatorStatus` | да: `operatorStatus` |
 | Статус DDL-операции | да (тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/operator_calls.rs) | да: `getDdlOpStatus` (тест: tests/e2e/tests/26-node-parity.test.js) | да (тест: `__tests__/engine/surface/e2e-operator.test.ts`) |
 | Активность | да: `list_activity` | да: `listActivity` | да |
-| Лог, журнал аудита и метрики сервера (superuser) | да: `read_log`, `read_audit`, `server_metrics` (тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/observe.rs) | пока нет | пока нет |
+| Лог, журнал аудита и метрики сервера (superuser) | да: `read_log`, `read_audit`, `server_metrics` (тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/observe.rs) | да: `readLog`, `readAudit`, `serverMetrics` (без e2e) | да: `readLog`, `readAudit`, `serverMetrics` (без e2e) |
 | Отмена запроса, транзакции, курсора; статистика форм запросов | да (курсор и статистика — тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/operator_calls.rs) | да: `cancelRequest`, `cancelTx`, `cancelCursorAdmin`, `listShapeStats`, `resetShapeStats` | да |
 | Пользователи: создать, superuser, replicator | да | да | да |
 | Метка HMAC разрушающих операций | `sign_op`, `hmac_tag_hex` | `signOp`, `hmacTagHex` (билдеры берут клиента как подписанта) | `signOp`, `hmacTagHex` |

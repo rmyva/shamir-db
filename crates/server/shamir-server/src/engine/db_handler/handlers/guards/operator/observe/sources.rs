@@ -69,3 +69,7 @@ fn written_log_file(logging: &LoggingConfig) -> Option<LogFileSource> {
         .inspect_err(|error| tracing::warn!(%error, "read_log cannot use the configured log file"))
         .ok()
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/misc/node/observe/unit/sources_tests.rs"]
+mod sources_tests;

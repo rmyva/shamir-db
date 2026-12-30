@@ -10,9 +10,11 @@
 //! unchanged.
 
 use super::{AppenderError, Durab, FjallAuditAppender};
+use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::Arc;
+use std::thread;
 
 mod flusher_join_failure;
 pub use flusher_join_failure::FlusherJoinFailure;
@@ -58,6 +60,18 @@ impl AuditFinalFlush {
     /// Both steps completed without an error.
     pub fn is_ok(&self) -> bool {
         self.flush_error.is_none() && self.anchor_error.is_none()
+    }
+}
+
+/// Closes the log when a flush panics after it has taken the buffer: its
+/// entries are lost, and the next flush would find nothing to complain about.
+pub(super) struct LatchOnPanic<'a>(pub(super) &'a Mutex<Option<String>>);
+
+impl Drop for LatchOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            *self.0.lock() = Some("audit flush panicked".to_owned());
+        }
     }
 }
 

@@ -104,15 +104,29 @@ pub async fn read_metrics(
     prefix: &str,
     limit: usize,
 ) -> Result<MetricPage, MetricReadError> {
-    let text = state
-        .metrics_exposition()
+    read_metrics_in(state, prefix, limit, ()).await
+}
+
+/// [`read_metrics`] of a caller that limits its reads: `place` is dropped when
+/// the work has ended, also when the caller has stopped waiting before.
+pub async fn read_metrics_in(
+    state: &crate::observability::ObservabilityState,
+    prefix: &str,
+    limit: usize,
+    place: impl Send + 'static,
+) -> Result<MetricPage, MetricReadError> {
+    let render = state
+        .metrics_rendering()
         .await
         .ok_or(MetricReadError::Unavailable)?;
     let prefix = prefix.to_owned();
     // The text of a large server takes longer than a worker may be held.
-    tokio::task::spawn_blocking(move || read_metrics_from_exposition(&text, &prefix, limit))
-        .await
-        .map_err(|_| MetricReadError::Unavailable)?
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        read_metrics_from_exposition(&render(), &prefix, limit)
+    })
+    .await
+    .map_err(|_| MetricReadError::Unavailable)?
 }
 
 /// Read recorder-only series, without per-server scrape sources.

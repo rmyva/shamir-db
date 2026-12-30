@@ -6,7 +6,7 @@ use shamir_query_types::admin::observe::{LogLevel, LogRecord, ReadLogReply};
 use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_tx::CancelHandle;
 
-use super::Room;
+use super::{Deadline, Room};
 
 /// `count` lines of about 1000 bytes.
 fn page(count: usize) -> ReadLogReply {
@@ -29,6 +29,7 @@ fn room(cap: usize) -> Room {
     Room {
         cap,
         cancel: Arc::new(CancelHandle::default()),
+        deadline: Deadline::of(u64::MAX),
     }
 }
 

@@ -129,6 +129,7 @@ fn mask_for(level: &str) -> LogMask {
 /// Per-namespace overrides can be applied via [`set_namespace_level`].
 pub mod audit_appender;
 
+mod audit_errors;
 mod sink_guard;
 
 pub use sink_guard::{boot_logging, sink_mode_for, validate_sink_path, LogSinkError, SinkMode};

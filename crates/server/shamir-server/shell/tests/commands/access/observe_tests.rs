@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use serde_json::{json, Value};
+use shamir_client::{ClientError, CloseCause, LostOutcome};
 use shamir_query_types::admin::observe::{
     AuditRecord, LogLevel, LogRecord, MetricBucket, MetricKind, MetricLabel, MetricQuantile,
     MetricSample, MetricValue, ReadLogReply, ReadLogReq, ServerMetricsReply,
@@ -16,7 +17,7 @@ use tokio::time::{sleep, Instant};
 
 use super::super::{audit, log, metrics, AuditCli, LogCli, MetricsCli};
 use super::{collect, Page, MAX_PAGES};
-use crate::shell::connect::REQUEST_TIMEOUT;
+use crate::shell::connect::{request_error, REQUEST_TIMEOUT};
 use crate::shell::output::ShellError;
 
 #[derive(Parser)]
@@ -117,8 +118,23 @@ async fn the_walk_stops_with_a_place_to_go_on() {
     assert_eq!(asked.len(), MAX_PAGES);
 }
 
-/// The answer of a scripted server; `None` is one that never comes.
-type Scripted = Option<Result<ReadLogReply, ShellError>>;
+/// The answer of a scripted server; `None` is one that never comes. An error is
+/// one of the SDK, which the shell maps as it does for a real request.
+type Scripted = Option<Result<ReadLogReply, ClientError>>;
+
+/// The SDK's words for a connection that ends before the reply to a read.
+fn connection_closed() -> ClientError {
+    ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::NothingApplied)
+}
+
+fn refused(code: &str) -> ClientError {
+    ClientError::Db {
+        code: code.to_owned(),
+        message: String::new(),
+        fault: None,
+        outcome: LostOutcome::NothingApplied,
+    }
+}
 
 /// Lines with these numbers, and the place after them.
 fn lines(numbers: impl IntoIterator<Item = u64>, after: &str) -> ReadLogReply {
@@ -151,7 +167,7 @@ async fn followed(
         *requests.borrow_mut() += 1;
         async move {
             match reply {
-                Some(reply) => reply,
+                Some(reply) => reply.map_err(request_error),
                 None => pending().await,
             }
         }
@@ -216,7 +232,7 @@ async fn follow_that_ends_early_shows_what_it_has() {
     let lost = |request: usize, _| match request {
         0 => Some(Ok(lines([2, 1], "a"))),
         1 => Some(Ok(lines([3], "b"))),
-        _ => Some(Err(ShellError::ConnectionLost)),
+        _ => Some(Err(connection_closed())),
     };
     let hangs = |request: usize, _| (request == 0).then(|| Ok(lines([3, 2, 1], "b")));
     let quiet = |request: usize, _| {
@@ -227,7 +243,7 @@ async fn follow_that_ends_early_shows_what_it_has() {
     };
     let key = |seconds| sleep(Duration::from_secs(seconds));
     for (shown, ended) in [
-        (followed(pending(), lost).await, "connection_lost"),
+        (followed(pending(), lost).await, "connection_failed"),
         (followed(pending(), hangs).await, "timeout_outcome_unknown"),
         (followed(key(5), hangs).await, "interrupted"),
         (followed(key(5), quiet).await, "interrupted"),
@@ -242,12 +258,48 @@ async fn follow_that_ends_early_shows_what_it_has() {
 /// Without any reply there is nothing to show but the error.
 #[tokio::test(start_paused = true)]
 async fn follow_without_a_first_reply_is_an_error() {
-    let refused = followed(pending(), |_, _| Some(Err(ShellError::Denied))).await;
-    assert_eq!(refused, Err(ShellError::Denied));
+    let denied = followed(pending(), |_, _| Some(Err(refused("access_denied")))).await;
+    assert_eq!(denied, Err(ShellError::Denied));
+    let busy = followed(pending(), |_, _| Some(Err(refused("server_busy")))).await;
+    assert_eq!(busy.map_err(ShellError::code), Err("server_busy"));
     let hangs = followed(pending(), |_, _| None).await;
     assert_eq!(hangs, Err(ShellError::Timeout));
     let interrupted = followed(sleep(Duration::from_secs(1)), |_, _| None).await;
     assert_eq!(interrupted, Err(ShellError::Interrupted));
+}
+
+/// The reply budget of the server is full for a moment: the operator who
+/// watches just that must not lose sight of the log.
+#[tokio::test(start_paused = true)]
+async fn follow_asks_a_busy_server_again() {
+    let began = Instant::now();
+    let busy_twice = |request: usize, after: Option<String>| {
+        Some(match request {
+            0 => Ok(lines([1], "a")),
+            1 | 2 => Err(refused("server_busy")),
+            3 => {
+                assert_eq!(after.as_deref(), Some("a"));
+                Ok(lines([2], "b"))
+            }
+            _ => Ok(lines([], "b")),
+        })
+    };
+    let shown = followed(pending(), busy_twice).await.expect("lines");
+    assert_eq!(numbers(&shown), ["1", "2"]);
+    assert_eq!(shown["busy_replies"], "2");
+    assert_eq!(shown["ended"], "seconds");
+    assert_eq!(began.elapsed().as_secs(), 10);
+
+    let stays_busy = |request: usize, _| {
+        Some(match request {
+            0 => Ok(lines([1], "a")),
+            _ => Err(refused("server_busy")),
+        })
+    };
+    let shown = followed(pending(), stays_busy).await.expect("lines");
+    assert_eq!(numbers(&shown), ["1"]);
+    assert_eq!(shown["busy_replies"], "10");
+    assert_eq!(shown["ended"], "seconds");
 }
 
 #[tokio::test(start_paused = true)]

@@ -65,7 +65,9 @@ pub struct AuditRecord {
     pub session_id_prefix: Vec<u8>,
     pub result: String,
     /// What the event says beyond the members above, as one MessagePack value
-    /// with texts for keys; nil when that is nothing.
+    /// with texts for keys; nil when that is nothing. Details that are too large
+    /// for the server to read or for the reply are left out: a map with
+    /// `details_left_out_bytes`, their number of bytes, is in their place.
     #[serde(with = "serde_bytes")]
     pub details: Vec<u8>,
 }

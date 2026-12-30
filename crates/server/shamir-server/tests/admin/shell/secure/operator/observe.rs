@@ -36,6 +36,7 @@ fn shell_reads_the_log_the_audit_log_and_the_metrics() {
     assert_eq!(later["records"][0]["message"], "three");
     assert_eq!(later["lines_lost"], "0");
     assert_eq!(later["ended"], "seconds");
+    assert_eq!(later["busy_replies"], "0");
 
     let metrics = ok(&fixture, &["metrics", "shamir_active_", "--limit", "3"]);
     assert_eq!(metrics["samples_returned"], "3");

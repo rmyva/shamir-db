@@ -145,7 +145,11 @@ export interface AuditRecord {
   /** The first eight bytes of the session id, empty for an event outside of a session. */
   session_id_prefix: Uint8Array;
   result: string;
-  /** What the event says beyond the members above, usually an object; `null` when nothing. */
+  /**
+   * What the event says beyond the members above, usually an object; `null` when
+   * nothing. Details that are too large are left out: `{ details_left_out_bytes }`,
+   * their number of bytes, is in their place.
+   */
   details: unknown;
 }
 

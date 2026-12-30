@@ -9,8 +9,9 @@ use shamir_query_types::admin::observe::{
     ServerMetricsReply, ServerMetricsReq,
 };
 use shamir_query_types::wire::DbResponse;
+use shamir_server_security::background::JobKind;
 use shamir_server_security::ops::{
-    installed_metrics_handle, read_metrics, MetricKind as Kind, MetricReadError,
+    installed_metrics_handle, read_metrics_in, MetricKind as Kind, MetricReadError,
     MetricSample as Sample, MetricValue as Value,
 };
 
@@ -31,11 +32,13 @@ impl ShamirDbHandler {
         let Some(state) = &self.server_reads.metrics else {
             return Err(unsupported());
         };
-        let cancel = Arc::clone(&room.cancel);
+        let (cancel, deadline) = (Arc::clone(&room.cancel), room.deadline);
         let places = &self.server_reads.memory_places;
-        self.in_turn(places, &cancel, |place| async move {
-            let _place = place;
-            let page = read_metrics(state, prefix, samples)
+        self.in_turn(places, &cancel, deadline, |place| async move {
+            let Some(job) = self.background_jobs.try_start(JobKind::ServerRead) else {
+                return Err(Box::new(server_busy_response()));
+            };
+            let page = read_metrics_in(state, prefix, samples, (place, job))
                 .await
                 .map_err(|error| refusal(state, error))?;
             let mut reply = ServerMetricsReply {

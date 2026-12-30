@@ -72,6 +72,8 @@ What changed for those who built from source before is in
   in its audit event; a longer name is cut and says so. Before, an ordinary user could write
   lines of 20 MB into the audit log. The reader passes such lines of older servers in one page
   and shows them without their details.
+- The line of the server log about a refused or slow request keeps at most 2 KiB of each text
+  of the request; a longer one is cut and says so. Before, one request could write megabytes.
 - The metrics are collected also with `observability.addr: ""`. Before, a server without the
   HTTP endpoint had none.
 
