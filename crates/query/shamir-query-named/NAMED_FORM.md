@@ -194,8 +194,8 @@ is less, while `ne` and `not_in` find it. Smaller numbers are compared with a pl
 
 `wanted()` lists, per repository, every field name and its use.
 
-1. `Read`: the whole request only reads. A name without an id becomes the reserved id no dictionary issues,
-   so it matches nothing.
+1. `Read`: the whole request only reads. A name without an id becomes a reserved id no dictionary issues, one
+   for each name of a repository, so it matches nothing.
 2. `Write`: something in the request writes, so all of its names count as written, as the clients do it. The
    caller registers the missing ones under the rights of the user. A name that still has no id is refused by
    `encode` with its place. A name no dictionary takes is refused by `parse`: an empty one, `*`, one with a
