@@ -12,27 +12,30 @@ use shamir_query_types::wire::{DbRequest, WireFaultCode};
 use super::super::kinds::operation;
 use crate::engine::server::jack::reply::{escaped_len, Refusal};
 
-/// Operations that are named; the others are counted.
+/// Operations of each kind that are named; the others are counted.
 const MAX_NAMED: usize = 16;
 
-/// Bytes of a place that are shown.
+/// Bytes of a place that are shown, and those where they do not fit.
 const MAX_PLACE_BYTES: usize = 160;
+const SHORT_PLACE_BYTES: usize = 40;
 
 /// The longest refusal of this kind, where the reply limit allows it.
 const MAX_BYTES: usize = 4096;
 
-/// The operations of a request that have to be confirmed and are not, in the
-/// order of its text.
+/// The operations of a request that have to be confirmed and are not.
 #[derive(Debug, Default)]
 pub(in crate::engine::server::jack) struct Unconfirmed {
-    named: Vec<Found>,
-    count: usize,
+    /// Those that lack the word.
+    bare: Found,
+    /// Those that no word helps where they stand.
+    in_migration: Found,
 }
 
-#[derive(Debug)]
+/// Operations of one kind, in the order of the text.
+#[derive(Debug, Default)]
 struct Found {
-    operation: NamedOperation,
-    in_migration: bool,
+    named: Vec<NamedOperation>,
+    count: usize,
 }
 
 impl Unconfirmed {
@@ -55,14 +58,14 @@ impl Unconfirmed {
             | DbRequest::KickSessions { hmac: None, .. }
                 if superuser =>
             {
-                found.add(false, || NamedOperation {
+                found.bare.add(|| NamedOperation {
                     path: "$".to_owned(),
                     op: operation(draft),
                 });
             }
             _ => {}
         }
-        (found.count > 0).then_some(found)
+        (found.bare.count + found.in_migration.count > 0).then_some(found)
     }
 
     /// Operations nest at most as deep as the decoder allows.
@@ -76,7 +79,7 @@ impl Unconfirmed {
                     self.add_migration(named, migration, slots);
                 }
                 op if hmac_policy(op) == HmacPolicy::Required && supplied_hmac(op).is_none() => {
-                    self.add(false, || operation_at(named, slots));
+                    self.bare.add(|| operation_at(named, slots));
                 }
                 _ => {}
             }
@@ -109,7 +112,7 @@ impl Unconfirmed {
         };
         for (index, operation) in submission.operations.iter().enumerate() {
             if let Some(op) = gated_in_migration(operation) {
-                self.add(true, || {
+                self.in_migration.add(|| {
                     let mut place = operation_at(named, slots).path;
                     place.push_str(&format!(".payload.{member}.operations[{index}]"));
                     NamedOperation { path: place, op }
@@ -118,71 +121,66 @@ impl Unconfirmed {
         }
     }
 
-    fn add(&mut self, in_migration: bool, operation: impl FnOnce() -> NamedOperation) {
-        self.count += 1;
-        if self.named.len() < MAX_NAMED {
-            self.named.push(Found {
-                operation: operation(),
-                in_migration,
-            });
-        }
-    }
-
     /// The refusal that says what to do for each of them, in at most
     /// `reply_bytes`.
     pub(in crate::engine::server::jack) fn refusal(&self, reply_bytes: usize) -> Refusal {
         let limit = reply_bytes.min(MAX_BYTES);
         let room = Refusal::message_bytes(limit);
-        let mut shown = self.named.len();
-        let mut text = self.text(shown);
-        while shown > 1 && escaped_len(&text) > room {
-            shown -= 1;
-            text = self.text(shown);
-        }
+        let text = (1..=MAX_NAMED)
+            .rev()
+            .map(|shown| self.text(shown, MAX_PLACE_BYTES))
+            .find(|text| escaped_len(text) <= room)
+            // With short places one of each kind fits into every limit.
+            .unwrap_or_else(|| self.text(1, SHORT_PLACE_BYTES));
         Refusal::not_run(WireFaultCode::HmacRequired, text).up_to(limit)
     }
 
-    /// The first `shown` operations by their places, and how many there are
-    /// beside them.
-    fn text(&self, shown: usize) -> String {
-        let named = &self.named[..shown];
+    /// `shown` operations of each kind by their places, and how many there are
+    /// beside them: what helps the one kind does not help the other.
+    fn text(&self, shown: usize, place_bytes: usize) -> String {
         let mut steps = Vec::new();
-        if let Some(list) = list(named, false) {
+        if let Some(list) = self.bare.list(shown, place_bytes) {
             steps.push(format!("add \"hmac\": \"confirm\" to {list}"));
         }
-        if let Some(list) = list(named, true) {
+        if let Some(list) = self.in_migration.list(shown, place_bytes) {
             steps.push(format!(
                 "a migration cannot hold what has to be confirmed, so send it in a batch of its \
                  own with \"hmac\": \"confirm\": {list}"
             ));
         }
-        let more = self.count - shown;
-        if more > 0 {
-            steps.push(format!("{more} more need the same"));
-        }
         format!("not confirmed: {}", steps.join("; "))
     }
 }
 
-fn list(found: &[Found], in_migration: bool) -> Option<String> {
-    let mut list = String::new();
-    for one in found.iter().filter(|one| one.in_migration == in_migration) {
-        if !list.is_empty() {
-            list.push_str(", ");
+impl Found {
+    fn add(&mut self, operation: impl FnOnce() -> NamedOperation) {
+        self.count += 1;
+        if self.named.len() < MAX_NAMED {
+            self.named.push(operation());
         }
-        list.push_str(one.operation.op);
-        list.push_str(" at ");
-        list.push_str(&end_of(&one.operation.path));
     }
-    (!list.is_empty()).then_some(list)
+
+    fn list(&self, shown: usize, place_bytes: usize) -> Option<String> {
+        let place = |one: &NamedOperation| {
+            let place = end_of(&one.path, place_bytes);
+            format!("{} at {place}", one.op)
+        };
+        let shown: Vec<String> = self.named.iter().take(shown).map(place).collect();
+        let more = self.count - shown.len();
+        let mut list = shown.join(", ");
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        (self.count > 0).then_some(list)
+    }
 }
 
 /// A place too long to be shown is known by its end.
-fn end_of(place: &str) -> String {
-    if place.len() <= MAX_PLACE_BYTES {
+fn end_of(place: &str, max_bytes: usize) -> String {
+    if place.len() <= max_bytes {
         return place.to_owned();
     }
-    let mut start = place.len() - MAX_PLACE_BYTES;
+    let mut start = place.len() - max_bytes;
     while !place.is_char_boundary(start) {
         start += 1;
     }
@@ -215,7 +213,19 @@ fn gated_in_migration(operation: &SchemaMigrationOp) -> Option<&'static str> {
         SchemaMigrationOp::CreateValidator(op) => {
             ("create_validator", BatchOp::CreateValidator((**op).clone()))
         }
-        _ => return None,
+        SchemaMigrationOp::CreateTable(_)
+        | SchemaMigrationOp::RenameTable(_)
+        | SchemaMigrationOp::CreateIndex(_)
+        | SchemaMigrationOp::RenameIndex(_)
+        | SchemaMigrationOp::SetTableSchema(_)
+        | SchemaMigrationOp::AddSchemaRule(_)
+        | SchemaMigrationOp::RemoveSchemaRule(_)
+        | SchemaMigrationOp::RenameFunction(_)
+        | SchemaMigrationOp::CheckFunction(_)
+        | SchemaMigrationOp::AlterFunction(_)
+        | SchemaMigrationOp::RenameValidator(_)
+        | SchemaMigrationOp::BindValidator(_)
+        | SchemaMigrationOp::UnbindValidator(_) => return None,
     };
     (hmac_policy(&op) == HmacPolicy::Required).then_some(name)
 }

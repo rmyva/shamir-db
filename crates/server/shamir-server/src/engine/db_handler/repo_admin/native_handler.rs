@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::session::Session;
-use shamir_db::query::batch::rollback_only_error;
+use shamir_db::query::batch::{rollback_only_error, BatchError};
+use shamir_query_types::admin::types::schema_migration::SchemaMigrationAdminOp;
 use shamir_query_types::batch::{
     BatchOp, BatchRequest, BatchTreeEntry, BatchTreeVisitor, VisibilityWait,
 };
@@ -11,6 +12,7 @@ use shamir_query_types::wire::preflight::{
     decode_db_request, peek_query_version, RequestDecodeError,
 };
 use shamir_query_types::wire::{DbRequest, DbResponse, NESTING_LIMIT_MARKER};
+use shamir_types::access::{Action, ResourcePath};
 
 use super::admin::{check_destructive_hmacs, is_coarse_admin_gate_exempt, refused_admin_op};
 use super::config::NodeMode;
@@ -395,6 +397,41 @@ impl ShamirDbHandler {
         };
         tx.is_some_and(only_rolls_back)
             .then(|| error_response(&rollback_only_error()))
+    }
+
+    /// The refusal of a migration whose caller may not manage the database. The
+    /// server gives it when the operation has its turn, after the ones before it. So
+    /// ask only for a request that is refused in any case.
+    pub(in crate::engine) async fn refused_migration(
+        &self,
+        session: &Session,
+        request: &DbRequest,
+    ) -> Option<DbResponse> {
+        let (DbRequest::Execute { db, batch, .. } | DbRequest::TxExecute { db, batch, .. }) =
+            request
+        else {
+            return None;
+        };
+        let migrates = BatchTreeVisitor::new(&batch.queries).any(|visit| {
+            matches!(
+                &visit.entry.op,
+                BatchOp::ApplicationSchema(
+                    SchemaMigrationAdminOp::ApplicationSchemaPlan(_)
+                        | SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_)
+                )
+            )
+        });
+        if !migrates {
+            return None;
+        }
+        let database = ResourcePath::database(db.clone());
+        let allowed = self
+            .db
+            .authorize_access(&session_actor(session), &database, Action::Manage)
+            .await;
+        let denied = allowed.err()?.to_string();
+        let error = BatchError::query_coded("", "access_denied", denied);
+        Some(error_response(&error))
     }
 
     /// The rules of `execute` in its order, each by the same function.

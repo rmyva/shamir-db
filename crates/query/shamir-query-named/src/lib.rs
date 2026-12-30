@@ -29,7 +29,9 @@ pub use reply::{
     passes_later, render, wanted_ids, IdNames, Ids, NamedOperation, Outcome, Rendered, ReplyPlan,
     RepoIds, WantedIds,
 };
-pub use request::{parse, parse_with_draft, NameUse, NamedRequest, Names, RepoNames, Wanted};
+pub use request::{
+    parse, parse_with_draft, requests_with_hmac, NameUse, NamedRequest, Names, RepoNames, Wanted,
+};
 
 #[cfg(test)]
 mod tests;

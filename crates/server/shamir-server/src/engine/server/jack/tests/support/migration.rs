@@ -5,9 +5,16 @@ const TARGET: &str = r#""protocol_version": 1,
 
 const CHECKSUM: &str = r#"{"$bin": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"}"#;
 
-/// Migration number `ordinal`; `hmac` is what its drop has beside the table,
-/// such as `, "hmac": "confirm"`.
-fn migration(ordinal: u64, hmac: &str) -> String {
+/// Migration number `ordinal` with some drops; `hmac` is what each has beside the
+/// table, such as `, "hmac": "confirm"`.
+fn migration(ordinal: u64, hmac: &str, drops: usize) -> String {
+    let drop = format!(
+        r#"{{
+            "operation": "drop_table",
+            "payload": {{"drop_table": "users", "repo": "main"{hmac}}}
+        }}"#
+    );
+    let drops = vec![drop; drops].join(", ");
     format!(
         r#"{{
             "metadata": {{
@@ -17,41 +24,42 @@ fn migration(ordinal: u64, hmac: &str) -> String {
                 "canonical_version": 1
             }},
             "function_dependencies": [],
-            "operations": [
-                {{
-                    "operation": "drop_table",
-                    "payload": {{"drop_table": "users", "repo": "main"{hmac}}}
-                }}
-            ],
+            "operations": [{drops}],
             "checksum": {CHECKSUM}
         }}"#
     )
 }
 
-fn request(operation: &str, payload: &str) -> String {
+fn entry(operation: &str, payload: &str) -> String {
+    format!(
+        r#"{{
+            "application_schema": true,
+            "operation": "{operation}",
+            "payload": {{{TARGET}, {payload}}}
+        }}"#
+    )
+}
+
+fn request(entry: &str) -> String {
     format!(
         r#"{{
             "op": "execute",
             "query_version": 5,
             "db": "app",
-            "batch": {{
-                "id": 1,
-                "queries": {{
-                    "migrate": {{
-                        "application_schema": true,
-                        "operation": "{operation}",
-                        "payload": {{{TARGET}, {payload}}}
-                    }}
-                }}
-            }}
+            "batch": {{"id": 1, "queries": {{"migrate": {entry}}}}}
         }}"#
     )
 }
 
 /// The first migration, to be run.
 pub(in crate::engine::server::jack::tests) fn apply_a_drop(hmac: &str) -> String {
-    let migration = migration(1, hmac);
-    request(
+    request(&drops_applied(hmac, 1))
+}
+
+/// The entry of a batch that runs the first migration, with so many drops.
+pub(in crate::engine::server::jack::tests) fn drops_applied(hmac: &str, drops: usize) -> String {
+    let migration = migration(1, hmac, drops);
+    entry(
         "apply_application_schema_migration",
         &format!(
             r#""expected_predecessor": {{
@@ -66,8 +74,9 @@ pub(in crate::engine::server::jack::tests) fn apply_a_drop(hmac: &str) -> String
 
 /// Three migrations, of which the first has run.
 pub(in crate::engine::server::jack::tests) fn plan_three_drops() -> String {
-    let migrations = [1, 2, 3].map(|ordinal| migration(ordinal, "")).join(", ");
-    request(
+    let migrations = [1, 2, 3].map(|ordinal| migration(ordinal, "", 1));
+    let migrations = migrations.join(", ");
+    request(&entry(
         "application_schema_plan",
         &format!(
             r#""expected_predecessor": {{
@@ -77,5 +86,5 @@ pub(in crate::engine::server::jack::tests) fn plan_three_drops() -> String {
             }},
             "migrations": [{migrations}]"#
         ),
-    )
+    ))
 }

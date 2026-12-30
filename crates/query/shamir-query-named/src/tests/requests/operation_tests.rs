@@ -21,7 +21,8 @@ fn walk<'b>(batch: &'b BatchRequest, outer: &[u64], found: &mut Vec<(Vec<u64>, &
     }
 }
 
-/// The path is the one a refusal of the form names, at every depth.
+/// The path is that of the text at every depth, but for a leading `@`, which is
+/// no part of an alias.
 #[test]
 fn an_operation_is_found_by_its_slots() {
     let request = parse(

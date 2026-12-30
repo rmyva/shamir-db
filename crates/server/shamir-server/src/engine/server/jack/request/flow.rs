@@ -269,8 +269,13 @@ impl RequestFlow {
         if let Some(unconfirmed) = Unconfirmed::of(&named, &draft, superuser) {
             // The refusals the server has before this one are its own.
             let handler = &self.services.handler;
-            let refused = handler.refused_before_names(admitted.session(), &draft);
-            return match refused.await.filter(|refusal| !lacks_a_tag(refusal)) {
+            let session = admitted.session();
+            let refused = handler.refused_before_names(session, &draft).await;
+            let refused = match refused.filter(|refusal| !lacks_a_tag(refusal)) {
+                None => handler.refused_migration(session, &draft).await,
+                refused => refused,
+            };
+            return match refused {
                 Some(refusal) => {
                     self.refused(admitted, &named, &encoded(&refusal)?, record)
                         .await

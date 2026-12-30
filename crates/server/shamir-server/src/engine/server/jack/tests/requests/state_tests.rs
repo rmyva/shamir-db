@@ -11,7 +11,9 @@ use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_query_types::wire::preflight::decode_db_response;
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse, WireFaultCode};
 
-use super::super::support::{assert_not_applied, rows, users_in, JackClient, JackServer};
+use super::super::support::{
+    assert_not_applied, hold_next, rows, users_in, JackClient, JackServer,
+};
 
 /// The seed of a second login key of alice.
 const SECOND_KEY: [u8; 32] = [0x2b; 32];
@@ -400,6 +402,45 @@ async fn a_step_over_the_reply_limit_rolls_its_transaction_back() {
         format!(r#"{{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": {handle}}}"#);
     let refused = alice.ask(&commit).await;
     assert_eq!(refused["code"], "tx_not_found", "{refused}");
+    assert_eq!(users_in(&server.shamir).await, 1);
+    server.stop().await;
+}
+
+/// Another request has ended the transaction while the step ran. That can have
+/// been a commit too, so the caller is told to look.
+#[tokio::test]
+async fn a_step_over_the_reply_limit_does_not_say_what_another_request_did() {
+    let server = terse_server().await;
+    let alice = server.caller("alice", false).await;
+    insert_texts(&alice, &[4096]).await;
+    let handle = begin(&alice).await;
+    let step = format!(
+        r#"{{
+            "op": "tx_execute",
+            "query_version": 5,
+            "db": "app",
+            "tx_handle": {handle},
+            "batch": {{
+                "id": 1,
+                "queries": {{
+                    "add": {{"insert_into": "users", "values": [{{"n": 1}}]}},
+                    "all": {{"from": "users"}}
+                }}
+            }}
+        }}"#
+    );
+    let rollback = format!(r#"{{"op": "tx_rollback", "db": "app", "tx_handle": {handle}}}"#);
+    let held = hold_next(&server.services.seams.after_handler);
+    let (refused, ()) = tokio::join!(alice.ask(&step), async {
+        held.reached().await;
+        let ended = alice.ask(&rollback).await;
+        assert_eq!(ended["kind"], "tx_rolled_back", "{ended}");
+        held.let_go();
+    });
+    assert_eq!(refused["code"], "result_too_large", "{refused}");
+    assert_eq!(refused["outcome"], "unknown", "{refused}");
+    let message = refused["message"].as_str().expect("a message");
+    assert!(message.contains("the transaction is over"), "{message}");
     assert_eq!(users_in(&server.shamir).await, 1);
     server.stop().await;
 }

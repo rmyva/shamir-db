@@ -434,7 +434,7 @@ Confirmed:
 }
 ```
 
-A refusal names at most 16 operations and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own.
+A refusal names at most 16 operations to confirm and 16 of a migration, and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own. Such a migration is refused also when it would not run, because its `when` does not hold or its loop has no turn.
 
 The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 

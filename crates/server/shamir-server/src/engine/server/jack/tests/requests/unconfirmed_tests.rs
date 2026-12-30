@@ -3,7 +3,7 @@
 
 use shamir_query_named::parse_with_draft;
 
-use super::super::support::{apply_a_drop, plan_three_drops};
+use super::super::support::{apply_a_drop, drops_applied, plan_three_drops};
 use crate::engine::server::jack::reply::MAX_REFUSAL_BYTES;
 use crate::engine::server::jack::request::{confirm, Unconfirmed};
 
@@ -102,25 +102,44 @@ fn only_the_next_migration_is_looked_at() {
         .contains("a migration cannot hold"));
 }
 
-/// Many operations with long names: as many are named as fit, and the others are
-/// counted.
+/// `count` operations are told: some by their places, the others by their number.
+fn assert_told(list: &str, count: usize) {
+    let named = list.matches("drop_table at ").count();
+    assert!((1..=16).contains(&named), "{list}");
+    match count - named {
+        0 => assert!(!list.contains(" more"), "{list}"),
+        more => assert!(list.ends_with(&format!(" and {more} more")), "{list}"),
+    }
+}
+
+/// Many operations with long names: as many are named as fit. Those of a
+/// migration are counted apart, because they need something else.
 #[test]
 fn a_refusal_of_many_operations_fits_and_counts_the_rest() {
-    const DROPS: usize = 40;
-    let request = |alias: &str| {
-        let drops: Vec<String> = (0..DROPS)
-            .map(|n| format!(r#""{alias}{n}": {{"drop_table": "users", "repo": "main"}}"#))
-            .collect();
-        batch(&format!("{{{}}}", drops.join(", ")))
+    let drops = |alias: &str, count: usize| {
+        let drop = |n| format!(r#""{alias}{n}": {{"drop_table": "users", "repo": "main"}}"#);
+        (0..count).map(drop).collect::<Vec<_>>().join(", ")
     };
     // The last is all escapes: a quote is one byte here and four in the message.
     for alias in ["table_to_drop_", &"ж".repeat(64), &r#"\""#.repeat(64)] {
         for limit in [MAX_REFUSAL_BYTES, 64 * 1024] {
-            let message = message(&request(alias), true, limit).expect("a refusal");
-            let named = message.matches("drop_table at ").count();
-            assert!((1..=16).contains(&named), "{message}");
-            let rest = format!("; {} more need the same", DROPS - named);
-            assert!(message.ends_with(&rest), "{message}");
+            let request = batch(&format!("{{{}}}", drops(alias, 40)));
+            assert_told(&message(&request, true, limit).expect("a refusal"), 40);
+
+            for (bare, migrated) in [(20, 1), (1, 20)] {
+                let drops = drops(alias, bare);
+                let migration = format!(r#""migrate": {}"#, drops_applied("", migrated));
+                for queries in [
+                    format!("{{{drops}, {migration}}}"),
+                    format!("{{{migration}, {drops}}}"),
+                ] {
+                    let message = message(&batch(&queries), true, limit).expect("a refusal");
+                    let kinds = message.split_once("; a migration cannot hold");
+                    let (to_confirm, to_move) = kinds.unwrap_or_else(|| panic!("{message}"));
+                    assert_told(to_confirm, bare);
+                    assert_told(to_move, migrated);
+                }
+            }
         }
     }
 }

@@ -78,6 +78,16 @@ pub fn parse_with_draft(bytes: &[u8]) -> Result<(NamedRequest, DbRequest), Named
     Ok((request, draft))
 }
 
+/// The requests that have a member `hmac` of their own; in a batch it is the
+/// operations that have it. For a caller that makes the tags and has to know them
+/// all.
+pub fn requests_with_hmac() -> Result<Vec<&'static str>, NamedError> {
+    let requests = tables()?.enumeration("DbRequest");
+    let variants = requests.into_iter().flat_map(|def| &def.variants);
+    let tagged = variants.filter(|variant| variant.fields.iter().any(|field| field.name == "hmac"));
+    Ok(tagged.map(|variant| variant.name).collect())
+}
+
 impl NamedRequest {
     /// The request root, such as `execute` or `ping`.
     pub fn op(&self) -> &str {
@@ -124,8 +134,10 @@ impl NamedRequest {
         self.reply.effects.changes()
     }
 
-    /// Whether an operation of the batch takes effect at once, in an open
-    /// transaction too, and is not undone by a rollback.
+    /// Whether an administrative operation of the batch takes effect at once, in an
+    /// open transaction too, and is not undone by a rollback. `interner_touch` does
+    /// the same and does not count: done twice it does no more than once, so the
+    /// request can be begun again.
     pub fn administers(&self) -> bool {
         self.reply.effects.administers()
     }

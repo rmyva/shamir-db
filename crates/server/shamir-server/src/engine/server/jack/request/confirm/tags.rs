@@ -104,7 +104,19 @@ fn unconfirmed_migration(migration: &mut SchemaMigrationAdminOp) -> Result<(), R
                 SchemaMigrationOp::DropValidator(op) => &mut op.hmac,
                 SchemaMigrationOp::CreateFunction(op) => &mut op.hmac,
                 SchemaMigrationOp::CreateValidator(op) => &mut op.hmac,
-                _ => continue,
+                SchemaMigrationOp::CreateTable(_)
+                | SchemaMigrationOp::RenameTable(_)
+                | SchemaMigrationOp::CreateIndex(_)
+                | SchemaMigrationOp::RenameIndex(_)
+                | SchemaMigrationOp::SetTableSchema(_)
+                | SchemaMigrationOp::AddSchemaRule(_)
+                | SchemaMigrationOp::RemoveSchemaRule(_)
+                | SchemaMigrationOp::RenameFunction(_)
+                | SchemaMigrationOp::CheckFunction(_)
+                | SchemaMigrationOp::AlterFunction(_)
+                | SchemaMigrationOp::RenameValidator(_)
+                | SchemaMigrationOp::BindValidator(_)
+                | SchemaMigrationOp::UnbindValidator(_) => continue,
             };
             take_word(hmac)?;
         }

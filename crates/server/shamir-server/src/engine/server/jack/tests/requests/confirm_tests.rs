@@ -3,8 +3,9 @@
 
 use serde_json::Value;
 use shamir_collections::TMap;
+use shamir_db::access::{principal64, Actor};
 use shamir_query_builder::ddl;
-use shamir_query_named::parse_with_draft;
+use shamir_query_named::{parse_with_draft, requests_with_hmac};
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationAdminOp, SchemaMigrationOp,
 };
@@ -15,9 +16,10 @@ use shamir_query_types::hmac::{
 };
 use shamir_query_types::read::BindingSlot;
 use shamir_query_types::wire::DbRequest;
+use shamir_types::access::{ResourceMeta, ResourcePath};
 
-use super::super::support::{apply_a_drop, assert_not_applied, JackServer};
-use crate::engine::server::jack::request::confirm;
+use super::super::support::{apply_a_drop, assert_not_applied, seed_of, JackServer};
+use crate::engine::server::jack::request::{confirm, Unconfirmed};
 
 const KEY: [u8; 32] = [0x5a; 32];
 
@@ -149,6 +151,58 @@ async fn a_migration_that_drops_something_is_told_to_send_it_by_itself() {
         );
     }
     server.stop().await;
+}
+
+/// Sending the drop by itself is no help without the right to migrate.
+#[tokio::test]
+async fn a_migration_is_refused_for_the_missing_right_first() {
+    let server = JackServer::start().await;
+    let alice_id = server.user("alice", false);
+    server.enroll("alice", seed_of("alice"));
+    let alice = server.client(seed_of("alice")).await;
+    let refused = alice.ask(&apply_a_drop("")).await;
+    assert_eq!(refused["code"], "access_denied", "{refused}");
+    assert_eq!(refused["outcome"], "not_applied", "{refused}");
+
+    // The owner of the database may migrate it, so the drop is what is wrong.
+    let owned = ResourceMeta {
+        owner: Actor::User(principal64(alice_id)),
+        ..ResourceMeta::open()
+    };
+    server
+        .set_mode(&ResourcePath::database("app"), &owned)
+        .await;
+    let refused = alice.ask(&apply_a_drop("")).await;
+    assert_not_applied(&refused, "hmac_required");
+    server.stop().await;
+}
+
+/// A request of the wire that takes a tag has to be known where the tag is made
+/// and where it is missed.
+#[test]
+fn every_request_with_a_tag_is_known_to_both_lists() {
+    let requests = [
+        ("create_scram_user", r#""name": "bob", "password": "pw""#),
+        ("set_superuser", r#""user": "bob", "on": true"#),
+        ("set_replicator", r#""user": "bob", "on": true"#),
+        ("kick_sessions", r#""user": "bob", "session": null"#),
+    ];
+    let known = requests.map(|(op, _)| op);
+    assert_eq!(requests_with_hmac().expect("the wire"), known);
+    for (op, members) in requests {
+        let read = |hmac: &str| {
+            let text = format!(r#"{{"op": "{op}", {members}{hmac}}}"#);
+            parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}: {text}"))
+        };
+        let (named, draft) = read("");
+        assert!(Unconfirmed::of(&named, &draft, true).is_some(), "{op}");
+
+        let (named, mut draft) = read(r#", "hmac": "confirm""#);
+        confirm(&mut draft, &KEY).unwrap_or_else(|e| panic!("{op}: {e:?}"));
+        assert!(Unconfirmed::of(&named, &draft, true).is_none(), "{op}");
+        // It is a tag now and the word no longer.
+        assert!(confirm(&mut draft, &KEY).is_err(), "{op}");
+    }
 }
 
 fn batch_of(ops: Vec<BatchOp>) -> DbRequest {
