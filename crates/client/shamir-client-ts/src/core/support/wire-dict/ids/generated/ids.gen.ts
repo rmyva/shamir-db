@@ -151,6 +151,7 @@ export const DB_REQUEST_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'db', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 2, wire: 'query', type: 'ReadQuery', option: false, serde: [] }),
     Object.freeze({ index: 3, wire: 'page_size', type: 'u32', option: false, serde: [] }),
+    Object.freeze({ index: 4, wire: 'scopes', type: 'ScopeTable', option: false, vec: true, serde: [['with', 'scope_table_wire']] }),
   ]),
   'fetch_next': Object.freeze([
     Object.freeze({ index: 0, wire: 'cursor_id', type: 'CursorId', option: false, serde: [] }),
@@ -170,6 +171,7 @@ export const DB_REQUEST_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'repo', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 2, wire: 'table', type: 'string', option: false, serde: [] }),
     Object.freeze({ index: 3, wire: 'key', type: 'RecordId', option: false, serde: [['with', 'record_id_wire']] }),
+    Object.freeze({ index: 4, wire: 'scopes', type: 'ScopeTable', option: false, vec: true, serde: [['with', 'scope_table_wire']] }),
   ]),
   'list_auth_keys': Object.freeze([
     Object.freeze({ index: 0, wire: 'for_user', type: 'string', option: true, serde: [] }),
@@ -212,11 +214,10 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 1, wire: 'visibility', type: 'VisibilityState', option: false, serde: [] }),
   ]),
   'as_of_visibility_timeout': Object.freeze([
-    Object.freeze({ index: 0, wire: 'code', type: 'string', option: false, serde: [] }),
-    Object.freeze({ index: 1, wire: 'message', type: 'string', option: false, serde: [] }),
-    Object.freeze({ index: 2, wire: 'requested', type: 'u64', option: false, serde: [] }),
-    Object.freeze({ index: 3, wire: 'visible_through', type: 'u64', option: false, serde: [] }),
-    Object.freeze({ index: 4, wire: 'blocking_version', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 0, wire: 'fault', type: 'WireFault', option: false, serde: [] }),
+    Object.freeze({ index: 1, wire: 'requested', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 2, wire: 'visible_through', type: 'u64', option: false, serde: [] }),
+    Object.freeze({ index: 3, wire: 'blocking_version', type: 'u64', option: false, serde: [] }),
   ]),
   'batch': Object.freeze([
     Object.freeze({ index: 0, wire: 'response', type: 'BatchResponse', option: false, serde: [] }),
@@ -240,8 +241,7 @@ export const DB_RESPONSE_PAYLOAD_FIELDS = Object.freeze({
     Object.freeze({ index: 0, wire: 'page', type: 'ShapeStatsPage', option: false, serde: [] }),
   ]),
   'error': Object.freeze([
-    Object.freeze({ index: 0, wire: 'code', type: 'string', option: false, serde: [] }),
-    Object.freeze({ index: 1, wire: 'message', type: 'string', option: false, serde: [] }),
+    Object.freeze({ index: 0, wire: '0', type: 'WireFault', option: false, serde: [] }),
   ]),
   'tx_opened': Object.freeze([
     Object.freeze({ index: 0, wire: 'tx_handle', type: 'u64', option: false, serde: [] }),

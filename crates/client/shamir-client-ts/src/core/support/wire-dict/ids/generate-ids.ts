@@ -3,7 +3,8 @@
  *
  * `generateIdTables(snapshot, manifestText)` validates the parsed wire
  * dictionary snapshot
- * (`docs/guide-docs/client-server-protocol-spec/wire-dictionary.json`) and
+ * (`docs/guide-docs/client-server-protocol-spec/wire-dictionary.json`, read
+ * through `clientSnapshot` of `./pinned-member-facts.ts`) and
  * returns the exact text of the generated module `ids.gen.ts`: a header
  * comment, then per root (`DbRequest`, `DbResponse`) the frozen id table
  * mapping each variant's wire name (snake_case) to `{ id, unit, rust }` in
@@ -38,6 +39,13 @@
  * `ReplRequest`, pinned by the
  * `converted/admin_side/repl_request_tests.rs` accept frames).
  *
+ * A NEWTYPE variant over an adapter-owned type (`DbResponse::Error` over
+ * `WireFault`) carries that value itself as the payload; its single row names
+ * the type under the wire name `0`, like the newtype rows of
+ * `SLICE_EXT_ENUMS`. The scope fence (`with: scope_table_wire`) is a pinned
+ * byte rule of the opaque member type `ScopeTable`. The bytes of all four
+ * such roots are owned by `root/request.ts` and `root/response.ts`.
+ *
  * The function is pure: it throws a clear error on a missing root, a
  * non-enum root, a duplicate variant name, an unsupported serde fact on a
  * terminal field, or a manifest/snapshot mismatch (a root or a live variant
@@ -62,6 +70,7 @@ import {
 // (`generate-nested.ts` imports it but does not re-export), so the boundary
 // is preserved by importing the seed directly.
 import { BASE58_WITH_FACTS } from './nested-seeds.js';
+import { OPAQUE_HANDWRITTEN_MEMBER_TYPES } from './pinned-member-facts.js';
 
 export { ROOT_ENUM_PAYLOAD_SEEDS };
 
@@ -355,7 +364,7 @@ function memberSupported(field: SnapshotField, sliceTypes: ReadonlySet<string>):
   const vecMatch = /^Vec<(.+)>$/.exec(type);
   if (vecMatch !== null) {
     const base = shortName(vecMatch[1]!);
-    return sliceTypes.has(base) || isAdapterOwnedBase(base);
+    return sliceTypes.has(base) || isAdapterOwnedBase(base) || OPAQUE_HANDWRITTEN_MEMBER_TYPES.has(base);
   }
   return sliceTypes.has(shortName(type)) || isAdapterOwnedBase(shortName(type));
 }
@@ -371,15 +380,17 @@ function shortName(type: string): string {
  * variant is not selected. A variant is selected when it is a non-empty
  * STRUCT whose every member is terminal or a nested slice type, or a NEWTYPE
  * whose single inner type is a slice STRUCT (the payload is that struct's
- * member table, keyed by the inner struct's declaration indices). A
+ * member table, keyed by the inner struct's declaration indices) or a seeded
+ * adapter-owned type (the payload is that value; one row names its type). A
  * non-unit STRUCT variant with any member outside the slice is simply not
  * selected: it is excluded before strict validation, so `memberTag` is
  * never invoked on its fields. For selected variants, fails closed on a serde fact whose byte rule is not
  * pinned: `skip_serializing_if` only for the four pinned predicates,
  * `deserialize_with` only for the bytes-neutral `deserialize_tx_isolation`
  * (pinned by `ops/batch/req/options/deserialization.rs` and
- * `wire/db_message.rs`), `with` only for `serde_bytes` on `Vec<u8>` and
- * (round C4c-2 continuation) `record_id_wire` on `RecordId`.
+ * `wire/db_message.rs`), `with` only for `serde_bytes` on `Vec<u8>`,
+ * (round C4c-2 continuation) `record_id_wire` on `RecordId` and
+ * `scope_table_wire` on `Vec<ScopeTable>`.
  */
 function payloadEnumType(
   root: (typeof ROOT_NAMES)[number],
@@ -467,7 +478,8 @@ function payloadFieldRows(
     }
     return undefined;
   };
-  const selectedStruct = innerStructOfNewtype() ?? (variant.shape === 'newtype' ? undefined : variant);
+  const wrapsAdapterOwned = variant.shape === 'newtype' && variant.fields.length === 1 && isAdapterOwnedBase(shortName(variant.fields[0]!.type));
+  const selectedStruct = innerStructOfNewtype() ?? (variant.shape === 'newtype' && !wrapsAdapterOwned ? undefined : variant);
   if (selectedStruct === undefined) {
     return undefined;
   }

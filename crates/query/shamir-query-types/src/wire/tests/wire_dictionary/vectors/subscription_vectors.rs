@@ -66,8 +66,17 @@ fn classify<E>(error: &StrictIdsError<E>) -> Option<Expected> {
     .find(|&expected| matches(error, expected))
 }
 
+/// What a codec made of one value.
+pub(in crate::wire::tests::wire_dictionary) struct Roundtrip {
+    /// The value encoded again.
+    pub(in crate::wire::tests::wire_dictionary) bytes: Vec<u8>,
+    /// The `Debug` text of the decoded value, which has the member names.
+    pub(in crate::wire::tests::wire_dictionary) debug: String,
+}
+
 /// Same fn-pointer shapes as the core tables (`vector_tests.rs`).
-pub(in crate::wire::tests::wire_dictionary) type RoundtripFn = fn(&[u8]) -> Result<Vec<u8>, String>;
+pub(in crate::wire::tests::wire_dictionary) type RoundtripFn =
+    fn(&[u8]) -> Result<Roundtrip, String>;
 pub(in crate::wire::tests::wire_dictionary) type ObserveFn = fn(&[u8]) -> Option<Expected>;
 
 /// QueryResult CALL roundtrip: the generic [`roundtrip`] cannot pass through
@@ -76,13 +85,13 @@ pub(in crate::wire::tests::wire_dictionary) type ObserveFn = fn(&[u8]) -> Option
 /// request-directed CALL role before the exact-bytes re-encode.
 pub(in crate::wire::tests::wire_dictionary) fn call_result_roundtrip(
     bytes: &[u8],
-) -> Result<Vec<u8>, String> {
+) -> Result<Roundtrip, String> {
     let mut result: crate::read::QueryResult =
         wire_decode(bytes).map_err(|e| format!("decode failed: {e:?}"))?;
     result
         .resolve_value(crate::read::query_result::QueryResultValueKind::Call)
         .map_err(|e| format!("resolve failed: {e}"))?;
-    wire_encode(&result).map_err(|e| format!("re-encode failed: {e}"))
+    written(&result)
 }
 
 /// QueryResult CALL refusal observer: some result-value refusals (e.g. the
@@ -102,12 +111,20 @@ pub(in crate::wire::tests::wire_dictionary) fn observe_call_result_reject(
 }
 
 /// Decode-then-re-encode one frame and require the exact original bytes.
-pub(in crate::wire::tests::wire_dictionary) fn roundtrip<T>(bytes: &[u8]) -> Result<Vec<u8>, String>
+pub(in crate::wire::tests::wire_dictionary) fn roundtrip<T>(
+    bytes: &[u8],
+) -> Result<Roundtrip, String>
 where
-    T: DeserializeOwned + serde::Serialize,
+    T: DeserializeOwned + serde::Serialize + std::fmt::Debug,
 {
     let value: T = wire_decode(bytes).map_err(|e| format!("decode failed: {e:?}"))?;
-    wire_encode(&value).map_err(|e| format!("re-encode failed: {e}"))
+    written(&value)
+}
+
+fn written<T: serde::Serialize + std::fmt::Debug>(value: &T) -> Result<Roundtrip, String> {
+    let bytes = wire_encode(value).map_err(|e| format!("re-encode failed: {e}"))?;
+    let debug = format!("{value:?}");
+    Ok(Roundtrip { bytes, debug })
 }
 
 /// Observe the typed-error class of a failed decode, or `None` on success.

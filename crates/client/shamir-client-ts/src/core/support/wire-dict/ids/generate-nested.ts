@@ -8,7 +8,8 @@
  * exact `Option<Vec<u64>>` versions form of `QueryResult`).
  *
  * `generateNestedTables(snapshot)` recomputes the SELECTION RULE over the
- * parsed snapshot and returns the exact text of `nested.gen.ts`:
+ * parsed snapshot (read through `clientSnapshot` of
+ * `./pinned-member-facts.ts`) and returns the exact text of `nested.gen.ts`:
  * - `SLICE_ENUMS`: every plain unit enum of the slice whose variant ids are
  *   NOT explicit (bare declaration index on the wire, `indexed_keys.rs`
  *   `serialize_unit_variant`); an all-unit enum whose snapshot variants carry

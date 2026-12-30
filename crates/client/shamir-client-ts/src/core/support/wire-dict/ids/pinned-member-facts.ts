@@ -252,12 +252,14 @@ export const PLAIN_HAND_WRITTEN_STRUCT_SEEDS: ReadonlySet<string> = new Set([
   'UpdateOp', 'SetOp', 'DeleteOp',
 ]);
 
-/** Round numeric-fktsgen (task #2331): the closed `with` fact allowlist for
- * wire-neutral validation hooks on their exact raw member type
- * (`Pagination::After.key` carries `Vec<DVal>` with `pagination_key`,
- * limit.rs 171-210). */
+/** Round numeric-fktsgen (task #2331): the closed `with` fact allowlist on the
+ * exact raw member type: the wire-neutral validation hook `pagination_key`
+ * (`Pagination::After.key`, limit.rs 171-210) and the scope fence
+ * `scope_table_wire` (`DbRequest::CreateCursor`/`GetRecord` member 4,
+ * db_message.rs), whose bytes `root/request.ts` owns. */
 export const PINNED_WITH_FACTS: Readonly<Record<string, string>> = {
   pagination_key: 'Vec<DVal>',
+  scope_table_wire: 'Vec<ScopeTable>',
 };
 
 /** Round numeric-fktsgen (task #2331): the closed hand-written custom numeric codec seeds joining `SLICE_ADAPTERS` (bespoke byte rules, never table grammar). */
@@ -265,8 +267,8 @@ export const CUSTOM_ADAPTER_ORACLE_SEEDS: ReadonlySet<string> = new Set(['DVal',
 export const CUSTOM_ADAPTER_MODULE_NAMES: Readonly<Record<string, string>> = { DVal: 'dval', WireFault: 'wire-fault' };
 /** Round numeric-fktsgen (task #2331): refreshed-snapshot `impl` overrides of the C4l/C4m adapter seeds (Rust promoted them to hand_written numeric codecs). */
 export const ADAPTER_IMPL_OVERRIDES: Readonly<Record<string, string>> = { BatchResponse: 'hand_written', BatchRequest: 'hand_written', SubBatchOp: 'hand_written' };
-/** Round numeric-fktsgen (task #2331): closed opaque hand-written member types whose field wire is owned by the root codec override (`QueryResult.value` raw QueryResultValue, root/nested.ts), not a generated table or adapter. */
-export const OPAQUE_HANDWRITTEN_MEMBER_TYPES: ReadonlySet<string> = new Set(['QueryResultValue']);
+/** Round numeric-fktsgen (task #2331): closed opaque hand-written member types whose field wire is owned by the root codec override (`QueryResult.value` raw QueryResultValue, root/nested.ts; the scope fence `ScopeTable`, root/request.ts), not a generated table or adapter. */
+export const OPAQUE_HANDWRITTEN_MEMBER_TYPES: ReadonlySet<string> = new Set(['QueryResultValue', 'ScopeTable']);
 
 /** The EXTENDED closed adapter-owned set for member resolution: the C4k
  * adapter list (which itself extends the C4c-2 base list with
@@ -311,6 +313,106 @@ export interface Snapshot {
 }
 /** The `types` record of the parsed snapshot, keyed by Rust type name. */
 export type SnapshotTypes = Readonly<Record<string, SnapshotType>>;
+
+/** One row of the client's view of the dictionary (see `clientSnapshot`). */
+interface ClientMember {
+  /** The member type in the dictionary; any other text fails closed. */
+  readonly wire: string;
+  /** The member type of the client's table row. */
+  readonly row: string;
+  /** The serde facts of the row, where the dictionary's do not fit it. */
+  readonly serde?: readonly SnapshotSerdeFact[];
+}
+
+const OPTIONAL_ALIAS: ClientMember = {
+  wire: 'OutputSlot',
+  row: 'Option<String>',
+  serde: [{ name: 'default' }, { name: 'skip_serializing_if', value: 'Option::is_none' }],
+};
+const FIELD_TARGET: ClientMember = { wire: 'FieldTarget', row: 'FieldPath' };
+const RETURNING_FIELDS: ClientMember = { wire: 'Option<Vec<FieldTarget>>', row: 'Option<Vec<String>>' };
+const BOXED_FAULT: ClientMember = { wire: 'Box<crate::wire::WireFault>', row: 'WireFault' };
+
+/**
+ * Members whose bytes a hand-written codec of this client owns (the member
+ * overrides of `root/nested.ts` and `root/payload.ts`). The dictionary states
+ * their wire type; the generated row keeps the form that codec starts from.
+ * Keys are `Type.member` or `Enum::variant.member`. The two boxed faults stand
+ * here because a `Box` leaves no byte.
+ */
+export const CLIENT_MEMBERS: Readonly<Record<string, ClientMember>> = {
+  'SelectItem::field.path': FIELD_TARGET,
+  'SelectItem::field.alias': OPTIONAL_ALIAS,
+  'SelectItem::aggregate.alias': OPTIONAL_ALIAS,
+  'SelectItem::count_all.alias': OPTIONAL_ALIAS,
+  'SelectItem::aggregate_fn.alias': OPTIONAL_ALIAS,
+  'SelectItem::function.alias': OPTIONAL_ALIAS,
+  'SelectItem::expr.alias': OPTIONAL_ALIAS,
+  'SelectExpr::field.path': FIELD_TARGET,
+  'AggregateField::Field.0': { wire: 'IdPath', row: 'FieldPath' },
+  'GroupBy.fields': { wire: 'Vec<IdPath>', row: 'Vec<FieldPath>' },
+  'OrderByItem.field': FIELD_TARGET,
+  'OrderByItem.direction': { wire: 'OrderDirection', row: 'OrderDirection', serde: [{ name: 'default' }] },
+  'UpdateSelect.fields': RETURNING_FIELDS,
+  'DeleteSelect.fields': RETURNING_FIELDS,
+  'InsertSelect.fields': RETURNING_FIELDS,
+  'ForeignKeyDto.ref_field': { wire: 'IdPath', row: 'String' },
+  'CompareDto.other': { wire: 'IdPath', row: 'Vec<String>' },
+  'CreateIndexOp.functional_args': { wire: 'Option<Vec<DVal>>', row: 'Option<Vec<QueryValue>>' },
+  'DbResponse::as_of_visibility_timeout.fault': BOXED_FAULT,
+  'DbResponse::error.0': BOXED_FAULT,
+};
+
+/** What the dictionary holds and no generated table carries: the member
+ * `root/nested.ts` adds to `GroupBy` itself, and the unit enums only typed
+ * reply receipts carry (`adapters/impl/c4k/` reads those). */
+export const CLIENT_UNTABLED: ReadonlySet<string> = new Set([
+  'GroupBy.output_slots',
+  'BufferConfigOpKind', 'FunctionTierKind', 'FunctionTierMode', 'FunctionUpgradeState',
+  'RepoReplicationServe', 'RepoRetentionOverflow', 'RepoWalCommit',
+]);
+
+/**
+ * The wire dictionary as the generators of this client read it: the dictionary
+ * with `CLIENT_MEMBERS` retyped and `CLIENT_UNTABLED` left out. Both lists fail
+ * closed: a name the dictionary no longer has, or a member of another type,
+ * throws instead of hiding a change of the wire.
+ */
+export function clientSnapshot<T extends { readonly types: unknown }>(snapshot: T): T {
+  const source: { readonly types: unknown } = snapshot;
+  const pending = new Set([...Object.keys(CLIENT_MEMBERS), ...CLIENT_UNTABLED]);
+  const rows = (owner: string, fields: readonly SnapshotField[]): readonly SnapshotField[] =>
+    fields.flatMap((field) => {
+      const key = `${owner}.${field.wire}`;
+      if (CLIENT_UNTABLED.has(key)) {
+        pending.delete(key);
+        return [];
+      }
+      if (!Object.hasOwn(CLIENT_MEMBERS, key)) return [field];
+      const member = CLIENT_MEMBERS[key]!;
+      if (field.type !== member.wire) fail(`${key} is ${field.type} in the dictionary, the client's row expects ${member.wire}`);
+      pending.delete(key);
+      return [{ ...field, type: member.row, serde: member.serde ?? field.serde ?? [] }];
+    });
+  const types: Record<string, SnapshotType> = {};
+  for (const [name, entry] of Object.entries(source.types as SnapshotTypes)) {
+    if (CLIENT_UNTABLED.has(name)) {
+      pending.delete(name);
+      continue;
+    }
+    types[name] = {
+      ...entry,
+      ...(entry.fields === undefined ? {} : { fields: rows(name, entry.fields) }),
+      ...(entry.variants === undefined ? {} : {
+        variants: entry.variants.map((variant) =>
+          variant.fields === undefined ? variant : { ...variant, fields: rows(`${name}::${variant.wire}`, variant.fields) }),
+      }),
+    };
+  }
+  if (pending.size > 0) fail(`the dictionary has no ${[...pending].join(', ')}`);
+  return { ...snapshot, types };
+}
+
 /** The closed list of terminal tags, mirrored from `generate-ids.ts`. */
 const TERMINAL_TAGS = new Set([
   'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'f64', 'bool', 'string', 'bytes', 'string-array',

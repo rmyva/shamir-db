@@ -5,11 +5,12 @@ AuthKeyView.field.public_key	with
 BatchOp	manual_deserialize
 BatchOp	manual_serialize
 BatchRequest.field.durability	deserialize_with
+BatchRequest.field.id	deserialize_with
 BatchRequest.field.index_visibility	deserialize_with
-BatchRequest.field.interner_epochs	deserialize_with
 BatchRequest.field.isolation	deserialize_with
 BatchRequest.field.queries	deserialize_with
 BatchRequest.field.return_only	deserialize_with
+BatchRequest.field.scopes	deserialize_with
 BufferConfigPatch.field.ttl_ms	deserialize_with
 ChangePasswordSecrets.field.client_proof_old	with
 ChangePasswordSecrets.field.new_salt	with
@@ -42,6 +43,8 @@ DropIndexOp.field.request_id	with
 DurabilityOverride.field.changelog_retention_max_age_secs	with
 DurabilityOverride.field.changelog_retention_max_bytes	with
 DurabilityOverride.field.wal_retention_max_bytes	with
+FieldRuleWire.field.one_of	deserialize_with
+FieldRuleWire.field.one_of	serialize_with
 Filter	manual_deserialize
 Filter	manual_serialize
 Filter.variant.Between.field.field	deserialize_with

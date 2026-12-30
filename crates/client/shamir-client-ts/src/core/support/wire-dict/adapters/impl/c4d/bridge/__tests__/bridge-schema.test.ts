@@ -95,6 +95,9 @@ describe('numeric dial bridge coverage', () => {
   });
 
   it('every_request_root_has_a_payload_rule', () => {
+    // The scope fence is forwarded as given (`lowerDbRequest`); its bytes are
+    // written by `root/request.ts`.
+    const FORWARDED: ReadonlySet<string> = new Set(['ScopeTable']);
     const fields = DB_REQUEST_PAYLOAD_FIELDS as unknown as Readonly<Record<string, readonly { readonly type: string }[]>>;
     const enums = DB_REQUEST_PAYLOAD_ENUMS as unknown as Readonly<Record<string, string>>;
     const roots = DB_REQUEST_IDS as unknown as Readonly<Record<string, { readonly unit: boolean }>>;
@@ -113,6 +116,7 @@ describe('numeric dial bridge coverage', () => {
         continue;
       }
       for (const field of table) {
+        if (FORWARDED.has(field.type)) continue;
         const kind = classifyType(field.type, BRIDGE_HANDLERS);
         if (!RESOLVABLE.has(kind)) unresolved.push(`${op}.${field.type}: ${kind}`);
       }

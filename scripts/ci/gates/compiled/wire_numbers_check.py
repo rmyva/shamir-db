@@ -11,6 +11,17 @@ now names something else, fails; so does a scope that is gone without a
 register row, a register row that does not match the base, and a freed or
 reused registered number.
 
+The only exceptions are the numberings in ``HISTORICAL_CORRECTIONS``: the
+dictionary described another numbering than its codec there (#2832), and
+exactly the recorded former numbering may turn into exactly the recorded one
+of the codec.
+
+A ``wire_shape`` says where the ordinary rule does not describe the bytes: an
+extension type, a tag, the first number of a flattened struct.  It is compared
+with the base as well: what a type, a member or a variant had there stays, and
+one that had none does not get one.  ``only_in`` is left out, it says where a
+variant is accepted and not how it is written.
+
 While the protocol major (``CURRENT_QUERY_LANG_VERSION`` in db_message.rs) is
 unchanged, every type reachable from ``TypedReplyDto`` that already existed at
 the base may only gain OPTIONAL numbered members (serde ``default``) — in its
@@ -59,6 +70,137 @@ STRUCT_FIELD_RE = re.compile(r"pub\s+\w+\s*:\s*([^\n,]+)")
 TUPLE_VARIANT_RE = re.compile(r"^\s*[A-Z][A-Za-z0-9_]*\(([^)]*)\)", re.M)
 
 
+# Numberings that never matched their codec (#2832): scope -> (the names the
+# dictionary had under its numbers, the names the codec has, its retired
+# numbers).  A correction holds only while the base has exactly the former
+# numbering and the head exactly the latter; it is inert once the corrected
+# dictionary is the base.  Nothing may be added here to renumber a codec.
+HISTORICAL_CORRECTIONS = {
+    "DbResponse::AsOfVisibilityTimeout": (
+        ["code", "message", "requested", "visible_through", "blocking_version"],
+        {0: "fault", 1: "requested", 2: "visible_through", 3: "blocking_version"},
+        [],
+    ),
+    "DbResponse::Error": (["code", "message"], {0: "0"}, []),
+    # Every value of these is written as plain MessagePack, without a number.
+    "DVal": (
+        [
+            "Null", "Bool", "Int", "Uint", "Float", "Binary", "String",
+            "Array", "Map", "Executable", "ReflectiveKey",
+        ],
+        {},
+        [],
+    ),
+    "QueryValue": (
+        [
+            "Null", "Bool", "Int", "F64", "Dec", "Big", "Str", "Bin",
+            "List", "Set", "Map",
+        ],
+        {},
+        [],
+    ),
+    "QueryResultValue": (
+        ["Unresolved", "UnresolvedRaw", "Call", "SubBatch", "Loop", "Grant"],
+        {},
+        [],
+    ),
+    "FieldRuleDto": (
+        ["path", "type", "constraints", "keyset_safe"],
+        {0: "path", 1: "type", 2: "keyset_safe", 3: "constraints"},
+        [],
+    ),
+    "FieldTarget": (
+        ["Source", "Output", "RecordIdentity"],
+        {0: "Output", 1: "RecordIdentity"},
+        [],
+    ),
+    "FilterValue::Param": (["name"], {0: "slot"}, []),
+    # A request member the dictionary lacked, not a new one.
+    "GroupBy": (
+        ["fields", "having"],
+        {0: "fields", 1: "having", 2: "output_slots"},
+        [],
+    ),
+    "NavStep": (
+        [
+            "Field", "Index", "IndexFromEnd", "All", "Count",
+            "ProjectedColumn", "Identity", "NestedResult",
+        ],
+        {
+            0: "Field", 1: "Index", 2: "All", 3: "Count",
+            4: "ProjectedColumn", 5: "Identity", 6: "NestedResult",
+        },
+        [],
+    ),
+    "QueryRecord": (
+        ["Direct", "Inserted", "IdBytes"],
+        {22: "Full", 23: "Projection", 24: "Result"},
+        [],
+    ),
+    # Its codes count from 1.
+    "SchemaMigrationOperationKind": (
+        [
+            "CreateTable", "DropTable", "RenameTable", "CreateIndex",
+            "DropIndex", "RenameIndex", "SetTableSchema", "AddSchemaRule",
+            "RemoveSchemaRule", "CreateFunction", "DropFunction",
+            "RenameFunction", "CheckFunction", "AlterFunction",
+            "CreateValidator", "DropValidator", "RenameValidator",
+            "BindValidator", "UnbindValidator",
+        ],
+        {
+            1: "CreateTable", 2: "DropTable", 3: "RenameTable",
+            4: "CreateIndex", 5: "DropIndex", 6: "RenameIndex",
+            7: "SetTableSchema", 8: "AddSchemaRule", 9: "RemoveSchemaRule",
+            10: "CreateFunction", 11: "DropFunction", 12: "RenameFunction",
+            13: "CheckFunction", 14: "AlterFunction", 15: "CreateValidator",
+            16: "DropValidator", 17: "RenameValidator", 18: "BindValidator",
+            19: "UnbindValidator",
+        },
+        [],
+    ),
+    "TypedReplyDto": (
+        [
+            "ExportStartReceipt", "ExportStatusReceipt", "ExportCancelReceipt",
+            "ChangesSinceResponse", "SchemaMigrationApplyResult",
+            "SchemaMigrationPlanResult", "SchemaMigrationStatusResult",
+            "SeedRepositoryStatusLive",
+        ],
+        {
+            0: "ExportStartReceipt", 1: "ExportStatusReceipt",
+            2: "ExportCancelReceipt", 4: "ChangesSinceResponse",
+            5: "SchemaMigrationApplyResult", 6: "SchemaMigrationPlanResult",
+            7: "SchemaMigrationStatusResult", 8: "SeedRepositoryStatusLive",
+            11: "ListSubscriptions", 12: "ListPublications", 13: "ListIndexes",
+            15: "RepoReceipt", 16: "AccessTree",
+            17: "FunctionValidatorReceipt", 18: "SchemaReceipt",
+            20: "BufferConfig", 21: "DictionaryReceipt", 25: "DescribeTable",
+            26: "ListDirectory", 27: "BackupReceipt",
+        },
+        [3, 14, 19],
+    ),
+}
+
+
+def corrected_scopes(base, head):
+    """The scopes whose recorded historical correction is exactly what
+    happened between ``base`` and ``head``."""
+    numbering = [
+        {
+            scope: ({n: names for n, names in numbers(entries).items()}, reserved)
+            for scope, entries, reserved in scopes(dictionary)
+        }
+        for dictionary in (base, head)
+    ]
+    out = set()
+    for scope, (was, now, retired) in HISTORICAL_CORRECTIONS.items():
+        former = ({number: [name] for number, name in enumerate(was)}, [])
+        latter = ({number: [name] for number, name in now.items()}, retired)
+        found = numbering[0].get(scope), numbering[1].get(scope, ({}, []))
+        if found == (former, latter):
+            out.add(scope)
+    return out
+
+
 def scopes(dictionary):
     """(scope name, entries, reserved) of every numbered list.
 
@@ -93,6 +235,63 @@ def numbers(entries):
             item["name"]
         )
     return out
+
+
+def shapes(dictionary):
+    """(place, the ``wire_shape`` there or {}) of every type and member."""
+    for name, entry in dictionary["types"].items():
+        yield name, entry.get("wire_shape", {})
+        owners = [(name, entry)]
+        owners.extend(
+            ("%s::%s" % (name, variant["name"]), variant)
+            for variant in entry.get("variants", [])
+        )
+        for owner, holder in owners:
+            for member in holder.get("fields", []):
+                yield "%s.%s" % (owner, member["name"]), member.get("wire_shape", {})
+
+
+def forms(texts):
+    """The wire types of a variant or of a type: one, or a list."""
+    return [texts] if isinstance(texts, str) else list(texts)
+
+
+def shape_findings(base, head):
+    """What is written in another way than at ``base``."""
+    before = dict(shapes(base))
+    if not any(before.values()):
+        return []  # a dictionary from before the vocabulary
+    findings = []
+    for place, now in shapes(head):
+        was = before.get(place)
+        if was is None:
+            continue
+        for key in ("as", "flatten", "tagged"):
+            if was.get(key) != now.get(key):
+                findings.append(
+                    "%s: `%s` was %s and now is %s"
+                    % (place, key, was.get(key), now.get(key))
+                )
+        # A further form may follow the ones that are there.
+        old, new = forms(was.get("one_of", [])), forms(now.get("one_of", []))
+        if new[: len(old)] != old or (new and not old):
+            findings.append("%s: `one_of` was %s and now is %s" % (place, old, new))
+        for key in ("bare", "shared", "split"):
+            old, new = was.get(key, {}), now.get(key, {})
+            for variant, how in old.items():
+                if variant not in new:
+                    findings.append("%s: `%s` lost %s" % (place, key, variant))
+                    continue
+                kept, written = forms(how), forms(new[variant])
+                same = written[: len(kept)] == kept
+                if key == "shared":
+                    same = written == kept
+                if not same:
+                    findings.append(
+                        "%s: `%s` had %s as %s and now has it as %s"
+                        % (place, key, variant, kept, written)
+                    )
+    return findings
 
 
 def self_findings(dictionary):
@@ -328,8 +527,14 @@ def compare(base, head, base_major=None, head_major=None, seeds=()):
     findings = self_findings(head) + removal_findings(head)
     if "numbering" not in base:
         return findings
+    findings.extend(shape_findings(base, head))
+    corrected = corrected_scopes(base, head)
     findings.extend(
-        reply_optionality_findings(base, head, base_major, head_major, seeds)
+        finding
+        for finding in reply_optionality_findings(
+            base, head, base_major, head_major, seeds
+        )
+        if finding.split(": ", 1)[0] not in corrected
     )
     now = {scope: (numbers(e), set(r)) for scope, e, r in scopes(head)}
     registered = head.get("removed", {})
@@ -340,6 +545,13 @@ def compare(base, head, base_major=None, head_major=None, seeds=()):
         base_removed = {}
     for scope, entries, reserved in scopes(base):
         target = now.get(scope)
+        owner, _, variant = scope.partition("::")
+        # The payload list of a variant a correction took away goes with it.
+        gone = owner in corrected and variant not in (
+            HISTORICAL_CORRECTIONS[owner][1].values()
+        )
+        if scope in corrected or (target is None and gone):
+            continue
         if target is None:
             # The whole list is gone: only legitimate with a register row
             # that pins every number the scope used.
