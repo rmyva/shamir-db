@@ -5,7 +5,7 @@
 //! during import, the ≤36-bytes-per-item-frame overhead bound plus bounded
 //! fixed section/trailer framing, and the 1 GiB scaled variant under the
 //! `SHAMIR_LOGICAL_DUMP_LARGE=1` gate with a 600-second per-operation
-//! budget.
+//! budget, for the import 2.5 times the export of the same run if that is more.
 //!
 //! Memory-bound decision: `shamir-bench-utils` (its peak-mem/peak-RSS
 //! helper) is NOT a dev-dependency of `shamir-server`, and this chunk is
@@ -213,6 +213,29 @@ fn import_timeout_report_names_the_running_phase() {
     );
 }
 
+/// What the import may take on this machine: its budget, or 2.5 times the
+/// export of the same data where that is more. Hosted runners of one kind
+/// differ by a factor of two (import 227 to 441 s on Linux, 269 to 601 s on
+/// Windows); in 20 measured runs the import took 1.50 to 2.27 times the
+/// export, so a slower import still fails, a slower machine does not.
+fn import_allowance(budget: Duration, export: Duration) -> Duration {
+    budget.max(export * 5 / 2)
+}
+
+/// Measured runs pass, a slower import fails on a fast and on a slow machine.
+#[test]
+fn import_allowance_follows_the_machine_and_not_the_import() {
+    let allowed = |export, import| {
+        Duration::from_secs(import)
+            <= import_allowance(LARGE_IMPORT_BUDGET, Duration::from_secs(export))
+    };
+    for (export, import) in [(113, 256), (179, 269), (335, 557), (346, 601)] {
+        assert!(allowed(export, import), "{export} s and {import} s");
+    }
+    assert!(!allowed(113, 601), "the budget holds on a fast machine");
+    assert!(!allowed(346, 900), "1.5 times slower on the slow machine");
+}
+
 /// Per-phase time caps of one streaming budget run.
 struct PhaseCaps {
     build: Duration,
@@ -264,9 +287,10 @@ fn run_streaming_budget_checks(
     let exported: DumpReport = rt
         .block_on(timeout(caps.export, export_waiting_for_locks(root, &args)))
         .unwrap();
+    let export_elapsed = phase.elapsed();
     println!(
         "LOGICAL_DUMP_PHASE phase=export elapsed_ms={} items={}",
-        phase.elapsed().as_millis(),
+        export_elapsed.as_millis(),
         exported.items
     );
     guard.mark("export done");
@@ -327,12 +351,15 @@ fn run_streaming_budget_checks(
 
     // Import into a fresh, empty target; 60 s data budget + 180 s index
     // allowance for the `enable_indexes` table rebuild before publication.
+    // The timeout only ends a hang; `import_allowance` judges the time.
+    let allowance = import_allowance(caps.import, export_elapsed);
+    let hang_limit = allowance.max(caps.import * 2);
     let target = root.join("target");
     let args = import_args(&artifact, &target);
     let phase = Instant::now();
     let imported = rt
         .block_on(timeout(
-            caps.import,
+            hang_limit,
             logical_import::import(args, CancellationToken::new()),
         ))
         .unwrap_or_else(|_| {
@@ -348,7 +375,7 @@ fn run_streaming_budget_checks(
                 "active_import_phase",
                 active.unwrap_or("between import phases").to_string(),
             );
-            panic!("{}", import_timeout_report(caps.import, active))
+            panic!("{}", import_timeout_report(hang_limit, active))
         })
         .unwrap();
     let import_elapsed = phase.elapsed();
@@ -367,10 +394,9 @@ fn run_streaming_budget_checks(
         imported.items
     );
     assert!(
-        import_elapsed <= caps.import,
-        "import phase elapsed {:?} exceeded its {:?} budget; slowest import phase: {slowest}",
-        import_elapsed,
-        caps.import
+        import_elapsed <= allowance,
+        "import phase elapsed {import_elapsed:?} exceeded its {allowance:?} allowance (export took \
+         {export_elapsed:?}); slowest import phase: {slowest}"
     );
     assert!(imported.published);
     assert_eq!(imported.bytes, walk.total_bytes);
