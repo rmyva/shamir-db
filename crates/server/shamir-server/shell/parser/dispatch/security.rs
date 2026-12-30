@@ -2,8 +2,8 @@
 
 use super::super::grammar::{Mode, Outcome, ShellArgs};
 use super::super::session::{
-    guarded, password_input, read_credential_source, read_password_change, with_session, Ctx,
-    Session,
+    guarded, password_input, read_enrollment_credential_source, read_password_change, with_session,
+    Ctx, Session,
 };
 use crate::shell::commands::{AccessCommand, KeyCommand, PasswordChange, SessionCommand};
 use crate::shell::output::ShellError;
@@ -33,7 +33,7 @@ pub(super) fn keys_outcome(
     }
     let mut credential = None;
     if let KeyCommand::Enroll { key_file, yes, .. } = &action {
-        let read = match read_credential_source(key_file.as_deref(), shell, mode, ctx) {
+        let read = match read_enrollment_credential_source(key_file.as_deref(), shell, mode, ctx) {
             Ok(credential) => credential,
             Err(err) => return (id, None, Err(err)),
         };

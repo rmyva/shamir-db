@@ -15,7 +15,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::windows::process::CommandExt;
 
 use crate::shell::commands::KeyCommand;
-use crate::shell::connect::{read_credential_file, read_credential_prompt};
+use crate::shell::connect::{
+    read_credential_file, read_credential_prompt, read_enrollment_credential_file,
+};
 use crate::shell::output::ShellError;
 use crate::shell::terminal::secret::{HiddenLineSession, Terminal};
 
@@ -393,6 +395,24 @@ fn credential_file_and_prompt_parsing() {
         "Debug must redact the credential: {debug}"
     );
     assert!(!debug.contains(&seed_hex));
+
+    let raw_seed = [0x11; 32];
+    let path = write_private(dir.path(), "raw.seed", raw_seed);
+    let loaded = read_enrollment_credential_file(&path, &mut Vec::new()).expect("raw seed");
+    assert_eq!(
+        loaded.fingerprint_hex(),
+        shamir_client::CredentialKey::from_seed(raw_seed).fingerprint_hex()
+    );
+    assert!(matches!(
+        read_credential_file(&path, &mut Vec::new()),
+        Err(ShellError::InvalidCredential)
+    ));
+
+    let path = write_private(dir.path(), "raw-too-long.seed", vec![0x11; 33]);
+    assert!(matches!(
+        read_enrollment_credential_file(&path, &mut Vec::new()),
+        Err(ShellError::InvalidCredential)
+    ));
 
     let path = write_private(dir.path(), "invalid.hex", "not-hex");
     assert!(matches!(read(&path), Err(ShellError::InvalidCredential)));

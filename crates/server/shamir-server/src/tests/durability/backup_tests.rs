@@ -13,6 +13,29 @@ use crate::backup::{
     backup, utc_timestamp, verify_manifest, BackupError, Manifest, ManifestFileEntry,
     MANIFEST_FILE_NAME, MANIFEST_FORMAT_VERSION,
 };
+use crate::restore::restore;
+use crate::server_meta::ServerMetaStore;
+
+#[test]
+fn backup_and_restore_preserve_a_created_jack_answer_key() {
+    let root = TempDir::new().expect("root");
+    let source = root.path().join("source");
+    let backups = root.path().join("backups");
+    let restored = root.path().join("restored");
+    let meta = ServerMetaStore::open_or_init(source.join("server_meta")).expect("meta");
+    let keypair = meta.jack_answer_key().expect("create answer key");
+    let expected = keypair.public_bytes();
+    drop(meta);
+
+    let snapshot = backup(&source, &backups).expect("backup").dest_dir;
+    restore(&snapshot, &restored, true).expect("restore");
+    let meta = ServerMetaStore::open_or_init(restored.join("server_meta")).expect("restored meta");
+    let actual = meta
+        .jack_answer_key()
+        .expect("restored answer key")
+        .public_bytes();
+    assert_eq!(actual, expected);
+}
 
 #[test]
 fn backup_copies_all_files() {

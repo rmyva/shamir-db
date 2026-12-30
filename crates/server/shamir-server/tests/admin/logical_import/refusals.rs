@@ -5,8 +5,17 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use shamir_server::logical_import::LogicalImportError;
-use shamir_sync::replication_seed::{DatabaseItem, LogicalValue, SettingItem, SettingKey};
+use shamir_db::access::Actor;
+use shamir_db::engine::validator::WriteOp;
+use shamir_db::types::common::new_map;
+use shamir_db::types::value::QueryValue;
+use shamir_db::ShamirDb;
+use shamir_db::SystemStoreConfig;
+use shamir_server::logical_import::{self, LogicalImportError};
+use shamir_sync::replication_seed::{
+    AclItem, DatabaseItem, LogicalValue, ResourceRef, SettingItem, SettingKey,
+};
+use shamir_types::types::record_id::RecordId;
 use tokio_util::sync::CancellationToken;
 
 use crate::logical_import::common::assert_no_leftovers;
@@ -46,6 +55,7 @@ fn table_schema_state_is_refused_before_stage_creation() {
                 None,
                 schema_version,
                 schema_validator,
+                None,
             ),
         );
         let target = root.join("target");
@@ -56,9 +66,116 @@ fn table_schema_state_is_refused_before_stage_creation() {
     }
 }
 
-/// An artifact whose database owner names an identity that is not exported
-/// fails the preflight coherence check; the target stays absent with no
-/// lock or stage left behind.
+/// Every ACL must resolve to one exported database, repository, table or
+/// supported setting; unresolved resources and owner/mode mismatches are
+/// refused before a target stage is created.
+#[test]
+fn acl_resources_must_resolve_and_match_definition_meta_before_stage() {
+    let cases = [
+        AclItem {
+            resource: ResourceRef {
+                database: "app".into(),
+                repository: Some("main".into()),
+                table: Some("missing".into()),
+                object: None,
+            },
+            owner: None,
+            group: None,
+            mode: 0o600,
+            grants: Vec::new(),
+        },
+        AclItem {
+            resource: ResourceRef {
+                database: "app".into(),
+                repository: Some("main".into()),
+                table: Some("rows".into()),
+                object: None,
+            },
+            owner: None,
+            group: None,
+            mode: 0o640,
+            grants: Vec::new(),
+        },
+        AclItem {
+            resource: ResourceRef {
+                database: "app".into(),
+                repository: Some("main".into()),
+                table: Some("rows".into()),
+                object: None,
+            },
+            owner: Some("alice".into()),
+            group: None,
+            mode: 0o600,
+            grants: Vec::new(),
+        },
+        AclItem {
+            resource: ResourceRef {
+                database: "app".into(),
+                repository: None,
+                table: None,
+                object: Some("missing_setting".into()),
+            },
+            owner: None,
+            group: None,
+            mode: 0o600,
+            grants: Vec::new(),
+        },
+    ];
+    for (index, acl) in cases.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let database = DatabaseItem {
+            name: "app".into(),
+            owner: None,
+            group: None,
+            mode: 0o644,
+            settings: Vec::new(),
+        };
+        let artifact = write_bytes(
+            &root.join(format!("invalid-acl-{index}.mpack")),
+            &handcrafted_bytes_with_schema(database, None, 0, None, Some(acl)),
+        );
+        let target = root.join("target");
+        let error = import_now(&import_args(&artifact, &target), CancellationToken::new())
+            .expect_err("unresolved or inconsistent ACL must be refused");
+        assert!(matches!(error, LogicalImportError::Preflight(_)));
+        assert_no_leftovers(&root, &target);
+    }
+}
+
+/// A table ACL with matching metadata is accepted by preflight and published.
+#[test]
+fn matching_optional_acl_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let database = DatabaseItem {
+        name: "app".into(),
+        owner: None,
+        group: None,
+        mode: 0o644,
+        settings: Vec::new(),
+    };
+    let acl = AclItem {
+        resource: ResourceRef {
+            database: "app".into(),
+            repository: Some("main".into()),
+            table: Some("rows".into()),
+            object: None,
+        },
+        owner: None,
+        group: None,
+        mode: 0o600,
+        grants: Vec::new(),
+    };
+    let artifact = write_bytes(
+        &root.join("matching-acl.mpack"),
+        &handcrafted_bytes_with_schema(database, None, 0, None, Some(acl)),
+    );
+    let target = root.join("target");
+    let report = import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+    assert!(report.published);
+}
+
 #[test]
 fn reserved_artifact_database_is_refused_before_stage_and_keeps_typed_error() {
     // Removing the preflight-name guard makes this artifact import proceed into the stage.
@@ -223,6 +340,9 @@ fn empty_existing_target_is_preserved_until_publish() {
     );
 }
 
+/// An artifact whose database owner names an identity that is not exported
+/// fails the preflight coherence check; the target stays absent with no
+/// lock or stage left behind.
 #[test]
 fn unresolved_owner_is_refused_with_nothing_published() {
     let dir = tempfile::tempdir().unwrap();
@@ -236,6 +356,351 @@ fn unresolved_owner_is_refused_with_nothing_published() {
     assert!(matches!(error, LogicalImportError::Preflight(_)));
     assert!(error.to_string().contains("not an exported identity"));
     assert_no_leftovers(&root, &target);
+}
+
+/// A durability override persisted after publication invalidates retry with
+/// the repository-specific mismatch reason.
+#[test]
+fn retry_rejects_added_repository_durability_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    let mut repository = rt
+        .block_on(home.system_store().load_repository_record("app", "main"))
+        .unwrap()
+        .expect("imported repository row");
+    let mut durability = new_map();
+    durability.insert("wal_commit".to_owned(), QueryValue::Str("synced".into()));
+    let QueryValue::Map(fields) = &mut repository else {
+        panic!("repository catalogue row is a map");
+    };
+    fields.insert("durability".to_owned(), QueryValue::Map(durability));
+    rt.block_on(home.system_store().save_repository_meta(&repository))
+        .unwrap();
+    drop(home);
+    drop(rt);
+
+    let error = import_now(&import_args(&artifact, &target), CancellationToken::new())
+        .expect_err("durability override must invalidate retry");
+    assert!(matches!(&error, LogicalImportError::Receipt(_)));
+    assert!(error
+        .to_string()
+        .contains("repository 'main' durability does not match the artifact"));
+}
+
+/// A newly persisted empty schema is refused at the table schema-state check.
+#[test]
+fn retry_rejects_added_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    let mut table = rt
+        .block_on(home.system_store().load_table_record("app", "main", "rows"))
+        .unwrap()
+        .expect("imported table row");
+    let QueryValue::Map(fields) = &mut table else {
+        panic!("table catalogue row is a map");
+    };
+    fields.insert("schema".to_owned(), QueryValue::List(Vec::new()));
+    fields.insert("schema_version".to_owned(), QueryValue::Int(1));
+    fields.insert(
+        "schema_validator_id".to_owned(),
+        QueryValue::Str(RecordId::new().to_string()),
+    );
+    rt.block_on(home.system_store().save_table_meta(&table))
+        .unwrap();
+    drop(home);
+    drop(rt);
+
+    let error = import_now(&import_args(&artifact, &target), CancellationToken::new())
+        .expect_err("schema must invalidate retry");
+    assert!(matches!(&error, LogicalImportError::Receipt(_)));
+    assert!(error
+        .to_string()
+        .contains("table 'main/rows' schema state does not match the artifact"));
+}
+
+/// A persisted declarative transform survives reopening; schema state is the
+/// first retry refusal because validation checks it before table bindings.
+#[test]
+fn retry_rejects_persisted_transform_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    let repo = home.get_db("app").unwrap().get_repo("main").unwrap();
+    let field_id = rt.block_on(async {
+        repo.repo_interner()
+            .await
+            .unwrap()
+            .get()
+            .await
+            .unwrap()
+            .get_ind("i")
+            .expect("fixture field i")
+            .id()
+    });
+    let mut rule = new_map();
+    rule.insert(
+        "path".to_owned(),
+        QueryValue::List(vec![QueryValue::Int(i64::try_from(field_id).unwrap())]),
+    );
+    rule.insert("type".to_owned(), QueryValue::Str("int".into()));
+    rule.insert("auto_now_add".to_owned(), QueryValue::Bool(true));
+    let mut table = rt
+        .block_on(home.system_store().load_table_record("app", "main", "rows"))
+        .unwrap()
+        .expect("imported table row");
+    let QueryValue::Map(fields) = &mut table else {
+        panic!("table catalogue row is a map");
+    };
+    fields.insert(
+        "schema".to_owned(),
+        QueryValue::List(vec![QueryValue::Map(rule)]),
+    );
+    fields.insert("schema_version".to_owned(), QueryValue::Int(1));
+    fields.insert(
+        "schema_validator_id".to_owned(),
+        QueryValue::Str(RecordId::new().to_string()),
+    );
+    rt.block_on(home.system_store().save_table_meta(&table))
+        .unwrap();
+    drop(repo);
+    drop(home);
+    drop(rt);
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    let table = rt.block_on(home.get_table("app", "main", "rows")).unwrap();
+    assert_eq!(table.schema_transforms().len(), 1);
+    drop(table);
+    drop(home);
+    drop(rt);
+
+    let error = import_now(&import_args(&artifact, &target), CancellationToken::new())
+        .expect_err("persisted transform schema must invalidate retry");
+    assert!(matches!(&error, LogicalImportError::Receipt(_)));
+    assert!(error
+        .to_string()
+        .contains("table 'main/rows' schema state does not match the artifact"));
+}
+
+/// A persisted validator binding added after publication is refused with its
+/// specific unsupported-binding reason.
+#[test]
+fn retry_rejects_added_validator_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    rt.block_on(async {
+        home.register_native_validator("retry_validator", false, |_, _, _| {
+            shamir_db::engine::validator::Validation::accept()
+        })
+        .await
+        .unwrap();
+        home.bind_validator(
+            "app",
+            "main",
+            "rows",
+            "retry_validator",
+            vec![WriteOp::Insert],
+            1000,
+        )
+        .await
+        .unwrap();
+    });
+    drop(home);
+    drop(rt);
+
+    let error = import_now(&import_args(&artifact, &target), CancellationToken::new())
+        .expect_err("validator binding must invalidate retry");
+    assert!(matches!(&error, LogicalImportError::Receipt(_)));
+    assert!(error.to_string().contains(
+        "table 'main/rows' logical-export validator/FK/transform bindings are not implemented"
+    ));
+}
+
+/// Adding an index after publication makes repeat-import validation refuse the
+/// target, and the failed retry releases all opened target stores.
+#[test]
+fn retry_rejects_extra_index_and_releases_target_for_immediate_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let fixture = runtime().block_on(build_fixture(&root));
+    drop(fixture.home);
+    let artifact = root.join("dump.mpack");
+    export_now(&root, &export_args("app", &artifact, false));
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    rt.block_on(async {
+        home.get_db("app")
+            .unwrap()
+            .create_index("main", "rows", "extra_idx", &["s"])
+            .await
+            .unwrap();
+    });
+    drop(home);
+    drop(rt);
+
+    for _ in 0..2 {
+        let error = import_now(&import_args(&artifact, &target), CancellationToken::new())
+            .expect_err("extra index must invalidate retry");
+        assert!(matches!(&error, LogicalImportError::Receipt(_)));
+        assert!(error
+            .to_string()
+            .contains("table 'main/rows' logical-export index descriptors are not implemented"));
+        let rt = runtime();
+        let home = rt
+            .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+                target.join("shamir_db_meta.redb"),
+            )))
+            .expect("retry must release target stores");
+        drop(home);
+        drop(rt);
+    }
+}
+
+/// A record changed after publication makes repeat-import validation refuse
+/// with the content mismatch, and the failed retry releases opened stores.
+#[test]
+fn retry_rejects_changed_record_content_and_releases_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let artifact = write_bytes(
+        &root.join("dump.mpack"),
+        &handcrafted_bytes(None, Some(vec![1; 16])),
+    );
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    let db = home.get_db("app").unwrap();
+    let table = rt.block_on(db.get_table("main", "rows")).unwrap();
+    let key = RecordId([1; 16]);
+    assert!(rt.block_on(table.delete(key)).unwrap());
+    // A direct delete is not in the write-ahead log.
+    rt.block_on(home.flush_all_waiting()).unwrap();
+    drop(table);
+    drop(db);
+    drop(home);
+    drop(rt);
+
+    let rt = runtime();
+    for _ in 0..2 {
+        let error = rt
+            .block_on(logical_import::import(
+                import_args(&artifact, &target),
+                CancellationToken::new(),
+            ))
+            .expect_err("changed record content must invalidate retry");
+        assert!(matches!(error, LogicalImportError::Receipt(_)));
+        assert!(error
+            .to_string()
+            .contains("records of 'main/rows' differ from the artifact"));
+    }
+    drop(rt);
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .expect("failed retry must release target stores");
+    drop(home);
+    drop(rt);
+}
+
+/// Rows for other databases must not invalidate a retry scoped to this import.
+#[test]
+fn retry_ignores_database_rows_outside_imported_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let artifact = write_bytes(
+        &root.join("app.mpack"),
+        &handcrafted_bytes_for_database("app", None, None),
+    );
+    let target = root.join("target");
+    import_now(&import_args(&artifact, &target), CancellationToken::new()).unwrap();
+
+    let rt = runtime();
+    let home = rt
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            target.join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    rt.block_on(home.create_db_as("extra", Actor::System))
+        .unwrap();
+    drop(home);
+    drop(rt);
+
+    assert!(
+        !import_now(&import_args(&artifact, &target), CancellationToken::new())
+            .unwrap()
+            .published
+    );
 }
 
 /// A record whose raw key is not the 16-byte record id is a typed preflight
