@@ -234,8 +234,8 @@ async fn close_before_the_first_poll_makes_no_network_call() {
 /// same typed timeout instead of returning `Ok(())`. On the old code it
 /// returned `Ok(())`: the failure consumed the opening future and the id
 /// cell was never filled, which looked like "nothing to cancel".
-/// `CreateCursor` is a read (receipts/client_action.rs), so its lost
-/// outcome is `NothingApplied` — reported with the FULL configured budget.
+/// `CreateCursor` is an open request with server-side state, so its lost
+/// outcome is `Unknown` — reported with the FULL configured budget.
 /// `start_paused` drives the 30s budget instantly; no wall-clock sleep
 /// anywhere.
 #[tokio::test(start_paused = true)]
@@ -262,7 +262,7 @@ async fn close_after_a_failed_opening_reports_the_unknown_outcome() {
         }],
     );
     match stream.next().await {
-        Some(Err(ClientError::RequestTimeout(duration, crate::LostOutcome::NothingApplied))) => {
+        Some(Err(ClientError::RequestTimeout(duration, crate::LostOutcome::Unknown))) => {
             assert_eq!(duration, Duration::from_secs(30));
         }
         other => panic!("expected the opening timeout, got {other:?}"),
@@ -273,7 +273,7 @@ async fn close_after_a_failed_opening_reports_the_unknown_outcome() {
             result,
             Err(ClientError::RequestTimeout(
                 duration,
-                crate::LostOutcome::NothingApplied
+                crate::LostOutcome::Unknown
             )) if duration == Duration::from_secs(30)
         ),
         "close after a failed opening must re-report the same typed timeout, got {result:?}"

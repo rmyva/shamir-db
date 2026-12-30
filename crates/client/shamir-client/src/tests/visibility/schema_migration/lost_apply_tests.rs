@@ -7,12 +7,14 @@
 //! migration id, and the journal's applied head resolves the attempt as
 //! `Applied` — no replay ever happened.
 
-use crate::schema_migration::{MigrationError, UnknownApplyResolution};
+use crate::schema_migration::{
+    ApplicationMigrationSet, MigrationError, UnknownApply, UnknownApplyResolution,
+};
 
 use super::harness::{
     bound, client_on, empty_journal_value, in_flight_value, is_status, migration_set,
-    populated_status_value, read_request, respond_admin_payload, single_admin_op, with_in_flight,
-    DB,
+    populated_status_value, read_request, respond_admin_payload, single_admin_op, with_error,
+    with_in_flight, DB,
 };
 use shamir_query_types::admin::types::schema_migration::SchemaMigrationAdminOp;
 // The three scripted-peer `.shutdown()` calls need the write-ext trait in
@@ -313,4 +315,144 @@ async fn rust_migration_resolver_reports_in_doubt_with_reason_for_matching_in_fl
     let seen = bound(resolve_peer).await.expect("resolver peer task");
     assert_eq!(seen.len(), 1, "exactly ONE status query, nothing else sent");
     drop(resolver);
+}
+
+/// Drive a real apply through a lost reply to obtain the same opaque attempt
+/// token production callers receive; later assertions exercise only the
+/// status-only reconciliation path.
+async fn lost_attempt(
+    set: &ApplicationMigrationSet,
+    target: shamir_query_types::admin::types::schema_migration::SchemaMigrationTarget,
+) -> UnknownApply {
+    let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+    let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+    let client = client_on(client_reader, client_to_server);
+    let peer = tokio::spawn(async move {
+        let (rid, request) = bound(read_request(&mut server_reader))
+            .await
+            .expect("preflight status request");
+        let (slot, op) = single_admin_op(&request);
+        assert!(is_status(&op));
+        respond_admin_payload(&mut server_writer, rid, slot, &op, empty_journal_value()).await;
+        let (_rid, request) = bound(read_request(&mut server_reader))
+            .await
+            .expect("one apply request");
+        let (_slot, op) = single_admin_op(&request);
+        assert!(matches!(
+            op,
+            SchemaMigrationAdminOp::ApplyApplicationSchemaMigration(_)
+        ));
+        server_writer
+            .shutdown()
+            .await
+            .expect("drop the apply reply");
+    });
+    let error = bound(client.apply_next(DB, target, set))
+        .await
+        .expect_err("a dropped apply response yields an unknown outcome");
+    let MigrationError::UnknownOutcome { attempt, .. } = error else {
+        panic!("typed unknown outcome, got {error:?}")
+    };
+    drop(client);
+    bound(peer).await.expect("lost-apply peer task");
+    *attempt
+}
+
+/// The matching attempt is classified from authoritative state code 60/61,
+/// with event-kind classification retained only for legacy replies.
+#[tokio::test]
+async fn rust_migration_resolver_prefers_matching_flight_state_code() {
+    let set = migration_set(&["mig_items"]);
+    let attempt = lost_attempt(&set, super::harness::target()).await;
+
+    for (event_status, state_code, expected_in_doubt) in [
+        ("started", None, false),
+        ("operation_intent", None, false),
+        ("failed", None, true),
+        ("in_doubt", None, true),
+        ("failed", Some("schema_migration_in_progress"), false),
+        ("started", Some("schema_migration_in_doubt"), true),
+    ] {
+        let mut status = with_in_flight(
+            empty_journal_value(),
+            in_flight_value("mig_items", 1, Some(2), 7, event_status, None),
+        );
+        if let Some(code) = state_code {
+            status = with_error(status, code);
+        }
+        let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+        let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+        let resolver = client_on(client_reader, client_to_server);
+        let peer = tokio::spawn(async move {
+            let (rid, request) = bound(read_request(&mut server_reader))
+                .await
+                .expect("one status request");
+            let (slot, op) = single_admin_op(&request);
+            assert!(is_status(&op));
+            respond_admin_payload(&mut server_writer, rid, slot, &op, status).await;
+            assert!(bound(read_request(&mut server_reader)).await.is_none());
+        });
+
+        let result = bound(resolver.resolve_unknown_apply(&attempt, &set)).await;
+        if expected_in_doubt {
+            assert!(
+                matches!(&result, Ok(UnknownApplyResolution::InDoubt { .. })),
+                "code {state_code:?} and event {event_status} should be in doubt: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(MigrationError::InProgress { .. })),
+                "code {state_code:?} and event {event_status} should be in progress: {result:?}"
+            );
+        }
+        drop(resolver);
+        bound(peer).await.expect("status-only resolver peer");
+    }
+}
+
+/// An exact applied-prefix proof wins over either lifecycle code from a
+/// later, different applied head (including the applied-head validator).
+#[tokio::test]
+async fn rust_migration_resolver_proof_beats_later_applied_head_state_codes() {
+    let set = migration_set(&["mig_items"]);
+    let attempt = lost_attempt(&set, super::harness::target()).await;
+    let first_checksum = set.checksums()[0];
+
+    for state_code in ["schema_migration_in_progress", "schema_migration_in_doubt"] {
+        let mut status = populated_status_value(
+            &[
+                ("mig_items", 1, first_checksum),
+                ("mig_audit", 2, [8u8; 32]),
+            ],
+            4,
+            "valid",
+        );
+        status = with_in_flight(
+            status,
+            in_flight_value("mig_audit", 2, None, 3, "applied", None),
+        );
+        status = with_error(status, state_code);
+        let (client_to_server, mut server_reader) = tokio::io::duplex(64 * 1024);
+        let (mut server_writer, client_reader) = tokio::io::duplex(64 * 1024);
+        let resolver = client_on(client_reader, client_to_server);
+        let peer = tokio::spawn(async move {
+            let (rid, request) = bound(read_request(&mut server_reader))
+                .await
+                .expect("one status request");
+            let (slot, op) = single_admin_op(&request);
+            assert!(is_status(&op));
+            respond_admin_payload(&mut server_writer, rid, slot, &op, status).await;
+            assert!(bound(read_request(&mut server_reader)).await.is_none());
+        });
+
+        let resolution = bound(resolver.resolve_unknown_apply(&attempt, &set))
+            .await
+            .expect("exact prefix proof wins over a later lifecycle state");
+        assert!(
+            matches!(&resolution, UnknownApplyResolution::Applied { .. }),
+            "state code {state_code} from the later applied head must not shadow proof: {resolution:?}"
+        );
+        drop(resolver);
+        bound(peer).await.expect("status-only resolver peer");
+    }
 }

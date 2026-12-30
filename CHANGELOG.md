@@ -109,6 +109,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Grouped built-in `AVG` now charges 288 bytes for its bounded exact accumulator, rather than 64; it may reach the byte limit sooner.
+- Function HTTP requests try the next address immediately when a connection fails, or after 250 ms if it is still pending.
+- TypeScript and Node clients: when a `create_cursor` reply is lost, the create outcome is unknown; `next()` does not automatically reopen the cursor.
+- After a server restart, clients now report an interrupted schema migration as in doubt instead of saying it is still running.
 - Embedded API: `ShamirDb::tx_execute*` refuses a batch for a repository other than the
   one its transaction began in (`tx_wrong_repo`), also one re-created under the same
   name. Before, such a write could land in the wrong repository or leave record locks

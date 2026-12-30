@@ -401,8 +401,20 @@ pub fn apply_order_by_topk_with_overlay(
     skip: usize,
     take: usize,
 ) -> Vec<QueryValue> {
-    if order_by.items.is_empty() || records.is_empty() || take == 0 {
+    if records.is_empty() || take == 0 {
         return Vec::new();
+    }
+    if order_by.items.is_empty() {
+        return records.into_iter().skip(skip).take(take).collect();
+    }
+    if order_by
+        .items
+        .iter()
+        .any(|item| matches!(item.field, FieldTarget::RecordIdentity))
+    {
+        let mut sorted = records;
+        apply_order_by_qv_with_overlay(&mut sorted, order_by, interner, overlay, slot_keys);
+        return sorted.into_iter().skip(skip).take(take).collect();
     }
     let mut heap =
         TopKHeap::new_with_overlay(order_by, interner, overlay, slot_keys, skip, take, false);

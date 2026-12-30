@@ -2,12 +2,14 @@
 
 use std::error::Error;
 use std::fmt::Write as _;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::future::select_ok;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1;
@@ -52,17 +54,69 @@ pub(super) async fn connect(pin: &ResolvedPin) -> Result<TcpStream, NetGatewayEr
         ));
     }
     let port = pin.port;
-    let attempts = pin.pinned_ips.iter().zip(0u32..).map(|(ip, order)| {
-        let address = SocketAddr::new(*ip, port);
-        Box::pin(async move {
-            tokio::time::sleep(CONNECT_STAGGER * order).await;
-            TcpStream::connect(address).await
-        })
-    });
-    let (stream, _) = select_ok(attempts)
+    let addresses = pin
+        .pinned_ips
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .collect::<Vec<_>>();
+    let stream = connect_ordered(addresses, TcpStream::connect)
         .await
         .map_err(|error| transport_error("connection failed", &error))?;
     Ok(stream)
+}
+
+/// Race addresses in their supplied order; any failed attempt starts the next
+/// address immediately, or the next starts after the stagger while earlier
+/// attempts remain active.
+pub(crate) async fn connect_ordered<T, I, D, Fut>(addresses: I, mut dial: D) -> std::io::Result<T>
+where
+    I: IntoIterator<Item = SocketAddr>,
+    D: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = std::io::Result<T>>,
+{
+    let mut addresses = addresses.into_iter();
+    let mut next_address = addresses.next();
+    let mut attempts = FuturesUnordered::new();
+    let mut last_started = tokio::time::Instant::now();
+    let mut launch_next = next_address.is_some();
+    let mut last_error = None;
+
+    loop {
+        if launch_next {
+            if let Some(address) = next_address.take() {
+                attempts.push(dial(address));
+                last_started = tokio::time::Instant::now();
+                next_address = addresses.next();
+            }
+            launch_next = false;
+        }
+
+        if attempts.is_empty() {
+            return Err(last_error.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "no validated address to connect to",
+                )
+            }));
+        }
+
+        tokio::select! {
+            biased;
+            result = attempts.next() => {
+                match result {
+                    Some(Ok(stream)) => return Ok(stream),
+                    Some(Err(error)) => {
+                        last_error = Some(error);
+                        launch_next = next_address.is_some();
+                    }
+                    None => continue,
+                }
+            }
+            _ = tokio::time::sleep_until(last_started + CONNECT_STAGGER), if next_address.is_some() => {
+                launch_next = true;
+            }
+        }
+    }
 }
 
 /// Client configuration that trusts what the operating system trusts.
