@@ -54,9 +54,7 @@ pub(crate) fn ts_key(version: u64) -> Bytes {
 }
 
 /// Decode a timestamp key back into its version. Returns `None` if the input
-/// is not a 9-byte ts-key (`[TS_TAG][8 bytes]`). Used by retention tests;
-/// kept as the logical inverse of [`ts_key`].
-#[allow(dead_code)]
+/// is not a 9-byte ts-key (`[TS_TAG][8 bytes]`). The inverse of [`ts_key`].
 pub(crate) fn decode_ts_key(physical: &[u8]) -> Option<u64> {
     if physical.len() != 9 || physical[0] != TS_TAG {
         return None;
@@ -221,21 +219,19 @@ impl MvccStore {
     /// currently exposes — identical to `RepoTxGate::last_committed()`, which
     /// is not reachable from outside this crate (`gate` is `pub(super)`).
     ///
-    /// Added for callers (e.g. `shamir-engine`'s sorted-index CREATE INDEX
-    /// backfill, `TableManager::create_sorted_index_with_include` →
-    /// `SortedIndexManager::mark_ready_at`) that need "the table's current
-    /// committed version" but only hold an `Arc<MvccStore>`, not the
-    /// `Arc<RepoTxGate>` directly (that Arc is threaded separately via
-    /// `TableManager`'s optional `changefeed: Option<NonTxChangefeed>`, which
-    /// is `None` for plenty of legitimate MVCC-backed tables — e.g. every
-    /// test harness that skips `with_changefeed`, and any production table
-    /// wired without SSI). Deriving this from the ALREADY-attached
-    /// `MvccStore` instead means the watermark used to floor a freshly
-    /// backfilled index's AsOf epoch is available whenever an `MvccStore` is
-    /// attached at all, not only when the separate (and narrower) changefeed
-    /// wiring happens to also be present.
+    /// A pending version of any table holds it back, so rows of this table may
+    /// be above it even with every writer of the table drained.
     pub fn current_committed_version(&self) -> u64 {
         self.inner.gate.last_committed()
+    }
+
+    /// The highest version handed out in the repo. With the writers of this
+    /// table drained no row of the table is above it, visible yet or not: the
+    /// version to read the rows at under a write barrier.
+    ///
+    /// Asked of the store, because a table may have one without a changefeed.
+    pub fn allocated_version(&self) -> u64 {
+        self.inner.gate.version_allocation_high_water_mark()
     }
 
     /// Access the per-table versioned overlay. Production write paths populate

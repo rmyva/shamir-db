@@ -1,16 +1,14 @@
 //! #2822 — a direct write publishes its version last, also when a posting
 //! failed.
 
-use std::ops::Bound;
 use std::sync::Arc;
 
-use bytes::Bytes;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
-use shamir_tx::predicate_set::{PredicateDep, SORTED_TAG};
-use shamir_types::core::sort_codec::encode_i64;
+use shamir_tx::predicate_set::PredicateDep;
 
 use super::support::ScoreTable;
+use crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook;
 
 async fn scores() -> ScoreTable {
     ScoreTable::new(Arc::new(InMemoryStore::new())).await
@@ -50,6 +48,30 @@ async fn insert_set_and_delete_publish_only_after_their_postings() {
     assert_eq!(gate.visible_floor(), 3, "delete publishes after postings");
 }
 
+/// Whoever finds a posting of a direct write finds its footprint, too.
+///
+/// Red while the footprint was recorded after the postings: the write stood
+/// here with its posting and without a footprint.
+#[tokio::test]
+async fn the_footprint_is_recorded_before_the_first_posting() {
+    let scores = scores().await;
+    let (table, gate) = (&scores.table, &scores.gate);
+    let reader = gate.open_snapshot_serializable().await;
+    let pause = Arc::new(DirectWritePostingsPauseHook::after_footprint());
+    table.set_direct_write_postings_pause_hook(Some(Arc::clone(&pause)));
+
+    let (writer, row) = (table.clone(), scores.row(9));
+    let insert = tokio::spawn(async move { writer.insert(&row).await });
+    pause.wait_until_parked().await;
+    assert!(scores.posted(9).await.is_empty(), "no posting yet");
+    assert!(gate.predicate_conflicts(&scores.range(9, 10), reader.version()));
+    assert!(!gate.predicate_conflicts(&scores.range(10, 20), reader.version()));
+
+    pause.release();
+    let id = insert.await.unwrap().unwrap();
+    assert_eq!(scores.posted(9).await, [id]);
+}
+
 /// A posting that fails: the row is visible, the caller gets the error, the
 /// footprint names the planned index key, and the repository goes on.
 ///
@@ -79,22 +101,10 @@ async fn a_failed_posting_publishes_the_row_and_its_whole_footprint() {
     assert_eq!(gate.visible_floor(), 2, "the failure strands no version");
     assert_eq!(table.get(id).await.unwrap(), scores.row(9));
     let table_token = table.table_token();
-    let bound = |score| {
-        let mut key = vec![SORTED_TAG];
-        key.extend_from_slice(&scores.by_score.to_be_bytes());
-        encode_i64(&mut key, score);
-        Bytes::from(key)
-    };
-    let range = |from, to| PredicateDep::IndexRange {
-        table_token,
-        index_id: scores.by_score,
-        lo: Bound::Included(bound(from)),
-        hi: Bound::Excluded(bound(to)),
-    };
     let snapshot = reader.version();
     assert!(gate.predicate_conflicts(&PredicateDep::TableScan { table_token }, snapshot));
-    assert!(gate.predicate_conflicts(&range(9, 10), snapshot));
-    assert!(!gate.predicate_conflicts(&range(100, 200), snapshot));
+    assert!(gate.predicate_conflicts(&scores.range(9, 10), snapshot));
+    assert!(!gate.predicate_conflicts(&scores.range(100, 200), snapshot));
 
     // Writes go on, and the repair completes the postings.
     let next = scores.insert(10).await;

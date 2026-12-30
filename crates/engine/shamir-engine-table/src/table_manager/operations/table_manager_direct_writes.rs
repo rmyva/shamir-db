@@ -1,9 +1,9 @@
 //! Direct (non-transactional) insert, set and delete of one row.
 //!
-//! With an `MvccStore` the order is: row durable under a deferred version,
-//! counter and index postings, SSI footprint, version published. Everything
-//! from the first durable await on belongs to an [`OwnedWrite`], so a caller
-//! that goes away does not stop it.
+//! With an `MvccStore` the order is: row durable under a deferred version, SSI
+//! footprint, counter and index postings, version published. Everything from
+//! the first durable await on belongs to an [`OwnedWrite`], so a caller that
+//! goes away does not stop it.
 
 use std::sync::Arc;
 
@@ -153,7 +153,7 @@ impl TableManager {
         }
     }
 
-    /// Postings and footprint, then the version.
+    /// Footprint and postings, then the version.
     ///
     /// A posting that fails does not hold the version back: the row is durable,
     /// so it becomes visible with partial postings (`repair()` completes them)
@@ -166,14 +166,21 @@ impl TableManager {
     ) -> DbResult<u64> {
         let version = row.version();
         #[cfg(any(test, feature = "test-util"))]
-        if let Some(hook) = self.direct_write_postings_pause_hook.load_full() {
-            hook.wait_at_window().await;
+        let hook = self.direct_write_postings_pause_hook.load_full();
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(hook) = &hook {
+            hook.wait_at_window(false).await;
         }
         let footprint = self.plan_direct_footprint(&id, version, &postings);
-        let posted = self.apply_direct_postings(&id, version, &postings).await;
+        // First, as in the batch: whoever sees a posting finds the footprint.
         self.record_nontx_ssi_footprint(version, &footprint);
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(hook) = &hook {
+            hook.wait_at_window(true).await;
+        }
+        let posted = self.apply_direct_postings(&id, version, &postings).await;
         row.complete().await;
-        self.retire_nontx_ssi_footprint(version);
+        self.retire_nontx_ssi_footprint();
         posted.map(|()| version)
     }
 
@@ -230,11 +237,8 @@ impl TableManager {
     pub(crate) async fn delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
         let guards = self.direct_write_guards().await?;
         fire_post_barrier_pre_write_test_hook().await;
-        // Only NotFound is absence, every other pre-read error fails closed.
-        let old = match self.get(id).await {
-            Ok(value) => value,
-            Err(DbError::NotFound(_)) => return Ok((false, 0)),
-            Err(error) => return Err(error),
+        let Some(old) = self.get_applied(id).await? else {
+            return Ok((false, 0));
         };
         let table = self.clone();
         OwnedWrite::new(async move {
@@ -271,12 +275,7 @@ impl TableManager {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
         let guards = self.direct_write_guards().await?;
         fire_post_barrier_pre_write_test_hook().await;
-        // Only NotFound is absence, every other pre-read error fails closed.
-        let old = match self.get(id).await {
-            Ok(value) => Some(value),
-            Err(DbError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
+        let old = self.get_applied(id).await?;
         self.validate_vector_write(old.as_ref(), std::slice::from_ref(&value))
             .await?;
         if let Some(old) = &old {

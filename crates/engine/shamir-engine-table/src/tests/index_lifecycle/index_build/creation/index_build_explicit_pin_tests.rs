@@ -184,13 +184,13 @@ async fn explicit_pin_exact_versions_and_duplicate_guard_release() {
     assert!(gate.active_snapshots_empty());
 }
 
-/// Compatibility control, NOT red-before-fix evidence: index2 and sorted
-/// use current_stream under a whole-build barrier, not the online pin API.
+/// #2822: the builds under the write barrier read every applied row, too.
+///
+/// Red while they read at the committed version, which v10 of another table
+/// holds back: a ready index without the v11 row.
 #[tokio::test]
-async fn explicit_pin_index2_and_sorted_current_build_controls() {
+async fn explicit_pin_barrier_builds_keep_the_completed_row() {
     let (tbl, _mvcc, gate, parked, rid) = table_at_gap().await;
-    // These families intentionally read the eager latest-state marker.
-    gate.publish_committed(11);
     let name_field = key_id(&tbl, "name").await;
     let scope =
         LocalFieldDictionary::from_pairs([("name", FieldId::new(name_field).unwrap())]).unwrap();
@@ -224,18 +224,85 @@ async fn explicit_pin_index2_and_sorted_current_build_controls() {
         .await
         .unwrap();
     let name = key_id(&tbl, "idx_sorted").await;
+    let sorted = tbl.sorted_indexes.find_by_name_interned(name).unwrap();
+    assert_eq!(sorted.state, IndexState::Ready);
     assert_eq!(
-        tbl.sorted_indexes
-            .find_by_name_interned(name)
-            .unwrap()
-            .state,
-        IndexState::Ready,
+        sorted.ready_at_version, 11,
+        "no AS OF read below the scan may take the index"
     );
     assert_eq!(
         tbl.sorted_indexes.lookup_first_k(name, 2).await.unwrap(),
         vec![rid],
     );
+    tbl.create_unique_index("idx_unique", &["name"])
+        .await
+        .unwrap();
+    assert_eq!(
+        tbl.index_manager_ref()
+            .lookup_by_unique_index(
+                key_id(&tbl, "idx_unique").await,
+                &[InnerValue::Str("Alice".into())],
+            )
+            .await
+            .unwrap(),
+        Some(rid),
+    );
+    assert_eq!(gate.last_committed(), 9);
     assert_eq!(gate.completion().watermark(), 9);
     assert!(gate.active_snapshots_empty());
+    drop(parked);
+}
+
+/// #2822: `repair` rebuilds, recounts and reconciles from every applied row.
+///
+/// Red while it read at the committed version: it took the v11 row out of each
+/// index and out of the count.
+#[tokio::test]
+async fn explicit_pin_repair_keeps_the_completed_row() {
+    let (tbl, _mvcc, gate, parked, rid) = table_at_gap().await;
+    let name_field = key_id(&tbl, "name").await;
+    let scope =
+        LocalFieldDictionary::from_pairs([("name", FieldId::new(name_field).unwrap())]).unwrap();
+    let BatchOp::CreateIndex(op) = create_index("idx_lower", "target")
+        .functional(&scope, vec!["name".into()], "lower")
+        .unwrap()
+    else {
+        panic!("functional builder must produce CreateIndex");
+    };
+    tbl.create_index_v2(&op).await.unwrap();
+    tbl.create_index("idx_name", &["name"]).await.unwrap();
+    tbl.create_unique_index("idx_unique", &["name"])
+        .await
+        .unwrap();
+    tbl.create_sorted_index("idx_sorted", &["name"])
+        .await
+        .unwrap();
+
+    let report = tbl.repair().await.unwrap();
+    assert_eq!(report.counter_after, 1);
+    assert_eq!(gate.last_committed(), 9);
+    let health = tbl.verify().await.unwrap();
+    assert!(health.is_healthy(), "{health:?}");
+
+    let alice = [InnerValue::Str("Alice".into())];
+    let indexes = tbl.index_manager_ref();
+    let regular = indexes
+        .lookup_by_index(key_id(&tbl, "idx_name").await, &alice)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(regular.as_ref(), &[rid]);
+    assert_eq!(
+        indexes
+            .lookup_by_unique_index(key_id(&tbl, "idx_unique").await, &alice)
+            .await
+            .unwrap(),
+        Some(rid),
+    );
+    let sorted = key_id(&tbl, "idx_sorted").await;
+    assert_eq!(
+        tbl.sorted_indexes.lookup_first_k(sorted, 2).await.unwrap(),
+        vec![rid],
+    );
     drop(parked);
 }

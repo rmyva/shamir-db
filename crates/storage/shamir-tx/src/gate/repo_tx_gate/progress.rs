@@ -151,12 +151,23 @@ impl RepoTxGate {
         count
     }
 
-    /// Drop the record of a settled direct write as soon as no snapshot below
-    /// it is open or opening: later ones start at or above it. Otherwise it
-    /// stays for [`prune_commit_log_below`](Self::prune_commit_log_below).
-    pub fn retire_commit_writes(&self, version: u64) {
-        if version <= self.min_alive() {
-            let _ = self.commit_write_log.remove_sync(&version);
+    /// Drop the records no snapshot, open or opening, is below. Called after a
+    /// direct write has settled, for the records of all: writers overlap, and
+    /// the floor passes them only when the lowest settles, whose writer is the
+    /// last one to look.
+    ///
+    /// A record goes once, so a write removes one on average. After a long
+    /// snapshot it takes one batch and leaves the rest to the next writes and
+    /// to [`prune_commit_log_below`](Self::prune_commit_log_below).
+    pub fn retire_commit_writes(&self) {
+        const BATCH: usize = 64;
+        let floor = self.min_alive();
+        for _ in 0..BATCH {
+            let guard = scc::Guard::new();
+            let Some((version, _)) = self.commit_write_log.range(..=floor, &guard).next() else {
+                break;
+            };
+            let _ = self.commit_write_log.remove_sync(version);
         }
     }
 

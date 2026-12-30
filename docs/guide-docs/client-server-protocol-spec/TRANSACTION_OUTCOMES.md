@@ -269,14 +269,17 @@ visibility types; engine receipts use the shared query DTO types.
 
 **No durability upgrade:** direct CRUD remains best-effort/no-WAL; data, counters
 and indexes are not a transaction. The row becomes durable first, under a version no
-snapshot contains yet. Its counter, its index entries and its footprint for
-Serializable transactions follow, and the version is published last. So an `AS OF`
+snapshot contains yet. Its footprint for Serializable transactions, its counter and its
+index entries follow, and the version is published last. So an `AS OF`
 page over a sorted index shows the whole write or nothing of it, and a Serializable
 transaction that missed the write cannot commit behind one that has seen it. A read of
 the latest state outside a snapshot can see the row earlier when a transaction commits
 meanwhile, as it can the rows of another transaction; so can every read of a table
 without MVCC, which has no versions.
 
+- While a delete runs, or a set that changes an indexed field, a read through an index
+  may already miss the row that a read by its id still returns: the old index entry goes
+  before the version is published.
 - An index entry that fails does not hold the row back: the call returns the error,
   the row is visible, its index entries may be incomplete until `repair()`, and the
   repository goes on.
@@ -286,9 +289,10 @@ without MVCC, which has no versions.
 - Where the outcome cannot be known (the cleanup after a failed append fails, the
   write panics, or the runtime shuts down in the middle of it) the repository refuses
   further writes until it is reopened.
-- A process that stops in the middle is not covered. After the reopen the row is
-  absent. Without a WAL entry its version number is issued again, so the row appears
-  with the next write and has no index entries until `repair()`.
+- A process that stops in the middle is not covered. After the reopen neither a read nor
+  `count` shows the write. Without a WAL entry its version number is issued again, so the
+  write appears with the next one, in `count` as well, and its index entries are wrong
+  until `repair()`. Until then `count` reads the whole table each time.
 
 A receipt promises neither transactional atomicity, fsync/crash durability, `async`
 index visibility, nor bounded end-to-end latency. Direct writes add no independent

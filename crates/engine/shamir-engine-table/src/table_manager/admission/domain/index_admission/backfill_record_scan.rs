@@ -31,16 +31,17 @@
 //!
 //! # Version pinning and the in-flight write window
 //!
-//! `pinned_version == None` pins the scan at `current_committed_version()`
-//! — exactly the floor the serial `current_stream` resolves at stream
-//! construction, so barrier-path builds (regular fallback, unique, sorted,
-//! index2 — all callers hold the write barrier + `unique_write_lock` across
-//! the whole backfill→register sequence) see precisely what they saw before.
+//! `pinned_version == None` pins the scan at `allocated_version()`, as the
+//! online build does. The callers (regular fallback, unique, sorted, index2,
+//! repair) hold the write barrier + `unique_write_lock`: every row of the
+//! table is applied and at or below that version. The committed floor would
+//! not do: a pending version of another table holds it back, and a row above
+//! it would stay out of the finished index for good.
 //! `pinned_version == Some(v)` (the online Phase A scan) keeps the caller's
 //! `SnapshotGuard` pin. A row committed AFTER the pin does not appear in the
 //! scan; it is accounted by the existing mechanisms — the live write-hook /
 //! dirty-set (online path, Phase C catch-up) or the held barrier (all other
-//! paths). This module changes only HOW rows are read, never WHICH rows.
+//! paths).
 //!
 //! # Failure and cancellation semantics (unchanged, structurally guaranteed)
 //!
@@ -102,9 +103,9 @@ impl TableManager {
     /// * `batch_size` — rows per batch (callers pass their existing value,
     ///   `1000`).
     /// * `pinned_version` — `Some(v)` pins the scan at that MVCC version
-    ///   (the online Phase A build's `SnapshotGuard` pin); `None` pins at the
-    ///   store's current committed watermark, the serial `current_stream`
-    ///   floor. Non-MVCC tables ignore the pin and yield the plain table
+    ///   (the online Phase A build's `SnapshotGuard` pin); `None` reads every
+    ///   applied row, visible yet or not, for a caller that holds writers
+    ///   out. Non-MVCC tables ignore the pin and yield the plain table
     ///   stream.
     ///
     /// See the module docs for the fallback gates, pin semantics and the
@@ -114,7 +115,13 @@ impl TableManager {
         batch_size: usize,
         pinned_version: Option<u64>,
     ) -> BackfillStream<'a> {
-        self.backfill_record_stream_decoded(batch_size, pinned_version, false)
+        self.backfill_record_stream_decoded(batch_size, pinned_version, false, true)
+    }
+
+    /// Every applied row, visible yet or not, for a caller that makes no
+    /// postings of them (a count, a check): the WAL is not synced on the way.
+    pub(crate) fn applied_record_stream(&self, batch_size: usize) -> BackfillStream<'_> {
+        self.backfill_record_stream_decoded(batch_size, None, false, false)
     }
 
     /// Strict twin ([`Self::backfill_record_stream`]) used ONLY by the
@@ -127,7 +134,7 @@ impl TableManager {
         batch_size: usize,
         pinned_version: Option<u64>,
     ) -> BackfillStream<'a> {
-        self.backfill_record_stream_decoded(batch_size, pinned_version, true)
+        self.backfill_record_stream_decoded(batch_size, pinned_version, true, true)
     }
 
     fn backfill_record_stream_decoded<'a>(
@@ -135,6 +142,7 @@ impl TableManager {
         batch_size: usize,
         pinned_version: Option<u64>,
         strict_key_decode: bool,
+        for_postings: bool,
     ) -> BackfillStream<'a> {
         if let Err(error) = self.ensure_repo_readable() {
             return Box::pin(futures::stream::once(async move { Err(error) }));
@@ -152,7 +160,7 @@ impl TableManager {
         Box::pin(async_stream::stream! {
             // The raw counter: this runs under the write barrier.
             let estimate = self.counter.get().await.unwrap_or(0);
-            let pin = pinned_version.unwrap_or_else(|| mvcc.current_committed_version());
+            let pin = pinned_version.unwrap_or_else(|| mvcc.allocated_version());
             #[cfg(test)]
             let force_parallel =
                 TEST_FORCE_PARALLEL_BACKFILL.load(std::sync::atomic::Ordering::Relaxed);
@@ -177,9 +185,7 @@ impl TableManager {
                     strict_key_decode,
                 ))
             } else {
-                // Serial fallback: the pinned snapshot stream — for
-                // `pinned_version == None` byte-identical to the
-                // `current_stream` the pre-#2202 callers drove.
+                // Serial fallback: the pinned snapshot stream.
                 Box::pin(decode_record_batches(
                     mvcc.snapshot_stream(batch_size, pin),
                     strict_key_decode,
@@ -189,9 +195,11 @@ impl TableManager {
             while let Some(batch) = source.next().await {
                 // A row may be only in the page cache yet: its WAL frame goes
                 // to disk before postings are made of it.
-                if let Err(e) = self.write_domain.sync_wal().await {
-                    yield Err(e);
-                    return;
+                if for_postings {
+                    if let Err(e) = self.write_domain.sync_wal().await {
+                        yield Err(e);
+                        return;
+                    }
                 }
                 yield batch;
             }

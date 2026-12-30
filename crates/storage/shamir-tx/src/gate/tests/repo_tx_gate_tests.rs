@@ -226,6 +226,9 @@ fn a_recorded_write_conflicts_before_it_settles() {
 
 /// #2822: the footprint of a direct write goes with its settlement, but not
 /// while a snapshot below it is open, or can still open there.
+///
+/// Two writes stand above the lower one: whoever comes last drops the
+/// footprints of both. Red while a write dropped only its own.
 #[tokio::test]
 async fn a_settled_footprint_is_retired_only_above_no_snapshot() {
     let gate = RepoTxGate::new(4, 1);
@@ -243,30 +246,60 @@ async fn a_settled_footprint_is_retired_only_above_no_snapshot() {
     };
 
     let lower = gate.assign_next_version_guarded();
-    let write = gate.assign_next_version_guarded();
-    let version = write.version();
-    record(version);
-    write.commit();
-    gate.retire_commit_writes(version);
+    for _ in 0..2 {
+        let write = gate.assign_next_version_guarded();
+        record(write.version());
+        write.commit();
+        gate.retire_commit_writes();
+    }
     assert_eq!(
         gate.commit_log_len(),
-        1,
-        "the floor is still below the write"
+        2,
+        "the floor is still below the writes"
     );
 
     let reader = gate.open_snapshot_serializable().await;
-    assert!(reader.version() < version);
+    assert_eq!(reader.version(), lower.version() - 1);
+    record(lower.version());
     lower.commit();
-    gate.retire_commit_writes(version);
-    assert_eq!(gate.commit_log_len(), 1, "a snapshot below it is open");
+    gate.retire_commit_writes();
+    assert_eq!(gate.commit_log_len(), 3, "a snapshot below them is open");
 
     drop(reader);
     let opening = gate.test_hold_opening_barrier();
-    gate.retire_commit_writes(version);
-    assert_eq!(gate.commit_log_len(), 1, "a snapshot is being opened");
+    gate.retire_commit_writes();
+    assert_eq!(gate.commit_log_len(), 3, "a snapshot is being opened");
     drop(opening);
 
-    gate.retire_commit_writes(version);
+    gate.retire_commit_writes();
+    assert_eq!(gate.commit_log_len(), 0);
+}
+
+/// #2822: a long snapshot leaves many records; no write pays for all of them,
+/// and each takes more than the one it adds.
+#[test]
+fn a_backlog_of_footprints_is_retired_in_batches() {
+    let gate = RepoTxGate::new(0, 1);
+    let write = || {
+        let guard = gate.assign_next_version_guarded();
+        gate.record_commit_writes(CommitWriteRecord {
+            commit_version: guard.version(),
+            per_table: TFxMap::from_iter([(42, TableWriteFootprint::default())]),
+        });
+        guard.commit();
+    };
+    for _ in 0..200 {
+        write();
+    }
+    assert_eq!(gate.commit_log_len(), 200);
+    write();
+    gate.retire_commit_writes();
+    let left = gate.commit_log_len();
+    assert!((1..200).contains(&left), "one batch, not all: {left}");
+    for _ in 0..10 {
+        write();
+        gate.retire_commit_writes();
+    }
     assert_eq!(gate.commit_log_len(), 0);
 }
 

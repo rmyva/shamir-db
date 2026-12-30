@@ -496,8 +496,9 @@ pub struct TableManager {
     /// stranded `true` by a prior panicking verify).
     #[cfg(any(test, feature = "test-util"))]
     pub(super) verify_call_count: Arc<std::sync::atomic::AtomicUsize>,
-    /// Test-only per-table pause after direct-write MVCC preparation but
-    /// before postings/SSI installation and publication. Shared by clones; absent in production.
+    /// Test-only per-table pause of a direct write after its row is durable,
+    /// before or after its SSI footprint, before its postings and publication.
+    /// Shared by clones; absent in production.
     #[cfg(any(test, feature = "test-util"))]
     pub(super) direct_write_postings_pause_hook: Arc<
         arc_swap::ArcSwapOption<

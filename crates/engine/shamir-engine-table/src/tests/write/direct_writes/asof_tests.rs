@@ -4,15 +4,14 @@
 use std::sync::Arc;
 
 use shamir_engine_query::query::filter::eval_context::FilterContext;
-use shamir_engine_query::query::read::{QueryRecord, QueryResult};
+use shamir_engine_query::query::read::QueryResult;
 use shamir_query_types::read::select::Select;
-use shamir_query_types::read::{At, OrderBy, OutputSlot, Pagination, ReadQuery, Temporal};
+use shamir_query_types::read::{At, OrderBy, Pagination, ReadQuery, Temporal};
 use shamir_query_types::write::DVal;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_types::types::common::new_map;
-use shamir_types::types::value::QueryValue;
 
-use super::support::ScoreTable;
+use super::support::{score_of, ScoreTable};
 use crate::support::test_seams::test_support::filter_field_target::field_target;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,18 +19,6 @@ enum Kind {
     Insert,
     Set,
     Delete,
-}
-
-fn score_of(record: &QueryRecord) -> Option<i64> {
-    match record {
-        QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
-            Some(DVal::Int(score)) => Some(*score),
-            _ => None,
-        },
-        QueryRecord::Inserted(row) => row.fields.get("score").and_then(QueryValue::as_i64),
-        QueryRecord::Direct(value) => value.get("score").and_then(QueryValue::as_i64),
-        _ => None,
-    }
 }
 
 fn index_used(result: &QueryResult) -> &str {

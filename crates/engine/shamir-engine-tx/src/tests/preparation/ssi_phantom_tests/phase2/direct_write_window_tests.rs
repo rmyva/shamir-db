@@ -48,7 +48,7 @@ async fn scanner(
 }
 
 /// Start the direct write of row `id` and stop it with the row durable and
-/// postings, footprint and publication still to come.
+/// footprint, postings and publication still to come.
 async fn parked_direct_write(
     table: &TableManager,
     id: RecordId,
@@ -81,6 +81,8 @@ fn assert_phantom(result: Result<TxOutcome, CommitError>, why: &str) {
 /// here and had no footprint. T2 read it, missed T and committed; T found no
 /// record and committed too: the cycle was complete. Now W is visible to
 /// nobody until its footprint exists, so T may go before it.
+///
+/// T2 reads only the row of T: a read of W would refuse it for W alone.
 #[tokio::test]
 async fn a_direct_write_between_its_halves_is_seen_by_nobody() {
     let (repo, table) = fixture().await;
@@ -88,14 +90,15 @@ async fn a_direct_write_between_its_halves_is_seen_by_nobody() {
     let direct = RecordId::new();
     let (hook, write) = parked_direct_write(&table, direct).await;
 
-    let (t2, _t2_pin) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
+    let (observer, _observer_pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     assert!(
         matches!(
-            table.read_one_tx(direct, Some(&t2)).await,
+            table.read_one_tx(direct, Some(&observer)).await,
             Err(DbError::NotFound(_))
         ),
         "W must not be visible before its footprint"
     );
+    let (t2, _t2_pin) = repo.begin_tx(IsolationLevel::Serializable).await.unwrap();
     assert!(matches!(
         table.read_one_tx(own, Some(&t2)).await,
         Err(DbError::NotFound(_))
@@ -105,7 +108,13 @@ async fn a_direct_write_between_its_halves_is_seen_by_nobody() {
         .await
         .expect("nobody has seen W, so T goes before it");
     // T2 missed T as well; it validates after T and must not follow it.
-    assert!(repo.commit_tx_with_options(t2, NO_WAIT).await.is_err());
+    match repo.commit_tx_with_options(t2, NO_WAIT).await {
+        Err(CommitError::SsiConflict { key }) => {
+            assert_eq!(key, own.to_bytes(), "T2 must fall because of T");
+        }
+        Ok(outcome) => panic!("T2 committed at {}", outcome.commit_version),
+        Err(error) => panic!("T2: {error}"),
+    }
 
     hook.release();
     assert!(write.await.unwrap().unwrap(), "the set created the row");

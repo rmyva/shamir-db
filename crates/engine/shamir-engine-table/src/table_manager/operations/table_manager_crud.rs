@@ -354,7 +354,7 @@ impl TableManager {
             token.commit_prefix();
             fire_ssi_post_postings_pre_last_commit_test_hook().await;
             token.complete().await;
-            self.retire_nontx_ssi_footprint(batch_version);
+            self.retire_nontx_ssi_footprint();
         }
         post_result?;
         Ok((ids, batch_version))
@@ -415,18 +415,40 @@ impl TableManager {
 
     /// Writers must be held out.
     async fn settle_count(&self, permit: &RepoWritePermit) -> DbResult<u64> {
-        if !self.counter.is_exact().await? {
-            let rows = self.live_rows(u64::MAX).await?;
+        if self.counter.is_exact().await? {
+            return self.counter.get().await;
+        }
+        self.recount(permit).await
+    }
+
+    /// Count the rows and keep the number. Writers must be held out.
+    ///
+    /// The number is not kept while the log holds what a stopped process left
+    /// above the versions issued so far: such a write becomes visible when its
+    /// number is issued again, and the counter does not learn of it.
+    pub(crate) async fn recount(&self, permit: &RepoWritePermit) -> DbResult<u64> {
+        let rows = self.live_rows(u64::MAX).await?;
+        if self.holds_unissued_version().await? {
+            self.counter.invalidate().await?;
+        } else {
             self.counter.set_to_admitted(rows, permit).await?;
         }
-        self.counter.get().await
+        Ok(rows)
+    }
+
+    async fn holds_unissued_version(&self) -> DbResult<bool> {
+        match self.mvcc_store_ref() {
+            Some(mvcc) => mvcc.holds_unissued_version().await,
+            None => Ok(false),
+        }
     }
 
     /// Records in the newest applied state, stopping once `limit` is reached.
     async fn live_rows(&self, limit: u64) -> DbResult<u64> {
         let mut rows = 0u64;
         if let Some(mvcc) = self.mvcc_store_ref() {
-            let stream = mvcc.snapshot_stream(FULL_SCAN_BATCH, u64::MAX);
+            // Not `u64::MAX`: a stopped write is above it, and no read shows it.
+            let stream = mvcc.snapshot_stream(FULL_SCAN_BATCH, mvcc.allocated_version());
             futures::pin_mut!(stream);
             while rows < limit {
                 let Some(batch) = stream.next().await else {
@@ -453,7 +475,12 @@ impl TableManager {
         if self.counter.is_exact().await? && self.counter.get().await? != 0 {
             return Ok(false);
         }
-        Ok(self.live_rows(1).await? == 0)
+        self.holds_no_row().await
+    }
+
+    /// Neither a row nor a stopped write that may still become one.
+    async fn holds_no_row(&self) -> DbResult<bool> {
+        Ok(self.live_rows(1).await? == 0 && !self.holds_unissued_version().await?)
     }
 
     /// Run at table open, before any writer has the manager: an empty table
@@ -463,7 +490,7 @@ impl TableManager {
             return;
         }
         if let Ok(false) = self.counter.is_exact().await {
-            if let Ok(0) = self.live_rows(1).await {
+            if let Ok(true) = self.holds_no_row().await {
                 if let Err(e) = self.counter.assume_exact(0).await {
                     log::warn!("table '{}': cannot settle its count: {e}", self.name);
                 }
@@ -474,8 +501,8 @@ impl TableManager {
     /// Get a record by RecordId
     pub async fn get(&self, id: RecordId) -> DbResult<InnerValue> {
         self.ensure_repo_readable()?;
-        // Test-only fault injection (F-65 seam): forces the set/delete
-        // pre-read to fail with a genuine error.
+        // Test-only fault injection (F-65 seam): forces the read to fail with a
+        // genuine error.
         #[cfg(any(test, feature = "test-util"))]
         if let Some(hook) = TEST_READ_ONE_TX_BYTES_FAILURE.get() {
             if let Some(err) = hook.take_injected(self.table_token(), id) {
@@ -544,6 +571,61 @@ impl TableManager {
                 Err(e) => Err(e),
             }
         }
+    }
+
+    /// The newest applied value of a row, visible yet or not: the one the next
+    /// write of the row replaces, and the one its index entries stand for. The
+    /// other reads stop at the committed version, which a pending version of
+    /// another table holds back. For a caller that holds the row or the table.
+    #[doc(hidden)]
+    pub async fn get_applied_bytes(&self, id: RecordId) -> DbResult<Option<Bytes>> {
+        self.ensure_repo_readable()?;
+        // Test-only fault injection (F-65 seam): makes the pre-read of a write
+        // fail with a genuine error, or return garbage.
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(hook) = TEST_READ_ONE_TX_BYTES_FAILURE.get() {
+            if let Some(err) = hook.take_injected(self.table_token(), id) {
+                return Err(err);
+            }
+            if let Some(bytes) = hook.take_corrupt(self.table_token(), id) {
+                return Ok(Some(bytes));
+            }
+        }
+        match self.mvcc_store_ref() {
+            // Not `u64::MAX`: above it is only what a stopped process left.
+            Some(mvcc) => mvcc.get_at(id.as_bytes(), mvcc.allocated_version()).await,
+            None => self.get_bytes(id).await,
+        }
+    }
+
+    /// [`get_applied_bytes`](Self::get_applied_bytes), decoded.
+    pub(crate) async fn get_applied(&self, id: RecordId) -> DbResult<Option<InnerValue>> {
+        self.get_applied_bytes(id)
+            .await?
+            .map(InnerValue::from_bytes)
+            .transpose()
+            .map_err(|e| DbError::Codec(format!("Failed to deserialize InnerValue: {e}")))
+    }
+
+    /// [`get_applied`](Self::get_applied) of many rows.
+    pub(crate) async fn get_many_applied(
+        &self,
+        ids: &[RecordId],
+    ) -> DbResult<Vec<Option<InnerValue>>> {
+        let Some(mvcc) = self.mvcc_store_ref() else {
+            return self.get_many(ids).await;
+        };
+        self.ensure_repo_readable()?;
+        let keys: Vec<Bytes> = ids.iter().map(|id| id.to_bytes()).collect();
+        mvcc.get_at_many(&keys, mvcc.allocated_version())
+            .await?
+            .into_iter()
+            .map(|row| {
+                row.map(InnerValue::from_bytes)
+                    .transpose()
+                    .map_err(|e| DbError::Codec(format!("Failed to deserialize InnerValue: {e}")))
+            })
+            .collect()
     }
 
     /// Vectored byte-level read — returns raw storage bytes for each id

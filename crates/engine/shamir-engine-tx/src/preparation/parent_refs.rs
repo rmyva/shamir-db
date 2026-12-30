@@ -37,7 +37,7 @@ pub(in crate::tx) async fn check_parent_refs(
     });
     for (token, row, field, key) in written {
         let holds = match repo.table_by_token_if_live(token).await {
-            Some(table) => match table.read_one_tx_bytes(row, None).await? {
+            Some(table) => match table.get_applied_bytes(row).await? {
                 Some(bytes) => holds_key(&bytes, field, &key)?,
                 None => false,
             },

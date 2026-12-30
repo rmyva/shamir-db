@@ -4,23 +4,24 @@ use crate::table_manager::TableManager;
 
 impl TableManager {
     /// Record what a direct write W (one row or a whole batch) changed, for the
-    /// predicate check of Serializable transactions. Called while the rows are
-    /// durable and BEFORE the first version of W settles.
+    /// predicate check of Serializable transactions. Called when the rows are
+    /// durable, BEFORE the first index entry of W and before its first version
+    /// settles: whoever sees anything of W finds this record.
     ///
     /// Between this call and the last settlement no cycle passes. Let T be a
     /// Serializable transaction that missed W or a part of it. It holds the
     /// commit lock from validation to publication and checks every record above
     /// its snapshot, settled or not, however much of a batch has settled:
     /// * T validates after this call: it finds the record and aborts.
-    /// * T validates before it: no version of W has settled, no snapshot
-    ///   contains W, T goes before W. A Serializable transaction that sees W
-    ///   later but misses T opens after that validation, so it validates after
-    ///   T has published, finds the footprint or the rows of T and aborts:
-    ///   W -> .. -> T cannot close.
+    /// * T validates before it: W has no index entry and no settled version,
+    ///   nobody has seen W, T goes before W. A Serializable transaction that
+    ///   sees W later but misses T opens after that validation, so it validates
+    ///   after T has published, finds the footprint or the rows of T and
+    ///   aborts: W -> .. -> T cannot close.
     ///
     /// Not skipped when no Serializable snapshot is open: one can open below W
-    /// until W settles. [`Self::retire_nontx_ssi_footprint`] keeps the log from
-    /// growing by a record per write.
+    /// until W settles. [`Self::retire_nontx_ssi_footprint`] keeps the log to
+    /// the writes that overlap and those above the oldest open snapshot.
     ///
     /// Without a repository gate or an `MvccStore` (version `0`) a no-op.
     pub(crate) fn record_nontx_ssi_footprint(
@@ -54,11 +55,11 @@ impl TableManager {
         });
     }
 
-    /// Drop the footprint of a settled direct write when no snapshot below it
-    /// is open or opening. Otherwise the history sweep drops it later.
-    pub(crate) fn retire_nontx_ssi_footprint(&self, commit_version: u64) {
+    /// Drop the footprints that no open or opening snapshot is below, after a
+    /// direct write has settled.
+    pub(crate) fn retire_nontx_ssi_footprint(&self) {
         if let Some(cf) = &self.changefeed {
-            cf.gate.retire_commit_writes(commit_version);
+            cf.gate.retire_commit_writes();
         }
     }
 }

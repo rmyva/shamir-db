@@ -474,9 +474,8 @@ impl SortedIndexManager {
     ///   every other bump site, so the gate is correct immediately —
     ///   without waiting for the NEXT write to bump it.
     ///
-    /// `table_version` MUST be the table's `last_committed_version` (or
-    /// equivalent snapshot-ceiling watermark) sampled AFTER the backfill
-    /// stream has fully drained, never `0` — passing `0` here would just
+    /// `table_version` MUST be the version the backfill read the rows at, with
+    /// writers held out, never `0` — passing `0` here would just
     /// reproduce the bug this method exists to close. An index whose
     /// backfill observed an EMPTY table is still "ready" as of the current
     /// version, not as of the dawn of time, so callers must call this

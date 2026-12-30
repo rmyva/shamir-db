@@ -1,10 +1,27 @@
 use super::TableManager;
-use crate::table_manager::operations::table_manager_index_mgmt::PhaseBAResult;
 use futures::StreamExt;
+use shamir_collections::{TFxMap, TFxSet};
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::index_keys::{build_index_key_from_record, build_posting_key};
 use shamir_storage::error::DbResult;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
+
+/// A row that changed during an online build, as its postings stand now.
+struct CaughtUpRow {
+    /// Version of the row just before it was read, 0 when unknown.
+    version: u64,
+    /// What it was then, `None` when absent.
+    value: Option<InnerValue>,
+}
+
+/// What an online build carries from Phase B+A to its end (#1088).
+pub(crate) struct PhaseBAResult {
+    /// Keeps the versions from `pin` on readable; must live through Phase C/D.
+    pub guard: shamir_tx::SnapshotGuard,
+    pub pin: u64,
+    caught_up: TFxMap<RecordId, CaughtUpRow>,
+}
 
 impl TableManager {
     /// #1087: Phase B (micro-barrier) + Phase A (barrier-free backfill) for online CREATE INDEX.
@@ -33,7 +50,7 @@ impl TableManager {
     /// by `mark_build_in_flight` in Phase B) but do not interfere with the scan.
     ///
     /// Returns `Ok(None)` when changefeed is not wired (online build unavailable).
-    /// Returns `Ok(Some(PhaseBAResult { guard, pin }))` on success, where `guard`
+    /// Returns `Ok(Some(PhaseBAResult))` on success, whose `guard`
     /// must be kept alive through Phase C/D (it pins the version for pin-time reads).
     pub(crate) async fn phase_b_a_backfill(
         &self,
@@ -260,17 +277,20 @@ impl TableManager {
             backfill_start.elapsed().as_secs_f64()
         );
 
-        Ok(Some(PhaseBAResult { guard, pin }))
+        Ok(Some(PhaseBAResult {
+            guard,
+            pin,
+            caught_up: TFxMap::default(),
+        }))
     }
 
     pub(crate) async fn phase_c_d_catchup_and_publish(
         &self,
         name_interned: u64,
-        phase_ba: PhaseBAResult,
+        mut phase_ba: PhaseBAResult,
         permit: &RepoWritePermit,
     ) -> DbResult<()> {
         self.write_domain.debug_check_permit(permit);
-        let PhaseBAResult { guard, pin } = phase_ba;
 
         // ── Phase C: barrier-free catch-up loop ─────────────────────────────
         for (iteration, _) in (0..Self::CATCHUP_ITERATION_CAP).enumerate() {
@@ -288,12 +308,9 @@ impl TableManager {
 
             let _ = iteration; // Used in cfg(test) block above
 
-            let dirty = self.index_manager.drain_dirty_set(name_interned);
-            if dirty.is_empty() {
+            if !self.catch_up_round(name_interned, &mut phase_ba).await? {
                 break;
             }
-            self.apply_catchup_for_ids(name_interned, &dirty, pin)
-                .await?;
         }
 
         // ── Phase D: short publish barrier ──────────────────────────────────
@@ -317,11 +334,7 @@ impl TableManager {
 
         // Final residual — whatever accumulated since the loop above's last
         // drain. Bounded by construction (the loop only exits on empty or cap).
-        let final_dirty = self.index_manager.drain_dirty_set(name_interned);
-        if !final_dirty.is_empty() {
-            self.apply_catchup_for_ids(name_interned, &final_dirty, pin)
-                .await?;
-        }
+        self.catch_up_rest(name_interned, &mut phase_ba).await?;
 
         // Flip Building -> Ready + persist — mirror index_manager.rs:1645-1673
         // (create_index_from_stream's Phase 3) EXACTLY: flip in-memory first,
@@ -346,45 +359,112 @@ impl TableManager {
 
         self.index_manager.clear_build_in_flight(name_interned);
 
-        drop(guard); // release the pin — Phase C/D's last use of get_at(pin) was above.
-                     // _barrier / _uwl_guard drop via RAII at function end.
+        drop(phase_ba.guard); // release the pin — Phase C/D's last use of get_at(pin) was above.
+                              // _barrier / _uwl_guard drop via RAII at function end.
 
         Ok(())
     }
 
-    /// Shared by Phase C's loop and Phase D's final residual: batched
-    /// pin-vs-current read for `ids`, then one `apply_catchup_batch` call.
-    #[allow(dead_code)]
+    /// One round of Phase C: bring the postings of the rows captured so far to
+    /// their newest applied values. `false` when nothing was captured.
+    pub(crate) async fn catch_up_round(
+        &self,
+        name_interned: u64,
+        phase_ba: &mut PhaseBAResult,
+    ) -> DbResult<bool> {
+        let dirty = self.index_manager.drain_dirty_set(name_interned);
+        if dirty.is_empty() {
+            return Ok(false);
+        }
+        self.apply_catchup_for_ids(name_interned, &dirty, phase_ba)
+            .await?;
+        Ok(true)
+    }
+
+    /// The last round, with writers held out: the rows captured since, and the
+    /// rows that changed after their round. A transaction captures its rows
+    /// while it plans them, before they are applied, so a round may take them
+    /// too early.
+    async fn catch_up_rest(
+        &self,
+        name_interned: u64,
+        phase_ba: &mut PhaseBAResult,
+    ) -> DbResult<()> {
+        let mut rest: TFxSet<RecordId> = self
+            .index_manager
+            .drain_dirty_set(name_interned)
+            .into_iter()
+            .collect();
+        if let Some(mvcc) = self.mvcc_store_ref() {
+            rest.extend(
+                phase_ba
+                    .caught_up
+                    .iter()
+                    .filter(|(id, row)| mvcc.version_of(id.as_bytes()) != row.version)
+                    .map(|(id, _)| *id),
+            );
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let rest: Vec<RecordId> = rest.into_iter().collect();
+        self.apply_catchup_for_ids(name_interned, &rest, phase_ba)
+            .await
+    }
+
+    /// Shared by both: one batched read of `ids` and one `apply_catchup_batch`
+    /// from what their postings stand for (the value at the pin, or the one of
+    /// an earlier round) to the newest applied value. Not to the committed one:
+    /// a captured row may not be visible yet, and it is not captured again.
     async fn apply_catchup_for_ids(
         &self,
         name_interned: u64,
-        ids: &[shamir_types::types::record_id::RecordId],
-        pin: u64,
+        ids: &[RecordId],
+        phase_ba: &mut PhaseBAResult,
     ) -> DbResult<()> {
-        let mvcc = self.mvcc_store().ok_or_else(|| {
+        let mvcc = self.mvcc_store_ref().ok_or_else(|| {
             shamir_storage::error::DbError::Internal(
                 "apply_catchup_for_ids: mvcc_store unavailable mid-catchup".to_string(),
             )
         })?;
 
-        let keys: Vec<bytes::Bytes> = ids.iter().map(|id| id.to_bytes()).collect();
-        let at_pin = mvcc.get_at_many(&keys, pin).await?;
-        let at_now = self.get_many(ids).await?; // TableManager::get_many, already
-                                                // decodes to InnerValue (table_manager_crud.rs:607)
+        let first_time: Vec<bytes::Bytes> = ids
+            .iter()
+            .filter(|id| !phase_ba.caught_up.contains_key(*id))
+            .map(|id| id.to_bytes())
+            .collect();
+        let mut at_pin = mvcc
+            .get_at_many(&first_time, phase_ba.pin)
+            .await?
+            .into_iter();
+        // Before the values: a row applied in between counts as changed.
+        let versions: Vec<u64> = ids
+            .iter()
+            .map(|id| mvcc.version_of(id.as_bytes()))
+            .collect();
+        let at_now = self.get_many_applied(ids).await?;
         self.write_domain.sync_wal().await?;
 
         let mut deltas = Vec::with_capacity(ids.len());
-        for i in 0..ids.len() {
-            let old_value = at_pin[i]
-                .as_ref()
-                .map(InnerValue::from_bytes)
-                .transpose()
-                .map_err(|e| {
-                    shamir_storage::error::DbError::Internal(format!(
-                        "Phase C: failed to decode pin-time value: {e}"
-                    ))
-                })?;
-            deltas.push((ids[i], old_value, at_now[i].clone()));
+        for ((id, version), now) in ids.iter().zip(versions).zip(at_now) {
+            let row = CaughtUpRow {
+                version,
+                value: now.clone(),
+            };
+            let old = match phase_ba.caught_up.insert(*id, row) {
+                Some(earlier) => earlier.value,
+                None => at_pin
+                    .next()
+                    .flatten()
+                    .map(InnerValue::from_bytes)
+                    .transpose()
+                    .map_err(|e| {
+                        shamir_storage::error::DbError::Internal(format!(
+                            "Phase C: failed to decode pin-time value: {e}"
+                        ))
+                    })?,
+            };
+            deltas.push((*id, old, now));
         }
 
         self.index_manager

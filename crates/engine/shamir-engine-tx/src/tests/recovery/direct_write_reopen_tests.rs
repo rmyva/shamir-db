@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::StreamExt;
 use shamir_engine_table::DirectWritePostingsPauseHook;
 use shamir_storage::error::DbError;
 use shamir_types::types::common::new_map;
@@ -90,8 +91,25 @@ async fn run_until_the_stop(path: &Path, kind: Kind) -> RecordId {
     first
 }
 
-/// What the open finds: the stopped write is not there, neither its row nor a
-/// posting, and the repository takes writes, so no version blocks the floor.
+/// The count agrees with what a scan shows.
+async fn check_count(table: &TableManager, expected: usize, when: &str) {
+    let mut listed = 0;
+    let rows = table.list_stream(16);
+    futures::pin_mut!(rows);
+    while let Some(batch) = rows.next().await {
+        listed += batch.unwrap().len();
+    }
+    assert_eq!(listed, expected, "{when}: listed");
+    assert_eq!(table.count().await.unwrap(), expected, "{when}: counted");
+}
+
+/// What the open finds: no read shows the stopped write, no posting is there,
+/// and the repository takes writes, so no version blocks the floor.
+///
+/// The count of an unclean stop is unknown, so the table is counted anew. The
+/// durable row stands in the log above the version the open knows. Red while
+/// the count read past that version: a stopped insert counted 3 rows, a stopped
+/// delete 1.
 ///
 /// Known gap, older than #2822: a direct write leaves no WAL entry, so the open
 /// cannot know its version and issues the same number again. The stopped row
@@ -107,7 +125,7 @@ async fn check_after_the_open(path: &Path, kind: Kind, first: RecordId) {
         row(&table, 8).await,
         "{kind:?}: half a write is visible"
     );
-    assert_eq!(table.count().await.unwrap(), 2, "{kind:?}");
+    check_count(&table, 2, &format!("{kind:?} after the open")).await;
     let report = table.verify().await.unwrap();
     assert!(report.is_healthy(), "{kind:?}: {report:?}");
 
@@ -119,6 +137,14 @@ async fn check_after_the_open(path: &Path, kind: Kind, first: RecordId) {
     .unwrap_or_else(|_| panic!("{kind:?}: the stopped version blocks the floor"))
     .unwrap();
     assert_eq!(table.get(next).await.unwrap(), row(&table, 30).await);
+
+    // The stopped write has appeared with it, and the count has followed.
+    let shown = match kind {
+        Kind::Insert => 4,
+        Kind::Set => 3,
+        Kind::Delete => 2,
+    };
+    check_count(&table, shown, &format!("{kind:?} after the next write")).await;
 
     // Old or new, but a whole row, and the repair brings the index to it.
     match table.get(first).await {
@@ -132,6 +158,7 @@ async fn check_after_the_open(path: &Path, kind: Kind, first: RecordId) {
     table.repair().await.unwrap();
     let report = table.verify().await.unwrap();
     assert!(report.is_healthy(), "{kind:?}: {report:?}");
+    check_count(&table, shown, &format!("{kind:?} after the repair")).await;
 }
 
 /// The stop is the end of the runtime: every task, the parked write included,

@@ -1,26 +1,45 @@
 //! An MVCC table with one sorted index on `score`, and a history log that
 //! answers late.
 
+use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
+use shamir_engine_query::query::read::QueryRecord;
+use shamir_query_types::read::OutputSlot;
+use shamir_query_types::write::DVal;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
+use shamir_tx::predicate_set::{PredicateDep, SORTED_TAG};
 use shamir_tx::{MvccStore, RepoTxGate, Retention};
 use shamir_types::core::interner::InternerKey;
 use shamir_types::core::sort_codec::encode_i64;
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
-use shamir_types::types::value::InnerValue;
+use shamir_types::types::value::{InnerValue, QueryValue};
 use tokio::sync::Notify;
 
 use crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook;
 use crate::TableManager;
+
+/// The score of a row whose only selected field it is.
+pub(super) fn score_of(record: &QueryRecord) -> Option<i64> {
+    match record {
+        QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
+            Some(DVal::Int(score)) => Some(*score),
+            _ => None,
+        },
+        QueryRecord::Inserted(row) => row.fields.get("score").and_then(QueryValue::as_i64),
+        QueryRecord::Direct(value) => value.get("score").and_then(QueryValue::as_i64),
+        _ => None,
+    }
+}
 
 pub(super) struct ScoreTable {
     pub(super) table: TableManager,
@@ -80,6 +99,22 @@ impl ScoreTable {
             .unwrap()
     }
 
+    /// The index range `from..to` as a Serializable transaction records it.
+    pub(super) fn range(&self, from: i64, to: i64) -> PredicateDep {
+        let bound = |score| {
+            let mut key = vec![SORTED_TAG];
+            key.extend_from_slice(&self.by_score.to_be_bytes());
+            encode_i64(&mut key, score);
+            Bytes::from(key)
+        };
+        PredicateDep::IndexRange {
+            table_token: self.table.table_token(),
+            index_id: self.by_score,
+            lo: Bound::Included(bound(from)),
+            hi: Bound::Excluded(bound(to)),
+        }
+    }
+
     /// Let the next direct write stop between its two halves.
     pub(super) fn pause_next_write(&self) -> Arc<DirectWritePostingsPauseHook> {
         let hook = Arc::new(DirectWritePostingsPauseHook::default());
@@ -95,13 +130,19 @@ impl ScoreTable {
 pub(super) struct LateAnswerStore {
     inner: InMemoryStore,
     hold_next: AtomicBool,
-    pub(super) landed: Notify,
+    landed: Notify,
     pub(super) answer: Notify,
 }
 
 impl LateAnswerStore {
     pub(super) fn hold_next_answer(&self) {
         self.hold_next.store(true, Ordering::Release);
+    }
+
+    pub(super) async fn wait_until_landed(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.landed.notified())
+            .await
+            .expect("no batch reached the history log within 30 s");
     }
 }
 

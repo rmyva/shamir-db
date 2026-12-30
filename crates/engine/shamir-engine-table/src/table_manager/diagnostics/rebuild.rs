@@ -42,13 +42,15 @@ impl TableManager {
             else {
                 continue;
             };
-            let stream = self.list_stream(FULL_SCAN_BATCH).map(|batch| {
-                batch.and_then(|rows| {
-                    rows.into_iter()
-                        .map(|(id, cow)| cow.into_inner().map(|v| (id, v)))
-                        .collect()
-                })
-            });
+            let stream = self
+                .backfill_record_stream(FULL_SCAN_BATCH, None)
+                .map(|batch| {
+                    batch.and_then(|rows| {
+                        rows.into_iter()
+                            .map(|(id, cow)| cow.into_inner().map(|v| (id, v)))
+                            .collect()
+                    })
+                });
             self.index_manager_ref()
                 .create_index_from_stream(def, stream)
                 .await?;
@@ -85,7 +87,11 @@ impl TableManager {
                 .begin_rebuild(def.name_interned)
                 .await?;
         }
-        let stream = self.list_stream(FULL_SCAN_BATCH);
+        // One version for the scan and for `mark_ready_at` below.
+        let built_at = self
+            .mvcc_store_ref()
+            .map_or(0, |mvcc| mvcc.allocated_version());
+        let stream = self.backfill_record_stream(FULL_SCAN_BATCH, Some(built_at));
         futures::pin_mut!(stream);
         while let Some(batch) = stream.next().await {
             for (id, cow) in batch? {
@@ -118,12 +124,9 @@ impl TableManager {
         }
         // The rebuilt postings are current: move the as-of gate and the row
         // proof here, as CREATE does. This also flips each one to `Ready`.
-        let rebuilt_at = self
-            .mvcc_store_ref()
-            .map_or(0, |mvcc| mvcc.current_committed_version());
         for def in sorted_defs {
             self.sorted_indexes()
-                .mark_ready_at(def.name_interned, rebuilt_at)
+                .mark_ready_at(def.name_interned, built_at)
                 .await?;
         }
         // One observation per definition, with the shared pass's duration.

@@ -60,7 +60,7 @@ async fn a_write_cancelled_during_its_append_ends_whole() {
         history.hold_next_answer();
         let rows = [scores.row(45), scores.row(46)];
         let caller = tokio::spawn(kind.run(table.clone(), id, rows));
-        history.landed.notified().await;
+        history.wait_until_landed().await;
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
         assert_eq!(gate.visible_floor(), floor, "{kind:?}: published too early");
