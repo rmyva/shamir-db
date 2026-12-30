@@ -2,6 +2,7 @@
 
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::UserDirectory;
+use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 use shamir_sync::format_stamp::migration::{JournalRecord, JournalWriter, JOURNAL_FILE_NAME};
 use shamir_sync::format_stamp::{write_stamp, EpochPolicy, FormatStamp, StampError};
 use tempfile::TempDir;
@@ -12,7 +13,9 @@ use crate::bootstrap::password_verifier;
 use crate::config::KdfConfig;
 use crate::quarantine_release::{run, QuarantineReleaseArgs, ReleaseError};
 use crate::server_meta::ServerMetaStore;
-use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
+use crate::tests::boot::format_stamp::support::{
+    assert_jack_lookups_match_records, jack_fixture_keys, write_newer_stamp, DirSnapshot,
+};
 use crate::user_directory::FjallUserDirectory;
 
 fn kdf() -> KdfConfig {
@@ -24,7 +27,13 @@ fn kdf() -> KdfConfig {
     }
 }
 
-/// `admin` quarantined, with an unused bootstrap token.
+fn fixture_keys() -> [[u8; 32]; 2] {
+    jack_fixture_keys(&[27, 28])
+        .try_into()
+        .expect("two fixture keys")
+}
+
+/// `admin` quarantined, with an unused bootstrap token and previously active keys.
 fn quarantined() -> TempDir {
     let temp = TempDir::new().expect("tempdir");
     let kdf = kdf();
@@ -40,8 +49,21 @@ fn quarantined() -> TempDir {
         directory
             .insert("admin".to_string(), verifier)
             .expect("insert");
+        for (index, public_key) in fixture_keys().iter().enumerate() {
+            let enrolled = directory
+                .enroll_auth_key(
+                    "admin",
+                    AuthKeyAlgorithm::Ed25519,
+                    public_key,
+                    &format!("release-key-{index}"),
+                    "fixture",
+                    1,
+                )
+                .expect("enroll fixture key");
+            assert!(enrolled.key.is_active(), "fixture key starts active");
+        }
         directory
-            .quarantine_all_credentials("restore", 1)
+            .quarantine_all_credentials("restore", 10)
             .expect("quarantine");
     }
     ServerMetaStore::open_or_init(temp.path().join("server_meta"))
@@ -76,8 +98,16 @@ fn token_is_active(temp: &TempDir) -> bool {
 #[test]
 fn a_release_is_announced_and_then_confirmed() {
     let temp = quarantined();
+    let keys = fixture_keys();
 
     assert!(release(&temp).expect("release"));
+
+    let directory = FjallUserDirectory::open(temp.path().join("users")).expect("reopen users");
+    directory
+        .attach_jack_key_index()
+        .expect("attach Jack-key index");
+    assert_jack_lookups_match_records(&directory, "admin", &keys);
+    drop(directory);
 
     let entries = FjallAuditAppender::read_log_for_verify(temp.path()).expect("audit log");
     let seen: Vec<(&str, &str)> = entries

@@ -62,6 +62,19 @@ This reference separates fixed implementation ceilings from configurable default
 | Open cursors | Default 16 per session (`CursorLimitsCap::DEFAULT`, `crates/server/shamir-server/src/engine/db_handler/config.rs`; configurable: `security.cursors.max_cursors_per_session`) | Config default in `CursorLimitsConfig`, `crates/server/shamir-server/src/boot/config/limits.rs`; wired via `with_cursor_limits` from `config.security.cursors` in `crates/server/shamir-server/src/engine/server/server_launcher/launch.rs`; enforcement `crates/server/shamir-server/src/engine/db_handler/cursor_handlers/handlers.rs` | `cursor_limit_exceeded`, display `cursor limit exceeded (max: ...)` (`crates/query/shamir-query-types/src/ops/batch/core/batch_error.rs`; `crates/server/shamir-server/src/engine/db_handler/handler/core.rs`). |
 | Cursor page size | Default 10,000 rows (`CursorLimitsCap::DEFAULT`, `crates/server/shamir-server/src/engine/db_handler/config.rs`; configurable: `security.cursors.max_cursor_page_size`) | Same `CursorLimitsConfig` defaults and wiring (`crates/server/shamir-server/src/boot/config/limits.rs`; `server_launcher/launch.rs:477–481`); enforcement `crates/server/shamir-server/src/engine/db_handler/cursor_handlers/handlers.rs` | `invalid_page_size`, display `page_size must be between 1 and ...` (`crates/server/shamir-server/src/engine/db_handler/handler/core.rs`; `crates/query/shamir-query-types/src/ops/batch/core/batch_error.rs`). |
 
+## Experimental mcp-jack settings
+
+The mcp-jack integration is experimental and unaudited; this build has no such listener yet. `security.jack_listener.enabled: true` is refused by startup and `shamir-server --config <file> check`. When disabled, no JACK port is opened and no signing-key file is created.
+
+| Area | Limit / default | Source and enforcement | Observed behavior |
+|---|---|---|---|
+| JACK request body | 1 MiB (`security.jack_listener.max_request_bytes`) | `JackListenerConfig` in `crates/server/shamir-server/src/boot/config/jack_listener.rs`; checked by `Config::validate` | Zero is refused. Not enforced yet: this build has no listener. |
+| JACK reply body | 1 MiB (`security.jack_listener.max_reply_bytes`) | Same configuration and validation | Zero is refused. Not enforced yet: this build has no listener. |
+| JACK session idle | 900 seconds / 15 minutes (`security.jack_listener.idle_timeout_secs`) | Same configuration and validation | Zero is refused. Not enforced yet: this build has no listener. |
+| JACK encryption | `required` | `JackEncryptionConfig` and `jack_listener::validate` | `optional` is accepted only when a configured bind address is loopback; public addresses are refused. |
+
+The address is an optional `SocketAddr`; a non-empty malformed value is refused, and configuring an address requires a nonempty `audience`. The audience is explicit and may not contain control characters. The `jack-public-key` offline command creates the server answer-signing key if absent and prints its public key and key id for out-of-band pinning. `key enroll --key-file` accepts an exact 32-byte raw seed or the existing 64-character hex form. `replace-server-key` rotates an existing answer key. These settings do not bind or create files while `enabled` is false.
+
 ## What the limits do not cover
 
 - **Catalog size:** no general count quota for databases, repositories, tables

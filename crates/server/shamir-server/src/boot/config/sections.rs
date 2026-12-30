@@ -41,6 +41,7 @@ section_deserializers! {
     tx => "security.tx",
     cursors => "security.cursors",
     rest_listener => "security.rest_listener",
+    jack_listener => "security.jack_listener",
     audit => "audit",
     observability => "observability",
     replication => "replication",

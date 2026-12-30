@@ -14,7 +14,7 @@ type Rec = Record<string, unknown>;
 /** Reads and idempotent closes among the top-level requests. */
 const REQUESTS: ReadonlySet<string> = new Set([
   'ping', 'wait_for_visibility', 'status', 'get_record', 'list_auth_keys', 'get_ddl_op_status',
-  'create_cursor', 'cancel_cursor', 'tx_rollback', 'repl', 'open_rest_session', 'issue_rest_nonces',
+  'cancel_cursor', 'tx_rollback', 'repl', 'open_rest_session', 'issue_rest_nonces',
 ]);
 
 /** Reads and idempotent operations among the batch ops. */

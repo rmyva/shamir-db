@@ -35,7 +35,6 @@ impl LostOutcome {
             | DbRequest::GetRecord { .. }
             | DbRequest::ListAuthKeys { .. }
             | DbRequest::GetDdlOpStatus { .. }
-            | DbRequest::CreateCursor { .. }
             | DbRequest::CancelCursor { .. }
             | DbRequest::TxRollback { .. }
             | DbRequest::Repl(_)
