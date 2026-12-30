@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
+use rmpv::Value;
 use serde::Deserialize;
+use serde_json::Value as Json;
 
 use crate::wire::tests::wire_dictionary::scan::wire_dictionary_scan_authorization::snapshot_json;
 
@@ -47,6 +49,9 @@ pub(in super::super) struct Member {
     pub(in super::super) serde: Vec<Fact>,
     #[serde(default)]
     pub(in super::super) wire_shape: MemberShape,
+    /// The value of the member where it is not there, as it is on the wire.
+    #[serde(default)]
+    pub(in super::super) default_value: Option<Json>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -64,11 +69,28 @@ pub(in super::super) struct TypeShape {
     pub(in super::super) written_as: Option<String>,
     pub(in super::super) one_of: Vec<String>,
     pub(in super::super) tagged: Option<Tagged>,
-    pub(in super::super) bare: BTreeMap<String, String>,
+    pub(in super::super) bare: BTreeMap<String, Forms>,
     pub(in super::super) shared: BTreeMap<String, (String, String)>,
     pub(in super::super) split: BTreeMap<String, Vec<String>>,
     pub(in super::super) never: Vec<String>,
     pub(in super::super) only_in: BTreeMap<String, Vec<String>>,
+}
+
+/// The wire types of a bare variant: one, or a list where it has several.
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(in super::super) enum Forms {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl Forms {
+    pub(in super::super) fn each(&self) -> &[String] {
+        match self {
+            Self::One(text) => std::slice::from_ref(text),
+            Self::Several(texts) => texts,
+        }
+    }
 }
 
 /// `wire_shape` of a member.
@@ -205,6 +227,71 @@ impl Member {
                 && !has(&self.serde, "with")
                 && !has(&self.serde, "deserialize_with")
     }
+
+    /// Whether nil is a value of the member, other than its absence: in an
+    /// option that is always written, and in an option of an option.
+    pub(in super::super) fn has_nil(&self) -> Result<bool, String> {
+        Ok(match self.wire_type()? {
+            Ty::Generic(head, arguments) if head == "Option" => {
+                let inner = arguments.first();
+                let twice = matches!(inner, Some(Ty::Generic(inner, _)) if inner == "Option");
+                twice || !self.may_be_skipped()
+            }
+            _ => false,
+        })
+    }
+
+    /// What the member stands for where it is not there; a member that may be
+    /// skipped is left out for this value.
+    pub(in super::super) fn absent_value(&self) -> Result<Value, String> {
+        if let Some(value) = &self.default_value {
+            return raw(value);
+        }
+        let ty = self.wire_type()?;
+        let head = match &ty {
+            Ty::Name(name) | Ty::Generic(name, _) => name.as_str(),
+            Ty::Array(..) | Ty::Tuple(_) => "",
+        };
+        Ok(match head {
+            "Option" => Value::Nil,
+            "bool" => Value::from(false),
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i64" => Value::from(0),
+            "String" => Value::from(""),
+            "Vec" | "TSet" => Value::Array(Vec::new()),
+            "TMap" | "BTreeMap" => Value::Map(Vec::new()),
+            _ => {
+                return Err(format!(
+                    "{ty:?} has no zero, a default needs `default_value`"
+                ))
+            }
+        })
+    }
+}
+
+/// JSON as MessagePack; the keys of a map are the numbers of members.
+fn raw(value: &Json) -> Result<Value, String> {
+    Ok(match value {
+        Json::Null => Value::Nil,
+        Json::Bool(value) => Value::from(*value),
+        Json::Number(number) => match (number.as_u64(), number.as_i64()) {
+            (Some(number), _) => Value::from(number),
+            (None, Some(number)) => Value::from(number),
+            (None, None) => return Err(format!("{number} is no integer")),
+        },
+        Json::String(text) => Value::from(text.as_str()),
+        Json::Array(items) => Value::Array(items.iter().map(raw).collect::<Result<_, _>>()?),
+        Json::Object(members) => {
+            let mut map = BTreeMap::new();
+            for (number, value) in members {
+                let id: u64 = number
+                    .parse()
+                    .map_err(|_| format!("{number} is no number"))?;
+                map.insert(id, raw(value)?);
+            }
+            let entries = map.into_iter().map(|(id, value)| (Value::from(id), value));
+            Value::Map(entries.collect())
+        }
+    })
 }
 
 /// The numbered members of a map, a flattened struct expanded in its place.

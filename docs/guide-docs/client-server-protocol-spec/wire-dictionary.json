@@ -78,7 +78,8 @@
          "name": "default",
          "value": "default_query_version"
         }
-       ]
+       ],
+       "default_value": 0
       },
       {
        "name": "db",
@@ -122,7 +123,8 @@
          "name": "default",
          "value": "default_query_version"
         }
-       ]
+       ],
+       "default_value": 0
       },
       {
        "name": "db",
@@ -191,7 +193,8 @@
          "name": "default",
          "value": "default_query_version"
         }
-       ]
+       ],
+       "default_value": 0
       },
       {
        "name": "db",
@@ -241,7 +244,8 @@
          "name": "default",
          "value": "default_query_version"
         }
-       ]
+       ],
+       "default_value": 0
       },
       {
        "name": "db",
@@ -279,7 +283,8 @@
          "name": "default",
          "value": "default_query_version"
         }
-       ]
+       ],
+       "default_value": 0
       },
       {
        "name": "visibility_wait",
@@ -450,7 +455,8 @@
          "name": "default",
          "value": "default_query_version"
         }
-       ]
+       ],
+       "default_value": 0
       },
       {
        "name": "db",
@@ -5786,7 +5792,8 @@
        "name": "default",
        "value": "default_return"
       }
-     ]
+     ],
+     "default_value": true
     },
     {
      "name": "after",
@@ -5939,7 +5946,8 @@
        "name": "default",
        "value": "default_max_queries"
       }
-     ]
+     ],
+     "default_value": 50
     },
     {
      "name": "max_dependency_depth",
@@ -5950,7 +5958,8 @@
        "name": "default",
        "value": "default_max_dependency_depth"
       }
-     ]
+     ],
+     "default_value": 10
     },
     {
      "name": "max_execution_time_secs",
@@ -5961,7 +5970,8 @@
        "name": "default",
        "value": "default_max_execution_time_secs"
       }
-     ]
+     ],
+     "default_value": 30
     },
     {
      "name": "max_result_size",
@@ -5972,7 +5982,8 @@
        "name": "default",
        "value": "default_max_result_size"
       }
-     ]
+     ],
+     "default_value": 10485760
     },
     {
      "name": "max_nesting_depth",
@@ -5983,7 +5994,8 @@
        "name": "default",
        "value": "default_max_nesting_depth"
       }
-     ]
+     ],
+     "default_value": 4
     },
     {
      "name": "max_iterations",
@@ -5994,7 +6006,8 @@
        "name": "default",
        "value": "default_max_iterations"
       }
-     ]
+     ],
+     "default_value": 1000
     },
     {
      "name": "max_total_queries",
@@ -6005,7 +6018,8 @@
        "name": "default",
        "value": "default_max_total_queries"
       }
-     ]
+     ],
+     "default_value": 10000
     },
     {
      "name": "max_total_work",
@@ -6016,7 +6030,8 @@
        "name": "default",
        "value": "default_max_total_work"
       }
-     ]
+     ],
+     "default_value": 1000000
     },
     {
      "name": "max_page_size",
@@ -6027,7 +6042,8 @@
        "name": "default",
        "value": "default_max_page_size"
       }
-     ]
+     ],
+     "default_value": 100000
     },
     {
      "name": "max_offset",
@@ -6038,7 +6054,8 @@
        "name": "default",
        "value": "default_max_offset"
       }
-     ]
+     ],
+     "default_value": 1000000
     }
    ]
   },
@@ -6178,7 +6195,8 @@
        "value": "default_return_all"
       }
      ],
-     "numeric_id": 8
+     "numeric_id": 8,
+     "default_value": true
     },
     {
      "name": "return_only",
@@ -6209,7 +6227,19 @@
        "value": "BatchLimits::default"
       }
      ],
-     "numeric_id": 10
+     "numeric_id": 10,
+     "default_value": {
+      "0": 50,
+      "1": 10,
+      "2": 30,
+      "3": 10485760,
+      "4": 4,
+      "5": 1000,
+      "6": 10000,
+      "7": 1000000,
+      "8": 100000,
+      "9": 1000000
+     }
     },
     {
      "name": "scopes",
@@ -6432,7 +6462,8 @@
        "name": "default",
        "value": "default_materialized"
       }
-     ]
+     ],
+     "default_value": true
     },
     {
      "name": "visibility",
@@ -7257,7 +7288,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "hand-written serde impl (numeric_serde macro over the private numeric mirror): target is pinned to 3 and decoded only from strict unsigned markers that fit u8; table/repo are recovered from the request",
+   "reason": "hand-written serde impl (numeric_serde macro over the private numeric mirror): target is always 3, the number of ListOp::Indexes and decoded only from strict unsigned markers that fit u8; table/repo are recovered from the request",
    "serde": [],
    "fields": [
     {
@@ -7329,7 +7360,8 @@
       {
        "name": "default"
       }
-     ]
+     ],
+     "default_value": 1
     },
     {
      "name": "fields",
@@ -7802,7 +7834,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -7940,7 +7973,8 @@
        "name": "default"
       }
      ],
-     "numeric_id": 2
+     "numeric_id": 2,
+     "default_value": 0
     }
    ]
   },
@@ -7971,7 +8005,8 @@
       {
        "name": "default"
       }
-     ]
+     ],
+     "default_value": 0
     },
     {
      "name": "initial",
@@ -8063,7 +8098,13 @@
        "name": "default",
        "value": "default_select"
       }
-     ]
+     ],
+     "default_value": {
+      "0": [
+       0
+      ],
+      "1": false
+     }
     },
     {
      "name": "where",
@@ -8119,7 +8160,8 @@
        "name": "skip_serializing_if",
        "value": "Pagination::is_none"
       }
-     ]
+     ],
+     "default_value": 3
     },
     {
      "name": "count_total",
@@ -8147,7 +8189,8 @@
        "name": "skip_serializing_if",
        "value": "Temporal::is_latest"
       }
-     ]
+     ],
+     "default_value": 0
     },
     {
      "name": "with_version",
@@ -9267,7 +9310,8 @@
         {
          "name": "default"
         }
-       ]
+       ],
+       "default_value": 0
       }
      ]
     }
@@ -9629,7 +9673,8 @@
        "name": "deserialize_with",
        "value": "nil_preserving_query_result_value"
       }
-     ]
+     ],
+     "wire_shape": {"as": "Option<Option<QueryResultValue>>"}
     },
     {
      "name": "explain",
@@ -10530,7 +10575,8 @@
          "name": "default",
          "value": "default_fts_mode"
         }
-       ]
+       ],
+       "default_value": "and"
       },
       {
        "name": "limit",
@@ -11610,7 +11656,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -11752,7 +11799,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "config",
@@ -11790,7 +11838,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -11822,7 +11871,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "patch",
@@ -12004,7 +12054,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "scope",
@@ -12056,7 +12107,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "limit",
@@ -12117,7 +12169,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "retention",
@@ -12552,7 +12605,8 @@
        "name": "skip_serializing_if",
        "value": "FkAction::is_no_action"
       }
-     ]
+     ],
+     "default_value": 0
     },
     {
      "name": "on_update",
@@ -12566,7 +12620,8 @@
        "name": "skip_serializing_if",
        "value": "FkAction::is_no_action"
       }
-     ]
+     ],
+     "default_value": 0
     }
    ]
   },
@@ -12625,7 +12680,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "schema",
@@ -12677,7 +12733,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "rule",
@@ -12715,7 +12772,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "path",
@@ -12753,7 +12811,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -12785,7 +12844,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "if_not_exists",
@@ -12859,7 +12919,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "hmac",
@@ -12933,7 +12994,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -12971,7 +13033,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -13477,7 +13540,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "index_type",
@@ -13675,7 +13739,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "hmac",
@@ -13766,7 +13831,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "if_exists",
@@ -13956,7 +14022,8 @@
          "name": "default",
          "value": "default_repo"
         }
-       ]
+       ],
+       "default_value": "main"
       }
      ]
     },
@@ -13986,7 +14053,8 @@
          "name": "default",
          "value": "default_repo"
         }
-       ]
+       ],
+       "default_value": "main"
       }
      ]
     },
@@ -14700,7 +14768,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "table",
@@ -14756,7 +14825,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     },
     {
      "name": "table",
@@ -14800,7 +14870,8 @@
        "name": "default",
        "value": "default_repo"
       }
-     ]
+     ],
+     "default_value": "main"
     }
    ]
   },
@@ -14934,7 +15005,8 @@
       {
        "name": "default"
       }
-     ]
+     ],
+     "default_value": 0
     },
     {
      "name": "mode",
@@ -14944,7 +15016,8 @@
       {
        "name": "default"
       }
-     ]
+     ],
+     "default_value": 0
     }
    ]
   },
@@ -15492,7 +15565,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "the stored catalogue row under the numbers of SubscriptionCatalogueRow; a member the row lacks is left out",
+   "reason": "the stored catalogue row under the numbers of SubscriptionCatalogueRow; the codec writes the members the row holds, and the rows the server stores hold 0 to 7 always",
    "wire_shape": {"as": "SubscriptionCatalogueRow"},
    "serde": [],
    "fields": [
@@ -17743,15 +17816,16 @@
    "impl": "hand_written",
    "verdict": "named",
    "reason": "value with names for keys (alias of Value<String>): plain MessagePack without variant numbers",
-   "wire_shape": {"bare": {"Null": "nil", "Bool": "bool", "Int": "i64", "F64": "f64", "Dec": "text<Decimal>", "Big": "text<BigInt>", "Str": "String", "Bin": "bin", "List": "Vec<QueryValue>", "Set": "Vec<QueryValue>", "Map": "TMap<String, QueryValue>"}},
-   "serde": []
+   "wire_shape": {"bare": {"Null": "nil", "Bool": "bool", "Int": "i64", "F64": "f64", "Dec": "text<Decimal>", "Big": ["u64", "text<BigInt>"], "Str": "String", "Bin": "bin", "List": "Vec<QueryValue>", "Set": "Vec<QueryValue>", "Map": "TMap<String, QueryValue>"}},
+   "serde": [],
+   "variants": []
   },
   "TMap": {
    "crate": "shamir-collections",
    "kind": "map",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "generic type alias TMap<K, V> = IndexMap<K, V, THasher>; wire instantiations: TMap<String, QueryEntry>, TMap<String, u64>, TMap<String, QueryResult>, TMap<String, TMap<String, EdgeKind>>, TMap<String, InternerDelta>, TMap<String, FilterValue>; insertion-order map with string keys",
+   "reason": "generic type alias TMap<K, V> = IndexMap<K, V, THasher>: a map in insertion order; its keys are strings, field ids or slots, as the type of the member says",
    "serde": [],
    "fields": []
   },
@@ -18326,7 +18400,8 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
-     ]
+     ],
+     "wire_shape": {"as": "Option<Option<DVal>>"}
     },
     {
      "name": "commit_version",
@@ -18363,7 +18438,7 @@
    "kind": "enum",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "hand-written serde impl (lane 1, #2028): the slot-qualified grant union at results[alias].value — a ONE-ENTRY unsigned map {9: SubscribeGrant} / {10: UnsubscribeGrant}. The tags deliberately SKIP the record-only hole 0..=8 (reserved by ReplyTypeId: 0-2 export, 3 forbidden, 4 changes-since, 5-7 migration, 8 replication status) and are NOT the declaration order of the enum (Subscribe=0, Unsubscribe=1); 9/10 are refused in records and 0-8 are refused in a grant slot. No new QueryRecord::TypedReply case; the public QueryResult.value type is unchanged (Option<QueryValue>) — the union is reachable ONLY as an independent root, registered exclusively at the executed subscribe/unsubscribe alias slot via the request-directed slot reader (context.rs). A second entry, a wrong tag, a named lookalike and a data lookalike ({sub:7}) are refused. Legacy named projection stays byte-identical via to_named_value. Frozen by grant_tests.rs and refusal_tests.rs and the shared vectors.",
+   "reason": "hand-written serde impl (lane 1, #2028): the slot-qualified grant union at results[alias].value — a ONE-ENTRY unsigned map {9: SubscribeGrant} / {10: UnsubscribeGrant}. The tags deliberately SKIP the record-only hole 0..=8 (reserved by ReplyTypeId: 0-2 export, 3 forbidden, 4 changes-since, 5-7 migration, 8 replication status) and are NOT the declaration order of the enum (Subscribe=0, Unsubscribe=1); 9/10 are refused in records and 0-8 are refused in a grant slot. No new QueryRecord::TypedReply case; it stands in QueryResult.value as QueryResultValue::Grant, registered exclusively at the executed subscribe/unsubscribe alias slot via the request-directed slot reader (context.rs). A second entry, a wrong tag, a named lookalike and a data lookalike ({sub:7}) are refused. Frozen by grant_tests.rs and refusal_tests.rs and the shared vectors.",
    "serde": [],
    "reserved": [
     0,
@@ -18415,7 +18490,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "derived-serialize/manual-deserialize (lane 1, #2028): the encode half is the plain derive (declaration order below), the decode half is the hand-written strict visitor (grant.rs SubscribeGrantVisitor) — numeric map {0 subscription_grant:true, 1 sources_count:u64, 2 sub?:u64, 3 error?:WireFault}. Validity on decode: the marker must be true; sub (granted stream id) and error (per-alias cap refusal) are mutually exclusive; a granted stream always carries sub; a cap refusal carries error and no id; duplicates and unknown ids refused. The legacy named projection (to_named_value) stays byte-identical to today's dynamic QueryValue map, including the historical as-i64 cast at the named boundary. Frozen by grant_tests.rs and the shared vectors.",
+   "reason": "hand-written strict numeric codec (grant.rs), the same rules when it writes and when it reads: the marker is true, and exactly one of sub (the id of the granted stream) and error (why there is none) is there",
    "serde": [],
    "fields": [
     {
@@ -18466,7 +18541,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "derived-serialize/manual-deserialize (lane 1, #2028): the encode half is the plain derive (declaration order below), the decode half is the hand-written strict visitor (grant.rs UnsubscribeGrantVisitor) — numeric map {0 unsubscribe_grant:true, 1 sub_id:u64}. sub_id echoes the ORIGINAL unsigned id the request asked to remove, including u64::MAX — never the historical as-i64 named cast. The legacy named projection (to_named_value) stays byte-identical. Frozen by grant_tests.rs and the shared vectors.",
+   "reason": "hand-written strict numeric codec (grant.rs): the marker is true, and sub_id is the unsigned id the request asked to remove, up to u64::MAX",
    "serde": [],
    "fields": [
     {
@@ -18575,7 +18650,7 @@
    "impl": "hand_written",
    "verdict": "indexed",
    "reason": "hand-written numeric codec: a source field is its bare path of field ids, an output column and the record id are numbered",
-   "wire_shape": {"bare": {"Source": "IdPath"}},
+   "wire_shape": {"bare": {"Source": "IdPath"}, "only_in": {"Output": ["SelectItem::Field.path", "SelectExpr::Field.path", "OrderByItem.field", "Filter::Eq.field", "Filter::Ne.field", "Filter::Gt.field", "Filter::Gte.field", "Filter::Lt.field", "Filter::Lte.field", "Filter::Like.field", "Filter::ILike.field", "Filter::Regex.field", "Filter::IsNull.field", "Filter::IsNotNull.field", "Filter::In.field", "Filter::NotIn.field", "Filter::Contains.field", "Filter::ContainsAny.field", "Filter::ContainsAll.field", "Filter::Between.field", "Filter::Exists.field", "Filter::NotExists.field", "Filter::FieldEq.field", "Filter::Fts.field", "Filter::VectorSimilarity.field", "Filter::Computed.field", "FilterValue::FieldRef.path"]}},
    "serde": [],
    "variants": [
     {
@@ -18641,8 +18716,9 @@
    "impl": "hand_written",
    "verdict": "indexed",
    "reason": "document value: plain MessagePack, with field ids as the keys of a map and two extension types",
-   "wire_shape": {"bare": {"Null": "nil", "Bool": "bool", "Int": "i64", "Uint": "u64", "Float": "f64", "Binary": "bin", "String": "String", "Array": "Vec<DVal>", "Map": "TMap<field_key, DVal>", "Executable": "ext1<FilterValue>", "ReflectiveKey": "ext2<(u64, FieldId)>"}, "only_in": {"Executable": ["InsertOp.records_idmsgpack", "SetOp.key", "SetOp.value", "UpdateOp.set"], "ReflectiveKey": ["QueryRecord::Full.value", "QueryRecord::Projection.value", "QueryRecord::Result.value", "QueryResultValue::Call"]}},
-   "serde": []
+   "wire_shape": {"bare": {"Null": "nil", "Bool": "bool", "Int": "i64", "Uint": "u64", "Float": "f64", "Binary": "bin", "String": "String", "Array": "Vec<DVal>", "Map": "TMap<field_key, DVal>", "Executable": "ext1<FilterValue>", "ReflectiveKey": "ext2<(u64, FieldId)>"}, "only_in": {"Executable": ["InsertOp.records_idmsgpack", "SetOp.key", "SetOp.value", "UpdateOp.set"], "ReflectiveKey": ["QueryRecord::Full.value", "QueryRecord::Projection.value", "QueryRecord::Result.value", "QueryResultValue::Call"], "Map": ["InsertOp.records_idmsgpack", "UpdateOp.set", "SetOp.key", "SetOp.value", "Pagination::After.key", "QueryRecord::Full.value", "QueryRecord::Projection.value", "FilterValue::LiteralDocument.value", "ConstraintsDto.one_of", "FieldRuleDto.one_of", "CreateIndexOp.functional_args", "FieldRuleWire.one_of", "SubscriptionKeyRecord.key", "SubscriptionRecord.key", "SubscriptionRecord.value", "QueryResultValue::Call"]}},
+   "serde": [],
+   "variants": []
   },
   "WireFaultCode": {
    "crate": "shamir-query-types",
@@ -19629,7 +19705,7 @@
    "impl": "hand_written",
    "verdict": "indexed",
    "reason": "hand-written numeric codec: a list index and an index from the end share number 1, the sign tells them apart",
-   "wire_shape": {"shared": {"IndexFromEnd": ["Index", "i64"]}},
+   "wire_shape": {"shared": {"IndexFromEnd": ["Index", "i64"]}, "only_in": {"All": ["RefStep.steps"], "Count": ["RefStep.steps"], "ProjectedColumn": ["RefStep.steps"], "Identity": ["RefStep.steps"], "NestedResult": ["RefStep.steps"], "IndexFromEnd": ["FilterValue::Navigation.steps"]}},
    "serde": [],
    "variants": [
     {
@@ -19746,7 +19822,8 @@
    "verdict": "indexed",
    "reason": "request-directed result value: a stored call gives Call, a nested batch SubBatch, for_each Loop, subscribe and unsubscribe Grant; nothing in the bytes says which one it is",
    "wire_shape": {"bare": {"Call": "DVal", "SubBatch": "BTreeMap<OpSlot, QueryResult>", "Loop": "Vec<BTreeMap<OpSlot, QueryResult>>", "Grant": "SubscriptionResultValue"}, "never": ["Unresolved", "UnresolvedRaw"]},
-   "serde": []
+   "serde": [],
+   "variants": []
   },
   "DictionaryReceipt": {
    "crate": "shamir-query-types",

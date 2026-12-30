@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rmpv::Value;
 
-use super::dictionary::{numbered, numbers, Dictionary, Entry, Member, Tagged, Ty, Variant};
+use super::dictionary::{numbered, numbers, Dictionary, Entry, Forms, Member, Tagged, Ty, Variant};
 use super::places::only_member;
 
 type Fit = Result<(), String>;
@@ -195,7 +195,7 @@ impl Reader<'_> {
                 }
             }
         }
-        self.any(shape.bare.values(), value, at)
+        self.any(shape.bare.values().flat_map(Forms::each), value, at)
     }
 
     fn payload(&self, name: &str, variant: &Variant, value: &Value, at: &str) -> Fit {

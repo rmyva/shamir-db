@@ -355,6 +355,76 @@ class WireNumbers(unittest.TestCase):
 
 
 
+class WireShapes(unittest.TestCase):
+    """What the ordinary rule does not describe may not change unnoticed."""
+
+    def setUp(self):
+        self.base = json.loads((ROOT / check.DICTIONARY).read_text(encoding="utf-8"))
+        self.head = copy.deepcopy(self.base)
+
+    def shape(self, name, member=None):
+        entry = self.head["types"][name]
+        if member is not None:
+            entry = next(f for f in entry["fields"] if f["name"] == member)
+        return entry["wire_shape"]
+
+    def assert_one_finding(self, place):
+        findings = check.compare(self.base, self.head)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertTrue(findings[0].startswith(place + ": "), findings)
+
+    def test_a_flattened_struct_keeps_its_first_number(self):
+        self.shape("FieldRuleDto", "constraints")["flatten"] = 4
+        self.assert_one_finding("FieldRuleDto.constraints")
+
+    def test_an_extension_keeps_its_type(self):
+        self.shape("DVal")["bare"]["Executable"] = "ext3<FilterValue>"
+        self.assert_one_finding("DVal")
+
+    def test_a_tag_keeps_its_form(self):
+        self.shape("RepoReceiptDto")["tagged"] = "members"
+        self.assert_one_finding("RepoReceiptDto")
+
+    def test_a_shared_number_does_not_move(self):
+        self.shape("NavStep")["shared"]["IndexFromEnd"] = ["ProjectedColumn", "i64"]
+        self.assert_one_finding("NavStep")
+
+    def test_a_tuple_keeps_its_order(self):
+        self.shape("ScopeTable")["as"] = "(bin16, String)"
+        self.assert_one_finding("ScopeTable")
+
+    def test_a_split_variant_keeps_its_numbers(self):
+        self.shape("SchemaReceiptDto")["split"]["Mutation"].reverse()
+        self.assert_one_finding("SchemaReceiptDto")
+
+    def test_a_shape_is_neither_dropped_nor_put_on_an_old_member(self):
+        del self.head["types"]["RecordId"]["wire_shape"]
+        self.assert_one_finding("RecordId")
+        self.head = copy.deepcopy(self.base)
+        self.head["types"]["CreateDbOp"]["fields"][0]["wire_shape"] = {"as": "bin"}
+        self.assert_one_finding("CreateDbOp.create_db")
+
+    def test_new_variants_forms_types_and_places_pass(self):
+        value = self.shape("DVal")
+        value["bare"]["Decimal"] = "ext3<String>"
+        value["only_in"]["Map"].pop()
+        self.shape("QueryValue")["bare"]["Big"].append("bin")
+        self.shape("TableRef")["one_of"].append("u64")
+        self.head["types"]["NewReply"] = {
+            "kind": "struct",
+            "wire_shape": {"as": "bin"},
+            "fields": [],
+        }
+        self.assertEqual(check.compare(self.base, self.head), [])
+
+    def test_a_base_without_the_vocabulary_is_not_compared(self):
+        for entry in self.base["types"].values():
+            holders = [entry] + entry.get("variants", [])
+            for holder in [entry] + [f for h in holders for f in h.get("fields", [])]:
+                holder.pop("wire_shape", None)
+        self.assertEqual(check.compare(self.base, self.head), [])
+
+
 class ReplyOptionalityTests(unittest.TestCase):
     """#2618: a success reply only gains optional members inside one major."""
 

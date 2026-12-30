@@ -4,7 +4,8 @@ use super::dictionary::{numbered, numbers, Dictionary, Entry, Member, Ty};
 
 #[derive(Clone)]
 pub(in super::super) struct Place {
-    /// `Type`, `Type.member`, `Enum::Variant` or `Enum::Variant.member`.
+    /// `Type`, `Type.member`, `Enum::Variant` or `Enum::Variant.member`; one
+    /// form of several is named after ` as `.
     pub(in super::super) name: String,
     pub(in super::super) ty: Ty,
     pub(in super::super) at: At,
@@ -45,8 +46,14 @@ pub(in super::super) fn places(dictionary: &Dictionary, name: &str) -> Result<Ve
         }
         return Ok(out);
     }
-    for (variant, text) in &shape.bare {
-        whole(format!("{name}::{variant}"), text)?;
+    for (variant, forms) in &shape.bare {
+        for text in forms.each() {
+            let form = match forms.each() {
+                [_] => String::new(),
+                _ => format!(" as {text}"),
+            };
+            whole(format!("{name}::{variant}{form}"), text)?;
+        }
     }
     match entry.kind.as_str() {
         "map" => whole(name.to_owned(), "TMap<String, u64>")?,

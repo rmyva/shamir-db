@@ -16,6 +16,12 @@ dictionary described another numbering than its codec there (#2832), and
 exactly the recorded former numbering may turn into exactly the recorded one
 of the codec.
 
+A ``wire_shape`` says where the ordinary rule does not describe the bytes: an
+extension type, a tag, the first number of a flattened struct.  It is compared
+with the base as well: what a type, a member or a variant had there stays, and
+one that had none does not get one.  ``only_in`` is left out, it says where a
+variant is accepted and not how it is written.
+
 While the protocol major (``CURRENT_QUERY_LANG_VERSION`` in db_message.rs) is
 unchanged, every type reachable from ``TypedReplyDto`` that already existed at
 the base may only gain OPTIONAL numbered members (serde ``default``) — in its
@@ -208,6 +214,63 @@ def numbers(entries):
             item["name"]
         )
     return out
+
+
+def shapes(dictionary):
+    """(place, the ``wire_shape`` there or {}) of every type and member."""
+    for name, entry in dictionary["types"].items():
+        yield name, entry.get("wire_shape", {})
+        owners = [(name, entry)]
+        owners.extend(
+            ("%s::%s" % (name, variant["name"]), variant)
+            for variant in entry.get("variants", [])
+        )
+        for owner, holder in owners:
+            for member in holder.get("fields", []):
+                yield "%s.%s" % (owner, member["name"]), member.get("wire_shape", {})
+
+
+def forms(texts):
+    """The wire types of a variant or of a type: one, or a list."""
+    return [texts] if isinstance(texts, str) else list(texts)
+
+
+def shape_findings(base, head):
+    """What is written in another way than at ``base``."""
+    before = dict(shapes(base))
+    if not any(before.values()):
+        return []  # a dictionary from before the vocabulary
+    findings = []
+    for place, now in shapes(head):
+        was = before.get(place)
+        if was is None:
+            continue
+        for key in ("as", "flatten", "tagged"):
+            if was.get(key) != now.get(key):
+                findings.append(
+                    "%s: `%s` was %s and now is %s"
+                    % (place, key, was.get(key), now.get(key))
+                )
+        # A further form may follow the ones that are there.
+        old, new = forms(was.get("one_of", [])), forms(now.get("one_of", []))
+        if new[: len(old)] != old or (new and not old):
+            findings.append("%s: `one_of` was %s and now is %s" % (place, old, new))
+        for key in ("bare", "shared", "split"):
+            old, new = was.get(key, {}), now.get(key, {})
+            for variant, how in old.items():
+                if variant not in new:
+                    findings.append("%s: `%s` lost %s" % (place, key, variant))
+                    continue
+                kept, written = forms(how), forms(new[variant])
+                same = written[: len(kept)] == kept
+                if key == "shared":
+                    same = written == kept
+                if not same:
+                    findings.append(
+                        "%s: `%s` had %s as %s and now has it as %s"
+                        % (place, key, variant, kept, written)
+                    )
+    return findings
 
 
 def self_findings(dictionary):
@@ -443,6 +506,7 @@ def compare(base, head, base_major=None, head_major=None, seeds=()):
     findings = self_findings(head) + removal_findings(head)
     if "numbering" not in base:
         return findings
+    findings.extend(shape_findings(base, head))
     corrected = corrected_scopes(base, head)
     findings.extend(
         finding

@@ -1,20 +1,20 @@
 //! The dictionary against the codecs (#2832). Every value here is made from
 //! the dictionary alone, goes through the codec and must come back byte for
 //! byte under the same names; what the vectors carry must be what the
-//! dictionary describes. A wrong number, wire type or optional member of any
-//! codec, handwritten ones included, fails with its name.
+//! dictionary describes. A wrong number, wire type, default or optional
+//! member of any codec, handwritten ones included, fails with its name.
 
 use rmpv::Value;
 use serde_bytes::ByteBuf;
 use shamir_collections::{TMap, TSet};
 use shamir_types::types::value::QueryValue;
 
-use super::codec::checks::{
-    retired_numbers_in_use, unfit_vectors, wrong_extension_places, wrong_optional_members,
-    wrong_places,
-};
-use super::shape::dictionary::{Dictionary, Entry, Fact};
+use super::codec::absent::wrong_absent_members;
+use super::codec::allowed::wrong_variant_places;
+use super::codec::checks::{retired_numbers_in_use, unfit_vectors, wrong_places, UNPROVEN_NAMES};
+use super::shape::dictionary::{Dictionary, Entry, Fact, Forms};
 use super::shape::fit::Reader;
+use super::shape::places::places;
 use crate::batch::{BatchRequest, BatchResponse, InternerDelta};
 use crate::read::query_result::QueryResultValue;
 use crate::read::QueryRecord;
@@ -36,15 +36,26 @@ fn every_place_of_the_dictionary_is_what_its_codec_reads_and_writes() {
 }
 
 #[test]
-fn a_member_may_be_missing_exactly_where_the_dictionary_says() {
-    let wrong = wrong_optional_members(&Dictionary::load());
-    assert_none("wrong `default` facts", &wrong);
+fn a_member_that_is_not_there_means_what_the_dictionary_says() {
+    let wrong = wrong_absent_members(&Dictionary::load());
+    assert_none("wrong defaults, empty values or nil", &wrong);
 }
 
 #[test]
-fn document_extensions_are_taken_exactly_where_the_dictionary_says() {
-    let wrong = wrong_extension_places(&Dictionary::load());
+fn every_variant_is_taken_exactly_where_the_dictionary_says() {
+    let wrong = wrong_variant_places(&Dictionary::load());
     assert_none("wrong `only_in` places", &wrong);
+}
+
+#[test]
+fn the_members_without_a_proven_name_exist() {
+    let dictionary = Dictionary::load();
+    let names = dictionary.types.keys();
+    let all = names.flat_map(|name| places(&dictionary, name).expect("the places of a type"));
+    let all: Vec<String> = all.map(|place| place.name).collect();
+    for name in UNPROVEN_NAMES {
+        assert!(all.iter().any(|place| place == name), "no member {name}");
+    }
 }
 
 #[test]
@@ -71,12 +82,38 @@ fn values_without_a_marker_of_their_own_are_written_as_described() {
     set.insert(QueryValue::Int(1));
     for (variant, value) in [
         ("Dec", QueryValue::Dec("1.5".parse().expect("a decimal"))),
-        ("Big", QueryValue::Big("15".parse().expect("an integer"))),
         ("Set", QueryValue::Set(set)),
     ] {
-        let text = &dictionary.entry("QueryValue").wire_shape.bare[variant];
+        let Forms::One(text) = &dictionary.entry("QueryValue").wire_shape.bare[variant] else {
+            panic!("{variant} has several forms");
+        };
         let bytes = wire_encode(&value).expect(variant);
         reader.read_as(text, &bytes).expect(variant);
+    }
+}
+
+/// A big integer has two forms: the plain unsigned number where it fits one
+/// and is no `Int`, else its text.
+#[test]
+fn a_big_integer_is_a_number_only_between_the_signed_and_the_unsigned_range() {
+    let dictionary = Dictionary::load();
+    let reader = Reader {
+        dictionary: &dictionary,
+    };
+    let [number, text] = dictionary.entry("QueryValue").wire_shape.bare["Big"].each() else {
+        panic!("a big integer has two forms");
+    };
+    for (value, form) in [
+        ("-9223372036854775809", text),
+        ("15", text),
+        ("9223372036854775807", text),
+        ("9223372036854775808", number),
+        ("18446744073709551615", number),
+        ("18446744073709551616", text),
+    ] {
+        let big = QueryValue::Big(value.parse().expect("an integer"));
+        let bytes = wire_encode(&big).expect(value);
+        reader.read_as(form, &bytes).expect(value);
     }
 }
 
@@ -156,7 +193,7 @@ fn what_is_never_on_the_wire_is_refused_by_the_encoder() {
 /// Former mistakes of the dictionary, put back, are reported at their place.
 #[test]
 fn a_wrong_description_of_a_handwritten_codec_is_reported() {
-    let spoiled: [Mistake; 8] = [
+    let spoiled: [Mistake; 10] = [
         ("GroupBy", "GroupBy.", |by| by.fields.truncate(2)),
         ("NavStep", "NavStep::All", |step| {
             step.variants[2].id = Some(3);
@@ -194,32 +231,121 @@ fn a_wrong_description_of_a_handwritten_codec_is_reported() {
                 members[3].id = Some(2);
             },
         ),
+        ("SubscribeGrant", "SubscribeGrant.sub", |grant| {
+            grant.fields[2].ty = "Option<String>".to_owned();
+        }),
+        ("SchemaReceiptDto", "SchemaReceiptDto::", |receipt| {
+            receipt.variants[0].id = Some(53);
+            receipt.variants[1].id = Some(52);
+        }),
     ];
     for (name, place, spoil) in spoiled {
-        let wrong = wrong_places(&with(name, spoil));
-        assert!(
-            wrong.iter().any(|error| error.starts_with(place)),
-            "{place} was not reported: {wrong:?}"
-        );
+        assert_reported(&wrong_places(&with(name, spoil)), place);
     }
 }
 
 #[test]
-fn an_invented_default_and_a_forgotten_extension_place_are_reported() {
-    let wrong = wrong_optional_members(&with("OrderByItem", |item| {
-        item.fields[1].serde.push(Fact {
-            name: "default".to_owned(),
-            value: None,
-        });
-    }));
-    assert_eq!(wrong.len(), 1, "{wrong:?}");
-    assert!(wrong[0].starts_with("OrderByItem.direction"), "{wrong:?}");
+fn a_wrong_description_of_an_absent_member_is_reported() {
+    let spoiled: [Mistake; 6] = [
+        ("OrderByItem", "OrderByItem.direction", |item| {
+            item.fields[1].default_value = Some(0.into());
+            item.fields[1].serde.push(Fact {
+                name: "default".to_owned(),
+                value: None,
+            });
+        }),
+        // Written always, said to be left out, and the other way round.
+        ("BatchLimits", "BatchLimits.max_offset", |limits| {
+            skipped(&mut limits.fields[9].serde);
+        }),
+        ("BackupSchedule", "BackupSchedule.window", |schedule| {
+            let window = schedule.fields.iter_mut().find(|own| own.name == "window");
+            let facts = &mut window.expect("a window").serde;
+            facts.retain(|fact| fact.name != "skip_serializing_if");
+        }),
+        ("BatchLimits", "BatchLimits.max_queries", |limits| {
+            limits.fields[0].default_value = Some(51.into());
+        }),
+        // Nil is a value there, not the absence of one.
+        ("SubscriptionRecord", "SubscriptionRecord.value", |record| {
+            record.fields[3].wire_shape.written_as = None;
+        }),
+        ("QueryResult", "QueryResult.value", |result| {
+            let value = result.fields.iter_mut().find(|own| own.name == "value");
+            value.expect("a value").wire_shape.written_as = None;
+        }),
+    ];
+    for (name, place, spoil) in spoiled {
+        assert_reported(&wrong_absent_members(&with(name, spoil)), place);
+    }
+}
 
-    let wrong = wrong_extension_places(&with("DVal", |value| {
-        let places = value.wire_shape.only_in.get_mut("ReflectiveKey");
-        places.expect("the places of a field reference").clear();
+fn skipped(facts: &mut Vec<Fact>) {
+    facts.push(Fact {
+        name: "skip_serializing_if".to_owned(),
+        value: None,
+    });
+}
+
+#[test]
+fn a_wrong_place_of_a_variant_is_reported() {
+    let spoiled: [Mistake; 4] = [
+        (
+            "DVal",
+            "DVal::ReflectiveKey at QueryRecord::Full.value",
+            |value| {
+                let places = value.wire_shape.only_in.get_mut("ReflectiveKey");
+                places.expect("the places of a field reference").clear();
+            },
+        ),
+        (
+            "NavStep",
+            "NavStep::All at FilterValue::Navigation.steps",
+            |step| {
+                step.wire_shape.only_in.remove("All");
+            },
+        ),
+        (
+            "NavStep",
+            "NavStep::IndexFromEnd at RefStep.steps",
+            |step| {
+                let places = step.wire_shape.only_in.get_mut("IndexFromEnd");
+                places
+                    .expect("the places of an index")
+                    .push("RefStep.steps".to_owned());
+            },
+        ),
+        (
+            "FieldTarget",
+            "FieldTarget::Output: an unknown place",
+            |target| {
+                let places = target.wire_shape.only_in.get_mut("Output");
+                places
+                    .expect("the places of an output")
+                    .push("Nowhere".to_owned());
+            },
+        ),
+    ];
+    for (name, place, spoil) in spoiled {
+        assert_reported(&wrong_variant_places(&with(name, spoil)), place);
+    }
+}
+
+#[test]
+fn a_live_number_is_no_retired_one() {
+    let wrong = retired_numbers_in_use(&with("GroupBy", |by| {
+        by.fields.pop();
+        by.reserved.push(2);
     }));
-    assert_eq!(wrong.len(), 4, "{wrong:?}");
+    assert_reported(&wrong, "GroupBy, number 2");
+}
+
+#[track_caller]
+fn assert_reported(wrong: &[String], place: &str) {
+    assert!(
+        wrong.iter().any(|error| error.starts_with(place)),
+        "{place} was not reported: {wrong:?}"
+    );
 }
 
 fn with(name: &str, spoil: fn(&mut Entry)) -> Dictionary {

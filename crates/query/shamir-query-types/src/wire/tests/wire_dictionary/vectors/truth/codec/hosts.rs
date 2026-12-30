@@ -38,6 +38,9 @@ const OWN: &[(&str, RoundtripFn)] = &[
     ),
 ];
 
+/// Its host reads this form and writes the other one, of [`FieldRuleDto`].
+pub(in super::super) const DECODE_ONLY: &str = "FieldRuleWire";
+
 /// The result value is read as the kind the request asked for.
 pub(in super::super) const RESULT_VALUE: &str = "QueryResultValue";
 

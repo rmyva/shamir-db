@@ -55,15 +55,14 @@ impl<'d> Truth<'d> {
         Ok(())
     }
 
-    /// Send a value of the type `name`, made for `place`, inside whatever type
-    /// has a codec, and require the same bytes back. The answer is the `Debug`
-    /// text of what the codec read; a refusal of the codec is `Refused`.
-    pub(in super::super) fn send(
-        &self,
-        name: &str,
-        place: &str,
+    /// The value of the type `name`, made for `place`, inside whatever type
+    /// has a codec, with the names of that type and place.
+    fn lift<'v>(
+        &'v self,
+        name: &'v str,
+        place: &'v str,
         value: Value,
-    ) -> Result<String, Refusal> {
+    ) -> Result<(&'v str, &'v str, Value), Refusal> {
         let (mut name, mut place, mut value) = (name, place, value);
         while !self.hosts.has(name) {
             let parent = self.parents.get(name);
@@ -73,16 +72,41 @@ impl<'d> Truth<'d> {
             value = self.maker.put(owner, stands, Some(inner))?;
             (name, place) = (owner, &stands.name);
         }
-        let bytes = encode(&value);
-        let sent = self.hosts.send(name, place, &bytes);
-        let sent =
-            sent.map_err(|error| Refusal::Codec(format!("{name} refuses {value}: {error}")))?;
-        if sent.bytes == bytes {
-            return Ok(sent.debug);
+        Ok((name, place, value))
+    }
+
+    /// Send a value of the type `name`, made for `place`, and require the same
+    /// bytes back. The answer is the `Debug` text of what the codec read.
+    pub(in super::super) fn send(
+        &self,
+        name: &str,
+        place: &str,
+        value: Value,
+    ) -> Result<String, Refusal> {
+        self.becomes(name, place, value.clone(), value)
+    }
+
+    /// Send `sent` and require that the codec writes it as `back`.
+    pub(in super::super) fn becomes(
+        &self,
+        name: &str,
+        place: &str,
+        sent: Value,
+        back: Value,
+    ) -> Result<String, Refusal> {
+        let (host, at, sent) = self.lift(name, place, sent)?;
+        let (_, _, back) = self.lift(name, place, back)?;
+        let written = self.hosts.send(host, at, &encode(&sent));
+        let written = written.map_err(|error| Refusal::Codec {
+            sent: format!("{host} {sent}"),
+            error,
+        })?;
+        if written.bytes == encode(&back) {
+            return Ok(written.debug);
         }
-        let back = sent.bytes;
+        let bytes = written.bytes;
         Err(Refusal::Other(format!(
-            "sent {value} as {name}, got back {back:02x?}"
+            "sent {sent} as {host}, wanted {back}, got back {bytes:02x?}"
         )))
     }
 
@@ -98,7 +122,7 @@ pub(in super::super) enum Refusal {
     /// The dictionary contradicts itself.
     Dictionary(String),
     /// The codec refuses the value.
-    Codec(String),
+    Codec { sent: String, error: String },
     /// The codec reads the value and writes other bytes.
     Other(String),
 }
@@ -112,7 +136,8 @@ impl From<String> for Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Dictionary(error) | Self::Codec(error) | Self::Other(error) => f.write_str(error),
+            Self::Dictionary(error) | Self::Other(error) => f.write_str(error),
+            Self::Codec { sent, error } => write!(f, "refused {sent}: {error}"),
         }
     }
 }
