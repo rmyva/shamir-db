@@ -325,6 +325,8 @@ impl TableManager {
             verify_panic_hook: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-util"))]
+            direct_write_postings_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index2_built_this_open: Arc::default(),
             base_needs_refresh: Arc::default(),

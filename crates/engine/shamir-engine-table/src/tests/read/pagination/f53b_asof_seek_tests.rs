@@ -52,6 +52,9 @@ use shamir_types::types::value::{InnerValue, QueryValue};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
+#[path = "direct_write_asof_regression_tests.rs"]
+mod direct_write_asof_regression_tests;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Harness — MVCC table with a single-column sorted index on `score` (Int).
 // Mirrors the spike's `make_mvcc_score_table` exactly.
@@ -750,13 +753,8 @@ async fn f67_cross_index_mutation_does_not_disable_unrelated_cursor() {
     let refs = new_map();
     let ctx = FilterContext::new(interner, &refs);
 
-    // ── Step 1: mutate `rank_idx` ONLY — update the SENTINEL row's `rank`
-    //    field (0 -> 999), leaving `score` untouched. This produces a
-    //    RemovePosting+SetPosting pair for `rank_idx` and NOTHING for
-    //    `score_idx` (score unchanged -> plan_record_updated's key_changed
-    //    == false and there is no covering projection to rewrite). The
-    //    sentinel's score (10_000) is outside the `score_idx` page below, so
-    //    its bumped MVCC version is never observed by that page's classifier.
+    //    field (0 -> 999), leaving `score` untouched; the sentinel's high
+    //    score keeps its version change outside the score-page classifier.
     let mut m = new_map();
     m.insert(
         shamir_types::core::interner::InternerKey::new(score_field_id),

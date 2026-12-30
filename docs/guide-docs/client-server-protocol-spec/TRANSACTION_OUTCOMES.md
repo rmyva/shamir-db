@@ -267,19 +267,26 @@ low-level delete still writes a tombstone even for an absent key; missing-record
 no-op semantics belong to TableManager. The lower storage/tx layers use local
 visibility types; engine receipts use the shared query DTO types.
 
-**No durability upgrade:** direct CRUD remains best-effort/no-WAL and unsafe to
-cancel mid-sequence (data, counters and indexes are not a transaction). Between
-the commit of a direct write and its index entries, a concurrent `AS OF` page over
-a sorted index can miss the row (after `set` also show it at its old position), and
-a concurrent Serializable transaction can miss the conflict; use a transaction
-where either matters. Bound
-only post-known-outcome observation, never the entire write. A receipt promises
-neither transactional atomicity, fsync/crash durability, `async` index visibility,
-nor bounded end-to-end latency. Direct writes add no independent post-ack brake;
-existing transactional soft backpressure and execution/admission limits are
-unchanged. Implicit/network batch receipts are described above; supported SDK
-receipt adoption covers transactional batches since VIS-5a and implicit
-per-alias receipts plus the typed `changes_since` read since VIS-5b.
+**No durability upgrade:** direct CRUD remains best-effort/no-WAL. For MVCC-backed
+`insert`, `set` and `delete`, durable row data is prepared with its visibility
+version deferred. An owned completion task installs counter, index postings and
+SSI footprint before publishing that version. Cancellation of the caller does
+not cancel that task. If posting maintenance fails after the row write, a coarse
+table-touched SSI footprint is recorded, the row version is still published, and
+the original posting error is returned while postings may be partial; the visible
+row and any partial postings remain for repair. Only an unknown completion-task panic or shutdown,
+cleanup failure, or failure to complete the prepared version fences the
+repository for reopen/repair. Non-MVCC embedded tables retain their existing
+behavior.
+
+There is no new write lock or extra history fsync: the existing single history
+transaction carries row/tombstone and timestamp. Receipts retain their existing
+meaning (commit version plus visibility observation, not WAL/crash durability),
+and direct CRUD still does not promise transactional atomicity, fsync/crash
+durability, `async` index visibility, or bounded end-to-end latency. Implicit/network
+batch receipts are described above; supported SDK receipt adoption covers
+transactional batches since VIS-5a and implicit per-alias receipts plus the typed
+`changes_since` read since VIS-5b.
 
 ### Materialization is not durability
 

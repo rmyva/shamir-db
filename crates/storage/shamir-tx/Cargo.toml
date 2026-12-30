@@ -33,6 +33,7 @@ loom = ["dep:loom"]
 async-trait = "0.1"
 bench-scale-tool = { workspace = true, features = ["async"] }
 proptest = "1.6"
+shamir-storage = { path = "../shamir-storage", default-features = false, features = ["fjall"] }
 tokio = { version = "1.49.0", features = ["full", "test-util"] }
 
 [[bench]]

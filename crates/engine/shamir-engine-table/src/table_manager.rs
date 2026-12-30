@@ -496,6 +496,14 @@ pub struct TableManager {
     /// stranded `true` by a prior panicking verify).
     #[cfg(any(test, feature = "test-util"))]
     pub(super) verify_call_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only per-table pause after direct-write MVCC preparation but
+    /// before postings/SSI installation and publication. Shared by clones; absent in production.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) direct_write_postings_pause_hook: Arc<
+        arc_swap::ArcSwapOption<
+            crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook,
+        >,
+    >,
     /// Identity-migration marker (design P34-12 (c)): set when THIS open
     /// ran the blocking base identity migration for this table. The
     /// post-replay re-run (`tx/recovery/v2.rs`) consults it: a table that
@@ -617,6 +625,8 @@ impl Clone for TableManager {
             verify_panic_hook: Arc::clone(&self.verify_panic_hook),
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::clone(&self.verify_call_count),
+            #[cfg(any(test, feature = "test-util"))]
+            direct_write_postings_pause_hook: Arc::clone(&self.direct_write_postings_pause_hook),
             identity_migrated_this_open: Arc::clone(&self.identity_migrated_this_open),
             index2_built_this_open: Arc::clone(&self.index2_built_this_open),
             base_needs_refresh: Arc::clone(&self.base_needs_refresh),
@@ -794,6 +804,8 @@ impl TableManager {
             verify_panic_hook: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-util"))]
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-util"))]
+            direct_write_postings_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             index2_built_this_open: Arc::default(),
             base_needs_refresh: Arc::default(),

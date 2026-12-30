@@ -6,6 +6,44 @@
 #[cfg(any(test, feature = "test-util"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+/// Test-only posting failure injection is consumed by completion after this
+/// pause, proving coarse SSI recording and original-error propagation.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Default)]
+#[doc(hidden)]
+pub struct DirectWritePostingsPauseHook {
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    fail_next_posting: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl DirectWritePostingsPauseHook {
+    pub async fn wait_at_window(&self) {
+        self.reached.notify_one();
+        self.resume.notified().await;
+    }
+
+    pub async fn wait_until_parked(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn release(&self) {
+        self.resume.notify_one();
+    }
+
+    pub fn fail_next_posting(&self) {
+        self.fail_next_posting
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Test-only single injected failure at the requested posting phase.
+    pub(crate) fn take_posting_failure(&self) -> bool {
+        self.fail_next_posting
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 /// Test-only pause/resume handshake installed via
 /// [`TEST_POST_BARRIER_PRE_WRITE_HOOK`] and
 /// [`TEST_SSI_PRE_COMPLETION_HOOK`]. `reached` lets the harness detect (via

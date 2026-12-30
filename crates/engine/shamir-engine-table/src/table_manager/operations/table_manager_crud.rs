@@ -1,4 +1,3 @@
-use crate::write::write_helpers::stored_form;
 #[cfg(any(test, feature = "test-util"))]
 use crate::write::write_helpers::stored_forms;
 use bytes::Bytes;
@@ -110,121 +109,10 @@ impl TableManager {
     // lower post-WAL orphan posting replay needs our writer drain/UWL barrier.
     // Acknowledge only at the end, after explicitly releasing both branches.
 
-    /// Insert an InnerValue, returns RecordId (with counter and index update)
-    ///
-    /// Validates unique indexes BEFORE insert, returns error if constraint violated.
-    ///
-    /// cancel-safe: NO — sequence is data-write → counter-bump → 3 index
-    /// updates with no WAL marker around it. Cancellation between the
-    /// data write (`self.table.insert`) and the index hooks leaves the
-    /// data store with orphan records that the indexes don't see.
-    /// F5a: single-record CRUD is best-effort no-WAL (recovery via the
-    /// doctor's `repair()` pass); the WAL-covered path is the batch /
-    /// implicit-tx route. Do NOT call this under `tokio::select!` or
-    /// `tokio::time::timeout` — use the batch / implicit-tx path for
-    /// WAL-covered writes.
+    /// Insert returns after index metadata and SSI are complete.
     pub async fn insert(&self, value: &InnerValue) -> DbResult<RecordId> {
         let (id, _version) = self.insert_returning_version(value).await?;
         Ok(id)
-    }
-
-    /// Like [`insert`](Self::insert) but also returns the MVCC version
-    /// assigned by the underlying store (for changefeed version
-    /// alignment). Returns `0` when no `MvccStore` is attached.
-    pub(crate) async fn insert_unacknowledged(
-        &self,
-        value: &InnerValue,
-    ) -> DbResult<(RecordId, u64)> {
-        let stored = stored_form(value)?;
-        let value: &InnerValue = &stored;
-        // #534 finding 1: `needs_write_barrier()` is also `true` while an
-        // index2 `create_index_v2` is in flight, so this insert can't slip
-        // into the backfill→register window and get lost by the new index.
-        //
-        // F-48/F-56: bump the drain counter (SeqCst) BEFORE reading the barrier
-        // flag (SeqCst) so the cross-atomic happens-before edge to the DDL's
-        // SeqCst drain load is carried by the single SeqCst total order (NOT a
-        // flag coherence chain — Release/Acquire cannot span two independent
-        // atomics; see `writer_drain_barrier`'s proof). If the flag is up
-        // (slow path), exit the drain set and take `unique_write_lock` instead
-        // — the lock serializes us, not the counter.
-        let mut drain_guard = Some(self.writer_drain.enter_writer());
-        let needs_barrier = self.needs_write_barrier();
-        let _guard = if needs_barrier {
-            drop(drain_guard.take());
-            let guard = self.unique_write_lock.lock().await;
-            if self
-                .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
-            {
-                return Err(DbError::RenameFrozen {
-                    table: self.name.clone(),
-                });
-            }
-            Some(guard)
-        } else {
-            None
-            // drain_guard stays alive for the whole fast-path sequence.
-        };
-
-        // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
-        // write. No-op in every non-test build.
-        fire_post_barrier_pre_write_test_hook().await;
-
-        self.validate_vector_write(None, std::slice::from_ref(value))
-            .await?;
-
-        // 1. Validate unique indexes BEFORE write
-        self.index_manager.validate_unique_for_create(value).await?;
-
-        // 2. Write to table. Route through MvccStore (SSI / version cache
-        //    + history archival under active snapshots) when one is
-        //    attached; otherwise fall back to a direct data_store write.
-        //    Pre-generating the RecordId here lets us use the keyed
-        //    `set_versioned` path instead of `Table::insert`'s auto-key
-        //    `data_store.insert`. The MvccStore writes to `main` (same
-        //    physical layout as direct `set`), so observers reading via
-        //    `data_store.get` see the new record identically.
-        let id = RecordId::new();
-        let bytes = value.to_bytes().map_err(|e| {
-            shamir_storage::error::DbError::Codec(format!("Failed to serialize InnerValue: {}", e))
-        })?;
-        let version = if let Some(mvcc) = &self.mvcc_store {
-            // task #532: `set_versioned` is `RecordKey`-keyed — build the key
-            // inline from the rid (alloc-free for the 16-byte shape) instead of
-            // the prior `id.to_bytes()` heap `Bytes` that the store then had to
-            // convert back to `RecordKey` internally.
-            mvcc.set_versioned_no_wait(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?
-        } else {
-            self.table
-                .data_store()
-                .set_no_flag(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?;
-            0
-        };
-        self.counter.increment(1).await?;
-
-        // 3. Update indexes AFTER write
-        self.index_manager.on_record_created(&id, value).await?;
-        self.index_manager
-            .on_record_created_unique(&id, value)
-            .await?;
-        self.sorted_indexes
-            .on_record_created(&id, value, version)
-            .await?;
-        self.index2_on_insert(&id, value).await?;
-
-        // SSI footprint: record this non-tx insert so Serializable txs see it.
-        let ssi_ops = self
-            .sorted_indexes
-            .plan_record_created(&id, value, version)
-            .unwrap_or_default();
-        self.record_nontx_ssi_footprint(version, &ssi_ops);
-
-        drop(_guard);
-        drop(drain_guard);
-        Ok((id, version))
     }
 
     /// Batched insert of N records. Validates unique indexes first
@@ -409,25 +297,18 @@ impl TableManager {
                     self.record_nontx_ssi_footprint_deferred(batch_version, &[]);
                 }
                 if let Some(token) = deferred.take() {
-                    let mvcc = self
-                        .mvcc_store
-                        .clone()
-                        .expect("mvcc_store present alongside a deferred token");
-                    token.complete(&mvcc).await;
+                    token.complete_owned().await;
                 }
                 return Err(e);
             }
         };
 
-        // 3b. SSI footprint BEFORE ANY version guard commits: record +
-        //     raise_published(batch_version) so a Phase 2-bis validation
-        //     running while the guards settle one-by-one inside
-        //     `token.complete` always sees the batch maximum in its
-        //     `(snapshot, last_committed]` window (#2665). Snapshot
-        //     REGISTRATION reads the contiguous watermark, which stays
-        //     below the batch until `token.complete` — no snapshot can open
-        //     at the batch maximum, nor between two versions of the batch,
-        //     before the postings have landed.
+        // 3b. Record the SSI footprint BEFORE ANY version guard commits so
+        //     Phase 2-bis validation has the write record while the batch
+        //     settles. Snapshot registration reads the contiguous watermark,
+        //     which stays below the batch until completion; no snapshot can
+        //     open at the batch maximum or between its versions before the
+        //     postings have landed.
         if batch_version != 0 {
             self.record_nontx_ssi_footprint_deferred(batch_version, &sorted_ops);
         }
@@ -467,13 +348,13 @@ impl TableManager {
             Ok(())
         };
         let post_result: DbResult<()> = post_write.await;
-        if let (Some(mut token), Some(mvcc)) = (deferred, self.mvcc_store.as_ref()) {
+        if let Some(mut token) = deferred {
             // Commit every batch version except the highest, park the second
             // #2665 test seam (watermark = max - 1, footprint recorded),
             // then publish the batch maximum last.
             token.commit_prefix();
             fire_ssi_post_postings_pre_last_commit_test_hook().await;
-            token.complete(mvcc).await;
+            token.complete_owned().await;
         }
         post_result?;
 
@@ -482,235 +363,16 @@ impl TableManager {
         Ok((ids, batch_version))
     }
 
-    /// Delete a record by RecordId (with counter and index update)
-    ///
-    /// cancel-safe: NO — data-delete → counter decrement → 3 index
-    /// deletes without WAL coverage. Cancellation after the data delete
-    /// but before the index hooks leaves orphan index entries (a record
-    /// the data store no longer has but the indexes still point to).
-    /// F5a: single-record CRUD is best-effort no-WAL (recovery via the
-    /// doctor's `repair()` pass); the WAL-covered delete path is the
-    /// batch / implicit-tx route (`run_implicit_batch_tx` +
-    /// `execute_delete_tx`). Do NOT call this under `tokio::select!` or
-    /// `tokio::time::timeout`.
+    /// Delete returns false without allocating a version if the record is absent.
     pub async fn delete(&self, id: RecordId) -> DbResult<bool> {
         let (removed, _version) = self.delete_returning_version(id).await?;
         Ok(removed)
     }
 
-    /// Like [`delete`](Self::delete) but also returns the MVCC version
-    /// assigned by the underlying store (for changefeed version
-    /// alignment). Returns `0` when no `MvccStore` is attached or the
-    /// record did not exist.
-    pub(crate) async fn delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
-        // #534 finding 1: hold the barrier across the whole delete→index-cleanup
-        // sequence while an index2 create_index_v2 backfill is in flight, so the
-        // new index's backfill and this delete's posting removal can't interleave
-        // (the backfill could otherwise re-add a posting for a just-deleted row).
-        //
-        // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
-        // See `writer_drain_barrier` for the memory-model rationale.
-        let mut drain_guard = Some(self.writer_drain.enter_writer());
-        let needs_barrier = self.needs_write_barrier();
-        let _guard = if needs_barrier {
-            drop(drain_guard.take());
-            let guard = self.unique_write_lock.lock().await;
-            if self
-                .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
-            {
-                return Err(DbError::RenameFrozen {
-                    table: self.name.clone(),
-                });
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
-        // write. No-op in every non-test build.
-        fire_post_barrier_pre_write_test_hook().await;
-        // Get old value before deletion for index cleanup; only NotFound is
-        // absence, every other pre-read error fails closed.
-        let old_value = match self.get(id).await {
-            Ok(value) => Some(value),
-            Err(DbError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
-        // Route through MvccStore when attached so the old bytes are
-        // archived to history under active snapshots and `version_cache`
-        // is bumped.
-        let (removed, version) = if let Some(mvcc) = &self.mvcc_store {
-            if old_value.is_some() {
-                // task #532: `delete_versioned` is `RecordKey`-keyed — inline.
-                let v = mvcc
-                    .delete_versioned_no_wait(RecordKey::from_slice(id.as_bytes()))
-                    .await?;
-                (true, v)
-            } else {
-                (false, 0)
-            }
-        } else {
-            let r = self.table.delete(id).await?;
-            (r, 0)
-        };
-        if removed {
-            self.counter.increment(-1).await?;
-            if let Some(ref old) = old_value {
-                self.index_manager.on_record_deleted(&id, old).await?;
-                self.index_manager
-                    .on_record_deleted_unique(&id, old)
-                    .await?;
-                self.sorted_indexes
-                    .on_record_deleted(&id, old, version)
-                    .await?;
-                self.index2_on_delete(&id, old).await?;
-            }
-            // SSI footprint: delete touches the table (coarse TableScan
-            // detection). No new index postings for a delete.
-            self.record_nontx_ssi_footprint(version, &[]);
-        }
-        drop(_guard);
-        drop(drain_guard);
-        Ok((removed, version))
-    }
-
-    /// Set a record by RecordId - creates if not exists, updates if exists (with counter and index update)
-    ///
-    /// Validates unique indexes BEFORE write, returns error if constraint violated.
-    ///
-    /// cancel-safe: NO — read-then-validate-then-write-then-index-update
-    /// without WAL coverage. Cancellation between the table write and
-    /// the index hooks leaves stale index entries (indexes point at the
-    /// previous value while the data store holds the new one). Use the
-    /// batch path (`execute_update` / `insert_many`) when atomicity
-    /// matters; do NOT call this under `tokio::select!` or
-    /// `tokio::time::timeout`.
+    /// Public direct set returns true for creation and false for replacement.
     pub async fn set(&self, id: RecordId, value: &InnerValue) -> DbResult<bool> {
         let (created, _version) = self.set_returning_version(id, value).await?;
         Ok(created)
-    }
-
-    /// Like [`set`](Self::set) but also returns the MVCC version
-    /// assigned by the underlying store (for changefeed version
-    /// alignment). Returns `0` when no `MvccStore` is attached.
-    pub(crate) async fn set_unacknowledged(
-        &self,
-        id: RecordId,
-        value: &InnerValue,
-    ) -> DbResult<(bool, u64)> {
-        let stored = stored_form(value)?;
-        let value: &InnerValue = &stored;
-        // #534 finding 1: also lock while an index2 create_index_v2 backfill
-        // is in flight, so a concurrent update isn't lost by the new index.
-        //
-        // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
-        // See `writer_drain_barrier` for the memory-model rationale.
-        let mut drain_guard = Some(self.writer_drain.enter_writer());
-        let needs_barrier = self.needs_write_barrier();
-        let _guard = if needs_barrier {
-            drop(drain_guard.take());
-            let guard = self.unique_write_lock.lock().await;
-            if self
-                .write_barrier_flags
-                .is_set(shamir_index::base_index::write_barrier_flags::RENAME_FREEZE)
-            {
-                return Err(DbError::RenameFrozen {
-                    table: self.name.clone(),
-                });
-            }
-            Some(guard)
-        } else {
-            None
-        };
-
-        // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
-        // write. No-op in every non-test build.
-        fire_post_barrier_pre_write_test_hook().await;
-
-        // Get old value before update for index maintenance; only NotFound is
-        // absence, every other pre-read error fails closed.
-        let old_value = match self.get(id).await {
-            Ok(value) => Some(value),
-            Err(DbError::NotFound(_)) => None,
-            Err(error) => return Err(error),
-        };
-
-        self.validate_vector_write(old_value.as_ref(), std::slice::from_ref(value))
-            .await?;
-
-        // 1. Validate unique indexes BEFORE write
-        if let Some(ref old) = old_value {
-            self.index_manager
-                .validate_unique_for_update(&id, old, value)
-                .await?;
-        } else {
-            self.index_manager.validate_unique_for_create(value).await?;
-        }
-
-        // 2. Write to table. Route through MvccStore when attached so
-        //    `version_cache` is updated for SSI conflict detection and
-        //    the old bytes are archived to history under active snapshots.
-        //    `created` is derived from the pre-read above (same semantics
-        //    as the previous `self.table.set` which internally did the
-        //    same exists-check).
-        let bytes = value.to_bytes().map_err(|e| {
-            shamir_storage::error::DbError::Codec(format!("Failed to serialize InnerValue: {}", e))
-        })?;
-        let created = old_value.is_none();
-        let version = if let Some(mvcc) = &self.mvcc_store {
-            // task #532: `set_versioned` is `RecordKey`-keyed — build the key
-            // inline from the rid (alloc-free for the 16-byte shape) instead of
-            // the prior `id.to_bytes()` heap `Bytes` that the store then had to
-            // convert back to `RecordKey` internally.
-            mvcc.set_versioned_no_wait(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?
-        } else {
-            self.table
-                .data_store()
-                .set_no_flag(RecordKey::from_slice(id.as_bytes()), bytes)
-                .await?;
-            0
-        };
-
-        // 3. Update indexes AFTER write
-        let ssi_ops = if created {
-            self.counter.increment(1).await?;
-            self.index_manager.on_record_created(&id, value).await?;
-            self.index_manager
-                .on_record_created_unique(&id, value)
-                .await?;
-            self.sorted_indexes
-                .on_record_created(&id, value, version)
-                .await?;
-            self.index2_on_insert(&id, value).await?;
-            self.sorted_indexes
-                .plan_record_created(&id, value, version)
-                .unwrap_or_default()
-        } else if let Some(ref old) = old_value {
-            self.index_manager
-                .on_record_updated(&id, old, value)
-                .await?;
-            self.index_manager
-                .on_record_updated_unique(&id, old, value)
-                .await?;
-            self.sorted_indexes
-                .on_record_updated(&id, old, value, version)
-                .await?;
-            self.index2_on_update(&id, old, value).await?;
-            self.sorted_indexes
-                .plan_record_updated(&id, old, value, version)
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
-
-        // SSI footprint: record this non-tx write so Serializable txs see it.
-        self.record_nontx_ssi_footprint(version, &ssi_ops);
-
-        drop(_guard);
-        drop(drain_guard);
-        Ok((created, version))
     }
 
     /// Number of records: O(1) from the counter. A counter that is not exact

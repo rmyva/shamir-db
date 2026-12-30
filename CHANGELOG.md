@@ -369,6 +369,7 @@ What changed for those who built from source before is in
   `query_version_incompatible` error before the first REST request.
 
 ### Fixed
+- Successful embedded inserts, updates and deletes now appear in sorted pages and Serializable reads at the same time.
 - `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.
 - An index scrape no longer opens tables, survives a table it cannot read and never repeats the old values of a table that is gone: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.
 - `auth_attempts_total{result="admission"}` now starts at zero before the first admission refusal.

@@ -30,39 +30,90 @@ impl PreparedAppendOnlyBatch {
     }
 }
 
-/// Engine-side handle on a prepared-but-not-yet-visible append-only batch
-/// (`MvccStore::set_versioned_many_append_only_deferred`). The engine lands
-/// its counter / index postings and its SSI predicate footprint, then calls
-/// [`DeferredBatchWrite::complete`] to publish the versions — ordering the
-/// footprint no later than the versions and keeping the snapshot watermark
-/// below the batch maximum until the postings exist (#2665).
-///
-/// Dropping the token without `complete` aborts the armed guards; the
-/// physical history entries stay present (matching the legacy failure
-/// semantics where written rows remain resolvable). The producing paths are
-/// documented cancel-unsafe, and no caller drops the token intentionally.
+/// Engine-side handle on a prepared-but-not-yet-visible append-only batch.
+/// The engine installs its counter, index postings, and SSI footprint before
+/// calling `complete`; on metadata failure it records a coarse footprint and
+/// completes the durable rows while returning the original error.
 #[doc(hidden)]
 pub struct DeferredBatchWrite {
-    prepared: PreparedAppendOnlyBatch,
+    prepared: Option<PreparedAppendOnlyBatch>,
+    store: MvccStore,
+}
+
+/// `DeferredSingleWrite` settles its visibility guard immediately. The wrapper
+/// must therefore be moved to an owned task so cancellation cannot occur after
+/// the caller has transferred but before that synchronous settlement.
+#[must_use = "complete the deferred write after its dependent metadata is installed"]
+pub struct DeferredSingleWrite {
+    store: MvccStore,
+    key: RecordKey,
+    old_version: u64,
+    version: u64,
+    guard: Option<VersionGuard>,
+}
+
+impl DeferredSingleWrite {
+    /// Version assigned during prepare; it remains reader-invisible until
+    /// [`Self::complete`] commits the guard.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Completion publishes the prepared version and starts its vacuum task.
+    pub async fn complete(mut self) -> DbResult<()> {
+        let Some(guard) = self.guard.take() else {
+            return Ok(());
+        };
+        guard.commit();
+        self.store.inner.gate.mark_durable(self.version);
+        if self
+            .store
+            .vacuum_key(&self.key, self.old_version)
+            .await
+            .is_err()
+        {
+            self.store
+                .inner
+                .vacuum_needs_scan
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DeferredSingleWrite {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            // A durable row may exist and postings may have partially landed.
+            // Never remove it behind those postings; keep the version
+            // unsettled and fence this repository until reopen/repair.
+            self.store.inner.gate.fence_writes();
+        }
+    }
 }
 
 impl DeferredBatchWrite {
     /// The maximum MVCC version assigned across the batch. Assigned at
     /// prepare time; READER VISIBILITY follows `complete`.
     pub fn max_version(&self) -> u64 {
-        self.prepared.max_version()
+        self.prepared
+            .as_ref()
+            .map_or(0, PreparedAppendOnlyBatch::max_version)
     }
 
     /// Commit every batch version EXCEPT the highest: pops the last guard,
     /// commits (settles) the earlier guards — advancing the contiguous
     /// watermark to `max_version - 1` — and pushes the last guard back so
     /// [`DeferredBatchWrite::complete`] still publishes the batch maximum
-    /// last. The direct insert route calls this before `complete` under a
-    /// test seam so a Serializable snapshot can deterministically register
+    /// last. The direct insert route calls this before `complete_owned` under
+    /// a test seam so a Serializable snapshot can deterministically register
     /// STRICTLY BETWEEN two versions of the batch while the footprint is
     /// already recorded (#2665). No-op for an empty batch.
     pub fn commit_prefix(&mut self) {
-        let guards = &mut self.prepared.guards;
+        let Some(prepared) = self.prepared.as_mut() else {
+            return;
+        };
+        let guards = &mut prepared.guards;
         let last = guards.pop();
         for guard in guards.drain(..) {
             guard.commit();
@@ -72,13 +123,38 @@ impl DeferredBatchWrite {
         }
     }
 
-    /// Mark every version Materialized (advancing the reader-visible floor
-    /// from the completion watermark), mark each version durable and vacuum
-    /// each key. Consumes the token.
-    pub async fn complete(self, store: &MvccStore) {
-        store
-            .set_versioned_many_append_only_settle(self.prepared)
-            .await;
+    /// After counter and posting maintenance, commit the batch versions then
+    /// run best-effort per-key vacuum work inline.
+    pub async fn complete(mut self, store: &MvccStore) {
+        if let Some(mut prepared) = self.prepared.take() {
+            for guard in &mut prepared.guards {
+                guard.visibility_started_without_wal();
+            }
+            store.set_versioned_many_append_only_settle(prepared).await;
+        }
+    }
+
+    /// Owned-handle completion used by direct writes in owned tasks.
+    pub async fn complete_owned(mut self) {
+        if let Some(mut prepared) = self.prepared.take() {
+            for guard in &mut prepared.guards {
+                guard.visibility_started_without_wal();
+            }
+            self.store
+                .set_versioned_many_append_only_settle(prepared)
+                .await;
+        }
+    }
+}
+
+impl Drop for DeferredBatchWrite {
+    fn drop(&mut self) {
+        if let Some(prepared) = &mut self.prepared {
+            for guard in &mut prepared.guards {
+                guard.visibility_started_without_wal();
+            }
+            self.store.inner.gate.fence_writes();
+        }
     }
 }
 
@@ -178,21 +254,82 @@ impl MvccStore {
         .await
     }
 
+    /// Append a set or tombstone without advancing visibility. Both the
+    /// history row and commit timestamp are written in one store transaction.
+    pub async fn set_versioned_deferred(
+        &self,
+        key: RecordKey,
+        value: Bytes,
+    ) -> DbResult<DeferredSingleWrite> {
+        self.write_single_deferred(key, value, false).await
+    }
+
+    /// Prepare one tombstone without advancing visibility.
+    pub async fn delete_versioned_deferred(&self, key: RecordKey) -> DbResult<DeferredSingleWrite> {
+        self.write_single_deferred(key, Bytes::new(), true).await
+    }
+
+    async fn write_single_deferred(
+        &self,
+        key: RecordKey,
+        value: Bytes,
+        removed: bool,
+    ) -> DbResult<DeferredSingleWrite> {
+        self.ensure_writable()?;
+        // Retain prior version for targeted vacuum after publication.
+        let old_version = self.current_version(key.as_slice());
+        let mut guard = self.inner.gate.assign_next_version_guarded();
+        let version = guard.version();
+        guard.visibility_started_without_wal();
+        self.publish_cell_sync(key.clone(), version, removed);
+        let ts_ms = self.now_millis();
+        let write_ops = vec![
+            KvOp::Set(encode_version_key(&key, version).into(), value.clone()),
+            KvOp::Set(
+                ts_key(version).into(),
+                Bytes::from(ts_ms.to_le_bytes().to_vec()),
+            ),
+        ];
+        if let Err(error) = self.inner.history.transact(write_ops).await {
+            self.compensate_deferred_write(guard, &key, version).await;
+            return Err(error);
+        }
+        self.ts_index_insert(ts_ms, version);
+        self.inner.overlay.insert(key.clone(), version, value);
+        Ok(DeferredSingleWrite {
+            store: self.owned_handle(),
+            key,
+            old_version,
+            version,
+            guard: Some(guard),
+        })
+    }
+
+    async fn compensate_deferred_write(&self, guard: VersionGuard, key: &RecordKey, version: u64) {
+        let cleanup = vec![
+            KvOp::Remove(encode_version_key(key, version).into()),
+            KvOp::Remove(ts_key(version).into()),
+        ];
+        if self.inner.history.transact(cleanup).await.is_err() {
+            self.inner.gate.fence_writes();
+            log::warn!("deferred-write cleanup failed; store requires reopen");
+        } else {
+            guard.settle_proven_unwritten();
+        }
+    }
+
     /// Same fresh-key contract as `set_versioned_many_append_only`. Splits the
-    /// write into PREPARE (durable history append + cell / ts-index / overlay
-    /// population; version guards stay ARMED) and a later SETTLE issued by
-    /// [`DeferredBatchWrite::complete`]. The engine parks between the phases
-    /// while its sorted-index postings and its SSI predicate footprint land,
-    /// so the footprint is visible no later than the versions and no snapshot
-    /// can open at the batch maximum before the postings exist (#2665).
-    /// cancel-safe: NO mid-write, and NOT between prepare and complete —
-    /// dropping the token aborts guards whose data is already durable.
+    /// write into PREPARE and a later SETTLE; engine callers install postings
+    /// and SSI footprint between those phases.
     pub async fn set_versioned_many_append_only_deferred(
         &self,
         items: Vec<(RecordKey, Bytes)>,
     ) -> DbResult<DeferredBatchWrite> {
         let prepared = self.set_versioned_many_append_only_prepare(items).await?;
-        Ok(DeferredBatchWrite { prepared })
+        Ok(DeferredBatchWrite {
+            prepared: Some(prepared),
+            store: self.owned_handle(),
+        })
     }
 
     /// Phase 1+2 of the append-only batch write: bump-first version
