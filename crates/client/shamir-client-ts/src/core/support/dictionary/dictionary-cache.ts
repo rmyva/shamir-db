@@ -53,7 +53,11 @@ export class DictionaryFieldError extends Error {
   }
 }
 
-/** The interner issues ids from 1 upwards, so no record carries this one. */
+/**
+ * The interner issues ids from 1 upwards, so no record carries this one.
+ * Further unknown names of a repository count down from it: one id for two
+ * names would be one column or key twice, which the server refuses.
+ */
 export const NEVER_ISSUED_FIELD_ID = 0xffff_ffff_ffff_ffffn;
 
 /** Bound on the refused names one repository remembers. */
@@ -209,7 +213,7 @@ export class RepoDictionaryScope {
     | undefined;
 
   /** Spellings a read-only request may not register: they match nothing. */
-  private readonly absent: ReadonlySet<string> | undefined;
+  private readonly absent: ReadonlyMap<string, bigint>;
 
   constructor(
     cache: DictionaryCache,
@@ -218,7 +222,7 @@ export class RepoDictionaryScope {
     touch?: (names: readonly string[]) => ReadonlyMap<string, bigint>,
     absent?: ReadonlySet<string>,
   ) {
-    this.absent = absent;
+    this.absent = new Map([...(absent ?? [])].map((name, index) => [name, NEVER_ISSUED_FIELD_ID - BigInt(index)]));
     this.cache = cache;
     this.database = database;
     this.repoName = repo;
@@ -250,7 +254,7 @@ export class RepoDictionaryScope {
   /** The FieldId of `name`, or `undefined` when not cached. */
   field(name: string): bigint | undefined {
     const id = this.cache.fieldMap(this.database, this.repoName)?.getId(name);
-    return id ?? (this.absent?.has(name) ? NEVER_ISSUED_FIELD_ID : undefined);
+    return id ?? this.absent.get(name);
   }
 
   /** The names from `names` not yet cached (order-preserving, deduped). */
