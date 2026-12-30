@@ -823,9 +823,10 @@ mod refused_read_audit;
 pub(in crate::engine::db_handler) use refused_read_audit::enqueue_refused_read_audit;
 pub(in crate::engine::db_handler) use refused_read_audit::enqueue_typed_read_audit;
 
-/// Writes the event of an operation that must not happen unseen. `false` means
-/// that the event is not in the log, and the caller refuses the operation. The
-/// returned writer blocks: call it on the blocking pool.
+/// Writes the event of an operation that must not happen unseen, and waits
+/// until it is on the disk. `false` means that it may not be, and the caller
+/// refuses the operation. The returned writer blocks: call it on the blocking
+/// pool.
 pub(in crate::engine::db_handler) fn required_event(
     audit: &Arc<AuditChainWriter>,
     session: &Session,
@@ -844,20 +845,22 @@ pub(in crate::engine::db_handler) fn required_event(
                 return false;
             }
         };
-        let appended = audit.append(
-            event,
-            transport,
-            username,
-            "",
-            session_prefix,
-            "ok",
-            details,
-            now_ns,
-        );
-        if let Err(error) = &appended {
-            tracing::error!(%error, event, "audit append rejected a required event");
+        let written = audit
+            .append(
+                event,
+                transport,
+                username,
+                "",
+                session_prefix,
+                "ok",
+                details,
+                now_ns,
+            )
+            .and_then(|_| audit.flush());
+        if let Err(error) = &written {
+            tracing::error!(%error, event, "a required event is not in the audit log");
         }
-        appended.is_ok()
+        written.is_ok()
     }
 }
 

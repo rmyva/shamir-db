@@ -9,6 +9,8 @@ use shamir_client::{Client, ClientError};
 use shamir_query_types::admin::observe::{
     LogLevel, LogSource, MetricValue, ReadAuditReq, ReadLogReply, ReadLogReq, ServerMetricsReq,
 };
+use shamir_server_security::config::LoggingConfig;
+use shamir_server_security::logging::{boot_logging, SinkMode};
 use shamir_server_security::ops::{global_log_ring, LogLevel as Level};
 use shamir_types::access::principal64;
 use zeroize::Zeroizing;
@@ -84,7 +86,7 @@ async fn the_owner_of_a_database_is_denied(matrix: &Matrix, admin: &Client) {
 }
 
 async fn the_log_is_read(admin: &Client) {
-    // Nothing of this process writes a log, so the test does.
+    // The logger of this process is silent, so the test writes the lines.
     let ring = global_log_ring();
     let of_the_test = |continuation| ReadLogReq {
         target_prefix: Some(TARGET.into()),
@@ -155,6 +157,14 @@ async fn a_superuser_reads_the_log_the_audit_log_and_the_metrics() {
     let logs = tempfile::tempdir().expect("log directory");
     let log = logs.path().join("server.log");
     std::fs::write(&log, FILE).expect("a log file");
+    // The server reads the file that its logger has opened, as the start of the
+    // binary does it. This one adds nothing to it.
+    let logging = LoggingConfig {
+        level: "off".into(),
+        file: Some(log.display().to_string()),
+        ..Default::default()
+    };
+    let _logger = boot_logging(&logging, data.path(), SinkMode::Config).expect("the logger");
 
     let (matrix, admin) = start(data.path(), &log).await;
     the_metrics_are_read(&admin).await;

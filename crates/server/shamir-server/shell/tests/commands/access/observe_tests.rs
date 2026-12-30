@@ -2,16 +2,21 @@
 //! collected and how the replies are shown.
 
 use std::cell::RefCell;
+use std::future::{pending, Future};
+use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use clap::Parser;
-use serde_json::json;
+use serde_json::{json, Value};
 use shamir_query_types::admin::observe::{
     AuditRecord, LogLevel, LogRecord, MetricBucket, MetricKind, MetricLabel, MetricQuantile,
-    MetricSample, MetricValue, ServerMetricsReply,
+    MetricSample, MetricValue, ReadLogReply, ReadLogReq, ServerMetricsReply,
 };
+use tokio::time::{sleep, Instant};
 
 use super::super::{audit, log, metrics, AuditCli, LogCli, MetricsCli};
 use super::{collect, Page, MAX_PAGES};
+use crate::shell::connect::REQUEST_TIMEOUT;
 use crate::shell::output::ShellError;
 
 #[derive(Parser)]
@@ -110,6 +115,160 @@ async fn the_walk_stops_with_a_place_to_go_on() {
     assert!(page.records.is_empty());
     assert_eq!(page.continuation.as_deref(), Some("on"));
     assert_eq!(asked.len(), MAX_PAGES);
+}
+
+/// The answer of a scripted server; `None` is one that never comes.
+type Scripted = Option<Result<ReadLogReply, ShellError>>;
+
+/// Lines with these numbers, and the place after them.
+fn lines(numbers: impl IntoIterator<Item = u64>, after: &str) -> ReadLogReply {
+    let line = |seq: u64| LogRecord {
+        seq: Some(seq),
+        offset: None,
+        time_ns: Some(seq),
+        level: LogLevel::Info,
+        target: "node".into(),
+        message: format!("line {seq}"),
+        truncated: false,
+    };
+    ReadLogReply {
+        records: numbers.into_iter().map(line).collect(),
+        continuation: Some(after.to_owned()),
+        ..ReadLogReply::default()
+    }
+}
+
+/// Follow for ten seconds, always in time for the deadline of a command.
+/// `answer` gets the number of the request and the continuation in it. The
+/// clock is paused: it jumps when nothing else runs.
+async fn followed(
+    interrupted: impl Future<Output = ()>,
+    answer: impl Fn(usize, Option<String>) -> Scripted,
+) -> Result<Value, ShellError> {
+    let requests = RefCell::new(0);
+    let ask = |request: ReadLogReq| {
+        let reply = answer(*requests.borrow(), request.continuation);
+        *requests.borrow_mut() += 1;
+        async move {
+            match reply {
+                Some(reply) => reply,
+                None => pending().await,
+            }
+        }
+    };
+    let began = Instant::now();
+    let shown = log::follow_until(interrupted, ask, ReadLogReq::default(), 10).await;
+    assert!(began.elapsed() < REQUEST_TIMEOUT);
+    shown
+}
+
+fn numbers(shown: &Value) -> Vec<&str> {
+    let records = shown["records"].as_array().expect("a list of lines");
+    records
+        .iter()
+        .map(|line| line["seq"].as_str().expect("a number"))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_gives_every_line_once_in_order_and_counts_the_lost_ones() {
+    let began = Instant::now();
+    let answer = |request: usize, after: Option<String>| {
+        let after = after.as_deref();
+        Some(Ok(match request {
+            0 => {
+                assert_eq!(after, None);
+                lines([3, 2], "a")
+            }
+            // Line 3 comes again, because an earlier one was being written.
+            1 => {
+                assert_eq!(after, Some("a"));
+                lines([3, 4], "b")
+            }
+            2 => ReadLogReply {
+                lost: 5,
+                ..lines([10], "c")
+            },
+            // Another start of the server counts from the beginning.
+            3 => ReadLogReply {
+                restarted: true,
+                ..lines([1, 2], "d")
+            },
+            _ => {
+                assert_eq!(after, Some("d"));
+                lines([], "d")
+            }
+        }))
+    };
+    let shown = followed(pending(), answer).await.expect("lines");
+    assert_eq!(numbers(&shown), ["2", "3", "4", "10", "1", "2"]);
+    assert_eq!(shown["lines_lost"], "5");
+    assert_eq!(shown["restarted"], true);
+    assert_eq!(shown["continuation"], "d");
+    assert_eq!(shown["ended"], "seconds");
+    assert_eq!(began.elapsed().as_secs(), 10);
+}
+
+/// A lost connection, a server that hangs or Ctrl+C: what was collected is
+/// shown, with the place to go on.
+#[tokio::test(start_paused = true)]
+async fn follow_that_ends_early_shows_what_it_has() {
+    let lost = |request: usize, _| match request {
+        0 => Some(Ok(lines([2, 1], "a"))),
+        1 => Some(Ok(lines([3], "b"))),
+        _ => Some(Err(ShellError::ConnectionLost)),
+    };
+    let hangs = |request: usize, _| (request == 0).then(|| Ok(lines([3, 2, 1], "b")));
+    let quiet = |request: usize, _| {
+        Some(Ok(match request {
+            0 => lines([3, 2, 1], "b"),
+            _ => lines([], "b"),
+        }))
+    };
+    let key = |seconds| sleep(Duration::from_secs(seconds));
+    for (shown, ended) in [
+        (followed(pending(), lost).await, "connection_lost"),
+        (followed(pending(), hangs).await, "timeout_outcome_unknown"),
+        (followed(key(5), hangs).await, "interrupted"),
+        (followed(key(5), quiet).await, "interrupted"),
+    ] {
+        let shown = shown.expect("the lines of the first replies");
+        assert_eq!(numbers(&shown), ["1", "2", "3"], "{ended}");
+        assert_eq!(shown["continuation"], "b", "{ended}");
+        assert_eq!(shown["ended"], ended);
+    }
+}
+
+/// Without any reply there is nothing to show but the error.
+#[tokio::test(start_paused = true)]
+async fn follow_without_a_first_reply_is_an_error() {
+    let refused = followed(pending(), |_, _| Some(Err(ShellError::Denied))).await;
+    assert_eq!(refused, Err(ShellError::Denied));
+    let hangs = followed(pending(), |_, _| None).await;
+    assert_eq!(hangs, Err(ShellError::Timeout));
+    let interrupted = followed(sleep(Duration::from_secs(1)), |_, _| None).await;
+    assert_eq!(interrupted, Err(ShellError::Interrupted));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_ends_with_its_ten_thousandth_line_and_says_so() {
+    let page = |request: usize| -> RangeInclusive<u64> {
+        let first = request as u64 * 1000 + 1;
+        first..=first + 999
+    };
+    let busy = |request: usize, _| {
+        Some(Ok(match request {
+            0 => lines(page(0).rev(), "on"),
+            _ => lines(page(request), "on"),
+        }))
+    };
+    let shown = followed(pending(), busy).await.expect("lines");
+    assert_eq!(shown["records_returned"], "10000");
+    assert_eq!(shown["records"][9999]["seq"], "10000");
+    assert_eq!(
+        (&shown["ended"], &shown["continuation"]),
+        (&json!("lines"), &json!("on"))
+    );
 }
 
 #[test]

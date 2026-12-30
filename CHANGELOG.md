@@ -64,7 +64,14 @@ What changed for those who built from source before is in
 - The log comes from the last 1024 lines in memory or from `logging.file`. A client that
   follows it learns how many lines it has missed and whether the server was restarted.
 - Every read of the audit log is itself recorded in it (`read_audit`: who, which filter, how
-  many records) before the records are given out; without that record the read is refused.
+  many records). That record is on the disk before the others are given out; without it the
+  read is refused.
+- `log --follow` shows what it has collected also when a request fails or Ctrl+C is pressed;
+  `ended` says why it stopped.
+- A refused `GetRecord`, cursor or page keeps at most 255 bytes of each name of the request
+  in its audit event; a longer name is cut and says so. Before, an ordinary user could write
+  lines of 20 MB into the audit log. The reader passes such lines of older servers in one page
+  and shows them without their details.
 - The metrics are collected also with `observability.addr: ""`. Before, a server without the
   HTTP endpoint had none.
 

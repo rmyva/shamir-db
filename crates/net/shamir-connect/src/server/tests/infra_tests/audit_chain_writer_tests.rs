@@ -96,3 +96,36 @@ fn every_event_that_was_not_written_is_counted() {
         assert_eq!(failing.lost_events(), lost);
     }
 }
+
+struct FailingFlush;
+
+impl AuditAppender for FailingFlush {
+    fn append_entry(&self, _entry: &AuditEntry) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), std::io::Error> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn checkpoint(&self, _next_seq: u64, _prev_hmac: &[u8; 32]) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_flush_latches_the_writer() {
+    let writer = AuditChainWriter::new(AuditChain::new(key()), Arc::new(FailingFlush));
+    let append = || writer.append("login", "tcp", "x", "", [0; 8], "ok", Vec::new(), 0);
+    append().unwrap();
+    assert!(matches!(writer.flush(), Err(AuditError::Persistence(_))));
+    assert_eq!(writer.lost_events(), 1);
+    assert!(append().is_err());
+    assert!(writer.checkpoint_now().is_err());
+
+    // An appender that writes at once has nothing to do.
+    let healthy = AuditChainWriter::new(
+        AuditChain::new(key()),
+        Arc::new(CountingAppender::default()),
+    );
+    healthy.flush().unwrap();
+    assert_eq!(healthy.lost_events(), 0);
+}

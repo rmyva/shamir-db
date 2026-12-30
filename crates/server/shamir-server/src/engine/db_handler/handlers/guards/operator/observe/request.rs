@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use shamir_connect::server::session::Session;
@@ -14,14 +15,20 @@ use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::DbResponse;
 use shamir_server_security::background::JobKind;
 use shamir_tx::CancelHandle;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 
+use crate::byte_budget::RESPONSE_BUDGET_WAIT;
 use crate::db_handler::activity::{server_busy_response, InFlightRequest};
 use crate::db_handler::cursor_handlers::error_response;
 use crate::db_handler::{db_error_response, DisconnectCancel, ShamirDbHandler};
 
 /// Bytes of the reply around its body: a map of one entry with its number.
 const ENVELOPE_BYTES: usize = 8;
+
+/// How long a read waits for a place: a source that hangs keeps those of its
+/// readers, and the others are told.
+const PLACE_WAIT: Duration = RESPONSE_BUDGET_WAIT;
 
 /// One of the three operations.
 pub(in crate::engine::db_handler) enum ServerRead<'a> {
@@ -68,21 +75,24 @@ impl ShamirDbHandler {
         }
     }
 
-    /// Run `read` when one of the few places is free, until it ends or the
+    /// Run `read` when one of the few `places` is free, until it ends or the
     /// request is cancelled. `read` keeps the place as long as it works.
     pub(super) async fn in_turn<F>(
         &self,
+        places: &Arc<Semaphore>,
         cancel: &Arc<CancelHandle>,
         read: impl FnOnce(OwnedSemaphorePermit) -> F,
     ) -> Answer
     where
         F: Future<Output = Answer>,
     {
-        let places = Arc::clone(&self.server_reads.places);
+        let place = timeout(PLACE_WAIT, Arc::clone(places).acquire_owned());
         let answer = async {
-            match places.acquire_owned().await {
-                Ok(place) => read(place).await,
-                Err(_) => Err(Box::new(server_busy_response())),
+            match place.await {
+                // The session may have ended during the wait.
+                Ok(Ok(_)) if cancel.is_abandoned() => Err(cancelled()),
+                Ok(Ok(place)) => read(place).await,
+                _ => Err(Box::new(server_busy_response())),
             }
         };
         // A client that goes away ends the read, too.
@@ -100,10 +110,11 @@ impl ShamirDbHandler {
     /// may hold the audit log open.
     pub(super) async fn in_turn_off_worker(
         &self,
+        places: &Arc<Semaphore>,
         cancel: &Arc<CancelHandle>,
         read: impl FnOnce() -> Answer + Send + 'static,
     ) -> Answer {
-        self.in_turn(cancel, |place| async move {
+        self.in_turn(places, cancel, |place| async move {
             let Some(job) = self.background_jobs.try_start(JobKind::ServerRead) else {
                 return Err(Box::new(server_busy_response()));
             };
@@ -174,7 +185,9 @@ pub(super) trait Page: Serialize {
     fn squeeze(&mut self, over: usize);
 }
 
-/// How large the reply may become, and whether anybody still waits for it.
+/// How large the reply may become, and whether anybody still waits for it. The
+/// budget of the server for all replies is not waited for: a page takes what is
+/// free of it.
 pub(super) struct Room {
     pub(super) cap: usize,
     pub(super) cancel: Arc<CancelHandle>,
@@ -195,23 +208,35 @@ impl Room {
                 return Err(cancelled());
             }
             let mut page = read(limit)?;
-            let bytes = encoded_len(&page) + ENVELOPE_BYTES;
+            let mut bytes = reply_len(&page);
             let records = page.records();
             let kept = self.keep(bytes, records);
-            if kept == records.len() {
-                return Ok(page);
-            }
-            if records.len() == 1 {
+            if kept < records.len() {
+                if records.len() > 1 {
+                    limit = kept.max(1);
+                    continue;
+                }
                 page.squeeze(bytes.saturating_sub(self.cap));
-                return Ok(page);
+                bytes = reply_len(&page);
             }
-            limit = kept.max(1);
+            self.reserve(bytes)?;
+            return Ok(page);
+        }
+    }
+
+    /// The bytes of the finished reply, from the budget of the server. Even
+    /// those of the smallest page may not be free.
+    pub(super) fn reserve(&self, bytes: usize) -> Result<(), Box<DbResponse>> {
+        if self.cancel.cover_result_bytes(bytes as u64) {
+            Ok(())
+        } else {
+            Err(Box::new(server_busy_response()))
         }
     }
 
     /// How many of the first `records` a reply of `bytes` has room for. The cap
-    /// of the reply is strict. The budget of the server for all replies only
-    /// makes a page shorter; one record is always tried.
+    /// of the reply is strict. The budget of the server only makes a page
+    /// shorter, down to one record; [`Self::reserve`] refuses that one.
     pub(super) fn keep<T: Serialize>(&self, mut bytes: usize, records: &[T]) -> usize {
         let mut kept = records.len();
         while kept > 0 && bytes > self.cap {
@@ -226,11 +251,11 @@ impl Room {
         }
         kept
     }
+}
 
-    /// [`Self::keep`] for the body of a whole reply.
-    pub(super) fn keep_of<T: Serialize>(&self, body: &impl Serialize, records: &[T]) -> usize {
-        self.keep(encoded_len(body) + ENVELOPE_BYTES, records)
-    }
+/// Bytes of the reply that has `body`.
+pub(super) fn reply_len(body: &impl Serialize) -> usize {
+    encoded_len(body) + ENVELOPE_BYTES
 }
 
 /// A value that does not encode is refused where the reply is written.
@@ -241,3 +266,7 @@ fn encoded_len(value: &(impl Serialize + ?Sized)) -> usize {
 #[cfg(test)]
 #[path = "../../../../tests/misc/node/observe/unit/room_tests.rs"]
 mod room_tests;
+
+#[cfg(test)]
+#[path = "../../../../tests/misc/node/observe/unit/running_tests.rs"]
+mod running_tests;

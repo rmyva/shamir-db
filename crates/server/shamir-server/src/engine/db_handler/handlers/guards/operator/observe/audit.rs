@@ -21,6 +21,12 @@ const NO_BYTE_LIMIT: usize = usize::MAX;
 /// Details of an event that says nothing more: one MessagePack nil.
 const NO_DETAILS: u8 = 0xc0;
 
+/// The details of a record whose own ones were left out for their size.
+#[derive(Serialize)]
+struct LeftOutDetails {
+    details_left_out_bytes: u64,
+}
+
 /// What the event of one read says: which records were asked for, and how many
 /// were given out.
 #[derive(Serialize)]
@@ -76,7 +82,8 @@ impl ShamirDbHandler {
         let reader = Arc::clone(reader);
         let record_read = required_event(writer, session, "read_audit");
         let cancel = Arc::clone(&room.cancel);
-        self.in_turn_off_worker(&cancel, move || {
+        let places = &self.server_reads.file_places;
+        self.in_turn_off_worker(places, &cancel, move || {
             let page = room.fit(records, |records| {
                 audit_page(&reader, &filter, after, records).map_err(|error| match error.kind() {
                     // The file was removed, or a rotation has moved the rest of
@@ -94,7 +101,7 @@ impl ShamirDbHandler {
                 event: filter.event.as_deref(),
                 result: filter.result.as_deref(),
                 continued: after.is_some(),
-                records: page.records.len(),
+                records: page.reply.records.len(),
             };
             // Before the records leave: a read that nobody can see later is
             // refused.
@@ -102,10 +109,19 @@ impl ShamirDbHandler {
             if !record_read(details) {
                 return Err(failed("the read is not in the audit log"));
             }
-            Ok(DbResponse::ReadAudit(page))
+            Ok(DbResponse::ReadAudit(page.reply))
         })
         .await
     }
+}
+
+/// A reply, and the file that holds the last of its records.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct AuditPage {
+    reply: ReadAuditReply,
+    #[serde(skip)]
+    last_record_file: Option<String>,
 }
 
 fn audit_page(
@@ -113,9 +129,9 @@ fn audit_page(
     filter: &AuditFilter,
     after: Option<AuditContinuation>,
     records: usize,
-) -> io::Result<ReadAuditReply> {
+) -> io::Result<AuditPage> {
     let page = reader.read_page(after, filter, NO_BYTE_LIMIT, records)?;
-    Ok(ReadAuditReply {
+    let reply = ReadAuditReply {
         records: page.records.into_iter().map(from_file).collect(),
         continuation: page
             .continuation
@@ -125,6 +141,10 @@ fn audit_page(
         damaged_files: page.damaged_files,
         unreadable_files: page.unreadable_files,
         bytes_read: page.bytes_read as u64,
+    };
+    Ok(AuditPage {
+        reply,
+        last_record_file: page.last_record_file,
     })
 }
 
@@ -139,8 +159,11 @@ fn from_file(record: FileRecord) -> AuditRecord {
         session_id_prefix,
         result,
         details_canonical_msgpack: mut details,
+        left_out_details,
     } = record;
-    if details.is_empty() {
+    if left_out_details > 0 {
+        details = left_out(left_out_details);
+    } else if details.is_empty() {
         details.push(NO_DETAILS);
     }
     AuditRecord {
@@ -159,15 +182,36 @@ fn from_file(record: FileRecord) -> AuditRecord {
     }
 }
 
-impl Page for ReadAuditReply {
+fn left_out(details_left_out_bytes: u64) -> Vec<u8> {
+    let details = LeftOutDetails {
+        details_left_out_bytes,
+    };
+    rmp_serde::to_vec_named(&details).unwrap_or_else(|_| vec![NO_DETAILS])
+}
+
+impl Page for AuditPage {
     type Record = AuditRecord;
 
     fn records(&mut self) -> &mut Vec<AuditRecord> {
-        &mut self.records
+        &mut self.reply.records
     }
 
-    fn squeeze(&mut self, _over: usize) {
-        self.records.clear();
-        self.too_long_lines += 1;
+    /// The details go first: the other members still say who did what. A record
+    /// without room even then is counted like a line that is too long.
+    fn squeeze(&mut self, over: usize) {
+        for record in &mut self.reply.records {
+            let note = left_out(record.details.len() as u64);
+            if record.details.len() >= note.len().saturating_add(over) {
+                record.details = note;
+                return;
+            }
+        }
+        self.reply.records.clear();
+        self.reply.too_long_lines += 1;
+        if let Some(file) = self.last_record_file.take() {
+            if !self.reply.damaged_files.contains(&file) {
+                self.reply.damaged_files.push(file);
+            }
+        }
     }
 }

@@ -44,6 +44,13 @@ fn asked(room: &Room, limit: usize, lines: usize) -> (Vec<usize>, usize, u64) {
     (limits, page.records.len(), page.too_long_lines)
 }
 
+fn code(answer: Result<ReadLogReply, Box<DbResponse>>) -> WireFaultCode {
+    match answer.map_err(|refusal| *refusal) {
+        Err(DbResponse::Error { fault }) => fault.code,
+        other => panic!("a refusal was expected, not {other:?}"),
+    }
+}
+
 #[test]
 fn a_page_with_room_is_read_once() {
     assert_eq!(asked(&room(usize::MAX), 9, 3), (vec![9], 3, 0));
@@ -60,8 +67,8 @@ fn one_line_over_the_cap_is_counted_and_left_out() {
     assert_eq!(asked(&room(500), 9, 9), (vec![9, 1], 0, 1));
 }
 
-/// The budget of all replies shortens a page, but does not empty it: the reply
-/// itself is refused as busy, and the client asks again.
+/// The budget of all replies shortens a page, but does not empty it: when not
+/// even one line has room, the client asks again.
 #[test]
 fn the_budget_of_the_server_halves_the_page() {
     let limited = room(usize::MAX);
@@ -69,7 +76,10 @@ fn the_budget_of_the_server_halves_the_page() {
     assert_eq!(asked(&limited, 8, 8), (vec![8, 2], 2, 0));
     let full = room(usize::MAX);
     full.cancel.meter_results(|_| false);
-    assert_eq!(asked(&full, 8, 8), (vec![8, 1], 1, 0));
+    for lines in [0, 8] {
+        let refusal = full.fit(8, |limit| Ok(page(limit.min(lines))));
+        assert_eq!(code(refusal), WireFaultCode::ServerBusy);
+    }
 }
 
 #[test]
@@ -77,21 +87,16 @@ fn a_request_that_nobody_waits_for_reads_no_further() {
     for abandon in [false, true] {
         let room = room(3500);
         let mut reads = 0;
-        let refusal = room
-            .fit(9, |limit| {
-                reads += 1;
-                if abandon {
-                    room.cancel.abandon();
-                } else {
-                    room.cancel.try_cancel().expect("a running request");
-                }
-                Ok(page(limit))
-            })
-            .expect_err("the request is over");
+        let refusal = room.fit(9, |limit| {
+            reads += 1;
+            if abandon {
+                room.cancel.abandon();
+            } else {
+                room.cancel.try_cancel().expect("a running request");
+            }
+            Ok(page(limit))
+        });
         assert_eq!(reads, 1);
-        let DbResponse::Error { fault } = *refusal else {
-            panic!("a refusal was expected");
-        };
-        assert_eq!(fault.code, WireFaultCode::Cancelled);
+        assert_eq!(code(refusal), WireFaultCode::Cancelled);
     }
 }

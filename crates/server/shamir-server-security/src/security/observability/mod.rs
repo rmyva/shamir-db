@@ -716,7 +716,15 @@ async fn metrics_handler(State(s): State<AppState>) -> Response {
     }
 }
 
+type Rendering = Box<dyn FnOnce() -> String + Send>;
+
 async fn render_metrics(s: &AppState, h: &PrometheusHandle) -> Option<String> {
+    Some(sample_metrics(s, h).await?())
+}
+
+/// Samples the database. The rest never waits, but takes long with many series:
+/// run what is returned off the workers of the data path.
+async fn sample_metrics(s: &AppState, h: &PrometheusHandle) -> Option<Rendering> {
     // The database sample below is the only part of a scrape that can
     // take real time, and `axum::serve`'s graceful shutdown WAITS for
     // this handler: a cancelled server must not stay reachable (and
@@ -742,42 +750,41 @@ async fn render_metrics(s: &AppState, h: &PrometheusHandle) -> Option<String> {
         }
         sampled = sample_db => sampled,
     };
-    record_functions_metrics();
-    record_replication_metrics();
-    export::activity::process::record_process_counters();
-    export::record_process_budget_metrics();
-    // ONE snapshot per scrape for the whole backup family: the
-    // counters/active/bytes go through the shared recorder, while the
-    // four LAST-VALUE gauges are rendered from this same snapshot
-    // straight into the body below (`render_backup_scrape_gauges`).
-    // They are never stored in the shared recorder, so an older
-    // overlapping scrape cannot republish an older value.
-    let backup_snapshot = backup_scrape_snapshot();
-    if let Some(snapshot) = backup_snapshot.as_ref() {
-        record_backup_metrics(snapshot);
-    }
-    // R4b-1: the four `shamir_active_*` gauges are rendered from
-    // THIS server's per-state source and appended after the
-    // process-global recorder's text. They never go through the
-    // shared recorder, so a concurrent scrape of another server
-    // in the same process cannot return those counts here.
-    let activity_series = render_activity_series(&s.state.activity_snapshot());
-    let mut rendered = with_index_entries(h.render(), &index_snapshots);
-    rendered.push_str(&activity_series);
-    render_load_series(
-        &mut rendered,
-        s.state.load_snapshot(),
-        s.byte_budget.as_ref(),
-    );
-    if let Some(snapshot) = backup_snapshot.as_ref() {
-        // A leading newline if the previous body did not end with one,
-        // so the first appended `# TYPE` line starts on its own line.
-        if !rendered.ends_with('\n') {
-            rendered.push('\n');
+    let (state, byte_budget, h) = (s.state.clone(), s.byte_budget.clone(), h.clone());
+    Some(Box::new(move || {
+        record_functions_metrics();
+        record_replication_metrics();
+        export::activity::process::record_process_counters();
+        export::record_process_budget_metrics();
+        // ONE snapshot per scrape for the whole backup family: the
+        // counters/active/bytes go through the shared recorder, while the
+        // four LAST-VALUE gauges are rendered from this same snapshot
+        // straight into the body below (`render_backup_scrape_gauges`).
+        // They are never stored in the shared recorder, so an older
+        // overlapping scrape cannot republish an older value.
+        let backup_snapshot = backup_scrape_snapshot();
+        if let Some(snapshot) = backup_snapshot.as_ref() {
+            record_backup_metrics(snapshot);
         }
-        rendered.push_str(&render_backup_scrape_gauges(snapshot));
-    }
-    Some(rendered)
+        // R4b-1: the four `shamir_active_*` gauges are rendered from
+        // THIS server's per-state source and appended after the
+        // process-global recorder's text. They never go through the
+        // shared recorder, so a concurrent scrape of another server
+        // in the same process cannot return those counts here.
+        let activity_series = render_activity_series(&state.activity_snapshot());
+        let mut rendered = with_index_entries(h.render(), &index_snapshots);
+        rendered.push_str(&activity_series);
+        render_load_series(&mut rendered, state.load_snapshot(), byte_budget.as_ref());
+        if let Some(snapshot) = backup_snapshot.as_ref() {
+            // A leading newline if the previous body did not end with one,
+            // so the first appended `# TYPE` line starts on its own line.
+            if !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str(&render_backup_scrape_gauges(snapshot));
+        }
+        rendered
+    }))
 }
 
 #[derive(Serialize)]

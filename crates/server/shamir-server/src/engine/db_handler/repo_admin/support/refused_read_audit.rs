@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
@@ -6,6 +7,10 @@ use shamir_connect::server::session::Session;
 
 use super::refused_read_coalescing::RefusedReadKey;
 use super::{spawn_detached_audit, CancelRefusalAudit, DetachedAuditJob};
+
+/// Longest name in the event of a refused read, that of a record that can be
+/// read. The names are the text of the request, which may be as long as a frame.
+const MAX_NAME_BYTES: usize = 255;
 
 /// Successful typed-read payload: scope names only.
 #[derive(serde::Serialize)]
@@ -76,7 +81,8 @@ pub(in crate::engine::db_handler) fn enqueue_refused_read_audit(
     scope: (&str, &str, &str),
     outcome: &str,
 ) -> Option<JoinHandle<()>> {
-    let (db, repo, table) = scope;
+    let scope = (bounded(scope.0), bounded(scope.1), bounded(scope.2));
+    let (db, repo, table): (&str, &str, &str) = (&scope.0, &scope.1, &scope.2);
     let result = queue.refused_reads.coalesce_and_enqueue(
         &session.username,
         RefusedReadKey {
@@ -123,4 +129,18 @@ pub(in crate::engine::db_handler) fn enqueue_refused_read_audit(
             None
         }
     }
+}
+
+/// A longer name keeps its beginning and says at its end that it was cut and how
+/// long it was.
+fn bounded(name: &str) -> Cow<'_, str> {
+    if name.len() <= MAX_NAME_BYTES {
+        return Cow::Borrowed(name);
+    }
+    let mark = format!("...[cut, {} bytes]", name.len());
+    let mut end = MAX_NAME_BYTES - mark.len();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}{mark}", &name[..end]))
 }

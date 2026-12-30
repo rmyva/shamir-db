@@ -105,3 +105,24 @@ async fn without_a_running_collection_the_server_is_busy() {
         WireFaultCode::ServerBusy
     );
 }
+
+/// Another library of the process was first with its recorder: this server has
+/// no metrics, however often the client asks.
+#[tokio::test]
+async fn a_foreign_recorder_leaves_nothing_to_read() {
+    metrics::set_global_recorder(metrics::NoopRecorder).expect("the first recorder");
+    let (handler, state) = over_metrics().await;
+    let refused = spawn_metrics_only(Arc::clone(&state), None, None);
+    assert!(refused.is_err(), "the recorder is taken");
+    let request = || server_metrics(ServerMetricsReq::default());
+    assert_eq!(
+        refusal(&handler, request()).await,
+        WireFaultCode::ServerBusy,
+        "the server is starting"
+    );
+    state.mark_ready();
+    assert_eq!(
+        refusal(&handler, request()).await,
+        WireFaultCode::UnsupportedOperation
+    );
+}

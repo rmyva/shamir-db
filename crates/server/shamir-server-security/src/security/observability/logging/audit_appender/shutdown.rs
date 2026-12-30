@@ -9,7 +9,7 @@
 //! themselves, the anchor write and the latched fail-closed behaviour are
 //! unchanged.
 
-use super::{Durab, FjallAuditAppender};
+use super::{AppenderError, Durab, FjallAuditAppender};
 use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::Arc;
@@ -97,6 +97,17 @@ impl FjallAuditAppender {
             Ok(Err(message)) => Err(FlusherJoinFailure::InnerBlockingJobFailed(message)),
             Err(error) => Err(FlusherJoinFailure::TaskLost(error.to_string())),
         }
+    }
+
+    /// Drain the buffer and sync the log, without stopping anything. It waits
+    /// for the persistence gate and fsyncs: call it on a blocking thread.
+    /// Strict mode has nothing to do. A failure latches fail-closed.
+    pub fn flush_blocking(&self) -> Result<(), AppenderError> {
+        if let Durab::Strict = &self.mode {
+            return Ok(());
+        }
+        let _guard = self.acquire_persistence_gate();
+        self.flush_buffer_locked()
     }
 
     /// Final batched drain, anchor persistence and server-meta hook,

@@ -41,6 +41,7 @@ mod shutdown;
 
 use format::entry_to_line;
 pub(crate) use recovery::{archive_number, parse_audit_projection};
+pub(crate) use recovery::{parse_audit_head, AuditProjection};
 pub(crate) use rotation::chain_order;
 use rotation::RotationState;
 pub use shutdown::{AuditFinalFlush, AuditShutdownOutcome, FlusherJoinFailure};
@@ -684,10 +685,7 @@ impl FjallAuditAppender {
         match &self.mode {
             Durab::Strict => Ok(()),
             Durab::Batched { notify, .. } => {
-                blocking_io(|| {
-                    let _guard = self.acquire_persistence_gate();
-                    self.flush_buffer_locked()
-                })?;
+                blocking_io(|| self.flush_blocking())?;
                 notify.notify_one();
                 Ok(())
             }
@@ -969,6 +967,10 @@ impl AuditAppender for FjallAuditAppender {
             return Err(error);
         }
         Ok(())
+    }
+
+    fn flush(&self) -> Result<(), std::io::Error> {
+        self.flush_blocking().map_err(std::io::Error::other)
     }
 
     fn checkpoint(&self, next_seq: u64, prev_hmac: &[u8; 32]) -> Result<(), std::io::Error> {

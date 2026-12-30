@@ -14,7 +14,7 @@ use shamir_server_security::ops::{
     MetricSample as Sample, MetricValue as Value,
 };
 
-use super::request::{check_filters, failed, limit, Answer, Room};
+use super::request::{check_filters, failed, limit, reply_len, Answer, Room};
 use crate::db_handler::activity::server_busy_response;
 use crate::db_handler::{db_error_response, ShamirDbHandler};
 use crate::observability::ObservabilityState;
@@ -32,7 +32,8 @@ impl ShamirDbHandler {
             return Err(unsupported());
         };
         let cancel = Arc::clone(&room.cancel);
-        self.in_turn(&cancel, |place| async move {
+        let places = &self.server_reads.memory_places;
+        self.in_turn(places, &cancel, |place| async move {
             let _place = place;
             let page = read_metrics(state, prefix, samples)
                 .await
@@ -42,11 +43,12 @@ impl ShamirDbHandler {
                 total: page.total as u64,
                 truncated: page.truncated,
             };
-            let kept = room.keep_of(&reply, &reply.samples);
+            let kept = room.keep(reply_len(&reply), &reply.samples);
             if kept < reply.samples.len() {
                 reply.samples.truncate(kept);
                 reply.truncated = true;
             }
+            room.reserve(reply_len(&reply))?;
             Ok(DbResponse::ServerMetrics(reply))
         })
         .await

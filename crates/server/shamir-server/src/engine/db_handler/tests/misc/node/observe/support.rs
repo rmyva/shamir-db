@@ -1,5 +1,6 @@
 //! A handler whose sources belong to the test, asked through the numeric codec.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
@@ -13,7 +14,9 @@ use shamir_query_types::admin::observe::{ReadLogReply, ReadLogReq};
 use shamir_query_types::batch::{BatchOp, BatchRequest};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
+use shamir_server_security::ops::LogFileSource;
 
+use crate::config::LoggingConfig;
 use crate::db_handler::{ServerReads, ShamirDbHandler};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
@@ -98,6 +101,15 @@ pub(super) async fn ask_within(handler: &ShamirDbHandler, op: BatchOp, cap: usiz
 
 pub(super) async fn refusal(handler: &ShamirDbHandler, op: BatchOp) -> WireFaultCode {
     refused(handler, &session(true), &execute(alone(op))).await
+}
+
+/// The file at `path` as the log of the server.
+pub(super) fn log_file(path: &Path) -> LogFileSource {
+    let logging = LoggingConfig {
+        file: Some(path.display().to_string()),
+        ..LoggingConfig::default()
+    };
+    LogFileSource::resolve(&logging).expect("the log file")
 }
 
 pub(super) fn log_of(reply: DbResponse) -> ReadLogReply {

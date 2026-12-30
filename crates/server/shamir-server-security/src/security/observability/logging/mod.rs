@@ -71,6 +71,15 @@ static FILE_LINES_LOST: AtomicU64 = AtomicU64::new(0);
 /// Drop counter of the stdout writer, set when the subscriber is installed.
 static STDOUT_DROPS: OnceLock<ErrorCounter> = OnceLock::new();
 
+/// Set when the subscriber is installed with a file that did open.
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// The file that this process logs to. `None` when it logs to stdout, also when
+/// it does so because the configured file did not open.
+pub fn log_file() -> Option<&'static Path> {
+    LOG_FILE.get().map(PathBuf::as_path)
+}
+
 /// Log lines dropped since the start because a sink was full or failed.
 pub fn lost_log_lines() -> u64 {
     let stdout = STDOUT_DROPS
@@ -531,6 +540,7 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
             .with_ansi(false)
             .with_writer(move || sender.clone());
         install(fmt_layer);
+        let _ = LOG_FILE.set(p.to_path_buf());
         LogGuard::File(guard)
     } else {
         let (writer, guard) = counted_stdout();

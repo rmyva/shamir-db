@@ -594,6 +594,12 @@ pub trait AuditAppender: Send + Sync {
     /// fsync at least every 5 seconds (per spec §3.3 + IMPL §1.3).
     fn append_entry(&self, entry: &AuditEntry) -> Result<(), std::io::Error>;
 
+    /// Make every entry appended so far durable. An implementation that
+    /// batches must override this; it may block the calling thread.
+    fn flush(&self) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
     /// Persist the (next_seq, hmac) checkpoint for truncation defence.
     /// Should be called at least every 60s OR every 1000 events.
     fn checkpoint(&self, next_seq: u64, prev_hmac: &[u8; 32]) -> Result<(), std::io::Error>;
@@ -772,6 +778,24 @@ impl AuditChainWriter {
                 })?;
         }
         Ok(entry)
+    }
+
+    /// Make the events appended so far durable, for a caller that must not go
+    /// on before its event is on the disk: [`Self::append`] leaves that to the
+    /// appender, which may write in batches. Blocks the calling thread, but no
+    /// other append.
+    ///
+    /// A failure counts as one lost event and latches the writer like a failed
+    /// append.
+    pub fn flush(&self) -> Result<(), AuditError> {
+        self.appender.flush().map_err(|error| {
+            self.chain
+                .persistence_failed
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.lost_events
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            AuditError::Persistence(error.to_string())
+        })
     }
 
     /// Force checkpoint NOW (caller schedules this every 60s for

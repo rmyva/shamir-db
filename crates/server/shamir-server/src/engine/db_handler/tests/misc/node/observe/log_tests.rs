@@ -9,10 +9,9 @@ use shamir_query_types::admin::observe::{
     LogFileChange, LogLevel, LogRecord, LogSource, ReadLogReply, ReadLogReq,
 };
 use shamir_query_types::wire::WireFaultCode;
-use shamir_server_security::ops::{LogFileSource, LogLevel as Level, LogRing};
+use shamir_server_security::ops::{LogLevel as Level, LogRing};
 
-use super::support::{ask_within, handler, log, log_of, messages, refusal};
-use crate::config::LoggingConfig;
+use super::support::{ask_within, handler, log, log_file, log_of, messages, refusal};
 use crate::db_handler::{ServerReads, ShamirDbHandler};
 
 const FIRST: &str = "2026-01-01T00:00:00Z  INFO api: first\n";
@@ -30,12 +29,8 @@ async fn over_ring(slots: usize) -> (ShamirDbHandler, Arc<LogRing>) {
 }
 
 async fn over_file(path: &Path) -> ShamirDbHandler {
-    let logging = LoggingConfig {
-        file: Some(path.display().to_string()),
-        ..LoggingConfig::default()
-    };
     let reads = ServerReads {
-        log_file: Some(LogFileSource::resolve(&logging).expect("the log file")),
+        log_file: Some(log_file(path)),
         ..ServerReads::default()
     };
     handler(reads).await
@@ -254,6 +249,18 @@ async fn a_rotation_between_two_pages_ends_the_walk_and_the_next_one_reads_the_n
     assert_eq!(refusal(&handler, stale).await, WireFaultCode::CursorExpired);
     let fresh = log(&handler, of_file(9, None)).await;
     assert_eq!(messages(&fresh), ["third"]);
+}
+
+#[tokio::test]
+async fn what_is_no_regular_file_is_not_found() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("server.log");
+    fs::write(&path, FIRST).expect("history");
+    let handler = over_file(&path).await;
+    fs::remove_file(&path).expect("remove");
+    fs::create_dir(&path).expect("a directory of the same name");
+    let code = refusal(&handler, read_log(of_file(1, None))).await;
+    assert_eq!(code, WireFaultCode::NotFound);
 }
 
 /// A continuation is of one source, and a changed one is no continuation.

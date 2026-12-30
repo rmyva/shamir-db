@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tracing_subscriber::prelude::*;
 
 const KEY: [u8; 32] = [0x39; 32];
+const MIB: usize = 1024 * 1024;
 
 fn audit_line(seq: u64, time_ns: u64, event: &str, user: &str, result: &str) -> String {
     line_with_details(seq, time_ns, event, user, result, b"\xa7details")
@@ -32,6 +33,14 @@ fn line_with_details(
         URL_SAFE_NO_PAD.encode([0x11; 32]),
         URL_SAFE_NO_PAD.encode([0x22; 32]),
     )
+}
+
+/// One MessagePack value of `bytes` bytes.
+fn one_value(bytes: usize) -> Vec<u8> {
+    let mut value = vec![0; bytes];
+    value[0] = 0xc6;
+    value[1..5].copy_from_slice(&(bytes as u32 - 5).to_be_bytes());
+    value
 }
 
 fn row(seq: u64) -> String {
@@ -287,20 +296,99 @@ fn exact_and_tiny_budgets_extend_only_the_newest_record() {
 }
 
 #[test]
-fn oversized_record_advances_once_then_recovers_older_row() {
+fn a_long_row_gives_its_first_columns_on_one_page() {
     let dir = tempfile::tempdir().expect("tempdir");
-    fs::write(
-        active(dir.path()),
-        format!("{}{}\n", row(1), "x".repeat(1024 * 1024 + 512)),
-    )
-    .expect("active");
-    let pages = walk(&reader(dir.path()), 256, 3);
+    let details = one_value(3 * MIB);
+    let long = line_with_details(2, 2, "get_record", "mallory", "invalid_request", &details);
+    let file = [row(1), long.clone(), row(3)].concat();
+    fs::write(active(dir.path()), &file).expect("active");
+    let reader = reader(dir.path());
+    let pages = walk(&reader, MIB, 10);
+    let found: Vec<Vec<u64>> = pages.iter().map(seqs).collect();
+    assert_eq!(found, [vec![3], vec![2], vec![1]]);
+    let record = &pages[1].records[0];
+    assert_eq!(
+        (&*record.event, &*record.user, &*record.result),
+        ("get_record", "mallory", "invalid_request")
+    );
+    assert_eq!(record.session_id_prefix, [2; 8]);
+    assert!(record.details_canonical_msgpack.is_empty());
+    assert_eq!(record.left_out_details, details.len() as u64);
+    assert!(pages[1].bytes_read > long.len());
+    for page in &pages {
+        assert_eq!((page.damaged_lines, page.too_long_lines), (0, 0));
+    }
+    // A filter sees the long row like any other.
+    let filter = AuditFilter {
+        user: Some("alice".into()),
+        ..AuditFilter::default()
+    };
+    let page = reader
+        .read_page(pages[0].continuation, &filter, MIB, 10)
+        .expect("page");
+    assert_eq!((page.records, page.too_long_lines), (Vec::new(), 0));
+    assert_eq!(page.continuation, pages[1].continuation);
+}
+
+#[test]
+fn a_row_of_one_mib_is_whole_and_one_byte_more_is_not() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reader = reader(dir.path());
+    // One length for each way in which base64 text can end.
+    for length in [785_000, 785_001, 785_002] {
+        let details = one_value(length);
+        let bare = line_with_details(1, 1, "login", "", "ok", &details).len();
+        for (row, left_out) in [(MIB, 0), (MIB + 1, length as u64)] {
+            let user = "u".repeat(row - bare);
+            let line = line_with_details(1, 1, "login", &user, "ok", &details);
+            assert_eq!(line.len(), row);
+            fs::write(active(dir.path()), line).expect("active");
+            let pages = walk(&reader, 256, 3);
+            assert_eq!(pages.len(), 1);
+            let record = &pages[0].records[0];
+            assert_eq!(record.user, user);
+            assert_eq!(record.left_out_details, left_out);
+            assert_eq!(record.details_canonical_msgpack.is_empty(), left_out > 0);
+        }
+    }
+}
+
+#[test]
+fn a_long_row_that_is_no_event_is_counted_once_and_passed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let reader = reader(dir.path());
+    let long = line_with_details(2, 2, "login", "alice", "ok", &one_value(MIB));
+    for (what, rows) in [
+        ("no columns", format!("{}\n", "x".repeat(MIB + 512))),
+        (
+            "columns past the head",
+            format!("2\t2\t{}\n", "x".repeat(MIB)),
+        ),
+        ("no end", long.trim_end().to_owned()),
+    ] {
+        fs::write(active(dir.path()), format!("{}{rows}", row(1))).expect("active");
+        let pages = walk(&reader, 256, 3);
+        let found: Vec<Vec<u64>> = pages.iter().map(seqs).collect();
+        assert_eq!(found, [vec![], vec![1]], "{what}");
+        assert_eq!(pages[0].too_long_lines, 1, "{what}");
+        assert_eq!(pages[0].damaged_files, ["audit.log"], "{what}");
+        assert_eq!((pages[1].damaged_lines, pages[1].too_long_lines), (0, 0));
+    }
+}
+
+#[test]
+fn a_row_longer_than_any_event_is_passed_by_several_pages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rows = format!("{}{}\n", row(1), "x".repeat(24 * MIB));
+    fs::write(active(dir.path()), &rows).expect("active");
+    let pages = walk(&reader(dir.path()), MIB, 3);
+    assert!(pages.len() > 2, "{} pages", pages.len());
     assert_eq!(pages[0].too_long_lines, 1);
-    assert_eq!(pages[0].bytes_read, 1024 * 1024 + 1);
     assert_eq!(pages[0].damaged_files, ["audit.log"]);
+    assert!(pages[0].bytes_read < rows.len());
     for page in &pages[1..] {
         assert_eq!((page.damaged_lines, page.too_long_lines), (0, 0));
-        assert!(page.bytes_read <= 256);
+        assert!(page.bytes_read <= MIB);
     }
     assert_eq!(pages.iter().flat_map(seqs).collect::<Vec<_>>(), [1]);
 }

@@ -47,7 +47,8 @@ impl ShamirDbHandler {
                     Some(_) => return Err(foreign()),
                 };
                 let ring = Arc::clone(&self.server_reads.ring);
-                self.in_turn_off_worker(&cancel, move || {
+                let places = &self.server_reads.memory_places;
+                self.in_turn_off_worker(places, &cancel, move || {
                     room.fit(lines, |lines| Ok(ring_page(&ring, &filter, after, lines)))
                         .map(DbResponse::ReadLog)
                 })
@@ -60,14 +61,18 @@ impl ShamirDbHandler {
                     Some(_) => return Err(foreign()),
                 };
                 let Some(file) = self.server_reads.log_file.clone() else {
-                    return Err(Box::new(db_error_response(
-                        "not_found",
-                        "the server writes no log file",
-                    )));
+                    return Err(no_file("the server writes no log file"));
                 };
-                self.in_turn_off_worker(&cancel, move || {
+                let places = &self.server_reads.file_places;
+                self.in_turn_off_worker(places, &cancel, move || {
                     room.fit(lines, |lines| {
-                        let page = file_page(&file, &filter, after, lines).map_err(failed)?;
+                        let page = file_page(&file, &filter, after, lines).map_err(|error| {
+                            match error.kind() {
+                                // Something else has the name now.
+                                io::ErrorKind::InvalidInput => no_file("no regular file"),
+                                _ => failed(error),
+                            }
+                        })?;
                         if after.is_some() && page.file_change == Some(LogFileChange::Rotated) {
                             return Err(expired("another log file has the name now"));
                         }
@@ -79,6 +84,10 @@ impl ShamirDbHandler {
             }
         }
     }
+}
+
+fn no_file(why: &str) -> Box<DbResponse> {
+    Box::new(db_error_response("not_found", why))
 }
 
 fn foreign() -> Box<DbResponse> {

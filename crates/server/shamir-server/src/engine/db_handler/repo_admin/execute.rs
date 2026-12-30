@@ -150,14 +150,18 @@ impl ShamirDbHandler {
         } else {
             reservation_bytes.min(RESULT_BUDGET_FLOOR)
         };
-        let reservation =
-            self.byte_budget
-                .acquire_for_session_cancellable(session.session_id, upfront, cancel);
-        let guard = tokio::time::timeout(RESPONSE_BUDGET_WAIT, reservation)
-            .await
-            .map_err(|_| server_busy_response())?
-            .ok_or_else(|| error_response(&BatchError::Cancelled))?;
-        let budget_growth = if upfront < reservation_bytes {
+        let (budget, id) = (&self.byte_budget, session.session_id);
+        let guard = if observe::server_read(batch).is_some() {
+            // Never waits: a page of the server's own state takes what is free.
+            budget.try_acquire_for_session(id, 0)
+        } else {
+            let reservation = budget.acquire_for_session_cancellable(id, upfront, cancel);
+            tokio::time::timeout(RESPONSE_BUDGET_WAIT, reservation)
+                .await
+                .map_err(|_| server_busy_response())?
+        }
+        .ok_or_else(|| error_response(&BatchError::Cancelled))?;
+        let budget_growth = if guard.bytes_reserved() < reservation_bytes {
             self.byte_budget.growth(&guard, reservation_bytes, true)
         } else {
             None

@@ -2,17 +2,19 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::pin;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use shamir_query_types::admin::observe::{
     LogFileChange, LogLevel, LogRecord, LogSource, ReadLogReply, ReadLogReq,
 };
-use tokio::time::Instant;
+use tokio::time::{sleep_until, timeout_at, Instant};
 
 use super::work::{collect, plan, ObserveWork, Page};
 use crate::shell::commands::manage::{Plan, Refusal};
-use crate::shell::connect::{request_error, SessionClient};
+use crate::shell::connect::{request_error, SessionClient, REQUEST_TIMEOUT};
 use crate::shell::output::{self, ShellError};
 
 /// Longest `--follow`: the per-command deadline must outlast it.
@@ -23,6 +25,10 @@ const FOLLOW_SECONDS: u32 = 10;
 const FOLLOW_PAUSE: Duration = Duration::from_secs(1);
 /// Most lines that one `--follow` collects.
 const MAX_FOLLOW_LINES: usize = 10_000;
+/// The last reply of `--follow` comes within this time from the start or is not
+/// waited for: at the deadline of the command nothing would be shown at all.
+const LAST_REPLY: Duration = Duration::from_secs(MAX_FOLLOW_SECONDS as u64 + 5);
+const _: () = assert!(LAST_REPLY.as_secs() < REQUEST_TIMEOUT.as_secs());
 
 /// Without `--file` the lines come from the memory of the server: the newest
 /// first, or with `--after` and `--follow` in the order they were written.
@@ -116,6 +122,8 @@ pub(super) struct Notes {
     damaged: u64,
     too_long: u64,
     file_change: Option<LogFileChange>,
+    /// Why `--follow` has ended: `seconds`, `lines`, or the code of the error.
+    ended: Option<&'static str>,
 }
 
 impl Notes {
@@ -164,22 +172,57 @@ pub(super) async fn read(
     project(&page.records, page.continuation, &notes.into_inner())
 }
 
-/// Repeats the request after the lines it has seen and counts those that the
-/// server no longer had. A line that was still being written holds back the
-/// place to go on, so later lines come again: their number tells.
+/// Collects until the time is over, the lines are too many, a request fails or
+/// Ctrl+C is pressed.
 pub(super) async fn follow(
     client: &SessionClient,
     db: &str,
-    mut request: ReadLogReq,
+    request: ReadLogReq,
     seconds: u32,
 ) -> Result<Value, ShellError> {
-    let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
+    let interrupted = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let ask = |request| ask(client, db, request);
+    follow_until(interrupted, ask, request, seconds).await
+}
+
+/// Repeats the request after the lines it has seen and counts those that the
+/// server no longer had. A line that was still being written holds back the
+/// place to go on, so later lines come again: their number tells. After the
+/// first reply no error hides what was collected.
+pub(super) async fn follow_until<F, Fut>(
+    interrupted: impl Future<Output = ()>,
+    mut ask: F,
+    mut request: ReadLogReq,
+    seconds: u32,
+) -> Result<Value, ShellError>
+where
+    F: FnMut(ReadLogReq) -> Fut,
+    Fut: Future<Output = Result<ReadLogReply, ShellError>>,
+{
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(u64::from(seconds));
+    let mut interrupted = pin!(interrupted);
     let mut notes = Notes::default();
     let mut lines = Vec::new();
     let mut seen = BTreeSet::new();
-    loop {
+    let mut answered = false;
+    let ended = loop {
         let newest_first = request.continuation.is_none();
-        let reply = ask(client, db, request.clone()).await?;
+        let reply = tokio::select! {
+            biased;
+            () = &mut interrupted => Err(ShellError::Interrupted),
+            reply = timeout_at(start + LAST_REPLY, ask(request.clone())) => {
+                reply.unwrap_or(Err(ShellError::Timeout))
+            }
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) if answered => break error.code(),
+            Err(error) => return Err(error),
+        };
+        answered = true;
         notes.add(&reply);
         if reply.restarted {
             seen.clear();
@@ -193,13 +236,23 @@ pub(super) async fn follow(
         let caught_up = page.records.is_empty() || newest_first;
         lines.append(&mut page.records);
         request.continuation = page.continuation;
-        if lines.len() >= MAX_FOLLOW_LINES || Instant::now() >= deadline {
-            return project(&lines, request.continuation, &notes);
+        if lines.len() >= MAX_FOLLOW_LINES {
+            break "lines";
+        }
+        if Instant::now() >= deadline {
+            break "seconds";
         }
         if caught_up {
-            tokio::time::sleep_until(deadline.min(Instant::now() + FOLLOW_PAUSE)).await;
+            let next = deadline.min(Instant::now() + FOLLOW_PAUSE);
+            tokio::select! {
+                biased;
+                () = &mut interrupted => break ShellError::Interrupted.code(),
+                () = sleep_until(next) => {}
+            }
         }
-    }
+    };
+    notes.ended = Some(ended);
+    project(&lines, request.continuation, &notes)
 }
 
 async fn ask(
@@ -238,6 +291,9 @@ pub(super) fn project(
     });
     if let Some(change) = notes.file_change {
         out["file_change"] = output::serialized(&change)?;
+    }
+    if let Some(ended) = notes.ended {
+        out["ended"] = json!(ended);
     }
     Ok(out)
 }

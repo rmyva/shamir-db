@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_connect::server::audit_chain::{
     AuditAppender, AuditChain, AuditChainWriter, AuditEntry,
@@ -38,11 +39,15 @@ impl AuditAppender for Refusing {
 fn open(dir: &Path, rotate_at: Option<u64>) -> (Arc<FjallAuditAppender>, Arc<AuditChainWriter>) {
     let appender =
         FjallAuditAppender::open_strict_with_rotation(dir, rotate_at, 0).expect("appender");
-    let writer = AuditChainWriter::new(
+    let writer = writer_of(&appender);
+    (appender, writer)
+}
+
+fn writer_of(appender: &Arc<FjallAuditAppender>) -> Arc<AuditChainWriter> {
+    Arc::new(AuditChainWriter::new(
         AuditChain::new(KEY),
-        Arc::clone(&appender) as Arc<dyn AuditAppender>,
-    );
-    (appender, Arc::new(writer))
+        Arc::clone(appender) as Arc<dyn AuditAppender>,
+    ))
 }
 
 fn append(writer: &AuditChainWriter, user: &str, details: Vec<u8>) {
@@ -100,6 +105,18 @@ fn member<'a>(details: &'a QueryValue, name: &str) -> Option<&'a QueryValue> {
     match details {
         QueryValue::Map(members) => members.get(name),
         other => panic!("a map was expected, not {other:?}"),
+    }
+}
+
+/// How many bytes the note in the place of the details names.
+fn left_out(record: &AuditRecord) -> Option<i64> {
+    let details: QueryValue = rmp_serde::from_slice(&record.details).ok()?;
+    match details {
+        QueryValue::Map(members) => match members.get("details_left_out_bytes") {
+            Some(QueryValue::Int(bytes)) => Some(*bytes),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -223,6 +240,37 @@ async fn a_read_that_cannot_be_recorded_is_refused() {
     assert_eq!(code, WireFaultCode::Internal);
 }
 
+/// The appender of a launched server writes in batches: the event of a read does
+/// not wait for the next one, and without it on the disk no record leaves.
+#[tokio::test]
+async fn the_event_is_on_the_disk_before_the_reply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // No batch is written by the clock.
+    let appender =
+        FjallAuditAppender::open_batched(dir.path(), Duration::from_secs(3600)).expect("appender");
+    let writer = writer_of(&appender);
+    append(&writer, "alice", Vec::new());
+    let handler = over(&appender, Arc::clone(&writer)).await;
+    let file = || fs::read_to_string(dir.path().join("audit.log")).expect("audit.log");
+    assert_eq!(file(), "", "the event of alice waits for its batch");
+
+    page(&handler, asked(1, None)).await;
+    let written = file();
+    let events: Vec<_> = written
+        .lines()
+        .map(|line| line.split('\t').nth(2))
+        .collect();
+    assert_eq!(events, [Some("login"), Some("read_audit")]);
+
+    appender.arm_fail_next_flush();
+    let request = || read_audit(asked(1, None));
+    assert_eq!(refusal(&handler, request()).await, WireFaultCode::Internal);
+    assert_eq!(file(), written);
+    assert_eq!(writer.lost_events(), 1);
+    // The disk works again, but the chain has a gap: the log stays closed.
+    assert_eq!(refusal(&handler, request()).await, WireFaultCode::Internal);
+}
+
 /// Without a writer nobody could see the read later, so there is none.
 #[tokio::test]
 async fn a_handler_without_an_audit_log_reads_none() {
@@ -238,25 +286,48 @@ async fn a_handler_without_an_audit_log_reads_none() {
     assert_eq!(code, WireFaultCode::UnsupportedOperation);
 }
 
-/// A record that no reply has room for is counted; all the others come, in
-/// replies that obey their size, and the event names what was given out.
+/// A row over one MiB, as an old server may have written, says who did what.
+#[tokio::test]
+async fn a_record_over_one_mib_comes_without_its_details() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (appender, writer) = open(dir.path(), None);
+    append(&writer, "alice", Vec::new());
+    let bytes = 1024 * 1024;
+    let mut details = vec![0; bytes];
+    details[0] = 0xc6;
+    details[1..5].copy_from_slice(&(bytes as u32 - 5).to_be_bytes());
+    append(&writer, "mallory", details);
+    let handler = over(&appender, writer).await;
+    let first = page(&handler, asked(9, None)).await;
+    let [record] = first.records.as_slice() else {
+        panic!("one record was expected: {first:?}");
+    };
+    assert_eq!((record.seq, record.user.as_str()), (2, "mallory"));
+    assert_eq!(left_out(record), Some(bytes as i64));
+    assert_eq!((first.too_long_lines, first.damaged_files.len()), (0, 0));
+    let second = page(&handler, asked(9, first.continuation)).await;
+    assert_eq!(seqs(&second), [1]);
+    assert_eq!(left_out(&second.records[0]), None);
+}
+
+/// A record too large for the reply comes without its details, and one without
+/// room even then is counted; all the others come, in replies that obey their
+/// size, and the event names what was given out.
 #[tokio::test]
 async fn a_reply_without_room_has_fewer_records_and_loses_none() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (appender, writer) = open(dir.path(), None);
-    // One text of 1000 bytes, and one of 6000 in the middle.
+    // Texts of 1000 bytes, one of 6000 and a name as long in the middle.
     let text = |bytes: u16| {
         let mut details = vec![0xda];
         details.extend(bytes.to_be_bytes());
         details.extend(vec![b'x'; usize::from(bytes)]);
         details
     };
+    let long = "u".repeat(6000);
     for number in 1..=12 {
-        append(
-            &writer,
-            "alice",
-            text(if number == 6 { 6000 } else { 1000 }),
-        );
+        let user = if number == 3 { long.as_str() } else { "alice" };
+        append(&writer, user, text(if number == 6 { 6000 } else { 1000 }));
     }
     let handler = over(&appender, writer).await;
     let mut seen = Vec::new();
@@ -269,6 +340,12 @@ async fn a_reply_without_room_has_fewer_records_and_loses_none() {
         assert!(page.records.len() <= 4, "{} records", page.records.len());
         given_out.push(page.records.len() as i64);
         seen.extend(seqs(&page));
+        for record in &page.records {
+            let expected = (record.seq == 6).then_some(6003);
+            assert_eq!(left_out(record), expected, "record {}", record.seq);
+        }
+        let named = usize::from(page.too_long_lines > 0);
+        assert_eq!(page.damaged_files, vec!["audit.log"; named]);
         too_long += page.too_long_lines;
         continuation = page.continuation;
         if continuation.is_none() {
@@ -276,7 +353,7 @@ async fn a_reply_without_room_has_fewer_records_and_loses_none() {
         }
     }
     assert_eq!(continuation, None);
-    assert_eq!(seen, [12, 11, 10, 9, 8, 7, 5, 4, 3, 2, 1]);
+    assert_eq!(seen, [12, 11, 10, 9, 8, 7, 6, 5, 4, 2, 1]);
     assert_eq!(too_long, 1);
 
     let events = page(
