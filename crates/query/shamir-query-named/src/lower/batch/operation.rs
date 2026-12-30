@@ -87,6 +87,15 @@ impl<'j> Lowering<'_, 'j> {
     }
 }
 
+/// The name of the operation of an entry.
+pub(super) fn operation_name(
+    def: &'static EnumDef,
+    members: Members<'_>,
+    at: &Place<'_>,
+) -> Result<&'static str, NamedError> {
+    Ok(named_operation(def, members, at)?.name)
+}
+
 /// The one operation an entry names; `update` has a member `set`
 /// (`resolveBatchVariant`).
 fn named_operation(

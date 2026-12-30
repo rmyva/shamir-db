@@ -1,4 +1,4 @@
-# The named form of a request
+# The named form of requests and replies
 
 A named request is the JSON text of one `DbRequest`: the object the TypeScript builders make with
 `.build()`, with field names instead of ids and labels instead of slots. This crate turns it into the
@@ -11,7 +11,7 @@ NamedRequest::encode(names)  numeric MessagePack, the scope table included
 ```
 
 The crate has no dictionary and no I/O. The caller resolves the names between the two steps.
-This text describes requests; replies are the other half of the form.
+Sections 1 to 10 describe requests, the others the replies.
 
 ## 1. Shape
 
@@ -192,6 +192,137 @@ expected; it shows at most 64 characters of the caller's text.
 
 ## 10. Tables
 
-`src/tables/wire.txt` is generated from `wire-dictionary.json` by `scripts/generate_tables.py`; a test
+`src/tables/text/wire.txt` is generated from `wire-dictionary.json` by `scripts/generate_tables.py`; a test
 compares both. Where the dictionary and the codec differ, `src/tables/overrides.rs` corrects it, each
-correction with its reason; a test fails for a correction the dictionary no longer needs.
+correction with its reason; a test fails for a correction the dictionary no longer needs. Requests and
+replies are read by the same tables. `src/tables/text/replies.txt` has the types of the replies the
+dictionary does not describe, or describes otherwise than the codec writes them; a test fails for a type
+the dictionary has by now, and for a member that is missing here.
+
+## 11. Replies
+
+The reply to a named request is the JSON text of one `DbResponse`: the object the TypeScript client gives
+its caller, with the exact values of section 3.
+
+```
+NamedRequest::reply_plan(names)     what the reply is named by; the names are those given to encode
+wanted_ids(plan, bytes)             the field ids per repository that need a name
+render(plan, bytes, ids, max_bytes) the named JSON
+```
+
+`bytes` is the numeric reply as the server sends it. The plan comes from the request, because the wire has
+only slots: aliases of operations, labels of output columns, nested bodies, repositories, the table and the
+names an operation was about. The caller reads the names between the two steps from the dictionaries whose
+`incarnation` `wanted_ids` tells.
+
+1. `kind` names the reply; its other members stand beside it:
+
+   ```json
+   {
+     "kind": "batch",
+     "response": {
+       "id": 1,
+       "results": {
+         "adults": {
+           "records": [{"_id": "8C2kCzsB2fJy9MiZos1mS", "name": "Ada", "age": 37}]
+         }
+       },
+       "execution_plan": [["adults"]],
+       "execution_time_us": 80
+     }
+   }
+   ```
+
+2. `results`, `execution_plan` and `edge_provenance` have the aliases of the request, without a leading `@`.
+   An operation whose result was not asked for is not in `results`. A text `id` of the batch comes back.
+3. A row is an object. `_id` is the record id; a field or a column of that name takes its place. A whole
+   record has its field names, a projection the labels of section 4. A grouping key and a column of the same
+   label: the key is given.
+4. `value` of a result is the object of aliases of a nested `batch`, one such object per turn of a
+   `for_each`, what a function returned, or the grant of a subscription:
+   `{"subscriptionGrant": true, "sourcesCount": 1, "sub": 9}`, `{"unsubscribeGrant": true, "subId": 9}`.
+5. An administrative operation gives one record: its members by the table all clients share
+   (`ADMIN_REPLY_MEMBERS`), or its typed reply. The replies of exports, of `changes_since`, of migrations and
+   of `replication_status` keep the number that tells them, `typedReply`. `chmod`, `chown` and `chgrp`
+   repeat the resource in the form of the request. The rules of a table are written as `set_table_schema`
+   takes them.
+6. A member without a value is left out or `null`, as in the TypeScript client: left out in results,
+   pages, explanations, transactions, activity and rules, `null` in the others.
+7. Members this version does not know are passed over; a variant it does not know is refused.
+
+## 12. Values in replies
+
+The tags are those of section 3, from the same table, and what `render` writes `parse` reads back to the
+same value.
+
+1. An integer beyond +-(2^53-1) has the tag `$i64`, above the range of `i64` the tag `$u64`. A float with a
+   fraction is a plain number, a whole one is `{"$f64": "5"}`, so that it does not come back as an integer.
+2. A map that would read as a tag or as an expression stands in `$map`, by the rule of section 3. It holds
+   for everything whose names the user chose: rows, maps in them, aliases.
+3. The wire has no decimals and no sets, so `$dec`, `$big` and `$set` are never written.
+4. `changes_since` gives keys and values of records as `$bin`: the client that asks for them reads them with
+   the dictionary itself.
+5. A value of a function that is the name of a field is that name.
+6. A document as the `default` of a schema rule is written with `$map`, but no request takes it there. A
+   default that is a reference into a batch has no form and is refused.
+
+## 13. Names of ids
+
+1. An id is never written in the place of a name. An id without a name is refused with its repository, the
+   incarnation and the id; so are names of another incarnation than the one the request declared, because
+   after a replacement the same id is another field.
+2. The one exception is a fault: there the refusal matters more, see section 14.
+3. `create_cursor` names the rows of all pages: keep its plan with the cursor and use it for the replies to
+   `fetch_next`. The plan of `fetch_next` itself names no rows.
+
+## 14. Refusals of the server
+
+A refusal is an ordinary reply:
+
+```json
+{
+  "kind": "error",
+  "code": "validation",
+  "message": "Validation failed",
+  "details": [{"code": "type_mismatch", "repo": "main", "path": ["age"]}],
+  "fault": {
+    "code": "validation",
+    "faults": [{"code": "type_mismatch", "repo": "main", "path": ["age"]}]
+  }
+}
+```
+
+1. `code` is the word of the fault code, `message` what it means, in the words of the TypeScript client, with
+   `(limit N)` when the fault has a limit. `details` are the refused fields, if there are any.
+2. `fault` has all of the fault: `code`, `repo`, `path` as names, `op_trace` as aliases from the outer body
+   inwards, `column` as a label, `row_index`, `iteration_index`, `grammar_member`, `numeric_limit`, `faults`.
+3. What cannot be named keeps its number under another member: `path_ids`, `repo_slot`, `op_slots`,
+   `column_slot`.
+4. The code of a newer server is `unknown_fault(N)`, without its other members.
+5. The same fault stands in the replies that carry one: `as_of_visibility_timeout`, a refused subscription, a
+   failed index build, a migration in doubt. A transaction has only the code, in `reason` or `error`, and the
+   refused fields in `faults`. A refusal of `repl` has its number, `fault_code`.
+
+## 15. Limits of replies
+
+| What | Limit |
+|---|---|
+| Text of the reply | `max_bytes`, checked while it is written |
+| Nesting | 256 levels |
+
+A reply that is cut off, has another type than its member, a number twice or a length it does not hold is
+refused with the place. Nothing is allocated by a declared length. The kinds of `NamedError` are those of
+section 9; `Name` is an id without a name.
+
+## 16. Where a reply differs from the TypeScript client
+
+| Here | There | Why |
+|---|---|---|
+| `path` of a fault has names, `path_ids` the ids without one | `path` has ids, `fields` the names | a reader of the text has no dictionary |
+| `details` and `message` stand in the reply | an exception has them | a text has no exceptions |
+| every fault has one form | some have only the number of the code | one form to read |
+| whole floats have `$f64` | a number | JavaScript does not tell them apart |
+| a field as a value is its name | a scope and an id | as in the Rust client |
+| no `variant` in the resource of `chmod` | `variant` | the form of the request |
+| `interner_dump` and `interner_touch` have `incarnation` | also the raw members `0` to `3` and `typedReply` | the client keeps them for itself |
+| `$map` around ambiguous maps | the bare object | sent back it would run |

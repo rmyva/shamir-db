@@ -47,6 +47,11 @@ impl Names {
     pub(super) fn repo(&self, repo: &str) -> Option<&RepoNames> {
         self.repos.get(repo)
     }
+
+    /// The dictionary instance of `repo`, if it was given.
+    pub(super) fn incarnation(&self, repo: &str) -> Option<[u8; 16]> {
+        self.repo(repo).map(|names| names.incarnation)
+    }
 }
 
 impl RepoNames {

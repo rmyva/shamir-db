@@ -27,6 +27,47 @@ enum DbRequest tag=op
 - 33 kick_sessions struct | 0 user String | 1 session Option<u64> | 2 hmac Option<String>
 - 34 open_rest_session struct | 0 authority String
 - 35 issue_rest_nonces struct | 0 count u32
+enum DbResponse tag=kind
+- 0 pong unit
+- 1 visibility_observed struct | 0 version u64 | 1 visibility VisibilityState
+- 2 as_of_visibility_timeout struct | 0 code String | 1 message String | 2 requested u64 | 3 visible_through u64 | 4 blocking_version u64
+- 3 batch struct | 0 response BatchResponse
+- 4 user_created struct | 0 name String | 1 user_id Vec<u8> with=serde_bytes
+- 5 superuser_set struct | 0 user String | 1 on bool
+- 6 replicator_set struct | 0 user String | 1 on bool
+- 11 activity_page struct | 0 page ActivityPage
+- 12 shape_stats_page struct | 0 page ShapeStatsPage
+- 13 shape_stats_reset unit
+- 14 error struct | 0 code String | 1 message String
+- 15 tx_opened struct | 0 tx_handle u64 | 1 snapshot_version u64 | 2 isolation String
+- 16 tx_batch struct | 0 response BatchResponse
+- 17 tx_committed struct | 0 transaction TransactionInfo
+- 18 tx_rolled_back struct | 0 tx_handle u64
+- 19 repl newtype | 0 0 ReplResponse
+- 20 change_password_challenge struct | 0 server_nonce_cp Vec<u8> with=serde_bytes | 1 salt Vec<u8> with=serde_bytes | 2 kdf_memory_kb u32 | 3 kdf_time u32 | 4 kdf_parallelism u32 | 5 kdf_argon2_version u8
+- 21 change_password_ok unit
+- 22 cursor_page struct | 0 cursor_id CursorId | 1 page QueryResult | 2 has_more bool
+- 23 cursor_closed struct | 0 cursor_id CursorId
+- 24 ddl_op_status struct | 0 status Option<crate::read::DdlOpStatus>
+- 25 cancel_outcome struct | 0 outcome CancelOutcome
+- 26 status struct | 0 status OperatorStatus
+- 27 record struct | 0 record QueryRecord
+- 28 auth_keys_listed struct | 0 keys Vec<AuthKeyView>
+- 29 auth_key_enrollment_challenge struct | 0 challenge_id String | 1 nonce Vec<u8> with=serde_bytes | 2 expires_at_ns u64
+- 30 auth_key_added struct | 0 key AuthKeyView
+- 31 auth_key_revoked struct | 0 kid String
+- 32 sessions_ended newtype | 0 0 SessionsEnded
+- 33 rest_session_opened struct | 0 handle Vec<u8> with=serde_bytes | 1 generation u64 | 2 generation_nonce Vec<u8> with=serde_bytes | 3 certificate_sha256 Vec<u8> with=serde_bytes | 4 expires_at_ns u64 | 5 query_version_min Option<u8> | 6 query_version_max Option<u8>
+- 34 rest_nonces_issued struct | 0 nonces Vec<u8> with=serde_bytes | 1 ttl_ms u32
+enum TypedReplyDto
+- 0 ExportStartReceipt newtype | 0 0 ExportStartReceipt
+- 1 ExportStatusReceipt newtype | 0 0 ExportStatusReceipt
+- 2 ExportCancelReceipt newtype | 0 0 ExportCancelReceipt
+- 3 ChangesSinceResponse newtype | 0 0 ChangesSinceResponse
+- 4 SchemaMigrationApplyResult newtype | 0 0 SchemaMigrationApplyResult
+- 5 SchemaMigrationPlanResult newtype | 0 0 SchemaMigrationPlanResult
+- 6 SchemaMigrationStatusResult newtype | 0 0 SchemaMigrationStatusResult
+- 7 SeedRepositoryStatusLive newtype | 0 0 SeedSubscriptionLiveStatus
 enum VisibilityWait tag=mode
 - 0 strict unit
 - 1 bounded struct | 0 timeout_ms u64
@@ -45,6 +86,39 @@ newtype CursorId | 0 0 u64
 newtype RecordId | 0 0 [u8;16]
 enum AuthKeyAlgorithm
 - 0 ed25519 unit
+enum VisibilityState tag=state
+- 0 visible unit
+- 1 pending struct | 0 visible_through u64 | 1 blocking_version u64 | 2 reason VisibilityPendingReason
+struct BatchResponse | 0 id QueryValue | 1 results TMap<String,QueryResult> default | 2 execution_plan Vec<Vec<String>> | 3 edge_provenance TMap<String,TMap<String,EdgeKind>> default;skip=TMap::is_empty | 4 execution_time_us u64 | 5 transaction Option<TransactionInfo> default;skip=Option::is_none | 6 interner_delta TMap<String,InternerDelta> default;skip=TMap::is_empty
+struct ActivityPage | 0 rows Vec<ActivityRow> | 1 continuation Option<String> default;skip=Option::is_none
+struct ShapeStatsPage | 0 rows Vec<ShapeStatsRow> | 1 other ShapeStatsTotals | 2 tracked u32 | 3 truncated bool
+struct TransactionInfo | 0 tx_id u64 | 1 status TransactionStatus | 2 reason Option<WireFault> default;skip=Option::is_none | 3 abort_code Option<u64> default;skip=Option::is_none | 4 error Option<WireFault> default;skip=Option::is_none | 5 snapshot_version Option<u64> default;skip=Option::is_none | 6 commit_version Option<u64> default;skip=Option::is_none | 7 materialized bool default=default_materialized | 8 visibility Option<VisibilityState> skip=Option::is_none
+enum ReplResponse tag=repl_kind
+- 0 hello struct | 0 leader_epoch u64 | 1 repos Vec<ReplRepoInfo>
+- 1 pull struct | 0 leader_epoch u64 | 1 events Vec<u8> with=serde_bytes | 2 gap_at Option<u64> default;skip=Option::is_none | 3 current_version u64 | 4 repo_lineage_id Option<[u8;16]> default;skip=Option::is_none | 5 history_epoch Option<u64> default;skip=Option::is_none | 6 gap_first Option<u64> default;skip=Option::is_none | 7 gap_through Option<u64> default;skip=Option::is_none | 8 schema_digest Option<String> default;skip=Option::is_none
+- 2 error struct | 0 leader_epoch u64 | 1 fault_code crate::wire::WireFaultCode
+struct QueryResult | 0 receipt Option<crate::batch::TransactionInfo> default;skip=Option::is_none | 1 records Vec<QueryRecord> | 2 stats Option<QueryStats> default;skip=Option::is_none | 3 pagination Option<PaginationInfo> default;skip=Option::is_none | 4 value Option<QueryResultValue> default;skip=Option::is_none | 5 explain Option<ExplainPlan> default;skip=Option::is_none | 6 skipped bool default;skip=std::ops::Not::not | 7 versions Option<Vec<u64>> default;skip=Option::is_none | 8 corrupt_records Vec<CorruptRecordRef> default;skip=Vec::is_empty | 9 op_id Option<RecordId> default;skip=Option::is_none;with=crate::wire::record_id_string::option | 10 ddl_status Option<DdlOpState> default;skip=Option::is_none
+struct DdlOpStatus | 0 op_id RecordId with=crate::wire::record_id_string | 1 kind DdlOpKind | 2 state DdlOpState
+enum CancelOutcome
+- 0 cancelled unit
+- 1 already_finished unit
+- 2 already_committing unit
+- 3 not_cancellable unit
+struct OperatorStatus | 0 server_version String | 1 format_epoch u64 | 2 stamp_outcome StatusStampOutcome | 3 uptime_ms u64 | 4 role StatusRole | 5 node_id Option<String> | 6 replication Vec<StatusReplication> | 7 repositories Vec<StatusRepository>
+enum QueryRecord
+- 0 Direct newtype | 0 0 QueryValue
+- 1 Inserted newtype | 0 0 InsertedRecord
+- 2 IdBytes newtype | 0 0 ByteBuf
+struct AuthKeyView | 0 kid String | 1 algorithm AuthKeyAlgorithm | 2 public_key Vec<u8> with=serde_bytes | 3 fingerprint String | 4 label String | 5 created_at_ns u64 | 6 revoked_at_ns Option<u64> | 7 credential_version u64
+struct SessionsEnded | 0 count u32
+struct ExportStartReceipt | 0 export_id String
+struct ExportStatusReceipt | 0 export_id String | 1 phase ExportPhase | 2 sections u64 | 3 items u64 | 4 bytes u64 | 5 artifact_name Option<String> default;skip=Option::is_none | 6 failure Option<ExportFailure> default;skip=Option::is_none
+struct ExportCancelReceipt | 0 cancelled bool
+struct ChangesSinceResponse | 0 changes_since u64 | 1 events Vec<ChangesSinceEvent> | 2 gap_at Option<u64> default | 3 visible_through Option<u64> default;skip=Option::is_none
+struct SchemaMigrationApplyResult | 0 protocol_version u16 | 1 migration_id String | 2 ordinal u64 | 3 checksum [u8;32] with=crate::wire::scalars::checksum32 | 4 status String | 5 applied_at_unix_micros Option<u64> default;skip=Option::is_none | 6 fence_generation Option<u64> default;skip=Option::is_none | 7 error Option<super::SchemaMigrationErrorCode> default;skip=Option::is_none
+struct SchemaMigrationPlanResult | 0 protocol_version u16 | 1 migration SchemaMigrationMetadata | 2 checksum [u8;32] with=crate::wire::scalars::checksum32 | 3 predecessor SchemaMigrationPredecessor with=reply_predecessor | 4 operations Vec<SchemaMigrationPlannedOperation> | 5 total_work_bound Option<u64> default;skip=Option::is_none | 6 warnings Vec<SchemaMigrationWarning> default;skip=Vec::is_empty | 7 recovery_summary Option<Vec<SchemaMigrationRecoveryAdvice>> default;skip=Option::is_none | 8 requires_server_wide_fence Option<bool> default;skip=Option::is_none
+struct SchemaMigrationStatusResult | 0 protocol_version u16 | 1 target SchemaMigrationTarget | 2 last_applied_id Option<String> default;skip=Option::is_none | 3 last_applied_ordinal u64 | 4 last_applied_checksum Option<[u8;32]> default;skip=Option::is_none;with=crate::wire::scalars::checksum32::option | 5 checksum_validation SchemaMigrationChecksumValidation | 6 in_flight Option<SchemaMigrationInFlight> default;skip=Option::is_none | 7 error Option<super::SchemaMigrationErrorCode> default;skip=Option::is_none | 8 fence_generation u64 default | 9 applied Vec<SchemaMigrationAppliedEntry> default;skip=Vec::is_empty
+struct SeedSubscriptionLiveStatus | 0 subscriptions Vec<SeedStatusRow>
 enum QueryValue
 - 0 Null unit
 - 1 Bool newtype | 0 0 bool
@@ -111,6 +185,232 @@ enum Temporal tag=kind
 - 0 latest unit
 - 1 as_of struct | 0 at At
 - 2 history struct | 0 from Option<At> default;skip=Option::is_none | 1 to Option<At> default;skip=Option::is_none | 2 limit Option<u64> default;skip=Option::is_none | 3 order OrderDirection default
+enum VisibilityPendingReason
+- 0 timeout unit
+- 1 reopen_required unit
+enum EdgeKind
+- 0 explicit unit
+- 1 data_flow unit
+- 2 both unit
+struct InternerDelta | 0 epoch u64 | 1 entries Vec<(u64,String)>
+enum ActivityRow tag=kind
+- 0 session struct | 0 session_handle u64 | 1 user String | 2 transport String | 3 created_at_ns u64 | 4 idle_ns u64 | 5 open_transactions usize | 6 open_cursors usize
+- 1 request struct | 0 request_exec_id RequestExecId | 1 session_handle Option<u64> default;skip=Option::is_none | 2 user String | 3 db String | 4 op_kind String | 5 state ActivityRequestState | 6 elapsed_ns u64
+- 2 transaction struct | 0 tx_handle u64 | 1 session_handle u64 | 2 user String | 3 state ActivityTxState | 4 idle_ns u64
+- 3 cursor struct | 0 cursor_id u64 | 1 session_handle u64 | 2 user String | 3 table String | 4 pinned_version u64 | 5 open_ns u64
+struct ShapeStatsRow | 0 shape_hex String | 1 executions u64 | 2 total_nanos u64 | 3 errors u64
+struct ShapeStatsTotals | 0 executions u64 | 1 total_nanos u64 | 2 errors u64
+enum TransactionStatus
+- 0 Committed unit
+- 1 Aborted unit
+- 2 Indeterminate unit
+struct WireFault | 0 code WireFaultCode | 2 repo Option<u64> | 3 path Option<IdPath> | 4 op_trace Option<Vec<OpSlot>> | 5 row_index Option<u64> | 6 column Option<OutputSlot> | 7 iteration_index Option<u64> | 8 grammar_member Option<u64> | 9 numeric_limit Option<u64> | 10 faults Option<Vec<WireFault>>
+struct ReplRepoInfo | 0 db String | 1 repo String | 2 current_version u64 | 3 journal_floor u64 | 4 repo_lineage_id Option<[u8;16]> default;skip=Option::is_none | 5 history_epoch Option<u64> default;skip=Option::is_none | 6 gap_first Option<u64> default;skip=Option::is_none | 7 gap_through Option<u64> default;skip=Option::is_none | 8 schema_digest Option<String> default;skip=Option::is_none | 9 settled_version Option<u64> default;skip=Option::is_none | 10 publications Vec<crate::admin::CreatePublicationOp> default | 11 tables Vec<ReplTableInfo> default;skip=Vec::is_empty
+enum WireFaultCode
+- 0 InvalidRequest unit
+- 1 UnknownFieldId unit
+- 2 DictionaryMismatch unit
+- 3 AccessDenied unit
+- 4 InternerQuotaExceeded unit
+- 5 BadSlot unit
+- 6 Validation unit
+- 7 UniqueViolation unit
+- 8 FkViolation unit
+- 9 UnsupportedOperation unit
+- 10 Internal unit
+- 11 ConflictingBinding unit
+- 12 MissingBinding unit
+- 13 AmbiguousOutput unit
+- 14 WalDurability unit
+- 15 TxConflict unit
+- 16 VersionConflict unit
+- 17 WalRequiresReopen unit
+- 18 WalOutcomeUnknown unit
+- 19 WalRetentionExceeded unit
+- 20 CommitAdmissionRefused unit
+- 21 Cancelled unit
+- 23 CallInTxNotSupported unit
+- 24 UnboundParam unit
+- 25 TxExpired unit
+- 26 SkipAborted unit
+- 27 AsOfFutureVersion unit
+- 28 AsOfReopenRequired unit
+- 29 VisibilityFutureVersion unit
+- 30 VisibilityWaitInvalid unit
+- 31 WriteCommittedVisibilityPending unit
+- 32 ResyncRequired unit
+- 33 AsOfVisibilityTimeout unit
+- 34 CursorExpired unit
+- 35 CursorLimitExceeded unit
+- 36 CursorPageTooLarge unit
+- 37 CursorTemporalNotSupported unit
+- 38 UnknownDb unit
+- 39 UnknownRepo unit
+- 40 UnknownTable unit
+- 41 CursorNotFound unit
+- 42 NotFound unit
+- 43 AlreadyExists unit
+- 44 StillReferenced unit
+- 45 OnlineExportNotFound unit
+- 46 OnlineExportUnavailable unit
+- 47 OnlineExportAlreadyRunning unit
+- 48 OnlineExportScopeUnavailable unit
+- 49 BackupAlreadyRunning unit
+- 50 BackupUnavailable unit
+- 54 ReplicationDestinationBound unit
+- 55 ReplicationDestinationQuarantined unit
+- 56 PendingCreationBarrier unit
+- 57 IndexDrainInProgress unit
+- 58 ServerShuttingDown unit
+- 59 ResultTooLarge unit
+- 60 SchemaMigrationInProgress unit
+- 61 SchemaMigrationInDoubt unit
+- 62 SchemaMigrationChecksumMismatch unit
+- 63 SchemaMigrationGap unit
+- 64 SchemaMigrationPredecessorMismatch unit
+- 65 SchemaMigrationFollowerReadOnly unit
+- 66 SchemaMigrationDurabilityUnavailable unit
+- 67 SchemaMigrationPostconditionFailed unit
+- 68 SchemaMigrationIdentityMismatch unit
+- 69 SchemaMigrationOperationDeferred unit
+- 70 ServerBusy unit
+- 71 UserExists unit
+- 72 TxNotFound unit
+- 73 TxTooLarge unit
+- 74 TxHandleConflict unit
+- 75 Timeout unit
+- 76 LockTimeout unit
+- 77 ReadOnlyReplica unit
+- 78 OnlineBackupFollowerReadOnly unit
+- 79 PermissionDenied unit
+- 80 HmacRequired unit
+- 81 HmacMismatch unit
+- 82 InvalidOwner unit
+- 83 BackupInvalidDestination unit
+- 84 BackupIoError unit
+- 85 NestingTooDeep unit
+- 86 MissingRequired unit
+- 87 TypeMismatch unit
+- 88 OutOfRange unit
+- 89 NotInEnum unit
+- 90 WrongLength unit
+- 91 TooShort unit
+- 92 TooLong unit
+- 93 NullNotAllowed unit
+- 94 BadFormat unit
+- 95 CompareViolation unit
+- 96 FkRequiresIndex unit
+- 97 UniqueRequiresIndex unit
+- 98 RenameIndexFailed unit
+- 99 CrossFamilyCollision unit
+- 100 RepositoryReplaced unit
+- 101 GatewayOpDisallowed unit
+- 102 InvalidUsername unit
+- 103 TxAlreadyOpen unit
+- 104 TxWrongDb unit
+- 105 TxWrongRepo unit
+- 106 UnknownRepoScope unit
+- 107 BufferConfigNoEffect unit
+- 108 CursorIdConflict unit
+- 109 UnsupportedQueryVersion unit
+- 110 TransactionAborted unit
+- 111 TxRollbackOnly unit
+- 112 AsOfBelowHistoryFloor unit
+- 113 TableRenameInProgress unit
+struct QueryStats | 0 index_used Option<String> | 1 records_scanned u64 | 2 records_returned u64 | 3 execution_time_us u64
+struct PaginationInfo | 0 total_count Option<u64> default;skip=Option::is_none | 1 total_pages Option<u64> default;skip=Option::is_none | 2 current_page Option<u64> default;skip=Option::is_none | 3 page_size Option<u64> default;skip=Option::is_none | 4 has_next bool | 5 has_prev bool
+enum QueryResultValue
+- 0 Unresolved newtype | 0 0 rmpv::Value
+- 1 UnresolvedRaw newtype | 0 0 Vec<u8>
+- 2 Call newtype | 0 0 DVal
+- 3 SubBatch newtype | 0 0 BTreeMap<OpSlot,QueryResult>
+- 4 Loop newtype | 0 0 Vec<BTreeMap<OpSlot,QueryResult>>
+- 5 Grant newtype | 0 0 SubscriptionResultValue
+struct ExplainPlan | 0 plan_type PlanType | 1 index_used Option<String> default;skip=Option::is_none | 2 estimated_rows Option<u64> default;skip=Option::is_none
+struct CorruptRecordRef | 0 table String | 1 id RecordId with=id_as_base58_string
+enum DdlOpState
+- 0 in_progress unit
+- 1 succeeded struct | 0 completed_at u64
+- 2 succeeded_via_crash_recovery struct | 0 completed_at_restart u64
+- 3 failed struct | 0 fault crate::wire::WireFault
+- 4 unknown unit
+enum DdlOpKind
+- 0 create_hash_index struct | 0 index_name String | 1 table_name String
+- 1 create_unique_hash_index struct | 0 index_name String | 1 table_name String
+- 2 drop_hash_index struct | 0 index_name String
+- 3 drop_unique_hash_index struct | 0 index_name String
+- 4 rename_hash_index struct | 0 old_name String | 1 new_name String
+- 5 rename_unique_hash_index struct | 0 old_name String | 1 new_name String
+- 6 drop_index2 struct | 0 index_name String
+- 7 drop_sorted_index struct | 0 index_name String
+- 8 rename_sorted_index struct | 0 old_name String | 1 new_name String
+- 9 rename_index2 struct | 0 old_name String | 1 new_name String
+- 10 other unit
+enum StatusStampOutcome
+- 0 created unit
+- 1 adopted unit
+- 2 unchanged unit
+- 3 version_updated unit
+- 4 inspected_stampless unit
+- 5 inspected_older unit
+enum StatusRole
+- 0 follower unit
+- 1 unknown unit
+struct StatusReplication | 0 db String | 1 repo String | 2 gap_versions_merged u64 | 3 age Option<u64> | 4 receipt_age_ns Option<u64>
+struct StatusRepository | 0 db String | 1 repo String | 2 effective DurabilityOverride | 3 stored Option<DurabilityOverride> | 4 wal StatusWal
+struct InsertedRecord | 0 id Option<RecordId> | 1 fields QueryValue
+struct ByteBuf | 0 bytes Vec<u8>
+enum ExportPhase
+- 0 waiting_for_gate unit
+- 1 exporting unit
+- 2 verifying unit
+- 3 done unit
+- 4 failed unit
+- 5 cancelled unit
+enum ExportFailure
+- 0 timed_out unit
+- 1 unsupported_content unit
+- 2 io unit
+- 3 verification unit
+- 4 internal unit
+struct ChangesSinceEvent | 0 repo String | 1 commit_version u64 | 2 tx_id u64 | 3 actor Actor | 4 timestamp_ns u64 | 5 changes Vec<ChangesSinceRecordChange>
+enum SchemaMigrationErrorCode
+- 0 schema_migration_in_progress unit
+- 1 schema_migration_in_doubt unit
+- 2 schema_migration_checksum_mismatch unit
+- 3 schema_migration_gap unit
+- 4 schema_migration_predecessor_mismatch unit
+- 5 schema_migration_follower_read_only unit
+- 6 schema_migration_durability_unavailable unit
+- 7 schema_migration_postcondition_failed unit
+- 8 schema_migration_identity_mismatch unit
+struct SchemaMigrationMetadata | 0 id String | 1 ordinal u64 | 2 display_name String | 3 canonical_version u16
+struct SchemaMigrationPredecessor | 0 migration_id Option<String> default;skip=Option::is_none | 1 ordinal u64 | 2 checksum [u8;32]
+struct SchemaMigrationPlannedOperation | 0 operation_index u32 | 1 operation_kind SchemaMigrationOperationKind | 2 target String | 3 work_bound Option<u64> default;skip=Option::is_none | 4 dependent_functions Vec<String> default;skip=Vec::is_empty | 5 affected_database_registrations Vec<String> default;skip=Vec::is_empty
+enum SchemaMigrationWarning
+- 0 server_global_registration_blast_radius unit
+- 1 maintenance_fence_required unit
+- 2 recovery_requires_postcondition unit
+- 3 dependency_list_must_be_reviewed unit
+- 4 data_dml_not_admitted unit
+enum SchemaMigrationRecoveryAdvice
+- 0 ResumeUnderNewFence unit
+- 1 Reconcile unit
+- 2 Restore unit
+- 3 UnresolvedDependencies unit
+- 4 ReviewDeclaredDependencies unit
+struct SchemaMigrationTarget | 0 database_identity RecordId with=crate::wire::record_id_string
+enum SchemaMigrationChecksumValidation
+- 0 valid unit
+- 1 missing_body unit
+- 2 mismatch unit
+- 3 unknown_version unit
+- 4 not_checked unit
+struct SchemaMigrationInFlight | 0 migration_id String | 1 ordinal u64 | 2 operation_index Option<u32> default;skip=Option::is_none | 3 fence_generation u64 | 4 status String | 5 in_doubt_reason Option<WireFault> default;skip=Option::is_none
+struct SchemaMigrationAppliedEntry | 0 id String | 1 ordinal u64 | 2 checksum [u8;32] with=crate::wire::scalars::checksum32
+enum SeedStatusRow
+- 0 Repository newtype | 0 0 SeedRepositoryLiveStatus
+- 1 Catalogue newtype | 0 0 SeedCatalogueLiveStatus
 enum BatchOp
 - 0 from newtype | 0 0 ReadQuery
 - 1 insert_into newtype | 0 0 InsertOp
@@ -251,6 +551,66 @@ enum At
 enum OrderDirection
 - 0 asc unit
 - 1 desc unit
+newtype RequestExecId | 0 0 u64
+enum ActivityRequestState
+- 0 running unit
+- 1 done unit
+- 2 committing unit
+- 3 cancelled unit
+- 4 waiting_lock unit
+- 5 waiting_visibility unit
+- 6 waiting_budget unit
+enum ActivityTxState
+- 0 active unit
+- 1 awaiting_commit unit
+- 2 expired_pending_reap unit
+newtype IdPath | 0 0 Vec<FieldId>
+newtype OpSlot | 0 0 u64
+newtype OutputSlot | 0 0 u64
+struct CreatePublicationOp | 0 create_publication String | 1 scopes Vec<ReplScope>
+struct ReplTableInfo | 0 table String | 1 incarnation [u8;16]
+enum SubscriptionResultValue
+- 9 Subscribe newtype | 0 0 SubscribeGrant
+- 10 Unsubscribe newtype | 0 0 UnsubscribeGrant
+enum PlanType
+- 0 KeysetSeek unit
+- 1 OrderLimitFast unit
+- 2 Index2 unit
+- 3 IndexScan unit
+- 4 SortedIndexScan unit
+- 5 AndRangeIndexScan unit
+- 6 CounterShortcut unit
+- 7 MinMaxIndex unit
+- 8 FullScan unit
+struct DurabilityOverride | 0 wal_commit Option<WalCommitTier> default;skip=Option::is_none | 1 wal_retention_max_bytes Option<NonZeroU64> default;skip=Option::is_none;with=nonzero_u64_wire | 2 on_wal_retention_exceeded Option<RetentionOverflow> default;skip=Option::is_none | 3 replication_serve Option<ReplicationServe> default;skip=Option::is_none | 4 changelog_retention_max_age_secs Option<NonZeroU64> default;skip=Option::is_none;with=nonzero_u64_wire | 5 changelog_retention_max_bytes Option<NonZeroU64> default;skip=Option::is_none;with=nonzero_u64_wire
+struct StatusWal | 0 backend_mem bool | 1 watermark_w u64 | 2 recoverable_through u64 | 3 pending_versions u64 | 4 first_pending_version Option<u64> | 5 first_pending_age_ns Option<u64> | 6 sync_now_calls u64 | 7 sync_rounds u64 | 8 sync_coalesced u64 | 9 sync_errors u64 | 10 sync_duration_ns u64
+enum Actor
+- 0 System unit
+- 1 Admin newtype | 0 0 u64
+- 2 User newtype | 0 0 u64
+struct ChangesSinceRecordChange | 0 table String | 1 key Vec<u8> with=bytes_as_bin | 2 op ChangeOpKind | 3 value Option<Vec<u8>> with=opt_bytes_as_bin | 4 incarnation Option<[u8;16]> default;skip=Option::is_none
+enum SchemaMigrationOperationKind
+- 0 CreateTable unit
+- 1 DropTable unit
+- 2 RenameTable unit
+- 3 CreateIndex unit
+- 4 DropIndex unit
+- 5 RenameIndex unit
+- 6 SetTableSchema unit
+- 7 AddSchemaRule unit
+- 8 RemoveSchemaRule unit
+- 9 CreateFunction unit
+- 10 DropFunction unit
+- 11 RenameFunction unit
+- 12 CheckFunction unit
+- 13 AlterFunction unit
+- 14 CreateValidator unit
+- 15 DropValidator unit
+- 16 RenameValidator unit
+- 17 BindValidator unit
+- 18 UnbindValidator unit
+struct SeedRepositoryLiveStatus | 0 db String | 1 repo String | 2 name String | 3 state String | 4 subscription_state String | 5 status_message Option<String> | 6 last_terminal_reason Option<String> | 7 recorded_identity Option<SeedLineageIdentity> | 8 observed_identity Option<SeedLineageIdentity> | 9 upstream_bookmark Option<u64> | 10 next_pull_version Option<u64> | 11 local_consistent_version Option<u64> | 12 certified_gap_first Option<u64> | 13 certified_gap_through Option<u64> | 14 artifact_digest Option<String> | 15 source_db Option<String> | 16 source_repo Option<String> | 17 source_lineage_id Option<[u8;16]> | 18 source_history_epoch Option<u64> | 19 seed_source_version Option<u64> | 20 local_baseline_version Option<u64> | 21 schema_digest Option<String> | 22 installation_state SeedInstallationState
+struct SeedCatalogueLiveStatus | 0 fields QueryValue
 struct InsertOp | 0 insert_into TableRef | 1 values tombstone | 2 records_idmsgpack Vec<ByteBuf> default;skip=Vec::is_empty | 3 select Option<InsertSelect> default;skip=Option::is_none | 4 on_conflict Option<InsertConflict> default;skip=Option::is_none
 struct UpdateOp | 0 update TableRef | 1 where Option<Filter> default;skip=Option::is_none | 2 set crate::write::DVal | 3 select Option<UpdateSelect> default;skip=Option::is_none | 4 expected_version Option<u64> default;skip=Option::is_none
 struct SetOp | 0 set TableRef | 1 key crate::write::DVal | 2 value crate::write::DVal
@@ -326,7 +686,6 @@ struct SubscribeOp | 0 subscribe Vec<SubscriptionSource> | 1 deliver DeliverMode
 struct UnsubscribeOp | 0 unsubscribe u64
 struct CreateReplicationProfileOp | 0 create_replication_profile String | 1 streams Vec<ReplStream>
 struct DropReplicationProfileOp | 0 drop_replication_profile String | 1 hmac Option<String> default;skip=Option::is_none
-struct CreatePublicationOp | 0 create_publication String | 1 scopes Vec<ReplScope>
 struct DropPublicationOp | 0 drop_publication String | 1 hmac Option<String> default;skip=Option::is_none
 struct CreateSubscriptionOp | 0 create_subscription String | 1 upstream String | 2 publication String | 3 profile String | 4 paused bool default;skip=is_false
 struct DropSubscriptionOp | 0 drop_subscription String | 1 hmac Option<String> default;skip=Option::is_none | 2 confirm_quarantine bool default;skip=is_false
@@ -345,7 +704,6 @@ struct ListActivityReq | 0 scope ActivityScope | 1 kind ActivityKind | 2 limit O
 struct StartExportOp | 0 start_export bool default;skip=is_false | 1 database String | 2 repo Option<String> default;skip=Option::is_none | 3 table Option<String> default;skip=Option::is_none | 4 schema_only bool default | 5 include_artifacts bool default
 struct ExportStatusOp | 0 export_status bool default;skip=is_false
 struct CancelExportOp | 0 cancel_export bool default;skip=is_false
-newtype RequestExecId | 0 0 u64
 struct ListShapeStatsReq | 0 repo String | 1 limit Option<u32>
 struct ResetShapeStatsReq | 0 repo String
 struct ListJournalHoldsOp | 0 list_journal_holds String
@@ -376,15 +734,32 @@ enum NullsOrder
 - 0 first unit
 - 1 last unit
 newtype FieldId | 0 0 u64
-struct ByteBuf | 0 bytes Vec<u8>
+struct ReplScope | 0 db String | 1 repo Option<String> default;skip=Option::is_none | 2 table Option<String> default;skip=Option::is_none
+struct SubscribeGrant | 0 subscription_grant bool | 1 sources_count u64 | 2 sub Option<u64> skip=Option::is_none | 3 error Option<String> skip=Option::is_none
+struct UnsubscribeGrant | 0 unsubscribe_grant bool | 1 sub_id u64
+enum WalCommitTier
+- 0 buffered unit
+- 1 synced unit
+enum RetentionOverflow
+- 0 refuse_writes unit
+- 1 declare_gap unit
+enum ReplicationServe
+- 0 durable unit
+- 1 completed_reseed unit
+enum ChangeOpKind
+- 0 Put unit
+- 1 Delete unit
+struct SeedLineageIdentity | 0 lineage_id [u8;16] | 1 history_epoch u64
+enum SeedInstallationState
+- 0 ordinary unit
+- 1 installing unit
+- 2 complete unit
 struct InsertSelect | 0 fields Option<Vec<String>> default;skip=Option::is_none
 struct InsertConflict | 0 target Vec<IdPath> | 1 action ConflictAction
 struct UpdateSelect | 0 return_mode UpdateReturnMode default | 1 fields Option<Vec<String>> default;skip=Option::is_none
 struct DeleteSelect | 0 fields Option<Vec<String>> default;skip=Option::is_none
-struct DurabilityOverride | 0 wal_commit Option<WalCommitTier> default;skip=Option::is_none | 1 wal_retention_max_bytes Option<NonZeroU64> default;skip=Option::is_none;with=nonzero_u64_wire | 2 on_wal_retention_exceeded Option<RetentionOverflow> default;skip=Option::is_none | 3 replication_serve Option<ReplicationServe> default;skip=Option::is_none | 4 changelog_retention_max_age_secs Option<NonZeroU64> default;skip=Option::is_none;with=nonzero_u64_wire | 5 changelog_retention_max_bytes Option<NonZeroU64> default;skip=Option::is_none;with=nonzero_u64_wire
 struct Retention | 0 max_age_secs Option<u64> default;skip=Option::is_none | 1 max_count Option<u64> default;skip=Option::is_none | 2 min_count Option<u64> default;skip=Option::is_none
 struct FieldRuleDto | 0 path Vec<String> | 1 type String | 2 constraints ConstraintsDto | 3 keyset_safe bool
-newtype IdPath | 0 0 Vec<FieldId>
 struct BufferConfigDto | 0 max_bytes usize | 1 max_entries usize | 2 ttl_ms Option<u64> default;skip=Option::is_none
 struct BufferConfigPatch | 0 max_bytes Option<usize> default;skip=Option::is_none | 1 max_entries Option<usize> default;skip=Option::is_none | 2 ttl_ms Option<Option<u64>> default;skip=Option::is_none
 enum ResourceRef untagged
@@ -415,7 +790,6 @@ enum DeliverMode
 - 2 batch newtype | 0 0 SubBatchOp
 - 3 call newtype | 0 0 CallOp
 struct ReplStream | 0 scope ReplScope | 1 direction ReplDirection default | 2 mode ReplMode default
-struct ReplScope | 0 db String | 1 repo Option<String> default;skip=Option::is_none | 2 table Option<String> default;skip=Option::is_none
 enum SubAction
 - 0 pause unit
 - 1 resume unit
@@ -438,7 +812,6 @@ enum SelectExprValue untagged
 - 2 Int newtype | 0 0 i64
 - 3 Float newtype | 0 0 f64
 - 4 String newtype | 0 0 String
-newtype OpSlot | 0 0 u64
 enum NavStep
 - 0 Field newtype | 0 0 FieldId
 - 1 Index newtype | 0 0 u64
@@ -475,15 +848,6 @@ enum UpdateReturnMode
 - 0 all unit
 - 1 changed unit
 - 2 unchanged unit
-enum WalCommitTier
-- 0 buffered unit
-- 1 synced unit
-enum RetentionOverflow
-- 0 refuse_writes unit
-- 1 declare_gap unit
-enum ReplicationServe
-- 0 durable unit
-- 1 completed_reseed unit
 struct ConstraintsDto | 0 required Option<bool> default;skip=Option::is_none | 1 nullable Option<bool> default;skip=Option::is_none | 2 unsigned Option<bool> default;skip=Option::is_none | 3 min Option<NumDto> default;skip=Option::is_none | 4 max Option<NumDto> default;skip=Option::is_none | 5 len Option<u64> default;skip=Option::is_none | 6 max_len Option<u64> default;skip=Option::is_none | 7 min_len Option<u64> default;skip=Option::is_none | 8 one_of Option<Vec<DVal>> default;skip=Option::is_none | 9 default Option<FilterValue> default;skip=Option::is_none | 10 array_of Option<String> default;skip=Option::is_none | 11 scalar Option<String> default;skip=Option::is_none | 12 format Option<String> default;skip=Option::is_none | 13 compare Option<CompareDto> default;skip=Option::is_none | 14 foreign_key Option<ForeignKeyDto> default;skip=Option::is_none | 15 unique Option<bool> default;skip=Option::is_none | 16 auto_now bool default;skip=crate::admin::types::schema_ops::is_false | 17 auto_now_add bool default;skip=crate::admin::types::schema_ops::is_false
 enum EventMask
 - 0 all unit
@@ -496,16 +860,12 @@ enum ReplDirection
 enum ReplMode
 - 0 read_only unit
 - 1 read_write unit
-struct SchemaMigrationTarget | 0 database_identity RecordId with=crate::wire::record_id_string
-struct SchemaMigrationPredecessor | 0 migration_id Option<String> default;skip=Option::is_none | 1 ordinal u64 | 2 checksum [u8;32]
 struct SchemaMigrationSubmission | 0 metadata SchemaMigrationMetadata | 1 function_dependencies Vec<SchemaMigrationFunctionDependencies> default;skip=Vec::is_empty | 2 operations Vec<crate::admin::types::schema_migration::SchemaMigrationOp> | 3 checksum [u8;32]
-newtype OutputSlot | 0 0 u64
 enum NumDto untagged
 - 0 Int newtype | 0 0 i64
 - 1 F64 newtype | 0 0 f64
 struct CompareDto | 0 other Vec<String> | 1 op String
 struct ForeignKeyDto | 0 ref_table String | 1 ref_field String | 2 on_delete FkAction default;skip=FkAction::is_no_action | 3 on_update FkAction default;skip=FkAction::is_no_action
-struct SchemaMigrationMetadata | 0 id String | 1 ordinal u64 | 2 display_name String | 3 canonical_version u16
 struct SchemaMigrationFunctionDependencies | 0 function String | 1 depends_on Vec<String>
 enum SchemaMigrationOp tag=operation content=payload
 - 0 create_table newtype | 0 0 Box<crate::admin::types::table_ops::CreateTableOp>

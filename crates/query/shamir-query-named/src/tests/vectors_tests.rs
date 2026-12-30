@@ -1,8 +1,9 @@
 //! Bytes this crate did not make: the shared vectors of the wire dictionary and
 //! the corpus the TypeScript client writes of its own requests.
 //!
-//! `named_vectors.json`: `request` rows give bytes, `refused` rows a place. A
-//! dictionary is `{repo: {incarnation: hex, fields: {id: name}}}`.
+//! `named_vectors.json`: `request` rows give bytes, `refused` rows a place,
+//! `reply` rows the text for the bytes. A dictionary is
+//! `{repo: {incarnation: hex, fields: {id: name}}}`.
 
 use std::fs::read_to_string;
 
@@ -10,6 +11,7 @@ use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::decode_db_request;
 
 use super::cases::{hex, request_of, vector_hex};
+use super::reply_vectors;
 use crate::json::{self, Json};
 use crate::{parse, NamedErrorKind, Names, RepoNames, Wanted};
 
@@ -32,22 +34,29 @@ fn corpus() -> Option<Json> {
     Some(corpus)
 }
 
-fn list<'j>(json: &'j Json, member: &str) -> &'j [Json] {
+pub(super) fn list<'j>(json: &'j Json, member: &str) -> &'j [Json] {
     json.get(member).and_then(Json::as_array).unwrap()
 }
 
-fn text<'j>(json: &'j Json, member: &str) -> Option<&'j str> {
+pub(super) fn text<'j>(json: &'j Json, member: &str) -> Option<&'j str> {
     json.get(member).and_then(Json::as_str)
 }
 
-fn unhex(text: &str) -> Vec<u8> {
+pub(super) fn unhex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
         .collect()
 }
 
-fn names_of(dictionary: &Json) -> Names {
+/// The dictionaries a row is made with.
+pub(super) fn dictionary_of<'j>(row: &Json, corpus: &'j Json) -> &'j Json {
+    let dictionary = text(row, "dictionary").unwrap_or("full");
+    let dictionaries = corpus.get("dictionaries").unwrap();
+    dictionaries.get(dictionary).unwrap()
+}
+
+pub(super) fn names_of(dictionary: &Json) -> Names {
     let mut names = Names::new();
     for (repo, entry) in dictionary.members().unwrap().iter() {
         let incarnation = unhex(text(entry, "incarnation").unwrap());
@@ -64,7 +73,7 @@ fn names_of(dictionary: &Json) -> Names {
 }
 
 /// The text of a value, its members in their order.
-fn render(json: &Json) -> String {
+pub(super) fn render(json: &Json) -> String {
     let string = |text: &String| serde_json::to_string(text).unwrap();
     match json {
         Json::Null => "null".to_owned(),
@@ -91,9 +100,7 @@ fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
     let named = render(row.get("named").unwrap());
     match text(row, "kind") {
         Some("request") => {
-            let dictionary = text(row, "dictionary").unwrap_or("full");
-            let dictionaries = corpus.get("dictionaries").unwrap();
-            let names = names_of(dictionaries.get(dictionary).unwrap());
+            let names = names_of(dictionary_of(row, corpus));
             let bytes = parse(named.as_bytes())
                 .and_then(|request| request.encode(&names))
                 .map_err(|error| format!("refused: {error}"))?;
@@ -113,13 +120,13 @@ fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
                 Ok(_) => Err("accepted".to_owned()),
             }
         }
-        // Replies are the other half of the named form.
-        _ => Ok(()),
+        Some("reply") => reply_vectors::judge(row, corpus),
+        kind => Err(format!("a row of the kind {kind:?}")),
     }
 }
 
 #[test]
-fn requests_of_the_typescript_client() {
+fn requests_and_replies_of_the_typescript_client() {
     let Some(corpus) = corpus() else {
         return;
     };

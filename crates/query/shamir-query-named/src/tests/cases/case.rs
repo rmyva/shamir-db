@@ -45,6 +45,21 @@ pub(in crate::tests) const MAIN_NAMES: Dictionary = Dictionary("main");
 pub(in crate::tests) const SECOND_NAMES: Dictionary = Dictionary(SECOND);
 
 impl Dictionary {
+    /// The dictionary of a repository, if it has one.
+    pub(in crate::tests) fn of(repo: &str) -> Option<Dictionary> {
+        match repo {
+            "main" => Some(MAIN_NAMES),
+            SECOND => Some(SECOND_NAMES),
+            _ => None,
+        }
+    }
+
+    /// The name of a field id.
+    pub(in crate::tests) fn name(self, id: u64) -> Option<&'static str> {
+        let mut names = FIELDS.iter().map(|(name, _)| *name);
+        names.find(|name| self.id(name) == Some(id))
+    }
+
     pub(in crate::tests) fn id(self, name: &str) -> Option<u64> {
         let (_, id) = FIELDS.iter().find(|(known, _)| *known == name)?;
         match self.0 {
@@ -87,10 +102,8 @@ impl FieldResolver for Dictionary {
 pub(in crate::tests) fn names_for(wanted: &Wanted) -> Names {
     let mut names = Names::new();
     for (repo, fields) in &wanted.repos {
-        let dictionary = match repo.as_str() {
-            "main" => MAIN_NAMES,
-            SECOND => SECOND_NAMES,
-            _ => continue,
+        let Some(dictionary) = Dictionary::of(repo) else {
+            continue;
         };
         let ids = fields
             .keys()
@@ -221,16 +234,18 @@ pub(in crate::tests) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The bytes of a vector the Rust codec, TypeScript and Node share.
-pub(in crate::tests) fn vector_hex(name: &str) -> String {
+/// The vectors the Rust codec, TypeScript and Node share.
+pub(in crate::tests) fn vectors() -> Vec<Value> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
     );
-    let vectors: Value = serde_json::from_str(&read_to_string(path).unwrap()).unwrap();
-    vectors
-        .as_array()
-        .unwrap()
+    serde_json::from_str(&read_to_string(path).unwrap()).unwrap()
+}
+
+/// The bytes of one of them.
+pub(in crate::tests) fn vector_hex(name: &str) -> String {
+    vectors()
         .iter()
         .find(|vector| vector["name"] == name && vector["kind"] == "accept")
         .and_then(|vector| vector["hex"].as_str())

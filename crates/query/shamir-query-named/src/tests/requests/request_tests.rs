@@ -1,7 +1,9 @@
 //! Every positive case against the builder and the server's decoder, one test
 //! per topic.
 
-use super::cases::{admin, batches, ddl, filters, migrations, reads, roots, streams, writes, Case};
+use crate::tests::cases::{
+    admin, batches, ddl, filters, migrations, reads, roots, streams, writes, Case,
+};
 
 fn check(cases: Vec<Case>) {
     for case in cases {

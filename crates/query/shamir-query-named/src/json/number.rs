@@ -1,5 +1,8 @@
 //! The number grammar of JSON.
 
+/// Integers up to this size, of either sign, every JSON reader keeps exactly.
+pub(crate) const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
 /// How a text reads as a JSON number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NumberForm {

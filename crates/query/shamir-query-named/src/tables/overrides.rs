@@ -38,6 +38,8 @@ const WRITE_SLOT: &str = "a write slot takes executable operands (ops/write/oper
 const RETURNING: &str = "one-segment field paths or the record id (ops/write/types.rs)";
 const FIELD_PATH: &str = "a path of field ids, not of texts (admin/types/db/schema_ops.rs)";
 const FLAT_RULE: &str = "the wire struct `FieldRuleWire` is flat (admin/types/db/schema_ops.rs)";
+const BESIDE: &str = "read together with what stands beside it in the named form \
+     (bridge/project-result.ts)";
 
 const fn of(owner: &'static str, change: Change, reason: &'static str) -> Override {
     Override {
@@ -92,4 +94,10 @@ pub(crate) const OVERRIDES: &[Override] = &[
     of("ListActivityReq", Set("2 limit Option<u32> default;skip=Option::is_none"), NO_NONE),
     of("ListActivityReq", Set("3 continuation Option<String> default;skip=Option::is_none"), NO_NONE),
     of("ListShapeStatsReq", Set("1 limit Option<u32> default;skip=Option::is_none"), NO_NONE),
+    // Replies.
+    of("QueryResult", Set("4 value Option<ResultValue> default;skip=Option::is_none"), "what the value is depends on the operation (read/core/results/query_result.rs)"),
+    of("TransactionInfo", Set("2 reason Option<AbortReason> default;skip=Option::is_none"), BESIDE),
+    of("TransactionInfo", Set("4 error Option<FaultLabel> default;skip=Option::is_none"), BESIDE),
+    of("ReplResponse", Tag("variant"), "the TypeScript client tags it with `variant`, as it does the request (c4l/repl-roots.ts)"),
+    of("ReplResponse::error", Set("1 fault_code u64"), "a number in the named form of the TypeScript client (c4l/repl-roots.ts)"),
 ];

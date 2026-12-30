@@ -30,6 +30,9 @@ impl<'j> Lowering<'_, 'j> {
                 self.adjacent(def, tag, content, object(json, at)?, at, scope)
             }
             EnumForm::Untagged => self.by_its_member(def, json, at, scope),
+            EnumForm::Envelope | EnumForm::Beside(_) => {
+                Err(self.contradiction("an enum only replies have"))
+            }
         }
     }
 
@@ -49,7 +52,10 @@ impl<'j> Lowering<'_, 'j> {
                 EnumForm::Adjacent { tag, content } => {
                     self.adjacent(def, tag, content, members, at, scope)
                 }
-                EnumForm::External | EnumForm::Untagged => Err(self.contradiction(name)),
+                EnumForm::External
+                | EnumForm::Untagged
+                | EnumForm::Envelope
+                | EnumForm::Beside(_) => Err(self.contradiction(name)),
             },
             _ => Err(self.contradiction(name)),
         }

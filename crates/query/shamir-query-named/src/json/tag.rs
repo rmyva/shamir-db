@@ -7,6 +7,18 @@ use super::number::{number_form, NumberForm};
 use super::{clip, Json, Members, Place};
 use crate::NamedError;
 
+/// The tags, for the reader below and for the writer of the replies.
+pub(crate) mod name {
+    pub(crate) const I64: &str = "$i64";
+    pub(crate) const U64: &str = "$u64";
+    pub(crate) const BIG: &str = "$big";
+    pub(crate) const DEC: &str = "$dec";
+    pub(crate) const F64: &str = "$f64";
+    pub(crate) const BIN: &str = "$bin";
+    pub(crate) const SET: &str = "$set";
+    pub(crate) const MAP: &str = "$map";
+}
+
 /// What a tagged object stands for.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tagged<'j> {
@@ -33,17 +45,17 @@ pub(crate) fn tagged<'j>(json: &'j Json, at: &Place<'_>) -> Result<Option<Tagged
     let takes = |what: &str| at.refuse(format!("{tag} takes {what}, not {}", value.kind()));
     let text = || value.as_str().ok_or_else(|| takes("a text"));
     let tagged = match tag {
-        "$i64" => {
+        name::I64 => {
             let text = integer(text()?, at)?;
             let value = text.parse().map_err(|_| out_of_range(text, "i64", at))?;
             Tagged::Int(value)
         }
-        "$u64" => {
+        name::U64 => {
             let text = integer(text()?, at)?;
             let value: u64 = text.parse().map_err(|_| out_of_range(text, "u64", at))?;
             i64::try_from(value).map_or(Tagged::Uint(value), Tagged::Int)
         }
-        "$big" => {
+        name::BIG => {
             let text = integer(text()?, at)?;
             match (text.parse(), text.parse()) {
                 (Ok(value), _) => Tagged::Int(value),
@@ -51,16 +63,16 @@ pub(crate) fn tagged<'j>(json: &'j Json, at: &Place<'_>) -> Result<Option<Tagged
                 _ => Tagged::Big(text),
             }
         }
-        "$dec" => Tagged::Dec(decimal(text()?, at)?),
-        "$f64" => Tagged::Float(float(text()?, at)?),
-        "$bin" => Tagged::Bin(URL_SAFE_NO_PAD.decode(text()?).map_err(|_| {
+        name::DEC => Tagged::Dec(decimal(text()?, at)?),
+        name::F64 => Tagged::Float(float(text()?, at)?),
+        name::BIN => Tagged::Bin(URL_SAFE_NO_PAD.decode(text()?).map_err(|_| {
             at.refuse("$bin takes base64url without padding, in its canonical form")
         })?),
-        "$set" => match value {
+        name::SET => match value {
             Json::Array(_) => Tagged::Set,
             _ => return Err(takes("an array")),
         },
-        "$map" => match value {
+        name::MAP => match value {
             Json::Object(_) => Tagged::Map(value),
             _ => return Err(takes("an object")),
         },

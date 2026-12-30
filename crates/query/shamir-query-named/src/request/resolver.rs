@@ -113,6 +113,6 @@ impl Resolver for Lookup<'_> {
     fn note(&self, _: &str, _: &str, _: NameUse) {}
 
     fn incarnation(&self, repo: &str) -> Option<[u8; 16]> {
-        self.0.repo(repo).map(|names| names.incarnation)
+        self.0.incarnation(repo)
     }
 }

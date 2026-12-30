@@ -1,5 +1,7 @@
-//! The wire dictionary as this crate reads it: `wire.txt` (generated), the
+//! The wire dictionary as this crate reads it: `text/wire.txt` (generated),
+//! `text/replies.txt` (types of the replies it does not describe), the
 //! corrections of `overrides.rs`, and the defaults the dictionary only names.
+//! Requests and replies are read by the same tables.
 
 mod defaults;
 mod model;
@@ -14,4 +16,4 @@ pub(crate) use ty::Ty;
 #[cfg(test)]
 pub(crate) use overrides::{Change, OVERRIDES};
 #[cfg(test)]
-pub(crate) use read::{parse_member, parse_text, WIRE_TEXT};
+pub(crate) use read::{parse_member, parse_text, REPLY_TEXT, WIRE_TEXT};

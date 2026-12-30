@@ -9,4 +9,6 @@ mod read;
 mod scope;
 mod value;
 
+pub(crate) use batch::reply_root;
 pub(crate) use lowering::Lowering;
+pub(crate) use value::EXPRESSIONS;

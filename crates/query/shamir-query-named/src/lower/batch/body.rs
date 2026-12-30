@@ -43,6 +43,11 @@ impl<'j> Body<'j> {
     pub(in crate::lower) fn get(&self, alias: &str) -> Option<Alias<'j>> {
         self.0.get(base_name(alias)).copied()
     }
+
+    /// The operations with their aliases, in the order of their slots.
+    pub(super) fn operations(&self) -> impl Iterator<Item = (&'j str, &'j Json)> + '_ {
+        self.0.iter().map(|(alias, found)| (*alias, found.entry))
+    }
 }
 
 /// The bindings of a nested body, numbered from 0 in their order.

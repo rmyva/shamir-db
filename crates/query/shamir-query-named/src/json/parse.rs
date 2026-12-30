@@ -4,16 +4,13 @@
 use shamir_collections::TFxSet;
 use shamir_query_types::wire::preflight::raw_cursor::{MAX_RAW_WIRE_DEPTH, MAX_REQUEST_VALUES};
 
-use super::number::{number_form, NumberForm};
+use super::number::{number_form, NumberForm, MAX_SAFE_INTEGER};
 use super::place::{push_index, push_key};
 use super::Json;
 use crate::{NamedError, NamedErrorKind};
 
 /// Largest named request, in bytes.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
-
-/// Integers every JSON reader keeps exactly.
-const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 /// Objects up to this size are checked for a repeated member without a set.
 const SMALL_OBJECT: usize = 8;

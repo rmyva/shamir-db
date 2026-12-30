@@ -9,7 +9,7 @@ use crate::request::Wire;
 use crate::NamedError;
 
 /// The keys that make an object an expression.
-pub(super) const EXPRESSIONS: [&str; 7] = [
+pub(crate) const EXPRESSIONS: [&str; 7] = [
     "$ref", "$query", "$fn", "$expr", "$cond", "$param", "$event",
 ];
 

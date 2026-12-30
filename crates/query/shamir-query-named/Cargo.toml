@@ -3,7 +3,7 @@ name = "shamir-query-named"
 version = "0.1.0-alpha.1"
 publish = false
 edition = "2021"
-description = "The named JSON form of a DbRequest, lowered to the numeric wire by the tables of the wire dictionary."
+description = "The named JSON form of a DbRequest and a DbResponse, translated to and from the numeric wire by the tables of the wire dictionary."
 license = "MIT OR Apache-2.0"
 
 [dependencies]

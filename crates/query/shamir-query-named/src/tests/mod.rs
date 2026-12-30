@@ -1,8 +1,8 @@
-//! Tests of the named requests.
+//! Tests of the named form.
 
 mod cases;
-mod names_tests;
-mod refusal_tests;
-mod request_tests;
-mod table_tests;
+mod replies;
+mod reply_vectors;
+mod requests;
+mod tables;
 mod vectors_tests;

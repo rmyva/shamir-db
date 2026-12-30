@@ -1,4 +1,4 @@
-//! Why a named request was refused, and where.
+//! Why a named request was refused or a reply could not be named, and where.
 
 use std::fmt;
 
@@ -8,7 +8,7 @@ use std::fmt;
 pub enum NamedErrorKind {
     /// The body is not JSON.
     Json,
-    /// The body is larger, deeper or fuller than a request may be.
+    /// The body is larger, deeper or fuller than it may be.
     Limit,
     /// A member, a type or a reference is not what stands in this place.
     Shape,

@@ -5,6 +5,8 @@ mod body;
 mod entry;
 mod nested;
 mod operation;
+mod plan;
 mod subscribe;
 
 pub(super) use body::{Body, Params};
+pub(crate) use plan::reply_root;

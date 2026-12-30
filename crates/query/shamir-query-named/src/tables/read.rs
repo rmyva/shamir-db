@@ -1,4 +1,4 @@
-//! Reading `wire.txt` and applying the overrides, once.
+//! Reading the two texts and applying the overrides, once.
 
 use std::sync::LazyLock;
 
@@ -6,10 +6,14 @@ use super::overrides::{Change, OVERRIDES};
 use super::{defaults, EnumDef, EnumForm, Field, Shape, Tables, Ty, TypeDef, Variant};
 use crate::{NamedError, NamedErrorKind};
 
-pub(crate) const WIRE_TEXT: &str = include_str!("wire.txt");
+pub(crate) const WIRE_TEXT: &str = include_str!("text/wire.txt");
+
+/// Written by hand: a type here takes the place of one in the generated text.
+pub(crate) const REPLY_TEXT: &str = include_str!("text/replies.txt");
 
 static TABLES: LazyLock<Result<Tables, String>> = LazyLock::new(|| {
     let mut tables = parse_text(WIRE_TEXT)?;
+    tables.types.extend(parse_text(REPLY_TEXT)?.types);
     for change in OVERRIDES {
         apply(&mut tables, change.owner, &change.change).ok_or_else(|| {
             let (owner, reason) = (change.owner, change.reason);
@@ -26,11 +30,13 @@ pub(crate) fn tables() -> Result<&'static Tables, NamedError> {
         .map_err(|error| NamedError::new(NamedErrorKind::Internal, "$", error.as_str()))
 }
 
-/// Read the generated text as it is, without the overrides.
+/// Read one text as it is, without the overrides. Lines that start with `#`
+/// and empty lines say nothing.
 pub(crate) fn parse_text(text: &'static str) -> Result<Tables, String> {
     let mut tables = Tables::default();
     let mut current = None;
-    for line in text.lines().filter(|line| !line.starts_with('#')) {
+    let said = |line: &&str| !line.is_empty() && !line.starts_with('#');
+    for line in text.lines().filter(said) {
         read_line(line, &mut tables, &mut current)
             .ok_or_else(|| format!("table line {line:?} is not understood"))?;
     }
@@ -88,6 +94,8 @@ fn enum_form(facts: impl Iterator<Item = &'static str>) -> Option<EnumForm> {
     for fact in facts {
         form = match (fact.split_once('='), form) {
             (None, EnumForm::External) if fact == "untagged" => EnumForm::Untagged,
+            (None, EnumForm::External) if fact == "envelope" => EnumForm::Envelope,
+            (Some(("beside", tag)), EnumForm::External) => EnumForm::Beside(tag),
             (Some(("tag", tag)), EnumForm::External) => EnumForm::Tagged(tag),
             (Some(("content", content)), EnumForm::Tagged(tag)) => {
                 EnumForm::Adjacent { tag, content }
@@ -100,7 +108,13 @@ fn enum_form(facts: impl Iterator<Item = &'static str>) -> Option<EnumForm> {
 
 /// Serde adapters whose wire form is that of the declared type. One that is not
 /// known here is an error: it may write something else.
-const PLAIN_ADAPTERS: [&str; 5] = [
+const PLAIN_ADAPTERS: [&str; 11] = [
+    "bytes_as_bin",
+    "crate::wire::scalars::checksum32",
+    "crate::wire::scalars::checksum32::option",
+    "id_as_base58_string",
+    "opt_bytes_as_bin",
+    "reply_predecessor",
     "serde_bytes",
     "pagination_key",
     "opt_record_id_base58",

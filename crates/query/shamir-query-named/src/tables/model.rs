@@ -5,7 +5,7 @@ use shamir_collections::TMap;
 use super::Ty;
 use crate::request::Wire;
 
-/// Every type a request can reach, by its name.
+/// Every type a request or a reply can reach, by its name.
 #[derive(Debug, Default)]
 pub(crate) struct Tables {
     pub(crate) types: TMap<&'static str, TypeDef>,
@@ -59,6 +59,12 @@ pub(crate) enum EnumForm {
     },
     /// The payload alone.
     Untagged,
+    /// On the wire `{0: number, 1: payload}`. What the named form makes of it
+    /// depends on the reply.
+    Envelope,
+    /// On the wire the members stand in one map with the number, which is
+    /// member 0; the named form is that of `Tagged`.
+    Beside(&'static str),
 }
 
 #[derive(Debug)]
@@ -79,6 +85,11 @@ pub(crate) enum Shape {
 impl EnumDef {
     pub(crate) fn variant(&self, name: &str) -> Option<&Variant> {
         self.variants.iter().find(|variant| variant.name == name)
+    }
+
+    /// The variant the wire knows by `id`.
+    pub(crate) fn numbered(&self, id: u64) -> Option<&Variant> {
+        self.variants.iter().find(|variant| variant.id == id)
     }
 
     /// The names of the variants, for a refusal.

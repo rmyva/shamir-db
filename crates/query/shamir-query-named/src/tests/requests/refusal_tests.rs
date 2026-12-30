@@ -2,8 +2,8 @@
 
 use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
 
-use super::cases::request_of;
 use crate::json::MAX_BYTES;
+use crate::tests::cases::request_of;
 use crate::{parse, NamedError, NamedErrorKind};
 
 fn refused(json: &str) -> NamedError {

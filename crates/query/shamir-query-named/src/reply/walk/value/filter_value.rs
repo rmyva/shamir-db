@@ -1,0 +1,120 @@
+//! The `default` of a schema rule: a literal or an expression, in the form the
+//! request writes it. The TypeScript client has no public form of an expression
+//! here and hands on what its codec read.
+
+use crate::json::Place;
+use crate::reply::bytes::{Entries, Reader, Token};
+use crate::reply::walk::dictionary::Scope;
+use crate::reply::walk::root::Walk;
+use crate::tables::Ty;
+use crate::NamedError;
+
+const PATH: Ty = Ty::Named("FieldPath");
+const FUNCTION: Ty = Ty::Named("FnCall");
+const EXPRESSION: Ty = Ty::Named("FilterExpr");
+const CHOICE: Ty = Ty::Named("Cond");
+const VALUE: Ty = Ty::Named("FilterValue");
+
+/// Variants of `FilterValue` (`read/filter/filter_value.rs`).
+mod id {
+    pub(super) const NULL: u64 = 0;
+    pub(super) const BOOL: u64 = 1;
+    pub(super) const INT: u64 = 2;
+    pub(super) const FLOAT: u64 = 3;
+    pub(super) const BINARY: u64 = 4;
+    pub(super) const STRING: u64 = 5;
+    pub(super) const ARRAY: u64 = 6;
+    pub(super) const FIELD_REF: u64 = 7;
+    pub(super) const FN_CALL: u64 = 9;
+    pub(super) const EXPR: u64 = 10;
+    pub(super) const COND: u64 = 11;
+    pub(super) const LITERAL_DOCUMENT: u64 = 15;
+}
+
+impl<'w> Walk<'w> {
+    pub(in crate::reply::walk) fn filter_value(
+        &mut self,
+        reader: &mut Reader<'_>,
+        at: &Place<'_>,
+        scope: &Scope<'w>,
+    ) -> Result<(), NamedError> {
+        let number = match reader.token(at)? {
+            Token::Uint(id::NULL) => return self.out.null(at),
+            Token::Map(1) => reader.number(at)?,
+            other => {
+                return Err(at.refuse(format!(
+                    "the reply has {} where a value of a rule belongs",
+                    other.kind()
+                )));
+            }
+        };
+        match number {
+            id::NULL => {
+                reader.nil(at)?;
+                self.out.null(at)
+            }
+            id::BOOL => self.out.boolean(reader.boolean(at)?, at),
+            id::INT => self.out.signed(reader.signed(at)?, at),
+            id::FLOAT => self.out.float(reader.float(at)?, at),
+            id::BINARY => self.out.bytes(reader.bin(at)?, at),
+            id::STRING => self.out.text(reader.text(at)?, at),
+            id::ARRAY => {
+                self.out.open_array(at)?;
+                for index in 0..reader.array_len(at)? {
+                    self.value(&VALUE, reader, &at.index(index)?, scope)?;
+                }
+                self.out.close_array(at)
+            }
+            id::FIELD_REF => self.expression("$ref", &PATH, reader, at, scope),
+            id::FN_CALL => self.expression("$fn", &FUNCTION, reader, at, scope),
+            id::EXPR => self.expression("$expr", &EXPRESSION, reader, at, scope),
+            id::COND => self.expression("$cond", &CHOICE, reader, at, scope),
+            id::LITERAL_DOCUMENT => self.document(reader, at, scope),
+            // References into a batch, and the keys and paths of functions that
+            // have no named form in a request either.
+            _ => Err(at.refuse("the reply has an expression without a named form")),
+        }
+    }
+
+    /// `{key: body}` for `{0: body}`.
+    fn expression(
+        &mut self,
+        key: &'static str,
+        ty: &'static Ty,
+        reader: &mut Reader<'_>,
+        at: &Place<'_>,
+        scope: &Scope<'w>,
+    ) -> Result<(), NamedError> {
+        let here = &at.key(key)?;
+        let mut entries = Entries::open(reader, at)?;
+        entries.expect(0, reader, at)?;
+        self.out.open_object(at)?;
+        self.out.key(key, here)?;
+        self.value(ty, reader, here, scope)?;
+        self.out.close_object(at)?;
+        entries.skip_rest(reader, at)
+    }
+
+    /// A document as a value. A map always has its tag here: in the place of an
+    /// expression it would be read as one.
+    fn document(
+        &mut self,
+        reader: &mut Reader<'_>,
+        at: &Place<'_>,
+        scope: &Scope<'w>,
+    ) -> Result<(), NamedError> {
+        let mut entries = Entries::open(reader, at)?;
+        entries.expect(0, reader, at)?;
+        let mut document = *reader;
+        if let Token::Map(count) = document.token(at)? {
+            *reader = document;
+            let map = &mut self.out.open_user_map(at)?;
+            map.always_tagged();
+            self.entries_of(map, count, reader, at, scope)?;
+            self.out.close_user_map(map, at)?;
+        } else {
+            self.data(reader, at, scope)?;
+        }
+        entries.skip_rest(reader, at)
+    }
+}

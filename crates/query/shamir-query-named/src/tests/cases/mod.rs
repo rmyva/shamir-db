@@ -9,7 +9,10 @@ mod roots;
 mod writes;
 
 pub(super) use admin::{admin, migrations};
-pub(super) use case::{hex, names_for, request_of, vector_hex, Case, SECOND};
+pub(super) use case::{
+    hex, names_for, request_of, vector_hex, vectors, Case, Dictionary, MAIN_NAMES, SECOND,
+    SECOND_NAMES,
+};
 pub(super) use ddl::ddl;
 pub(super) use reads::{filters, reads};
 pub(super) use roots::roots;

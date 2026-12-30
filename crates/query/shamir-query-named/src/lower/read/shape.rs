@@ -23,6 +23,8 @@ pub(in crate::lower) struct ReadShape<'j> {
     /// The source field of each item; `None` for a computed one.
     sources: Vec<Option<Path<'j>>>,
     group_slots: Vec<u64>,
+    /// Every column the rows of the reply can have, in the order of the slots.
+    outputs: Vec<(u64, Cow<'j, str>)>,
 }
 
 impl<'j> ReadShape<'j> {
@@ -69,6 +71,7 @@ impl<'j> ReadShape<'j> {
                     clip(&label)
                 )));
             }
+            self.outputs.push((index as u64, label.clone()));
             self.visible.insert(label.clone(), index as u64);
             self.labels.insert(label, index as u64);
         }
@@ -105,6 +108,7 @@ impl<'j> ReadShape<'j> {
             if let Some(label) = path.and_then(|path| path.last().copied()) {
                 self.visible.entry(Cow::Borrowed(label)).or_insert(next);
                 self.labels.insert(Cow::Borrowed(label), next);
+                self.outputs.push((next, Cow::Borrowed(label)));
             }
             next += 1;
         }
@@ -127,6 +131,17 @@ impl<'j> ReadShape<'j> {
         // Beyond the items are the grouping keys, which are fields.
         let source = self.sources.get(usize::try_from(slot).ok()?)?;
         (*source != Some(path)).then_some(slot)
+    }
+
+    /// The label of every column of the reply; `None` for `SELECT *`.
+    pub(in crate::lower) fn reply_columns(
+        query: Members<'j>,
+        at: &Place<'_>,
+    ) -> Result<Option<Vec<(u64, String)>>, NamedError> {
+        let shape = Self::of(query, at)?;
+        let columns = shape.outputs.into_iter();
+        let columns = columns.map(|(slot, label)| (slot, label.into_owned()));
+        Ok((!shape.all).then(|| columns.collect()))
     }
 
     /// The columns a `$query` can name in the rows of `entry`; none when it is

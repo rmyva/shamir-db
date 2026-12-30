@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Write src/tables/wire.txt from the checked-in wire dictionary.
+"""Write src/tables/text/wire.txt from the checked-in wire dictionary.
 
 One line per struct or newtype, one line per enum and per variant; only the
-types a request can reach. The Rust side parses the text once and a test
+types a request or a reply can reach. The Rust side parses the text once and a test
 compares it with the dictionary again.
 """
 from __future__ import annotations
@@ -13,8 +13,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 SOURCE = REPO / "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
-TARGET = Path(__file__).resolve().parents[1] / "src/tables/wire.txt"
-ROOTS = ["DbRequest"]
+TARGET = Path(__file__).resolve().parents[1] / "src/tables/text/wire.txt"
+ROOTS = ["DbRequest", "DbResponse", "TypedReplyDto"]
 # Serde facts the tables need; the others do not change the shape.
 FACTS = {"default": "default", "skip_serializing_if": "skip", "with": "with"}
 

@@ -49,6 +49,7 @@ impl Ty {
             ("Option", Some(item)) => Ty::Option(Box::new(Ty::parse(item)?)),
             ("Box", Some(item)) => Ty::parse(item)?,
             ("bool", None) => Ty::Bool,
+            ("u8", None) => Ty::Unsigned(u8::MAX.into()),
             ("u16", None) => Ty::Unsigned(u16::MAX.into()),
             ("u32", None) => Ty::Unsigned(u32::MAX.into()),
             ("u64" | "usize", None) => Ty::Unsigned(u64::MAX),

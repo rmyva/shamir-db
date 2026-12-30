@@ -4,3 +4,5 @@ mod data;
 mod fields;
 mod filter_value;
 mod query_path;
+
+pub(crate) use filter_value::EXPRESSIONS;

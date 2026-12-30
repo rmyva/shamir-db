@@ -1,6 +1,7 @@
 //! The tables against the dictionary and the Rust types, and the coverage of
 //! the cases.
 
+use std::collections::VecDeque;
 use std::fs::read_to_string;
 
 use serde_json::Value;
@@ -14,19 +15,19 @@ use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::DbRequest;
 use shamir_query_types::write::UpdateReturnMode;
 
-use super::cases::{
-    admin, batches, ddl, filters, migrations, reads, request_of, roots, streams, writes, Case,
-};
 use crate::tables::{
     parse_member, parse_text, tables, Change, EnumForm, Fallback, Field, Tables, Ty, TypeDef,
     OVERRIDES, WIRE_TEXT,
+};
+use crate::tests::cases::{
+    admin, batches, ddl, filters, migrations, reads, request_of, roots, streams, writes, Case,
 };
 
 /// Operations, roots and other variants without a positive case, each with the
 /// reason. Nothing is missing.
 const NOT_YET: &[(&str, &str)] = &[];
 
-fn dictionary() -> Value {
+pub(super) fn dictionary() -> Value {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
@@ -66,7 +67,8 @@ fn the_text_is_that_of_the_dictionary() {
 /// Type names in the order the script visits them.
 fn reachable(types: &Value) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
-    let mut pending = std::collections::VecDeque::from(["DbRequest".to_owned()]);
+    let roots = ["DbRequest", "DbResponse", "TypedReplyDto"];
+    let mut pending = VecDeque::from(roots.map(str::to_owned));
     while let Some(name) = pending.pop_front() {
         let entry = &types[name.as_str()];
         if entry.is_null() || order.contains(&name) {
@@ -85,7 +87,7 @@ fn reachable(types: &Value) -> Vec<String> {
     order
 }
 
-fn list<'v>(value: &'v Value, member: &str) -> &'v [Value] {
+pub(super) fn list<'v>(value: &'v Value, member: &str) -> &'v [Value] {
     value[member].as_array().map_or(&[], Vec::as_slice)
 }
 
@@ -226,23 +228,41 @@ fn default_variants_are_those_of_the_rust_types() {
     assert_eq!(checked.len(), expected.len(), "{checked:?}");
 }
 
-/// Types `Lowering` has a rule for without a table (`engine/types.rs`), and the
-/// map of the bindings, which the rule of its struct reads.
-const RULED: [&str; 11] = [
+/// Types with a rule and without a table: of `Lowering` (`engine/types.rs`), of
+/// the replies (`walk/engine/types.rs`), and the map of the bindings, which the
+/// rule of its struct reads.
+const RULED: [&str; 24] = [
+    "AbortReason",
+    "CallerId",
+    "DictionaryEntry",
+    "Edges",
+    "FaultLabel",
     "FieldName",
     "FieldPath",
     "InsertRow",
+    "Leaf",
+    "Mappings",
     "OpAlias",
+    "OpTable",
     "OutputSlots",
     "Queries",
+    "ReplyFault",
     "RequestId",
+    "ResultValue",
+    "Results",
+    "Retired",
     "ReturningField",
     "Scopes",
     "TMap",
+    "Unsaid",
     "WriteDVal",
 ];
 
-fn type_names(ty: &Ty, out: &mut Vec<&'static str>) {
+/// Types of the dictionary the tables name and nothing reads: values of the
+/// wire, which have a rule each, and members that take another type here.
+const UNREAD: [&str; 4] = ["DVal", "InternerDelta", "QueryResultValue", "QueryValue"];
+
+pub(super) fn type_names(ty: &Ty, out: &mut Vec<&'static str>) {
     match ty {
         Ty::Named(name) => out.push(name),
         Ty::Option(inner) | Ty::List(inner) | Ty::Fixed(_, inner) => type_names(inner, out),
@@ -257,11 +277,11 @@ fn the_tables_read_and_name_only_known_types() {
     assert!(tables.types.len() > 150, "{}", tables.types.len());
     assert_eq!(tables.enumeration("BatchOp").unwrap().variants.len(), 91);
     assert_eq!(tables.enumeration("DbRequest").unwrap().variants.len(), 27);
+    assert_eq!(tables.enumeration("DbResponse").unwrap().variants.len(), 31);
 
     let mut unknown = Vec::new();
     for (owner, def) in &tables.types {
-        // Values of the wire, which have a rule each; no table is read.
-        if ["QueryValue", "DVal"].contains(owner) {
+        if UNREAD.contains(owner) {
             continue;
         }
         let mut names = Vec::new();

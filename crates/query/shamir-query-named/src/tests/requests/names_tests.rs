@@ -6,7 +6,7 @@ use shamir_query_types::read::FieldTarget;
 use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::DbRequest;
 
-use super::cases::{names_for, request_of, SECOND};
+use crate::tests::cases::{names_for, request_of, SECOND};
 use crate::{parse, NamedErrorKind, NamedRequest, Names, RepoNames};
 
 fn request(queries: &str) -> NamedRequest {
