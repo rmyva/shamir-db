@@ -104,6 +104,24 @@ fn session_refusals_say_whether_waiting_helps() {
     }
 }
 
+/// The field names are told by the same list as the request that brings them:
+/// what passes by itself is worth a second try.
+#[test]
+fn a_refusal_of_new_field_names_says_whether_it_passes() {
+    for (code, retryable) in [
+        (WireFaultCode::SchemaMigrationInProgress, true),
+        (WireFaultCode::ServerBusy, true),
+        (WireFaultCode::SchemaMigrationInDoubt, false),
+        (WireFaultCode::InternerQuotaExceeded, false),
+        (WireFaultCode::Internal, false),
+    ] {
+        let reply = read(Refusal::unregistered(code));
+        assert_eq!(reply["code"], code.label());
+        assert_eq!(reply["retryable"], retryable, "{code:?}");
+        assert_eq!(reply["outcome"], "not_applied", "{code:?}");
+    }
+}
+
 /// The id stands at the start of every page the server writes, whatever its size.
 #[test]
 fn the_cursor_of_a_page_is_read_without_its_rows() {

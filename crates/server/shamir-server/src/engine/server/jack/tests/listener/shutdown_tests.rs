@@ -3,10 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::FutureExt as _;
-use tokio::sync::Notify;
-
-use super::super::support::{users_in, JackServer};
+use super::super::support::{hold_next, users_in, JackServer};
 
 /// Only a failure waits this long.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -21,29 +18,19 @@ async fn shutdown_answers_what_runs_and_ends_what_is_open() {
         .await;
     assert_eq!(begun["kind"], "tx_opened", "{begun}");
 
-    // The write of bob waits right before the handler gets it.
-    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let gate = (Arc::clone(&reached), Arc::clone(&go_on));
-    server.services.before_handler.set(move || {
-        let (reached, go_on) = gate.clone();
-        async move {
-            reached.notify_one();
-            go_on.notified().await;
-        }
-        .boxed()
-    });
+    // The write of bob waits right before the handler gets it. This listener
+    // waits a minute for it when it ends, not the 5 seconds of the transport.
+    let held = hold_next(&server.services.seams.before_handler);
     let writer = bob.clone();
     let write = tokio::spawn(async move {
         writer
             .batch(r#"{"add": {"insert_into": "users", "values": [{"name": "Bob"}]}}"#)
             .await
     });
-    tokio::time::timeout(PATIENCE, reached.notified())
-        .await
-        .expect("the write did not reach the handler");
+    held.reached().await;
 
     server.begin_shutdown();
-    go_on.notify_one();
+    held.let_go();
     let reply = write.await.expect("the write");
     assert_eq!(reply["kind"], "batch", "{reply}");
 

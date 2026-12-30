@@ -48,6 +48,8 @@ pub(in crate::engine::server) async fn bind_jack_listener(
     let transport = settings
         .transport(query_limits.max_execution_time_secs)?
         .with_observer(Arc::new(TransportMetrics));
+    #[cfg(test)]
+    let transport = services.seams.applied_to(transport);
     services
         .user_dir
         .attach_jack_key_index()

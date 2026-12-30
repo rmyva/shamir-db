@@ -32,6 +32,9 @@ pub(in crate::engine::server::jack) struct RequestRecord {
     /// Whether the handler was given the request.
     started: bool,
     held: Option<Held>,
+    /// What is of no use without the reply. A commit has nothing here: after it
+    /// there is nothing left to roll back.
+    ends_with_reply: Option<HeldKind>,
     /// What had to end because its reply cannot be shown or was lost.
     ended: Option<HeldKind>,
     /// What the request left on the server, and what of it is left when `held`
@@ -67,6 +70,7 @@ impl RequestRecord {
             writes: false,
             started: false,
             held: None,
+            ends_with_reply: None,
             ended: None,
             left: Outcome::NotApplied,
             left_when_ended: Outcome::NotApplied,
@@ -107,10 +111,12 @@ impl RequestRecord {
     pub(in crate::engine::server::jack) fn starts(
         &mut self,
         held: Option<Held>,
+        ends_with_reply: Option<HeldKind>,
         left_when_ended: Outcome,
     ) {
         self.started = true;
         self.held = held;
+        self.ends_with_reply = ends_with_reply;
         self.left = Outcome::Unknown;
         self.left_when_ended = left_when_ended;
     }
@@ -120,11 +126,16 @@ impl RequestRecord {
         self.left = left;
     }
 
-    /// What the request left, now that its transaction or cursor may have ended.
-    fn left_now(&self) -> Outcome {
-        match self.left {
-            Outcome::Applied | Outcome::Unknown if self.ended.is_some() => self.left_when_ended,
-            left => left,
+    /// What the request left, after its transaction or cursor had to end.
+    pub(in crate::engine::server::jack) fn left_now(&self) -> Outcome {
+        if self.left == Outcome::NotApplied {
+            return Outcome::NotApplied;
+        }
+        match (self.ended, self.ends_with_reply) {
+            (Some(_), _) | (None, Some(HeldKind::Cursor)) => self.left_when_ended,
+            // Another request has ended the transaction, or commits it now.
+            (None, Some(HeldKind::Transaction)) => Outcome::Unknown,
+            (None, None) => self.left,
         }
     }
 

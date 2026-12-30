@@ -109,6 +109,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
+  `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
+  with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran
+  instead of the whole batch: a write beside it was dropped, and the reply was a success.
 - Grouped built-in `AVG` now charges 288 bytes for its bounded exact accumulator, rather than 64; it may reach the byte limit sooner.
 - Function HTTP requests try the next address immediately when a connection fails, or after 250 ms if it is still pending.
 - TypeScript and Node clients: when a `create_cursor` reply is lost, the create outcome is unknown; `next()` does not automatically reopen the cursor.

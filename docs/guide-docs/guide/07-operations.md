@@ -383,10 +383,58 @@ The same login key must not be active at two accounts: the listener then serves 
 
 1. Give the client a longer timeout than the longest request, or ask for less at once.
 2. After a write, read the data before the write is repeated: it may have happened. The audit log has it as `jack_reply_lost`, with `outcome`: `applied`, `not_applied` or `unknown`.
-3. After a step of a transaction, or its begin, begin the transaction again: the server has rolled it back. Administrative operations of the step, such as `create_table`, have taken effect all the same. After a commit, read the data first.
+3. After a step of a transaction, send `tx_rollback` with the handle, then begin the transaction again. The server also rolls it back by itself, but only when the abandoned step ends, which is as late as a request may run: 90 seconds after its start by default. Until then a `tx_begin` of the same key gets `tx_already_open` with `retryable: false`. `tx_rollback` frees the key at once; when it gets `tx_not_found`, the transaction is over already. The audit log calls a step `unknown` whose transaction another request has ended. Administrative operations of the step, such as `create_table`, have taken effect all the same. After a `tx_begin` nobody knows the handle: begin again. After a commit, read the data first.
 4. After a page of a cursor, open the cursor again: the server has closed it.
 
 The server learns of a caller that has gone from its closed connection. When the caller vanishes without closing it, or in the moment the reply is sent, the transaction ends by itself after 30 seconds without a request and the cursor after 60.
+
+**Destructive operations** need a confirmation, the `hmac` of [Destructive operations and the HMAC gate](./02-durability.md#4-destructive-operations-and-the-hmac-gate). A caller over mcp-jack cannot compute the tag, because it does not know the session. It writes the word `confirm` instead, and the server makes the tag. A request without the word is refused before anything of it runs, and the refusal names every operation that needs it, with its place. The examples are the JSON text a mcp-jack caller sends and gets, not a query built in code.
+
+Refused:
+
+```json
+{
+  "op": "execute",
+  "query_version": 5,
+  "db": "app",
+  "batch": {
+    "id": 1,
+    "queries": {
+      "gone": {"drop_table": "drafts", "repo": "main"}
+    }
+  }
+}
+```
+
+```json
+{
+  "kind": "error",
+  "code": "hmac_required",
+  "message": "not confirmed: add \"hmac\": \"confirm\" to drop_table at $.batch.queries.gone",
+  "outcome": "not_applied",
+  "retryable": false,
+  "request_id": 42,
+  "fault": {"code": "hmac_required"}
+}
+```
+
+Confirmed:
+
+```json
+{
+  "op": "execute",
+  "query_version": 5,
+  "db": "app",
+  "batch": {
+    "id": 1,
+    "queries": {
+      "gone": {"drop_table": "drafts", "repo": "main", "hmac": "confirm"}
+    }
+  }
+}
+```
+
+A refusal names at most 16 operations and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own.
 
 The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 

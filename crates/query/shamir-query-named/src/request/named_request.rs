@@ -12,7 +12,7 @@ use super::repos::{reads_only, scope_repos};
 use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
 use crate::json::{self, Json};
 use crate::lower::{request_plan, Lowering};
-use crate::reply::{ReplyPlan, RequestPlan};
+use crate::reply::{NamedOperation, ReplyPlan, RequestPlan};
 use crate::tables::tables;
 use crate::{NamedError, NamedErrorKind};
 
@@ -110,6 +110,24 @@ impl NamedRequest {
         let declared = |repo: &String| Some((repo.clone(), names.incarnation(repo)?));
         let scopes = self.scope_repos.iter().filter_map(declared).collect();
         ReplyPlan::new(Arc::clone(&self.reply), scopes)
+    }
+
+    /// The operation of the batch in these slots, one slot for each body from the
+    /// outermost inwards.
+    pub fn operation(&self, slots: &[u64]) -> Option<NamedOperation> {
+        self.reply.operation(slots)
+    }
+
+    /// Whether the request changes something, and sent twice perhaps more than
+    /// once. A transaction or cursor that is only opened does not count.
+    pub fn changes(&self) -> bool {
+        self.reply.effects.changes()
+    }
+
+    /// Whether an operation of the batch takes effect at once, in an open
+    /// transaction too, and is not undone by a rollback.
+    pub fn administers(&self) -> bool {
+        self.reply.effects.administers()
     }
 
     fn lower(&self, names: &dyn Resolver) -> Result<Wire<'_>, NamedError> {

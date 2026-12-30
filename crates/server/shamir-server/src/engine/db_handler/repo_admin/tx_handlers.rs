@@ -563,6 +563,17 @@ impl ShamirDbHandler {
             }
             return Some(refusal);
         }
+        self.tx_binding_refusal(db_name, tx_handle, it, batch).await
+    }
+
+    /// The part of [`Self::tx_repo_refusal`] that does not depend on field ids.
+    pub(super) async fn tx_binding_refusal(
+        &self,
+        db_name: &str,
+        tx_handle: u64,
+        it: &Arc<InteractiveTx>,
+        batch: &BatchRequest,
+    ) -> Option<DbResponse> {
         let reason = super::tx_binding::tx_execute_binding_refusal(
             &self.db,
             db_name,

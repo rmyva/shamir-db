@@ -21,9 +21,9 @@ use super::super::identity::{AdmittedRequest, DirectoryKeys, KeySessions};
 use super::super::listener::JackServices;
 use super::super::observe::{subnet_name, RequestOutcome, RequestRecord};
 use super::super::reply::{cursor_of_page, not_applied, Held, HeldKind, Refusal};
-use super::confirm::confirm;
+use super::confirm::{confirm, Unconfirmed};
 use super::dictionaries::Dictionaries;
-use super::kinds::{excluded, left_when_ended, may_change, may_repeat, operation, NEW_LOGIN};
+use super::kinds::{excluded, may_repeat, operation, NEW_LOGIN};
 use super::off_worker::off_worker;
 use crate::byte_budget::{run_with_handoff, ByteBudgetGuard};
 use crate::db_handler::subscribe_handler::with_projected_reply_slot;
@@ -80,7 +80,9 @@ struct Ready {
     opens: bool,
     /// What ends when the reply cannot be shown.
     useless_without_reply: Option<HeldKind>,
-    /// What is left of the request after that.
+    /// What is left of the request after that. Operations on records wait for the
+    /// commit; administrative ones are in effect at once, and a rollback does not
+    /// undo them.
     left_when_ended: Outcome,
 }
 
@@ -209,10 +211,16 @@ impl RequestFlow {
             useless_without_reply,
             left_when_ended,
         } = ready;
-        record.starts(self.moved_by(admitted, &request), left_when_ended);
+        record.starts(
+            self.moved_by(admitted, &request),
+            useless_without_reply,
+            left_when_ended,
+        );
         #[cfg(test)]
-        self.services.before_handler.wait().await;
+        self.services.seams.before_handler.wait().await;
         let numeric = self.handle(admitted, request, record.request_id()).await?;
+        #[cfg(test)]
+        self.services.seams.after_handler.wait().await;
         let small = small_reply(&numeric.bytes);
         if may_repeat && small.as_ref().is_some_and(is_moved) {
             record.did_not_run();
@@ -230,16 +238,8 @@ impl RequestFlow {
         record.left(outcome);
         let text = text.map_err(|error| {
             let rolled_back = record.not_shown() == Some(HeldKind::Transaction);
-            let left = match outcome {
-                Outcome::NotApplied => outcome,
-                // Another request has begun to commit it, this one's part too.
-                _ if useless_without_reply == Some(HeldKind::Transaction) && !rolled_back => {
-                    Outcome::Unknown
-                }
-                _ => left_when_ended,
-            };
-            let ended = useless_without_reply.map(|kind| (kind, rolled_back, left));
-            self.not_shown(error.kind, outcome, ended)
+            let ended = useless_without_reply.map(|kind| (kind, rolled_back));
+            self.not_shown(error.kind, record.left_now(), ended)
         });
         text.map(Some)
     }
@@ -253,7 +253,7 @@ impl RequestFlow {
     ) -> Result<Prepared, Refusal> {
         let parsed = off_worker(arguments.len(), || parse_with_draft(arguments));
         let (named, mut draft) = parsed.map_err(|error| Refusal::of_text(&error))?;
-        record.asks_for(operation(&draft), may_change(&draft));
+        record.asks_for(operation(&draft), named.changes());
         if let Some(way_out) = excluded(&draft) {
             return Err(Refusal::not_run(
                 WireFaultCode::UnsupportedOperation,
@@ -265,6 +265,19 @@ impl RequestFlow {
         }
         let key = admitted.session().hmac_key();
         confirm(&mut draft, &key)?;
+        let superuser = admitted.session().permissions.is_superuser;
+        if let Some(unconfirmed) = Unconfirmed::of(&named, &draft, superuser) {
+            // The refusals the server has before this one are its own.
+            let handler = &self.services.handler;
+            let refused = handler.refused_before_names(admitted.session(), &draft);
+            return match refused.await.filter(|refusal| !lacks_a_tag(refusal)) {
+                Some(refusal) => {
+                    self.refused(admitted, &named, &encoded(&refusal)?, record)
+                        .await
+                }
+                None => Err(unconfirmed.refusal(self.limits.reply_bytes)),
+            };
+        }
         let resolved = self
             .names(admitted, &named, &draft, record.request_id())
             .await?;
@@ -272,16 +285,7 @@ impl RequestFlow {
         let names = match resolved {
             Resolved::Names(names) => names,
             Resolved::Refused(numeric) => {
-                record.ended(RequestOutcome::Refused);
-                let plan = named.reply_plan(&Names::new());
-                let refusal = self.name(admitted, &plan, &numeric).await.text;
-                return match refusal {
-                    Ok(text) => Ok(Prepared::Refused(not_applied(text))),
-                    Err(_) => Err(Refusal::not_run(
-                        WireFaultCode::Internal,
-                        "the request was refused",
-                    )),
-                };
+                return self.refused(admitted, &named, &numeric, record).await;
             }
         };
         let encoded = off_worker(arguments.len(), || {
@@ -296,7 +300,11 @@ impl RequestFlow {
         Ok(Prepared::Ready(Box::new(Ready {
             plan: self.plan_of(admitted, &named, &names, &request),
             may_repeat: may_repeat(&request),
-            left_when_ended: left_when_ended(&request),
+            left_when_ended: if named.administers() {
+                Outcome::Unknown
+            } else {
+                Outcome::NotApplied
+            },
             opens: matches!(
                 request,
                 DbRequest::TxBegin { .. } | DbRequest::CreateCursor { .. }
@@ -313,6 +321,26 @@ impl RequestFlow {
             },
             request,
         })))
+    }
+
+    /// The named form of a refusal the server gave before it was asked to run the
+    /// request.
+    async fn refused(
+        &self,
+        admitted: &AdmittedRequest,
+        named: &NamedRequest,
+        numeric: &[u8],
+        record: &mut RequestRecord,
+    ) -> Result<Prepared, Refusal> {
+        record.ended(RequestOutcome::Refused);
+        let plan = named.reply_plan(&Names::new());
+        match self.name(admitted, &plan, numeric).await.text {
+            Ok(text) => Ok(Prepared::Refused(not_applied(text))),
+            Err(_) => Err(Refusal::not_run(
+                WireFaultCode::Internal,
+                "the request was refused",
+            )),
+        }
     }
 
     /// The names of the request with their ids, those registered that a write
@@ -349,12 +377,14 @@ impl RequestFlow {
                 let numeric = self
                     .handle(admitted, registration, request_id)
                     .await
-                    .map_err(|_| unregistered(WireFaultCode::Internal))?;
+                    .map_err(|_| Refusal::unregistered(WireFaultCode::Internal))?;
                 match decode_db_response(&numeric.bytes) {
                     Ok(reply) if is_moved(&reply) => break,
                     Ok(DbResponse::Batch { .. }) => {}
-                    Ok(DbResponse::Error { fault }) => return Err(unregistered(fault.code)),
-                    _ => return Err(unregistered(WireFaultCode::Internal)),
+                    Ok(DbResponse::Error { fault }) => {
+                        return Err(Refusal::unregistered(fault.code));
+                    }
+                    _ => return Err(Refusal::unregistered(WireFaultCode::Internal)),
                 }
             }
         }
@@ -479,14 +509,14 @@ impl RequestFlow {
         }
     }
 
-    /// Why an executed request has no reply, and what to do. `outcome` is what
-    /// it did. `ended` is what is over for the missing reply, whether by a
-    /// rollback, and what is left of the request then.
+    /// Why an executed request has no reply, and what to do. `ended` is what is
+    /// over for the missing reply, and whether by a rollback. `left` is what the
+    /// request has left after that.
     fn not_shown(
         &self,
         kind: NamedErrorKind,
-        outcome: Outcome,
-        ended: Option<(HeldKind, bool, Outcome)>,
+        left: Outcome,
+        ended: Option<(HeldKind, bool)>,
     ) -> Refusal {
         let limit = self.limits.reply_bytes;
         let (code, why) = match kind {
@@ -503,39 +533,33 @@ impl RequestFlow {
                 "the reply could not be named".to_owned(),
             ),
         };
-        let (what_now, outcome) = match ended {
-            Some((HeldKind::Transaction, false, left)) => (
+        let what_now = match ended {
+            Some((HeldKind::Transaction, false)) => {
                 "so it is not shown, and the transaction is over: read what it was to change \
-                 before you begin it again",
-                left,
-            ),
-            Some((HeldKind::Transaction, true, Outcome::NotApplied)) => (
+                 before you begin it again"
+            }
+            Some((HeldKind::Transaction, true)) if left == Outcome::NotApplied => {
                 "so it is not shown, and the transaction was rolled back: begin it again and read \
-                 less at once with `limit` or `select`",
-                Outcome::NotApplied,
-            ),
-            Some((HeldKind::Transaction, true, left)) => (
+                 less at once with `limit` or `select`"
+            }
+            Some((HeldKind::Transaction, true)) => {
                 "so it is not shown, and the transaction was rolled back, but not the \
                  administrative operations of this request: look at what they did, then begin the \
-                 transaction again",
-                left,
-            ),
-            Some((HeldKind::Cursor, _, left)) => (
+                 transaction again"
+            }
+            Some((HeldKind::Cursor, _)) => {
                 "so the page is not shown, and the cursor was closed: open it again with a smaller \
-                 `page_size`",
-                left,
-            ),
-            None if outcome == Outcome::NotApplied => (
-                "so it is not shown; nothing of the request is in effect",
-                outcome,
-            ),
-            None => (
+                 `page_size`"
+            }
+            None if left == Outcome::NotApplied => {
+                "so it is not shown; nothing of the request is in effect"
+            }
+            None => {
                 "so it is not shown, but the request has run: do not repeat a write; read less at \
-                 once with `limit` or `select`",
-                outcome,
-            ),
+                 once with `limit` or `select`"
+            }
         };
-        Refusal::not_shown(code, format!("{why}, {what_now}"), outcome)
+        Refusal::not_shown(code, format!("{why}, {what_now}"), left)
     }
 }
 
@@ -576,13 +600,10 @@ fn encoded(reply: &DbResponse) -> Result<Vec<u8>, Refusal> {
     })
 }
 
-fn unregistered(code: WireFaultCode) -> Refusal {
-    const MESSAGE: &str = "the field names the request brings could not be registered, so it was \
-         not run";
-    match code {
-        WireFaultCode::ServerBusy | WireFaultCode::Internal | WireFaultCode::Timeout => {
-            Refusal::not_now(code, MESSAGE)
-        }
-        _ => Refusal::not_run(code, MESSAGE),
-    }
+/// Whether the server missed a confirmation, which the listener tells better.
+fn lacks_a_tag(refusal: &DbResponse) -> bool {
+    matches!(
+        refusal,
+        DbResponse::Error { fault } if fault.code == WireFaultCode::HmacRequired
+    )
 }

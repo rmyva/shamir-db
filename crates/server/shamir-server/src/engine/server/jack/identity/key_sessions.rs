@@ -305,6 +305,8 @@ impl KeySessions {
             Entry::Occupied(occupied) => return Ok(Arc::clone(occupied.get())),
             Entry::Vacant(vacant) => {
                 let opening = self.open(holder, peer, now_ns)?;
+                // Counted first: once it stands here, another request may end it.
+                show_sessions(self.open.fetch_add(1, Ordering::AcqRel) + 1);
                 vacant.insert_entry(Arc::clone(&opening.entry));
                 opening
             }
@@ -314,7 +316,6 @@ impl KeySessions {
             user,
             evicted,
         } = opening;
-        show_sessions(self.open.fetch_add(1, Ordering::AcqRel) + 1);
         let origin = Origin {
             user: &user,
             kid: &entry.kid,

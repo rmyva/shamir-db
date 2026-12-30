@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::session::Session;
+use shamir_db::query::batch::rollback_only_error;
 use shamir_query_types::batch::{
     BatchOp, BatchRequest, BatchTreeEntry, BatchTreeVisitor, VisibilityWait,
 };
@@ -261,7 +262,7 @@ impl ShamirDbHandler {
     ) -> Result<(), Box<DbResponse>> {
         let op = &visit.entry.op;
         if let Some(name) = control_operation(op) {
-            let reason = if visit.body_depth().is_some() {
+            let reason = if visit.depth > 0 {
                 Some("cannot be nested inside a Batch/ForEach body")
             } else if batch.transactional {
                 Some("is not allowed inside a transactional batch")
@@ -356,7 +357,7 @@ impl ShamirDbHandler {
                 batch,
             } => {
                 let form = self.batch_form(session, *query_version, db, batch).await;
-                (form, db, batch)
+                (form.map(|()| None), db, batch)
             }
             DbRequest::TxExecute {
                 query_version,
@@ -364,21 +365,36 @@ impl ShamirDbHandler {
                 tx_handle,
                 batch,
             } => {
-                let form = self
-                    .tx_batch_form(session, *query_version, db, batch)
-                    .and_then(|_| self.usable_tx(session, db, *tx_handle));
+                let form = match self.tx_batch_form(session, *query_version, db, batch) {
+                    Ok(_) => {
+                        let tx = self.usable_tx(session, db, *tx_handle, batch).await;
+                        tx.map(Some)
+                    }
+                    Err(refusal) => Err(refusal),
+                };
                 (form, db, batch)
             }
             _ => return None,
         };
-        if let Err(refusal) = form {
-            return Some(*refusal);
-        }
+        let tx = match form {
+            Ok(tx) => tx,
+            Err(refusal) => return Some(*refusal),
+        };
         let rights = self
             .db
             .check_batch_rights(batch, session_actor(session), db)
             .await;
-        rights.err().map(|error| error_response(&error))
+        if let Err(error) = rights {
+            return Some(error_response(&error));
+        }
+        // While another batch runs in the transaction nobody can tell; this one is
+        // then judged in its turn.
+        let only_rolls_back = |tx: Arc<InteractiveTx>| {
+            let parked = tx.ctx().try_lock();
+            parked.is_ok_and(|parked| parked.as_ref().is_some_and(|tx| tx.is_rollback_only()))
+        };
+        tx.is_some_and(only_rolls_back)
+            .then(|| error_response(&rollback_only_error()))
     }
 
     /// The rules of `execute` in its order, each by the same function.
@@ -412,15 +428,16 @@ impl ShamirDbHandler {
         Ok(())
     }
 
-    /// Whether this session has a transaction open with this handle in
-    /// `db_name`.
-    fn usable_tx(
+    /// The transaction this session has open with this handle in `db_name`, if it
+    /// is one of the repository of the batch.
+    async fn usable_tx(
         &self,
         session: &Session,
         db_name: &str,
         tx_handle: u64,
-    ) -> Result<(), Box<DbResponse>> {
-        let tx: Arc<InteractiveTx> = self
+        batch: &BatchRequest,
+    ) -> Result<Arc<InteractiveTx>, Box<DbResponse>> {
+        let tx = self
             .tx_registry
             .get_owned(tx_handle, &session.session_id)
             .map_err(|error| Box::new(tx_handle_refusal(&error, tx_handle)))?;
@@ -428,7 +445,11 @@ impl ShamirDbHandler {
             let message = format!("handle pinned to db '{}', got '{db_name}'", tx.db());
             return refuse_coded("tx_wrong_db", &message);
         }
-        Ok(())
+        let refused = self.tx_binding_refusal(db_name, tx_handle, &tx, batch);
+        match refused.await {
+            Some(refusal) => Err(Box::new(refusal)),
+            None => Ok(tx),
+        }
     }
 
     /// Whether the request administers login keys and the session is too old

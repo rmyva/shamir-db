@@ -52,7 +52,7 @@ fn connections_and_requests_are_counted_by_what_became_of_them() {
         }
         let answered = |request_id| {
             let mut record = Box::new(RequestRecord::new(Arc::clone(&writer), request_id));
-            record.starts(None, Outcome::NotApplied);
+            record.starts(None, None, Outcome::NotApplied);
             record.ended(RequestOutcome::Answered);
             record
         };

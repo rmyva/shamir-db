@@ -12,7 +12,7 @@ use shamir_query_types::hmac::{
 };
 use shamir_query_types::wire::{DbRequest, WireFaultCode};
 
-use super::super::reply::Refusal;
+use crate::engine::server::jack::reply::Refusal;
 
 /// What a caller writes in `hmac`.
 const CONFIRM: &str = "confirm";

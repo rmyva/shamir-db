@@ -7,4 +7,6 @@ mod refusal;
 
 pub(in crate::engine::server::jack) use held::{Held, HeldKind};
 pub(in crate::engine::server::jack) use page_id::cursor_of_page;
-pub(in crate::engine::server::jack) use refusal::{not_applied, Refusal, MAX_REFUSAL_BYTES};
+pub(in crate::engine::server::jack) use refusal::{
+    escaped_len, not_applied, Refusal, MAX_REFUSAL_BYTES,
+};

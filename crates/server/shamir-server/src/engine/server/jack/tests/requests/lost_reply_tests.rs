@@ -1,18 +1,20 @@
 //! A request runs to its end without its caller. What it opened or moved in its
 //! session ends when the reply does not arrive, as on a stream connection.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cmp::Ordering;
+use std::sync::atomic::{self, AtomicBool};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use serde_json::Value;
 use shamir_connect::server::audit_chain::AuditEntry;
+use shamir_transport_jack::mcp_jack::client::ClientError;
 use shamir_transport_jack::JackDispatcher as _;
-use tokio::sync::{Barrier, Notify};
+use tokio::sync::Barrier;
 use tokio_util::task::TaskTracker;
 
-use super::super::support::{audited, users_in, Direct, JackServer, PEER};
+use super::super::support::{audited, hold_next, users_in, Direct, JackServer, PEER};
 use crate::engine::server::jack::request::RequestDispatcher;
 
 /// Only a failure waits this long.
@@ -45,9 +47,39 @@ fn lost_write(direct: &Direct) -> (AuditEntry, Value) {
 
 /// The handle of a transaction just begun.
 async fn begin(direct: &Direct) -> u64 {
-    let begun = direct.ask(BEGIN).await;
+    begin_in(direct, "main").await
+}
+
+async fn begin_in(direct: &Direct, repo: &str) -> u64 {
+    let begun = direct
+        .ask(&format!(
+            r#"{{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "{repo}"}}"#
+        ))
+        .await;
     assert_eq!(begun["kind"], "tx_opened", "{begun}");
     begun["tx_handle"].as_u64().expect("a small handle")
+}
+
+/// Begin a transaction that has the number `handle`. Each repository counts its
+/// own.
+async fn begin_as(direct: &Direct, repo: &str, handle: u64) {
+    loop {
+        let begun = begin_in(direct, repo).await;
+        match begun.cmp(&handle) {
+            Ordering::Less => roll_back(direct, begun).await,
+            Ordering::Equal => return,
+            Ordering::Greater => panic!("{repo} is at {begun}, past {handle}"),
+        }
+    }
+}
+
+async fn roll_back(direct: &Direct, handle: u64) {
+    let ended = direct
+        .ask(&format!(
+            r#"{{"op": "tx_rollback", "db": "app", "tx_handle": {handle}}}"#
+        ))
+        .await;
+    assert_eq!(ended["kind"], "tx_rolled_back", "{ended}");
 }
 
 fn open_transactions(direct: &Direct) -> usize {
@@ -107,19 +139,45 @@ async fn a_lost_step_of_a_transaction_rolls_it_back() {
     direct.server.stop().await;
 }
 
-/// The loss is told late: the caller has begun another transaction meanwhile.
+/// The loss is told late: the caller has begun another transaction meanwhile,
+/// and it has the same number.
 #[tokio::test]
 async fn a_late_loss_does_not_touch_a_newer_transaction() {
     let direct = Direct::start().await;
-    let handle = begin(&direct).await;
+    let used = begin_in(&direct, "second").await;
+    roll_back(&direct, used).await;
+    let handle = used + 1;
+    begin_as(&direct, "main", handle).await;
     let slow = direct.call(&insert_in(handle)).await;
-    let rollback = format!(r#"{{"op": "tx_rollback", "db": "app", "tx_handle": {handle}}}"#);
-    let ended = direct.ask(&rollback).await;
-    assert_eq!(ended["kind"], "tx_rolled_back", "{ended}");
-    begin(&direct).await;
+    roll_back(&direct, handle).await;
+    begin_as(&direct, "second", handle).await;
 
     drop(slow);
     assert_eq!(open_transactions(&direct), 1);
+    let ended = direct.ask(&commit(handle)).await;
+    assert_eq!(ended["transaction"]["status"], "committed", "{ended}");
+    direct.server.stop().await;
+}
+
+/// The caller gives up while its step runs, and rolls back. The step then ends
+/// well, but its row is gone, so the audit log must not call it applied.
+#[tokio::test]
+async fn a_step_that_was_rolled_back_meanwhile_is_not_told_as_applied() {
+    let direct = Direct::start().await;
+    let handle = begin(&direct).await;
+    let held = hold_next(&direct.server.services.seams.after_handler);
+    let step = insert_in(handle);
+    tokio::join!(direct.lose(&step), async {
+        held.reached().await;
+        roll_back(&direct, handle).await;
+        held.let_go();
+    });
+
+    let (_, details) = lost_write(&direct);
+    assert_eq!(details["operation"], "tx_execute");
+    assert_eq!(details.get("ended"), None, "{details}");
+    assert_eq!(details["outcome"], "unknown");
+    assert_eq!(users_in(&direct.server.shamir).await, 0);
     direct.server.stop().await;
 }
 
@@ -253,7 +311,7 @@ async fn a_write_that_is_cut_early_is_told_too() {
     let direct = Direct::start().await;
     let reached = Arc::new(Barrier::new(2));
     let at_handler = Arc::clone(&reached);
-    direct.server.services.before_handler.set(move || {
+    direct.server.services.seams.before_handler.set(move || {
         let at_handler = Arc::clone(&at_handler);
         async move {
             at_handler.wait().await;
@@ -277,28 +335,12 @@ async fn a_client_that_gives_up_loses_its_transaction() {
     let begun = alice.ask(BEGIN).await;
     let handle = begun["tx_handle"].as_u64().expect("a small handle");
 
-    // The next request waits before the handler, later ones do not.
-    let (reached, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let gate = (Arc::clone(&reached), Arc::clone(&go_on));
-    let is_open = Arc::new(AtomicBool::new(false));
-    server.services.before_handler.set(move || {
-        let (reached, go_on) = gate.clone();
-        let passes = is_open.swap(true, Ordering::SeqCst);
-        async move {
-            if !passes {
-                reached.notify_one();
-                go_on.notified().await;
-            }
-        }
-        .boxed()
-    });
+    let held = hold_next(&server.services.seams.before_handler);
     alice.give_up(&insert_in(handle)).await;
-    tokio::time::timeout(PATIENCE, reached.notified())
-        .await
-        .expect("the request did not reach the handler");
+    held.reached().await;
     // A whole exchange later the listener has seen the close as well.
     assert_eq!(alice.ask(r#"{"op": "ping"}"#).await["kind"], "pong");
-    go_on.notify_one();
+    held.let_go();
 
     let (audit, shamir) = (Arc::clone(&server.audit), Arc::clone(&server.shamir));
     server.stop().await;
@@ -308,4 +350,34 @@ async fn a_client_that_gives_up_loses_its_transaction() {
         rmp_serde::from_slice(&lost[0].details_canonical_msgpack).expect("details");
     assert_eq!(details["ended"], "transaction");
     assert_eq!(users_in(&shamir).await, 0);
+}
+
+/// A fault of the server between the write and its reply. The caller is told that
+/// nobody knows, the audit log has the request, and the listener goes on.
+#[tokio::test]
+async fn a_panic_leaves_the_outcome_unknown_and_the_listener_running() {
+    let server = JackServer::start().await;
+    let alice = server.caller("alice", false).await;
+    let has_failed = AtomicBool::new(false);
+    server.services.seams.after_handler.set(move || {
+        let fails = !has_failed.swap(true, atomic::Ordering::SeqCst);
+        async move { assert!(!fails, "the fault of this test") }.boxed()
+    });
+    match alice.try_ask(INSERT).await {
+        Err(ClientError::Rpc(error)) => {
+            assert!(error.message.contains("outcome unknown"), "{error:?}");
+        }
+        other => panic!("no RPC error: {other:?}"),
+    }
+    assert_eq!(alice.ask(INSERT).await["kind"], "batch");
+
+    let (audit, shamir) = (Arc::clone(&server.audit), Arc::clone(&server.shamir));
+    server.stop().await;
+    let lost = audited(&audit, "jack_reply_lost");
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].result, "lost");
+    let details: Value =
+        rmp_serde::from_slice(&lost[0].details_canonical_msgpack).expect("details");
+    assert_eq!(details["outcome"], "unknown");
+    assert_eq!(users_in(&shamir).await, 2);
 }

@@ -5,6 +5,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_connect::common::crypto::{Ed25519Keypair, StoredKey};
 use shamir_connect::common::kdf_params::KdfParams;
@@ -39,6 +40,7 @@ use crate::connection::ConnTasks;
 use crate::db_handler::{AdminGlue, QueryLimitsCap, ShamirDbHandler};
 use crate::observability::ListenerHealth;
 use crate::ports::DirectoryPorts;
+use crate::server::jack::listener::Seams;
 use crate::server::jack::{bind_jack_listener, JackServices};
 use crate::server::server_handle::HttpListenerOutcome;
 use crate::server_meta::ServerMetaStore;
@@ -97,8 +99,8 @@ pub(in crate::engine::server::jack::tests) struct Ended {
     _runtime: RoomyRuntime,
 }
 
-/// A running listener with the database `app`: repository `main`, tables `users`
-/// and `notes`, open to every account.
+/// A running listener with the database `app`: the repositories `main` and
+/// `second`, each with the tables `users` and `notes`, open to every account.
 pub(in crate::engine::server::jack::tests) struct JackServer {
     addr: SocketAddr,
     answer_key: [u8; 32],
@@ -198,10 +200,19 @@ impl JackServer {
         &self,
         names: &[&str],
     ) -> Vec<String> {
+        self.registered_in("main", names).await
+    }
+
+    /// The field names of a repository of `app` that have an id.
+    pub(in crate::engine::server::jack::tests) async fn registered_in(
+        &self,
+        repo: &str,
+        names: &[&str],
+    ) -> Vec<String> {
         let repo = self
             .shamir
             .get_db("app")
-            .and_then(|db| db.get_repo("main"))
+            .and_then(|db| db.get_repo(repo))
             .expect("repository");
         let manager = repo.repo_interner().await.expect("dictionary");
         let interner = manager.get().await.expect("dictionary");
@@ -279,7 +290,11 @@ impl Parts {
             sessions,
             audit: audit_writer,
             tasks: ConnTasks::new(shutdown.clone()),
-            before_handler: Default::default(),
+            // The speed of the machine does not decide what a shutdown answers.
+            seams: Seams {
+                drain: Some(Duration::from_secs(60)),
+                ..Seams::default()
+            },
         };
         let limiter = ConnLimiter::new(64);
         let per_ip = limiter.per_ip(64);
@@ -314,13 +329,14 @@ async fn create_app(shamir: &ShamirDb) {
         .create_db_as("app", Actor::System)
         .await
         .expect("create database");
-    add_main(shamir).await;
-    for path in [
-        ResourcePath::database("app"),
-        ResourcePath::store("app", "main"),
-        ResourcePath::table("app", "main", "users"),
-        ResourcePath::table("app", "main", "notes"),
-    ] {
+    let mut paths = vec![ResourcePath::database("app")];
+    for repo in ["main", "second"] {
+        add_repo(shamir, repo).await;
+        paths.push(ResourcePath::store("app", repo));
+        paths.push(ResourcePath::table("app", repo, "users"));
+        paths.push(ResourcePath::table("app", repo, "notes"));
+    }
+    for path in paths {
         shamir
             .set_resource_meta(&path, &ResourceMeta::open())
             .await
@@ -355,8 +371,8 @@ pub(in crate::engine::server::jack::tests) async fn users_in(shamir: &ShamirDb) 
     table.expect("table").count().await.expect("count")
 }
 
-async fn add_main(shamir: &ShamirDb) {
-    let config = RepoConfig::new("main", BoxRepoFactory::in_memory())
+async fn add_repo(shamir: &ShamirDb, name: &str) {
+    let config = RepoConfig::new(name, BoxRepoFactory::in_memory())
         .add_table(TableConfig::new("users"))
         .add_table(TableConfig::new("notes"));
     shamir
@@ -372,7 +388,7 @@ pub(in crate::engine::server::jack::tests) async fn replace_main(shamir: &Shamir
         .remove_repo("app", "main")
         .await
         .expect("remove repository");
-    add_main(shamir).await;
+    add_repo(shamir, "main").await;
 }
 
 /// Insert an account that nobody can log in to with a password.

@@ -1,6 +1,7 @@
 //! The word `confirm`: where it becomes a tag, where it is taken away, and what
 //! is refused.
 
+use serde_json::Value;
 use shamir_collections::TMap;
 use shamir_query_builder::ddl;
 use shamir_query_named::parse_with_draft;
@@ -15,10 +16,20 @@ use shamir_query_types::hmac::{
 use shamir_query_types::read::BindingSlot;
 use shamir_query_types::wire::DbRequest;
 
-use super::super::support::{assert_not_applied, JackServer};
+use super::super::support::{apply_a_drop, assert_not_applied, JackServer};
 use crate::engine::server::jack::request::confirm;
 
 const KEY: [u8; 32] = [0x5a; 32];
+
+/// One answer is enough: it says what to add, to what, and where that stands.
+fn assert_unconfirmed(reply: &Value, operation: &str) {
+    assert_not_applied(reply, "hmac_required");
+    assert_eq!(reply["retryable"], false, "{reply}");
+    assert_eq!(
+        reply["message"],
+        format!(r#"not confirmed: add "hmac": "confirm" to {operation}"#)
+    );
+}
 
 fn drop_users(hmac: &str) -> String {
     format!(r#"{{"gone": {{"drop_table": "users", "repo": "main"{hmac}}}}}"#)
@@ -30,8 +41,7 @@ async fn a_destructive_operation_needs_the_word() {
     let root = server.caller("root", true).await;
 
     let reply = root.batch(&drop_users("")).await;
-    assert_eq!(reply["kind"], "error", "{reply}");
-    assert_eq!(reply["code"], "hmac_required", "{reply}");
+    assert_unconfirmed(&reply, "drop_table at $.batch.queries.gone");
 
     // A tag made elsewhere is no confirmation here.
     let reply = root.batch(&drop_users(r#", "hmac": "cafe""#)).await;
@@ -68,7 +78,7 @@ async fn an_unconfirmed_batch_registers_no_name() {
             }"#,
         )
         .await;
-    assert_eq!(reply["code"], "hmac_required", "{reply}");
+    assert_unconfirmed(&reply, "drop_table at $.batch.queries.gone");
     assert!(server.registered(&["unused_name"]).await.is_empty());
     server.stop().await;
 }
@@ -90,7 +100,10 @@ async fn the_word_counts_in_nested_batches_and_loops() {
         )
     };
     let reply = root.batch(&nested("")).await;
-    assert_eq!(reply["code"], "hmac_required", "{reply}");
+    assert_unconfirmed(
+        &reply,
+        "drop_table at $.batch.queries.inner.batch.queries.gone",
+    );
     let reply = root.batch(&nested(r#", "hmac": "confirm""#)).await;
     assert_eq!(reply["kind"], "batch", "{reply}");
     server.stop().await;
@@ -104,11 +117,37 @@ async fn an_account_request_takes_the_word_too() {
     let promote =
         |hmac: &str| format!(r#"{{"op": "set_superuser", "user": "bob", "on": true{hmac}}}"#);
     let reply = root.ask(&promote("")).await;
-    assert_eq!(reply["code"], "hmac_required", "{reply}");
+    assert_unconfirmed(&reply, "set_superuser at $");
+    // The word is no help to anyone else, so it is not asked for.
+    let alice = server.caller("alice", false).await;
+    let reply = alice.ask(&promote("")).await;
+    assert_eq!(reply["code"], "permission_denied", "{reply}");
     let reply = root.ask(&promote(r#", "hmac": "yes""#)).await;
     assert_not_applied(&reply, "hmac_mismatch");
     let reply = root.ask(&promote(r#", "hmac": "confirm""#)).await;
     assert_eq!(reply["kind"], "superuser_set", "{reply}");
+    server.stop().await;
+}
+
+/// With the word or without it the answer is the same: the operation has to
+/// leave the migration.
+#[tokio::test]
+async fn a_migration_that_drops_something_is_told_to_send_it_by_itself() {
+    let server = JackServer::start().await;
+    let root = server.caller("root", true).await;
+    for hmac in ["", r#", "hmac": "confirm""#] {
+        let reply = root.ask(&apply_a_drop(hmac)).await;
+        assert_not_applied(&reply, "hmac_required");
+        assert_eq!(reply["retryable"], false, "{reply}");
+        let message = reply["message"].as_str().expect("a message");
+        assert!(message.contains("in a batch of its own"), "{message}");
+        assert!(message.contains(r#""hmac": "confirm""#), "{message}");
+        assert!(
+            message
+                .ends_with("drop_table at $.batch.queries.migrate.payload.migration.operations[0]"),
+            "{message}"
+        );
+    }
     server.stop().await;
 }
 
@@ -213,55 +252,7 @@ fn any_other_value_is_refused() {
 #[test]
 fn a_migration_gets_neither_the_word_nor_a_tag() {
     let migrate = |hmac: &str| {
-        let text = format!(
-            r#"{{
-                "op": "execute",
-                "query_version": 5,
-                "db": "app",
-                "batch": {{
-                    "id": 1,
-                    "queries": {{
-                        "migrate": {{
-                            "application_schema": true,
-                            "operation": "apply_application_schema_migration",
-                            "payload": {{
-                                "protocol_version": 1,
-                                "target": {{"database_identity": "8DfbjXLth7APvt3qQPgtf"}},
-                                "expected_predecessor": {{
-                                    "ordinal": 0,
-                                    "checksum": {{
-                                        "$bin": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                                    }}
-                                }},
-                                "expected_fence_generation": 4,
-                                "migration": {{
-                                    "metadata": {{
-                                        "id": "m1",
-                                        "ordinal": 1,
-                                        "display_name": "first",
-                                        "canonical_version": 1
-                                    }},
-                                    "function_dependencies": [],
-                                    "operations": [
-                                        {{
-                                            "operation": "drop_table",
-                                            "payload": {{
-                                                "drop_table": "users",
-                                                "repo": "main",
-                                                "hmac": "{hmac}"
-                                            }}
-                                        }}
-                                    ],
-                                    "checksum": {{
-                                        "$bin": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
-                                    }}
-                                }}
-                            }}
-                        }}
-                    }}
-                }}
-            }}"#
-        );
+        let text = apply_a_drop(&format!(r#", "hmac": "{hmac}""#));
         let (_, request) = parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
         request
     };

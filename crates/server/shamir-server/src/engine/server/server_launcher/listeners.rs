@@ -126,7 +126,7 @@ impl ListenerEnv<'_> {
             audit: Arc::clone(self.audit_writer),
             tasks: self.conn_tasks.clone(),
             #[cfg(test)]
-            before_handler: Default::default(),
+            seams: Default::default(),
         }
     }
 

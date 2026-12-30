@@ -26,7 +26,8 @@ mod tables;
 
 pub use json::{NamedError, NamedErrorKind};
 pub use reply::{
-    render, wanted_ids, IdNames, Ids, Outcome, Rendered, ReplyPlan, RepoIds, WantedIds,
+    passes_later, render, wanted_ids, IdNames, Ids, NamedOperation, Outcome, Rendered, ReplyPlan,
+    RepoIds, WantedIds,
 };
 pub use request::{parse, parse_with_draft, NameUse, NamedRequest, Names, RepoNames, Wanted};
 

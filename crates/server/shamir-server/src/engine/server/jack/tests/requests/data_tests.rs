@@ -11,7 +11,7 @@ use shamir_query_types::wire::preflight::encode_reply;
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 use shamir_types::access::{ResourceMeta, ResourcePath};
 
-use super::super::support::{assert_not_applied, replace_main, rows, JackServer};
+use super::super::support::{assert_not_applied, replace_main, rows, JackClient, JackServer};
 use crate::engine::server::jack::request::may_repeat;
 
 const ADA: &str = r#"{
@@ -160,19 +160,67 @@ async fn an_operation_only_a_superuser_may_run_registers_no_name() {
 async fn a_step_of_a_transaction_that_is_over_registers_no_name() {
     let server = JackServer::start().await;
     let alice = server.caller("alice", false).await;
-    let step = r#"{
-        "op": "tx_execute",
-        "query_version": 5,
-        "db": "app",
-        "tx_handle": 4711,
-        "batch": {
-            "id": 1,
-            "queries": {"add": {"insert_into": "users", "values": [{"wasted_name": 1}]}}
-        }
-    }"#;
-    let reply = alice.ask(step).await;
+    let step = r#"{"add": {"insert_into": "users", "values": [{"wasted_name": 1}]}}"#;
+    let reply = alice.ask(&step_of(4711, step)).await;
     assert_eq!(reply["code"], "tx_not_found", "{reply}");
     assert!(server.registered(&["wasted_name"]).await.is_empty());
+    server.stop().await;
+}
+
+/// The refusal ends the transaction, as the server does it for every transport.
+#[tokio::test]
+async fn a_step_for_another_repository_registers_no_name() {
+    let server = JackServer::start().await;
+    let alice = server.caller("alice", false).await;
+    let handle = begin(&alice).await;
+    let step = r#"{"add": {"insert_into": ["second", "users"], "values": [{"wasted_name": 1}]}}"#;
+    let reply = alice.ask(&step_of(handle, step)).await;
+    assert_eq!(reply["code"], "tx_wrong_repo", "{reply}");
+    assert_eq!(reply["outcome"], "not_applied", "{reply}");
+    assert!(server
+        .registered_in("second", &["wasted_name"])
+        .await
+        .is_empty());
+    assert!(server.services.handler.tx_registry().is_empty());
+    server.stop().await;
+}
+
+/// The first step staged a row and was refused then, so the transaction can only
+/// be rolled back.
+#[tokio::test]
+async fn a_step_after_a_refused_one_registers_no_name() {
+    let server = JackServer::start().await;
+    let root = server.caller("root", true).await;
+    let alice = server.caller("alice", false).await;
+    let reply = root
+        .batch(
+            r#"{
+                "index": {
+                    "create_index": "one_n",
+                    "table": "notes",
+                    "fields": [["n"]],
+                    "unique": true,
+                    "repo": "main"
+                }
+            }"#,
+        )
+        .await;
+    assert_eq!(reply["kind"], "batch", "{reply}");
+    let handle = begin(&alice).await;
+    let twice = r#"{
+        "add": {"insert_into": "users", "values": [{"n": 1}]},
+        "twice": {"insert_into": "notes", "values": [{"n": 1}, {"n": 1}], "after": ["add"]}
+    }"#;
+    let reply = alice.ask(&step_of(handle, twice)).await;
+    assert_eq!(reply["code"], "unique_violation", "{reply}");
+
+    let next = r#"{"add": {"insert_into": "users", "values": [{"wasted_name": 1}]}}"#;
+    let reply = alice.ask(&step_of(handle, next)).await;
+    assert_eq!(reply["code"], "tx_rollback_only", "{reply}");
+    assert_eq!(reply["outcome"], "not_applied", "{reply}");
+    assert!(server.registered(&["wasted_name"]).await.is_empty());
+    // It is the caller's to end.
+    assert_eq!(server.services.handler.tx_registry().len(), 1);
     server.stop().await;
 }
 
@@ -219,7 +267,7 @@ async fn a_dictionary_that_moved_is_read_again_once() {
 
     let given = Arc::new(AtomicUsize::new(0));
     let (shamir, count) = (Arc::clone(&server.shamir), Arc::clone(&given));
-    server.services.before_handler.set(move || {
+    server.services.seams.before_handler.set(move || {
         let shamir = Arc::clone(&shamir);
         let first = count.fetch_add(1, Ordering::SeqCst) == 0;
         async move {
@@ -251,7 +299,7 @@ async fn a_dictionary_that_keeps_moving_is_not_tried_a_third_time() {
 
     let given = Arc::new(AtomicUsize::new(0));
     let (shamir, count) = (Arc::clone(&server.shamir), Arc::clone(&given));
-    server.services.before_handler.set(move || {
+    server.services.seams.before_handler.set(move || {
         count.fetch_add(1, Ordering::SeqCst);
         let shamir = Arc::clone(&shamir);
         async move { replace_main(&shamir).await }.boxed()
@@ -275,7 +323,7 @@ async fn a_batch_with_a_call_is_never_sent_twice() {
 
     let given = Arc::new(AtomicUsize::new(0));
     let (shamir, count) = (Arc::clone(&server.shamir), Arc::clone(&given));
-    server.services.before_handler.set(move || {
+    server.services.seams.before_handler.set(move || {
         count.fetch_add(1, Ordering::SeqCst);
         let shamir = Arc::clone(&shamir);
         async move { replace_main(&shamir).await }.boxed()
@@ -338,6 +386,25 @@ fn only_plain_reads_and_writes_are_sent_again() {
         let queries = format!(r#"{{"all": {{"from": "users"}}, "other": {other}}}"#);
         assert!(!repeats(batch("execute", "", &queries)), "{other}");
     }
+}
+
+async fn begin(client: &JackClient) -> u64 {
+    let begun = client
+        .ask(r#"{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main"}"#)
+        .await;
+    begun["tx_handle"].as_u64().expect("a small handle")
+}
+
+fn step_of(handle: u64, queries: &str) -> String {
+    format!(
+        r#"{{
+            "op": "tx_execute",
+            "query_version": 5,
+            "db": "app",
+            "tx_handle": {handle},
+            "batch": {{"id": 1, "queries": {queries}}}
+        }}"#
+    )
 }
 
 fn user_id(server: &JackServer, name: &str) -> [u8; 16] {

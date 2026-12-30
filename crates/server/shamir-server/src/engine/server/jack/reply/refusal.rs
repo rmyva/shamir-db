@@ -6,16 +6,17 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 use serde_json::Value;
-use shamir_query_named::{NamedError, NamedErrorKind, Outcome};
+use shamir_query_named::{passes_later, NamedError, NamedErrorKind, Outcome};
 use shamir_query_types::wire::WireFaultCode;
 
 use super::super::identity::SessionRefusal;
 
-/// The longest refusal; every allowed reply limit has room for it.
+/// The longest refusal without a limit of its own; every allowed reply limit has
+/// room for it.
 pub(in crate::engine::server::jack) const MAX_REFUSAL_BYTES: usize = 768;
 
-/// Bytes of a message that are kept, so that its escapes fit too.
-const MAX_MESSAGE_BYTES: usize = 480;
+/// Bytes kept free beside a message: the other members and a few escapes.
+const FRAME_BYTES: usize = 288;
 
 /// Said instead of a message whose escapes do not fit.
 const TOO_LONG: &str = "refused; the reason is too long to be shown";
@@ -29,6 +30,7 @@ pub(in crate::engine::server::jack) struct Refusal {
     outcome: Outcome,
     retryable: bool,
     has_run: bool,
+    max_bytes: usize,
 }
 
 #[derive(Serialize)]
@@ -59,6 +61,7 @@ impl Refusal {
             outcome: Outcome::NotApplied,
             retryable: false,
             has_run: false,
+            max_bytes: MAX_REFUSAL_BYTES,
         }
     }
 
@@ -98,15 +101,37 @@ impl Refusal {
         Self::not_run(code, error.to_string())
     }
 
+    /// The field names of a request were refused with `code`, so it was not run.
+    pub(in crate::engine::server::jack) fn unregistered(code: WireFaultCode) -> Self {
+        Self {
+            retryable: passes_later(code),
+            ..Self::not_run(
+                code,
+                "the field names the request brings could not be registered, so it was not run",
+            )
+        }
+    }
+
+    /// The same with room for up to `max_bytes`, which the reply limit allows.
+    pub(in crate::engine::server::jack) fn up_to(self, max_bytes: usize) -> Self {
+        Self { max_bytes, ..self }
+    }
+
+    /// Bytes of a message, with its escapes, that fit into a refusal of
+    /// `max_bytes`.
+    pub(in crate::engine::server::jack) const fn message_bytes(max_bytes: usize) -> usize {
+        max_bytes.saturating_sub(FRAME_BYTES)
+    }
+
     /// Whether the handler was given the request.
     pub(in crate::engine::server::jack) fn has_run(&self) -> bool {
         self.has_run
     }
 
     pub(in crate::engine::server::jack) fn into_json(self, request_id: u32) -> Vec<u8> {
-        let message = clip(&self.message);
+        let message = clip(&self.message, Self::message_bytes(self.max_bytes));
         let json = self.json(message, request_id);
-        if json.len() <= MAX_REFUSAL_BYTES {
+        if json.len() <= self.max_bytes {
             return json;
         }
         self.json(TOO_LONG, request_id)
@@ -166,8 +191,13 @@ pub(in crate::engine::server::jack) fn not_applied(named: Vec<u8>) -> Vec<u8> {
     serde_json::to_vec(&reply).unwrap_or(named)
 }
 
-fn clip(message: &str) -> &str {
-    let mut end = message.len().min(MAX_MESSAGE_BYTES);
+/// Bytes of `text` in JSON, without its quotes.
+pub(in crate::engine::server::jack) fn escaped_len(text: &str) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |json| json.len() - 2)
+}
+
+fn clip(message: &str, max_bytes: usize) -> &str {
+    let mut end = message.len().min(max_bytes);
     while !message.is_char_boundary(end) {
         end -= 1;
     }
