@@ -340,6 +340,9 @@ impl ShamirDbHandler {
                 // the repository.
                 BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
                 BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
+                BatchOp::ReadLog(_) => Some("ReadLog"),
+                BatchOp::ReadAudit(_) => Some("ReadAudit"),
+                BatchOp::ServerMetrics(_) => Some("ServerMetrics"),
                 _ => None,
             };
             if let Some(op) = control_op {

@@ -268,6 +268,15 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
         "CancelJournalHold",
         r#"{"cancel_journal_hold":"x","repo":"main"}"#,
     ),
+    (
+        "ReadLog",
+        r#"{"read_log":{"limit":40,"continuation":"opaque"}}"#,
+    ),
+    (
+        "ReadAudit",
+        r#"{"read_audit":{"limit":40,"continuation":"opaque"}}"#,
+    ),
+    ("ServerMetrics", r#"{"server_metrics":{"limit":40}}"#),
 ];
 
 /// Variants whose payload reaches a type this branch has not converted.
@@ -440,6 +449,29 @@ fn typed_sample(variant: &str) -> Option<BatchOp> {
             over: FilterValue::Int(1),
             bind_row: BindingSlot(0),
             batch: sample_request(),
+        }),
+        "ReadLog" => BatchOp::ReadLog(crate::admin::ReadLogReq {
+            source: None,
+            min_level: None,
+            target_prefix: None,
+            substring: None,
+            from_ns: None,
+            to_ns: None,
+            limit: Some(40),
+            continuation: Some("opaque".into()),
+        }),
+        "ReadAudit" => BatchOp::ReadAudit(crate::admin::ReadAuditReq {
+            from_ns: None,
+            to_ns: None,
+            user: None,
+            event: None,
+            result: None,
+            limit: Some(40),
+            continuation: Some("opaque".into()),
+        }),
+        "ServerMetrics" => BatchOp::ServerMetrics(crate::admin::ServerMetricsReq {
+            name_prefix: None,
+            limit: Some(40),
         }),
         "InternerDump" => BatchOp::InternerDump(InternerDumpOp {
             interner_dump: "main".into(),
@@ -709,7 +741,10 @@ fn exhaustive(value: &BatchOp) {
         | B::ListShapeStats(_)
         | B::ResetShapeStats(_)
         | B::ListJournalHolds(_)
-        | B::CancelJournalHold(_) => {}
+        | B::CancelJournalHold(_)
+        | B::ReadLog(_)
+        | B::ReadAudit(_)
+        | B::ServerMetrics(_) => {}
     }
 }
 
@@ -717,8 +752,8 @@ fn exhaustive(value: &BatchOp) {
 fn batch_op_samples_cover_every_snapshot_variant_with_ids_and_bytes() {
     let ids = snapshot_ops();
     let cases = samples();
-    assert_eq!(ids.len(), 91);
-    assert_eq!(cases.len(), 91);
+    assert_eq!(ids.len(), 94);
+    assert_eq!(cases.len(), 94);
     assert_eq!(BLOCKED.len(), BLOCKED_COUNT);
     let mut cases = cases.iter();
     for (snapshot_variant, wire_id) in ids.iter() {
@@ -862,14 +897,8 @@ fn batch_op_hand_derived_numeric_bytes_pin_the_simple_payloads() {
         &[0x81, 0x13, 0x82, 0x00, 0xa1, b'x', 0x01, 0xa4, b'm', b'a', b'i', b'n']
     );
     // The three Cancel variants carry the bare scalar.
-    assert_eq!(
-        wire_encode(by_name("CancelRequest")).unwrap(),
-        &[0x81, 0x58, 0x07]
-    );
-    assert_eq!(
-        wire_encode(by_name("CancelTx")).unwrap(),
-        &[0x81, 0x59, 0x07]
-    );
+    assert_eq!(wire_encode(by_name("CancelRequest")).unwrap(), &[0x81, 0x58, 0x07]);
+    assert_eq!(wire_encode(by_name("CancelTx")).unwrap(), &[0x81, 0x59, 0x07]);
     assert_eq!(
         wire_encode(by_name("CancelCursorAdmin")).unwrap(),
         &[0x81, 0x5a, 0x07]

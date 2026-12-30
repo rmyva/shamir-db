@@ -109,7 +109,7 @@ fn every_tombstone_refuses_its_token() {
 #[test]
 fn slot_manifest_freezes_every_root_slot_and_tombstone() {
     let slots = manifest::check(SLOTS, corpus()).expect("the slot-manifest gate");
-    assert_eq!(slots, 135, "the frozen slab must keep every slot");
+    assert_eq!(slots, 138, "the frozen slab must keep every slot");
     let parsed = manifest::parse_slot_manifest(SLOTS).expect("parse");
     manifest::validate_roots(&parsed).expect("closed root set");
     manifest::validate_closure(&parsed).expect("contiguous slab");
@@ -595,7 +595,7 @@ fn scan_captures_explicit_ids_and_reserved_exactly() {
         .collect();
     assert_eq!(got.as_slice(), expected);
     let rsp = corpus().scan.get("DbResponse").expect("DbResponse scanned");
-    assert_eq!(rsp.variants.len(), 31);
+    assert_eq!(rsp.variants.len(), 34);
     assert!(
         rsp.variants.iter().all(|v| v.id.is_none()),
         "DbResponse variants must not carry ids"

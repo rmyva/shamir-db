@@ -92,6 +92,26 @@ const TABLE: &[(&str, RoundtripFn)] = &[
     // `{id: payload}`, unit variants as the bare id.
     ("DbRequest", roundtrip::<DbRequest>),
     ("DbResponse", roundtrip::<DbResponse>),
+    ("ReadLogReq", roundtrip::<crate::admin::ReadLogReq>),
+    ("ReadLogReply", roundtrip::<crate::admin::ReadLogReply>),
+    ("ReadAuditReq", roundtrip::<crate::admin::ReadAuditReq>),
+    ("ReadAuditReply", roundtrip::<crate::admin::ReadAuditReply>),
+    (
+        "ServerMetricsReq",
+        roundtrip::<crate::admin::ServerMetricsReq>,
+    ),
+    (
+        "ServerMetricsReply",
+        roundtrip::<crate::admin::ServerMetricsReply>,
+    ),
+    ("LogRecord", roundtrip::<crate::admin::LogRecord>),
+    ("LogLevel", roundtrip::<crate::admin::LogLevel>),
+    ("ReadLogSource", roundtrip::<crate::admin::ReadLogSource>),
+    ("AuditRecord", roundtrip::<crate::admin::AuditRecord>),
+    ("MetricLabel", roundtrip::<crate::admin::MetricLabel>),
+    ("MetricBucket", roundtrip::<crate::admin::MetricBucket>),
+    ("MetricSample", roundtrip::<crate::admin::MetricSample>),
+    ("MetricKind", roundtrip::<crate::admin::MetricKind>),
     // Item-3 scalar roots: plain std / serde_bytes types that `wire_decode`
     // already accepts at the root through `StrictIds` (scalar `deserialize_*`
     // calls and `deserialize_byte_buf` are forwarded unchanged); no new
@@ -496,6 +516,12 @@ const REJECT_TABLE: &[(&str, ObserveFn)] = &[
     // contract case through BOTH root types, so all 13 cases apply per root.
     ("DbRequest", observe_reject::<DbRequest>),
     ("DbResponse", observe_reject::<DbResponse>),
+    ("ReadLogReq", observe_reject::<crate::admin::ReadLogReq>),
+    ("ReadAuditReq", observe_reject::<crate::admin::ReadAuditReq>),
+    (
+        "ServerMetricsReq",
+        observe_reject::<crate::admin::ServerMetricsReq>,
+    ),
     ("InsertedRecord", observe_reject::<InsertedRecord>),
     // Round C4gh item 4: the plain derived enums and structs of the
     // access/purge/DDL/subscription selection — every class is the exact

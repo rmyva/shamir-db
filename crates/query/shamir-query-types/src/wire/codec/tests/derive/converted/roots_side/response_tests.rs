@@ -117,6 +117,9 @@ fn variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SuperuserSet { .. } => "SuperuserSet",
         DbResponse::ReplicatorSet { .. } => "ReplicatorSet",
         DbResponse::ActivityPage { .. } => "ActivityPage",
+        DbResponse::ReadLog { .. } => "ReadLog",
+        DbResponse::ReadAudit { .. } => "ReadAudit",
+        DbResponse::ServerMetrics { .. } => "ServerMetrics",
         DbResponse::ShapeStatsPage { .. } => "ShapeStatsPage",
         DbResponse::ShapeStatsReset => "ShapeStatsReset",
         DbResponse::Error { .. } => "Error",
@@ -386,6 +389,38 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
                 ttl_ms: 30_000,
             },
         ),
+        (
+            "ReadLog",
+            35,
+            DbResponse::ReadLog {
+                reply: crate::admin::backup::observe::ReadLogReply {
+                    entries: Vec::new(),
+                    continuation: None,
+                    dropped: false,
+                },
+            },
+        ),
+        (
+            "ReadAudit",
+            36,
+            DbResponse::ReadAudit {
+                reply: crate::admin::backup::observe::ReadAuditReply {
+                    records: Vec::new(),
+                    continuation: None,
+                    unreadable_files: Vec::new(),
+                },
+            },
+        ),
+        (
+            "ServerMetrics",
+            37,
+            DbResponse::ServerMetrics {
+                reply: crate::admin::backup::observe::ServerMetricsReply {
+                    samples: Vec::new(),
+                    truncated: false,
+                },
+            },
+        ),
     ]
 }
 
@@ -407,7 +442,7 @@ const BLOCKED: &[&str] = &[];
 // ---------------------------------------------------------------------------
 
 #[test]
-fn db_response_numeric_oracle_exhaustive_all_31_variants() {
+fn db_response_numeric_oracle_exhaustive_all_34_variants() {
     assert_eq!(
         BLOCKED.len(),
         0,
@@ -415,7 +450,7 @@ fn db_response_numeric_oracle_exhaustive_all_31_variants() {
     );
 
     let table = samples();
-    assert_eq!(table.len(), 31, "DbResponse must keep 31 variants");
+    assert_eq!(table.len(), 34, "DbResponse must keep 34 variants");
 
     let mut failures: Vec<String> = Vec::new();
 
@@ -440,8 +475,7 @@ fn db_response_numeric_oracle_exhaustive_all_31_variants() {
         };
 
         // 3. Numeric variant prefix/id: unit -> bare id; payload -> {id: ..}
-        //    as a one-entry fixmap (every id here is < 16, so the header is
-        //    0x81 and the id is a single-byte positive fixint).
+        //    as a one-entry fixmap (response ids 0..=37 fit a positive fixint).
         if is_unit {
             if numeric != [id] {
                 failures.push(format!(

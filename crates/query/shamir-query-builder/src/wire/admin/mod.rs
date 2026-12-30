@@ -14,7 +14,7 @@ mod session;
 mod shape_stats;
 
 pub use cancel::{cancel_cursor_admin, cancel_request, cancel_tx};
-pub use list_activity::list_activity;
+pub use list_activity::{list_activity, read_audit, read_log, server_metrics};
 pub use operator_state::{get_record, status};
 pub use session::{issue_rest_nonces, kick_sessions, logout, open_rest_session, KickSessions};
 pub use shape_stats::{list_shape_stats, reset_shape_stats};

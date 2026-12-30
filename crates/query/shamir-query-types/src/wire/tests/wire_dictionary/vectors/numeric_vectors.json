@@ -5564,5 +5564,175 @@
   {"name":"reject-dbresponse-batch-tombstone-member6","family":"root","type":"DbResponse","kind":"reject","error":"decode","hex":"810381008500050180029004050680"},
   {"name":"dbresponse-visibility-pending-nested-unknown-member","family":"root","type":"DbResponse","kind":"accept","variant":"visibility_observed","canonicalHex":"810182000701810183000301040200","hex":"8101820007018101840003010402000900"},
   {"name":"dbresponse-status-durability-nested-unknown-member","family":"root","type":"DbResponse","kind":"accept","variant":"status","canonicalHex":"811a81008800aa302e302e302d7465737401010202032a040005a66e6f64652d6106918500a364623001a46d61696e020003c0040707918500a364623001a46d61696e028003c0048b00c2010a02090301040a050306020702080009000a64","hex":"811a81008800aa302e302e302d7465737401010202032a040005a66e6f64652d6106918500a364623001a46d61696e020003c0040707918500a364623001a46d61696e028109c003c0048b00c2010a02090301040a050306020702080009000a64"},
-  {"name":"typed-reply-describe-table-default-nested-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","canonicalHex":"81198b00a17401a46d61696e02918400910101a6737472696e6703c30c81088200050190030204918300a16901c202a5627472656505918200a17601cd03e806810164078200ce0010000001cd01f408a5616c69636509a573746166660acd01c0","hex":"81198b00a17401a46d61696e02918400910101a6737472696e6703c30c8108830005019009c0030204918300a16901c202a5627472656505918200a17601cd03e806810164078200ce0010000001cd01f408a5616c69636509a573746166660acd01c0"}
+  {"name":"typed-reply-describe-table-default-nested-unknown-member","family":"TypedReplyDto","type":"TypedReplyDto","kind":"accept","canonicalHex":"81198b00a17401a46d61696e02918400910101a6737472696e6703c30c81088200050190030204918300a16901c202a5627472656505918200a17601cd03e806810164078200ce0010000001cd01f408a5616c69636509a573746166660acd01c0","hex":"81198b00a17401a46d61696e02918400910101a6737472696e6703c30c8108830005019009c0030204918300a16901c202a5627472656505918200a17601cd03e806810164078200ce0010000001cd01f408a5616c69636509a573746166660acd01c0"},
+  {"name":"dbresponse-read-log","family":"root","type":"DbResponse","kind":"accept","variant":"read_log","hex":"8123810082009002c2"},
+  {"name":"dbresponse-read-audit","family":"root","type":"DbResponse","kind":"accept","variant":"read_audit","hex":"81248100810090"},
+  {
+    "name": "read-log-req-minimal",
+    "family": "admin-observe",
+    "type": "ReadLogReq",
+    "kind": "accept",
+    "hex": "880001010302a17403a16d04010502060a07a178"
+  },
+  {
+    "name": "read-log-reply-full",
+    "family": "admin-observe",
+    "type": "ReadLogReply",
+    "kind": "accept",
+    "hex": "8200918500010102020203a17404a16d02c3"
+  },
+  {
+    "name": "read-audit-req-full",
+    "family": "admin-observe",
+    "type": "ReadAuditReq",
+    "kind": "accept",
+    "hex": "870001010202a16103a16504a26f6b050a06a178"
+  },
+  {
+    "name": "read-audit-reply-full",
+    "family": "admin-observe",
+    "type": "ReadAuditReply",
+    "kind": "accept",
+    "hex": "83009184000101a5616c69636502a56c6f67696e03a7616c6c6f77656401a1780291a166"
+  },
+  {
+    "name": "server-metrics-req-full",
+    "family": "admin-observe",
+    "type": "ServerMetricsReq",
+    "kind": "accept",
+    "hex": "8200a16d010a"
+  },
+  {
+    "name": "server-metrics-reply-full",
+    "family": "admin-observe",
+    "type": "ServerMetricsReply",
+    "kind": "accept",
+    "hex": "8200918400a16d01918200a16e01a17602cb3ff8000000000000030101c2"
+  },
+  {"name":"dbresponse-read-log-unknown-optional-member","family":"root","type":"DbResponse","kind":"accept","variant":"read_log","canonicalHex":"8123810082009002c2","hex":"8123810083009002c203c0"},
+  {"name":"dbresponse-read-audit-unknown-optional-member","family":"root","type":"DbResponse","kind":"accept","variant":"read_audit","canonicalHex":"81248100810090","hex":"8124810082009003c0"},
+  {"name":"dbresponse-server-metrics-unknown-optional-member","family":"root","type":"DbResponse","kind":"accept","variant":"server_metrics","canonicalHex":"8125810082009001c2","hex":"8125810083009001c202c0"},
+
+  {
+    "name": "log-record-minimal",
+    "family": "admin-observe",
+    "type": "LogRecord",
+    "kind": "accept",
+    "hex": "8500010102020203a17404a16d"
+  },
+  {
+    "name": "log-level-info",
+    "family": "admin-observe",
+    "type": "LogLevel",
+    "kind": "accept",
+    "hex": "02"
+  },
+  {
+    "name": "read-log-source-file",
+    "family": "admin-observe",
+    "type": "ReadLogSource",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "audit-record-minimal",
+    "family": "admin-observe",
+    "type": "AuditRecord",
+    "kind": "accept",
+    "hex": "84000101a5616c69636502a56c6f67696e03a7616c6c6f776564"
+  },
+  {
+    "name": "metric-label-minimal",
+    "family": "admin-observe",
+    "type": "MetricLabel",
+    "kind": "accept",
+    "hex": "8200a16e01a176"
+  },
+  {
+    "name": "metric-bucket-minimal",
+    "family": "admin-observe",
+    "type": "MetricBucket",
+    "kind": "accept",
+    "hex": "810102"
+  },
+  {
+    "name": "metric-sample-minimal",
+    "family": "admin-observe",
+    "type": "MetricSample",
+    "kind": "accept",
+    "hex": "8400a16d01918200a16e01a17602cb3ff80000000000000301"
+  },
+  {
+    "name": "metric-kind-gauge",
+    "family": "admin-observe",
+    "type": "MetricKind",
+    "kind": "accept",
+    "hex": "01"
+  },
+  {
+    "name": "read-log-req-limit",
+    "family": "admin-observe",
+    "type": "ReadLogReq",
+    "kind": "accept",
+    "hex": "81060a"
+  },
+  {
+    "name": "read-log-req-invalid-unknown-field",
+    "family": "admin-observe",
+    "type": "ReadLogReq",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "810806"
+  },
+  {
+    "name": "read-log-reply-empty",
+    "family": "admin-observe",
+    "type": "ReadLogReply",
+    "kind": "accept",
+    "hex": "82009002c2"
+  },
+  {
+    "name": "read-audit-req-limit",
+    "family": "admin-observe",
+    "type": "ReadAuditReq",
+    "kind": "accept",
+    "hex": "81050a"
+  },
+  {
+    "name": "read-audit-reply-empty",
+    "family": "admin-observe",
+    "type": "ReadAuditReply",
+    "kind": "accept",
+    "hex": "810090"
+  },
+  {
+    "name": "server-metrics-req-limit",
+    "family": "admin-observe",
+    "type": "ServerMetricsReq",
+    "kind": "accept",
+    "hex": "81010a"
+  },
+  {
+    "name": "server-metrics-reply-empty",
+    "family": "admin-observe",
+    "type": "ServerMetricsReply",
+    "kind": "accept",
+    "hex": "82009001c2"
+  },
+  {
+    "name": "dbresponse-server-metrics",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "accept",
+    "variant": "server_metrics",
+    "hex": "8125810082009001c2"
+  },
+  {
+    "name": "dbresponse-read-log-unknown-reply-member",
+    "family": "root",
+    "type": "DbResponse",
+    "kind": "reject",
+    "error": "decode",
+    "hex": "8123810083009002c203c0"
+  }
 ]

@@ -319,6 +319,7 @@ impl BatchOp {
             BatchOp::ListPublications(_) => false,
             BatchOp::ListSubscriptions(_) => false,
             BatchOp::ReplicationStatus(_) => false,
+            BatchOp::ReadLog(_) | BatchOp::ReadAudit(_) | BatchOp::ServerMetrics(_) => false,
             // Online-backup admin ops: status is pure introspection; start
             // and cancel change persistent node-side backup state (R2a 3a).
             BatchOp::BackupStatus(_) | BatchOp::ListActivity(_) => false,
@@ -340,8 +341,7 @@ impl BatchOp {
             // Journal holds are node-local operator state: a follower serving
             // its own followers cancels their holds itself.
             BatchOp::ListJournalHolds(_) | BatchOp::CancelJournalHold(_) => false,
-            BatchOp::StartBackup(_) => true,
-            BatchOp::CancelBackup(_) => true,
+            BatchOp::StartBackup(_) | BatchOp::CancelBackup(_) => true,
             // Application-schema migrations: the read-only status and plan
             // arms do not mutate state; the apply arm does (design §5.2).
             BatchOp::ApplicationSchema(

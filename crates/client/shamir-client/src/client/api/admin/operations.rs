@@ -4,7 +4,11 @@ use zeroize::Zeroizing;
 
 use shamir_connect::common::credential::{build_auth_key_enrollment_transcript, UserPublicKey};
 use shamir_connect::common::username::NormalizedUsername;
+use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
+use shamir_query_types::admin::observe::{
+    ReadAuditReply, ReadAuditReq, ReadLogReply, ReadLogReq, ServerMetricsReply, ServerMetricsReq,
+};
 use shamir_query_types::admin::JournalHoldInfo;
 use shamir_query_types::batch::BatchResponse;
 use shamir_query_types::read::receipts::{
@@ -433,5 +437,83 @@ impl Client {
                 "expected AuthKeyRevoked, got {other:?}"
             ))),
         }
+    }
+}
+
+impl Client {
+    /// Read a bounded page of server log entries. The server defaults the page
+    /// size to 100 and caps it at 1,000. The typed result preserves the opaque
+    /// continuation and ring-drop indicator. Retry only when
+    /// [`ClientError::is_retryable`] says the outcome is safe; this method
+    /// never retries internally.
+    pub async fn read_log(
+        &self,
+        db: &str,
+        request: ReadLogReq,
+    ) -> Result<ReadLogReply, ClientError> {
+        match self
+            .observe_request(db, "read_log", shamir_query_builder::read_log(request))
+            .await?
+        {
+            DbResponse::ReadLog { reply } => Ok(reply),
+            _ => Err(ClientError::Protocol("expected ReadLog reply".into())),
+        }
+    }
+
+    /// Read one bounded newest-first page from the audit journal. The reply
+    /// omits HMAC material and carries the opaque continuation unchanged. The
+    /// server audits this observation. No retry is performed by this method.
+    pub async fn read_audit(
+        &self,
+        db: &str,
+        request: ReadAuditReq,
+    ) -> Result<ReadAuditReply, ClientError> {
+        match self
+            .observe_request(db, "read_audit", shamir_query_builder::read_audit(request))
+            .await?
+        {
+            DbResponse::ReadAudit { reply } => Ok(reply),
+            _ => Err(ClientError::Protocol("expected ReadAudit reply".into())),
+        }
+    }
+
+    /// Read a bounded page of samples from the shared metrics registry. The
+    /// server defaults the page size to 100 and caps it at 1,000. No retry is
+    /// performed by this method.
+    pub async fn server_metrics(
+        &self,
+        db: &str,
+        request: ServerMetricsReq,
+    ) -> Result<ServerMetricsReply, ClientError> {
+        match self
+            .observe_request(
+                db,
+                "server_metrics",
+                shamir_query_builder::server_metrics(request),
+            )
+            .await?
+        {
+            DbResponse::ServerMetrics { reply } => Ok(reply),
+            _ => Err(ClientError::Protocol("expected ServerMetrics reply".into())),
+        }
+    }
+
+    async fn observe_request(
+        &self,
+        db: &str,
+        alias: &str,
+        op: shamir_query_types::batch::BatchOp,
+    ) -> Result<DbResponse, ClientError> {
+        let mut batch = Batch::new();
+        batch.op(alias, op);
+        let batch = batch
+            .try_build()
+            .map_err(crate::error::client_batch_error)?;
+        self.roundtrip(&DbRequest::Execute {
+            query_version: u32::from(self.server_query_version()),
+            db: db.to_owned(),
+            batch,
+        })
+        .await
     }
 }

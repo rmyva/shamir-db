@@ -74,3 +74,9 @@ pub(crate) const SESSIONS_ENDED: u64 = 32;
 pub(crate) const REST_SESSION_OPENED: u64 = 33;
 /// REST nonces issued.
 pub(crate) const REST_NONCES_ISSUED: u64 = 34;
+/// Read-log reply.
+pub(crate) const READ_LOG: u64 = 35;
+/// Read-audit reply.
+pub(crate) const READ_AUDIT: u64 = 36;
+/// Server-metrics reply.
+pub(crate) const SERVER_METRICS: u64 = 37;

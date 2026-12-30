@@ -7,11 +7,17 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{
-    cancel_cursor_admin, cancel_request, cancel_tx, list_activity,
+    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, read_audit, read_log,
+    server_metrics,
 };
 use shamir_query_types::admin::activity::{
     ActivityKind, ActivityPage, ActivityRequestState, ActivityRow, ActivityScope, ListActivityReq,
     RequestExecId,
+};
+use shamir_query_types::admin::observe::{
+    AuditRecord, LogLevel, LogRecord, MetricBucket, MetricKind, MetricLabel, MetricSample,
+    ReadAuditReply, ReadAuditReq, ReadLogReply, ReadLogReq, ReadLogSource, ServerMetricsReply,
+    ServerMetricsReq,
 };
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};

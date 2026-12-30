@@ -574,7 +574,10 @@ fn guest_surface(op: &BatchOp) -> GuestSurface {
         | BatchOp::ListShapeStats(_)
         | BatchOp::ResetShapeStats(_)
         | BatchOp::ListJournalHolds(_)
-        | BatchOp::CancelJournalHold(_) => GuestSurface::Refused,
+        | BatchOp::CancelJournalHold(_)
+        | BatchOp::ReadLog(_)
+        | BatchOp::ReadAudit(_)
+        | BatchOp::ServerMetrics(_) => GuestSurface::Refused,
         // `BatchOp` is `#[non_exhaustive]`: unknown variants are refused
         // instead of silently treated as allowed guest surface.
         _ => GuestSurface::Refused,
@@ -761,6 +764,9 @@ async fn guest_gateway_refuses_wire_only_ops() {
         "CancelCursorAdmin",
         "ListJournalHolds",
         "CancelJournalHold",
+        "ReadLog",
+        "ReadAudit",
+        "ServerMetrics",
     ])
     .await;
 }

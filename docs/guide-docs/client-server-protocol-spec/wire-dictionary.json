@@ -10,15 +10,41 @@
   "ReplicatedEvent"
  ],
  "removed": {
-  "StartMigrationOp": [0, 1, 2, 3, 4, 5],
-  "CommitMigrationOp": [0, 1],
-  "RollbackMigrationOp": [0, 1],
-  "MigrationStatusOp": [0],
-  "BatchOp::StartMigration": [0],
-  "BatchOp::CommitMigration": [0],
-  "BatchOp::RollbackMigration": [0],
-  "BatchOp::MigrationStatus": [0],
-  "FilterValue::QueryRef": [0, 1]
+  "StartMigrationOp": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5
+  ],
+  "CommitMigrationOp": [
+   0,
+   1
+  ],
+  "RollbackMigrationOp": [
+   0,
+   1
+  ],
+  "MigrationStatusOp": [
+   0
+  ],
+  "BatchOp::StartMigration": [
+   0
+  ],
+  "BatchOp::CommitMigration": [
+   0
+  ],
+  "BatchOp::RollbackMigration": [
+   0
+  ],
+  "BatchOp::MigrationStatus": [
+   0
+  ],
+  "FilterValue::QueryRef": [
+   0,
+   1
+  ]
  },
  "types": {
   "DbRequest": {
@@ -1449,6 +1475,51 @@
        "name": "ttl_ms",
        "wire": "ttl_ms",
        "type": "u32",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "name": "ReadLog",
+     "id": 35,
+     "wire": "read_log",
+     "shape": "struct",
+     "serde": [],
+     "fields": [
+      {
+       "name": "reply",
+       "wire": "reply",
+       "type": "ReadLogReply",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "name": "ReadAudit",
+     "id": 36,
+     "wire": "read_audit",
+     "shape": "struct",
+     "serde": [],
+     "fields": [
+      {
+       "name": "reply",
+       "wire": "reply",
+       "type": "ReadAuditReply",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "name": "ServerMetrics",
+     "id": 37,
+     "wire": "server_metrics",
+     "shape": "struct",
+     "serde": [],
+     "fields": [
+      {
+       "name": "reply",
+       "wire": "reply",
+       "type": "ServerMetricsReply",
        "serde": []
       }
      ]
@@ -5076,6 +5147,48 @@
        "serde": []
       }
      ]
+    },
+    {
+     "id": 95,
+     "name": "ReadLog",
+     "wire": "read_log",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "type": "ReadLogReq",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "id": 96,
+     "name": "ReadAudit",
+     "wire": "read_audit",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "type": "ReadAuditReq",
+       "serde": []
+      }
+     ]
+    },
+    {
+     "id": 97,
+     "name": "ServerMetrics",
+     "wire": "server_metrics",
+     "shape": "newtype",
+     "serde": [],
+     "fields": [
+      {
+       "name": "0",
+       "type": "ServerMetricsReq",
+       "serde": []
+      }
+     ]
     }
    ],
    "ops": [
@@ -5715,6 +5828,27 @@
       "94"
      ],
      "payload": "CancelJournalHoldOp"
+    },
+    {
+     "variant": "ReadLog",
+     "keys": [
+      "95"
+     ],
+     "payload": "ReadLogReq"
+    },
+    {
+     "variant": "ReadAudit",
+     "keys": [
+      "96"
+     ],
+     "payload": "ReadAuditReq"
+    },
+    {
+     "variant": "ServerMetrics",
+     "keys": [
+      "97"
+     ],
+     "payload": "ServerMetricsReq"
     }
    ]
   },
@@ -20411,6 +20545,730 @@
     {
      "name": "RevokeAll",
      "wire": "revoke_all",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "ReadLogReq": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/log.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal; optional fields retain slots",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "source",
+     "wire": "source",
+     "type": "Option<ReadLogSource>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "min_level",
+     "wire": "min_level",
+     "type": "Option<LogLevel>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "target_prefix",
+     "wire": "target_prefix",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "substring",
+     "wire": "substring",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "from_ns",
+     "wire": "from_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "to_ns",
+     "wire": "to_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "limit",
+     "wire": "limit",
+     "type": "Option<u32>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    }
+   ]
+  },
+  "ReadLogReply": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/log.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "entries",
+     "wire": "entries",
+     "type": "Vec<LogRecord>",
+     "serde": []
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "dropped",
+     "wire": "dropped",
+     "type": "bool",
+     "serde": []
+    }
+   ]
+  },
+  "LogRecord": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/log.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "seq",
+     "wire": "seq",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "timestamp_ns",
+     "wire": "timestamp_ns",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "level",
+     "wire": "level",
+     "type": "LogLevel",
+     "serde": []
+    },
+    {
+     "name": "target",
+     "wire": "target",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "message",
+     "wire": "message",
+     "type": "String",
+     "serde": []
+    }
+   ]
+  },
+  "ReadAuditReq": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/audit.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal; optional fields retain slots",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "from_ns",
+     "wire": "from_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "to_ns",
+     "wire": "to_ns",
+     "type": "Option<u64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "user",
+     "wire": "user",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "event",
+     "wire": "event",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "result",
+     "wire": "result",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "limit",
+     "wire": "limit",
+     "type": "Option<u32>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    }
+   ]
+  },
+  "AuditRecord": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/audit.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal; HMAC-free",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "timestamp_ns",
+     "wire": "timestamp_ns",
+     "type": "u64",
+     "serde": []
+    },
+    {
+     "name": "user",
+     "wire": "user",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "event",
+     "wire": "event",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "result",
+     "wire": "result",
+     "type": "String",
+     "serde": []
+    }
+   ]
+  },
+  "ReadAuditReply": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/audit.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "records",
+     "wire": "records",
+     "type": "Vec<AuditRecord>",
+     "serde": []
+    },
+    {
+     "name": "continuation",
+     "wire": "continuation",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "unreadable_files",
+     "wire": "unreadable_files",
+     "type": "Vec<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Vec::is_empty"
+      }
+     ]
+    }
+   ]
+  },
+  "ServerMetricsReq": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal; optional fields retain slots",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "name_prefix",
+     "wire": "name_prefix",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "limit",
+     "wire": "limit",
+     "type": "Option<u32>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    }
+   ]
+  },
+  "ServerMetricsReply": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "samples",
+     "wire": "samples",
+     "type": "Vec<MetricSample>",
+     "serde": []
+    },
+    {
+     "name": "truncated",
+     "wire": "truncated",
+     "type": "bool",
+     "serde": []
+    }
+   ]
+  },
+  "MetricSample": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "name",
+     "wire": "name",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "labels",
+     "wire": "labels",
+     "type": "Vec<MetricLabel>",
+     "serde": []
+    },
+    {
+     "name": "value",
+     "wire": "value",
+     "type": "f64",
+     "serde": []
+    },
+    {
+     "name": "kind",
+     "wire": "kind",
+     "type": "MetricKind",
+     "serde": []
+    },
+    {
+     "name": "histogram_buckets",
+     "wire": "histogram_buckets",
+     "type": "Vec<MetricBucket>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Vec::is_empty"
+      }
+     ]
+    }
+   ]
+  },
+  "MetricBucket": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "upper_bound",
+     "wire": "upper_bound",
+     "type": "Option<f64>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "cumulative_count",
+     "wire": "cumulative_count",
+     "type": "u64",
+     "serde": []
+    }
+   ]
+  },
+  "MetricLabel": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/metrics.rs",
+   "kind": "struct",
+   "impl": "hand_written",
+   "verdict": "indexed",
+   "reason": "indexed fields by declaration ordinal",
+   "serde": [
+    {
+     "name": "deny_unknown_fields"
+    }
+   ],
+   "fields": [
+    {
+     "name": "name",
+     "wire": "name",
+     "type": "String",
+     "serde": []
+    },
+    {
+     "name": "value",
+     "wire": "value",
+     "type": "String",
+     "serde": []
+    }
+   ]
+  },
+  "LogLevel": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/log.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "WireCodec unit enum with numeric declaration-order ids",
+   "serde": [],
+   "variants": [
+    {
+     "name": "Trace",
+     "id": 0,
+     "wire": "trace",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Debug",
+     "id": 1,
+     "wire": "debug",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Info",
+     "id": 2,
+     "wire": "info",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Warn",
+     "id": 3,
+     "wire": "warn",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Error",
+     "id": 4,
+     "wire": "error",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "ReadLogSource": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/log.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "WireCodec unit enum with numeric declaration-order ids",
+   "serde": [],
+   "variants": [
+    {
+     "name": "Ring",
+     "id": 0,
+     "wire": "ring",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "File",
+     "id": 1,
+     "wire": "file",
+     "shape": "unit",
+     "serde": []
+    }
+   ]
+  },
+  "MetricKind": {
+   "crate": "shamir-query-types",
+   "path": "src/admin/observe/metrics.rs",
+   "kind": "enum",
+   "impl": "derived",
+   "verdict": "indexed",
+   "reason": "WireCodec unit enum with numeric declaration-order ids",
+   "serde": [],
+   "variants": [
+    {
+     "name": "Counter",
+     "id": 0,
+     "wire": "counter",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Gauge",
+     "id": 1,
+     "wire": "gauge",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Histogram",
+     "id": 2,
+     "wire": "histogram",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Summary",
+     "id": 3,
+     "wire": "summary",
+     "shape": "unit",
+     "serde": []
+    },
+    {
+     "name": "Untyped",
+     "id": 4,
+     "wire": "untyped",
      "shape": "unit",
      "serde": []
     }

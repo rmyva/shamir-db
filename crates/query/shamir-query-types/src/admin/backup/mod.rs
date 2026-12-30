@@ -2,6 +2,7 @@
 //! actions section: every service family needs a typed numeric view by op;
 //! no `Direct` maps on the wire).
 
+pub mod observe;
 pub mod receipts;
 
 pub use receipts::{BackupCancelReceipt, BackupStartReceipt, BackupStatusReceipt};

@@ -538,6 +538,11 @@ impl TryFrom<crate::batch::BatchOp> for SchemaMigrationOp {
                     "journal hold listing",
                 ))
             }
+            BatchOp::ReadLog(_) | BatchOp::ReadAudit(_) | BatchOp::ServerMetrics(_) => {
+                return Err(SchemaMigrationError::UnsupportedOperation(
+                    "operator observation",
+                ))
+            }
             BatchOp::CancelJournalHold(_) => {
                 return Err(SchemaMigrationError::UnsupportedOperation(
                     "journal hold cancellation",

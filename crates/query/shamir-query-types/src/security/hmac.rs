@@ -317,6 +317,9 @@ pub fn hmac_policy(op: &BatchOp) -> HmacPolicy {
         // only and no stored data is touched.
         | ListJournalHolds(_)
         | CancelJournalHold(_)
+        | ReadLog(_)
+        | ReadAudit(_)
+        | ServerMetrics(_)
         | CancelRequest(_)
         // R4b-3: both operator cancellation ops act on transient server state,
         // not destructive; they are permission-checked at the handler.

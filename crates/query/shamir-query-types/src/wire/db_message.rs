@@ -48,8 +48,9 @@ use shamir_types::types::record_id::RecordId;
 /// `18` TxRolledBack, `19` Repl, `20` ChangePasswordChallenge, `21`
 /// ChangePasswordOk, `22` CursorPage, `23` CursorClosed, `24` DdlOpStatus, `25`
 /// CancelOutcome, `26` Status, `27` Record, `28`–`31` auth keys, `32`
-/// SessionsEnded, `33` RestSessionOpened, `34` RestNoncesIssued; `Error` is
-/// flat `{14: <WireFault>}`.
+/// SessionsEnded, `33` RestSessionOpened, `34` RestNoncesIssued, `35` ReadLog,
+/// `36` ReadAudit and `37` ServerMetrics; `Error` is flat
+/// `{14: <WireFault>}`.
 pub const CURRENT_QUERY_LANG_VERSION: u32 = 5;
 
 fn deserialize_tx_isolation<'de, D>(deserializer: D) -> Result<Option<IsolationLevel>, D::Error>
@@ -729,6 +730,25 @@ pub enum DbResponse {
     /// (R4b step 4). Carries no rows and no counters; never literals, field
     /// names, table names or credentials.
     ShapeStatsReset,
+
+    /// Successful [`crate::batch::BatchOp::ReadLog`] — bounded log entries.
+    /// The continuation token is opaque to the client; `dropped` marks a ring gap.
+    ReadLog {
+        /// Log page and ring continuation/drop indicator.
+        reply: crate::admin::backup::observe::ReadLogReply,
+    },
+    /// Successful [`crate::batch::BatchOp::ReadAudit`] — HMAC-free audit
+    /// records, newest first, with opaque pagination state.
+    ReadAudit {
+        /// Audit records plus optional unreadable-file diagnostics.
+        reply: crate::admin::backup::observe::ReadAuditReply,
+    },
+    /// Successful [`crate::batch::BatchOp::ServerMetrics`] — a bounded view
+    /// of the shared metrics registry.
+    ServerMetrics {
+        /// Samples from the shared server registry and truncation indicator.
+        reply: crate::admin::backup::observe::ServerMetricsReply,
+    },
 
     /// DB-layer failure (permission, planner, query, lock-timeout, …).
     /// Not a protocol error; the wire frame is a normal `ResponseEnvelope`.
