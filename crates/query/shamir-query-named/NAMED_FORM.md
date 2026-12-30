@@ -158,7 +158,8 @@ is less, while `ne` and `not_in` find it. Smaller numbers are compared with a pl
 1. A path is an array of names, `["address", "city"]`. Where a field is addressed, one name may stand
    alone: `"age"` is `["age"]`. A name is never read as a number, `"42"` is the field `42`. Fields of an
    index, paths of schema rules and grouping keys are always arrays.
-2. The record id is `{"identity": true}`.
+2. The record id is `{"identity": true}`. The server takes it in `select`, `order_by` and `returning`, not in a
+   condition.
 3. In `order_by` and `having` a single name is first looked up among the output columns: the `alias` of a
    select item, or the label it has without one (the last part of a field, `count`, `sum_total`, the name of
    a function, `expr`). A column that shows a field under its own name is that field. Two columns of one
@@ -336,12 +337,13 @@ takes `_id` for a name like any other: a row that is sent back with it is stored
 then on that field hides the record id in every reply. A program that writes rows back does it like this:
 
 1. It takes `_id` out of the row and keeps it apart.
-2. It addresses the record by it, and gives the row without `_id`:
+2. It gives the row without `_id` and addresses the record by a field of its own that is unique. The record id is
+   refused in a condition; `get_record` reads a record by it:
 
    ```json
    {
      "update": "users",
-     "where": {"op": "eq", "field": {"identity": true}, "value": "8C2kCzsB2fJy9MiZos1mS"},
+     "where": {"op": "eq", "field": "email", "value": "ada@example.com"},
      "set": {"name": "Ada", "age": 38}
    }
    ```
