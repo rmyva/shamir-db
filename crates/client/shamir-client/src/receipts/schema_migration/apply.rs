@@ -15,14 +15,11 @@
 //!   the true preceding applied entry (or empty predecessor for ordinal 1).
 //!   Contradictory head/prefix/generation reports fail closed.
 //! * **Resume** (the unresolved in-flight head matches the next local
-//!   ordinal's id and ordinal EXACTLY): the identical stored body is
-//!   submitted with the fence generation the status REPORTED for the
-//!   in-flight event — the server checks its persisted checksum of the
-//!   in-flight body before any effect, and uses its own latest durable
-//!   generation internally. This client does NOT refuse before evaluating
-//!   that matching resume path; a matching in-flight is resolvable, not
-//!   automatically in doubt. The full applied prefix is verified the same
-//!   way as the fresh path.
+//!   ordinal's id and ordinal EXACTLY): code 60 refuses while a live owner
+//!   holds the fence; code 61 permits restart reconciliation by submitting
+//!   the identical stored body with the reported fence generation. The
+//!   server checks its persisted checksum before any effect. The full
+//!   applied prefix is verified the same way as the fresh path.
 //! * **Old server** (R1c step 3a missing on a nonempty journal or an
 //!   unresolvable unresolved event): typed
 //!   [`MigrationError::UnsupportedServer`] from the status preflight — no
@@ -87,10 +84,8 @@ impl Client {
         //    surface as NothingToApply).
         prefix_check(set, raw)?;
         // 2. Server-reported journal errors BEFORE NothingToApply, even for
-        //    an empty set. An `in_doubt` code is part of the REAL server's
-        //    matching unresolved status, so it is only resolved against the
-        //    in-flight entry below (preserving its reason and operation
-        //    index); every other code maps typed immediately.
+        //    an empty set. Only code 61 is deferred to the in-flight owner
+        //    below; code 60 and every other code retain immediate typed refusal.
         if let Some(code) = raw.error {
             if code != SchemaMigrationErrorCode::SchemaMigrationInDoubt {
                 return Err(MigrationError::from_result_code(
@@ -115,6 +110,7 @@ impl Client {
                     return Err(match (&raw.in_flight, raw.error) {
                         (Some(flight), _) => in_flight_error(
                             flight.status.as_str(),
+                            raw.error,
                             flight.operation_index,
                             decoded.in_doubt_reason.as_deref(),
                         ),
@@ -172,11 +168,11 @@ impl Client {
                 flight.fence_generation
             }
             Some(flight) => {
-                // Unmatched or non-resumable unresolved entry: preserve the
-                // entry's own status, reason and operation index instead of
-                // the generic `in_doubt` code.
+                // Unmatched or non-resumable unresolved entry: the server
+                // state code wins; event kind is only the legacy fallback.
                 return Err(in_flight_error(
                     flight.status.as_str(),
+                    raw.error,
                     flight.operation_index,
                     decoded.in_doubt_reason.as_deref(),
                 ));
@@ -410,16 +406,22 @@ fn prefix_check(
     }
 }
 
-/// The typed refusal for an UNMATCHED unresolved journal head, preserving
-/// the in-doubt reason and pending operation index when the server
-/// reported them.
+/// The typed refusal for an unresolved journal head. Server state codes
+/// 60/61 are authoritative; only a legacy status without either code falls
+/// back to the journal event kind.
 pub(super) fn in_flight_error(
     status: &str,
+    server_code: Option<SchemaMigrationErrorCode>,
     operation_index: Option<u32>,
     reason: Option<&str>,
 ) -> MigrationError {
-    match status {
-        "in_doubt" | "failed" => MigrationError::InDoubt {
+    let in_doubt = match server_code {
+        Some(SchemaMigrationErrorCode::SchemaMigrationInProgress) => false,
+        Some(SchemaMigrationErrorCode::SchemaMigrationInDoubt) => true,
+        _ => matches!(status, "in_doubt" | "failed"),
+    };
+    if in_doubt {
+        MigrationError::InDoubt {
             message: match (reason, operation_index) {
                 (Some(reason), Some(index)) => {
                     format!("migration is in doubt at operation {index}: {reason}")
@@ -428,9 +430,10 @@ pub(super) fn in_flight_error(
                 (None, Some(index)) => format!("migration is in doubt at operation {index}"),
                 (None, None) => String::from("migration is in doubt"),
             },
-        },
-        _ => MigrationError::InProgress {
+        }
+    } else {
+        MigrationError::InProgress {
             message: format!("migration is unresolved ({status}); it holds the fence"),
-        },
+        }
     }
 }

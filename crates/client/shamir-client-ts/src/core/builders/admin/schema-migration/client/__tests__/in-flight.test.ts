@@ -3,16 +3,9 @@
  * (release-1 R1c 3b follow-up finding 4): every unresolved branch —
  * `plan` preflight, unmatched `applyNext` flight, the matching head in
  * `resolveUnknownApply`, and a DIFFERENT migration's flight beside a
- * reported `schema_migration_in_doubt` code — classifies through the
- * in-flight entry's OWN status (mirror of `in_flight_error` in the Rust
- * `apply.rs`):
- *   - `in_doubt` / `failed` → `schema_migration_in_doubt` with the
- *     server's operation index and reason when reported;
- *   - anything else (running, recovery) → `schema_migration_in_progress`.
- * The real server reports the `schema_migration_in_doubt` CODE for a
- * merely RUNNING migration too, so no branch may trust the blanket code.
- *
- * Over the test-socket fixture — no real server, no hand-built wire.
+ * reported state code. Matching-flight classification uses server state
+ * codes 60/61 before event-kind fallback; exact applied-prefix proof for
+ * an earlier attempt wins over either code from a later flight.
  * Every thrown/returned promise is observed before any reply is
  * delivered; request counts assert nothing beyond the single status
  * query is ever sent (no apply, no plan, no retry).
@@ -82,10 +75,8 @@ const APPLY_ALIAS = 'apply_application_schema_migration';
  * Adapter typed-reply envelope of a raw status record (reply kind 7 —
  * `SchemaMigrationStatusResult`, see c4k/query-record.ts): the numeric
  * producer writes `{typedReply: 7, ...wire members}`. The `error` member
- * NOW has a numeric reader (`optErrorSkip` — the bare §5.3
- * `SchemaMigrationErrorCode` declaration index decoded to the wire name),
- * so these fixtures may carry a real `error`; classification still rides
- * the in-flight entry's OWN status — exactly what these tests assert.
+ * is decoded from the wire, allowing the suite to assert state-code
+ * precedence as well as event-kind fallback.
  */
 function statusRecord(
   identity: string,
@@ -238,13 +229,13 @@ function expectOnlyStatus(f: Awaited<ReturnType<typeof fixture>>): void {
 // ── the suite ───────────────────────────────────────────────────────
 
 describe('unresolved journal classification (in_flight_error split)', () => {
-  it('planPreflightClassifiesByTheFlightStatusNotTheBlanketCode', async () => {
+  it('planPreflightUsesEventKindAsLegacyFallback', async () => {
     const f = await openFixture();
     const set = makeSet();
     const migrations = runner(f.client, set);
 
-    // A RUNNING other migration: the real server reports the in_doubt
-    // CODE for it too — the typed refusal must still be in_progress.
+    // A RUNNING other migration without a state code: event-kind fallback
+    // classifies it as in_progress.
     const livePromise = migrations.plan('db').then(
       () => {
         throw new Error('plan unexpectedly resolved');
@@ -266,8 +257,8 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expect(liveError.message).toContain('holds the fence');
     expectOnlyStatus(f);
 
-    // A FAILED migration: the uncertain window — in_doubt with the
-    // server's operation index and recorded reason preserved.
+    // A FAILED migration without a state code falls back to its event kind:
+    // in_doubt with the server's operation index and recorded reason.
     const f2 = await openFixture();
     const migrations2 = runner(f2.client, makeSet());
     const doubtPromise = migrations2.plan('db').then(
@@ -297,12 +288,121 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expectOnlyStatus(f2);
   });
 
-  it('applyNextUnmatchedFlightClassifiesByItsOwnStatus', async () => {
+  it('serverStateCodesOverrideContradictoryEventKinds', async () => {
+    const set = makeSet();
+    const attempt = attemptFor(set);
+
+    // Code 60 is authoritative over a failed event: it denotes a live
+    // admission fence, not the persisted event's uncertainty classification.
+    const livePlanFixture = await openFixture();
+    const livePlan = runner(livePlanFixture.client, set).plan('db').then(
+      () => {
+        throw new Error('plan unexpectedly resolved');
+      },
+      (error: unknown) => error,
+    );
+    await answer(
+      livePlanFixture,
+      statusRecord(IDENTITY, {
+        last_applied_ordinal: 0,
+        fence_generation: 7n,
+        error: 'schema_migration_in_progress',
+        in_flight: flight('failed', {
+          operation_index: 2n,
+          in_doubt_reason: { code: 14 },
+        }),
+      }),
+    );
+    const liveError = (await livePlan) as MigrationError;
+    expect(liveError.code).toBe('schema_migration_in_progress');
+    expect(liveError.serverCode).toBe('schema_migration_in_progress');
+    expectOnlyStatus(livePlanFixture);
+
+    // A restarted server can retain a started event while reporting code 61;
+    // plan must use the state code, not the stale event kind.
+    const restartedPlanFixture = await openFixture();
+    const restartedPlan = runner(restartedPlanFixture.client, set).plan('db').then(
+      () => {
+        throw new Error('plan unexpectedly resolved');
+      },
+      (error: unknown) => error,
+    );
+    await answer(
+      restartedPlanFixture,
+      statusRecord(IDENTITY, {
+        last_applied_ordinal: 0,
+        fence_generation: 7n,
+        error: 'schema_migration_in_doubt',
+        in_flight: flight('started'),
+      }),
+    );
+    const restartedPlanError = (await restartedPlan) as MigrationError;
+    expect(restartedPlanError.code).toBe('schema_migration_in_doubt');
+    expect(restartedPlanError.serverCode).toBe('schema_migration_in_doubt');
+    expectOnlyStatus(restartedPlanFixture);
+
+    // Code 61 wins over a started event for the matching attempt in
+    // resolveUnknownApply, as when a stopped server is reopened.
+    const restartedFixture = await openFixture();
+    const restarted = runner(restartedFixture.client, set);
+    const restartedResolve = restarted.resolveUnknownApply(attempt).then(
+      () => {
+        throw new Error('resolve unexpectedly resolved');
+      },
+      (error: unknown) => error,
+    );
+    await answer(
+      restartedFixture,
+      statusRecord(IDENTITY, {
+        last_applied_ordinal: 0,
+        fence_generation: 7n,
+        error: 'schema_migration_in_doubt',
+        in_flight: flight('started', {
+          migration_id: M1,
+          operation_index: 1n,
+        }),
+      }),
+    );
+    const doubtError = (await restartedResolve) as MigrationError;
+    expect(doubtError.code).toBe('schema_migration_in_doubt');
+    expect(doubtError.serverCode).toBe('schema_migration_in_doubt');
+    expect(doubtError.operationIndex).toBe(1n);
+    expect(doubtError.attempt).toEqual(attempt);
+    expectOnlyStatus(restartedFixture);
+
+    // The same authoritative classification is used when the owner's
+    // event kind looks settled. No apply send follows the one status read.
+    const liveResolveFixture = await openFixture();
+    const liveResolve = runner(liveResolveFixture.client, set)
+      .resolveUnknownApply(attempt)
+      .then(
+        () => {
+          throw new Error('resolve unexpectedly resolved');
+        },
+        (error: unknown) => error,
+      );
+    await answer(
+      liveResolveFixture,
+      statusRecord(IDENTITY, {
+        last_applied_ordinal: 0,
+        fence_generation: 7n,
+        error: 'schema_migration_in_progress',
+        in_flight: flight('failed', { migration_id: M1 }),
+      }),
+    );
+    const liveResolveError = (await liveResolve) as MigrationError;
+    expect(liveResolveError.code).toBe('schema_migration_in_progress');
+    expect(liveResolveError.serverCode).toBe('schema_migration_in_progress');
+    expect(liveResolveError.attempt).toEqual(attempt);
+    expectOnlyStatus(liveResolveFixture);
+  });
+
+  it('applyNextUnmatchedFlightUsesEventKindAsLegacyFallback', async () => {
     const f = await openFixture();
     const set = makeSet();
     const migrations = runner(f.client, set);
 
-    // Unmatched RUNNING flight beside the in_doubt code: refusal is
+    // Unmatched RUNNING flight without a state code: refusal is
     // in_progress and NOTHING beyond the status is sent (no apply).
     const livePromise = migrations.applyNext('db').then(
       () => {
@@ -323,7 +423,8 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expect(liveError.retryable).toBe(false);
     expectOnlyStatus(f);
 
-    // Unmatched FAILED flight: in_doubt with the server's evidence.
+    // Unmatched FAILED flight without a state code: in_doubt with the
+    // server's evidence.
     const f2 = await openFixture();
     const migrations2 = runner(f2.client, makeSet());
     const doubtPromise = migrations2.applyNext('db').then(
@@ -408,16 +509,15 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expectOnlyStatus(f2);
   });
 
-  it('resolveOtherFlightIsClassifiedNotBlanketAndNeverShadowsAProvenApplied', async () => {
+  it('resolveOtherFlightUsesStateCodeUnlessAttemptHasProof', async () => {
     const f = await openFixture();
     const set = makeSet();
     const migrations = runner(f.client, set);
     const attempt = attemptFor(set);
 
-    // A DIFFERENT running flight beside an in_doubt report, no proof of
-    // the attempt: classified through the flight's status (in_progress),
-    // never the blanket code, never a false applied.
-    const livePromise = migrations.resolveUnknownApply(attempt).then(
+    // A DIFFERENT flight reports code 61 with a stale `started` event and
+    // no proof of the attempt: authoritative state is in_doubt.
+    const doubtPromise = migrations.resolveUnknownApply(attempt).then(
       () => {
         throw new Error('resolve unexpectedly resolved');
       },
@@ -428,15 +528,17 @@ describe('unresolved journal classification (in_flight_error split)', () => {
       statusRecord(IDENTITY, {
         last_applied_ordinal: 0,
         fence_generation: 7n,
+        error: 'schema_migration_in_doubt',
         in_flight: flight('started'),
       }),
     );
-    const liveError = (await livePromise) as MigrationError;
-    expect(liveError.code).toBe('schema_migration_in_progress');
+    const doubtError = (await doubtPromise) as MigrationError;
+    expect(doubtError.code).toBe('schema_migration_in_doubt');
+    expect(doubtError.serverCode).toBe('schema_migration_in_doubt');
     expectOnlyStatus(f);
 
-    // A different unresolved event WITHOUT any reported error: the
-    // established returned verdict stays unmatched_unresolved.
+    // The explicit code 61 in the DIFFERENT-flight case above is decisive;
+    // this code-free settled event retains the legacy unmatched verdict.
     const f2 = await openFixture();
     const migrations2 = runner(f2.client, makeSet());
     const unmatchedPromise = migrations2.resolveUnknownApply(attempt);
@@ -455,42 +557,78 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expectOnlyStatus(f2);
 
     // PROOF-FIRST: the attempt's exact entry sits in the valid reported
-    // prefix even though a LATER other-flight is unresolved and the
-    // server reports in_doubt for it — the proof shadows the code and
-    // the verdict is applied.
-    const f3 = await openFixture();
-    const set3 = makeSet();
-    const migrations3 = runner(f3.client, set3);
-    const checksum1 = set3.entries[0]!.checksum;
-    const checksum2 = set3.entries[1]!.checksum;
-    const appliedPromise = migrations3.resolveUnknownApply(
-      attemptFor(set3),
-    );
+    // prefix even though a LATER different flight is applied and the server
+    // reports either lifecycle code — the proof wins, including over the
+    // applied-head validator, and the verdict is applied.
+    for (const stateCode of [
+      'schema_migration_in_progress',
+      'schema_migration_in_doubt',
+    ] as const) {
+      const f3 = await openFixture();
+      const set3 = makeSet();
+      const migrations3 = runner(f3.client, set3);
+      const checksum1 = set3.entries[0]!.checksum;
+      const checksum2 = set3.entries[1]!.checksum;
+      const appliedPromise = migrations3.resolveUnknownApply(
+        attemptFor(set3),
+      );
+      await answer(
+        f3,
+        statusRecord(IDENTITY, {
+          last_applied_ordinal: 2n,
+          last_applied_id: M2,
+          last_applied_checksum: checksum2,
+          applied: [
+            { id: M1, ordinal: 1n, checksum: checksum1 },
+            { id: M2, ordinal: 2n, checksum: checksum2 },
+          ],
+          fence_generation: 9n,
+          error: stateCode,
+          in_flight: flight('applied', { ordinal: 2n, migration_id: M2 }),
+        }),
+      );
+      expect(await appliedPromise).toEqual({
+        kind: 'applied',
+        migrationId: M1,
+        ordinal: 1n,
+      });
+      expect(f3.requests).toHaveLength(1);
+      expect(countAlias(f3.requests, STATUS_ALIAS)).toBe(1);
+      expect(countAlias(f3.requests, APPLY_ALIAS)).toBe(0);
+    }
+
+    // Exact attempt proof must not conceal an applied foreign flight at the
+    // same ordinal: its contradictory head shape remains a typed refusal.
+    const sameOrdinalFixture = await openFixture();
+    const sameOrdinalSet = makeSet();
+    const sameOrdinalChecksum = sameOrdinalSet.entries[0]!.checksum;
+    const sameOrdinalResolve = runner(sameOrdinalFixture.client, sameOrdinalSet)
+      .resolveUnknownApply(attemptFor(sameOrdinalSet))
+      .then(
+        () => {
+          throw new Error('resolve unexpectedly resolved');
+        },
+        (error: unknown) => error,
+      );
     await answer(
-      f3,
+      sameOrdinalFixture,
       statusRecord(IDENTITY, {
-        last_applied_ordinal: 2n,
-        last_applied_id: M2,
-        last_applied_checksum: checksum2,
-        applied: [
-          { id: M1, ordinal: 1n, checksum: checksum1 },
-          { id: M2, ordinal: 2n, checksum: checksum2 },
-        ],
+        last_applied_ordinal: 1n,
+        last_applied_id: M1,
+        last_applied_checksum: sameOrdinalChecksum,
+        applied: [{ id: M1, ordinal: 1n, checksum: sameOrdinalChecksum }],
         fence_generation: 9n,
-        in_flight: flight('in_doubt', { ordinal: 3n }),
+        error: 'schema_migration_in_doubt',
+        in_flight: flight('applied', { ordinal: 1n }),
       }),
     );
-    expect(await appliedPromise).toEqual({
-      kind: 'applied',
-      migrationId: M1,
-      ordinal: 1n,
-    });
-    expect(f3.requests).toHaveLength(1);
-    expect(countAlias(f3.requests, STATUS_ALIAS)).toBe(1);
-    expect(countAlias(f3.requests, APPLY_ALIAS)).toBe(0);
+    const sameOrdinalError = (await sameOrdinalResolve) as MigrationError;
+    expect(sameOrdinalError).toBeInstanceOf(MigrationError);
+    expect(sameOrdinalError.code).toBe('shape_mismatch');
+    expectOnlyStatus(sameOrdinalFixture);
   });
 
-  it('a real error member classifies typed without shadowing the flight status', async () => {
+  it('a real error member classifies state before event fallback', async () => {
     // Sub-case 1: an empty journal reporting the journal-gap error —
     // the real `error` member (key 7) now decodes and maps typed.
     const f = await openFixture();
@@ -516,9 +654,7 @@ describe('unresolved journal classification (in_flight_error split)', () => {
     expect(gapError.message).toContain('the server reported a journal error');
     expectOnlyStatus(f);
 
-    // Sub-case 2: an in_doubt code reported beside a DIFFERENT
-    // migration's running flight — the flight's OWN status classifies,
-    // never the blanket in_doubt code.
+    // Sub-case 2: code 61 wins over a DIFFERENT flight's started event.
     const f2 = await openFixture();
     const migrations2 = runner(f2.client, makeSet());
     const doubtPromise = migrations2.resolveUnknownApply(attemptFor(set)).then(
@@ -537,7 +673,8 @@ describe('unresolved journal classification (in_flight_error split)', () => {
       }),
     );
     const doubtError = (await doubtPromise) as MigrationError;
-    expect(doubtError.code).toBe('schema_migration_in_progress');
+    expect(doubtError.code).toBe('schema_migration_in_doubt');
+    expect(doubtError.serverCode).toBe('schema_migration_in_doubt');
     expectOnlyStatus(f2);
   });
 });

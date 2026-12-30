@@ -25,6 +25,8 @@ use super::group_projection::{
 /// Fixed charge of one group, and of each accumulator in it.
 const GROUP_SHELL_BYTES: u64 = 56;
 const SLOT_BYTES: u64 = 64;
+/// Exact AVG's fixed slot budget includes its bounded 2228-bit `BigInt` total.
+const AVG_SLOT_BYTES: u64 = 288;
 
 /// Aggregates whose state does not grow with the number of rows.
 fn has_bounded_state(name: &str) -> bool {
@@ -205,7 +207,19 @@ impl<'s> GroupState<'s> {
             }
         }
         shell_bytes = shell_bytes
-            .saturating_add(SLOT_BYTES.saturating_mul((agg_slots.len() + fn_slots.len()) as u64));
+            .saturating_add(
+                agg_slots
+                    .iter()
+                    .map(|(_, accum, _)| {
+                        if matches!(&accum.state, AggState::Avg { .. }) {
+                            AVG_SLOT_BYTES
+                        } else {
+                            SLOT_BYTES
+                        }
+                    })
+                    .fold(0u64, u64::saturating_add),
+            )
+            .saturating_add(SLOT_BYTES.saturating_mul(fn_slots.len() as u64));
 
         Ok(Self {
             obj,
