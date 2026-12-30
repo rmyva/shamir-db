@@ -93,16 +93,20 @@ await migrations.applyNext('my_app');           // one apply: next body or pendi
   the local set), the next local ordinal, drift, gap, a local set shorter
   than the journal, and the unresolved `in_flight` entry when one exists.
   The unresolved entry is exposed **raw**: its journal kind and current
-  `.in_flight.status` plus `.server_error` are surfaced as-is — the server
-  may return a blanket in-doubt `status` even for a migration that is
-  merely `started`. `status` performs **no** classification split into
-  in-doubt vs. in-progress and proves nothing about a live owner; that
-  split is made by the migration runner when it refuses `plan`/`apply` on
-  an unresolved journal or when `resolveUnknownApply` resolves an unknown
-  result. These are status observations, distinct from the
-  lost-response `unknown_outcome` attempt token and from the explicit
-  identical-body resume described below. `status` and `plan` perform **no**
-  migration journal or DDL changes.
+  `.in_flight.status` plus `.server_error` are surfaced as-is. The server
+  reports live/reserved fence ownership as `schema_migration_in_progress`
+  (numeric `WireFaultCode` 60; `SchemaMigrationErrorCode` declaration index
+  0), including a foreign database-lifecycle reservation. A retained
+  unresolved journal after restart or a pending applied-head release reports
+  `schema_migration_in_doubt` (`WireFaultCode` 61; declaration index 1).
+  These server state codes take priority over the journal event kind; only a
+  legacy reply without either code falls back to `in_flight.status`. `status`
+  itself exposes that raw state and proves nothing about a live owner; the
+  runner classifies the refusal state-code-first in `plan` / `applyNext` or
+  when `resolveUnknownApply` resolves an unknown result. These are status
+  observations, distinct from the lost-response `unknown_outcome` attempt
+  token and from the explicit identical-body resume described below.
+  `status` and `plan` perform **no** migration journal or DDL changes.
 * `applyNext` runs **one** `status` read first and refuses **before the
   APPLY send** on drift, a gap, a changed checksum of an applied body,
   contradictory applied-flight fields, or an unresolved flight that is not
@@ -152,6 +156,22 @@ if (st.server_error === 'schema_migration_identity_mismatch') {
 }
 ```
 
+## Migration journal states
+
+The status result's `error` is a typed `SchemaMigrationErrorCode`, not a
+journal event label: `schema_migration_in_progress` means a live or reserved
+runner holds the fence, and `schema_migration_in_doubt` means the journal is
+unresolved without a live runner or an applied head still awaits durable
+fence release. The corresponding numeric `WireFaultCode` values are 60 and
+61; inside the typed `SchemaMigrationErrorCode` enum they are declaration
+indices 0 and 1 (the enum's first two variants). A live/reserved classification
+also includes a foreign database-lifecycle reservation. State code takes
+priority over `in_flight.status`, which describes the last journal event and
+can lag a restart. Only an older reply without either state code falls back
+to event kind (`in_doubt` / `failed` versus other unresolved events). A
+code-60 owner is not resumed; code 61 can use the identical-body resume path
+through `applyNext` after restart.
+
 ## Never retry blindly
 
 A transport error, timeout or close **after an apply was sent** throws a
@@ -186,10 +206,10 @@ try {
     // the absence of an `unknown_outcome` attempt token is not evidence
     // that nothing was sent. If a refusal surfaces here, reconcile: ask
     // the server (via status) what the journal holds rather than assuming
-    // the ordinal is untouched. An in_doubt/failed event surfaces as
-    // schema_migration_in_doubt with the server's evidence as e.reason /
-    // e.operationIndex; running events surface as
-    // schema_migration_in_progress.
+    // the ordinal is untouched. State codes take priority over event kind;
+    // only legacy replies fall back to the event. In-doubt/failed event
+    // fallback carries evidence as e.reason / e.operationIndex; a
+    // running/reserved state is in progress.
   } else {
     throw e; // unrelated failures are re-thrown, never swallowed
   }
@@ -202,14 +222,16 @@ then runs ONE read-only `status` for the attempt's database and target,
 resolving `{ kind: 'applied' | 'ready_to_apply' | 'evidence_unavailable' |
 'unmatched_unresolved' }`. Only `applied` and `ready_to_apply` are
 **proven** verdicts; the other kinds mean the evidence is unproven —
-reconcile out of band, do not resend. If the journal has an unresolved
-`in_doubt` or `failed` event matching the attempt, `resolveUnknownApply`
-throws a `MigrationError` with code `schema_migration_in_doubt` carrying
-`reason` and `operationIndex` when available; a running event
-surfaces as `schema_migration_in_progress` — that migration is still
-running and holds the fence. If instead the journal holds an unresolved
-flight for a **different** migration (no id/ordinal match) and there is
-no server error, the existing `unmatched_unresolved` verdict stands.
+reconcile out of band, do not resend. A matching unresolved flight is
+classified state-code-first: code 60 is `schema_migration_in_progress`, code
+61 is `schema_migration_in_doubt`, and only a legacy reply falls back to the
+event kind (`in_doubt` / `failed` versus other events). An exact entry in the
+verified applied prefix proves the attempt even when a later different flight
+reports either lifecycle code; that proof is checked before validating the
+later applied head. If the journal holds an unresolved flight for a
+**different** migration and there is no server error, the existing
+`unmatched_unresolved` verdict stands for event kinds not classified as
+running or in doubt.
 
 For a pending fence release, `plan` and `resolveUnknownApply` (when the
 attempt matches the applied head) throw `schema_migration_in_doubt` after

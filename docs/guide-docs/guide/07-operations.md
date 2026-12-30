@@ -14,7 +14,7 @@ Use `ALTER REPO` to patch a repository's durability override. When the audit obs
 структурированные логи, rate-limit, audit trail. Этот этаж — о том, как
 ShamirDB живёт в проде.
 
-Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. See [PR1c migration](./PR1C-MIGRATION.md).
+Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. The experimental mcp-jack settings are `security.jack_listener.*`; this build has no such listener yet, so `enabled: true` fails startup explicitly. While disabled, it opens no port and creates no key file. `encryption: optional` is restricted to loopback. The `jack-public-key` offline command creates the signing key if absent; share its printed pin over a trusted channel. `key enroll --key-file` accepts the existing 64-hex format or exactly 32 raw seed bytes. See [PR1c migration](./PR1C-MIGRATION.md).
 
 ## Границы первого релиза
 
@@ -346,6 +346,24 @@ listeners: [
     }
 ]
 ```
+
+### Experimental mcp-jack configuration
+
+mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default, and this build has only its settings, no listener yet. `enabled: true` is refused clearly at startup and by `shamir-server --config <file> check`. A disabled setting opens no port and creates no signing-key file.
+
+| Setting | Default | Meaning / validation |
+|---|---:|---|
+| `security.jack_listener.enabled` | `false` | Must stay false in this build; true is a startup refusal. |
+| `security.jack_listener.addr` | empty | Socket address (`host:port`); when set, a non-empty audience is required. Invalid non-empty addresses are refused. |
+| `security.jack_listener.audience` | empty | Explicit audience, never derived from `Host`; control characters are refused. |
+| `security.jack_listener.encryption` | `required` | `required` or `optional`; optional is accepted only for loopback addresses. |
+| `security.jack_listener.max_request_bytes` | 1 MiB | Positive request-body ceiling. |
+| `security.jack_listener.max_reply_bytes` | 1 MiB | Positive reply-body ceiling. |
+| `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Positive per-key session idle limit. |
+
+The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
+
+`security.jack_listener` is strict: misspelled or unknown keys fail parsing. See [`LIMITS_REFERENCE.md`](../LIMITS_REFERENCE.md) for the request/reply and idle defaults.
 
 ### Смена пароля и ключи входа
 

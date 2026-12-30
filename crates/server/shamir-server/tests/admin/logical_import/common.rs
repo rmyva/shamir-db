@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -18,7 +19,6 @@ use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::storage::storage_membuffer::MemBufferConfig;
 use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
-use std::rc::Rc;
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
@@ -29,10 +29,10 @@ use shamir_server::logical_dump::{self, LogicalExportArgs};
 use shamir_server::logical_import::{self, ImportReport, LogicalImportArgs, LogicalImportError};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{
-    decode_canonical, encode_canonical, from_query_value, DatabaseItem, DumpReader, DumpScope,
-    DumpWriter, Durability, EncryptionMode, IdentityItem, IdentityKind, LogicalDumpHeader,
-    LogicalValue, PortableItem, RecordItem, RepositoryEngine, RepositoryItem, RepositoryVersion,
-    SectionInventory, SectionKind, SectionRecord, SeedError, TableItem, Trailer,
+    decode_canonical, encode_canonical, from_query_value, AclItem, DatabaseItem, DumpReader,
+    DumpScope, DumpWriter, Durability, EncryptionMode, IdentityItem, IdentityKind,
+    LogicalDumpHeader, LogicalValue, PortableItem, RecordItem, RepositoryEngine, RepositoryItem,
+    RepositoryVersion, SectionInventory, SectionKind, SectionRecord, SeedError, TableItem, Trailer,
 };
 use shamir_types::types::value::QueryValue;
 use shamir_types::types::value::Value;
@@ -587,7 +587,7 @@ pub fn handcrafted_bytes_for_database(
 }
 
 pub fn handcrafted_bytes_with(database: DatabaseItem, record_key: Option<Vec<u8>>) -> Vec<u8> {
-    handcrafted_bytes_with_schema(database, record_key, 0, None)
+    handcrafted_bytes_with_schema(database, record_key, 0, None, None)
 }
 
 pub fn handcrafted_bytes_with_schema(
@@ -595,6 +595,7 @@ pub fn handcrafted_bytes_with_schema(
     record_key: Option<Vec<u8>>,
     schema_version: u64,
     schema_validator: Option<String>,
+    acl: Option<AclItem>,
 ) -> Vec<u8> {
     let sections = SectionKind::ORDERED
         .into_iter()
@@ -674,7 +675,10 @@ pub fn handcrafted_bytes_with_schema(
         (SectionKind::GuestWasmModules, Vec::new()),
         (SectionKind::Bindings, Vec::new()),
         (SectionKind::IndexDescriptors, Vec::new()),
-        (SectionKind::Acls, Vec::new()),
+        (
+            SectionKind::Acls,
+            acl.into_iter().map(PortableItem::Acl).collect(),
+        ),
         (
             SectionKind::Records,
             match record_key {

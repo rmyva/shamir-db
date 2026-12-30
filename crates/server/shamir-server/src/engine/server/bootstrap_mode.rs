@@ -230,6 +230,10 @@ pub enum Subcmd {
         actor: String,
     },
 
+    /// Print the Jack answer public key and id, creating its independent seed
+    /// durably on first use. Offline; opens no network listener.
+    JackPublicKey,
+
     /// Replace a STOLEN server identity key (offline; the server for this
     /// `data_dir` must be stopped). Stores a new key at once, without the old
     /// one and without an overlap, and replaces the other secrets of

@@ -1,10 +1,13 @@
 //! Aggregate-pipeline QueryValue assertions (former
 //! `qv_postprocess_tests.rs`, Stage E).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rust_decimal::Decimal;
 use shamir_funclib::scalar_resolver::ScalarResolver;
 
 use crate::query::filter::eval_context::FilterContext;
+use crate::query::filter::read_budget::ReadByteMeter;
 
 use crate::query::read::order::{apply_order_by_qv, apply_order_by_topk};
 use crate::query::read::tests::query_results::select_order_page::helpers::{
@@ -23,8 +26,10 @@ use crate::query::read::{
 };
 use shamir_query_types::filter::{Filter, FilterValue, ValueCompareOp};
 use shamir_query_types::read::{FieldTarget, OutputSlot};
+use shamir_storage::error::DbError;
 use shamir_types::core::interner::{Interner, InternerKey};
 use shamir_types::types::common::{new_map, new_map_wc};
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 // ── Stage E: aggregate pipeline QueryValue assertions ───────────────────────
@@ -158,6 +163,160 @@ fn aggregate_having_filters_correctly() {
     assert_eq!(result.len(), 1);
     assert_eq!(result[0]["city"], QueryValue::Str("NYC".into()));
     assert_eq!(result[0]["sum_age"], QueryValue::Int(65));
+}
+
+#[test]
+fn topk_matches_full_sort_for_identity_without_ids_then_x() {
+    let interner = Interner::default();
+    let identity_then_x = OrderBy::new([
+        OrderByItem {
+            field: FieldTarget::RecordIdentity,
+            direction: OrderDirection::Asc,
+            nulls: None,
+        },
+        OrderByItem::asc(FieldTarget::Source(field_path(&interner, &["x"]))),
+    ]);
+    let values = [2, 1]
+        .into_iter()
+        .map(|x| {
+            let mut row = new_map_wc(1);
+            row.insert("x".to_string(), QueryValue::Int(x));
+            QueryValue::Map(row)
+        })
+        .collect::<Vec<_>>();
+
+    let mut expected = values.clone();
+    apply_order_by_qv(
+        &mut expected,
+        &identity_then_x,
+        &interner,
+        &empty_slot_keys(),
+    );
+    let actual = apply_order_by_topk(
+        values,
+        &identity_then_x,
+        &interner,
+        &empty_slot_keys(),
+        0,
+        2,
+    );
+    assert_eq!(
+        rmp_serde::to_vec_named(&expected).unwrap(),
+        rmp_serde::to_vec_named(&actual).unwrap()
+    );
+}
+
+#[test]
+fn topk_empty_order_matches_full_sort() {
+    let interner = Interner::default();
+    let order = OrderBy::new([]);
+    let original = vec![QueryValue::Int(2), QueryValue::Int(1), QueryValue::Int(3)];
+    let mut expected = original.clone();
+    apply_order_by_qv(&mut expected, &order, &interner, &empty_slot_keys());
+    let expected = expected.into_iter().skip(1).take(1).collect::<Vec<_>>();
+    let actual = apply_order_by_topk(original, &order, &interner, &empty_slot_keys(), 1, 1);
+    assert_eq!(expected, actual);
+}
+
+#[test]
+fn grouped_avg_byte_meter_delta_is_per_group_and_refuses_limit() {
+    struct Meter {
+        bytes: AtomicU64,
+        limit: u64,
+    }
+
+    impl ReadByteMeter for Meter {
+        fn charge(&self, bytes: u64) -> Result<(), DbError> {
+            let actual = self.bytes.load(Ordering::Relaxed).saturating_add(bytes);
+            if actual > self.limit {
+                return Err(DbError::Validation(format!(
+                    "result_too_large: ResultBytes actual={actual} max={}",
+                    self.limit
+                )));
+            }
+            self.bytes.store(actual, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn charge_record(&self, _record: &crate::query::read::QueryRecord) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn credit_survivors(&self, _records: &[crate::query::read::QueryRecord]) {}
+    }
+
+    let interner = Interner::default();
+    let refs = new_map();
+    let make_records = |groups: &[(i64, i64)]| {
+        groups
+            .iter()
+            .map(|(group, value)| {
+                let mut row = new_map();
+                row.insert(
+                    InternerKey::new(intern(&interner, "group")),
+                    InnerValue::Int(*group),
+                );
+                row.insert(
+                    InternerKey::new(intern(&interner, "value")),
+                    InnerValue::Int(*value),
+                );
+                (RecordId::new(), InnerValue::Map(row).to_bytes().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let group = GroupBy {
+        fields: vec![field_path(&interner, &["group"])],
+        having: None,
+        output_slots: vec![OutputSlot(0)],
+    };
+    let select = Select {
+        items: vec![sel_agg(AggFunc::Avg, intern(&interner, "value"), 1)],
+        distinct: false,
+    };
+    let charge = |groups: &[(i64, i64)]| {
+        let meter = Meter {
+            bytes: AtomicU64::new(0),
+            limit: u64::MAX,
+        };
+        let ctx = FilterContext::new(&interner, &refs).with_row_byte_meter(Some(&meter));
+        apply_group_by(&make_records(groups), &group, &select, &interner, &ctx).unwrap();
+        meter.bytes.load(Ordering::Relaxed)
+    };
+
+    let one_group = charge(&[(1, 2)]);
+    let count_select = Select {
+        items: vec![sel_agg(AggFunc::Count, intern(&interner, "value"), 1)],
+        distinct: false,
+    };
+    let count_charge = |groups: &[(i64, i64)]| {
+        let meter = Meter {
+            bytes: AtomicU64::new(0),
+            limit: u64::MAX,
+        };
+        let ctx = FilterContext::new(&interner, &refs).with_row_byte_meter(Some(&meter));
+        apply_group_by(
+            &make_records(groups),
+            &group,
+            &count_select,
+            &interner,
+            &ctx,
+        )
+        .unwrap();
+        meter.bytes.load(Ordering::Relaxed)
+    };
+    assert_eq!(one_group - count_charge(&[(1, 2)]), 224);
+    assert_eq!(one_group, charge(&[(1, 2), (1, 4), (1, 6)]));
+    let two_groups = charge(&[(1, 2), (2, 4)]);
+    assert_eq!(two_groups - count_charge(&[(1, 2), (2, 4)]), 448);
+
+    let limited = Meter {
+        bytes: AtomicU64::new(0),
+        limit: count_charge(&[(1, 2)]) + 223,
+    };
+    let ctx = FilterContext::new(&interner, &refs).with_row_byte_meter(Some(&limited));
+    let error =
+        apply_group_by(&make_records(&[(1, 2)]), &group, &select, &interner, &ctx).unwrap_err();
+    assert!(matches!(error, DbError::Validation(message) if message.contains("result_too_large")));
 }
 
 #[test]

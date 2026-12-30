@@ -18,3 +18,22 @@ async fn cancellation_cause_survives_release_failure_and_release_is_polled() {
     assert!(polled.get(), "release future must be awaited");
     assert!(matches!(result, Err(LogicalImportError::Cancelled)));
 }
+
+#[tokio::test]
+async fn validation_error_survives_release_failure_and_release_is_polled() {
+    let polled = Cell::new(false);
+    let result = finish_retry(
+        Err(LogicalImportError::Validation("changed target".into())),
+        async {
+            polled.set(true);
+            Err(vec![PathBuf::from("held")])
+        },
+    )
+    .await;
+
+    assert!(polled.get(), "release future must be awaited");
+    assert!(matches!(
+        result,
+        Err(LogicalImportError::Validation(message)) if message == "changed target"
+    ));
+}

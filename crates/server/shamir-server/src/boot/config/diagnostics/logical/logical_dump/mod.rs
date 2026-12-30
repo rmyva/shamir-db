@@ -11,4 +11,7 @@ pub(crate) use driver::{
     LiveExportFailure, SecuritySource,
 };
 pub use driver::{export, LogicalExportArgs};
+pub(in crate::boot::config::diagnostics::logical) use projection::{
+    logical_table_refusal, repository_has_default_durability,
+};
 pub(crate) use staging::{publish_live_stage, LIVE_STAGE_PREFIX};

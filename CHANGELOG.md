@@ -109,6 +109,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Grouped built-in `AVG` now charges 288 bytes for its bounded exact accumulator, rather than 64; it may reach the byte limit sooner.
+- Function HTTP requests try the next address immediately when a connection fails, or after 250 ms if it is still pending.
+- TypeScript and Node clients: when a `create_cursor` reply is lost, the create outcome is unknown; `next()` does not automatically reopen the cursor.
+- After a server restart, clients now report an interrupted schema migration as in doubt instead of saying it is still running.
 - Embedded API: `ShamirDb::tx_execute*` refuses a batch for a repository other than the
   one its transaction began in (`tx_wrong_repo`), also one re-created under the same
   name. Before, such a write could land in the wrong repository or leave record locks
@@ -211,6 +215,10 @@ What changed for those who built from source before is in
   sentinel and ended the wait before the client actually closed. The linger
   now drains raw bytes without parsing frames; WebSocket transports keep the
   frame-based fallback (#2690).
+
+- Imported ACL entries must resolve to one exported database, repository, table or setting and match its owner and mode.
+- Logical import retry validation rejects extra index descriptors, validator/FK/transform bindings, schema state and durability changes.
+- Online backup self-verification compares the encoded manifest digest with the exact bytes verified.
 
 ### Breaking
 - The delayed-write repository wrappers `BoxRepoFactory::membuffer` and

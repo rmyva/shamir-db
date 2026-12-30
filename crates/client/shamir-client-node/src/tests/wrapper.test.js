@@ -569,6 +569,56 @@ test('a query_version_incompatible refusal converts to the typed error with both
   }
 });
 
+test('the Node cursor wrapper reports a lost create reply on close and never retries', async () => {
+  const { CursorIterator, Query } = await import('@shamir/client');
+  const { cursorStream } = require('../../js/facade/cursor.js');
+  const lost = new wrapper.ConnectionClosedError('peer eof');
+  let requestCount = 0;
+  const send = () => {
+    requestCount += 1;
+    return Promise.reject(lost);
+  };
+  const cursor = cursorStream({
+    CursorIterator,
+    executor: Promise.resolve({ withSignal() { return this; }, request: send }),
+    ownError: error => error,
+    db: 'db', query: Query.from('items'), pageSize: 1,
+  });
+
+  await assert.rejects(cursor.next(), error => error === lost && error.unknownOutcome === true && error.retryable === false);
+  await assert.rejects(cursor.next(), error => error === lost && error.unknownOutcome === true && error.retryable === false);
+  await assert.rejects(cursor.close(), error => error === lost && error.unknownOutcome === true && error.retryable === false);
+  assert.equal(lost.unknownOutcome, true);
+  assert.equal(lost.retryable, false);
+  assert.equal(requestCount, 1);
+});
+
+test('the Node cursor wrapper retries a definite open refusal', async () => {
+  const { CursorIterator, Query } = await import('@shamir/client');
+  const { cursorStream } = require('../../js/facade/cursor.js');
+  const refused = new wrapper.ShamirDbError('cursor_limit_exceeded', 'cursor limit exceeded');
+  let requestCount = 0;
+  const send = () => {
+    requestCount += 1;
+    if (requestCount === 1) return Promise.reject(refused);
+    return Promise.resolve({
+      kind: 'cursor_page', cursor_id: 8, page: { records: [{ id: 'retried' }] }, has_more: false,
+    });
+  };
+  const cursor = cursorStream({
+    CursorIterator,
+    executor: Promise.resolve({ withSignal() { return this; }, request: send }),
+    ownError: error => error,
+    db: 'db', query: Query.from('items'), pageSize: 1,
+  });
+
+  await assert.rejects(cursor.next(), error => error === refused && error.unknownOutcome === undefined);
+  assert.deepEqual(await cursor.next(), { done: false, value: { id: 'retried' } });
+  assert.deepEqual(await cursor.next(), { done: true, value: undefined });
+  await assert.doesNotReject(cursor.close());
+  assert.equal(requestCount, 2);
+});
+
 test('the questions about an error have the TypeScript meaning', async () => {
   const db = code => new wrapper.ShamirDbError(code, '');
   assert.ok(wrapper.isOutcomeUnknown(new wrapper.ConnectionClosedError('peer eof')));

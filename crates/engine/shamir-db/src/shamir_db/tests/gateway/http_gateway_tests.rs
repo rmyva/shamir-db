@@ -10,7 +10,9 @@ use shamir_engine::function::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{mpsc, oneshot};
 
+use crate::shamir_db::gateway::http_exchange::connect_ordered;
 use crate::shamir_db::http_gateway::{host_header, prepare_request, HttpNetGateway};
 
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -469,6 +471,132 @@ fn the_default_port_may_be_named_in_the_host_header() {
         let result = host_header(&pin, https, &headers).ok();
         assert_eq!(result, sent.map(HeaderValue::from_static), "{host} {guest}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_address_starts_the_next_pin_immediately() {
+    let addresses = [
+        SocketAddr::from(([192, 0, 2, 1], 80)),
+        SocketAddr::from(([192, 0, 2, 2], 80)),
+    ];
+    let (started_tx, mut started_rx) = mpsc::channel(2);
+    let first_address = addresses[0];
+    let connect = tokio::spawn(connect_ordered(addresses, move |address| {
+        let started_tx = started_tx.clone();
+        async move {
+            let started_at = tokio::time::Instant::now();
+            started_tx.send((address, started_at)).await.unwrap();
+            if address == first_address {
+                Err(std::io::Error::new(
+                    ErrorKind::ConnectionRefused,
+                    "first address",
+                ))
+            } else {
+                Ok(address)
+            }
+        }
+    }));
+
+    let first = started_rx.recv().await.unwrap();
+    let second = started_rx.recv().await.unwrap();
+    assert_eq!(first.0, addresses[0]);
+    assert_eq!(second.0, addresses[1]);
+    assert_eq!(first.1, second.1, "a failure should skip the stagger");
+    assert_eq!(connect.await.unwrap().unwrap(), addresses[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_address_after_second_pending_starts_third_immediately() {
+    let addresses = [
+        SocketAddr::from(([192, 0, 2, 5], 80)),
+        SocketAddr::from(([192, 0, 2, 6], 80)),
+        SocketAddr::from(([192, 0, 2, 7], 80)),
+    ];
+    let (started_tx, mut started_rx) = mpsc::channel(3);
+    let (first_fail_tx, first_fail_rx) = oneshot::channel();
+    let first_address = addresses[0];
+    let second_address = addresses[1];
+    let mut first_fail_rx = Some(first_fail_rx);
+    let connect = tokio::spawn(connect_ordered(addresses, move |address| {
+        let started_tx = started_tx.clone();
+        let fail_rx = if address == first_address {
+            Some(first_fail_rx.take().unwrap())
+        } else {
+            None
+        };
+        async move {
+            let started_at = tokio::time::Instant::now();
+            started_tx.send((address, started_at)).await.unwrap();
+            if let Some(fail_rx) = fail_rx {
+                fail_rx.await.unwrap();
+                Err(std::io::Error::new(
+                    ErrorKind::ConnectionRefused,
+                    "first address",
+                ))
+            } else if address == second_address {
+                std::future::pending().await
+            } else {
+                Ok(address)
+            }
+        }
+    }));
+
+    let first = started_rx.recv().await.unwrap();
+    assert_eq!(first.0, addresses[0]);
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let second = started_rx.recv().await.unwrap();
+    assert_eq!(second.0, addresses[1]);
+
+    first_fail_tx.send(()).unwrap();
+    let third = started_rx.recv().await.unwrap();
+    assert_eq!(third.0, addresses[2]);
+    assert_eq!(third.1, second.1, "a failure should skip the stagger");
+    assert_eq!(connect.await.unwrap().unwrap(), addresses[2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_address_remains_active_after_the_next_starts_at_250ms() {
+    let addresses = [
+        SocketAddr::from(([192, 0, 2, 3], 80)),
+        SocketAddr::from(([192, 0, 2, 4], 80)),
+    ];
+    let (started_tx, mut started_rx) = mpsc::channel(2);
+    let (first_release_tx, first_release_rx) = oneshot::channel();
+    let first_address = addresses[0];
+    let mut first_release_rx = Some(first_release_rx);
+    let connect = tokio::spawn(connect_ordered(addresses, move |address| {
+        let started_tx = started_tx.clone();
+        let release_rx = if address == first_address {
+            Some(first_release_rx.take().unwrap())
+        } else {
+            None
+        };
+        async move {
+            let started_at = tokio::time::Instant::now();
+            started_tx.send((address, started_at)).await.unwrap();
+            if let Some(release_rx) = release_rx {
+                release_rx.await.unwrap();
+                Ok(address)
+            } else {
+                std::future::pending().await
+            }
+        }
+    }));
+
+    let first = started_rx.recv().await.unwrap();
+    assert_eq!(first.0, addresses[0]);
+    tokio::time::advance(Duration::from_millis(249)).await;
+    assert!(
+        started_rx.try_recv().is_err(),
+        "the next address started before the stagger elapsed"
+    );
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let second = started_rx.recv().await.unwrap();
+    assert_eq!(second.0, addresses[1]);
+    assert_eq!(second.1.duration_since(first.1), Duration::from_millis(250));
+    first_release_tx.send(()).unwrap();
+    assert_eq!(connect.await.unwrap().unwrap(), addresses[0]);
 }
 
 #[tokio::test]
