@@ -5,7 +5,10 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import type { FakeClientSession } from '../../../../__tests__/connection/session-wire/session-peer.js';
+import { readAudit, readLog, serverMetrics } from '../../../builders/admin/activity/wire.js';
 import { replHello, replPull } from '../../../builders/stream/replication.js';
+import { write } from '../../../builders/write/write.js';
+import { ShamirDbError } from '../../../support/errors.js';
 import { batchReply, INC, openSession, reply, request, soleOp } from './harness.js';
 
 const open: FakeClientSession[] = [];
@@ -63,6 +66,124 @@ describe('shape statistics', () => {
     expect(soleOp(await request(s))).toMatchObject({ variant: 'reset_shape_stats', repo: 'main' });
     reply(s, { kind: 'shape_stats_reset' });
     await expect(pending).resolves.toBeUndefined();
+  });
+});
+
+describe('the log, the audit log and the metrics of the server', () => {
+  const page = {
+    kind: 'read_log', records: [], continuation: 'next', ring_id: 7, lost: 0, restarted: false,
+    file_change: null, damaged_lines: 0, too_long_lines: 0, bytes_read: 0, truncated: true,
+  };
+
+  it('readLog sends its filters and returns the page', async () => {
+    const s = await session();
+    const pending = s.client.readLog('app', { min_level: 'warn', from_time_ns: 5n, continuation: 'opaque:+/=' });
+    const sent = await request(s);
+    expect(sent['db']).toBe('app');
+    expect(sent['batch'].transactional).not.toBe(true);
+    expect(soleOp(sent)).toMatchObject({
+      variant: 'read_log', source: null, min_level: 'warn', from_time_ns: 5, continuation: 'opaque:+/=',
+    });
+    const line = { level: 'warn', target: 'shamir_server', message: 'refused', truncated: false };
+    reply(s, { ...page, records: [{ ...line, seq: 1, offset: null, time_ns: 2n ** 60n }] });
+    expect(await pending).toStrictEqual({
+      records: [{ ...line, seq: 1n, time_ns: 2n ** 60n }],
+      continuation: 'next',
+      ring_id: 7n,
+      lost: 0,
+      restarted: false,
+      damaged_lines: 0,
+      too_long_lines: 0,
+      bytes_read: 0,
+      truncated: true,
+    });
+  });
+
+  it('an empty page may have a continuation', async () => {
+    const s = await session();
+    const pending = s.client.readLog('app');
+    expect(soleOp(await request(s))).toMatchObject({ variant: 'read_log', min_level: null, limit: null });
+    reply(s, page);
+    expect(await pending).toMatchObject({ records: [], continuation: 'next' });
+  });
+
+  it('readAudit returns the records with their details', async () => {
+    const s = await session();
+    const pending = s.client.readAudit('app', { user: 'alice', limit: 5 });
+    expect(soleOp(await request(s))).toMatchObject({ variant: 'read_audit', user: 'alice', limit: 5 });
+    const record = {
+      seq: 7, time_ns: 2n ** 60n, event: 'restore', transport: 'tcp', user: 'alice', ip_subnet: '',
+      session_id_prefix: new Uint8Array(8).fill(1), result: 'ok',
+    };
+    const rest = { damaged_lines: 0, too_long_lines: 0, damaged_files: [], unreadable_files: ['audit.log.1'], bytes_read: 9 };
+    // `{"repo": "main"}` as MessagePack.
+    const details = Uint8Array.of(0x81, 0xa4, 0x72, 0x65, 0x70, 0x6f, 0xa4, 0x6d, 0x61, 0x69, 0x6e);
+    reply(s, { kind: 'read_audit', records: [{ ...record, details }], continuation: null, ...rest });
+    expect(await pending).toStrictEqual({ records: [{ ...record, seq: 7n, details: { repo: 'main' } }], ...rest });
+  });
+
+  it('serverMetrics returns the samples', async () => {
+    const s = await session();
+    const pending = s.client.serverMetrics('app', { name_prefix: 'shamir_' });
+    expect(soleOp(await request(s))).toMatchObject({ variant: 'server_metrics', name_prefix: 'shamir_', limit: null });
+    reply(s, {
+      kind: 'server_metrics',
+      samples: [{ name: 'shamir_up', labels: [], kind: 'counter', value: { variant: 'counter', 0: 2n ** 60n } }],
+      total: 1,
+      truncated: false,
+    });
+    expect(await pending).toStrictEqual({
+      samples: [{ name: 'shamir_up', labels: [], kind: 'counter', value: { counter: 2n ** 60n } }],
+      total: 1,
+      truncated: false,
+    });
+  });
+
+  it('a refusal keeps its code', async () => {
+    const s = await session();
+    for (const [n, code] of [[1, 'cursor_expired'], [2, 'permission_denied'], [3, 'unsupported_operation']] as const) {
+      const pending = s.client.readAudit('app', { continuation: 'stale' });
+      await request(s, n);
+      reply(s, { kind: 'error', code }, n);
+      const error = await pending.then(() => undefined, (e: unknown) => e as ShamirDbError);
+      expect(error).toBeInstanceOf(ShamirDbError);
+      expect(error).toMatchObject({ code });
+      expect(error?.unknownOutcome).not.toBe(true);
+    }
+  });
+
+  it('a reply of another kind is no page', async () => {
+    const s = await session();
+    const pending = s.client.readLog('app');
+    await request(s);
+    reply(s, { kind: 'server_metrics', samples: [], total: 0, truncated: false });
+    await expect(pending).rejects.toThrow('unexpected DbResponse kind: server_metrics, expected read_log');
+  });
+
+  it('a wrong request rejects and sends nothing', async () => {
+    const s = await session();
+    await expect(s.client.readLog('app', { limit: 0 })).rejects.toBeInstanceOf(RangeError);
+    await expect(s.client.serverMetrics('app', { limit: 0 })).rejects.toBeInstanceOf(RangeError);
+    expect(s.requestFrames()).toHaveLength(0);
+  });
+
+  it('a batch made without the builder is refused before anything is sent', async () => {
+    const s = await session();
+    // Joined by hand: `Batch.build` refuses each of them itself.
+    const batches = (op: object): object[] => [
+      { id: 1, queries: { a: op, w: write.insert('items', [{ never_seen: 1 }]) } },
+      { id: 1, transactional: true, queries: { a: op } },
+      { id: 1, queries: { n: { batch: { id: 2, queries: { a: op } } } } },
+    ];
+    for (const op of [readLog(), readAudit(), serverMetrics()]) {
+      for (const batch of batches(op)) {
+        await expect(s.client.execute('app', batch)).rejects.toMatchObject({ name: 'ShamirDbError', code: 'validation' });
+      }
+      await expect(s.client.txExecute('app', 1, { id: 1, queries: { a: op } }))
+        .rejects.toMatchObject({ code: 'validation', detail: expect.stringContaining('cannot run in a transaction') });
+    }
+    // The new field name of the insert was not registered either.
+    expect(s.requestFrames()).toHaveLength(0);
   });
 });
 

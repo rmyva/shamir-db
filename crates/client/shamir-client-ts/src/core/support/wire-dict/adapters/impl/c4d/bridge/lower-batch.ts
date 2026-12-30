@@ -26,7 +26,8 @@
  * using the adapter's `{variant, ...payload}` form. Nested migration payloads
  * still resolve through their declared generated/adapter types and refuse
  * unsupported members rather than passing them through.
- * `list_activity`, `list_shape_stats` and `reset_shape_stats` are different:
+ * `list_activity`, `list_shape_stats`, `reset_shape_stats`, `read_log`,
+ * `read_audit` and `server_metrics` are different:
  * their marker is routing data only and is removed before lowering.
  */
 
@@ -66,7 +67,9 @@ export const BATCH_OP_DISCRIMINATOR_KEYS: ReadonlySet<string> = new Set(
 const BARE_U64_PAYLOADS: ReadonlySet<string> = new Set(['u64', 'RequestExecId', 'CursorId']);
 
 /** Ops whose public discriminator only routes: it is not a payload member. */
-const MARKER_ONLY: ReadonlySet<string> = new Set(['list_activity', 'list_shape_stats', 'reset_shape_stats']);
+const MARKER_ONLY: ReadonlySet<string> = new Set([
+  'list_activity', 'list_shape_stats', 'reset_shape_stats', 'read_log', 'read_audit', 'server_metrics',
+]);
 
 /** The QueryValue write-operand slots, keyed by BatchOp discriminator.
  * `insert_into` is NOT one anymore: its rows lower to id-keyed msgpack

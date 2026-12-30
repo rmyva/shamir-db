@@ -38,10 +38,14 @@ import type {
   CursorPageReply,
   CursorReply,
   DdlOpStatus,
+  LogLevel,
   OperatorStatus,
   PushData,
   QueryResult,
+  ReadAuditReply,
+  ReadLogReply,
   Row,
+  ServerMetricsReply,
   SettledTransaction,
   SettledVisibility,
   ShapeStatsPage,
@@ -533,6 +537,46 @@ export interface ExportStatusReceipt {
   failure?: 'timed_out' | 'unsupported_content' | 'io' | 'verification' | 'internal' | null;
 }
 
+/** One page of the log. A filter left out lets every line pass; a text holds at most 1024 bytes. */
+export interface ReadLogRequest {
+  /** The newest lines in memory (the default), or the log file of the settings. */
+  source?: 'ring' | 'file';
+  /** This level and the more severe ones. */
+  min_level?: LogLevel;
+  /** How the target of a line begins. */
+  target_prefix?: string;
+  /** Text that the message contains. */
+  substring?: string;
+  /** Earliest time, inclusive, in nanoseconds since the Unix epoch. */
+  from_time_ns?: U64;
+  /** Latest time, inclusive. */
+  through_time_ns?: U64;
+  /** 100 when left out, 1024 at most. */
+  limit?: number;
+  /** The one of an earlier reply from the same source, unchanged. */
+  continuation?: string;
+}
+
+/** One page of the audit log. A text filter has to be equal and holds at most 1024 bytes. */
+export interface ReadAuditRequest {
+  from_time_ns?: U64;
+  through_time_ns?: U64;
+  user?: string;
+  event?: string;
+  result?: string;
+  /** 100 when left out, 1000 at most. */
+  limit?: number;
+  /** The one of an earlier reply, unchanged. */
+  continuation?: string;
+}
+
+export interface ServerMetricsRequest {
+  /** How the name of a metric begins, at most 1024 bytes. */
+  name_prefix?: string;
+  /** 1000 when left out, 10000 at most. */
+  limit?: number;
+}
+
 /** The name/id mirrors of a client: the `DictionaryCache` of `@shamir/client`. */
 export interface Dictionaries {
   repos(): [string, string][];
@@ -832,6 +876,19 @@ export declare class ShamirClient {
     options?: CallOptions,
   ): Promise<ShapeStatsPage>;
   resetShapeStats(db: string, request: { repo: string }, options?: CallOptions): Promise<void>;
+  /**
+   * Lines of the server's log (superuser). To follow the log send the
+   * `continuation` of each reply with the next request; after `cursor_expired`
+   * begin again without it.
+   */
+  readLog(db: string, request?: ReadLogRequest, options?: CallOptions): Promise<ReadLogReply>;
+  /**
+   * Records of the audit log, newest first (superuser). Only a missing
+   * `continuation` ends the walk; after `cursor_expired` begin again without it.
+   */
+  readAudit(db: string, request?: ReadAuditRequest, options?: CallOptions): Promise<ReadAuditReply>;
+  /** The current metrics of the server as typed samples (superuser). */
+  serverMetrics(db: string, request?: ServerMetricsRequest, options?: CallOptions): Promise<ServerMetricsReply>;
   /** The journal holds of a repository (superuser). */
   listJournalHolds(db: string, request: { repo: string }, options?: CallOptions): Promise<Array<{
     id: string;

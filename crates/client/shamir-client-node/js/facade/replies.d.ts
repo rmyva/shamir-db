@@ -3,8 +3,9 @@
  *
  * Declared here, not taken from `@shamir/client`: that peer is optional.
  * Integers are `number` while exact, else `bigint` (`U64`); `tx_id` of a
- * transaction, `snapshot_version`, the commit version and the positions of a
- * `VisibilityState` are always a `bigint`. Field names are the ones of the wire.
+ * transaction, `snapshot_version`, the commit version, the positions of a
+ * `VisibilityState` and `seq`, `offset`, `time_ns`, `ring_id` of the server's
+ * logs are always a `bigint`. Field names are the ones of the wire.
  */
 
 import type { FieldFault } from '../wrapper.js';
@@ -274,6 +275,92 @@ export interface ShapeStatsPage {
   /** Totals of the rows folded into `(other)`. */
   other: ShapeStatsTotals;
   tracked: number;
+  truncated: boolean;
+}
+
+export type LogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error';
+
+export interface LogRecord {
+  /** Number of a line in memory; one that comes again on the next page has the same. */
+  seq?: bigint;
+  /** Where a line of the file begins, in bytes. */
+  offset?: bigint;
+  /** Nanoseconds since the Unix epoch; absent when the line does not tell. */
+  time_ns?: bigint;
+  level: LogLevel;
+  target: string;
+  message: string;
+  /** The line was too long for the memory and is cut. */
+  truncated: boolean;
+}
+
+/** An empty page may have a `continuation`: only a missing one ends the walk. */
+export interface ReadLogReply {
+  records: LogRecord[];
+  continuation?: string;
+  /** Identity of the lines in memory, another one after every start; absent for the file. */
+  ring_id?: bigint;
+  /** Lines after the continuation of the request that are gone from the memory. */
+  lost: U64;
+  /** The continuation is of an earlier start: the page begins at the oldest line of this one. */
+  restarted: boolean;
+  /** What happened to the file while it was read; after `rotated` begin again without a continuation. */
+  file_change?: 'rotated' | 'unavailable';
+  damaged_lines: U64;
+  too_long_lines: U64;
+  bytes_read: U64;
+  /**
+   * Older matching lines in memory were left out by the limit or the size of the
+   * reply; no continuation leads to them.
+   */
+  truncated: boolean;
+}
+
+/** Without its authentication codes; the read does not verify their chain. */
+export interface AuditRecord {
+  seq: bigint;
+  /** Nanoseconds since the Unix epoch. */
+  time_ns: bigint;
+  event: string;
+  transport: string;
+  user: string;
+  ip_subnet: string;
+  /** Eight bytes, or none for an event outside of a session. */
+  session_id_prefix: Uint8Array;
+  result: string;
+  /** What the event says beyond the members above, usually an object; `null` when nothing. */
+  details: unknown;
+}
+
+/** An empty page may have a `continuation`: only a missing one ends the walk. */
+export interface ReadAuditReply {
+  records: AuditRecord[];
+  continuation?: string;
+  damaged_lines: U64;
+  too_long_lines: U64;
+  damaged_files: string[];
+  unreadable_files: string[];
+  bytes_read: U64;
+}
+
+/** A counter and a gauge have a `value`; histogram and summary `sum` and `count` beside their list. */
+export interface MetricSample {
+  name: string;
+  labels: { name: string; value: string }[];
+  kind: 'counter' | 'gauge' | 'histogram' | 'summary';
+  /** A gauge may be infinite or `NaN`. */
+  value?: { counter: U64 } | { gauge: number };
+  /** The last bucket has no `upper_bound`; each count includes the smaller buckets. */
+  buckets?: { upper_bound?: number; count: U64 }[];
+  sum?: number;
+  count?: U64;
+  quantiles?: { quantile: number; value: number }[];
+}
+
+export interface ServerMetricsReply {
+  samples: MetricSample[];
+  /** Samples that match, also those beyond the limit. */
+  total: U64;
   truncated: boolean;
 }
 

@@ -224,13 +224,15 @@ describe('round C4a: exhaustiveness control', () => {
         'rest_session_opened', 'rest_nonces_issued',
         'cancel_outcome', 'change_password_challenge', 'cursor_closed', 'ddl_op_status', 'error', 'replicator_set',
         'shape_stats_page', 'status', 'superuser_set', 'tx_committed', 'tx_opened', 'tx_rolled_back', 'user_created',
-        'visibility_observed', 'cursor_page', 'record', 'batch', 'tx_batch', 'repl', 'sessions_ended'].sort(),
+        'visibility_observed', 'cursor_page', 'record', 'batch', 'tx_batch', 'repl', 'sessions_ended',
+        'read_log', 'read_audit', 'server_metrics'].sort(),
     );
     // The api-token lane retires three variants (JSON rejects) and gains the
     // four key-admin responses plus `shape_stats_reset` = 25; the session-end
     // operations add `logout`/`kick_sessions` requests and `sessions_ended`, REST
-    // adds two requests and two responses.
-    expect(SLICE_PAYLOAD_VARIANTS.DbResponse.size).toBe(28);
+    // adds two requests and two responses, the reads of the server itself (#2831)
+    // three responses.
+    expect(SLICE_PAYLOAD_VARIANTS.DbResponse.size).toBe(31);
   });
 
   it('every root accept vector is handled — the outside list is empty after the C4m execute admission', () => {
@@ -258,10 +260,10 @@ describe('round C4a: exhaustiveness control', () => {
     });
     expect(outside.map((vector) => vector.name)).toEqual([]);
     expect(failures).toEqual([]);
-    // The shared fixture now carries 73 in-slice root accept vectors: the
+    // The shared fixture now carries 85 in-slice root accept vectors: the
     // retired api-token lane vectors are JSON rejects (tombstoned manifest
     // slots), and every remaining payload variant has a generated table.
-    expect(rootAccepts.length - outside.length).toBe(76);
+    expect(rootAccepts.length - outside.length).toBe(85);
   });
 
   it('every new root reject vector keeps its named class through the root codec', () => {

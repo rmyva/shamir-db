@@ -20,7 +20,10 @@ import {
   cancelRequest,
   cancelTx,
   listShapeStats,
+  readAudit,
+  readLog,
   resetShapeStats,
+  serverMetrics,
 } from '../builders/admin/activity/wire.js';
 import {
   backupStatus,
@@ -36,6 +39,14 @@ import type { BatchResponse, TransactionInfo, IsolationLevel, DdlOpStatus } from
 import type { WireValue } from '../types/write/write.js';
 import type { ReadQuery } from '../types/read/query.js';
 import type { CreateCursorRequest, FetchNextRequest, CancelCursorRequest } from '../types/read/cursor.js';
+import type {
+  ReadAuditReply,
+  ReadAuditRequest,
+  ReadLogReply,
+  ReadLogRequest,
+  ServerMetricsReply,
+  ServerMetricsRequest,
+} from '../types/access/observe.js';
 import type { JournalHold, ReplRequest, ReplResponse } from '../types/stream/replication.js';
 import type {
   BackupStatusReceipt,
@@ -545,6 +556,28 @@ export class ShamirClient {
 
   resetShapeStats(db: string, repo: string, options?: CallOptions): Promise<void> {
     return operator.resetShapeStats(this.sender(options), db, resetShapeStats(repo));
+  }
+
+  /**
+   * Lines of the server's log, from memory or from the log file (superuser). To
+   * follow the log send the `continuation` of each reply with the next request;
+   * after `cursor_expired` begin again without it.
+   */
+  async readLog(db: string, request?: ReadLogRequest, options?: CallOptions): Promise<ReadLogReply> {
+    return operator.readLog(this.sender(options), db, readLog(request));
+  }
+
+  /**
+   * Records of the audit log, newest first (superuser). Only a missing
+   * `continuation` ends the walk; after `cursor_expired` begin again without it.
+   */
+  async readAudit(db: string, request?: ReadAuditRequest, options?: CallOptions): Promise<ReadAuditReply> {
+    return operator.readAudit(this.sender(options), db, readAudit(request));
+  }
+
+  /** The current metrics of the server as typed samples (superuser). */
+  async serverMetrics(db: string, request?: ServerMetricsRequest, options?: CallOptions): Promise<ServerMetricsReply> {
+    return operator.serverMetrics(this.sender(options), db, serverMetrics(request));
   }
 
   /** The journal holds of `repo`, kept for replicas' first loads (superuser). */

@@ -836,6 +836,65 @@ test('the backup and export calls are one execute request each', async () => {
   assert.deepEqual(sent.map(s => decodeRequest(s.bytes).op), new Array(6).fill('execute'));
 });
 
+test('the log, the audit log and the metrics of the server are one execute request each', async () => {
+  const { reply, decodeRequest } = await codec();
+  const line = { level: 'warn', target: 'shamir_server', message: 'refused', truncated: false };
+  const counts = { damaged_lines: 0, too_long_lines: 0, bytes_read: 0 };
+  const event = { event: 'restore', transport: 'tcp', user: 'alice', ip_subnet: '', result: 'ok' };
+  const client = start(
+    reply({
+      kind: 'read_log', records: [{ ...line, seq: 1n, time_ns: 5n }], continuation: 'next', ring_id: 7n,
+      lost: 3n, restarted: false, ...counts, truncated: true,
+    }),
+    reply({
+      kind: 'read_audit',
+      // The details are nil as MessagePack.
+      records: [{ ...event, seq: 2n, time_ns: 5n, session_id_prefix: new Uint8Array(8).fill(1), details: Uint8Array.of(0xc0) }],
+      ...counts, damaged_files: [], unreadable_files: ['audit.log.1'],
+    }),
+    reply({
+      kind: 'server_metrics',
+      samples: [{ name: 'shamir_lag', labels: [], kind: 'gauge', value: { variant: 'gauge', 0: 1.5 } }],
+      total: 1n, truncated: false,
+    }),
+  );
+  // Identities, positions and times are `bigint` also when small, counters are numbers.
+  assert.deepStrictEqual(await client.readLog('shop', { min_level: 'warn', from_time_ns: 5n }), {
+    records: [{ ...line, seq: 1n, time_ns: 5n }], continuation: 'next', ring_id: 7n,
+    lost: 3, restarted: false, ...counts, truncated: true,
+  });
+  const audit = await client.readAudit('shop');
+  const [{ session_id_prefix: prefix, ...record }] = audit.records;
+  assert.deepEqual(Array.from(prefix), new Array(8).fill(1));
+  assert.deepStrictEqual({ ...audit, records: [record] }, {
+    records: [{ ...event, seq: 2n, time_ns: 5n, details: null }],
+    ...counts, damaged_files: [], unreadable_files: ['audit.log.1'],
+  });
+  assert.deepStrictEqual(await client.serverMetrics('shop', { name_prefix: 'shamir_' }), {
+    samples: [{ name: 'shamir_lag', labels: [], kind: 'gauge', value: { gauge: 1.5 } }], total: 1, truncated: false,
+  });
+  const ops = sent.map(s => decodeRequest(s.bytes).batch.queries['0'].op);
+  assert.deepEqual(ops.map(op => op.variant), ['read_log', 'read_audit', 'server_metrics']);
+  assert.deepEqual([ops[0].min_level, ops[0].from_time_ns, ops[2].name_prefix], ['warn', 5, 'shamir_']);
+});
+
+test('the reads of the server itself are refused where they cannot work', async () => {
+  const { reply } = await codec();
+  const { readLog, readAudit, Query } = await builders();
+  const own = code => error => error instanceof wrapper.ShamirDbError && error.code === code;
+  // A stale continuation: the walk begins again without it.
+  await assert.rejects(() => start(reply({ kind: 'error', code: 'cursor_expired' })).readAudit('shop', { continuation: 'old' }),
+    error => own('cursor_expired')(error) && wrapper.isCursorHandleLost(error) && !wrapper.isOutcomeUnknown(error));
+  const client = start();
+  await assert.rejects(() => client.readLog('shop', { limit: 0 }), RangeError);
+  await assert.rejects(() => client.readLog('shop', { from_time_ns: Date.now() * 1e6 }), RangeError);
+  // Joined by hand: `Batch.build` refuses these itself.
+  const beside = { id: 1, queries: { a: readLog(), b: Query.from('items').build() } };
+  await assert.rejects(() => client.execute('shop', beside), own('validation'));
+  await assert.rejects(() => client.txExecute('shop', 1, { id: 1, queries: { a: readAudit() } }), own('validation'));
+  assert.equal(sent.length, 0);
+});
+
 test('signOp tags an operation with the key of this session', async () => {
   const { ddl, canonicalBatchOp } = await builders();
   await connected();

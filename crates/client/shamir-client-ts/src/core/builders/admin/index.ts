@@ -7,5 +7,8 @@ export {
   cancelCursorAdmin,
   listShapeStats,
   resetShapeStats,
+  readLog,
+  readAudit,
+  serverMetrics,
 } from './activity/wire.js';
 export { listAuthKeys, beginAuthKeyEnrollment, addAuthKey, revokeAuthKey } from './auth-key/wire.js';
