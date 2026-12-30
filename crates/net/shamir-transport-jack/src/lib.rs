@@ -87,6 +87,10 @@ pub use config::{
     JackAuthenticationRefusal, JackConfigError, JackEncryption, JackLimits, JackServerConfig,
     JackServerEvent, JackServerObserver, JackTimeoutPhase,
 };
+#[cfg(feature = "testsupport")]
+#[doc(hidden)]
+pub use mcp_jack;
+
 pub use dispatch::{
     JackConnectionGate, JackDispatchError, JackDispatchFuture, JackDispatcher, JackKey,
     JackKeyStore, JackReply, JackServeDeps,

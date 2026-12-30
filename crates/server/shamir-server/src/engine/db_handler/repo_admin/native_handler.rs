@@ -1,8 +1,13 @@
+use shamir_connect::server::session::Session;
 use shamir_query_types::wire::preflight::raw_cursor::MAX_RAW_WIRE_DEPTH;
 use shamir_query_types::wire::preflight::{
     decode_db_request, peek_query_version, RequestDecodeError,
 };
-use shamir_query_types::wire::{DbRequest, NESTING_LIMIT_MARKER};
+use shamir_query_types::wire::{DbRequest, DbResponse, NESTING_LIMIT_MARKER};
+
+use super::admin::{check_destructive_hmacs, refused_admin_op};
+use super::cursor_handlers::error_response;
+use super::handler::{session_actor, ShamirDbHandler};
 
 /// Why a request body was refused before dispatch: the refusal label and a
 /// server-owned message.
@@ -55,4 +60,47 @@ pub(in crate::engine::db_handler) fn decode_request_gated(
             },
         }
     })
+}
+
+impl ShamirDbHandler {
+    /// The refusal a batch gets before any of its operations runs, as far as
+    /// that does not depend on field ids. A listener that registers field names
+    /// for its caller asks first, so that a refused request registers none.
+    pub(in crate::engine) async fn refused_before_names(
+        &self,
+        session: &Session,
+        request: &DbRequest,
+    ) -> Option<DbResponse> {
+        let (DbRequest::Execute {
+            query_version,
+            db,
+            batch,
+        }
+        | DbRequest::TxExecute {
+            query_version,
+            db,
+            batch,
+            ..
+        }) = request
+        else {
+            return None;
+        };
+        let refuse =
+            |code: &str, message: String| crate::db_handler::db_error_response(code, message);
+        if let Err(unsupported) = crate::version::check_query_lang(*query_version) {
+            return Some(refuse("unsupported_query_version", unsupported.to_string()));
+        }
+        if let Some(slot) = refused_admin_op(&self.db, session, batch).await {
+            let message = format!("query '{slot}' requires superuser (admin/auth op)");
+            return Some(refuse("permission_denied", message));
+        }
+        if let Err((slot, code, message)) = check_destructive_hmacs(session, db, batch) {
+            return Some(refuse(code, format!("query '{slot}': {message}")));
+        }
+        let rights = self
+            .db
+            .check_batch_rights(batch, session_actor(session), db)
+            .await;
+        rights.err().map(|error| error_response(&error))
+    }
 }

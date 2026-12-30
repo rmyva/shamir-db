@@ -60,7 +60,7 @@ fn documented_values_pass_through() {
     let session = project_session(&session_row("admin", "tcp")).expect("session projects");
     assert_eq!(session["user"], "admin");
     assert_eq!(session["transport"], "tcp");
-    for transport in ["ws", "ipc"] {
+    for transport in ["ws", "ipc", "quic", "jack"] {
         let row = project_session(&session_row("u-1_2", transport)).expect("projects");
         assert_eq!(row["transport"], transport, "documented transport");
         assert_eq!(row["user"], "u-1_2", "the principal rule passes");

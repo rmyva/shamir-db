@@ -4,7 +4,7 @@ use tempfile::TempDir;
 
 use crate::server_meta::{open_existing, ServerMetaStore};
 
-use super::{run, JackPublicKeyError};
+use super::{run, JackPublicKeyError, JackPublicKeyReport};
 
 #[test]
 fn creates_an_independent_answer_seed_once_and_survives_reopen() {
@@ -33,6 +33,24 @@ fn creates_an_independent_answer_seed_once_and_survives_reopen() {
     drop(keypair);
     drop(reopened);
     assert_eq!(run(temp.path()).expect("repeat"), first);
+}
+
+/// The clients of mcp-jack pin the base64url form without padding.
+#[test]
+fn the_key_is_shown_in_both_forms_beside_its_id() {
+    let report = JackPublicKeyReport {
+        public_key: [0xfb; 32],
+        key_id: "the id".to_owned(),
+    };
+    let lines: Vec<String> = report.to_string().lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines,
+        [
+            format!("public key: {}", "fb".repeat(32)),
+            format!("public key (base64url): {}", "-_v7".repeat(10) + "-_s"),
+            "key id: the id".to_owned(),
+        ]
+    );
 }
 
 #[test]

@@ -42,10 +42,12 @@ shamir-transport-ws = { path = "../../net/shamir-transport-ws" }
 shamir-transport-ipc = { path = "../../net/shamir-transport-ipc" }
 shamir-transport-quic = { path = "../../net/shamir-transport-quic" }
 shamir-transport-http = { path = "../../net/shamir-transport-http" }
+shamir-transport-jack = { path = "../../net/shamir-transport-jack" }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-db = { path = "../../engine/shamir-db" }
 shamir-query-types = { path = "../../query/shamir-query-types" }
 shamir-query-builder = { path = "../../query/shamir-query-builder" }
+shamir-query-named = { path = "../../query/shamir-query-named" }
 shamir-tx = { path = "../../storage/shamir-tx" }
 shamir-wal = { path = "../../storage/shamir-wal" }
 shamir-types = { path = "../../foundation/shamir-types", default-features = false }
@@ -90,9 +92,9 @@ hex = "0.4"
 # file via fs::read. Same version pin as shamir-connect/Cargo.toml.
 sha2 = "0.11"
 # JSON — used ONLY for the backup manifest (`manifest.json`), which is
-# deliberately human/tooling-readable rather than msgpack. This is NOT a
-# query/config surface, so it does not fall under the workspace's
-# builder-only rule.
+# deliberately human/tooling-readable rather than msgpack, and for the
+# refusals of the mcp-jack listener. This is NOT a query/config surface, so
+# it does not fall under the workspace's builder-only rule.
 serde_json = "1.0"
 
 # Secret-bearing newtypes (UserRecord::server_key uses Zeroizing<[u8; 32]>)
@@ -193,6 +195,10 @@ shamir-transport-tcp = { path = "../../net/shamir-transport-tcp" }
 # transport's test-only `QuicListener::stop`; dev-only, never in production.
 shamir-transport-quic = { path = "../../net/shamir-transport-quic", features = [
     "test-util",
+] }
+# The mcp-jack SDK for the listener's tests, which call it with a real client.
+shamir-transport-jack = { path = "../../net/shamir-transport-jack", features = [
+    "testsupport",
 ] }
 # Fluent request builder — used by e2e tests to construct read/write batches.
 shamir-query-builder = { path = "../../query/shamir-query-builder" }

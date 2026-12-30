@@ -143,9 +143,10 @@ security: {
         ## Per-source-IP cap on simultaneously-active connections.
         max_active_connections_per_ip: 100
     }
-    ## Experimental mcp-jack settings. No listener or key file is created
-    ## while disabled; enabling is refused because this build has no such listener.
+    ## Experimental mcp-jack listener: signed database requests, one login key
+    ## per caller. While disabled no port is open and no key is created.
     ## Pin the answer key with `shamir-server --config <file> jack-public-key`.
+    ## An IPv6 address needs two colons: `addr:: [::1]:7444`.
     jack_listener: {
         enabled: false
         addr: 127.0.0.1:7444

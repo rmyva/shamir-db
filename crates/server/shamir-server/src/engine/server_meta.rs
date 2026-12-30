@@ -464,6 +464,11 @@ impl ServerMetaStore {
         jack_answer::answer_key(self)
     }
 
+    /// The seed of that key, for the listener that signs with it.
+    pub(crate) fn jack_answer_seed(&self) -> Result<Zeroizing<[u8; 32]>, MetaError> {
+        jack_answer::answer_seed(self)
+    }
+
     /// Whether the optional answer seed exists, without creating it.
     #[cfg(test)]
     pub(crate) fn has_jack_answer_seed(&self) -> Result<bool, MetaError> {

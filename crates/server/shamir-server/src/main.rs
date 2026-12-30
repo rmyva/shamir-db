@@ -727,8 +727,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                 shamir_server::jack_public_key::run(&config.data_dir),
                 &access,
             )?;
-            println!("public key: {}", hex::encode(report.public_key));
-            println!("key id: {}", report.key_id);
+            println!("{report}");
             return Ok((0, false));
         }
         Some(Subcmd::ReplaceServerKey { yes, actor }) => {

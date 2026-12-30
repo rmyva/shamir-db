@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::config::{Config, ConfigError, JackEncryptionConfig, JackListenerConfig};
 
 fn base_config() -> String {
@@ -59,24 +61,85 @@ fn absent_and_disabled_jack_settings_default_without_enabling_listener() {
 }
 
 #[test]
-fn enabled_jack_refuses_at_check_for_start_with_a_clear_message() {
+fn an_enabled_listener_needs_an_address_and_an_audience() {
     let enabled = parse(
         "        enabled: true\n        addr: 127.0.0.1:7444\n        audience: db.example.com\n",
     );
-    let error = enabled
-        .check_for_start()
-        .expect_err("an enabled listener must be refused");
-    match error {
-        ConfigError::Validation(message) => {
-            assert!(
-                message.contains("security.jack_listener.enabled"),
-                "{message}"
-            );
-            assert!(message.contains("not supported yet"), "{message}");
-            assert!(message.contains("no mcp-jack listener"), "{message}");
+    enabled.check_for_start().expect("a complete listener");
+
+    for (body, needle) in [
+        ("        enabled: true\n", "`addr`"),
+        (
+            "        enabled: true\n        audience: db.example.com\n",
+            "`addr`",
+        ),
+        (
+            "        enabled: true\n        addr: 127.0.0.1:7444\n",
+            "audience",
+        ),
+    ] {
+        match parse(body).check_for_start() {
+            Err(ConfigError::Validation(message)) => {
+                assert!(message.contains("security.jack_listener."), "{message}");
+                assert!(message.contains(needle), "expected {needle} in {message}");
+            }
+            other => panic!("expected a validation error, got {other:?}"),
         }
-        other => panic!("expected a startup configuration refusal, got {other:?}"),
     }
+}
+
+/// ktav reads a value that starts with `[` as an array, so an IPv6 address is
+/// written after the raw marker `::`.
+#[test]
+fn an_ipv6_address_with_a_port_is_written_after_two_colons() {
+    let raw = parse(
+        "        enabled: true\n        addr:: [::1]:7444\n        audience: db.example.com\n",
+    );
+    assert_eq!(raw.security.jack_listener.addr, "[::1]:7444");
+    raw.check_for_start().expect("an IPv6 listener");
+
+    let plain = config("        addr: [::1]:7444\n        audience: db.example.com\n");
+    assert!(ktav::from_str::<Config>(&plain).is_err());
+}
+
+#[test]
+fn limits_beyond_what_the_clients_and_the_sessions_take_are_refused() {
+    for (member, most) in [
+        ("max_request_bytes", 16 * 1024 * 1024),
+        ("max_reply_bytes", 1024 * 1024),
+        ("idle_timeout_secs", 900),
+    ] {
+        parse(&format!("        {member}: {most}\n"))
+            .validate()
+            .expect("the highest value");
+        let error = parse(&format!("        {member}: {}\n", most + 1)).validate();
+        assert!(
+            matches!(&error, Err(ConfigError::Validation(message)) if message.contains(member)),
+            "{error:?}"
+        );
+    }
+    let error = parse("        max_reply_bytes: 1023\n").validate();
+    assert!(error.is_err(), "a refusal would not fit");
+}
+
+/// The transport gets the limits of the settings, and more time than the
+/// longest query may take.
+#[test]
+fn the_transport_gets_the_settings() {
+    let cfg = parse(concat!(
+        "        addr: 127.0.0.1:7444\n",
+        "        audience: db.example.com\n",
+        "        max_request_bytes: 4096\n",
+        "        max_reply_bytes: 2048\n",
+    ));
+    let transport = cfg.security.jack_listener.transport(60);
+    let transport = transport.expect("valid settings");
+    assert_eq!(transport.addr(), "127.0.0.1:7444".parse().unwrap());
+    assert_eq!(transport.audience(), "db.example.com");
+    let limits = transport.limits();
+    assert_eq!(limits.max_body_bytes, 4096);
+    assert_eq!(limits.max_response_bytes, 2048);
+    assert!(limits.dispatch_timeout > Duration::from_secs(60));
 }
 
 #[test]

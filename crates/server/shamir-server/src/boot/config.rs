@@ -272,8 +272,8 @@ pub struct SecurityConfig {
     #[serde(default)]
     #[serde(deserialize_with = "sections::cursors")]
     pub cursors: CursorLimitsConfig,
-    /// Experimental mcp-jack listener settings. Disabled until its server
-    /// implementation is available; enabled configuration is refused.
+    /// Experimental listener for signed mcp-jack requests over HTTP. Off by
+    /// default.
     #[serde(default)]
     #[serde(deserialize_with = "sections::jack_listener")]
     pub jack_listener: JackListenerConfig,

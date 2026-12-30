@@ -59,7 +59,9 @@ fn key_admin_channel(session: &Session) -> KeyAdminChannel {
         (TransportKind::WebSocket | TransportKind::Quic, BindingMode::TlsNoExport) => {
             KeyAdminChannel::Browser
         }
-        (TransportKind::Tcp | TransportKind::WebSocket | TransportKind::Quic, _) => {
+        // Every mcp-jack request is signed with a login key of the account.
+        (TransportKind::Jack, _)
+        | (TransportKind::Tcp | TransportKind::WebSocket | TransportKind::Quic, _) => {
             KeyAdminChannel::Native
         }
     }

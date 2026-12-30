@@ -49,6 +49,11 @@ impl fmt::Display for ReplaceServerKeyReport {
             writeln!(f, "new jack answer public key: {}", hex::encode(public_key))?;
             writeln!(
                 f,
+                "new jack answer public key (base64url): {}",
+                super::jack_public_key::base64url(&public_key)
+            )?;
+            writeln!(
+                f,
                 "jack answer key id: {}",
                 shamir_server_security::jack_key_id(&public_key)
             )?;

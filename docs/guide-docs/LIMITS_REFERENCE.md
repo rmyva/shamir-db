@@ -64,16 +64,19 @@ This reference separates fixed implementation ceilings from configurable default
 
 ## Experimental mcp-jack settings
 
-The mcp-jack integration is experimental and unaudited; this build has no such listener yet. `security.jack_listener.enabled: true` is refused by startup and `shamir-server --config <file> check`. When disabled, no JACK port is opened and no signing-key file is created.
+The mcp-jack integration is experimental and unaudited. `security.jack_listener.enabled: true` starts its listener and needs `addr` and `audience`; startup and `shamir-server --config <file> check` refuse incomplete or invalid settings, and a listener that cannot bind fails the start. When disabled, no JACK port is opened, no signing key is created and the user directory keeps no index of key ids.
 
 | Area | Limit / default | Source and enforcement | Observed behavior |
 |---|---|---|---|
-| JACK request body | 1 MiB (`security.jack_listener.max_request_bytes`) | `JackListenerConfig` in `crates/server/shamir-server/src/boot/config/jack_listener.rs`; checked by `Config::validate` | Zero is refused. Not enforced yet: this build has no listener. |
-| JACK reply body | 1 MiB (`security.jack_listener.max_reply_bytes`) | Same configuration and validation | Zero is refused. Not enforced yet: this build has no listener. |
-| JACK session idle | 900 seconds / 15 minutes (`security.jack_listener.idle_timeout_secs`) | Same configuration and validation | Zero is refused. Not enforced yet: this build has no listener. |
+| JACK request body | 1 MiB (`security.jack_listener.max_request_bytes`) | `JackListenerConfig` in `crates/server/shamir-server/src/boot/config/jack_listener.rs`; checked by `Config::validate`; enforced by `crates/net/shamir-transport-jack` | 1 byte to 16 MiB. A larger body is refused before the request runs. |
+| JACK reply body | 1 MiB (`security.jack_listener.max_reply_bytes`) | Same configuration and validation; `crates/server/shamir-server/src/engine/server/jack/request/flow.rs` | 1024 bytes to 1 MiB: clients refuse a larger reply. A longer reply becomes the error `result_too_large`, whose `outcome` says whether the request took effect. |
+| JACK session idle | 900 seconds / 15 minutes (`security.jack_listener.idle_timeout_secs`) | Same configuration and validation; `crates/server/shamir-server/src/engine/server/jack/identity/key_sessions.rs` | 1 to 900 seconds: the session of an unused key ends and its open transaction rolls back. |
+| JACK requests of one address | 3,000 per minute | `REQUESTS_PER_ADDRESS_AND_MINUTE`, `crates/server/shamir-server/src/boot/config/jack_listener.rs` | Further connections of the address are refused until the minute is over. The connection limits of the server count too. |
+| JACK time of one request | `security.query_limits.max_execution_time_secs` + 30 seconds | `TIME_BESIDE_EXECUTION`, same file | The caller is told that the outcome is unknown. |
+| New field names of one JACK request | 4,096 | `MAX_TOUCHES`, `crates/server/shamir-server/src/engine/server/jack/request/dictionaries.rs` | `validation`, nothing executed: write in parts. |
 | JACK encryption | `required` | `JackEncryptionConfig` and `jack_listener::validate` | `optional` is accepted only when a configured bind address is loopback; public addresses are refused. |
 
-The address is an optional `SocketAddr`; a non-empty malformed value is refused, and configuring an address requires a nonempty `audience`. The audience is explicit and may not contain control characters. The `jack-public-key` offline command creates the server answer-signing key if absent and prints its public key and key id for out-of-band pinning. `key enroll --key-file` accepts an exact 32-byte raw seed or the existing 64-character hex form. `replace-server-key` rotates an existing answer key. These settings do not bind or create files while `enabled` is false.
+The address is a `SocketAddr`; a non-empty malformed value is refused, and configuring an address requires a nonempty `audience`. An IPv6 address with a port starts with `[`, which ktav reads as an array: write it after two colons, `addr:: [::1]:7444`. The audience is explicit and may not contain control characters. The `jack-public-key` offline command creates the server answer-signing key if absent and prints its public key, in hex and in the base64url form mcp-jack clients pin, and its key id. `key enroll --key-file` accepts an exact 32-byte raw seed or the existing 64-character hex form. `replace-server-key` rotates an existing answer key. These settings do not bind or create files while `enabled` is false.
 
 ## What the limits do not cover
 

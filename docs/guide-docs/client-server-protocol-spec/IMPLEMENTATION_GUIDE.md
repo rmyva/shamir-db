@@ -299,7 +299,9 @@ Audit-line (одна запись на строку, no inner whitespace в prod
 
 **Sessions:** `session_evicted{reason}`.
 
-**Вход и переподключение:** `auth_success` и `auth_failed`; для входа по ключу и переподключения результат равен `key_login` и `reconnect`.
+**Вход и переподключение:** `auth_success` и `auth_failed`; для входа по ключу и переподключения результат равен `key_login` и `reconnect`. Первая сессия ключа на слушателе mcp-jack записывается так же (transport `jack`, в `details` — `kid` ключа, `ip_subnet` пуст).
+
+**Потерянный ответ:** `jack_reply_lost` — запись (write) через mcp-jack могла выполниться, а вызвавший ответа не получил: `result: lost` (не дождался) или `not_shown` (ответ не поместился), в `details` — `kid`, `request_id`, `operation`.
 
 **Rotation** (не реализовано: команд нет): `rotate_server_identity`, `rotate_server_secret`, `rotate_audit_chain_key`.
 

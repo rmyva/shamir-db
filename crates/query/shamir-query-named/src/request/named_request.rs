@@ -6,6 +6,7 @@ use std::sync::Arc;
 use shamir_query_types::batch::BatchLimits;
 use shamir_query_types::wire::preflight::numeric_caps::NumericPreflightError;
 use shamir_query_types::wire::preflight::{decode_db_request, RequestDecodeError};
+use shamir_query_types::wire::DbRequest;
 
 use super::repos::{reads_only, scope_repos};
 use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
@@ -42,6 +43,13 @@ impl fmt::Debug for NamedRequest {
 /// Parse the named JSON of one `DbRequest`. A request the decoder of the server
 /// refuses is refused here, before it asks for a name.
 pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
+    parse_with_draft(bytes).map(|(request, _)| request)
+}
+
+/// [`parse`], with the request as the decoder of the server read it on the way.
+/// Its field ids and dictionaries are made up, everything else is what will be
+/// sent: a caller can judge the operations before it registers a name.
+pub fn parse_with_draft(bytes: &[u8]) -> Result<(NamedRequest, DbRequest), NamedError> {
     let root = json::parse(bytes)?;
     let mut request = NamedRequest {
         reads_only: reads_only(&root)?,
@@ -55,7 +63,7 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
     // ids are made up, all else is what will be sent.
     let collector = Collector::default();
     let trial = encode(&request.lower(&collector)?)?;
-    decode_db_request(&trial).map_err(|error| undecodable(&error))?;
+    let draft = decode_db_request(&trial).map_err(|error| undecodable(&error))?;
     let mut named = collector.into_repos();
     request.reply = Arc::new(reply_root(&request.root, tables()?)?);
     for repo in &request.scope_repos {
@@ -67,7 +75,7 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
         request.wanted.repos.insert(repo, names);
     }
     check_repos(&request.scope_repos)?;
-    Ok(request)
+    Ok((request, draft))
 }
 
 impl NamedRequest {

@@ -26,7 +26,7 @@ mod tables;
 
 pub use json::{NamedError, NamedErrorKind};
 pub use reply::{render, wanted_ids, IdNames, Ids, ReplyPlan, RepoIds, WantedIds};
-pub use request::{parse, NameUse, NamedRequest, Names, RepoNames, Wanted};
+pub use request::{parse, parse_with_draft, NameUse, NamedRequest, Names, RepoNames, Wanted};
 
 #[cfg(test)]
 mod tests;

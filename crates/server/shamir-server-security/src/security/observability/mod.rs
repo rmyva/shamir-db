@@ -495,6 +495,7 @@ async fn spawn_serving(
     // attaches metadata, the counter itself remains absent from the
     // exporter's output until first touched.
     export::activity::process::register_process_counters();
+    export::activity::jack::describe_jack_metrics();
 
     // #984 — degraded (non-Ready) index count gauge. O(number of
     // indexes across ALREADY-OPEN tables), in-memory only, zero store
