@@ -60,6 +60,8 @@ def numeric_packages(root=ROOT):
         pkg("shamir-wire-derive", directory="crates/query/shamir-wire-derive", root=root),
         pkg("shamir-query-types", directory="crates/query/shamir-query-types",
             deps=[("shamir-wire-derive", {})], root=root),
+        # Without its Cargo edge to the types: here only the declared edge counts.
+        pkg("shamir-query-named", directory="crates/query/shamir-query-named", root=root),
         pkg("shamir-connect", directory="crates/net/shamir-connect", root=root),
         pkg("shamir-client", directory="crates/client/shamir-client",
             deps=[("shamir-query-types", {}), ("shamir-connect", {})], root=root),
@@ -279,12 +281,14 @@ class DeclaredEdgeAndPathRuleTest(unittest.TestCase):
                                               "../../matrix/edges.toml"),
                                   encoding="utf-8").read())
         packages = [pkg("shamir-query-types", directory="crates/query/shamir-query-types"),
+                    pkg("shamir-query-named", directory="crates/query/shamir-query-named"),
                     addon_package()]
         dictionary = select(["docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"],
                            packages, config)
         self.assertEqual(dictionary["scope"], "bounded")
         self.assertEqual({item["name"] for item in dictionary["crates"]},
-                         {"shamir-query-types", "shamir-client-node"})
+                         {"shamir-query-types", "shamir-query-named", "shamir-client-node"})
+        self.assertTrue(crate(dictionary, "shamir-query-named")["lib"])
         self.assertTrue(crate(dictionary, "shamir-query-types")["lib"])
         self.assertTrue(crate(dictionary, "shamir-client-node")["integration"] == "all")
         self.assertTrue(dictionary["flags"]["ts"])
@@ -634,7 +638,7 @@ class NumericWireLiveReaderTest(unittest.TestCase):
     def test_dictionary_only_selects_rust_oracle_ts_and_addon_reader(self):
         result = select([DICTIONARY], self.packages, self.config)
         self.assertEqual({item["name"] for item in result["crates"]},
-                         {"shamir-query-types", "shamir-client-node"})
+                         {"shamir-query-types", "shamir-query-named", "shamir-client-node"})
         self.assertTrue(crate(result, "shamir-query-types")["lib"])
         self.assertEqual(crate(result, "shamir-client-node")["integration"], "all")
         self.assertTrue(result["flags"]["ts"])
