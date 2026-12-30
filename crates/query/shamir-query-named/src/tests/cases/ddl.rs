@@ -307,7 +307,7 @@ fn indexes() -> Vec<Case> {
                 "request_id": "8DfbjXLth7APvt3qQPgtf"
             }"#,
             MAIN,
-            ddl::rename_index("by_city", "city", "users")
+            ddl::rename_index("users", "by_city", "city")
                 .request_id(request_id)
                 .build(),
         ),
