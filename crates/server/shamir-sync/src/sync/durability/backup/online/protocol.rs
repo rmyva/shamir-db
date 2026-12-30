@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use super::super::offline::verify_writer_snapshot;
+use super::super::offline::{manifest_digest, verify_writer_snapshot, WriterSnapshotError};
 #[cfg(test)]
 use super::copy_engine::test_seams;
 use super::copy_engine::{self, CopiedFile, CopyError, CopyOptions, CopyPassResult, SealGate};
@@ -923,20 +923,20 @@ fn run_steps(
     // unmanifested-file and stamp agreement checks, so the former
     // pre-pass over `files` is gone (WAL segments are still re-hashed by
     // the verifier's WAL check).
-    let raw = fs::read_to_string(dest_dir.join("manifest.json"))
-        .map_err(|error| failed(BackupStage::Verifying, error))?;
-    manifest::decode(&raw).map_err(|error| failed(BackupStage::Verifying, error))?;
-    verify_writer_snapshot(dest_dir).map_err(|error| {
-        failed(
+    #[cfg(test)]
+    test_seams::fire_before_writer_verify(dest_dir);
+    let verified_digest = verify_writer_snapshot(dest_dir).map_err(|error| match error {
+        WriterSnapshotError::Read(error) => failed(BackupStage::Verifying, error),
+        WriterSnapshotError::Decode(error) => failed(BackupStage::Verifying, error),
+        WriterSnapshotError::Verify(error) => failed(
             BackupStage::Verifying,
             OnlineBackupFailure::Verify(error.to_string()),
-        )
+        ),
     })?;
-    // The verifier reopens the manifest: it must be the bytes read above,
-    // or the payload was checked against a different manifest.
-    let verified = fs::read_to_string(dest_dir.join("manifest.json"))
-        .map_err(|error| failed(BackupStage::Verifying, error))?;
-    if verified != raw {
+    // The verifier consumed the same bytes the writer encoded; compare their
+    // digests so a replaced manifest cannot authenticate a different snapshot.
+    let encoded_digest = manifest_digest(encoded.as_bytes());
+    if verified_digest != encoded_digest {
         return Err(failed(
             BackupStage::Verifying,
             OnlineBackupFailure::Verify("manifest.json changed during self-verification".into()),

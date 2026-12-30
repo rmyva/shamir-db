@@ -5,12 +5,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use shamir_connect::common::crypto::Ed25519Keypair;
+use shamir_connect::server::admin::UserDirectory;
 use shamir_sync::format_stamp::{write_stamp, EpochPolicy, FormatStamp};
 
 use crate::config::{
     Config, KdfConfig, ListenerConfig, ListenerKind, LoggingConfig, ProfileKind, TlsConfig,
 };
 use crate::server::ServerLauncher;
+use crate::user_directory::{jack_key_id, FjallUserDirectory, JackKeyLookup};
 
 /// Fixed timestamp for reproducible fixtures.
 pub const FIXTURE_UNIX_MS: u64 = 1_700_000_000_000;
@@ -148,4 +151,52 @@ pub fn add_data_entry(dir: &Path) -> PathBuf {
     let p = dir.join("server_meta");
     fs::create_dir_all(&p).expect("create server_meta");
     p
+}
+
+/// Fixed Ed25519 public keys for offline restore and reset fixtures.
+pub fn jack_fixture_keys(seeds: &[u8]) -> Vec<[u8; 32]> {
+    seeds
+        .iter()
+        .map(|seed| Ed25519Keypair::from_seed(&[*seed; 32]).public_bytes())
+        .collect()
+}
+
+/// Check each Jack lookup against the matching persisted key and account metadata.
+pub fn assert_jack_lookups_match_records(
+    directory: &FjallUserDirectory,
+    username: &str,
+    keys: &[[u8; 32]],
+) {
+    let user_id = directory.user_id(username).expect("fixture user id");
+    let metadata = directory
+        .auth_credential_metadata(username)
+        .expect("fixture user metadata")
+        .expect("fixture account");
+    let records = directory
+        .list_auth_keys(username)
+        .expect("fixture authentication keys");
+    for public_key in keys {
+        let key_id = jack_key_id(public_key);
+        let matching: Vec<_> = records
+            .iter()
+            .filter(|record| record.public_key.as_slice() == &public_key[..])
+            .collect();
+        assert_eq!(matching.len(), 1, "one persisted record for {key_id}");
+        let record = matching[0];
+        let expected = if record.is_active()
+            && record.credential_version == metadata.credential_epoch
+            && !metadata.credentials_quarantined
+            && !metadata.imported_disabled
+        {
+            JackKeyLookup::One {
+                user_id,
+                kid: record.kid.clone(),
+                public_key: *public_key,
+                credential_epoch: metadata.credential_epoch,
+            }
+        } else {
+            JackKeyLookup::Absent
+        };
+        assert_eq!(directory.lookup_jack_key(&key_id), expected, "{key_id}");
+    }
 }

@@ -462,6 +462,7 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
             | Subcmd::ReleaseQuarantine { .. }
             | Subcmd::RecoverSuperuser { .. }
             | Subcmd::ReplaceServerKey { .. }
+            | Subcmd::JackPublicKey
             | Subcmd::Backup { .. }
             | Subcmd::LogicalExport(_)
             | Subcmd::LogicalImport(_)
@@ -719,6 +720,15 @@ async fn run_async(cli: Cli) -> anyhow::Result<(u8, bool)> {
                  password (the old password is the token)",
                 report.user
             );
+            return Ok((0, false));
+        }
+        Some(Subcmd::JackPublicKey) => {
+            let report = explained(
+                shamir_server::jack_public_key::run(&config.data_dir),
+                &access,
+            )?;
+            println!("public key: {}", hex::encode(report.public_key));
+            println!("key id: {}", report.key_id);
             return Ok((0, false));
         }
         Some(Subcmd::ReplaceServerKey { yes, actor }) => {

@@ -64,6 +64,7 @@ const KEY_SECRETS: &str = "secrets";
 const KEY_AUDIT_CHAIN: &str = "audit_chain";
 const KEY_TICKET: &str = "ticket";
 const KEY_IDENTITY: &str = "identity";
+const KEY_JACK_ANSWER: &str = "jack_answer_v1";
 const KEY_BOOTSTRAP: &str = "bootstrap";
 const KEY_AUDIT_CHECKPOINT: &str = "audit_checkpoint";
 const KEY_TIMES: &str = "times";
@@ -214,13 +215,20 @@ impl core::fmt::Debug for ServerMetaStore {
             .field("audit_chain_key", &"<REDACTED>")
             .field("ticket_key", &"<REDACTED>")
             .field("ed25519_seed", &"<REDACTED>")
+            .field("jack_answer_seed", &"<REDACTED:32>")
             .field("bootstrap_token_hash", &"<REDACTED>")
             .field("last_audit_hmac", &"<REDACTED>")
             .finish()
     }
 }
+pub(crate) fn validate_jack_answer_for_replace(store: &ServerMetaStore) -> Result<(), MetaError> {
+    jack_answer::validate_for_replace(store)
+}
+
 #[path = "../boot/config/diagnostics/backup_online/adapter/open_existing.rs"]
 mod existing_open;
+#[path = "../boot/config/diagnostics/backup_online/adapter/jack_answer.rs"]
+mod jack_answer;
 pub(crate) use existing_open::open_existing;
 #[cfg(test)]
 pub(crate) use existing_open::rotate_meta_memtable_for_test;
@@ -447,6 +455,19 @@ impl ServerMetaStore {
             .read_blob(KEY_IDENTITY)?
             .ok_or(MetaError::NotInitialised(KEY_IDENTITY))?;
         Ok(bytes32(&p.current_seed))
+    }
+
+    /// Read or durably create the independent Ed25519 answer key.
+    pub fn jack_answer_key(
+        &self,
+    ) -> Result<shamir_connect::common::crypto::Ed25519Keypair, MetaError> {
+        jack_answer::answer_key(self)
+    }
+
+    /// Whether the optional answer seed exists, without creating it.
+    #[cfg(test)]
+    pub(crate) fn has_jack_answer_seed(&self) -> Result<bool, MetaError> {
+        jack_answer::has_seed(self)
     }
 
     /// Rehydrated [`ServerIdentityState`].
@@ -682,11 +703,14 @@ impl ServerMetaStore {
         self.persist()
     }
 
-    /// For a stolen copy of this store: a new identity key (version + 1, no
-    /// previous key, no overlap), `server_secret`, `lockout_secret` and ticket
-    /// key, in one atomic durable batch. The audit-chain key stays, the
-    /// retained history verifies with it alone. Returns the new key version.
-    pub(crate) fn replace_stolen_keys(&self, now_ns: u64) -> Result<u64, MetaError> {
+    /// For a stolen copy of this store: replace all established key material
+    /// and the optional Jack answer key in one durable batch. A missing answer
+    /// row stays missing. Returns the new identity version and answer public
+    /// key, if the answer key existed.
+    pub(crate) fn replace_stolen_keys(
+        &self,
+        now_ns: u64,
+    ) -> Result<(u64, Option<[u8; 32]>), MetaError> {
         let _guard = self.write_lock.lock();
         let prior: PersistedIdentity = self
             .get(KEY_IDENTITY)?
@@ -708,6 +732,7 @@ impl ServerMetaStore {
             ticket_key_previous: None,
             ticket_key_rotated_at_ns: now_ns,
         };
+        jack_answer::validate_for_replace(self)?;
         let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
         for (key, bytes) in [
             (KEY_IDENTITY, encode(KEY_IDENTITY, &identity)?),
@@ -716,9 +741,10 @@ impl ServerMetaStore {
         ] {
             batch.insert(&self.meta, key.as_bytes(), bytes.as_slice());
         }
+        let answer_public = jack_answer::rotate_for_replace(self, &mut batch)?;
         batch.commit()?;
         self.persist()?;
-        Ok(identity.current_version)
+        Ok((identity.current_version, answer_public))
     }
 
     /// Background-task callback after the 7-day overlap completes.
@@ -932,6 +958,12 @@ impl ServerMetaStore {
 fn encode<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>, MetaError> {
     rmp_serde::to_vec_named(value)
         .map_err(|e| MetaError::Encoding(format!("rmp encode {key}: {e}")))
+}
+
+pub(crate) fn fresh_seed() -> Result<Zeroizing<[u8; 32]>, MetaError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    try_random_bytes(seed.as_mut())?;
+    Ok(seed)
 }
 
 fn fresh_key() -> Result<Zeroizing<Vec<u8>>, MetaError> {

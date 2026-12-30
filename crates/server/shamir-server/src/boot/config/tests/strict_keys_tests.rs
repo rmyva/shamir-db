@@ -281,6 +281,7 @@ fn a_misspelt_key_in_any_block_is_refused_naming_key_and_block() {
         ("security.query_limits", "max_ofset: 1"),
         ("security.tx", "max_tx_byte: 1"),
         ("security.cursors", "idle_timeout_sec: 1"),
+        ("security.jack_listener", "max_request_byte: 1"),
         ("replication", "upstream_pin: x"),
         ("read_cache", "max_byte: 1"),
     ];

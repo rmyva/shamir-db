@@ -20,8 +20,8 @@ use super::super::parallel::{
     chunks_in_flight_for_test, logical_value_bytes_for_test, max_unsent_bytes_for_test,
     record_item_bytes_for_test, run_inner_for_test, ActiveNames, RunCounters,
 };
-use super::super::record::check_record_order;
-use super::super::stage_load::counter_fields_for_test;
+use super::super::record::{check_record_order, LoadContext};
+use super::super::stage_load::{counter_fields_for_test, load_records_serial_for_test};
 
 fn key(seed: u8) -> Vec<u8> {
     // 16-byte record ids whose low byte carries the ordering; the leading
@@ -252,11 +252,12 @@ async fn unsent_buffer_budget_bounds_many_repository_remainders() {
 
 /// Repository switches send each previous tail and commit it before the
 /// assigned worker starts another repository; complete-chunk and EOF tails
-/// each appear exactly once in the dispatch trace.
+/// each appear exactly once in the dispatch trace. Twelve repositories with
+/// ten rows each check all rows while keeping worker transaction state bounded.
 #[tokio::test]
 async fn repository_switches_bound_open_transactions_and_flush_exact_tail_chunks() {
-    const REPOSITORIES: usize = 24;
-    const RECORDS_PER_REPOSITORY: usize = 5;
+    const REPOSITORIES: usize = 12;
+    const RECORDS_PER_REPOSITORY: usize = 10;
     let root = tempfile::tempdir().unwrap();
     let repositories: Vec<String> = (0..REPOSITORIES)
         .map(|index| format!("repo-{index:03}"))
@@ -294,14 +295,73 @@ async fn repository_switches_bound_open_transactions_and_flush_exact_tail_chunks
         "each worker must have at most one cached transaction"
     );
 
+    let db = home.get_db("app").unwrap();
+    for repository in &repositories {
+        let table = db.get_table(repository, "rows").await.unwrap();
+        assert_eq!(table.count().await.unwrap(), RECORDS_PER_REPOSITORY);
+        for ordinal in 0..RECORDS_PER_REPOSITORY {
+            let mut raw_key = vec![0; 16];
+            raw_key[8..].copy_from_slice(&(ordinal as u64).to_be_bytes());
+            table
+                .get(RecordId(raw_key.try_into().unwrap()))
+                .await
+                .unwrap();
+        }
+    }
+
     let trace = { counters.chunk_trace.lock().unwrap().clone() };
     assert_eq!(trace.len(), REPOSITORIES);
     assert!(
         trace
             .iter()
             .all(|(_, rows)| *rows == RECORDS_PER_REPOSITORY),
-        "every repository switch must flush exactly its five-row tail: {trace:?}"
+        "every repository switch must flush exactly its ten-row tail: {trace:?}"
     );
+
+    let serial_root = tempfile::tempdir().unwrap();
+    let serial_repositories: Vec<String> = (0..REPOSITORIES)
+        .map(|index| format!("serial-{index:03}"))
+        .collect();
+    let serial_home = import_home(serial_root.path(), &serial_repositories).await;
+    let serial_artifact = write_ordered(
+        serial_root.path(),
+        &serial_repositories
+            .iter()
+            .map(|name| (name.as_str(), RECORDS_PER_REPOSITORY, 0))
+            .collect::<Vec<_>>(),
+    );
+    let mut serial_context = LoadContext::new(None, 32 * 1024 * 1024);
+    let (serial_records, _, serial_peak_open_transactions) = load_records_serial_for_test(
+        &serial_home,
+        "app",
+        &serial_artifact,
+        &CancellationToken::new(),
+        &mut serial_context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        serial_records,
+        (REPOSITORIES * RECORDS_PER_REPOSITORY) as u64
+    );
+    assert_eq!(serial_context.stats.tx_commits, REPOSITORIES as u64);
+    assert_eq!(
+        serial_peak_open_transactions, 1,
+        "serial repository switches must never leave more than one transaction open"
+    );
+    let serial_db = serial_home.get_db("app").unwrap();
+    for repository in &serial_repositories {
+        let table = serial_db.get_table(repository, "rows").await.unwrap();
+        assert_eq!(table.count().await.unwrap(), RECORDS_PER_REPOSITORY);
+        for ordinal in 0..RECORDS_PER_REPOSITORY {
+            let mut raw_key = vec![0; 16];
+            raw_key[8..].copy_from_slice(&(ordinal as u64).to_be_bytes());
+            table
+                .get(RecordId(raw_key.try_into().unwrap()))
+                .await
+                .unwrap();
+        }
+    }
 
     let boundary_root = tempfile::tempdir().unwrap();
     // Four workers: the fifth repository follows the full chunk on the first.
