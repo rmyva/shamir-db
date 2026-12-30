@@ -126,6 +126,16 @@ security: {
         ## Per-source-IP cap on simultaneously-active connections.
         max_active_connections_per_ip: 100
     }
+    ## Experimental mcp-jack is disabled. This build has no such listener; enabling is refused.
+    jack_listener: {
+        enabled: false
+        addr: 127.0.0.1:7444
+        audience: db.example.com
+        encryption: required
+        max_request_bytes: 1048576
+        max_reply_bytes: 1048576
+        idle_timeout_secs: 900
+    }
     query_limits: {
         ## Cumulative materialized bytes, including silent/nested results; no give-back.
         enforce_result_size: true

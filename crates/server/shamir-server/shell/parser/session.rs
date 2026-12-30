@@ -311,6 +311,27 @@ pub(super) fn read_credential_source(
     mode: Mode,
     ctx: &mut Ctx<'_>,
 ) -> Result<CredentialKey, ShellError> {
+    read_credential_source_inner(key_file, shell, mode, ctx, false)
+}
+
+/// Enrollment opts into exact-length raw seed parsing; key login retains its
+/// existing text/hex-only input behavior.
+pub(super) fn read_enrollment_credential_source(
+    key_file: Option<&str>,
+    shell: &ShellArgs,
+    mode: Mode,
+    ctx: &mut Ctx<'_>,
+) -> Result<CredentialKey, ShellError> {
+    read_credential_source_inner(key_file, shell, mode, ctx, true)
+}
+
+fn read_credential_source_inner(
+    key_file: Option<&str>,
+    shell: &ShellArgs,
+    mode: Mode,
+    ctx: &mut Ctx<'_>,
+    allow_raw_seed: bool,
+) -> Result<CredentialKey, ShellError> {
     check_secret_conflict(shell)?;
     if shell.secret_stdin || shell.secret_fd.is_some() || shell.secret_env.is_some() {
         return Err(ShellError::KeySourceRequired);
@@ -322,7 +343,11 @@ pub(super) fn read_credential_source(
         if !valid_key_path(path) {
             return Err(ShellError::Usage);
         }
-        return connect::read_credential_file(path, ctx.stderr);
+        return if allow_raw_seed {
+            connect::read_enrollment_credential_file(path, ctx.stderr)
+        } else {
+            connect::read_credential_file(path, ctx.stderr)
+        };
     }
     if shell.secret_prompt || mode == Mode::Interactive {
         return connect::read_credential_prompt(ctx.terminal, ctx.stderr);
