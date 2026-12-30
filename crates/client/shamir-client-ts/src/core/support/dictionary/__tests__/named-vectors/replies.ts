@@ -65,6 +65,10 @@ const columns = (values: readonly WireValue[], id?: string): WireValue => row(23
 const records = (...rows: WireValue[]): WireValue => map([[1, rows]]);
 const valued = (value: WireValue): WireValue => map([[1, []], [4, value]]);
 
+/** The result of a write that was committed as `version`. */
+const written = (version: number): WireValue =>
+  map([[0, map([[0, 1], [1, 0], [5, version - 1], [6, version], [7, true], [8, 0]])], [1, []]]);
+
 const batch = (...results: WireValue[]): Uint8Array => encoded(map([[
   DB_RESPONSE_IDS.batch.id,
   map([[0, map([
@@ -294,6 +298,24 @@ const own: readonly ReplyCase[] = [
     reply: batch(valued(fields([[2n, 'Ada'], [300n, ['Z', { f64: 1.5 }]]]))),
   },
   {
+    name: 'reply with a receipt',
+    answers: 'insert',
+    covers: ['DbResponse:batch'],
+    reply: batch(written(42)),
+  },
+  {
+    name: 'reply with a receipt in a nested batch',
+    answers: 'batch in a batch',
+    covers: ['Row:projection'],
+    reply: batch(records(columns([37])), valued(map([[0, written(42)]]))),
+  },
+  {
+    name: 'reply with the receipts of a loop',
+    answers: 'loop in another repository',
+    covers: ['DbResponse:batch'],
+    reply: batch(valued([map([[0, written(42)]]), map([[0, written(43)]])])),
+  },
+  {
     name: 'reply to an id of text',
     answers: 'batch with a name and an id of text',
     covers: ['DbResponse:batch'],
@@ -331,7 +353,8 @@ export const replyCases = (): readonly ReplyCase[] => [...sharedVectors(), ...ad
 
 // ── What the caller gets ────────────────────────────────────────────
 
-function refusalOf(kind: string, error: ShamirDbError): Members {
+/** The members of a refusal, as a row has them. */
+export function refusalOf(kind: string, error: ShamirDbError): Members {
   return {
     kind,
     code: error.code,

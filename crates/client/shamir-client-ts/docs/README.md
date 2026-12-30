@@ -1391,6 +1391,183 @@ that name was written. An older server sends neither.
 
 ---
 
+## Without a connection: the named form for mcp-jack
+
+A program that signs each request with [mcp-jack](https://www.npmjs.com/package/mcp-jack)
+has no session and no dictionaries. It builds requests with the same builders;
+`toNamedRequest` turns them into plain JSON with names, `fromNamedReply` turns
+the answer into the values `ShamirClient` gives. Both are pure functions, for
+Node and for the browser, and a bundler leaves them out where they are not used.
+The form itself is described in
+[`NAMED_FORM.md`](../../../query/shamir-query-named/NAMED_FORM.md).
+
+mcp-jack has not been audited independently, and its listener is experimental
+and off by default. This package does not depend on `mcp-jack`: install it
+beside this one.
+
+```ts
+import { readFileSync } from 'node:fs';
+import { ClientUserKey, client as jack } from 'mcp-jack';
+import {
+  Batch, Query, ShamirDbError, filter, fromNamedReply, toNamedRequest, write,
+  type NamedReply, type NamedRequest,
+} from '@shamir/client';
+
+const caller = jack.clientFromProfile(
+  {
+    url: 'http://db.example.com:7444/mcp', // `addr` of the listener
+    aud: 'db.example.com',                 // its `audience`
+    serverPublicKey,                       // printed by `shamir-server ... jack-public-key`
+  },
+  new ClientUserKey(readFileSync('login-key.seed')), // 32 bytes: a login key of a database user
+  { encryption: 'required' },
+);
+
+/** The server has one tool, `request`. */
+async function ask(request: NamedRequest): Promise<NamedReply> {
+  return fromNamedReply(await caller.callTool('request', request), request);
+}
+
+// A query, a batch or one operation, with the database it runs on.
+const reply = await ask(toNamedRequest(
+  Query.from('users').where(filter.gte('age', 18)),
+  { db: 'my_app' },
+));
+if (reply.kind === 'batch') {
+  console.log(reply.response.results._.records); // a single operation has the alias `_`
+}
+
+const transfer = toNamedRequest(
+  Batch.create()
+    .add('from', write.update('accounts').where(filter.eq('id', 'a')).set({ balance: 60 }))
+    .add('to', write.update('accounts').where(filter.eq('id', 'b')).set({ balance: 140 }))
+    .transactional(),
+  { db: 'my_app' },
+);
+for (let attempt = 1; ; attempt += 1) {
+  try {
+    await ask(transfer);
+    break;
+  } catch (error) {
+    if (!(error instanceof ShamirDbError)) throw error; // no answer: the outcome is unknown, see below
+    if (error.outcome === 'applied') break;
+    if (error.outcome === 'unknown') {
+      await compareBothAccounts(); // read them, then send only what is missing
+      break;
+    }
+    if (!error.retryable || attempt === 5) throw error; // correct what `error.code` names
+    await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
+  }
+}
+```
+
+The second argument of `fromNamedReply` is the request that was sent. An answer
+does not say which `value` holds the results of a nested batch or of a loop and
+which one a function returned. Without the request the receipts in such results
+keep plain numbers: `commit_version` is `42` there and `42n` everywhere else.
+
+### What to do after a refusal
+
+`fromNamedReply` throws a refusal as `ShamirDbError`. Its `outcome` and
+`retryable` are those of the answer, not derived from the code: the server knows
+what the request was.
+
+| `error.outcome` | What it left | What the program does next |
+|---|---|---|
+| `not_applied` | nothing | If `retryable` is `true`, send the same request again after a pause. Otherwise correct what `code` and `faults` name first. |
+| `applied` | all of it; only a later step failed, such as showing the answer | Go on as after a success. Never send it again. |
+| `unknown` | nothing, a part or all of it | Read what the request was to change, and send only what is missing. |
+
+- `error.faults` has the refused fields by name (`fields`), `error.reply` the
+  whole answer: `fault`, `details`, and `request_id`, the number to look for in
+  the audit log. A commit that did not happen has `error.transaction`.
+- An exception of `callTool` is no answer. After a `DestinationRefusedError`
+  nothing was sent. After any other one a write may have run: treat it as
+  `unknown`.
+- A `NamedFormError` of `fromNamedReply` means that the answer cannot be read;
+  the request has run. `isOutcomeUnknown(error)` is `true` for it, as for a
+  refusal with the outcome `unknown`.
+
+### Other requests
+
+A batch needs `{ db }`; every other request names its database itself. Cursors,
+point reads and login keys have their builders (`createCursor`, `fetchNext`,
+`getRecord`, `listAuthKeys`), and `dbRequest` has the rest:
+
+```ts
+await ask(toNamedRequest(createCursor('my_app', Query.from('users'), 100)));
+
+const opened = await ask(toNamedRequest(dbRequest.txBegin('my_app', 'main', 'serializable')));
+if (opened.kind === 'tx_opened') {
+  await ask(toNamedRequest(dbRequest.txExecute('my_app', opened.tx_handle, batch)));
+  await ask(toNamedRequest(dbRequest.txCommit('my_app', opened.tx_handle)));
+}
+```
+
+An open transaction lives 30 seconds without a call and a cursor 60. An agent
+that thinks longer uses one transactional batch, and pages by key
+(`Query.after`).
+
+The listener does not carry subscriptions, exports, replication, a password
+change and REST sessions. `ApplicationMigrationClient` needs a connection, too.
+
+### Destructive operations
+
+`dropTable`, `chmod`, `grantRole` and their like run only when they are
+confirmed. Their builders ask for a signer: without a connection it is
+`offlineSigner`, and it confirms nothing. The option `confirm` does, for every
+such operation of the request; without it the server answers `hmac_required`.
+`offlineSigner` is for the named form only: with a connection the client itself is
+the signer, and an operation built with `offlineSigner` is refused with
+`hmac_mismatch`.
+
+```ts
+const drop = ddl.dropTable(offlineSigner, 'my_app', 'main', 'old_table');
+await ask(toNamedRequest(drop, { db: 'my_app', confirm: true }));
+```
+
+### Values
+
+| In JavaScript | In the named form | Back |
+|---|---|---|
+| a safe integer, a fraction, a text, `null`, a boolean | itself | the same |
+| `bigint` | a number up to 2^53, else `{"$i64": "..."}` or `{"$u64": "..."}` | `number` up to 2^53, else `bigint` |
+| `Uint8Array` | `{"$bin": "..."}` | `Uint8Array` |
+| `5.0`, `-0` | the integers `5` and `0`, as a client with a connection sends them: JavaScript has one kind of number | `5`, `0` |
+| `float(5)`, `float(-0)`, `float(1e300)` | the float: `{"$f64": "5"}`, `{"$f64": "-0"}`, `{"$f64": "1e+300"}` | the number `5`, `-0`, `1e300` |
+| a decimal | its text, `'0.10'` | the text |
+| a field of a record left `undefined` | `null` | `null` |
+| a map with one key such as `{ $i64: 'x' }` | `{"$map": {"$i64": "x"}}`, so it stays data | the map |
+| a map such as `{ $fn: 'x' }` that no builder made, stored by `update` or `upsert` | `{"$map": {"$fn": "x"}}` | the map |
+
+`float` works with a connection, too. A row that is read and written back has its
+whole floats as integers: give them as `float(row.score)` where the column has to
+stay a float.
+
+What the form cannot carry exactly throws a `NamedFormError`, and nothing is
+sent:
+
+- `NaN` and infinity, a `number` beyond 2^53 (pass a `bigint` for an integer,
+  `float(n)` for a float), a stored integer beyond 64 bits;
+- a `Date` or a `Set`, an object to compare with that no `filter.*` made;
+- `undefined` where a value has to stand: to compare with, to bind, in the
+  arguments of a call or in the key of a page;
+- a new record (`insert`) with a field named `$ref`, `$fn`, `$query`, `$expr`,
+  `$cond`, `$param` or `$event`, at any depth;
+- a text or a name that was cut in the middle of a character, such as half of an
+  emoji.
+
+`error.place` is the path to it, written as the server writes one:
+`$.batch.queries._.values[0].age`. References between operations, limits and
+names are checked by the server.
+
+In Node, `@shamir/client-node` exports both functions too, as `async` ones:
+`await toNamedRequest(...)`, `await fromNamedReply(...)`. They take and refuse the
+same values and throw the `ShamirDbError` of that package; the builders and
+`float` come from `@shamir/client`.
+
+---
+
 ## Architecture
 
 The package has a platform-agnostic `core/` layer (types, client logic, builders) and two thin platform adapters (`platform/node.ts` → `ws` + `node:crypto`, `platform/browser.ts` → native `WebSocket` + `WebCrypto`; both take `WebTransport` from `platform/connect/webtransport/`). The entry points `index.ts` (Node) and `browser.ts` wire the shared `ShamirClient` to the appropriate platform. See [`TRANSPORT_SPEC.md`](./TRANSPORT_SPEC.md) for the wire protocol details.

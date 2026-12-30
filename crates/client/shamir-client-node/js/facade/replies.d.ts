@@ -8,7 +8,7 @@
  * logs are always a `bigint`. Field names are the ones of the wire.
  */
 
-import type { FieldFault } from '../wrapper.js';
+import type { CancelOutcome, FieldFault } from '../wrapper.js';
 
 /** A `u64`: `number` while exact, else `bigint`. */
 export type U64 = bigint | number;
@@ -454,3 +454,39 @@ export interface BackupStatusReceipt {
     };
   } | null;
 }
+
+/** One request in the named form: `arguments` of the tool `request` of a mcp-jack client. */
+export interface NamedRequest {
+  readonly op: string;
+  readonly [member: string]: unknown;
+}
+
+/** What `fromNamedReply` resolves with, told apart by `kind`; a refusal is thrown. */
+export type NamedReply =
+  | { kind: 'pong' | 'shape_stats_reset' | 'change_password_ok' }
+  | { kind: 'batch' | 'tx_batch'; response: BatchResponse }
+  | CursorPageReply
+  | CursorClosedReply
+  | ({ kind: 'tx_opened' } & TxOpened)
+  /** Always a committed one: any other is a refusal. */
+  | { kind: 'tx_committed'; transaction: CommittedTransaction }
+  | { kind: 'tx_rolled_back'; tx_handle: U64 }
+  | { kind: 'visibility_observed'; version: bigint; visibility: VisibilityState }
+  | { kind: 'record'; record: Row }
+  | { kind: 'ddl_op_status'; status: DdlOpStatus | null }
+  | { kind: 'cancel_outcome'; outcome: CancelOutcome }
+  | { kind: 'status'; status: OperatorStatus }
+  | { kind: 'activity_page'; page: ActivityPage }
+  | { kind: 'shape_stats_page'; page: ShapeStatsPage }
+  | { kind: 'user_created'; name: string; user_id: Uint8Array }
+  | { kind: 'superuser_set' | 'replicator_set'; user: string; on: boolean }
+  | { kind: 'sessions_ended'; count: number }
+  | AuthKeysListed
+  | AuthKeyEnrollmentChallenge
+  | { kind: 'auth_key_added'; key: AuthKeyView }
+  | { kind: 'auth_key_revoked'; kid: string }
+  /** Of clients with a connection; mcp-jack does not carry these. */
+  | {
+      kind: 'repl' | 'change_password_challenge' | 'rest_session_opened' | 'rest_nonces_issued';
+      [member: string]: unknown;
+    };

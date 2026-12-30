@@ -25,6 +25,7 @@
 //      subscriptions, point reads, operator calls, login keys and signing.
 //   9. **db(name)** (the facade of `@shamir/client`), receipts and
 //      `{ signal }` per call (`facade/`).
+//  10. **toNamedRequest / fromNamedReply** — the named form for mcp-jack.
 //
 // **Why a JS-side wrapper (task #519):** napi-rs 3.x async `#[napi]` fns
 // hard-pin the error type to `napi::Error<Status>`, so a structured error
@@ -40,7 +41,7 @@ const { decode } = require('@msgpack/msgpack');
 const native = require('../native/index.js');
 const { errorClasses, typed } = require('./errors.js');
 const {
-  snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric, executorCache,
+  copied, snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric, executorCache,
 } = require('./numeric.js');
 const { operations } = require('./operations.js');
 const { abortable } = require('./facade/abort.js');
@@ -481,6 +482,7 @@ function ownError(error) {
     const { unknownOutcome, retryable, clientAction } = error;
     Object.assign(own, { unknownOutcome, retryable, clientAction });
   }
+  if (error.outcome !== undefined) Object.assign(own, { outcome: error.outcome, reply: publicNumbers(error.reply) });
   if (error.transaction !== undefined) own.transaction = publicNumbers(error.transaction);
   return own;
 }
@@ -943,6 +945,24 @@ async function reconcileReceipts(receipts, observe) {
   return sdk.reconcileReceipts(receipts, observe);
 }
 
+/** `toNamedRequest` of `@shamir/client`, which checks the values; both arguments are copied before the `await`. */
+async function toNamedRequest(request, options) {
+  const copy = copied(typeof request?.build === 'function' ? request.build() : request);
+  const given = { ...options };
+  const sdk = await loadSdk();
+  return sdk.toNamedRequest(copy, given);
+}
+
+/** `fromNamedReply` of `@shamir/client`, with the numbers and the errors of this package. */
+async function fromNamedReply(reply, request) {
+  const sdk = await loadSdk();
+  try {
+    return publicNumbers(sdk.fromNamedReply(reply, request));
+  } catch (error) {
+    throw ownError(error);
+  }
+}
+
 Object.assign(ShamirClient.prototype, operations({
   native: native.ShamirClient.prototype,
   executorFor,
@@ -968,4 +988,6 @@ module.exports = {
   faultCodeClientAction,
   executeWithReceipts,
   reconcileReceipts,
+  toNamedRequest,
+  fromNamedReply,
 };

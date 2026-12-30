@@ -17,10 +17,14 @@ import {
   ShamirAbortError,
   executeWithReceipts,
   faultCodeClientAction,
+  fromNamedReply,
   isRetryableCode,
   reconcileReceipts,
+  toNamedRequest,
   type BatchResponse,
   type CursorStream,
+  type NamedReply,
+  type NamedRequest,
   type Subscription,
   type SubscriptionPush,
   type TransactionInfo,
@@ -289,6 +293,26 @@ export async function checkResults(client: ShamirClient): Promise<void> {
   console.log(changed, changedAt, found, ran, aliases, settled, serverVersion, opId, users, shapes);
   console.log(backupStage, labels, txId, abortCode, snapshot, floor, blocker);
   console.log(seqs, next, log.truncated, auditTimes, gauge);
+}
+
+// The named form, for a caller without a connection: type-level only, never called.
+export async function checkNamedForm(
+  callTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>,
+): Promise<void> {
+  const args: NamedRequest = await toNamedRequest({}, { db: 'db', confirm: true });
+  const reply: NamedReply = await fromNamedReply(await callTool('request', args), args);
+  if (reply.kind === 'batch') {
+    const ids: (string | undefined)[] = reply.response.results.r.records.map((row) => row._id);
+    console.log(ids);
+  } else if (reply.kind === 'tx_opened') {
+    const snapshot: bigint = reply.snapshot_version;
+    console.log(snapshot, reply.tx_handle);
+  }
+  const error = new ShamirDbError();
+  const outcome: 'not_applied' | 'applied' | 'unknown' | undefined = error.outcome;
+  const names: readonly string[] | undefined = error.faults[0]?.fields;
+  const status: 'committed' | 'aborted' | 'indeterminate' | undefined = error.transaction?.status;
+  console.log(args.op, outcome, names, status, error.reply?.request_id);
 }
 
 void check();

@@ -17,6 +17,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import type { MigrationFloat } from '../../builders/admin/schema-migration/model/float.js';
 import type { TableRefWire } from '../read/query.js';
 import type { Filter, FilterValue, EventField } from '../read/filter.js';
 
@@ -87,6 +88,8 @@ export type WriteValue =
   | number
   | bigint
   | string
+  /** `float(5)` */
+  | MigrationFloat
   | WriteValue[]
   | ComputedExpr
   | { [key: string]: WriteValue };

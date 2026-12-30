@@ -39,6 +39,8 @@ import type {
   CursorReply,
   DdlOpStatus,
   LogLevel,
+  NamedReply,
+  NamedRequest,
   OperatorStatus,
   PushData,
   QueryResult,
@@ -91,6 +93,8 @@ export interface FieldFault {
   readonly code: string;
   readonly repo?: number | bigint;
   readonly path?: readonly (number | bigint)[];
+  /** The names of `path`; absent when one of the ids has none. */
+  readonly fields?: readonly string[];
 }
 
 /** What the application should do about a fault. */
@@ -128,8 +132,15 @@ export declare class ShamirDbError extends Error {
   readonly faults: readonly FieldFault[];
   /** `true` where the refused batch may have left writes behind; then not `retryable`. */
   readonly unknownOutcome?: boolean;
-  /** The outcome of a `txCommit` that was not committed. */
-  readonly transaction?: TransactionInfo;
+  /** The outcome of a `txCommit` that was not committed; a named reply does not tell its `materialized`. */
+  readonly transaction?: Omit<TransactionInfo, 'materialized'> & { materialized?: boolean };
+  /**
+   * What the refused request left on the server: nothing, all of it, or nobody
+   * knows. Only a named reply tells it (`fromNamedReply`).
+   */
+  readonly outcome?: 'not_applied' | 'applied' | 'unknown';
+  /** The members of that reply: `details` and `fault` with names, `request_id`. */
+  readonly reply?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -386,6 +397,26 @@ export declare function reconcileReceipts(
   receipts: readonly AliasReceipt[],
   observe: (repo: string, version: bigint) => Promise<VisibilityState>,
 ): Promise<RepoObservation[]>;
+
+/**
+ * `toNamedRequest` of `@shamir/client`: a request as plain JSON with names, for
+ * a mcp-jack client. `request` is what a builder makes: a batch, a query or an
+ * operation with `options.db`, or a request of its own, such as `createCursor`.
+ * `confirm` confirms its destructive operations. What the form cannot carry is
+ * an error with `code` `named_form` and its `place`.
+ */
+export declare function toNamedRequest(
+  request: object,
+  options?: { db?: string; confirm?: boolean },
+): Promise<NamedRequest>;
+
+/**
+ * `fromNamedReply` of `@shamir/client`: the values of the reply, given as its
+ * text or as the parsed object. A refusal is a `ShamirDbError` with `outcome`.
+ * Without `request`, what `toNamedRequest` gave, the versions in the receipts of
+ * a nested batch or loop are plain numbers.
+ */
+export declare function fromNamedReply(reply: unknown, request?: NamedRequest): Promise<NamedReply>;
 
 /**
  * A subscription of `runLive`, as `SubscriptionHandle` of `@shamir/client`:

@@ -270,10 +270,12 @@ test('a REST session takes the batches execute takes and types its failures', as
 });
 
 test('integers and binary are sent exactly, as they were at the call', async () => {
-  const { Batch, write } = await builders();
+  const { Batch, float, write } = await builders();
   const client = start('dump_named', 'ack');
   const blob = Buffer.from([1, 2, 3]);
-  const value = { id: 'a', min: MIN_I64, max: MAX_U64, blob, wide: 4294967296 };
+  const value = {
+    id: 'a', min: MIN_I64, max: MAX_U64, blob, wide: 4294967296, ratio: float(5), odd: [float(1e300)],
+  };
   const pending = client.execute('shop', Batch.create('w')
     .add('w', write.upsert('items', { id: 'a' }, value))
     .build());
@@ -281,7 +283,8 @@ test('integers and binary are sent exactly, as they were at the call', async () 
   value.min = 0;
   await pending;
   const bytes = sent[1].bytes.toString('hex');
-  for (const expected of ['d38000000000000000', 'cfffffffffffffffff', 'c403010203', 'cf0000000100000000']) {
+  for (const expected of ['d38000000000000000', 'cfffffffffffffffff', 'c403010203', 'cf0000000100000000',
+    'cb4014000000000000', 'cb7e37e43c8800759c']) {
     assert.ok(bytes.includes(expected), expected);
   }
 });

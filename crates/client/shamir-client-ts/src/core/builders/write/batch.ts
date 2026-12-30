@@ -33,7 +33,7 @@ import { BatchAliasError } from './batch-alias-error.js';
 import { soleOpMisuse } from './sole-op.js';
 import type { SubscribeSource, SubscribeOpts, SubId } from '../stream/subscribe.js';
 import { subscribe, unsubscribeOp } from '../stream/subscribe.js';
-import { Handle } from '../handle.js';
+import { Handle } from './handle.js';
 import {
   createCursor as buildCreateCursor,
   fetchNext as buildFetchNext,

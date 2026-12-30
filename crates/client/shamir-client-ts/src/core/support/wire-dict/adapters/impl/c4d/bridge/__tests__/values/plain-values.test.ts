@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import '../../../../../../root/request.js';
 import { lowerDbRequest } from '../../db-bridge.js';
+import { migrationFloat as float } from '../../../../../../../../builders/admin/schema-migration/model/float.js';
 import { expression } from '../../../../../../../../builders/read/expression.js';
 import { filter } from '../../../../../../../../builders/read/filter.js';
 import { Query } from '../../../../../../../../builders/read/query.js';
@@ -167,6 +168,19 @@ describe('float and unsigned members', () => {
       const where = filter.vectorSimilarity(['a'], [1], 2, { oversample: bad });
       expect(() => lowered(Query.from('t').where(where).build())).toThrow(/finite/);
     }
+  });
+
+  it('writes what float() returns as a float in every slot', () => {
+    const [row] = lowered(insert('t', { a: float(5) }))['records_idmsgpack'] as Uint8Array[];
+    expect([...row!].slice(-9)).toEqual([0xcb, 0x40, 0x14, 0, 0, 0, 0, 0, 0]);
+    expect(lowered(update('t').set({ a: [float(-0), 5] }).build())['set'])
+      .toEqual({ entries: [{ key: 1n, value: [{ f64: -0 }, 5] }] });
+    const read = lowered(Query.from('t').where(filter.in_('a', [float(5), float(1e300), 5])).build());
+    expect(read['where']).toMatchObject({
+      values: [{ variant: 'Float', value: 5 }, { variant: 'Float', value: 1e300 }, { variant: 'Int', value: 5 }],
+    });
+    const rule = { ...field(['a']).f64().build(), one_of: [float(5) as never] };
+    expect(lowered(addSchemaRule('t', rule))['rule']).toMatchObject({ one_of: [{ f64: 5 }] });
   });
 
   it('writes litU64 above i64::MAX as the number', () => {

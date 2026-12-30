@@ -34,6 +34,7 @@ import { WireWriter } from '../../../../primitives/writer.js';
 import { OperandExt } from '../../c4j/query-value.js';
 import { sliceCodec } from '../../../slice-codec.js';
 import { isPlainRecord, requirePlainObject, type BridgeContext, type LowerFn, type TypeLowerer } from './lower-schema.js';
+import { isMigrationFloat } from '../../../../../../builders/admin/schema-migration/model/float.js';
 import { DictionaryFieldError } from '../../../../../dictionary/dictionary-cache.js';
 import { activeDictionary, resolveFieldNames } from '../field-path.js';
 
@@ -192,6 +193,7 @@ function lowerQueryValue(raw: unknown, ctx: BridgeContext, lower: LowerFn, dval:
     return raw > I64_MAX ? raw.toString() : raw;
   }
   if (raw instanceof Uint8Array) return raw;
+  if (isMigrationFloat(raw)) return { f64: raw.value };
   if (Array.isArray(raw)) return raw.map((item) => lowerQueryValue(item, ctx, lower, dval));
   if (isPlainRecord(raw)) {
     requirePlainObject(raw, 'a value');
