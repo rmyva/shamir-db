@@ -40,6 +40,7 @@ import { fieldIdToKey, writeDValNumber } from '../../c4e/dval.js';
 import { OperandExt } from '../../c4j/query-value.js';
 import { DictionaryFieldError } from '../../../../../dictionary/dictionary-cache.js';
 import { isMigrationFloat } from '../../../../../../builders/admin/schema-migration/model/float.js';
+import { isExpression } from '../../../../../../builders/read/expression.js';
 import { dictionaryFor, withRepository } from '../field-path.js';
 import { refTargets } from '../query-path.js';
 import {
@@ -281,6 +282,13 @@ function repositoryOfOpMembers(value: Record<string, unknown>): string | undefin
   return undefined;
 }
 
+/** The key of an upsert looks for a record: `null` for a missing value would find another one. */
+function refuseMissing(value: unknown): void {
+  if (value === undefined) shapeError('SetOp.key: a required member cannot be undefined');
+  if (typeof value !== 'object' || value === null || value instanceof Uint8Array || isExpression(value)) return;
+  for (const member of Array.isArray(value) ? value : Object.values(value)) refuseMissing(member);
+}
+
 /** Lower one flat BatchOp into the adapter's discriminated object. */
 export function lowerBatchOp(value: unknown, ctx: BridgeContext, lower: LowerFn): Record<string, unknown> {
   if (!isPlainRecord(value)) shapeError('BatchOp requires a "variant"-discriminated object');
@@ -331,6 +339,7 @@ export function lowerBatchOp(value: unknown, ctx: BridgeContext, lower: LowerFn)
     }
     return { variant: wire, [wire]: { variant: operation, ...payload } };
   }
+  if (wire === 'set') refuseMissing(members['key']);
   const operandSlot = OPERAND_SLOTS[wire] !== undefined;
   const opCtx = withRepository(ctx, repositoryOfOpMembers(value));
   const lowered = lower(payloadType, members, operandSlot ? { ...opCtx, operandSlot: true } : opCtx);
@@ -654,6 +663,8 @@ function lowerInsertOp(value: unknown, ctx: BridgeContext, lower: LowerFn): Reco
       if (dictionary === undefined) {
         shapeError('InsertOp values requires a dictionary scope: field names are lowered to FieldIds, never a placeholder');
       }
+      // Of a record a field may be missing, not the record.
+      if (raw.includes(undefined)) shapeError('InsertOp.values: a required member cannot be undefined');
       out['records_idmsgpack'] = raw.map((row) => lowerInsertRowWithTouch(row, dictionary as BridgeDictionary, lower, rowCtx));
       continue;
     }
@@ -764,7 +775,7 @@ function writeRowValue(writer: WireWriter, value: unknown, dictionary: BridgeDic
 /** Encode one row into its id-keyed msgpack BIN (`records_idmsgpack` item). */
 function encodeInsertRow(row: unknown, dictionary: BridgeDictionary, lower: LowerFn, ctx: BridgeContext): Uint8Array {
   const writer = new WireWriter();
-  writeRowValue(writer, row === undefined ? null : row, dictionary, lower, ctx);
+  writeRowValue(writer, row, dictionary, lower, ctx);
   return writer.finish();
 }
 

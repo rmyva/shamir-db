@@ -15,7 +15,7 @@ import { isExpression } from '../../read/expression.js';
 import { NamedFormError, placeText, type Step } from '../error.js';
 import { floatTag, isReservedKey, needsMapTag } from '../marks.js';
 import { settleHmac } from './confirm.js';
-import { isOptional, isRecord, isValue, itemPlace, placeOf, type Place } from './place.js';
+import { isOptional, isRecord, isValue, itemPlace, keepsMissing, placeOf, type Place } from './place.js';
 
 type Members = Record<string, unknown>;
 
@@ -55,8 +55,8 @@ export class Tagger {
     this.count();
     switch (typeof value) {
       case 'undefined':
-        // As the client stores it; anywhere else a missing value would become another one.
-        if (isRecord(place)) return null;
+        if (keepsMissing(place)) return null;
+        // Null would be another value here: it finds other records, or is one.
         throw this.refusal(MISSING);
       case 'boolean':
         return value;
@@ -112,6 +112,7 @@ export class Tagger {
         break;
       case 'written':
       case 'inserted':
+      case 'key':
       case 'data':
         if (!isI64 && !isU64) throw this.refusal(`${value} is beyond 64 bits and cannot be stored as an integer`);
         break;
@@ -150,6 +151,7 @@ export class Tagger {
         return this.operation(members);
       case 'written':
       case 'inserted':
+      case 'key':
         if (!isExpression(value)) return this.userMap(members, place);
         if ('$ref' in members) throw this.refusal(REF_IN_FN);
         return this.within({ operand: 'inside' }, () => this.expression(members));
@@ -171,8 +173,9 @@ export class Tagger {
   }
 
   private list(items: readonly unknown[], place: Place): unknown[] {
+    // What is missing is no item yet: the list says whether it may be.
     const tagged = (): unknown[] =>
-      Array.from(items, (item, index) => this.at(index, item, itemPlace(place)));
+      Array.from(items, (item, index) => this.at(index, item, item === undefined ? place : itemPlace(place)));
     // A literal list; the arguments of a call are `expressions`.
     return place === 'expression' ? this.within({ operand: this.partOf('inside') }, tagged) : tagged();
   }

@@ -200,6 +200,16 @@ function sharedVectors(): ReplyCase[] {
     .flatMap(fromVector);
 }
 
+/** The shared status, whose repository gets limits of its own: `effective` is member 2, `stored` member 3. */
+function statusWithLimits(): Uint8Array {
+  const vectors = JSON.parse(readFileSync(VECTORS, 'utf8')) as Vector[];
+  const parts = vectors.find(({ name }) => name === 'dbresponse-status-sample')?.hex.split('028003c004');
+  if (parts?.length !== 2) throw new Error('the shared status has no repository without limits');
+  // A limit travels as a text.
+  const limits = hexOf(encoded(map([[1, '4096'], [4, '60'], [5, String((1n << 64n) - 1n)]])));
+  return new Uint8Array(Buffer.from(parts.join(`02${limits}03${limits}04`), 'hex'));
+}
+
 // ── Results of administration, which come without names ─────────────
 
 const FLAGS: ReadonlySet<string> = new Set(['created', 'existed', 'unique', 'sorted', 'ok']);
@@ -314,6 +324,12 @@ const own: readonly ReplyCase[] = [
     answers: 'loop in another repository',
     covers: ['DbResponse:batch'],
     reply: batch(valued([map([[0, written(42)]]), map([[0, written(43)]])])),
+  },
+  {
+    name: 'reply with the limits of a repository',
+    answers: 'status',
+    covers: ['DbResponse:status'],
+    reply: statusWithLimits(),
   },
   {
     name: 'reply to an id of text',

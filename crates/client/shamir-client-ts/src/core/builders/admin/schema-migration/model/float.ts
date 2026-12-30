@@ -12,25 +12,25 @@
  */
 
 /** Registered, so that two copies of this package understand each other. */
-const FLOAT = Symbol.for('@shamir/client.float');
+const FLOAT: unique symbol = Symbol.for('@shamir/client.float');
 
 export class MigrationFloat {
   /** The value, stored verbatim (no normalization; `-0` preserved). */
   readonly value: number;
-  /** Keeps the compiler from taking `{ value: 2 }` for a float. */
-  private declare readonly isFloat: true;
 
   constructor(value: number) {
     if (typeof value !== 'number' || !Number.isFinite(value)) {
-      throw new TypeError(
-        'migrationFloat: bound must be a finite number ' +
-          '(canonical format v1 rejects non-finite f64 bounds)',
-      );
+      throw new TypeError('float takes a finite number');
     }
     this.value = value;
     // Not enumerable: it is not a member of the form.
     Object.defineProperty(this, FLOAT, { value: true });
     Object.freeze(this);
+  }
+
+  /** What a copy has that kept the class and lost the mark. */
+  get [FLOAT](): boolean {
+    return false;
   }
 
   toString(): string {
@@ -41,8 +41,9 @@ export class MigrationFloat {
 
 /**
  * `value` as a float, whatever it looks like: `float(5)`, `float(-0)`,
- * `float(1e300)`. It stands wherever a value of a record, a condition or a
- * call does; without it an integral number is an integer.
+ * `float(1e300)`. It stands wherever a value does: in a record, a condition, a
+ * call, the key of a page, a schema rule. Without it an integral number is an
+ * integer.
  *
  * `migrationFloat` is the same function: a bound of a migration needs it
  * whenever it must be a float on purpose (`NumDto::F64`).
@@ -54,4 +55,9 @@ export function migrationFloat(value: number): MigrationFloat {
 /** Whether `v` is a `MigrationFloat`, of whichever copy of this package. */
 export function isMigrationFloat(v: unknown): v is MigrationFloat {
   return typeof v === 'object' && v !== null && Object.hasOwn(v, FLOAT);
+}
+
+/** Whether `v` is a copy of a `MigrationFloat` that kept the class and lost the mark. */
+export function isCopiedFloat(v: object): boolean {
+  return FLOAT in v && !isMigrationFloat(v);
 }

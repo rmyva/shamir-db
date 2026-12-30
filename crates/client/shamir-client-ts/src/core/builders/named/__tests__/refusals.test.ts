@@ -40,6 +40,8 @@ const body = (value: unknown): BatchBody => insert('users', { body: value as Wri
 const where = (value: unknown): BatchBody => Query.from('users').where(filter.eq('n', value as null));
 /** `row.id` of a row without this field: the types let it through. */
 const missing = undefined as never;
+/** What a deep copy makes that keeps the class. */
+const copiedFloat: unknown = Object.assign(Object.create(Object.getPrototypeOf(float(5)) as object), { value: 5 });
 const looped: unknown[] = [];
 looped.push(looped);
 
@@ -111,6 +113,25 @@ describe('refused in a batch', () => {
       /cannot be undefined/,
     ],
     ['a missing record', () => upsert('users', { id: 1 }, missing), '$.batch.queries._.value', /cannot be undefined/],
+    [
+      'a missing record among others',
+      () => insert('users', [{ n: 1 }, missing]),
+      '$.batch.queries._.values[1]',
+      /cannot be undefined/,
+    ],
+    [
+      'a missing value in the key of an upsert',
+      () => upsert('users', { id: missing }, { n: 1 }),
+      '$.batch.queries._.key.id',
+      /cannot be undefined/,
+    ],
+    [
+      'a missing value deep in such a key',
+      () => upsert('users', { address: { zip: [1, missing] } }, { n: 1 }),
+      '$.batch.queries._.key.address.zip[1]',
+      /cannot be undefined/,
+    ],
+    ['a float that was copied', () => body([copiedFloat]), `${STORED}[0]`, /call float after copying/],
     ['a float for an integer', () => Query.from('users').limit(float(5) as never),
       '$.batch.queries._.pagination.limit', /a float is no value here/],
     ['a map from outside with the key of an expression', () => body({ $fn: 'NOW' }), `${STORED}.$fn`, /update or upsert/],

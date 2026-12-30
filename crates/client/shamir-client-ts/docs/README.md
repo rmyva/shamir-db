@@ -903,6 +903,9 @@ write.update('items')
 write.upsert('items', { id: 'A1' }, { id: 'A1', name: 'widget-v2', qty: 99 })
 ```
 
+The key looks for the record. A value left `undefined` in it is refused before
+anything is sent; `null` looks for a record with `null` there.
+
 ### del
 
 ```ts
@@ -1542,7 +1545,10 @@ await ask(toNamedRequest(drop, { db: 'my_app', confirm: true }));
 
 `float` works with a connection, too. A row that is read and written back has its
 whole floats as integers: give them as `float(row.score)` where the column has to
-stay a float.
+stay a float. `float` takes a finite number and throws a `TypeError` for anything
+else, so leave a `null` as it is. Call it last: a float that went through
+`structuredClone`, `JSON` or a spread is an ordinary object `{ value: 5 }` and is
+stored as one.
 
 What the form cannot carry exactly throws a `NamedFormError`, and nothing is
 sent:
@@ -1551,7 +1557,7 @@ sent:
   `float(n)` for a float), a stored integer beyond 64 bits;
 - a `Date` or a `Set`, an object to compare with that no `filter.*` made;
 - `undefined` where a value has to stand: to compare with, to bind, in the
-  arguments of a call or in the key of a page;
+  arguments of a call, in the key of a page or of an `upsert`, as a whole record;
 - a new record (`insert`) with a field named `$ref`, `$fn`, `$query`, `$expr`,
   `$cond`, `$param` or `$event`, at any depth;
 - a text or a name that was cut in the middle of a character, such as half of an

@@ -29,6 +29,9 @@ export type Place =
   | 'written'
   /** The same of a new record, whose fields may not have the name of an expression. */
   | 'inserted'
+  /** The new records, and the key of an upsert: nothing may be missing in them. */
+  | 'rows'
+  | 'key'
   /** Only data. */
   | 'data';
 
@@ -36,6 +39,11 @@ type Members = Readonly<Record<string, unknown>>;
 
 /** Whether the data of a record stands at `place`. */
 export function isRecord(place: Place): boolean {
+  return keepsMissing(place) || place === 'key';
+}
+
+/** Whether a field left `undefined` is null, as the client stores it. */
+export function keepsMissing(place: Place): boolean {
   return place === 'written' || place === 'inserted';
 }
 
@@ -115,11 +123,11 @@ export function isOptional(place: Place, member: string): boolean {
 }
 
 function memberPlace(owner: Members, member: string): Place {
-  if ('insert_into' in owner && member === 'values') return 'inserted';
+  if ('insert_into' in owner && member === 'values') return 'rows';
   if ('update' in owner) {
     if (member === 'set') return 'written';
   } else if ('set' in owner && (member === 'key' || member === 'value')) {
-    return 'written';
+    return member === 'key' ? 'key' : 'written';
   }
   if (owner['mode'] === 'After' && member === 'key') return 'data';
   if (owner['op'] === 'literal' && member === 'value') return 'constant';
@@ -155,5 +163,6 @@ export function placeOf(place: Place, owner: Members, member: string): Place {
 
 /** The place of an element, when its array stands at `place`. */
 export function itemPlace(place: Place): Place {
+  if (place === 'rows') return 'inserted';
   return place === 'expressions' ? 'expression' : place;
 }

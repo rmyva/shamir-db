@@ -21,14 +21,20 @@ import { isMembers } from './reader.js';
 type Members = Record<string, unknown>;
 
 const TRANSACTION_POSITIONS = ['tx_id', 'snapshot_version', 'commit_version'] as const;
+const DURABILITY_LIMITS = [
+  'wal_retention_max_bytes', 'changelog_retention_max_age_secs', 'changelog_retention_max_bytes',
+] as const;
 
-/** `raw` with those of `members` it has as `bigint`. */
-function exact(raw: Members, members: readonly string[]): Members {
-  const out: Members = { ...raw };
-  for (const name of members) {
-    if (out[name] !== undefined) out[name] = position(out[name]);
-  }
-  return keepBigInt(out, members);
+/** `raw` with its members `names` as `bigint`. */
+function widened(raw: Members, names: readonly string[]): Members {
+  const members: Members = { ...raw };
+  for (const name of names) if (members[name] != null) members[name] = position(members[name]);
+  return members;
+}
+
+/** The same, and Node keeps them as `bigint` too. */
+function exact(raw: Members, names: readonly string[]): Members {
+  return keepBigInt(widened(raw, names), names);
 }
 
 /** The `records` of `reply` with those of `members` they have as `bigint`. */
@@ -108,6 +114,15 @@ function batchResponse(raw: unknown, batch: unknown): unknown {
   return response;
 }
 
+function operatorStatus(raw: unknown): unknown {
+  if (!isMembers(raw) || !Array.isArray(raw['repositories'])) return raw;
+  const limits = (durability: unknown): unknown =>
+    isMembers(durability) ? widened(durability, DURABILITY_LIMITS) : durability;
+  const repositories = raw['repositories'].map((repo: unknown) =>
+    isMembers(repo) ? { ...repo, effective: limits(repo['effective']), stored: limits(repo['stored']) } : repo);
+  return { ...raw, repositories };
+}
+
 /**
  * `reply`, which is no refusal, with the types `NamedReply` declares. `batch`
  * is the one of the request, if it is known.
@@ -131,6 +146,8 @@ export function typedReply(reply: Members, batch: unknown): NamedReply {
           version: position(reply['version']),
           visibility: normalizeVisibility(reply['visibility'] as VisibilityState),
         }), ['version']);
+      case 'status':
+        return withMembers({ status: operatorStatus(reply['status']) });
       case 'activity_page':
         return withMembers({ page: decodeActivityPage(reply['page']) });
       case 'read_log':

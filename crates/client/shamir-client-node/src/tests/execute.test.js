@@ -307,6 +307,22 @@ test('an object that is no plain value is refused, never sent as a map', async (
   }
 });
 
+test('a missing value in a key, a missing record and a copied float are refused', async () => {
+  const { Batch, float, write } = await builders();
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(float(5))), { value: 5 });
+  for (const [op, reason] of [
+    [write.upsert('items', { id: undefined }, { id: 'a' }), /a required member cannot be undefined/],
+    [write.insert('items', [{ id: 'a' }, undefined]), /a required member cannot be undefined/],
+    [write.upsert('items', { id: 'a' }, { ratio: copy }), /call float after copying/],
+  ]) {
+    const client = start('dump_named');
+    await assert.rejects(() => client.execute('shop', Batch.create('w').add('w', op).build()),
+      error => error instanceof wrapper.ShamirDbError && error.code === 'validation' && reason.test(error.message));
+    // At most the dictionary is asked for.
+    assert.ok(sent.length <= 1);
+  }
+});
+
 test('integers the wire cannot carry are refused before anything is sent', async () => {
   const { Batch, write } = await builders();
   for (const bad of [Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1, MIN_I64 - 1n, MAX_U64 + 1n]) {
