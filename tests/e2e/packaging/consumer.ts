@@ -289,7 +289,7 @@ export async function checkNamedForm(
   callTool: (tool: string, args: Record<string, unknown>) => Promise<unknown>,
 ): Promise<void> {
   const args: NamedRequest = await toNamedRequest({}, { db: 'db', confirm: true });
-  const reply: NamedReply = await fromNamedReply(await callTool('request', args));
+  const reply: NamedReply = await fromNamedReply(await callTool('request', args), args);
   if (reply.kind === 'batch') {
     const ids: (string | undefined)[] = reply.response.results.r.records.map((row) => row._id);
     console.log(ids);
@@ -300,7 +300,8 @@ export async function checkNamedForm(
   const error = new ShamirDbError();
   const outcome: 'not_applied' | 'applied' | 'unknown' | undefined = error.outcome;
   const names: readonly string[] | undefined = error.faults[0]?.fields;
-  console.log(args.op, outcome, names, error.reply?.request_id);
+  const status: 'committed' | 'aborted' | 'indeterminate' | undefined = error.transaction?.status;
+  console.log(args.op, outcome, names, status, error.reply?.request_id);
 }
 
 void check();

@@ -6,7 +6,10 @@
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { NamedFormError } from '../../../../builders/named/index.js';
+import { migrationFloat as float } from '../../../../builders/admin/schema-migration/model/float.js';
+import {
+  fromNamedReply, NamedFormError, toNamedRequest, type RootRequest,
+} from '../../../../builders/named/index.js';
 import { expression } from '../../../../builders/read/expression.js';
 import { filter } from '../../../../builders/read/filter.js';
 import { ShamirDbError } from '../../../errors.js';
@@ -20,7 +23,8 @@ import { roots } from './cases/roots.js';
 import { values } from './cases/values.js';
 import { writes } from './cases/writes.js';
 import { requestCoverage } from './coverage.js';
-import { answerTo, replyCases, replyCoverage, replyRow } from './replies.js';
+import { answerTo, refusalOf, replyCases, replyCoverage, replyRow } from './replies.js';
+import { expectedFrom } from './support/allowed.js';
 import { dictionariesJson } from './support/dictionaries.js';
 import { sendRegistering } from './support/names.js';
 import { UNSENDABLE } from './support/unsendable.js';
@@ -141,6 +145,26 @@ describe('the named form of a reply', () => {
   });
 });
 
+/** What a caller gets of the row: its value, or the members of the error. */
+function givenBy(named: unknown, request: object): unknown {
+  try {
+    return fromNamedReply(named, toNamedRequest(request as RootRequest));
+  } catch (error) {
+    if (!(error instanceof ShamirDbError)) throw error;
+    return refusalOf((named as { kind: string }).kind, error);
+  }
+}
+
+describe('fromNamedReply', () => {
+  it.each(replies.map((reply) => [reply.name, reply] as const))('%s: gives what the client gives', async (_, reply) => {
+    const request = await requestNamed(reply.answers);
+    const answer = await answerTo(request, reply.reply);
+    const named: unknown = JSON.parse(JSON.stringify(tag(answer, 'reply')));
+    // A `bigint` is not equal to a `number`.
+    expect(givenBy(named, request)).toEqual(expectedFrom(answer));
+  });
+});
+
 describe('a refused request', () => {
   it.each(refused.map((testCase) => [testCase.name, testCase] as const))('%s', async (_, { named, ts }) => {
     const error = await refusal(named);
@@ -155,6 +179,7 @@ describe('what TypeScript cannot send', () => {
       expectRefusedForm(await sendRegistering(attempt()).then(() => undefined, (error: unknown) => error));
     } else {
       expect(hexOf(await requestBytes(attempt()))).toBe(hexOf(await requestBytes(becomes())));
+      expect(toNamedRequest(attempt() as RootRequest)).toEqual(toNamedRequest(becomes() as RootRequest));
     }
   });
 });
@@ -175,7 +200,12 @@ describe('tags', () => {
       filter.in_('n', [-(1n << 63n) - 1n]),
     ],
     ['data', 1.25, 1.25],
-    ['written', { $f64: '-0' }, -0],
+    ['written', { $f64: '-0' }, float(-0)],
+    ['inserted', { $f64: '5' }, float(5)],
+    ['expression', { $f64: '1e+300' }, float(1e300)],
+    ['constant', { $f64: '2' }, float(2)],
+    ['data', 0.5, float(0.5)],
+    ['float', { $f64: '-0' }, -0],
     ['float', { $f64: '1e+300' }, 1e300],
     ['float', 5, 5],
     ['reply', { $f64: 'NaN' }, NaN],

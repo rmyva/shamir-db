@@ -8,13 +8,17 @@ import type { HmacSigner } from '../../../types/schema/ddl.js';
 
 const CONFIRMED = 'confirm';
 
-/** Stands where no tag could be made; it never leaves `toNamedRequest`. */
+/**
+ * Stands where no tag could be made. `toNamedRequest` takes it off every
+ * operation of a batch. Where it is sent, by a client with a connection or in
+ * the body of a migration, the server refuses the operation.
+ */
 const UNSIGNED = 'unsigned';
 
 /**
  * The signer for builders that ask for one where there is no connection:
- * `dropTable(offlineSigner, 'app', 'main', 'old')`. It confirms nothing; the
- * option `confirm` of `toNamedRequest` does.
+ * `dropTable(offlineSigner, 'app', 'main', 'old')`. It is for
+ * `toNamedRequest` only and confirms nothing; the option `confirm` does.
  */
 export const offlineSigner: HmacSigner = { hmacTagHex: () => UNSIGNED };
 

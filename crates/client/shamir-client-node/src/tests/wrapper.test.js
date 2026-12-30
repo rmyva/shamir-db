@@ -698,7 +698,34 @@ test('a request becomes the named form without a client', async () => {
   const drop = Batch.create().add('gone', ddl.dropTable(offlineSigner, 'shop', 'main', 'old'));
   assert.equal((await wrapper.toNamedRequest(drop, { db: 'shop' })).batch.queries.gone.hmac, undefined);
   assert.equal((await wrapper.toNamedRequest(drop, { db: 'shop', confirm: true })).batch.queries.gone.hmac, 'confirm');
+  // The options are copied, too: nobody confirmed this one.
+  const options = { db: 'shop' };
+  const unconfirmed = wrapper.toNamedRequest(drop, options);
+  Object.assign(options, { db: 'other', confirm: true });
+  const named = await unconfirmed;
+  assert.equal(named.db, 'shop');
+  assert.equal(named.batch.queries.gone.hmac, undefined);
   await assert.rejects(() => wrapper.toNamedRequest(query), { code: 'named_form', place: '$.db' });
+});
+
+test('the named form takes and refuses the same values as in TypeScript', async () => {
+  const { ddl, filter, float, migrationFloat, Query, write } = await import('@shamir/client');
+  const operation = async body => (await wrapper.toNamedRequest(body, { db: 'shop' })).batch.queries._;
+  await assert.rejects(() => operation(write.insert('items', { qty: 2 ** 53 })), {
+    name: 'NamedFormError', code: 'named_form', place: '$.batch.queries._.values[0].qty',
+  });
+  await assert.rejects(() => operation(write.insert('items', { qty: 1n << 64n })), {
+    name: 'NamedFormError', code: 'named_form', place: '$.batch.queries._.values[0].qty',
+  });
+  assert.deepEqual((await operation(Query.from('items').where(filter.eq('n', 1n << 64n)))).where.value,
+    { $big: '18446744073709551616' });
+  assert.deepEqual((await operation(Query.from('items').where(filter.vectorSimilarity('v', [1, 2 ** 60], 3)))).where.query,
+    [1, { $f64: '1152921504606847000' }]);
+  const rule = { path: ['score'], type: 'f64', min: migrationFloat(2), one_of: [migrationFloat(2)] };
+  assert.deepEqual((await operation(ddl.addSchemaRule('items', rule))).rule,
+    { ...rule, min: { $f64: '2' }, one_of: [{ $f64: '2' }] });
+  assert.deepEqual((await operation(write.insert('items', { qty: [float(5), float(1e300), -0] }))).values,
+    [{ qty: [{ $f64: '5' }, { $f64: '1e+300' }, 0] }]);
 });
 
 test('a named reply has the numbers and the errors of this package', async () => {
@@ -712,6 +739,21 @@ test('a named reply has the numbers and the errors of this package', async () =>
     created_at_ns: 1000, revoked_at_ns: null, credential_version: 4,
   }];
   assert.equal((await wrapper.fromNamedReply({ kind: 'auth_keys_listed', keys })).keys[0].credential_version, 4);
+
+  const { Batch, write } = await import('@shamir/client');
+  const nested = Batch.create().subBatch('inner', Batch.create().add('add', write.insert('items', { qty: 1 })));
+  const batch = {
+    kind: 'batch',
+    response: {
+      id: 1,
+      results: { inner: { records: [], value: { add: { records: [], receipt: committed } } } },
+      execution_plan: [['inner']],
+      execution_time_us: 5,
+    },
+  };
+  const versionIn = answer => answer.response.results.inner.value.add.receipt.commit_version;
+  assert.equal(versionIn(await wrapper.fromNamedReply(batch, await wrapper.toNamedRequest(nested, { db: 'shop' }))), 42n);
+  assert.equal(versionIn(await wrapper.fromNamedReply(batch)), 42);
 
   const refusal = {
     kind: 'error',

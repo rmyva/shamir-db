@@ -10,12 +10,16 @@ import type {
 } from '../../../../../../shamir-client-node/js/wrapper.js';
 import * as browser from '../../../../browser.js';
 import * as node from '../../../../index.js';
+import type { ShamirDbError } from '../../../support/errors.js';
 import type { DB_REQUEST_IDS, DB_RESPONSE_IDS } from '../../../support/wire-dict/ids/generated/ids.gen.js';
 import type { BatchResponse } from '../../../types/write/batch.js';
+import { float } from '../../index.js';
+import { filter } from '../../read/filter.js';
 import { Query } from '../../read/query.js';
 import { createCursor } from '../../read/cursor.js';
 import { Batch } from '../../write/batch.js';
-import { update } from '../../write/write.js';
+import { call } from '../../write/call.js';
+import { insert, update } from '../../write/write.js';
 import {
   dbRequest,
   fromNamedReply,
@@ -44,10 +48,12 @@ const DECLARED: [
   Same<NamedReply['kind'], Exclude<keyof typeof DB_RESPONSE_IDS, 'error' | 'as_of_visibility_timeout'>>,
   Same<NodeNamedReply['kind'], NamedReply['kind']>,
   Same<NodeNamedRequest['op'], NamedRequest['op']>,
-] = [true, true, true, true, true, true, true, true];
+  Same<NonNullable<ShamirDbError['transaction']>['tx_id'], bigint>,
+] = [true, true, true, true, true, true, true, true, true];
 
 async function sent(client: JackClient): Promise<BatchResponse> {
-  const reply = fromNamedReply(await client.callTool('request', toNamedRequest(Query.from('users'), { db: 'app' })));
+  const request = toNamedRequest(Query.from('users'), { db: 'app' });
+  const reply = fromNamedReply(await client.callTool('request', request), request);
   if (reply.kind !== 'batch') throw new Error(`an unexpected reply: ${reply.kind}`);
   return reply.response;
 }
@@ -81,6 +87,16 @@ describe('the declarations', () => {
     expect(requests.map(({ op }) => op)).toEqual(['execute', 'execute', 'create_cursor', 'tx_begin']);
   });
 
+  it('take a float wherever a value stands', () => {
+    const bodies = [
+      insert('users', { age: 1, scores: [float(5), { best: float(-0) }] }),
+      update('users').set({ score: float(5) }),
+      Query.from('users').where(filter.between('score', float(1), float(1e300))),
+      call('f', [float(5)]),
+    ];
+    for (const body of bodies) expect(JSON.stringify(toNamedRequest(body, { db: 'app' }))).toContain('$f64');
+  });
+
   it('fit the client of mcp-jack', async () => {
     const calls: unknown[] = [];
     const response = await sent({
@@ -93,7 +109,7 @@ describe('the declarations', () => {
     expect(response.id).toBe(1);
   });
 
-  it.each(['toNamedRequest', 'fromNamedReply', 'dbRequest', 'offlineSigner', 'NamedFormError'])(
+  it.each(['toNamedRequest', 'fromNamedReply', 'dbRequest', 'offlineSigner', 'NamedFormError', 'float'])(
     '%s is exported for Node and for the browser',
     (name) => {
       expect(node).toHaveProperty(name);

@@ -1354,7 +1354,7 @@ const caller = jack.clientFromProfile(
 
 /** The server has one tool, `request`. */
 async function ask(request: NamedRequest): Promise<NamedReply> {
-  return fromNamedReply(await caller.callTool('request', request));
+  return fromNamedReply(await caller.callTool('request', request), request);
 }
 
 // A query, a batch or one operation, with the database it runs on.
@@ -1389,6 +1389,11 @@ for (let attempt = 1; ; attempt += 1) {
   }
 }
 ```
+
+The second argument of `fromNamedReply` is the request that was sent. An answer
+does not say which `value` holds the results of a nested batch or of a loop and
+which one a function returned. Without the request the receipts in such results
+keep plain numbers: `commit_version` is `42` there and `42n` everywhere else.
 
 ### What to do after a refusal
 
@@ -1441,6 +1446,9 @@ change and REST sessions. `ApplicationMigrationClient` needs a connection, too.
 confirmed. Their builders ask for a signer: without a connection it is
 `offlineSigner`, and it confirms nothing. The option `confirm` does, for every
 such operation of the request; without it the server answers `hmac_required`.
+`offlineSigner` is for the named form only: with a connection the client itself is
+the signer, and an operation built with `offlineSigner` is refused with
+`hmac_mismatch`.
 
 ```ts
 const drop = ddl.dropTable(offlineSigner, 'my_app', 'main', 'old_table');
@@ -1454,21 +1462,38 @@ await ask(toNamedRequest(drop, { db: 'my_app', confirm: true }));
 | a safe integer, a fraction, a text, `null`, a boolean | itself | the same |
 | `bigint` | a number up to 2^53, else `{"$i64": "..."}` or `{"$u64": "..."}` | `number` up to 2^53, else `bigint` |
 | `Uint8Array` | `{"$bin": "..."}` | `Uint8Array` |
-| `5.0` | `5`, the integer: JavaScript has one kind of number | `5` |
-| `-0` | `{"$f64": "-0"}` | `-0` |
+| `5.0`, `-0` | the integers `5` and `0`, as a client with a connection sends them: JavaScript has one kind of number | `5`, `0` |
+| `float(5)`, `float(-0)`, `float(1e300)` | the float: `{"$f64": "5"}`, `{"$f64": "-0"}`, `{"$f64": "1e+300"}` | the number `5`, `-0`, `1e300` |
 | a decimal | its text, `'0.10'` | the text |
-| a stored map such as `{ $fn: 'x' }` that no builder made | `{"$map": {"$fn": "x"}}`, so it stays data | the map |
+| a field of a record left `undefined` | `null` | `null` |
+| a map with one key such as `{ $i64: 'x' }` | `{"$map": {"$i64": "x"}}`, so it stays data | the map |
+| a map such as `{ $fn: 'x' }` that no builder made, stored by `update` or `upsert` | `{"$map": {"$fn": "x"}}` | the map |
+
+`float` works with a connection, too. A row that is read and written back has its
+whole floats as integers: give them as `float(row.score)` where the column has to
+stay a float.
 
 What the form cannot carry exactly throws a `NamedFormError`, and nothing is
-sent: `NaN` and infinity, a `number` beyond 2^53 (pass a `bigint`), a stored
-integer beyond 64 bits, a `Date` or a `Set`, an object to compare with that no
-`filter.*` made. `error.place` is the path to it, written as the server writes
-one: `$.batch.queries._.values[0].age`. References between operations, limits
-and names are checked by the server.
+sent:
+
+- `NaN` and infinity, a `number` beyond 2^53 (pass a `bigint` for an integer,
+  `float(n)` for a float), a stored integer beyond 64 bits;
+- a `Date` or a `Set`, an object to compare with that no `filter.*` made;
+- `undefined` where a value has to stand: to compare with, to bind, in the
+  arguments of a call or in the key of a page;
+- a new record (`insert`) with a field named `$ref`, `$fn`, `$query`, `$expr`,
+  `$cond`, `$param` or `$event`, at any depth;
+- a text or a name that was cut in the middle of a character, such as half of an
+  emoji.
+
+`error.place` is the path to it, written as the server writes one:
+`$.batch.queries._.values[0].age`. References between operations, limits and
+names are checked by the server.
 
 In Node, `@shamir/client-node` exports both functions too, as `async` ones:
-`await toNamedRequest(...)`, `await fromNamedReply(...)`. They throw the
-`ShamirDbError` of that package.
+`await toNamedRequest(...)`, `await fromNamedReply(...)`. They take and refuse the
+same values and throw the `ShamirDbError` of that package; the builders and
+`float` come from `@shamir/client`.
 
 ---
 

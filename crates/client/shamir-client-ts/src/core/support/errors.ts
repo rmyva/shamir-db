@@ -13,6 +13,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import type { UncommittedTransaction } from '../types/write/batch.js';
 import { wireFaultLabelFromCode } from './wire-dict/primitives/fault-codes.js';
 
 /**
@@ -256,7 +257,7 @@ export const FAULT_CODE_CLIENT_ACTION: Readonly<Record<string, FaultClientAction
 
 /** Required client recovery action for a fault label; undefined for codes 0..=37 and unknown labels. */
 export function faultCodeClientAction(code: string): FaultClientAction | undefined {
-  return FAULT_CODE_CLIENT_ACTION[code];
+  return Object.hasOwn(FAULT_CODE_CLIENT_ACTION, code) ? FAULT_CODE_CLIENT_ACTION[code] : undefined;
 }
 
 /**
@@ -405,8 +406,10 @@ export class ShamirDbError extends Error {
   declare readonly unknownOutcome?: boolean;
   /** What the refused request left on the server; only a named reply tells it (`fromNamedReply`). */
   declare readonly outcome?: RequestOutcome;
-  /** The members of that reply: `details` and `fault` with names, `transaction`, `request_id`. */
+  /** The members of that reply: `details` and `fault` with names, `request_id`. */
   declare readonly reply?: Readonly<Record<string, unknown>>;
+  /** What became of the transaction, when one was not committed. */
+  declare readonly transaction?: UncommittedTransaction;
 
   constructor(code: string, detail: string, faults: readonly FieldFault[] = []) {
     super(`db error [${code}]: ${detail}`);

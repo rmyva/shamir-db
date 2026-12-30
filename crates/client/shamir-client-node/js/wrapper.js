@@ -41,7 +41,7 @@ const { decode } = require('@msgpack/msgpack');
 const native = require('../native/index.js');
 const { errorClasses, typed } = require('./errors.js');
 const {
-  snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric, executorCache,
+  copied, snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric, executorCache,
 } = require('./numeric.js');
 const { operations } = require('./operations.js');
 const { abortable } = require('./facade/abort.js');
@@ -944,18 +944,19 @@ async function reconcileReceipts(receipts, observe) {
   return sdk.reconcileReceipts(receipts, observe);
 }
 
-/** `toNamedRequest` of `@shamir/client`; the request is copied before anything is awaited. */
+/** `toNamedRequest` of `@shamir/client`, which checks the values; both arguments are copied before the `await`. */
 async function toNamedRequest(request, options) {
-  const copy = snapshot(typeof request?.build === 'function' ? request.build() : request);
+  const copy = copied(typeof request?.build === 'function' ? request.build() : request);
+  const given = { ...options };
   const sdk = await loadSdk();
-  return sdk.toNamedRequest(copy, options);
+  return sdk.toNamedRequest(copy, given);
 }
 
 /** `fromNamedReply` of `@shamir/client`, with the numbers and the errors of this package. */
-async function fromNamedReply(reply) {
+async function fromNamedReply(reply, request) {
   const sdk = await loadSdk();
   try {
-    return publicNumbers(sdk.fromNamedReply(reply));
+    return publicNumbers(sdk.fromNamedReply(reply, request));
   } catch (error) {
     throw ownError(error);
   }

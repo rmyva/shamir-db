@@ -10,12 +10,12 @@ import { base64UrlEncode } from '../../../../session-wire/proof.js';
 import { hasCanonicalForm } from '../../../protocol/hmac.js';
 import { setNamed } from '../../../support/dictionary/field-map.js';
 import { requirePlainObject } from '../../../support/wire-dict/adapters/impl/c4d/bridge/lower-schema.js';
-import { MigrationFloat } from '../../admin/schema-migration/model/float.js';
+import { isMigrationFloat } from '../../admin/schema-migration/model/float.js';
 import { isExpression } from '../../read/expression.js';
 import { NamedFormError, placeText, type Step } from '../error.js';
-import { floatTag, needsMapTag } from '../marks.js';
+import { floatTag, isReservedKey, needsMapTag } from '../marks.js';
 import { settleHmac } from './confirm.js';
-import { itemPlace, placeOf, type Place } from './place.js';
+import { isOptional, isRecord, isValue, itemPlace, placeOf, type Place } from './place.js';
 
 type Members = Record<string, unknown>;
 
@@ -26,6 +26,7 @@ const MAX_ENTRIES = 1_000;
 const MAX_FIELD_NAME_BYTES = 256;
 
 const BEYOND_SAFE = 'a number beyond +-(2^53-1) has lost digits: pass a bigint';
+const MISSING = 'a required member cannot be undefined';
 const REF_IN_FN = 'a field of the record can be read only by an argument of filter.fn here';
 
 interface Context {
@@ -54,10 +55,13 @@ export class Tagger {
     this.count();
     switch (typeof value) {
       case 'undefined':
-        return null;
+        // As the client stores it; anywhere else a missing value would become another one.
+        if (isRecord(place)) return null;
+        throw this.refusal(MISSING);
       case 'boolean':
         return value;
       case 'string':
+        this.checkText(value);
         if (place === 'binding') this.checkAlias(value);
         return value;
       case 'number':
@@ -76,23 +80,23 @@ export class Tagger {
   private number(value: number, place: Place): unknown {
     if (!Number.isFinite(value)) throw this.refusal(`${value} has no named form: a number has to be finite`);
     const isExact = !Number.isInteger(value) || Number.isSafeInteger(value);
-    const isNegativeZero = Object.is(value, -0);
-    switch (place) {
-      case 'float':
-        return isExact && !isNegativeZero ? value : floatTag(value);
-      case 'expression':
-      case 'constant':
-      case 'written':
-      case 'data':
-        if (!isExact) throw this.refusal(BEYOND_SAFE);
-        return isNegativeZero ? floatTag(value) : value;
-      case 'names':
-        throw this.refusal('a field is named by its name, not by a number');
-      default:
-        if (!Number.isInteger(value) || value < 0) throw this.refusal(`expected an unsigned integer, found ${value}`);
-        if (!isExact) throw this.refusal(BEYOND_SAFE);
-        return isNegativeZero ? 0 : value;
+    if (place === 'float') return isExact && !Object.is(value, -0) ? value : floatTag(value);
+    if (place === 'names') throw this.refusal('a field is named by its name, not by a number');
+    if (isValue(place)) {
+      if (!isExact) throw this.refusal(`${BEYOND_SAFE} for an integer, float(n) for a float`);
+    } else {
+      if (!Number.isInteger(value) || value < 0) throw this.refusal(`expected an unsigned integer, found ${value}`);
+      if (!isExact) throw this.refusal(BEYOND_SAFE);
     }
+    // `-0` is an integer to JavaScript, and the client sends the integer 0.
+    return value === 0 ? 0 : value;
+  }
+
+  /** A number the caller says is a float. */
+  private float(value: number, place: Place): unknown {
+    if (place === 'float') return this.number(value, place);
+    if (!isValue(place)) throw this.refusal('a float is no value here');
+    return Number.isInteger(value) ? floatTag(value) : value;
   }
 
   private integer(value: bigint, place: Place): unknown {
@@ -107,6 +111,7 @@ export class Tagger {
         }
         break;
       case 'written':
+      case 'inserted':
       case 'data':
         if (!isI64 && !isU64) throw this.refusal(`${value} is beyond 64 bits and cannot be stored as an integer`);
         break;
@@ -128,8 +133,7 @@ export class Tagger {
 
   private object(value: object, place: Place): unknown {
     if (value instanceof Uint8Array) return { $bin: base64UrlEncode(value) };
-    // The one value of a builder that is known to be a float.
-    if (value instanceof MigrationFloat) return Number.isInteger(value.value) ? floatTag(value.value) : value.value;
+    if (isMigrationFloat(value)) return this.float(value.value, place);
     // A value that holds itself ends here, too.
     if (this.path.length >= MAX_NESTING) throw this.refusal(`nested deeper than ${MAX_NESTING} levels`);
     if (Array.isArray(value)) return this.list(value, place);
@@ -145,6 +149,7 @@ export class Tagger {
       case 'operation':
         return this.operation(members);
       case 'written':
+      case 'inserted':
         if (!isExpression(value)) return this.userMap(members, place);
         if ('$ref' in members) throw this.refusal(REF_IN_FN);
         return this.within({ operand: 'inside' }, () => this.expression(members));
@@ -194,7 +199,14 @@ export class Tagger {
 
   /** A map whose keys are field names. */
   private userMap(members: Members, place: Place): Members {
-    if (!needsMapTag(Object.keys(members))) return this.members(members, place);
+    const keys = Object.keys(members);
+    const reserved = place === 'inserted' ? keys.find(isReservedKey) : undefined;
+    if (reserved !== undefined) {
+      this.path.push(reserved);
+      throw this.refusal(`no new record can have a field named "${reserved}": build an expression with filter.*, `
+        + 'or store the field with update or upsert');
+    }
+    if (!needsMapTag(keys)) return this.members(members, place);
     this.path.push('$map');
     const map = this.members(members, place);
     this.path.pop();
@@ -202,17 +214,20 @@ export class Tagger {
   }
 
   private members(members: Members, place: Place): Members {
-    // A member left undefined is not sent; where the caller names the keys it is null.
-    const keepsUndefined = place === 'written' || place === 'data' || place === 'bindings';
+    const isNamedByCaller = isRecord(place);
     const out: Members = {};
     for (const [name, value] of Object.entries(members)) {
-      if (value === undefined && !keepsUndefined) continue;
+      if (value === undefined && !isNamedByCaller && isOptional(place, name)) continue;
       this.count();
-      if (place === 'written' && !isFieldName(name)) {
-        this.path.push(name);
+      this.path.push(name);
+      this.checkText(name);
+      if (isNamedByCaller && !isFieldName(name)) {
         throw this.refusal(`no field can have this name: 1 to ${MAX_FIELD_NAME_BYTES} bytes, no NUL, not "*"`);
       }
-      setNamed(out, name, this.at(name, value, placeOf(place, members, name)));
+      // Of a record only a field may be missing, not the record.
+      if (value === undefined && !isNamedByCaller) throw this.refusal(MISSING);
+      setNamed(out, name, this.tag(value, placeOf(place, members, name)));
+      this.path.pop();
     }
     return out;
   }
@@ -247,6 +262,13 @@ export class Tagger {
 
   private checkAlias(name: string): void {
     if (/^[0-9]+$/.test(name)) throw this.refusal(`"${name}" is a number: it would be taken for a slot, not for a name`);
+  }
+
+  /** JSON takes no half of a pair, and a replacement character would be another text. */
+  private checkText(text: string): void {
+    if (/\p{Surrogate}/u.test(text)) {
+      throw this.refusal('the text holds half of a surrogate pair: it was cut inside of a character');
+    }
   }
 
   /** A `Date` or a `Map` would be written as an object without members. */

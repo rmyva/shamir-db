@@ -38,7 +38,9 @@ Windows (x64).
 - **Operation.** Online and offline backup with a checksum manifest, restore, logical
   export and import, `doctor`, metrics and alert rules.
 - **Clients.** TypeScript (Node and browsers), Rust, and a native Node binding for
-  Windows x64.
+  Windows x64. For a program without a connection, `toNamedRequest` and
+  `fromNamedReply` of the TypeScript and Node packages write requests and read replies
+  as plain JSON with names, the form of the experimental mcp-jack listener.
 
 ### Know before you use it
 - One write node: no failover and no sharding. Replication is experimental.
@@ -533,6 +535,9 @@ What changed for those who built from source before is in
   and the error is reported at the field type instead of the enum name (#2740).
 
 ### Added
+- TypeScript and Node clients: `float(5)` is sent as a float wherever a value of a
+  record, a condition or a call stands, and keeps `-0` and `1e300`. A plain `5.0` stays
+  the integer 5, as JavaScript has it (#2807).
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
   destinations must resolve under (fail closed: an empty list denies every

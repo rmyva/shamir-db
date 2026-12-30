@@ -6,7 +6,9 @@
 
 import { describe, expect, it } from 'vitest';
 import { kickSessions, setSuperuser } from '../../admin/admin.js';
-import { migrationDdl, migrationFloat, schemaMigration } from '../../admin/schema-migration/model/index.js';
+import {
+  migrationDdl, migrationFloat, migrationFloat as float, schemaMigration,
+} from '../../admin/schema-migration/model/index.js';
 import { applicationSchemaPlan, schemaMigrationSubmission } from '../../admin/schema-migration/wire.js';
 import { createFunction, createTable, dropFunction, dropTable, field } from '../../ddl/index.js';
 import { createCursor } from '../../read/cursor.js';
@@ -15,6 +17,7 @@ import { Query } from '../../read/query.js';
 import { select, selectExpr } from '../../read/select.js';
 import { replHello } from '../../stream/replication.js';
 import { Batch } from '../../write/batch.js';
+import { call } from '../../write/call.js';
 import { insert, update } from '../../write/write.js';
 import type { WriteValue } from '../../../types/write/write.js';
 import { dbRequest, offlineSigner, toNamedRequest, type BatchBody, type NamedBatchOptions } from '../index.js';
@@ -32,6 +35,11 @@ function operation(body: BatchBody, options = app): unknown {
 function stored(value: unknown): unknown {
   const named = operation(insert('users', { body: value as WriteValue })) as { values: { body: unknown }[] };
   return named.values[0]!.body;
+}
+
+/** The same in a changed record. */
+function changed(value: unknown): unknown {
+  return (operation(update('users').set({ body: value as WriteValue })) as { set: { body: unknown } }).set.body;
 }
 
 /** The JSON of `value` in a comparison. */
@@ -73,7 +81,8 @@ describe('a body', () => {
   });
 
   it('is left as it was', () => {
-    const batch = Batch.create().add('a', insert('users', { body: { $fn: 'text' }, total: 1n << 60n })).build();
+    const body = { $fn: 'text' } as WriteValue;
+    const batch = Batch.create().add('a', update('users').set({ body, total: 1n << 60n })).build();
     const before = structuredClone(batch);
     toNamedRequest(batch, { ...app, confirm: true });
     expect(batch).toEqual(before);
@@ -132,17 +141,27 @@ describe('a value', () => {
     ['an integer above i64', 1n << 63n, { $u64: '9223372036854775808' }],
     // JavaScript has one number: this is the documented loss.
     ['a whole float', 5.0, 5],
-    ['the negative zero', -0, { $f64: '-0' }],
+    ['a whole float given as one', float(5), { $f64: '5' }],
+    ['a great float given as one', float(1e300), { $f64: '1e+300' }],
+    // The client sends the integer 0: an `int` column takes it.
+    ['the negative zero', -0, 0],
+    ['the negative zero given as a float', float(-0), { $f64: '-0' }],
     ['a fraction', 0.1, 0.1],
+    ['a fraction given as a float', float(0.1), 0.1],
     ['the text of a decimal', '0.10', '0.10'],
     ['bytes', new Uint8Array([251, 255]), { $bin: '-_8' }],
     ['a member left undefined', { age: undefined }, { age: null }],
     ['a map that looks like a tag', { $i64: '5' }, { $map: { $i64: '5' } }],
-    ['a map from outside with the key of an expression', { $fn: 'NOW', note: 1 }, { $map: { $fn: 'NOW', note: 1 } }],
     ['a map of two such keys', { $i64: '5', id: 1 }, { $i64: '5', id: 1 }],
     ['an expression', filter.fn('NOW'), { $fn: 'NOW' }],
   ])('stored: %s', (_, value, json) => {
     expect(stored(value)).toEqual(json);
+  });
+
+  it('from outside with the key of an expression is stored as it is by an update', () => {
+    expect(changed({ $fn: 'NOW', note: 1 })).toEqual({ $map: { $fn: 'NOW', note: 1 } });
+    expect(changed([{ $ref: 'age' }])).toEqual([{ $map: { $ref: 'age' } }]);
+    expect(changed(filter.fn('NOW'))).toEqual({ $fn: 'NOW' });
   });
 
   it('that is only compared may be beyond 64 bits', () => {
@@ -161,15 +180,22 @@ describe('a value', () => {
     });
   });
 
+  it('that is compared or handed to a function is a float only when it is given as one', () => {
+    expect(compared(-0)).toEqual(0);
+    expect(compared(float(5))).toEqual({ $f64: '5' });
+    expect(operation(call('f', [5, float(5), [float(-0)]]))).toMatchObject({ params: [5, { $f64: '5' }, [{ $f64: '-0' }]] });
+  });
+
   it('of a vector is a float whatever it looks like', () => {
     expect(operation(Query.from('notes').where(filter.vectorSimilarity('embedding', [1, -0, 0.5, 2 ** 60], 3))))
       .toMatchObject({ where: { query: [1, { $f64: '-0' }, 0.5, { $f64: '1152921504606847000' }], k: 3 } });
   });
 
   it('a builder knows to be a float keeps its tag', () => {
-    const rule = migrationDdl.withBounds(field(['score']).f64().build(), {
+    const bounded = migrationDdl.withBounds(field(['score']).f64().build(), {
       min: migrationFloat(-0), max: migrationFloat(2),
     });
+    const rule = { ...bounded, one_of: [migrationFloat(2), 2] };
     const migration = schemaMigration('m1', 1, 'first', [migrationDdl.addSchemaRule('users', rule)]);
     const named = operation(applicationSchemaPlan(
       { database_identity: '8DfbjXLth7APvt3qQPgtf' },
@@ -178,15 +204,21 @@ describe('a value', () => {
     )) as { payload: { migrations: { operations: unknown[] }[] } };
     expect(named.payload.migrations[0]!.operations[0]).toMatchObject({
       operation: 'add_schema_rule',
-      payload: { rule: { path: ['score'], min: { $f64: '-0' }, max: { $f64: '2' } } },
+      payload: { rule: { path: ['score'], min: { $f64: '-0' }, max: { $f64: '2' }, one_of: [{ $f64: '2' }, 2] } },
     });
   });
 
-  it('of a constant column and of a bound is tagged, too', () => {
+  it('of a constant column and of a bound is the integer 0 for -0, too', () => {
     expect(operation(Query.from('users').select([select.expr(selectExpr.literal(-0))])))
-      .toMatchObject({ select: { items: [{ expr: { op: 'literal', value: { $f64: '-0' } } }] } });
+      .toMatchObject({ select: { items: [{ expr: { op: 'literal', value: 0 } }] } });
     expect(operation(createTable('users', { schema: [field(['n']).any().min(-0).max(0.5).build()] })))
-      .toMatchObject({ schema: [{ min: { $f64: '-0' }, max: 0.5 }] });
+      .toMatchObject({ schema: [{ min: 0, max: 0.5 }] });
+  });
+
+  it('that is optional and left undefined is not sent', () => {
+    const list = { ...Query.from('users').build(), with_version: undefined, where: undefined };
+    expect(operation(list as BatchBody)).toEqual({ from: 'users' });
+    expect(operation(call('f', undefined))).toEqual({ call: 'f', repo: 'main' });
   });
 });
 

@@ -27,10 +27,22 @@ export type Place =
   | 'float'
   /** Data of a written record; an expression may stand in it. */
   | 'written'
+  /** The same of a new record, whose fields may not have the name of an expression. */
+  | 'inserted'
   /** Only data. */
   | 'data';
 
 type Members = Readonly<Record<string, unknown>>;
+
+/** Whether the data of a record stands at `place`. */
+export function isRecord(place: Place): boolean {
+  return place === 'written' || place === 'inserted';
+}
+
+/** Whether a value of the caller stands at `place`, not a member of the language. */
+export function isValue(place: Place): boolean {
+  return isRecord(place) || place === 'data' || place === 'constant' || place === 'expression';
+}
 
 /** Members that mean the same wherever they stand outside of a condition. */
 const MEMBERS: Readonly<Record<string, Place>> = {
@@ -77,8 +89,33 @@ const FILTER_MEMBERS: Readonly<Record<string, Place>> = {
   oversample: 'float',
 };
 
+/** Values no operation can do without. */
+const REQUIRED: ReadonlySet<string> = new Set(['key', 'value', 'values', 'set', 'over', 'if', 'then', 'else']);
+
+const REQUIRED_IN_FILTER: ReadonlySet<string> = new Set([
+  'field', 'value', 'values', 'from', 'to', 'left', 'right', 'filter', 'filters', 'pattern', 'query',
+]);
+
+/**
+ * Whether a member of an object at `place` is left out when it is `undefined`.
+ * Where it is not, a missing value would change what the operation does.
+ */
+export function isOptional(place: Place, member: string): boolean {
+  switch (place) {
+    case 'filter':
+      return !REQUIRED_IN_FILTER.has(member);
+    // Here the caller names the members.
+    case 'aliases':
+    case 'bindings':
+    case 'data':
+      return false;
+    default:
+      return !REQUIRED.has(member) && !member.startsWith('$');
+  }
+}
+
 function memberPlace(owner: Members, member: string): Place {
-  if ('insert_into' in owner && member === 'values') return 'written';
+  if ('insert_into' in owner && member === 'values') return 'inserted';
   if ('update' in owner) {
     if (member === 'set') return 'written';
   } else if ('set' in owner && (member === 'key' || member === 'value')) {

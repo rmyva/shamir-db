@@ -7,10 +7,11 @@
  * taken for a tag or an expression is written `{"$map": ...}`.
  */
 
+import { migrationFloat } from '../../../../builders/admin/schema-migration/model/float.js';
 import { EXPRESSION_KEYS, floatTag, needsMapTag } from '../../../../builders/named/marks.js';
 import { ReplyReader } from '../../../../builders/named/reply/reader.js';
 import { scalarTag } from '../../../../builders/named/reply/scalar-tag.js';
-import { itemPlace, placeOf, type Place as RequestPlace } from '../../../../builders/named/request/place.js';
+import { isRecord, itemPlace, placeOf, type Place as RequestPlace } from '../../../../builders/named/request/place.js';
 import { Tagger } from '../../../../builders/named/request/tagger.js';
 import { expression } from '../../../../builders/read/expression.js';
 import { setNamed } from '../../field-map.js';
@@ -74,8 +75,12 @@ function untagged(members: Members, place: RequestPlace): { readonly value: unkn
       if (!isMembers(content)) throw new TypeError('$map takes an object');
       if (FORMS.has(place) || place === 'expression') throw new TypeError('no map may stand here');
       return { value: untagMembers(content, place) };
-    default:
-      return scalarTag(name, content, (reason) => new TypeError(reason));
+    default: {
+      const scalar = scalarTag(name, content, (reason) => new TypeError(reason));
+      // As a plain number it would be an integer, except where every number is a float.
+      const isWhole = name === '$f64' && place !== 'float' && Number.isInteger(scalar?.value);
+      return isWhole ? { value: migrationFloat(scalar!.value as number) } : scalar;
+    }
   }
 }
 
@@ -92,7 +97,7 @@ export function untag(json: unknown, place: Place): unknown {
   if (FORMS.has(at)) return untagMembers(json, at);
   const keys = Object.keys(json);
   const isMarked = keys.some((key) => EXPRESSION_KEYS.has(key)) || (at === 'expression' && keys.includes('$ref'));
-  if (isMarked && (at === 'expression' || at === 'written')) return expression(untagMembers(json, 'expression'));
+  if (isMarked && (at === 'expression' || isRecord(at))) return expression(untagMembers(json, 'expression'));
   if (at === 'expression') throw new TypeError('an object is no literal here');
   if (needsMapTag(keys)) throw new TypeError(`a map with the keys ${keys.join(', ')} is written {"$map": ...}`);
   return untagMembers(json, at);

@@ -14,6 +14,7 @@ import {
   decodeAuthKeyEnrollmentChallenge,
   decodeAuthKeysListed,
 } from '../../admin/auth-key/decode.js';
+import { NamedFormError, placeText, type Step } from '../error.js';
 import type { NamedReply } from '../model.js';
 import { isMembers } from './reader.js';
 
@@ -22,8 +23,7 @@ type Members = Record<string, unknown>;
 const TRANSACTION_POSITIONS = ['tx_id', 'snapshot_version', 'commit_version'] as const;
 
 /** What a reply tells of a transaction, committed or not. */
-export function transactionInfo(raw: unknown): unknown {
-  if (!isMembers(raw)) return raw;
+export function transactionInfo(raw: Members): Members {
   const transaction: Members = { ...raw };
   for (const name of TRANSACTION_POSITIONS) {
     if (transaction[name] !== undefined) transaction[name] = position(transaction[name]);
@@ -34,40 +34,84 @@ export function transactionInfo(raw: unknown): unknown {
   return keepBigInt(transaction, TRANSACTION_POSITIONS);
 }
 
-/** The result of one operation; a write has the receipt of its commit. */
-function queryResult(raw: unknown): unknown {
-  if (!isMembers(raw) || raw['receipt'] === undefined) return raw;
-  return { ...raw, receipt: transactionInfo(raw['receipt']) };
+/** The transaction of a success. Any other is a refusal, so another status proves no commit. */
+function committed(raw: unknown, path: readonly Step[]): Members {
+  if (isMembers(raw) && raw['status'] === 'committed') return transactionInfo(raw);
+  throw new NamedFormError(
+    placeText([...path, 'status']),
+    'a reply of success tells of a committed transaction only',
+    true,
+  );
 }
 
-function batchResponse(raw: unknown): unknown {
+/** The operations of `batch`, a body of the request, by the aliases of the reply. */
+function operationsOf(batch: unknown): ReadonlyMap<string, unknown> {
+  const queries = isMembers(batch) && isMembers(batch['queries']) ? batch['queries'] : {};
+  // A leading "@" is no part of an alias.
+  return new Map(Object.entries(queries).map(([alias, entry]) => [alias.replace(/^@/, ''), entry]));
+}
+
+/**
+ * The result of one operation; a write has the receipt of its commit.
+ * `operation` is what the request had there: only it tells the results of a
+ * nested body from a value of the application.
+ */
+function queryResult(raw: unknown, operation: unknown, path: readonly Step[]): unknown {
+  if (!isMembers(raw)) return raw;
+  const result: Members = { ...raw };
+  if (raw['receipt'] != null) result['receipt'] = committed(raw['receipt'], [...path, 'receipt']);
+  if (!isMembers(operation)) return result;
+  const { value } = raw;
+  const within = [...path, 'value'];
+  if (isMembers(operation['batch']) && isMembers(value)) {
+    result['value'] = resultsOf(value, operation['batch'], within);
+  } else if (isMembers(operation['for_each']) && Array.isArray(value)) {
+    result['value'] = value.map((turn, index) => resultsOf(turn, operation['for_each'], [...within, index]));
+  }
+  return result;
+}
+
+/** The results of `batch`, by their aliases. */
+function resultsOf(raw: unknown, batch: unknown, path: readonly Step[]): unknown {
+  if (!isMembers(raw)) return raw;
+  const operations = operationsOf(batch);
+  const results: Members = {};
+  for (const [alias, result] of Object.entries(raw)) {
+    setNamed(results, alias, queryResult(result, operations.get(alias), [...path, alias]));
+  }
+  return results;
+}
+
+function batchResponse(raw: unknown, batch: unknown): unknown {
   if (!isMembers(raw)) return raw;
   const response: Members = { ...raw };
-  const given = raw['results'];
-  if (isMembers(given)) {
-    const results: Members = {};
-    for (const [alias, result] of Object.entries(given)) setNamed(results, alias, queryResult(result));
-    response['results'] = results;
+  if (raw['results'] !== undefined) {
+    response['results'] = resultsOf(raw['results'], batch, ['response', 'results']);
   }
-  if (raw['transaction'] !== undefined) response['transaction'] = transactionInfo(raw['transaction']);
+  if (raw['transaction'] != null) {
+    response['transaction'] = committed(raw['transaction'], ['response', 'transaction']);
+  }
   return response;
 }
 
-/** `reply`, which is no refusal, with the types `NamedReply` declares. */
-export function typedReply(reply: Members): NamedReply {
+/**
+ * `reply`, which is no refusal, with the types `NamedReply` declares. `batch`
+ * is the one of the request, if it is known.
+ */
+export function typedReply(reply: Members, batch: unknown): NamedReply {
   const withMembers = (members: Members): Members => ({ ...reply, ...members });
   const typed = (): Members => {
     switch (reply['kind']) {
       case 'batch':
       case 'tx_batch':
-        return withMembers({ response: batchResponse(reply['response']) });
+        return withMembers({ response: batchResponse(reply['response'], batch) });
       case 'tx_opened':
         return keepBigInt(
           withMembers({ snapshot_version: position(reply['snapshot_version']) }),
           ['snapshot_version'],
         );
       case 'tx_committed':
-        return withMembers({ transaction: transactionInfo(reply['transaction']) });
+        return withMembers({ transaction: committed(reply['transaction'], ['transaction']) });
       case 'visibility_observed':
         return keepBigInt(withMembers({
           version: position(reply['version']),

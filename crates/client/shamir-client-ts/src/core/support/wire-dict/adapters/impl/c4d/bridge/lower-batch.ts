@@ -38,6 +38,7 @@ import { sliceCodec } from '../../../slice-codec.js';
 import { fieldIdToKey, writeDValNumber } from '../../c4e/dval.js';
 import { OperandExt } from '../../c4j/query-value.js';
 import { DictionaryFieldError } from '../../../../../dictionary/dictionary-cache.js';
+import { isMigrationFloat } from '../../../../../../builders/admin/schema-migration/model/float.js';
 import { dictionaryFor, withRepository } from '../field-path.js';
 import { refTargets } from '../query-path.js';
 import {
@@ -721,6 +722,10 @@ function writeRowValue(writer: WireWriter, value: unknown, dictionary: BridgeDic
     writer.writeBin(value);
     return;
   }
+  if (isMigrationFloat(value)) {
+    writer.writeF64(value.value);
+    return;
+  }
   if (typeof value === 'string') {
     writer.writeStr(value);
     return;
@@ -763,7 +768,7 @@ function encodeInsertRow(row: unknown, dictionary: BridgeDictionary, lower: Lowe
 /** Collect the data-map key spellings of one row (skipping operand subtrees,
  * whose names are function/parameter names, not dictionary spellings). */
 function collectRowSpellings(value: unknown, out: string[]): void {
-  if (value === null || value === undefined || !Array.isArray(value) && (typeof value !== 'object' || value instanceof Uint8Array)) {
+  if (value === null || typeof value !== 'object' || value instanceof Uint8Array || isMigrationFloat(value)) {
     return;
   }
   if (Array.isArray(value)) {

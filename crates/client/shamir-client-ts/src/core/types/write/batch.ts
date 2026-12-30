@@ -320,6 +320,9 @@ export interface TransactionInfo {
   visibility?: VisibilityState;
 }
 
+/** The `transaction` of an error; a named reply does not tell its `materialized`. */
+export type UncommittedTransaction = Omit<TransactionInfo, 'materialized'> & { materialized?: boolean };
+
 /**
  * Per-repo interner delta returned by the server in a `BatchResponse`
  * (Stage 5-wire, Part A).

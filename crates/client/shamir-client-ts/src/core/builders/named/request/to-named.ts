@@ -41,7 +41,7 @@ function rootOf(request: RootRequest | BatchBody, db: string | undefined): RootR
  * `options.db`; or any other request of the protocol (`createCursor`,
  * `dbRequest.txBegin`). What the named form refuses throws a
  * {@link NamedFormError} with its place. JavaScript has one number: `5.0` is
- * the integer 5.
+ * the integer 5, `float(5)` the float.
  */
 export function toNamedRequest(request: RootRequest, options?: NamedRequestOptions): NamedRequest;
 export function toNamedRequest(body: BatchBody, options: NamedBatchOptions): NamedRequest;

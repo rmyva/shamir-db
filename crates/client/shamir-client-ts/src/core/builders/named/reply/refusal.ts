@@ -12,13 +12,16 @@ import {
   type FieldFault,
   type RequestOutcome,
 } from '../../../support/errors.js';
+import type { TransactionInfo } from '../../../types/write/batch.js';
 import { VISIBILITY_CODES, VisibilityError } from '../../../visibility/errors.js';
+import { NamedFormError } from '../error.js';
 import { isMembers } from './reader.js';
 import { transactionInfo } from './typed.js';
 
 type Members = Record<string, unknown>;
 
 const OUTCOMES: ReadonlySet<unknown> = new Set<RequestOutcome>(['not_applied', 'applied', 'unknown']);
+const STATUSES: ReadonlySet<unknown> = new Set<TransactionInfo['status']>(['committed', 'aborted', 'indeterminate']);
 
 /** What a program must not do when the reply says not to repeat the request. */
 const REPEATING_ACTIONS: ReadonlySet<unknown> = new Set<FaultClientAction>([
@@ -48,24 +51,31 @@ function fieldText(detail: Members): string {
   return Array.isArray(path) ? `${String(detail['code'])} path=[${path.join(',')}]` : String(detail['code']);
 }
 
+/** The outcome the reply tells. A word of a newer server proves nothing. */
+function outcomeOf(reply: Members): RequestOutcome {
+  const { outcome, transaction } = reply;
+  const isProven = transaction == null || (isMembers(transaction) && STATUSES.has(transaction['status']));
+  return isProven && OUTCOMES.has(outcome) ? outcome as RequestOutcome : 'unknown';
+}
+
 export function refusalOf(reply: Members): ShamirDbError {
-  const code = String(reply['code']);
+  const { code, transaction } = reply;
+  if (typeof code !== 'string') throw new NamedFormError('$.code', 'a refusal names its reason in this member', true);
   const details = Array.isArray(reply['details']) ? reply['details'].filter(isMembers) : [];
   const words = String(reply['message'] ?? code);
   const message = details.length === 0 ? words : `${words}: ${details.map(fieldText).join('; ')}`;
   const error = VISIBILITY_CODES.has(code)
     ? new VisibilityError({ ...reply, message })
     : new ShamirDbError(code, message, details.map(fieldFault));
-  // A word of a newer server proves nothing.
-  const outcome = OUTCOMES.has(reply['outcome']) ? reply['outcome'] as RequestOutcome : 'unknown';
-  const retryable = reply['retryable'] === true;
-  const { transaction } = reply;
+  const outcome = outcomeOf(reply);
+  // What may have changed something is not repeated, whatever the reply says.
+  const retryable = reply['retryable'] === true && outcome === 'not_applied';
   return Object.assign(error, {
     outcome,
     retryable,
     unknownOutcome: outcome === 'unknown',
     clientAction: !retryable && REPEATING_ACTIONS.has(error.clientAction) ? undefined : error.clientAction,
     reply,
-    ...(transaction === undefined ? {} : { transaction: transactionInfo(transaction) }),
+    ...(isMembers(transaction) && { transaction: transactionInfo(transaction) }),
   });
 }

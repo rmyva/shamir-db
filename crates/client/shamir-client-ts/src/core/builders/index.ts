@@ -23,6 +23,7 @@ export {
   // directly from './read/select.js'.
 } from './read/select.js';
 export * from './write/write.js';
+export { migrationFloat as float } from './admin/schema-migration/model/float.js';
 export * from './admin/repo-admin/index.js';
 export {
   currentOnly, olderThan, olderThanAge,

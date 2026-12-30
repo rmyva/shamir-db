@@ -214,6 +214,7 @@ export type {
   VisibilityState,
   VisibilityPendingReason,
   TransactionInfo,
+  UncommittedTransaction,
   BatchResponse,
   EdgeKind,
 } from './write/batch.js';

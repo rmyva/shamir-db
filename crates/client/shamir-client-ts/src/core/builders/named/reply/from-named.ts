@@ -7,7 +7,7 @@
  */
 
 import { NamedFormError } from '../error.js';
-import type { NamedReply } from '../model.js';
+import type { NamedReply, NamedRequest } from '../model.js';
 import { isMembers, ReplyReader } from './reader.js';
 import { isRefusal, refusalOf } from './refusal.js';
 import { typedReply } from './typed.js';
@@ -30,7 +30,7 @@ function whole<T>(read: () => T): T {
   try {
     return read();
   } catch (error) {
-    throw broken('$', (error as Error).message);
+    throw error instanceof NamedFormError ? error : broken('$', (error as Error).message);
   }
 }
 
@@ -41,12 +41,16 @@ function whole<T>(read: () => T): T {
  *
  * A refusal, and a transaction that was not committed, throw a `ShamirDbError`
  * whose `outcome` and `retryable` are those of the reply.
+ *
+ * `request` is what `toNamedRequest` gave. A reply does not say which `value`
+ * holds the results of a nested batch or loop; without the request the
+ * positions in their receipts stay numbers, while every other is a `bigint`.
  */
-export function fromNamedReply(reply: unknown): NamedReply {
+export function fromNamedReply(reply: unknown, request?: NamedRequest): NamedReply {
   const value = new ReplyReader().read(typeof reply === 'string' ? parsed(reply) : reply);
   if (!isMembers(value) || typeof value['kind'] !== 'string') {
     throw broken('$.kind', 'a reply names itself in this member');
   }
   if (isRefusal(value)) throw whole(() => refusalOf(value));
-  return whole(() => typedReply(value));
+  return whole(() => typedReply(value, request?.['batch']));
 }

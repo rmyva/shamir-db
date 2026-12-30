@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest';
 import { isOutcomeUnknown, ShamirDbError } from '../../../support/errors.js';
 import { VisibilityError } from '../../../visibility/errors.js';
 import { isExpression } from '../../read/expression.js';
-import { update } from '../../write/write.js';
+import { filter } from '../../read/filter.js';
+import { Batch } from '../../write/batch.js';
+import { call } from '../../write/call.js';
+import { insert, update } from '../../write/write.js';
 import { fromNamedReply, NamedFormError, toNamedRequest } from '../index.js';
 
 /** What `reply` throws. */
@@ -39,6 +42,24 @@ function recordsOf(reply: unknown): unknown[] {
   if (typed.kind !== 'batch') throw new Error(`a batch was expected, not ${typed.kind}`);
   return typed.response.results['all']!.records;
 }
+
+/** A committed transaction as the server writes it, and with the types of the client. */
+const transaction = {
+  tx_id: 1,
+  status: 'committed',
+  snapshot_version: 41,
+  commit_version: 42,
+  materialized: true,
+  visibility: { state: 'pending', visible_through: 41, blocking_version: 42, reason: 'timeout' },
+};
+const settled = {
+  tx_id: 1n,
+  status: 'committed',
+  snapshot_version: 41n,
+  commit_version: 42n,
+  materialized: true,
+  visibility: { state: 'pending', visible_through: 41n, blocking_version: 42n, reason: 'timeout' },
+};
 
 describe('a reply', () => {
   const json = {
@@ -89,29 +110,13 @@ describe('a reply', () => {
     const [row] = recordsOf(batchOf(json)) as Record<string, never>[];
     const { _id, ...fields } = row!;
     expect(_id).toBe(json._id);
-    const { _id: _, score: __, ...unchanged } = json;
+    const { _id: _, score: __, ratio: ___, ...unchanged } = json;
     // A whole float is an integer in JavaScript: the documented loss.
     expect(toNamedRequest(update('users').set(fields), { db: 'app' }))
-      .toMatchObject({ batch: { queries: { _: { set: { ...unchanged, score: 5 } } } } });
+      .toMatchObject({ batch: { queries: { _: { set: { ...unchanged, score: 5, ratio: 0 } } } } });
   });
 
   it('has one type for every position, small ones too', () => {
-    const transaction = {
-      tx_id: 1,
-      status: 'committed',
-      snapshot_version: 41,
-      commit_version: 42,
-      materialized: true,
-      visibility: { state: 'pending', visible_through: 41, blocking_version: 42, reason: 'timeout' },
-    };
-    const settled = {
-      tx_id: 1n,
-      status: 'committed',
-      snapshot_version: 41n,
-      commit_version: 42n,
-      materialized: true,
-      visibility: { state: 'pending', visible_through: 41n, blocking_version: 42n, reason: 'timeout' },
-    };
     expect(fromNamedReply({ kind: 'tx_committed', transaction })).toEqual({
       kind: 'tx_committed', transaction: settled,
     });
@@ -124,6 +129,52 @@ describe('a reply', () => {
     expect(fromNamedReply({ ...reply, response: { ...reply.response, transaction } })).toMatchObject({
       response: { results: { all: { receipt: settled } }, transaction: settled },
     });
+  });
+
+  it('has it in nested bodies, too, when the request is given', () => {
+    const add = () => Batch.create().add('add', insert('users', { age: filter.param('age') }));
+    const request = toNamedRequest(Batch.create()
+      .subBatch('inner', Batch.create().subBatch('again', add(), { bind: { age: 1 } }))
+      .forEach('loop', [1, 2], 'age', add())
+      .add('called', call('f')), { db: 'app' });
+    const written = (receipt: object) => ({ add: { records: [], receipt } });
+    // A function may return what looks like a result.
+    const returned = { add: { receipt: { commit_version: 42 } } };
+    const reply = {
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: {
+          inner: { records: [], value: { again: { records: [], value: written(transaction) } } },
+          loop: { records: [], value: [written(transaction), written(transaction)] },
+          called: { records: [], value: returned },
+        },
+        execution_plan: [['inner', 'loop', 'called']],
+        execution_time_us: 80,
+      },
+    };
+    expect(fromNamedReply(reply, request)).toEqual({
+      kind: 'batch',
+      response: {
+        ...reply.response,
+        results: {
+          inner: { records: [], value: { again: { records: [], value: written(settled) } } },
+          loop: { records: [], value: [written(settled), written(settled)] },
+          called: { records: [], value: returned },
+        },
+      },
+    });
+    // Without it nobody can tell a nested body from a value.
+    expect(fromNamedReply(reply)).toEqual(reply);
+  });
+
+  it('finds a nested body whose alias has a leading "@"', () => {
+    const inner = Batch.create().add('add', insert('users', { age: 1 }));
+    const request = toNamedRequest(Batch.create().subBatch('@inner', inner), { db: 'app' });
+    const reply = batchOf() as { response: object };
+    const results = (receipt: object) => ({ inner: { records: [], value: { add: { records: [], receipt } } } });
+    expect(fromNamedReply({ ...reply, response: { ...reply.response, results: results(transaction) } }, request))
+      .toMatchObject({ response: { results: results(settled) } });
   });
 
   it('of login keys and activity has the types of the client', () => {
@@ -211,10 +262,25 @@ describe('a refusal', () => {
     if (!retryable) expect(error.clientAction).not.toBe('retry_with_backoff');
   });
 
-  it('with an outcome of a newer server is unknown', () => {
-    const error = refusalOf({ ...refusal, outcome: 'half_applied' });
-    expect(error.outcome).toBe('unknown');
+  it.each<[what: string, members: object]>([
+    ['an outcome', { outcome: 'half_applied' }],
+    ['a status of the transaction', { transaction: { tx_id: 3, status: 'half_aborted' } }],
+    ['no status of the transaction', { transaction: { tx_id: 3 } }],
+  ])('with %s of a newer server is unknown and not repeated', (_, members) => {
+    const error = refusalOf({ ...refusal, code: 'server_busy', retryable: true, ...members });
+    expect(error).toMatchObject({ outcome: 'unknown', unknownOutcome: true, retryable: false });
+    expect(error.clientAction).toBeUndefined();
     expect(isOutcomeUnknown(error)).toBe(true);
+  });
+
+  it('that was applied is not repeated, whatever it says', () => {
+    expect(refusalOf({ ...refusal, outcome: 'applied', retryable: true })).toMatchObject({
+      outcome: 'applied', unknownOutcome: false, retryable: false,
+    });
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])('with the code %s has no action of JavaScript', (code) => {
+    expect(refusalOf({ ...refusal, code }).clientAction).toBeUndefined();
   });
 
   it('of a commit has the transaction', () => {
@@ -227,9 +293,7 @@ describe('a refusal', () => {
       fault: { code: 'tx_conflict' },
       transaction: { tx_id: 3, status: 'aborted', reason: 'tx_conflict', abort_code: 15 },
     });
-    expect(error).toMatchObject({
-      transaction: { tx_id: 3n, status: 'aborted', reason: 'tx_conflict', abort_code: 15 },
-    });
+    expect(error.transaction).toEqual({ tx_id: 3n, status: 'aborted', reason: 'tx_conflict', abort_code: 15 });
   });
 
   it('of a read about the past has its positions', () => {
@@ -275,6 +339,29 @@ describe('what is no reply', () => {
     ['a tag with a number', batchOf({ n: { $i64: 5 } }), '$.response.results.all.records[0].n'],
     ['an integer beyond its tag', batchOf({ n: { $i64: '9223372036854775808' } }), '$.response.results.all.records[0].n'],
     ['bytes with padding', batchOf({ n: { $bin: 'AQ==' } }), '$.response.results.all.records[0].n'],
+    ['a refusal without its reason', { kind: 'error', outcome: 'not_applied', retryable: false }, '$.code'],
+    ['a refusal whose reason is a number', { kind: 'error', code: 6, outcome: 'not_applied' }, '$.code'],
+    [
+      'a commit that was none',
+      { kind: 'tx_committed', transaction: { ...transaction, status: 'aborted' } },
+      '$.transaction.status',
+    ],
+    [
+      'a commit with a status of a newer server',
+      { kind: 'tx_committed', transaction: { ...transaction, status: 'half_committed' } },
+      '$.transaction.status',
+    ],
+    ['a commit without its transaction', { kind: 'tx_committed' }, '$.transaction.status'],
+    [
+      'a batch that was rolled back',
+      { kind: 'batch', response: { id: 1, results: {}, transaction: { ...transaction, status: 'aborted' } } },
+      '$.response.transaction.status',
+    ],
+    [
+      'a receipt of no commit',
+      { kind: 'batch', response: { id: 1, results: { all: { records: [], receipt: { tx_id: 1 } } } } },
+      '$.response.results.all.receipt.status',
+    ],
     ['a version that is no number', { kind: 'tx_opened', tx_handle: 1, snapshot_version: 'x', isolation: 's' }, '$'],
   ])('%s: the outcome of the request stays open', (_, reply, place) => {
     const error = thrownBy(reply);

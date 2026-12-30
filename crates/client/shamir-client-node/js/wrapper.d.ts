@@ -128,8 +128,8 @@ export declare class ShamirDbError extends Error {
   readonly faults: readonly FieldFault[];
   /** `true` where the refused batch may have left writes behind; then not `retryable`. */
   readonly unknownOutcome?: boolean;
-  /** The outcome of a `txCommit` that was not committed. */
-  readonly transaction?: TransactionInfo;
+  /** The outcome of a `txCommit` that was not committed; a named reply does not tell its `materialized`. */
+  readonly transaction?: Omit<TransactionInfo, 'materialized'> & { materialized?: boolean };
   /**
    * What the refused request left on the server: nothing, all of it, or nobody
    * knows. Only a named reply tells it (`fromNamedReply`).
@@ -409,8 +409,10 @@ export declare function toNamedRequest(
 /**
  * `fromNamedReply` of `@shamir/client`: the values of the reply, given as its
  * text or as the parsed object. A refusal is a `ShamirDbError` with `outcome`.
+ * Without `request`, what `toNamedRequest` gave, the versions in the receipts of
+ * a nested batch or loop are plain numbers.
  */
-export declare function fromNamedReply(reply: unknown): Promise<NamedReply>;
+export declare function fromNamedReply(reply: unknown, request?: NamedRequest): Promise<NamedReply>;
 
 /**
  * A subscription of `runLive`, as `SubscriptionHandle` of `@shamir/client`:

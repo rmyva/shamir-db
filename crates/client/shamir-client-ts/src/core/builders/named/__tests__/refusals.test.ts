@@ -8,13 +8,14 @@ import { describe, expect, it } from 'vitest';
 import { isOutcomeUnknown } from '../../../support/errors.js';
 import { untag } from '../../../support/dictionary/__tests__/named-vectors/tags.js';
 import type { WriteValue } from '../../../types/write/write.js';
+import { migrationFloat as float } from '../../admin/schema-migration/model/float.js';
 import { functionalIndex } from '../../ddl/index.js';
 import { createCursor } from '../../read/cursor.js';
 import { filter } from '../../read/filter.js';
 import { Query } from '../../read/query.js';
 import { Batch } from '../../write/batch.js';
 import { call } from '../../write/call.js';
-import { insert, update } from '../../write/write.js';
+import { del, insert, update, upsert } from '../../write/write.js';
 import {
   NamedFormError,
   dbRequest,
@@ -37,6 +38,8 @@ function refusalOf(named: () => NamedRequest): NamedFormError {
 
 const body = (value: unknown): BatchBody => insert('users', { body: value as WriteValue });
 const where = (value: unknown): BatchBody => Query.from('users').where(filter.eq('n', value as null));
+/** `row.id` of a row without this field: the types let it through. */
+const missing = undefined as never;
 const looped: unknown[] = [];
 looped.push(looped);
 
@@ -46,6 +49,7 @@ const VALUE = '$.batch.queries._.where.value';
 describe('refused in a batch', () => {
   it.each<[what: string, build: () => BatchBody, place: string, reason: RegExp]>([
     ['a number that has lost digits', () => body(2 ** 53), STORED, /pass a bigint/],
+    ['a float that looks like such a number', () => body(1e300), STORED, /float\(n\) for a float/],
     ['a number no JSON has', () => body(NaN), STORED, /finite/],
     ['an infinite number to compare with', () => where(-Infinity), VALUE, /finite/],
     ['a stored integer beyond 64 bits', () => body(1n << 64n), STORED, /beyond 64 bits/],
@@ -76,6 +80,46 @@ describe('refused in a batch', () => {
       '$.batch.queries._.functional_args[0]',
       /not an expression/,
     ],
+    [
+      'a missing value to bind',
+      () => Batch.create().subBatch(
+        'x',
+        Batch.create().add('gone', del('users', filter.eq('owner', filter.param('id')))),
+        { bind: { id: missing } },
+      ),
+      '$.batch.queries.x.bind.id',
+      /a required member cannot be undefined/,
+    ],
+    [
+      'a missing value in the key of a page',
+      () => Query.from('users').orderByAsc('n').after([missing]),
+      '$.batch.queries._.pagination.key[0]',
+      /cannot be undefined/,
+    ],
+    ['a missing argument of a call', () => call('f', [missing]), '$.batch.queries._.params[0]', /cannot be undefined/],
+    ['a missing value to compare with', () => where(missing), VALUE, /cannot be undefined/],
+    [
+      'a missing value in a list to compare with',
+      () => Query.from('users').where(filter.in_('n', [1, missing])),
+      '$.batch.queries._.where.values[1]',
+      /cannot be undefined/,
+    ],
+    [
+      'a missing branch of a condition',
+      () => update('users').set({ body: filter.cond(filter.exists('n'), 1, missing) }),
+      '$.batch.queries._.set.body.$cond.else',
+      /cannot be undefined/,
+    ],
+    ['a missing record', () => upsert('users', { id: 1 }, missing), '$.batch.queries._.value', /cannot be undefined/],
+    ['a float for an integer', () => Query.from('users').limit(float(5) as never),
+      '$.batch.queries._.pagination.limit', /a float is no value here/],
+    ['a map from outside with the key of an expression', () => body({ $fn: 'NOW' }), `${STORED}.$fn`, /update or upsert/],
+    ['half of a character', () => body('ab\ud83d'), STORED, /surrogate pair/],
+    ['half of a character in the name of a field', () => body({ 'a\ud83d': 1 }), `${STORED}["a\\ud83d"]`, /surrogate pair/],
+    ['half of a character in a condition', () => Query.from('users').where(filter.exists('\ude00a')),
+      '$.batch.queries._.where.field[0]', /surrogate pair/],
+    ['half of a character in an alias', () => Batch.create().add('a\ud83d', Query.from('users')),
+      '$.batch.queries["a\\ud83d"]', /surrogate pair/],
     ['a field without a name', () => body({ '': 1 }), `${STORED}[""]`, /no field can have this name/],
     ['a field named *', () => body({ '*': 1 }), `${STORED}["*"]`, /no field can have this name/],
     ['a field with a NUL', () => body({ 'a\0': 1 }), `${STORED}["a\\u0000"]`, /no field can have this name/],
@@ -107,6 +151,16 @@ describe('refused in a batch', () => {
     expect(refusal).toMatchObject({ code: 'named_form', retryable: false, unknownOutcome: false });
     // Nothing was sent.
     expect(isOutcomeUnknown(refusal)).toBe(false);
+  });
+});
+
+describe('refused in a new record, where the server would refuse it without a place', () => {
+  it.each(['$ref', '$fn', '$query', '$expr', '$cond', '$param', '$event'])('a field named %s', (word) => {
+    const insertion = (row: unknown) => () => toNamedRequest(insert('users', row as WriteValue), { db: 'app' });
+    expect(refusalOf(insertion({ [word]: 'x', n: 1 })).place).toBe(`$.batch.queries._.values[0].${word}`);
+    expect(refusalOf(insertion({ body: { list: [{ [word]: 1 }] } })).place).toBe(`${STORED}.list[0].${word}`);
+    // As a value it is a text like any other.
+    expect(insertion({ body: word })).not.toThrow();
   });
 });
 
