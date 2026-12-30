@@ -4118,6 +4118,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "shamir-query-named"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "rmp",
+ "serde_json",
+ "shamir-collections",
+ "shamir-query-builder",
+ "shamir-query-types",
+ "shamir-types",
+]
+
+[[package]]
 name = "shamir-query-types"
 version = "0.1.0-alpha.1"
 dependencies = [
