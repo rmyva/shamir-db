@@ -9,6 +9,10 @@ use crate::TableManager;
 
 impl TableManager {
     /// Direct best-effort/no-WAL insert; visibility does not imply atomicity.
+    /// `RepoRequiresReopen` can say that its outcome is unknown until the
+    /// reopen, see [`insert`](Self::insert): read before you repeat it. The same
+    /// holds for set and delete below.
+    ///
     /// cancel-safe: yes — no write or a whole one, see `insert_unacknowledged`.
     pub async fn insert_with_receipt(
         &self,

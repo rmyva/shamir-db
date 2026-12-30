@@ -114,11 +114,20 @@ impl TableManager {
     /// Insert a row; returns once its version, index postings included, is
     /// visible.
     ///
+    /// Not each `Err` says that nothing was written. A posting that fails leaves
+    /// the row visible, and `repair()` completes it.
+    /// `WriteCommittedVisibilityPending`: the row is written and not visible
+    /// yet. `RepoRequiresReopen` can say that the outcome is unknown: the
+    /// storage refused the row and then its removal. Whether it is there shows
+    /// once the repository is reopened; read before you repeat an insert, which
+    /// would write a second row under another id. Until then each direct write
+    /// of the repository is refused with the same error.
+    ///
     /// cancel-safe: yes — a caller that goes away leaves either no write or a
     /// whole one, see `insert_unacknowledged`. A crash of the process
     /// is not covered: there is no WAL entry, and `repair()` completes the
-    /// postings of a row it left behind. The same holds for `set` and
-    /// `delete`.
+    /// postings of a row it left behind. All of this holds for `set` and
+    /// `delete` as well.
     pub async fn insert(&self, value: &InnerValue) -> DbResult<RecordId> {
         let (id, _version) = self.insert_returning_version(value).await?;
         Ok(id)
@@ -225,6 +234,7 @@ impl TableManager {
             }
         }
 
+        self.store_new_names().await?;
         let table = self.shared_handle();
         let values = stored.into_owned();
         OwnedWrite::new(async move {
@@ -383,13 +393,12 @@ impl TableManager {
         Box::pin(self.count_once()).await
     }
 
-    /// The count without a scan: the exact counter, or the last scan while no
-    /// version was handed out after it.
+    /// The count without a scan, when the counter is exact.
     async fn known_count(&self) -> DbResult<Option<u64>> {
         if self.counter.is_exact().await? {
             return self.counter.get().await.map(Some);
         }
-        Ok(self.counter.remembered(self.allocated_version()))
+        Ok(None)
     }
 
     /// The version that every applied row is at or below; 0 without versions.
@@ -439,11 +448,8 @@ impl TableManager {
 
     /// Count the rows and keep the number. Writers must be held out.
     ///
-    /// It is kept only until the next version while the log holds what a
-    /// stopped process left above the versions issued so far: such a write
-    /// becomes visible when its number is issued again, and the counter does
-    /// not learn of it. It is not kept at all beside a commit that broke off:
-    /// the drain applies its rows during the scan or after it.
+    /// It is not kept beside a commit that broke off: the drain applies its rows
+    /// during the scan or after it.
     pub(crate) async fn recount(&self, permit: &RepoWritePermit) -> DbResult<u64> {
         let unreplayed = self.has_unreplayed_commit();
         let version = self.allocated_version();
@@ -451,25 +457,12 @@ impl TableManager {
         if unreplayed {
             return Ok(rows);
         }
-        if self.holds_version_above(version).await? {
-            self.counter.invalidate().await?;
-            self.counter.remember(version, rows);
-        } else {
-            self.counter.set_to_admitted(rows, permit).await?;
-        }
+        self.counter.set_to_admitted(rows, permit).await?;
         Ok(rows)
     }
 
-    async fn holds_version_above(&self, version: u64) -> DbResult<bool> {
-        match self.mvcc_store_ref() {
-            Some(mvcc) => mvcc.holds_version_above(version).await,
-            None => Ok(false),
-        }
-    }
-
     /// Records as of `version`, stopping once `limit` is reached. At the
-    /// allocated version these are all applied ones; above it is only what a
-    /// stopped process left, which no read shows.
+    /// allocated version these are all applied ones.
     async fn live_rows(&self, version: u64, limit: u64) -> DbResult<u64> {
         let mut rows = 0u64;
         if let Some(mvcc) = self.mvcc_store_ref() {
@@ -503,13 +496,12 @@ impl TableManager {
         self.holds_no_row().await
     }
 
-    /// Neither a row nor a stopped write that may still become one.
+    /// No row, nor a commit that still has to be applied.
     async fn holds_no_row(&self) -> DbResult<bool> {
         if self.has_unreplayed_commit() {
             return Ok(false);
         }
-        let version = self.allocated_version();
-        Ok(self.live_rows(version, 1).await? == 0 && !self.holds_version_above(version).await?)
+        Ok(self.live_rows(self.allocated_version(), 1).await? == 0)
     }
 
     /// Run at table open, before any writer has the manager: an empty table

@@ -105,7 +105,7 @@ impl TableManager {
     /// residual (partial index on `select!`/`timeout`) remains — the doctor's
     /// `repair()` is the documented recovery path.
     pub async fn create_sorted_index(&self, index_name: &str, field_path: &[&str]) -> DbResult<()> {
-        let permit = self.admit_for_build().await?;
+        let permit = self.admit_for_build("an index build").await?;
         self.create_sorted_index_with_include_admitted(index_name, field_path, Vec::new(), &permit)
             .await
     }
@@ -118,7 +118,7 @@ impl TableManager {
         field_path: &[&str],
         included_fields: Vec<Vec<String>>,
     ) -> DbResult<()> {
-        let permit = self.admit_for_build().await?;
+        let permit = self.admit_for_build("an index build").await?;
         self.create_sorted_index_with_include_admitted(
             index_name,
             field_path,

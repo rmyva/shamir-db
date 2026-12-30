@@ -489,30 +489,42 @@ impl MvccStore {
         self.set_versioned_inner(key, value, false).await
     }
 
+    /// [`ensure_writable`](Self::ensure_writable), before a caller does anything
+    /// of its own for a write.
+    pub fn refuse_unsettled(&self) -> DbResult<()> {
+        self.ensure_writable()
+    }
+
     /// RV-TX-2CB455A7: fail-stop refusal once a failed write's compensating
-    /// cleanup could not settle its versions.
+    /// cleanup could not settle its versions. Asked before a version is taken.
     pub(in crate::mvcc_store) fn ensure_writable(&self) -> DbResult<()> {
         if self.inner.gate.writes_fenced() {
             return Err(DbError::RepoRequiresReopen(
-                "failed-write cleanup left versions unsettled; writes refused".into(),
+                "an earlier write could not be settled, so writes are refused until the \
+                 repository is reopened; nothing of this one was written"
+                    .into(),
             ));
         }
         Ok(())
     }
 
-    /// RV-TX-2CB455A7: compensating cleanup after a failed `history.transact`.
-    /// Removes every attempted version key and ts key BEFORE the guards settle
-    /// as Aborted, so the failed versions cannot resolve as present. If the
-    /// removal itself fails the versions are NOT settled: fail-stop — the
+    /// RV-TX-2CB455A7: compensating cleanup after a failed `history.transact`
+    /// (`cause`). Removes every attempted version key and ts key BEFORE the
+    /// guards settle as Aborted, so the failed versions cannot resolve as
+    /// present: `Ok` says that they are absent.
+    ///
+    /// If the removal itself fails the versions are NOT settled: fail-stop — the
     /// guards are never dropped (the floor stalls below them),
-    /// `requires_reopen` is set and further writes are refused. Returns
-    /// whether the versions are absent now.
+    /// `requires_reopen` is set and further writes are refused. The rows can be
+    /// in the log all the same, and the next open shows them. The error says so,
+    /// for the caller to return in place of `cause`.
     pub(in crate::mvcc_store) async fn compensate_failed_write<'a>(
         &self,
         guards: Vec<VersionGuard>,
         keys: impl IntoIterator<Item = &'a RecordKey>,
         versions: &[u64],
-    ) -> bool {
+        cause: &DbError,
+    ) -> DbResult<()> {
         let mut ops: Vec<KvOp> = Vec::with_capacity(versions.len() * 2);
         for (key, &v) in keys.into_iter().zip(versions.iter()) {
             ops.push(KvOp::Remove(encode_version_key(key, v).into()));
@@ -526,16 +538,19 @@ impl MvccStore {
             }
             self.inner.gate.fence_writes();
             log::warn!("failed-write cleanup failed ({e}); store requires reopen");
-            false
-        } else {
-            // Not a plain drop: the fail-closed guard of a deferred write would
-            // ask for a reopen although nothing was written.
-            for guard in guards {
-                guard.settle_proven_unwritten();
-            }
-            self.inner.gate.drain_work().notify_one();
-            true
+            return Err(DbError::RepoRequiresReopen(format!(
+                "the outcome of this write is unknown: the storage refused it ({cause}) and then \
+                 its removal ({e}). Whether it is there shows once the repository is reopened; \
+                 read before repeating it"
+            )));
         }
+        // Not a plain drop: the fail-closed guard of a deferred write would ask
+        // for a reopen although nothing was written.
+        for guard in guards {
+            guard.settle_proven_unwritten();
+        }
+        self.inner.gate.drain_work().notify_one();
+        Ok(())
     }
 
     async fn set_versioned_inner(&self, key: RecordKey, value: Bytes, wait: bool) -> DbResult<u64> {
@@ -577,8 +592,9 @@ impl MvccStore {
         if let Err(e) = self.inner.history.transact(write_ops).await {
             // RV-TX-2CB455A7: remove the attempted version+ts keys before the
             // guard settles as Aborted, so the failed version is absent.
-            self.compensate_failed_write(vec![guard], std::iter::once(&key_snapshot), &[new_v])
-                .await;
+            let key = std::iter::once(&key_snapshot);
+            self.compensate_failed_write(vec![guard], key, &[new_v], &e)
+                .await?;
             return Err(e);
         }
         // Phase 3: maintain the in-memory ts-index for as-of queries.
@@ -710,12 +726,9 @@ impl MvccStore {
             if let Err(e) = self.inner.history.transact(history_ops).await {
                 // RV-TX-2CB455A7: remove every attempted version+ts key
                 // before the guards settle as Aborted.
-                self.compensate_failed_write(
-                    guards,
-                    items.iter().map(|(key, _)| key),
-                    &new_versions,
-                )
-                .await;
+                let keys = items.iter().map(|(key, _)| key);
+                self.compensate_failed_write(guards, keys, &new_versions, &e)
+                    .await?;
                 return Err(e);
             }
         }
@@ -824,7 +837,7 @@ impl MvccStore {
             .await;
         if let Err(error) = prepared {
             if let Some(failed) = slot {
-                self.compensate_failed_batch(failed).await;
+                self.compensate_failed_batch(failed, &error).await?;
             }
             return Err(error);
         }
@@ -891,8 +904,9 @@ impl MvccStore {
         if let Err(e) = self.inner.history.transact(write_ops).await {
             // RV-TX-2CB455A7: remove the attempted version+ts keys before the
             // guard settles as Aborted.
-            self.compensate_failed_write(vec![guard], std::iter::once(&key), &[new_v])
-                .await;
+            let key = std::iter::once(&key);
+            self.compensate_failed_write(vec![guard], key, &[new_v], &e)
+                .await?;
             return Err(e);
         }
         // Phase 3: maintain the in-memory ts-index for as-of queries.

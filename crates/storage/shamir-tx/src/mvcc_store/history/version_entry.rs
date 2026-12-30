@@ -10,6 +10,7 @@ use shamir_storage::error::DbError;
 use shamir_storage::types::RecordKey;
 use shamir_storage::types::Store;
 
+use crate::repo_tx_gate::SnapshotGuard;
 use crate::version_codec::decode_version_key;
 
 /// T4-history: one row in a key's version timeline.
@@ -789,6 +790,46 @@ impl MvccStore {
     /// queries it to detect "another tx wrote this key since I read".
     pub fn version_of(&self, key: &[u8]) -> u64 {
         self.current_version(key)
+    }
+
+    /// Keep the versions that a read beginning now can meet, for
+    /// [`version_of_read`](Self::version_of_read).
+    pub fn pin_current(&self) -> SnapshotGuard {
+        let gate = &self.inner.gate;
+        gate.pin_scan(|| gate.last_committed())
+    }
+
+    /// The version of the bytes a read returned for `key`: not
+    /// [`version_of`](Self::version_of) it, which can be newer. The read began
+    /// after `since` was the committed version and was pinned.
+    ///
+    /// `bytes`: what it returned, needed when the row had a version above
+    /// `since` by then. Bytes that no version has are not stored yet: they
+    /// count as the row at `since`.
+    pub async fn version_of_read(
+        &self,
+        key: &[u8],
+        since: u64,
+        bytes: Option<&Bytes>,
+    ) -> DbResult<u64> {
+        if let Some(bytes) = bytes {
+            let versions = self.history_of(key).await?;
+            if let Some(read) = versions.iter().rfind(|entry| entry.value == *bytes) {
+                return Ok(read.version);
+            }
+        } else {
+            let known = self.current_version(key);
+            if known > 0 && known <= since {
+                return Ok(known);
+            }
+        }
+        let (version, _) = self.get_at_versioned(key, since).await?;
+        if version > 0 {
+            // A write compares with the cell, which a row not written since the
+            // open does not have.
+            self.seed_version(RecordKey::from_slice(key), version).await;
+        }
+        Ok(version)
     }
 
     /// The latest version assigned to `key` — or `None` if no write has

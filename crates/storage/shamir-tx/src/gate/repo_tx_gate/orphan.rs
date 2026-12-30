@@ -5,8 +5,30 @@ use super::VisibleOutcome;
 use bytes::Bytes;
 use shamir_types::types::record_id::RecordId;
 use shamir_wal::{WalEntryV2, WalOpV2, WalTicketState};
+use std::fmt::Display;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::{timeout_at, Instant};
+
+/// From when on a wait for the replay is in the log, and how often after that.
+const REPLAY_WAIT_REPORT_AFTER: Duration = Duration::from_secs(5);
+const REPLAY_WAIT_REPORT_EVERY: Duration = Duration::from_secs(60);
+
+fn writes_one_of(entry: &WalEntryV2, wanted: &mut impl FnMut(u64, &RecordId) -> bool) -> bool {
+    entry.ops.iter().any(|op| match op {
+        WalOpV2::Put {
+            table_id_interned,
+            rid,
+            ..
+        }
+        | WalOpV2::Delete {
+            table_id_interned,
+            rid,
+        } => wanted(*table_id_interned, rid),
+        _ => false,
+    })
+}
 
 impl RepoTxGate {
     pub fn orphaned_post_wal_versions(&self) -> Vec<u64> {
@@ -107,18 +129,75 @@ impl RepoTxGate {
         (last > settled).then_some(last)
     }
 
+    /// [`unreplayed_commit`](Self::unreplayed_commit) of those that write a row
+    /// `wanted` names by table and id. For whoever holds these rows: a commit
+    /// registers itself here before it gives a row back.
+    pub fn unreplayed_commit_of(
+        &self,
+        mut wanted: impl FnMut(u64, &RecordId) -> bool,
+    ) -> Option<u64> {
+        self.unreplayed_commit()?;
+        let settled = self.visible_floor();
+        let mut last = None;
+        // The order of `unreplayed_commit`.
+        self.wal_unresolved.iter_sync(|version, (_, entry)| {
+            if *version > settled && writes_one_of(entry, &mut wanted) {
+                last = last.max(Some(*version));
+            }
+            true
+        });
+        for version in self.orphaned_post_wal_versions() {
+            let writes = match self.orphan_entry(version) {
+                Some(entry) => writes_one_of(&entry, &mut wanted),
+                // Not known: it can be one of them.
+                None => self.is_orphaned_post_wal(version),
+            };
+            if version > settled && writes {
+                last = last.max(Some(version));
+            }
+        }
+        last
+    }
+
     /// Wait until the drain has applied, or found unwritten, every commit that
-    /// [`unreplayed_commit`](Self::unreplayed_commit) names. The drain can need
-    /// the repository admission and the write barrier of a table: hold neither.
+    /// `pending` names. The drain can need the repository admission, the write
+    /// barrier of a table and its writers: hold nothing of it.
+    ///
+    /// No time limit: the drain repeats what fails, and only the caller knows
+    /// how long to wait. The log names `who` waits, after a while and then
+    /// every minute.
     ///
     /// cancel-safe: yes, as `await_visible`.
-    pub async fn await_replayed_commits(&self) -> VisibleOutcome {
-        while let Some(version) = self.unreplayed_commit() {
-            if self.await_visible(version).await == VisibleOutcome::ReopenRequired {
-                return VisibleOutcome::ReopenRequired;
+    pub async fn await_replayed(
+        &self,
+        who: impl Display,
+        mut pending: impl FnMut(&Self) -> Option<u64>,
+    ) -> VisibleOutcome {
+        let started = Instant::now();
+        let mut report_at = started + REPLAY_WAIT_REPORT_AFTER;
+        while let Some(version) = pending(self) {
+            match timeout_at(report_at, self.await_visible(version)).await {
+                Ok(VisibleOutcome::ReopenRequired) => return VisibleOutcome::ReopenRequired,
+                Ok(VisibleOutcome::Visible) => {}
+                Err(_) => {
+                    #[cfg(test)]
+                    self.replay_wait_reports.fetch_add(1, Ordering::Relaxed);
+                    log::warn!(
+                        "{who} waits for {} s until the commit of version {version}, which broke \
+                         off after its WAL frame, is applied (visible through {})",
+                        started.elapsed().as_secs(),
+                        self.visible_floor(),
+                    );
+                    report_at = Instant::now() + REPLAY_WAIT_REPORT_EVERY;
+                }
             }
         }
         VisibleOutcome::Visible
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replay_wait_reports(&self) -> u64 {
+        self.replay_wait_reports.load(Ordering::Relaxed)
     }
 
     /// The rows of one table that the commits of

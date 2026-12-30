@@ -112,9 +112,10 @@ pub(in crate::tx) async fn materialize(
     uwl_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     drain_guards: Vec<crate::table::writer_drain_barrier::WriterDrainGuard>,
 ) -> (PostPublishState, Option<Arc<shamir_tx::ChangelogEvent>>) {
-    // A local goes before the parameters: a commit that breaks off here is an
-    // orphan before its lock and drain guards are given back, and work that
-    // holds the writers out finds it (`RepoTxGate::unreplayed_commit`).
+    // The version goes before the guards: a commit that breaks off here is an
+    // orphan before its lock and drain guards are given back, and whoever takes
+    // a row or holds the writers out finds it (`RepoTxGate::unreplayed_commit`).
+    let mut guards = Some((uwl_guards, drain_guards));
     let own_version = version_guard;
     let tx_id = tx.tx_id.0;
     let commit_version = own_version.version();
@@ -241,9 +242,7 @@ pub(in crate::tx) async fn materialize(
     // 2.6 guard had to dominate — re-check → posting write — is closed, so
     // a non-tx unique writer may resume. Phases 6/6.5/7 (and the post-lock
     // HNSW promote) do not touch unique postings, so holding the locks past
-    // here would only add contention. Released even on a deferred Phase 5c:
-    // recovery re-applies the postings, and a stuck guard would only block
-    // non-tx writers.
+    // here would only add contention.
     //
     // F-48b (#867): drop the kept-alive writer-drain guards at the SAME
     // point — the tx's actual data/index writes have now landed, so a
@@ -252,8 +251,13 @@ pub(in crate::tx) async fn materialize(
     // load pairing (see `writer_drain_barrier`'s memory-model doc). The
     // guards' Release-drop happens-after the Phase 5a/5c data-store writes
     // above, so the drainer's count-proof / backfill snapshot sees them.
-    drop(uwl_guards);
-    drop(drain_guards);
+    //
+    // A commit whose data or postings failed keeps them until it is an orphan,
+    // in Phase 6.
+    let visible = ok;
+    if visible {
+        guards = None;
+    }
 
     // Phase 5d (HNSW promote) is NO LONGER here. It moved OUT of the
     // commit critical section: `commit_tx_inner` drops `commit_lock` after
@@ -274,7 +278,6 @@ pub(in crate::tx) async fn materialize(
     // mutation) stays post-lock in `promote_vectors` (III.5). A
     // delta-append failure flips `ok` → `Deferred` (detectable pre-ack,
     // unlike the prior silent post-ack loss).
-    let visible = ok;
     apply_vector_delta_phase(tx, repo, commit_version).await;
     if tx.async_prefix_failed {
         ok = false;
@@ -292,6 +295,7 @@ pub(in crate::tx) async fn materialize(
     // pass this version. Vector delta failure remains recovery bookkeeping.
     fire_pre_visibility_publish_hook(repo).await;
     let changefeed_event = settle_visible(repo, own_version, prepared_journal, visible);
+    drop(guards);
 
     // Phase 6 settles inline success; on deferral the orphan remains pending.
     // A crash still leaves the inflight WAL entry for recovery.

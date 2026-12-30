@@ -1,9 +1,9 @@
 //! Direct (non-transactional) insert, set and delete of one row.
 //!
-//! With an `MvccStore` the order is: row durable under a deferred version, SSI
-//! footprint, counter and index postings, version published. Everything from
-//! the first durable await on belongs to an [`OwnedWrite`], so a caller that
-//! goes away does not stop it.
+//! With an `MvccStore` the order is: new field names stored, row durable under a
+//! deferred version, SSI footprint, counter and index postings, version
+//! published. Everything from the row on belongs to an [`OwnedWrite`], so a
+//! caller that goes away does not stop it.
 //!
 //! A set or delete holds the lock of its row, which the commits take too, from
 //! the read of the old value to the end of the write: the old value is the one
@@ -60,7 +60,12 @@ enum DirectPostings {
 }
 
 impl TableManager {
+    /// Before anything of a direct write is done. Refused after a write whose
+    /// outcome is unknown: each one gets that answer until the reopen.
     pub(super) async fn direct_write_guards(&self) -> DbResult<DirectWriteGuards> {
+        if let Some(mvcc) = &self.mvcc_store {
+            mvcc.refuse_unsettled()?;
+        }
         // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
         // See `writer_drain_barrier` for the memory-model rationale.
         let drain = self.writer_drain.enter_writer();
@@ -80,12 +85,39 @@ impl TableManager {
         Ok((None, Some(barrier)))
     }
 
-    /// Keep every other write of the row out. `RowCommitLocks` names the order
-    /// of the locks; the guards above come first.
-    async fn lock_row(&self, id: &RecordId) -> OwnedMutexGuard<()> {
-        Arc::clone(self.row_commit_locks.of_row(id.as_bytes()))
-            .lock_owned()
-            .await
+    /// Put field names nobody has stored yet on disk, before the append of a row
+    /// that uses them: no WAL entry carries them for a direct write, and after a
+    /// stop the row would come back with ids that have no name, or that of
+    /// another field. Without new names it reads three atomics; of several
+    /// writers with one new name the first stores it, the others wait for it. An
+    /// error refuses the write, of which nothing is there yet.
+    pub(super) async fn store_new_names(&self) -> DbResult<()> {
+        self.interner.persist().await
+    }
+
+    /// The guards of a write of `row`, and the row: every other write of it is
+    /// held out. `RowCommitLocks` names the order of the locks.
+    ///
+    /// Not beside a commit of the row that broke off: the drain applies it
+    /// later, with the index entries of its value, and the write would not have
+    /// removed them. Waits for the drain without the guards, which it needs;
+    /// writes of other rows do not wait.
+    ///
+    /// cancel-safe: yes, nothing is written yet.
+    async fn hold_row(&self, row: &RecordId) -> DbResult<(DirectWriteGuards, OwnedMutexGuard<()>)> {
+        loop {
+            let guards = self.direct_write_guards().await?;
+            fire_post_barrier_pre_write_test_hook().await;
+            let lock = Arc::clone(self.row_commit_locks.of_row(row.as_bytes()));
+            let held = lock.lock_owned().await;
+            if self.unreplayed_commit_of(row).is_none() {
+                return Ok((guards, held));
+            }
+            drop(held);
+            drop(guards);
+            self.await_replayed("a direct write", || self.unreplayed_commit_of(row))
+                .await?;
+        }
     }
 
     /// This manager behind one reference count, for a write that may outlive its
@@ -238,6 +270,7 @@ impl TableManager {
         let bytes = value
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
+        self.store_new_names().await?;
         let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {
@@ -264,9 +297,7 @@ impl TableManager {
 
     /// Delete the row; `false` and version `0` when there is none.
     pub(crate) async fn delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
-        let guards = self.direct_write_guards().await?;
-        fire_post_barrier_pre_write_test_hook().await;
-        let row_guard = self.lock_row(&id).await;
+        let (guards, row_guard) = self.hold_row(&id).await?;
         let Some(old) = self.get_applied(id).await? else {
             return Ok((false, 0));
         };
@@ -304,9 +335,7 @@ impl TableManager {
         value: &InnerValue,
     ) -> DbResult<(bool, u64)> {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
-        let guards = self.direct_write_guards().await?;
-        fire_post_barrier_pre_write_test_hook().await;
-        let row_guard = self.lock_row(&id).await;
+        let (guards, row_guard) = self.hold_row(&id).await?;
         let old = self.get_applied(id).await?;
         self.validate_vector_write(old.as_ref(), std::slice::from_ref(&value))
             .await?;
@@ -324,6 +353,7 @@ impl TableManager {
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
         let created = old.is_none();
+        self.store_new_names().await?;
         let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {

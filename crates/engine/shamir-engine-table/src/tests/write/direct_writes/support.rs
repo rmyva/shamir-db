@@ -56,8 +56,17 @@ impl ScoreTable {
 
     /// A new table over the rows of `history`, opened at version `last`.
     pub(in crate::tests::write) async fn open(history: Arc<dyn Store>, last: u64) -> Self {
+        Self::over(history, Arc::new(InMemoryStore::new()), last).await
+    }
+
+    /// As [`open`](Self::open), with counter, index entries and field names in
+    /// `info`.
+    pub(in crate::tests::write) async fn over(
+        history: Arc<dyn Store>,
+        info: Arc<dyn Store>,
+        last: u64,
+    ) -> Self {
         let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-        let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         let gate = Arc::new(RepoTxGate::new(last, 1));
         let mvcc = Arc::new(MvccStore::new(history, Arc::clone(&gate)));
         // Older versions stay for the AS OF reads.

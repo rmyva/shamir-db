@@ -18,7 +18,7 @@ use super::post_wal_orphan_ordering_tests::{fixture, panic_post_wal};
 use crate::table::TableManager;
 use crate::tx::materialize::TEST_PRE_MATERIALIZE_REPO;
 
-async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
+pub(super) async fn within<T>(what: &str, work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), work)
         .await
         .unwrap_or_else(|_| panic!("{what}: not within 30 s"))
@@ -29,7 +29,7 @@ async fn id_of(table: &TableManager, name: &str) -> u64 {
     interner.touch_ind(name).unwrap().into_key().id()
 }
 
-async fn row(table: &TableManager, n: i64) -> InnerValue {
+pub(super) async fn row(table: &TableManager, n: i64) -> InnerValue {
     let interner = table.interner().get().await.unwrap();
     let mut row = new_map();
     row.insert(
@@ -40,7 +40,7 @@ async fn row(table: &TableManager, n: i64) -> InnerValue {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Build {
+pub(super) enum Build {
     Regular,
     Unique,
     Sorted,
@@ -55,7 +55,7 @@ impl Build {
         }
     }
 
-    async fn create(self, table: &TableManager) -> DbResult<()> {
+    pub(super) async fn create(self, table: &TableManager) -> DbResult<()> {
         match self {
             Self::Regular => table.create_index(self.name(), &["n"]).await,
             Self::Unique => table.create_unique_index(self.name(), &["n"]).await,
@@ -63,7 +63,7 @@ impl Build {
         }
     }
 
-    async fn posted(self, table: &TableManager, n: i64) -> Vec<RecordId> {
+    pub(super) async fn posted(self, table: &TableManager, n: i64) -> Vec<RecordId> {
         let index = id_of(table, self.name()).await;
         let value = [InnerValue::Int(n)];
         match self {

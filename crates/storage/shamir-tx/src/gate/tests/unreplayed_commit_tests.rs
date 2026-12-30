@@ -2,6 +2,7 @@
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::poll;
@@ -92,23 +93,66 @@ fn a_commit_in_doubt_is_named_and_its_rows_are_not() {
     assert_eq!(gate.unreplayed_commit(), None);
 }
 
+fn named_for(gate: &RepoTxGate, table: u64, id: RecordId) -> Option<u64> {
+    gate.unreplayed_commit_of(|of, row| of == table && *row == id)
+}
+
+/// Whoever takes a row waits for the commits of this row alone.
+#[test]
+fn a_commit_is_named_for_the_rows_it_writes() {
+    for state in [WalTicketState::Written, WalTicketState::Pending] {
+        let gate = RepoTxGate::fresh();
+        let (first, _ticket) = break_off(&gate, state);
+        let (second, _ticket) = break_off(&gate, state);
+        for (table, id) in [(TABLE, row(1)), (TABLE, row(2)), (TABLE + 1, row(3))] {
+            assert_eq!(
+                named_for(&gate, table, id),
+                Some(second),
+                "{state:?} {id:?}"
+            );
+        }
+        for (table, id) in [(TABLE, row(3)), (TABLE + 1, row(1)), (TABLE + 2, row(1))] {
+            assert_eq!(named_for(&gate, table, id), None, "{state:?} {id:?}");
+        }
+        if state == WalTicketState::Written {
+            replayed(&gate, first);
+            assert_eq!(named_for(&gate, TABLE, row(1)), Some(second));
+            replayed(&gate, second);
+            assert_eq!(named_for(&gate, TABLE, row(1)), None);
+        }
+    }
+}
+
+/// The clock stands still but for what the test and the wait itself move.
+#[tokio::test(start_paused = true)]
+async fn a_long_wait_is_reported_now_and_then() {
+    let gate = RepoTxGate::fresh();
+    let (version, _ticket) = break_off(&gate, WalTicketState::Written);
+    let mut wait = pin!(gate.await_replayed("a test", RepoTxGate::unreplayed_commit));
+    for (seconds, reports) in [(4, 0), (2, 1), (50, 1), (15, 2)] {
+        let more = tokio::time::timeout(Duration::from_secs(seconds), wait.as_mut()).await;
+        assert!(more.is_err(), "nobody has applied it");
+        assert_eq!(gate.replay_wait_reports(), reports);
+    }
+    replayed(&gate, version);
+    assert_eq!(wait.await, VisibleOutcome::Visible);
+}
+
 #[tokio::test]
 async fn the_wait_ends_when_the_last_one_is_applied() {
     let gate = RepoTxGate::fresh();
-    assert_eq!(gate.await_replayed_commits().await, VisibleOutcome::Visible);
+    let wait = || gate.await_replayed("a test", RepoTxGate::unreplayed_commit);
+    assert_eq!(wait().await, VisibleOutcome::Visible);
 
     let (first, _ticket) = break_off(&gate, WalTicketState::Written);
     let (second, _ticket) = break_off(&gate, WalTicketState::Written);
-    let mut wait = pin!(gate.await_replayed_commits());
-    assert!(poll!(wait.as_mut()).is_pending());
+    let mut waiting = pin!(wait());
+    assert!(poll!(waiting.as_mut()).is_pending());
     replayed(&gate, first);
-    assert!(poll!(wait.as_mut()).is_pending());
+    assert!(poll!(waiting.as_mut()).is_pending());
     replayed(&gate, second);
-    assert_eq!(wait.await, VisibleOutcome::Visible);
+    assert_eq!(waiting.await, VisibleOutcome::Visible);
 
     break_off(&gate, WalTicketState::Unknown);
-    assert_eq!(
-        gate.await_replayed_commits().await,
-        VisibleOutcome::ReopenRequired
-    );
+    assert_eq!(wait().await, VisibleOutcome::ReopenRequired);
 }

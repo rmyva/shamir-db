@@ -1,6 +1,7 @@
 //! Row locks of a commit.
 
 use bytes::Bytes;
+use shamir_tx::repo_tx_gate::VisibleOutcome;
 use shamir_tx::{CancelHandle, TxContext, WaitState};
 use shamir_types::types::record_id::RecordId;
 use tokio::sync::OwnedMutexGuard;
@@ -78,6 +79,46 @@ pub(super) async fn lock_staged_rows(
         }
     }
     Ok(guards)
+}
+
+/// The newest commit that broke off after its WAL frame, is not applied yet and
+/// writes a row staged here. Asked under the locks of the rows.
+pub(super) fn unreplayed_commit_of_staged_rows(tx: &TxContext, repo: &RepoCore) -> Option<u64> {
+    let gate = repo.initialized_tx_gate()?;
+    gate.unreplayed_commit_of(|table, row| {
+        tx.write_set
+            .get(&table)
+            .is_some_and(|staging| staging.staged_op(row.as_bytes()).is_some())
+    })
+}
+
+/// Wait until there is none. Without the locks of the commit: the drain needs
+/// them.
+pub(super) async fn await_replayed_rows(
+    tx: &TxContext,
+    repo: &RepoCore,
+    cancel: Option<&CancelHandle>,
+) -> Result<(), TxError> {
+    let Some(gate) = repo.initialized_tx_gate() else {
+        return Ok(());
+    };
+    let who = format!("a commit in repository '{}'", repo.name());
+    let replayed = gate.await_replayed(who, |_| unreplayed_commit_of_staged_rows(tx, repo));
+    let outcome = match cancel.or_else(|| tx.cancel_handle()) {
+        Some(cancel) => {
+            let _park = cancel.park(WaitState::Lock);
+            tokio::select! {
+                biased;
+                _ = cancel.wait_cancelled() => return Err(TxError::Cancelled),
+                outcome = replayed => outcome,
+            }
+        }
+        None => replayed.await,
+    };
+    match outcome {
+        VisibleOutcome::Visible => Ok(()),
+        VisibleOutcome::ReopenRequired => Err(TxError::WalRequiresReopen),
+    }
 }
 
 /// Refuse the commit of a transaction that guards its rows when another commit

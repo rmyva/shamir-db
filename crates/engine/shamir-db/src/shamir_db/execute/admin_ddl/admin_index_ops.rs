@@ -423,11 +423,19 @@ impl ShamirAdminExecutor {
             }
         };
 
+        // As in CREATE INDEX: one admission for the status and the rename.
+        let permit = self
+            .claim
+            .unless_given_up(table.admit_for_build("the renaming of an index"))
+            .await?
+            .map_err(|e| err(e.to_string()))?;
+
         // A rename rewrites the index: refused while a backup runs, as CREATE.
         let _change = self
             .shamir
             .hold_off_backup("rename index")
             .map_err(|e| err_code("tx_conflict", e.to_string()))?;
+        self.claim.claim()?;
 
         // Defect 1 (#1069): Write InProgress status BEFORE the first mutating step.
         // This is the crash-safe contract: if the process crashes after this write
@@ -437,14 +445,6 @@ impl ShamirAdminExecutor {
             kind: kind.clone(),
             state: DdlOpState::InProgress,
         };
-        let repo_instance = db
-            .get_repo(&op.repo)
-            .ok_or_else(|| err(format!("Repository '{}' not found", op.repo)))?;
-        let permit = repo_instance
-            .write_domain()
-            .admit()
-            .await
-            .map_err(|e| err(e.to_string()))?;
         if let Err(e) = table
             .write_ddl_op_status_admitted(&in_progress_status, &permit)
             .await
@@ -459,12 +459,9 @@ impl ShamirAdminExecutor {
                 op.rename_index, op.to, e
             );
         }
-        // Release repo admission BEFORE the DDL itself re-admits — the
-        // repository write mutex is non-reentrant (tokio::sync::Mutex).
-        drop(permit);
 
         table
-            .rename_index(&op.rename_index, &op.to, Some(op_id))
+            .rename_index_admitted(&op.rename_index, &op.to, Some(op_id), &permit)
             .await
             .map_err(|e| err_code("rename_index_failed", e.to_string()))?;
 

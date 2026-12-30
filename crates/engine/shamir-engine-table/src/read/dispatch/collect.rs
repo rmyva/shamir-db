@@ -19,7 +19,7 @@ use shamir_storage::error::DbResult;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 
-use crate::read::execution::dispatch::{collect_versions, DynBatchStream};
+use crate::read::execution::dispatch::{collect_versions, note_row_version, DynBatchStream};
 use crate::read::numeric_row::RowContract;
 
 impl TableManager {
@@ -150,7 +150,7 @@ impl TableManager {
         // can be rebuilt after the sort reorders rows. Only allocated when the
         // client asked for versions AND this table is MVCC-backed (mirrors the
         // tracking_versions pattern in read_counting and the index2 path).
-        let tracking_versions = query.with_version && self.mvcc_store_ref().is_some();
+        let tracking_versions = ctx.row_versions.is_some();
         let keep_ids = (contract.is_numeric() || tracking_versions)
             && !has_group_by
             && !has_agg
@@ -235,6 +235,7 @@ impl TableManager {
             }
             tokio::task::yield_now().await;
             for (id, cow) in batch {
+                note_row_version(ctx, id, &cow);
                 match cow {
                     RecordCow::Borrowed(b) => {
                         let view = match shamir_types::record_view::RecordView::new(&b) {
@@ -520,7 +521,7 @@ impl TableManager {
         // only the surviving page's ids map to the surviving page's records.
         // collect_versions returns None when with_version is false or the
         // table has no MVCC backing (mirrors the existing FG-2 pattern).
-        let versions = collect_versions(query.with_version, self.mvcc_store_ref(), &paged_ids);
+        let versions = collect_versions(ctx, &paged_ids).await?;
 
         Ok(QueryResult::with_stats(
             records,

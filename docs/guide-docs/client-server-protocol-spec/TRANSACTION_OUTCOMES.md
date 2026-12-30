@@ -282,35 +282,49 @@ without MVCC, which has no versions.
   published. Two writes of one row therefore come one after the other, each with the count
   and the index entries that follow from the one before. An insert gets a new id, so it has
   nothing to wait for.
+- A write of a row, direct or of a transaction, also waits for a commit of the same row that
+  broke off after its journal entry, until the replay has applied it (see [Materialization
+  is not durability](#materialization-is-not-durability)). Writes of other rows go on.
+- Field names that nobody has stored yet go to disk before the row that uses them, because no
+  WAL entry carries them. If that fails, the call returns the error and nothing of the write
+  is there. Writers with the same new name share one flush; a write without a new name pays
+  none.
 - While a delete runs, or a set that changes an indexed field, a read through an index
   may already miss the row that a read by its id still returns: the old index entry goes
   before the version is published.
 - An index entry that fails does not hold the row back: the call returns the error,
   the row is visible, its index entries may be incomplete until `repair()`, and the
   repository goes on.
-- A write whose append fails is not there: the row keeps its value and its version.
+- A write whose append fails is not there: the row keeps its value and its version, and the
+  call returns the error of the storage.
+- When the storage refuses the append and then the removal of what it may have left, the
+  outcome is unknown. The call returns `repo_requires_reopen`, and its message says so. The
+  row can be there after the reopen, so **read before you repeat an insert**: it would write
+  a second row under another id. On disk (Fjall) an append error, for example a full disk,
+  always ends like this, because the storage takes no write after it; an in-memory
+  repository cannot end like this.
 - A caller cancelled before the row is written leaves nothing behind. After that the
   write runs to its end without the caller and becomes visible, so observe before
   writing again. Bound only post-known-outcome observation, never the entire write.
-- Where the outcome cannot be known (the cleanup after a failed append fails, the
-  write panics, or the runtime shuts down in the middle of it) the repository refuses
-  further writes until it is reopened.
+- Where the outcome cannot be known (the case above, a write that panics, or a runtime that
+  shuts down in the middle of it) the repository refuses further writes until it is
+  reopened. Each direct write gets `repo_requires_reopen` then, and nothing of it is written.
 - Every later commit in the repository becomes visible only after the write has finished,
   so one slow index entry delays them all.
-- A process that stops in the middle is not covered: the row is durable, and no WAL entry
-  names its version. If a transaction had committed above that version, the write shows
-  right after the reopen. If not, neither a read nor `count` shows it; its version number
-  is issued again, and it appears with a later write, in `count` as well. Either way its
-  index entries are wrong until `repair()`, and with a unique index a duplicate value can
-  pass until then.
-- The second case also holds for direct writes that were complete and acknowledged, but
-  only since the last drain pass (up to 10 seconds when no transaction commits): after a
-  stop they are hidden until as many versions have been issued again. As long as such
-  writes are hidden, `count` reads the whole table once after each new version.
-- A row that such writes have replaced twice is hidden as a whole, also when a transaction
-  wrote it long before: unless the table keeps a history, only one version beside the
-  newest is left, and both are hidden. A row written again after the stop can fall back to
-  its hidden version once the number of that version has been issued.
+- After a stop of the process, a kill included, the acknowledged direct writes are there;
+  a power loss can take the last of them, because they do not wait for an fsync. The open
+  takes the newest version of every table into account, also one that no WAL entry and no
+  stored marker names, and one of a table that is not opened. The writes keep their
+  versions, and no version is issued twice.
+- A write that the stop cut off after its row is there as well, in reads and in `count`. Its
+  index entries are missing or belong to the value before, so a read through an index can
+  overlook the row or find it under its old value, and with a unique index a duplicate value
+  can pass, until `repair()`.
+- The open cannot tell these two kinds apart. When there were direct writes since the last
+  drain pass, it writes one warning to the log with the names of their tables: run `repair()`
+  on them.
+- For this the open asks the version log of each table for its last entry. It reads no rows,
+  so its cost follows from the number of tables and not from their size.
 
 A receipt promises neither transactional atomicity, fsync/crash durability, `async`
 index visibility, nor bounded end-to-end latency. Direct writes add no independent
@@ -326,7 +340,12 @@ per-alias receipts plus the typed `changes_since` read since VIS-5b.
 orphan replay or cold recovery on repository open. `CREATE INDEX`, `repair()` and the
 renaming of a unique or a sorted index wait until the replay has applied such commits; when
 one breaks off right before they hold the writers out, they are refused, change nothing and
-can be repeated. `count` answers meanwhile and keeps no number. A visibility acknowledgement
+can be repeated. A later write of a row that such a commit wrote waits, too. None of these
+waits has a time limit: after 5 seconds and then every minute the log names who waits for
+which version. A `CREATE INDEX` or `RENAME INDEX` request ends its wait with `cancelled` when
+it is cancelled, when its client is gone or when the server stops, and has changed nothing;
+so does the commit of a transaction when it is cancelled.
+`count` answers meanwhile and keeps no number. A visibility acknowledgement
 that expires or observes reopen leaves materialization untouched. It is **not
 an abort**, nor a
 next-open-only or bounded visibility guarantee. Do not replay the transaction

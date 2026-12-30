@@ -5,7 +5,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::DbResult;
-use shamir_storage::types::{KvOp, RecordKey};
+use shamir_storage::types::{KvOp, RecordKey, Store};
 #[cfg(test)]
 use std::future::Future;
 
@@ -47,6 +47,58 @@ fn shared_rows(value: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(tail))
 }
 
+/// Up to this version the commit times stand before all rows: a record id begins
+/// with the microseconds of its making, which pass 2^40 in January 1970.
+const LAST_BEFORE_ROWS: u64 = (1 << 48) - 1;
+
+/// Commit times read per trip from the end of a log.
+const NEWEST_BATCH: usize = 16;
+
+/// The newest versions of a history log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewestVersions {
+    pub highest: u64,
+    /// The highest that the journal does not know: a direct write.
+    pub unjournaled: Option<u64>,
+}
+
+/// The versions above `above` that `history` holds, `None` if there are none.
+/// For the open of a repository: its log is the only place that names a direct
+/// write, and `journaled` the versions the journal names.
+///
+/// One seek to the end of the commit times. It reads on only over versions the
+/// journal knows, down to the first other one, and over rows with an id that is
+/// no time.
+pub async fn newest_versions_above(
+    history: &dyn Store,
+    above: u64,
+    journaled: impl Fn(u64) -> bool,
+) -> DbResult<Option<NewestVersions>> {
+    if above >= LAST_BEFORE_ROWS {
+        return Ok(None);
+    }
+    let mut newest = None;
+    let mut times = history.iter_range_stream_reverse(
+        Some(ts_key(above + 1)),
+        Some(ts_key(LAST_BEFORE_ROWS)),
+        NEWEST_BATCH,
+    );
+    while let Some(batch) = times.next().await {
+        for version in batch?.iter().filter_map(|(key, _)| decode_ts_key(key)) {
+            let highest = newest.map_or(version, |newest: NewestVersions| newest.highest);
+            let unjournaled = (!journaled(version)).then_some(version);
+            newest = Some(NewestVersions {
+                highest,
+                unjournaled,
+            });
+            if unjournaled.is_some() {
+                return Ok(newest);
+            }
+        }
+    }
+    Ok(newest)
+}
+
 /// A version to take out of the history log.
 pub(super) struct Doomed {
     pub(super) phys: Bytes,
@@ -61,29 +113,6 @@ pub(super) struct Doomed {
 }
 
 impl MvccStore {
-    /// Whether the history log holds a version above `version`. Above the
-    /// highest one handed out, a process that stopped left it, and its number
-    /// is still to be issued.
-    ///
-    /// One seek. A record id begins with at least 2^32 microseconds, so up to
-    /// version 2^40 the commit times stand before the rows.
-    pub async fn holds_version_above(&self, version: u64) -> DbResult<bool> {
-        let Some(next) = version.checked_add(1) else {
-            return Ok(false);
-        };
-        let above = self
-            .inner
-            .history
-            .iter_range_stream(Some(ts_key(next)), None, 1);
-        futures::pin_mut!(above);
-        while let Some(batch) = above.next().await {
-            if let Some((key, _)) = batch?.first() {
-                return Ok(decode_ts_key(key).is_some());
-            }
-        }
-        Ok(false)
-    }
-
     /// Remove versions from the history log, from the ts-index and from the
     /// overlay; each commit time goes with its last row, in the same
     /// `transact`.

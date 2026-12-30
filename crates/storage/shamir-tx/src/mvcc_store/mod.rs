@@ -23,7 +23,7 @@ mod store;
 mod tests;
 pub mod write_receipt;
 
-pub use history::mvcc_gc::commit_time_value;
+pub use history::mvcc_gc::{commit_time_value, newest_versions_above, NewestVersions};
 pub use history::{mvcc_gc, mvcc_history, retention, version_entry};
 pub use key_lock::{KeyLock, LockMode};
 pub use retention::Retention;

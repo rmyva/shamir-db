@@ -303,16 +303,10 @@ impl MvccStore {
         };
         if let Err(error) = self.inner.history.transact(write_ops).await {
             if let Some(guard) = deferred.guard.take() {
-                let absent = self
-                    .compensate_failed_write(
-                        vec![guard],
-                        std::iter::once(&deferred.key),
-                        &[version],
-                    )
-                    .await;
-                if absent {
-                    self.take_back_cell(deferred.key.clone(), version, replaced);
-                }
+                let key = std::iter::once(&deferred.key);
+                self.compensate_failed_write(vec![guard], key, &[version], &error)
+                    .await?;
+                self.take_back_cell(deferred.key.clone(), version, replaced);
             }
             return Err(error);
         }
@@ -345,7 +339,7 @@ impl MvccStore {
         if let Err(error) = prepared {
             if let Some(mut failed) = deferred.prepared.take() {
                 failed.fail_closed();
-                self.compensate_failed_batch(failed).await;
+                self.compensate_failed_batch(failed, &error).await?;
             }
             return Err(error);
         }
@@ -357,9 +351,10 @@ impl MvccStore {
     pub(in crate::mvcc_store) async fn compensate_failed_batch(
         &self,
         failed: PreparedAppendOnlyBatch,
-    ) {
-        self.compensate_failed_write(failed.guards, &failed.keys, &failed.new_versions)
-            .await;
+        cause: &DbError,
+    ) -> DbResult<()> {
+        self.compensate_failed_write(failed.guards, &failed.keys, &failed.new_versions, cause)
+            .await
     }
 
     /// Phase 1+2 of the append-only batch write: bump-first version

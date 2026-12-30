@@ -578,7 +578,7 @@ impl TableManager {
     /// 3. Recount the counter from the data store.
     /// 4. Heal stuck index2 backends.
     pub async fn repair(&self) -> DbResult<RepairReport> {
-        let permit = self.admit_for_build().await?;
+        let permit = self.admit_for_build("the repair").await?;
         self.repair_admitted(&permit).await
     }
 
