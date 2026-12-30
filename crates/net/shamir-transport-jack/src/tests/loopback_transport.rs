@@ -1,8 +1,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream as BlockingTcpStream};
-use std::time::Duration;
 
 use mcp_jack::client::transport::{HttpRequest, HttpResponse, Transport, TransportError};
+
+use super::integration_support::PATIENCE;
 
 const HTTP_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const HTTP_HEADER_LIMIT: usize = 64 * 1024;
@@ -89,11 +90,11 @@ fn loopback_round_trip(request: HttpRequest) -> Result<HttpResponse, TransportEr
         http::HeaderValue::from_static("close"),
     ));
 
-    let mut stream = BlockingTcpStream::connect_timeout(&address, Duration::from_secs(3))
+    let mut stream = BlockingTcpStream::connect_timeout(&address, PATIENCE)
         .map_err(|error| transport_error(format!("connect failed: {error}")))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(5))))
+        .set_read_timeout(Some(PATIENCE))
+        .and_then(|_| stream.set_write_timeout(Some(PATIENCE)))
         .map_err(|error| transport_error(format!("socket timeout setup failed: {error}")))?;
     write!(stream, "{} {} HTTP/1.1\r\n", method.as_str(), target)
         .map_err(|error| transport_error(format!("request write failed: {error}")))?;

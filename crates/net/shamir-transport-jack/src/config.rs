@@ -5,6 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use mcp_jack::client::transport::MAX_BODY_BYTES;
+use mcp_jack::encryption::SessionLimits;
 use tokio::sync::Semaphore;
 
 /// Required or optional mcp-jack request encryption.
@@ -24,16 +26,22 @@ pub struct JackLimits {
     pub max_head_bytes: usize,
     /// Maximum parsed HTTP header fields.
     pub max_headers: usize,
-    /// Maximum request body bytes.
+    /// Maximum request body bytes. **Raise it with care: a signed body can take about 90 times
+    /// its size in memory**, so 1 MiB can take 90 MiB. The SDK parses the whole body into a tree,
+    /// in which every 8 bytes of `{"a":0},` become a map node of over 600 bytes. The tree lives
+    /// for one parse, so at most one per runtime worker exists at a time. Apart from it a body
+    /// takes about 8 times its size in copies while it is checked and 3 times during dispatch.
     pub max_body_bytes: usize,
     /// Request body bytes that all connections together may hold, at least `max_body_bytes`.
-    /// A request is charged its declared length, or `max_body_bytes` without one, from its head
-    /// until its reply is built. The SDK copies a body while it verifies and decrypts it, so the
-    /// memory in use can be a small multiple of the charge.
+    /// Bytes are charged as they arrive, once each, and until the reply is built. For the memory
+    /// that they take see `max_body_bytes`.
     pub max_buffered_bytes: usize,
-    /// Maximum signed response body bytes.
+    /// Share of one host in `max_buffered_bytes`, at least `max_body_bytes`. `None` is a quarter
+    /// of `max_buffered_bytes`, but never less than one full body.
+    pub max_buffered_bytes_per_address: Option<usize>,
+    /// Maximum signed response body bytes, at most the 1 MiB that the SDK client accepts.
     pub max_response_bytes: usize,
-    /// Maximum wall time to receive request head.
+    /// Maximum wall time to receive request head, and the longest pause within a body.
     pub head_timeout: Duration,
     /// Maximum wall time to receive request body.
     pub body_timeout: Duration,
@@ -47,6 +55,9 @@ pub struct JackLimits {
     pub max_connections: usize,
     /// Maximum concurrent signature-verification/dispatch requests.
     pub max_requests: usize,
+    /// Maximum requests of one verified key in dispatch. `None` is a quarter of `max_requests`,
+    /// but never less than one.
+    pub max_requests_per_key: Option<usize>,
     /// Maximum active request admission tokens per source address.
     pub max_per_address: usize,
     /// Maximum requests accepted per source address in the rate window.
@@ -57,16 +68,37 @@ pub struct JackLimits {
     pub max_nonces_per_key: usize,
     /// Total retained nonce bound.
     pub max_nonces_total: usize,
+    /// Encrypted sessions per user name. One more session ends the oldest one of that user, whose
+    /// client then opens another, so more client processes than sessions disturb each other.
+    pub max_sessions_per_user: usize,
+    /// Encrypted sessions in total; further ones are refused.
+    pub max_sessions_total: usize,
+}
+
+impl JackLimits {
+    /// The share of one host in the body budget that is in force.
+    pub fn buffered_bytes_per_address(&self) -> usize {
+        self.max_buffered_bytes_per_address
+            .unwrap_or_else(|| (self.max_buffered_bytes / 4).max(self.max_body_bytes))
+    }
+
+    /// The limit of requests in dispatch per key that is in force.
+    pub fn requests_per_key(&self) -> usize {
+        self.max_requests_per_key
+            .unwrap_or_else(|| (self.max_requests / 4).max(1))
+    }
 }
 
 impl Default for JackLimits {
     fn default() -> Self {
+        let sessions = SessionLimits::default();
         Self {
             max_head_bytes: 8 * 1024,
             max_headers: 64,
-            max_body_bytes: 16 * 1024 * 1024,
+            max_body_bytes: 1024 * 1024,
             max_buffered_bytes: 64 * 1024 * 1024,
-            max_response_bytes: 1 << 20,
+            max_buffered_bytes_per_address: None,
+            max_response_bytes: MAX_BODY_BYTES,
             head_timeout: Duration::from_secs(5),
             body_timeout: Duration::from_secs(30),
             dispatch_timeout: Duration::from_secs(30),
@@ -74,11 +106,14 @@ impl Default for JackLimits {
             connection_drain_timeout: Duration::from_secs(5),
             max_connections: 128,
             max_requests: 64,
+            max_requests_per_key: None,
             max_per_address: 16,
             max_requests_per_address: 60,
             per_address_window: Duration::from_secs(60),
             max_nonces_per_key: 4096,
             max_nonces_total: 65536,
+            max_sessions_per_user: sessions.per_key(),
+            max_sessions_total: sessions.total(),
         }
     }
 }
@@ -96,16 +131,23 @@ pub enum JackServerEvent {
     ConnectionLimit,
     /// The global request-verification quota was reached.
     RequestLimit,
+    /// The verified key already had its maximum number of requests in dispatch.
+    KeyRequestLimit,
     /// Authentication was refused by mcp-jack.
     AuthenticationRefused(JackAuthenticationRefusal),
     /// A request or connection deadline expired.
     Timeout(JackTimeoutPhase),
-    /// A connection completed without another reported refusal.
+    /// A connection completed without another reported refusal. The reply was handed to the
+    /// operating system; whether the peer read it is not known.
     Served,
-    /// The peer or listener was cancelled during a connection.
+    /// The listener ended a connection whose request had not been dispatched.
     Cancellation,
-    /// An I/O operation failed.
+    /// An I/O operation failed, on a connection whose request had not been dispatched.
     IoError,
+    /// A dispatched request ended without a delivered reply: the connection broke, the shutdown
+    /// did not wait longer, or the dispatcher panicked. The caller does not know the outcome,
+    /// and the request may have been executed.
+    DispatchCut,
     /// The HTTP request head exceeded the configured byte cap.
     HeadLimit,
     /// The request body exceeded the configured byte cap.
@@ -114,6 +156,8 @@ pub enum JackServerEvent {
     ReplyLimit,
     /// The shared budget for request bodies (`max_buffered_bytes`) had no room.
     BufferLimit,
+    /// The host used its share of the budget for request bodies.
+    AddressBufferLimit,
     /// The dispatcher executed the request but its reply was no JSON object.
     InvalidDispatcherReply,
     /// The dispatcher failed; whether the request was executed is unknown.
@@ -205,6 +249,9 @@ impl fmt::Debug for JackServerConfig {
 /// Every fixed reply and every error fits into this many bytes.
 const MIN_RESPONSE_BYTES: usize = 1024;
 
+/// Most header fields of a request; the parser allocates room for all of them.
+const MAX_HEADERS: usize = 1024;
+
 /// Longest accepted deadline or rate window.
 const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -239,16 +286,23 @@ impl JackServerConfig {
         if limits.max_response_bytes < MIN_RESPONSE_BYTES {
             return Err(JackConfigError::ReplyTooSmall);
         }
+        if limits.max_response_bytes > MAX_BODY_BYTES {
+            return Err(JackConfigError::ReplyTooLarge);
+        }
         let counts = [
             limits.max_headers,
             limits.max_body_bytes,
             limits.max_buffered_bytes,
+            limits.buffered_bytes_per_address(),
             limits.max_connections,
             limits.max_requests,
+            limits.requests_per_key(),
             limits.max_per_address,
             limits.max_requests_per_address,
             limits.max_nonces_per_key,
             limits.max_nonces_total,
+            limits.max_sessions_per_user,
+            limits.max_sessions_total,
         ];
         if counts.contains(&0) {
             return Err(JackConfigError::ZeroLimit);
@@ -256,12 +310,14 @@ impl JackServerConfig {
         if counts.iter().any(|count| *count > Semaphore::MAX_PERMITS) {
             return Err(JackConfigError::CountLimitTooLarge);
         }
-        // One request is charged by a single `u32` of permits.
-        if u32::try_from(limits.max_body_bytes).is_err() {
-            return Err(JackConfigError::BodyLimitTooLarge);
+        if limits.max_headers > MAX_HEADERS {
+            return Err(JackConfigError::TooManyHeaders);
         }
         if limits.max_buffered_bytes < limits.max_body_bytes {
             return Err(JackConfigError::BufferTooSmall);
+        }
+        if limits.buffered_bytes_per_address() < limits.max_body_bytes {
+            return Err(JackConfigError::AddressShareTooSmall);
         }
         let durations = [
             limits.head_timeout,
@@ -335,9 +391,15 @@ pub enum JackConfigError {
     /// The shared body budget is smaller than the largest permitted body.
     #[error("mcp-jack max_buffered_bytes must be at least max_body_bytes")]
     BufferTooSmall,
-    /// One request body could not be charged against the shared budget.
-    #[error("mcp-jack max_body_bytes must be at most 4294967295")]
-    BodyLimitTooLarge,
+    /// The share of a host in the body budget is smaller than the largest permitted body.
+    #[error("mcp-jack max_buffered_bytes_per_address must be at least max_body_bytes")]
+    AddressShareTooSmall,
+    /// The SDK client refuses longer replies, although the request was executed.
+    #[error("mcp-jack max_response_bytes must be at most 1048576")]
+    ReplyTooLarge,
+    /// The parser allocates room for every permitted header field.
+    #[error("mcp-jack max_headers must be at most 1024")]
+    TooManyHeaders,
     /// A count or the shared body budget is over what a Tokio semaphore takes.
     #[error("mcp-jack counts and max_buffered_bytes must be at most Semaphore::MAX_PERMITS")]
     CountLimitTooLarge,

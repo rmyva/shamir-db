@@ -1,19 +1,24 @@
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mcp_jack::auth_header::{format_request_auth, RequestAuth};
 use mcp_jack::client::{
+    random_nonce, sign_request,
     transport::{HttpRequest, HttpResponse, SigningTransport, Transport, TransportError},
     Client, ClientEra, ClientError, InMemorySigner, RpcClientBuilder, Signer,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use mcp_jack::encoding::encode_b64url;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::loopback_transport::LoopbackHttpTransport;
-use crate::server::serve_from;
+use crate::admission::AddressAdmission;
+use crate::server::{request_handler, serve_connection, serve_from, OutcomeGuard, RequestHandler};
 use crate::{
     JackConnectionGate, JackDispatchError, JackDispatcher, JackEncryption, JackKey, JackKeyStore,
     JackReply, JackServeDeps, JackServerConfig, JackServerEvent, JackServerObserver,
@@ -22,7 +27,11 @@ use crate::{
 pub(super) const AUDIENCE: &str = "https://jack.test/mcp";
 
 /// How long a test waits for something that must happen; only a failure waits this long.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub(super) const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The smallest call that is dispatched, as JSON text for tests without a client.
+pub(super) const TOOL_CALL: &str =
+    r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request","arguments":{}}}"#;
 
 /// The clock of the server and of the clients, Unix seconds.
 pub(super) fn wall_seconds() -> i64 {
@@ -30,18 +39,28 @@ pub(super) fn wall_seconds() -> i64 {
     i64::try_from(elapsed.as_secs()).unwrap()
 }
 
-pub(super) struct Keys {
-    pub(super) signer: Arc<dyn Signer>,
+/// The key of the test for the user `alice`, and the one of [`bob`].
+struct Keys {
+    alice: Arc<dyn Signer>,
+    bob: Arc<dyn Signer>,
 }
 
 impl JackKeyStore for Keys {
     fn lookup(&self, key_id: &str) -> Option<JackKey> {
-        (key_id == self.signer.kid()).then(|| JackKey {
-            key_id: key_id.to_owned(),
-            public_key: self.signer.public_key(),
-            user_name: "alice".to_owned(),
-        })
+        [(&self.alice, "alice"), (&self.bob, "bob")]
+            .into_iter()
+            .find(|(signer, _)| signer.kid() == key_id)
+            .map(|(signer, name)| JackKey {
+                key_id: key_id.to_owned(),
+                public_key: signer.public_key(),
+                user_name: name.to_owned(),
+            })
     }
+}
+
+/// The key of the second user of every server.
+pub(super) fn bob() -> Arc<dyn Signer> {
+    Arc::new(InMemorySigner::from_seed(&[200; 32]).unwrap())
 }
 
 struct Gate {
@@ -75,15 +94,17 @@ impl JackServerObserver for Observer {
     }
 }
 
-/// Answers with `reply`, else with the arguments, unless it is told to fail.
+/// Answers with `reply`, else with the arguments, unless it is told to fail or to panic.
 #[derive(Default)]
 pub(super) struct Dispatch {
     pub(super) reply: Option<Vec<u8>>,
     pub(super) failure: Option<JackDispatchError>,
-    pub(super) delay: Duration,
     pub(super) entered: Option<Arc<Notify>>,
     pub(super) release: Option<Arc<Notify>>,
+    pub(super) panics: bool,
     pub(super) calls: Arc<AtomicUsize>,
+    /// Calls that came to their end.
+    pub(super) completed: Arc<AtomicUsize>,
 }
 
 impl JackDispatcher for Dispatch {
@@ -95,19 +116,19 @@ impl JackDispatcher for Dispatch {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let reply = self.reply.clone();
         let failure = self.failure;
-        let delay = self.delay;
         let entered = self.entered.clone();
         let release = self.release.clone();
+        let panics = self.panics;
+        let completed = Arc::clone(&self.completed);
         Box::pin(async move {
+            assert!(!panics, "the dispatcher of this test panics");
             if let Some(entered) = entered.as_ref() {
                 entered.notify_one();
             }
             if let Some(release) = release {
                 wait_for_notify(&release).await;
             }
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
+            completed.fetch_add(1, Ordering::SeqCst);
             match failure {
                 Some(failure) => Err(failure),
                 None => Ok(JackReply {
@@ -169,12 +190,23 @@ pub(super) async fn wait_for_notify(notify: &Notify) {
         .expect("test notification timed out");
 }
 
+/// A server with the default limits that answers with the arguments.
+pub(super) async fn start_default(signer_seed: [u8; 32], encryption: JackEncryption) -> TestServer {
+    start_server_options(
+        signer_seed,
+        required_limits(),
+        encryption,
+        None,
+        Control::default(),
+    )
+    .await
+}
+
 pub(super) async fn start_server(
     signer_seed: [u8; 32],
     limits: crate::JackLimits,
     encryption: JackEncryption,
     reply: Option<Vec<u8>>,
-    dispatch_delay: Duration,
     entered: Option<Arc<Notify>>,
 ) -> TestServer {
     start_server_options(
@@ -182,7 +214,6 @@ pub(super) async fn start_server(
         limits,
         encryption,
         reply,
-        dispatch_delay,
         Control {
             entered,
             ..Control::default()
@@ -219,7 +250,6 @@ pub(super) async fn start_server_options(
     limits: crate::JackLimits,
     encryption: JackEncryption,
     reply: Option<Vec<u8>>,
-    dispatch_delay: Duration,
     control: Control,
 ) -> TestServer {
     let signer: Arc<dyn Signer> = Arc::new(InMemorySigner::from_seed(&signer_seed).unwrap());
@@ -243,15 +273,16 @@ pub(super) async fn start_server_options(
         config,
         JackServeDeps {
             keys: Arc::new(Keys {
-                signer: Arc::clone(&signer),
+                alice: Arc::clone(&signer),
+                bob: bob(),
             }),
             dispatcher: Arc::new(Dispatch {
                 reply,
                 failure: control.failure,
-                delay: dispatch_delay,
                 entered: control.entered,
                 release: control.release,
                 calls: Arc::clone(&calls),
+                ..Dispatch::default()
             }),
             gate: Arc::new(Gate {
                 attempted: Arc::clone(&attempted),
@@ -272,6 +303,14 @@ pub(super) async fn start_server_options(
         calls,
         observer,
     }
+}
+
+/// A client of the user `alice` with the default transport.
+pub(super) async fn make_own_client(
+    server: &TestServer,
+    encryption: mcp_jack::encryption::Encryption,
+) -> Arc<Client> {
+    make_client(server, Arc::clone(&server.signer), AUDIENCE, encryption).await
 }
 
 pub(super) async fn make_client(
@@ -464,10 +503,45 @@ pub(super) fn request_head(method: &str, headers: &str) -> String {
     format!("{method} /mcp HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n")
 }
 
+/// The `Jack-Auth` line of a registered key at the present time, with a false signature: it
+/// passes the check of the head, and the SDK refuses it once the body is there.
+pub(super) fn unproven_auth(signer: &dyn Signer) -> String {
+    auth_line(signer.kid(), wall_seconds())
+}
+
+/// A well-formed `Jack-Auth` line with a false signature.
+pub(super) fn auth_line(kid: &str, ts: i64) -> String {
+    let auth = format_request_auth(&RequestAuth {
+        kid: kid.to_owned(),
+        ts,
+        nonce: encode_b64url(&random_nonce().unwrap()),
+        sig: encode_b64url(&[3; 64]),
+    });
+    format!("Jack-Auth: {auth}\r\n")
+}
+
+/// A complete plain request with a valid signature.
+pub(super) fn signed_request(signer: &dyn Signer, body: &str) -> String {
+    let nonce = random_nonce().unwrap();
+    let signed = sign_request(
+        signer,
+        AUDIENCE,
+        "POST",
+        "/mcp",
+        body.as_bytes(),
+        &nonce,
+        wall_seconds(),
+    )
+    .unwrap();
+    let headers = format!(
+        "Jack-Auth: {}\r\nContent-Length: {}\r\n",
+        signed.header_value,
+        body.len()
+    );
+    request_head("POST", &headers) + body
+}
+
 /// Sends `request` in one write, then only reads until the server closes.
-///
-/// The server has read every byte when it answers, so closing cannot reset the connection and
-/// take the answer with it.
 pub(super) async fn raw_exchange(addr: SocketAddr, request: impl AsRef<[u8]>) -> String {
     let mut socket = TcpStream::connect(addr).await.unwrap();
     socket.write_all(request.as_ref()).await.unwrap();
@@ -477,4 +551,118 @@ pub(super) async fn raw_exchange(addr: SocketAddr, request: impl AsRef<[u8]>) ->
         .expect("the server neither answered nor closed")
         .unwrap();
     String::from_utf8(reply).unwrap()
+}
+
+/// The request path of an `optional` listener without its sockets. Every connection is a pipe,
+/// so a test chooses the host it comes from and how much of it is buffered.
+pub(super) struct PipeServer {
+    handler: Arc<RequestHandler>,
+    hosts: Arc<AddressAdmission>,
+    pub(super) signer: Arc<dyn Signer>,
+}
+
+pub(super) struct PipeConnection {
+    pub(super) peer: DuplexStream,
+    pub(super) task: JoinHandle<()>,
+    pub(super) shutdown: CancellationToken,
+    pub(super) observer: Observer,
+}
+
+impl PipeServer {
+    pub(super) fn new(limits: crate::JackLimits, dispatch: Dispatch) -> Self {
+        let config = JackServerConfig::new(
+            "127.0.0.1:0".parse().unwrap(),
+            AUDIENCE,
+            JackEncryption::Optional,
+        )
+        .unwrap()
+        .with_limits(limits)
+        .unwrap();
+        let signer: Arc<dyn Signer> = Arc::new(InMemorySigner::from_seed(&[51; 32]).unwrap());
+        let handler = request_handler(
+            &config,
+            Arc::new(Keys {
+                alice: Arc::clone(&signer),
+                bob: bob(),
+            }),
+            Arc::new(dispatch),
+            &[93; 32],
+            wall_seconds() - 3600,
+        )
+        .unwrap();
+        Self {
+            handler: Arc::new(handler),
+            hosts: Arc::new(AddressAdmission::with_limits(
+                limits.max_per_address,
+                limits.max_requests_per_address,
+                limits.buffered_bytes_per_address(),
+                limits.per_address_window,
+            )),
+            signer,
+        }
+    }
+
+    /// Opens a connection of the host 192.0.2.`host` over a pipe of `room` bytes each way.
+    pub(super) fn connect(&self, host: u8, room: usize) -> PipeConnection {
+        let (peer, stream) = tokio::io::duplex(room);
+        let token = self.hosts.admit(IpAddr::from([192, 0, 2, host])).unwrap();
+        let observer = Observer::default();
+        let outcome = Arc::new(AtomicU8::new(0));
+        let guard = OutcomeGuard {
+            outcome: Arc::clone(&outcome),
+            observer: Arc::new(observer.clone()),
+        };
+        let handler = Arc::clone(&self.handler);
+        let shutdown = CancellationToken::new();
+        let connection_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            serve_connection(
+                stream,
+                handler,
+                Arc::new(token),
+                connection_shutdown,
+                outcome,
+            )
+            .await;
+        });
+        PipeConnection {
+            peer,
+            task,
+            shutdown,
+            observer,
+        }
+    }
+}
+
+impl PipeConnection {
+    pub(super) async fn send(&mut self, bytes: impl AsRef<[u8]>) {
+        tokio::time::timeout(PATIENCE, self.peer.write_all(bytes.as_ref()))
+            .await
+            .expect("the server does not take the input")
+            .unwrap();
+    }
+
+    /// Reads until the server ends its side.
+    pub(super) async fn reply(&mut self) -> String {
+        let mut reply = String::new();
+        tokio::time::timeout(PATIENCE, self.peer.read_to_string(&mut reply))
+            .await
+            .expect("the server neither answered nor closed")
+            .unwrap();
+        reply
+    }
+
+    /// Closes the peer, waits for the end of the connection and returns what it reported.
+    pub(super) async fn end(self) -> Vec<JackServerEvent> {
+        drop(self.peer);
+        self.task.await.unwrap();
+        self.observer.events()
+    }
+
+    /// As [`Self::end`], but the peer stays: the server has to end the connection.
+    pub(super) async fn ended_by_server(self) -> Vec<JackServerEvent> {
+        self.task.await.unwrap();
+        self.observer.events()
+    }
 }

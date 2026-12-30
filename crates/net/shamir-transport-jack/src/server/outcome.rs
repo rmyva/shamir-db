@@ -59,15 +59,23 @@ outcome_mappings! {
     (JackServerEvent::BufferLimit => 32 => JackServerEvent::BufferLimit),
     (JackServerEvent::InvalidDispatcherReply => 33 => JackServerEvent::InvalidDispatcherReply),
     (JackServerEvent::DispatchFailed => 34 => JackServerEvent::DispatchFailed),
+    (JackServerEvent::DispatchCut => 35 => JackServerEvent::DispatchCut),
+    (JackServerEvent::KeyRequestLimit => 36 => JackServerEvent::KeyRequestLimit),
+    (JackServerEvent::AddressBufferLimit => 37 => JackServerEvent::AddressBufferLimit),
 }
 
+/// Marks the outcome of a connection; the first one stands. Only `DispatchCut` is provisional:
+/// it is marked when the dispatch starts, so that it remains when nothing else follows.
 pub(super) fn mark_outcome(outcome: &AtomicU8, event: JackServerEvent) {
-    let code = outcome_code(event);
-    if matches!(event, JackServerEvent::Timeout(_)) {
-        outcome.store(code, Ordering::Release);
-    } else {
-        let _ = outcome.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
-    }
+    let cut = outcome_code(JackServerEvent::DispatchCut);
+    // How a connection broke says less than that a request was in progress.
+    let broken = matches!(
+        event,
+        JackServerEvent::IoError | JackServerEvent::Cancellation
+    );
+    let _ = outcome.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+        (current == 0 || (current == cut && !broken)).then_some(outcome_code(event))
+    });
 }
 
 /// Reports the marked outcome of one connection when it is dropped.

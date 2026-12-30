@@ -1,15 +1,27 @@
-//! Configuration, per-host admission and nonce store regressions.
+//! Configuration, admission of hosts and keys, nonce store and body buffer regressions.
 
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
+use bytes::Bytes;
+use hyper::body::{Body, Frame, SizeHint};
+use mcp_jack::encryption::SessionLimits;
 use mcp_jack::server::nonce::{NonceAdmissionError, NonceDecision};
 use tokio::sync::Semaphore;
 
-use crate::admission::{AddressAdmission, AddressRefusal};
-use crate::{BoundedNonceAdmission, JackConfigError, JackEncryption, JackLimits, JackServerConfig};
+use super::integration_support::PATIENCE;
+use crate::admission::{AddressAdmission, AddressRefusal, KeyAdmission};
+use crate::server::collect_body;
+use crate::{
+    BoundedNonceAdmission, JackConfigError, JackEncryption, JackKey, JackLimits, JackReply,
+    JackServerConfig,
+};
 
 fn config() -> JackServerConfig {
     JackServerConfig::new(
@@ -29,6 +41,10 @@ fn with_change(change: impl FnOnce(&mut JackLimits)) -> Result<(), JackConfigErr
 
 fn host(last: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+}
+
+fn hosts(max_active: usize, max_requests: usize) -> AddressAdmission {
+    AddressAdmission::with_limits(max_active, max_requests, 10, Duration::from_secs(30))
 }
 
 #[test]
@@ -76,8 +92,26 @@ fn head_and_reply_limits_have_a_lower_bound() {
 }
 
 #[test]
+fn replies_and_header_counts_have_an_upper_bound() {
+    // The SDK client refuses a longer reply, although the request was executed.
+    assert_eq!(
+        with_change(|limits| limits.max_response_bytes = 1024 * 1024 + 1),
+        Err(JackConfigError::ReplyTooLarge)
+    );
+    assert_eq!(
+        with_change(|limits| limits.max_response_bytes = 1024 * 1024),
+        Ok(())
+    );
+    assert_eq!(
+        with_change(|limits| limits.max_headers = 1025),
+        Err(JackConfigError::TooManyHeaders)
+    );
+    assert_eq!(with_change(|limits| limits.max_headers = 1024), Ok(()));
+}
+
+#[test]
 fn zero_and_oversized_counts_are_refused_by_name() {
-    let counts: [fn(&mut JackLimits) -> &mut usize; 9] = [
+    let counts: [fn(&mut JackLimits) -> &mut usize; 13] = [
         |limits| &mut limits.max_headers,
         |limits| &mut limits.max_body_bytes,
         |limits| &mut limits.max_buffered_bytes,
@@ -87,6 +121,10 @@ fn zero_and_oversized_counts_are_refused_by_name() {
         |limits| &mut limits.max_requests_per_address,
         |limits| &mut limits.max_nonces_per_key,
         |limits| &mut limits.max_nonces_total,
+        |limits| &mut limits.max_sessions_per_user,
+        |limits| &mut limits.max_sessions_total,
+        |limits| limits.max_buffered_bytes_per_address.insert(1),
+        |limits| limits.max_requests_per_key.insert(1),
     ];
     for (index, count) in counts.into_iter().enumerate() {
         assert_eq!(
@@ -137,9 +175,12 @@ fn zero_and_overlong_durations_are_refused_by_name() {
 }
 
 #[test]
-fn body_budget_defaults_to_64_mib_and_holds_at_least_one_body() {
-    assert_eq!(JackLimits::default().max_buffered_bytes, 64 * 1024 * 1024);
-    let body = JackLimits::default().max_body_bytes;
+fn body_limits_default_to_1_mib_and_hold_at_least_one_body() {
+    let limits = JackLimits::default();
+    let body = limits.max_body_bytes;
+    assert_eq!(body, 1024 * 1024);
+    assert_eq!(limits.max_buffered_bytes, 64 * body);
+    assert_eq!(limits.buffered_bytes_per_address(), 16 * body);
     assert_eq!(
         with_change(|limits| limits.max_buffered_bytes = body - 1),
         Err(JackConfigError::BufferTooSmall)
@@ -148,20 +189,57 @@ fn body_budget_defaults_to_64_mib_and_holds_at_least_one_body() {
         with_change(|limits| limits.max_buffered_bytes = body),
         Ok(())
     );
-    // Only where `usize` can hold more than one charge can.
-    if let Ok(too_large) = usize::try_from(u64::from(u32::MAX) + 1) {
-        assert_eq!(
-            with_change(|limits| {
-                limits.max_body_bytes = too_large;
-                limits.max_buffered_bytes = too_large;
-            }),
-            Err(JackConfigError::BodyLimitTooLarge)
-        );
-        assert_eq!(
-            with_change(|limits| limits.max_buffered_bytes = too_large),
-            Ok(())
-        );
-    }
+    assert_eq!(
+        with_change(|limits| limits.max_buffered_bytes_per_address = Some(body - 1)),
+        Err(JackConfigError::AddressShareTooSmall)
+    );
+    assert_eq!(
+        with_change(|limits| limits.max_buffered_bytes_per_address = Some(body)),
+        Ok(())
+    );
+}
+
+#[test]
+fn shares_follow_the_totals_unless_they_are_set() {
+    let mut limits = JackLimits {
+        max_body_bytes: 3000,
+        max_buffered_bytes: 8000,
+        max_requests: 3,
+        ..JackLimits::default()
+    };
+    // Never less than one body and one request.
+    assert_eq!(limits.buffered_bytes_per_address(), 3000);
+    assert_eq!(limits.requests_per_key(), 1);
+    limits.max_buffered_bytes = 40_000;
+    limits.max_requests = 40;
+    assert_eq!(limits.buffered_bytes_per_address(), 10_000);
+    assert_eq!(limits.requests_per_key(), 10);
+    limits.max_buffered_bytes_per_address = Some(5000);
+    limits.max_requests_per_key = Some(2);
+    assert_eq!(limits.buffered_bytes_per_address(), 5000);
+    assert_eq!(limits.requests_per_key(), 2);
+}
+
+#[test]
+fn session_limits_default_to_those_of_the_library() {
+    let library = SessionLimits::default();
+    let limits = JackLimits::default();
+    assert_eq!(limits.max_sessions_per_user, library.per_key());
+    assert_eq!(limits.max_sessions_total, library.total());
+}
+
+#[test]
+fn debug_output_names_no_key_no_user_and_no_reply() {
+    let key = JackKey {
+        key_id: "secret-kid".to_owned(),
+        public_key: [7; 32],
+        user_name: "secret-user".to_owned(),
+    };
+    assert_eq!(format!("{key:?}"), "JackKey { .. }");
+    let reply = JackReply {
+        json: b"secret".to_vec(),
+    };
+    assert_eq!(format!("{reply:?}"), "JackReply { bytes: 6, .. }");
 }
 
 /// The rule of `host_of` in `shamir-connect/src/server/limits/lockout.rs`.
@@ -172,7 +250,7 @@ fn hosts_are_counted_by_the_rule_of_the_shamir_connect_lockout() {
         ("192.0.2.1", "::ffff:192.0.2.1"),
     ];
     for (first, second) in same_host {
-        let admission = Arc::new(AddressAdmission::with_limits(1, 9, Duration::from_secs(30)));
+        let admission = Arc::new(hosts(1, 9));
         let token = admission.admit(first.parse().unwrap()).unwrap();
         assert!(
             matches!(
@@ -189,7 +267,7 @@ fn hosts_are_counted_by_the_rule_of_the_shamir_connect_lockout() {
         ("192.0.2.1", "192.0.2.2"),
     ];
     for (first, second) in other_host {
-        let admission = Arc::new(AddressAdmission::with_limits(1, 9, Duration::from_secs(30)));
+        let admission = Arc::new(hosts(1, 9));
         let _token = admission.admit(first.parse().unwrap()).unwrap();
         assert!(admission.admit(second.parse().unwrap()).is_ok(), "{second}");
     }
@@ -197,7 +275,7 @@ fn hosts_are_counted_by_the_rule_of_the_shamir_connect_lockout() {
 
 #[test]
 fn active_and_rate_limits_are_distinct_and_refill_in_a_later_window() {
-    let admission = AddressAdmission::with_limits(1, 2, Duration::from_secs(30));
+    let admission = hosts(1, 2);
     assert_eq!(admission.reserve(host(1), 5), Ok(()));
     assert_eq!(admission.reserve(host(1), 5), Err(AddressRefusal::Active));
     admission.release(host(1), 5);
@@ -225,7 +303,7 @@ fn window_numbers_do_not_saturate_at_32_bits() {
 
 #[test]
 fn a_new_window_forgets_idle_hosts_and_keeps_active_ones() {
-    let admission = AddressAdmission::with_limits(2, 9, Duration::from_secs(30));
+    let admission = hosts(2, 9);
     admission.reserve(host(1), 1).unwrap();
     admission.release(host(1), 1);
     admission.reserve(host(2), 1).unwrap();
@@ -244,7 +322,7 @@ fn a_new_window_forgets_idle_hosts_and_keeps_active_ones() {
 /// Two tokens dropped at once left a zero counter behind when each saw the other's reference.
 #[test]
 fn simultaneous_token_drops_leave_no_host_behind() {
-    let admission = AddressAdmission::with_limits(2, usize::MAX, Duration::from_secs(30));
+    let admission = hosts(2, usize::MAX);
     for window in 1..500 {
         admission.reserve(host(1), window).unwrap();
         admission.reserve(host(1), window).unwrap();
@@ -265,7 +343,7 @@ fn simultaneous_token_drops_leave_no_host_behind() {
 
 #[test]
 fn concurrent_admissions_never_pass_the_active_limit() {
-    let admission = AddressAdmission::with_limits(3, usize::MAX, Duration::from_secs(30));
+    let admission = hosts(3, usize::MAX);
     let barrier = Barrier::new(8);
     let admitted: usize = thread::scope(|scope| {
         let threads: Vec<_> = (0..8)
@@ -282,6 +360,110 @@ fn concurrent_admissions_never_pass_the_active_limit() {
             .sum()
     });
     assert_eq!(admitted, 3);
+}
+
+#[test]
+fn body_bytes_are_counted_per_host_and_given_back() {
+    let hosts = Arc::new(hosts(2, 9));
+    let first = hosts.admit(host(1)).unwrap();
+    let second = hosts.admit(host(1)).unwrap();
+    let other = hosts.admit(host(2)).unwrap();
+    assert!(first.take_body_bytes(6));
+    assert!(!second.take_body_bytes(5));
+    assert!(second.take_body_bytes(4));
+    assert!(!first.take_body_bytes(1));
+    assert!(other.take_body_bytes(10));
+    first.give_body_bytes(6);
+    assert!(!second.take_body_bytes(7));
+    assert!(second.take_body_bytes(6));
+}
+
+#[test]
+fn active_requests_are_counted_per_key_and_leave_no_entry() {
+    let keys = Arc::new(KeyAdmission::new(2));
+    let first = keys.admit("alice").unwrap();
+    let second = keys.admit("alice").unwrap();
+    assert!(keys.admit("alice").is_none());
+    let _other = keys.admit("bob").unwrap();
+    drop(first);
+    let third = keys.admit("alice").unwrap();
+    assert!(keys.admit("alice").is_none());
+    drop((second, third));
+    assert!(!keys.tracks("alice"));
+    assert!(keys.tracks("bob"));
+}
+
+/// The buffer of one socket read, of which a peer that sends slowly fills one byte.
+struct ReadBuffer {
+    bytes: [u8; 8192],
+    live: Arc<AtomicUsize>,
+}
+
+impl AsRef<[u8]> for ReadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for ReadBuffer {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A body whose parts are single bytes, each of a read buffer of its own.
+struct SlowBody {
+    left: usize,
+    live: Arc<AtomicUsize>,
+}
+
+impl Body for SlowBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        assert_eq!(self.live.load(Ordering::SeqCst), 0, "a read buffer is kept");
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        self.left -= 1;
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let buffer = Bytes::from_owner(ReadBuffer {
+            bytes: [b'x'; 8192],
+            live: Arc::clone(&self.live),
+        });
+        Poll::Ready(Some(Ok(Frame::data(buffer.slice(..1)))))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.left as u64)
+    }
+}
+
+/// Kept parts pin 8 KiB for every byte, outside of what the budget sees.
+#[tokio::test]
+async fn no_read_buffer_outlives_the_copy_of_its_bytes() {
+    const LENGTH: usize = 70_000;
+    let live = Arc::new(AtomicUsize::new(0));
+    let body = SlowBody {
+        left: LENGTH,
+        live: Arc::clone(&live),
+    };
+    let mut charged = 0;
+    let collected = collect_body(body, LENGTH, PATIENCE, |bytes| {
+        charged += bytes;
+        Ok(())
+    })
+    .await
+    .ok()
+    .unwrap();
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert_eq!(charged, LENGTH);
+    assert_eq!(collected.len(), LENGTH);
+    assert!(collected.iter().all(|byte| *byte == b'x'));
 }
 
 #[test]

@@ -6,8 +6,9 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcp_jack::encryption::Encryption;
+use mcp_jack::encryption::{Encryption, SessionLimits};
 use mcp_jack::server::http::HandlerBuilder;
+use mcp_jack::server::state::StateStore;
 use mcp_jack::server::verify::VerifierBuilder;
 use mcp_jack::user_key::ServerSigningKey;
 use tokio::net::TcpListener;
@@ -41,7 +42,8 @@ pub enum JackServeError {
 }
 
 /// Serves one request per HTTP/1.1 connection until shutdown, then drains active calls.
-/// cancel-safe: yes (accepted sockets and permits move into tracked tasks; shutdown drains first).
+/// cancel-safe: NO — dropping the future ends requests in progress without a drain. Cancel
+/// `shutdown` and await the future instead.
 pub async fn serve(
     listener: TcpListener,
     config: Arc<JackServerConfig>,
@@ -65,7 +67,9 @@ pub(crate) fn request_handler(
     let bounded = BoundedNonceAdmission::new(limits.max_nonces_total, limits.max_nonces_per_key)
         .ok_or(JackServeError::Verifier)?;
     // The verifier keeps its own running clock; the start only bounds the signing time.
-    let verifier = VerifierBuilder::new(config.audience(), Arc::new(KeyState { keys }))
+    let keys = Arc::new(KeyState { keys });
+    let registry: Arc<dyn StateStore> = Arc::clone(&keys) as Arc<dyn StateStore>;
+    let verifier = VerifierBuilder::new(config.audience(), registry)
         .window_seconds(WINDOW_SECONDS)
         .nonces(Arc::new(SdkNonceAdapter {
             bounded,
@@ -76,7 +80,14 @@ pub(crate) fn request_handler(
         .map_err(|_| JackServeError::Verifier)?;
     let signing_key =
         ServerSigningKey::from_seed(response_key_seed).map_err(|_| JackServeError::Verifier)?;
+    let sessions = SessionLimits::new(
+        SessionLimits::default().lifetime_seconds(),
+        limits.max_sessions_per_user,
+        limits.max_sessions_total,
+    )
+    .map_err(|_| JackServeError::Verifier)?;
     let layer = HandlerBuilder::new(Arc::new(verifier), signing_key)
+        .session_limits(sessions)
         .max_body_bytes(limits.max_body_bytes)
         .max_response_bytes(limits.max_response_bytes)
         .encryption(match config.encryption() {
@@ -84,11 +95,11 @@ pub(crate) fn request_handler(
             JackEncryption::Optional => Encryption::Optional,
         })
         .build();
-    Ok(RequestHandler::new(layer, dispatcher, limits))
+    Ok(RequestHandler::new(layer, keys, dispatcher, limits))
 }
 
 /// [`serve`] with a given start, so that tests need not wait out [`earliest_signing_time`].
-/// cancel-safe: yes (as `serve`).
+/// cancel-safe: NO — as `serve`.
 pub(crate) async fn serve_from(
     listener: TcpListener,
     config: Arc<JackServerConfig>,
@@ -122,6 +133,7 @@ pub(crate) async fn serve_from(
     let address_admission = Arc::new(AddressAdmission::with_limits(
         limits.max_per_address,
         limits.max_requests_per_address,
+        limits.buffered_bytes_per_address(),
         limits.per_address_window,
     ));
 
@@ -160,7 +172,7 @@ pub(crate) async fn serve_from(
             continue;
         };
         let address_token = match address_admission.admit(peer.ip()) {
-            Ok(token) => token,
+            Ok(token) => Arc::new(token),
             Err(AddressRefusal::Active) => {
                 observer.on_event(JackServerEvent::AddressActiveLimit);
                 continue;
@@ -180,9 +192,8 @@ pub(crate) async fn serve_from(
         tasks.spawn(async move {
             let _outcome_guard = outcome_guard;
             let _gate_token = gate_token;
-            let _address_token = address_token;
             let _connection_permit = connection_permit;
-            serve_connection(socket, handler, connection_shutdown, outcome).await;
+            serve_connection(socket, handler, address_token, connection_shutdown, outcome).await;
         });
     }
     let drain_deadline = tokio::time::Instant::now() + limits.connection_drain_timeout;

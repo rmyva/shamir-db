@@ -23,6 +23,7 @@ pub(super) fn unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
+/// The key store as the registry of the SDK.
 pub(super) struct KeyState {
     pub(super) keys: Arc<dyn JackKeyStore>,
 }
