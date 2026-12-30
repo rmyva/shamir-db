@@ -13,6 +13,7 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{read_audit, read_log, server_metrics};
 use shamir_query_types::admin::observe::{LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use shamir_query_types::batch::{BatchOp, BatchRequest};
+use shamir_query_types::filter::FilterValue;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::WireFaultCode;
 
@@ -61,6 +62,17 @@ fn alone(op: BatchOp) -> BatchRequest {
 fn nested(op: BatchOp) -> BatchRequest {
     let mut outer = Batch::new();
     outer.sub_batch_no_bind("inner", alone(op));
+    outer.build()
+}
+
+fn looped(op: BatchOp) -> BatchRequest {
+    let mut outer = Batch::new();
+    outer.for_each(
+        "loop",
+        FilterValue::Array(vec![FilterValue::Int(1)]),
+        0,
+        alone(op),
+    );
     outer.build()
 }
 
@@ -135,7 +147,13 @@ async fn each_of_them_stands_alone_in_a_plain_batch() {
         let mut mixed = Batch::new();
         mixed.op("read", op.clone());
         mixed.op("metrics", server_metrics(ServerMetricsReq::default()));
-        for batch in [transactional.build(), mixed.build(), nested(op)] {
+        let forms = [
+            transactional.build(),
+            mixed.build(),
+            nested(op.clone()),
+            looped(op),
+        ];
+        for batch in forms {
             let code = refused(&handler, &superuser, &execute(batch)).await;
             assert_eq!(code, WireFaultCode::InvalidRequest, "{name}");
         }
@@ -149,7 +167,7 @@ async fn an_interactive_transaction_takes_none_of_them_at_any_depth() {
     let superuser = session(true);
     for op in operations() {
         let name = op.activity_name();
-        for batch in [alone(op.clone()), nested(op)] {
+        for batch in [alone(op.clone()), nested(op.clone()), looped(op)] {
             let request = DbRequest::TxExecute {
                 query_version: CURRENT_QUERY_LANG_VERSION,
                 db: "app".into(),

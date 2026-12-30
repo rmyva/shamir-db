@@ -20530,7 +20530,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "request of read_log; an absent limit is 100, the largest is 1024, 0 is refused",
+   "reason": "request of read_log; an absent limit is 100, the largest is 1024; a limit of 0 and a text filter above 1024 bytes are refused with invalid_request",
    "serde": [
     {
      "name": "deny_unknown_fields"
@@ -20647,7 +20647,8 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
-     ]
+     ],
+     "note": "Stale, because the log file was rotated or became shorter: cursor_expired, start again without it. One of the ring of an earlier start of the server is served, see restarted. No continuation of this source: invalid_request."
     }
    ]
   },
@@ -20752,7 +20753,8 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
-     ]
+     ],
+     "note": "Only a missing one ends the reading; a page may be empty and still have one. A line of the ring may come again on the next page, seq tells."
     },
     {
      "name": "ring_id",
@@ -20811,6 +20813,13 @@
      "wire": "bytes_read",
      "type": "u64",
      "serde": []
+    },
+    {
+     "name": "truncated",
+     "wire": "truncated",
+     "type": "bool",
+     "serde": [],
+     "note": "Older lines of the ring pass the filters but were left out by the limit or by the size of the reply, and no continuation leads to them. False for the file and after a continuation."
     }
    ]
   },
@@ -20835,7 +20844,8 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
-     ]
+     ],
+     "note": "The same number of the same ring_id is the same line."
     },
     {
      "name": "offset",
@@ -20897,7 +20907,7 @@
    "kind": "enum",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "plain unit enum",
+   "reason": "plain unit enum; what happened while the page was read, which has no lines then",
    "serde": [
     {
      "name": "rename_all",
@@ -20925,7 +20935,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "request of read_audit; an absent limit is 100, the largest is 1000, 0 is refused",
+   "reason": "request of read_audit; an absent limit is 100, the largest is 1000; a limit of 0 and a text filter above 1024 bytes are refused with invalid_request",
    "serde": [
     {
      "name": "deny_unknown_fields"
@@ -21028,7 +21038,8 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
-     ]
+     ],
+     "note": "Stale, because the file in which that page ended was rotated or replaced: cursor_expired, start again without it. No continuation of the audit log: invalid_request."
     }
    ]
   },
@@ -21038,7 +21049,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "reply of read_audit, newest first",
+   "reason": "reply of read_audit, newest first; a page cut by the limit or by the size of the reply has a continuation",
    "serde": [],
    "fields": [
     {
@@ -21059,7 +21070,8 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
-     ]
+     ],
+     "note": "Only a missing one ends the reading; a page may be empty and still have one."
     },
     {
      "name": "damaged_lines",
@@ -21099,7 +21111,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "one record without its authentication codes; session_id_prefix is empty outside of a session, details is nil when the event says nothing more",
+   "reason": "one record without its authentication codes; this read does not verify their chain, the server does so when it starts; session_id_prefix is empty outside of a session, details is nil when the event says nothing more",
    "serde": [],
    "fields": [
     {
@@ -21177,7 +21189,7 @@
    "kind": "struct",
    "impl": "derived",
    "verdict": "indexed",
-   "reason": "request of server_metrics; an absent limit is 1000, the largest is 10000, 0 is refused",
+   "reason": "request of server_metrics; an absent limit is 1000, the largest is 10000; a limit of 0 and a text filter above 1024 bytes are refused with invalid_request",
    "serde": [
     {
      "name": "deny_unknown_fields"

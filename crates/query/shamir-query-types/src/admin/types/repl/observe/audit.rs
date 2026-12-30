@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 /// `read_audit` request: one page of the audit log. A filter that is absent
-/// lets every record pass, a text has to be equal; the filters are not part of
-/// a continuation and are sent again with it. The server writes a record about
+/// lets every record pass, a text has to be equal and has at most
+/// [`MAX_FILTER_BYTES`](super::MAX_FILTER_BYTES); the filters are not part of a
+/// continuation and are sent again with it. The server writes a record about
 /// the request itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,11 +26,15 @@ pub struct ReadAuditReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     /// Most records in the reply: [`Self::DEFAULT_LIMIT`] when absent. A number
-    /// above [`Self::MAX_LIMIT`] counts as that one, 0 is refused.
+    /// above [`Self::MAX_LIMIT`] counts as that one, 0 is refused with
+    /// `invalid_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     /// [`ReadAuditReply::continuation`] of an earlier reply, unchanged: an
-    /// opaque text of the server.
+    /// opaque text of the server. A stale one is refused with `cursor_expired`:
+    /// the file in which that page ended was rotated or replaced since. Start
+    /// again without it. A text that is no continuation of the audit log is
+    /// refused with `invalid_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
 }
@@ -39,7 +44,9 @@ impl ReadAuditReq {
     pub const MAX_LIMIT: u32 = 1000;
 }
 
-/// One record of the audit log, without its authentication codes.
+/// One record of the audit log, without its authentication codes. This read does
+/// not verify the chain of the records, the server does so when it starts: a
+/// line that was changed since and is still well-formed looks like any other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
     /// Number of the record; it grows by one with every record.
@@ -64,13 +71,16 @@ pub struct AuditRecord {
 }
 
 /// `read_audit` reply. A file that is damaged or cannot be read does not end the
-/// reading: it is named, and the older files follow.
+/// reading: it is named, and the older files follow. A page that the limit or
+/// the size of the reply has cut has a continuation, so nothing is lost by it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadAuditReply {
     /// Newest first.
     pub records: Vec<AuditRecord>,
     /// Where the next request goes on, to older records. Absent once the whole
-    /// history has been read.
+    /// history has been read. Only a missing one ends the reading: a page may be
+    /// empty and still have one, when no record of the part that was read passes
+    /// the filters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
     /// Lines that are no audit records.
