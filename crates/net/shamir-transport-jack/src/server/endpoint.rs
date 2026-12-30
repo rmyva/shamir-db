@@ -17,6 +17,7 @@ use serde_json::value::RawValue;
 use tower::Service;
 
 use super::outcome::mark_outcome;
+use crate::admission::KeyAdmission;
 use crate::config::{JackServerEvent, JackTimeoutPhase};
 use crate::dispatch::{JackDispatchError, JackDispatcher, JackReply};
 
@@ -32,6 +33,7 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
+const BUSY: i64 = -32000;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
 pub(super) type EndpointFuture =
@@ -40,6 +42,7 @@ pub(super) type EndpointFuture =
 #[derive(Clone)]
 pub(super) struct EndpointService {
     pub(super) dispatcher: Arc<dyn JackDispatcher>,
+    pub(super) active_keys: Arc<KeyAdmission>,
     pub(super) dispatch_timeout: Duration,
     pub(super) max_response_bytes: usize,
     pub(super) outcome: Arc<AtomicU8>,
@@ -138,6 +141,15 @@ impl EndpointService {
         let Some(identity) = identity else {
             return self.refuse(Some(id), INVALID_REQUEST, "Unauthenticated");
         };
+        let Some(_key_slot) = self.active_keys.admit(identity.kid()) else {
+            mark_outcome(&self.outcome, JackServerEvent::KeyRequestLimit);
+            return rpc_error(
+                Some(id),
+                BUSY,
+                "Too many requests of this key in progress; request was not executed",
+            );
+        };
+        mark_outcome(&self.outcome, JackServerEvent::DispatchCut);
         let dispatch = self
             .dispatcher
             .dispatch(identity.kid(), arguments.as_bytes());
