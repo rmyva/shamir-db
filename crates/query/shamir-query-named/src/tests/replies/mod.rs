@@ -1,7 +1,7 @@
 //! Tests of the reply half.
 
 mod data;
-mod fault_tests;
+mod faults;
 mod hostile_tests;
 mod roots;
 mod support;

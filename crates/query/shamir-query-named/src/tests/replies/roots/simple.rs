@@ -23,6 +23,8 @@ pub(super) fn shared_roots() -> Vec<Answer> {
                 "kind": "error",
                 "code": "internal",
                 "message": "Internal error",
+                "outcome": "not_applied",
+                "retryable": false,
                 "fault": {"code": "internal"}
             }"#,
         ),
@@ -33,6 +35,8 @@ pub(super) fn shared_roots() -> Vec<Answer> {
                 "fault": {"code": "internal"},
                 "code": "internal",
                 "message": "Internal error",
+                "outcome": "not_applied",
+                "retryable": false,
                 "requested": 43,
                 "visible_through": 40,
                 "blocking_version": 41

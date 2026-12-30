@@ -58,6 +58,7 @@ pub(super) fn batches() -> Vec<Answer> {
     let read = request_of(r#"{"a": {"from": "users"}}"#);
     let two = r#"{
         "op": "execute",
+        "query_version": 5,
         "db": "app",
         "batch": {
             "id": "mine",
@@ -129,6 +130,7 @@ pub(super) fn batches() -> Vec<Answer> {
             name: "dbresponse-tx-batch-empty",
             request: r#"{
                 "op": "tx_execute",
+                "query_version": 5,
                 "db": "app",
                 "tx_handle": 9,
                 "batch": {"id": 0, "queries": {}}
@@ -254,7 +256,7 @@ pub(super) fn grants() -> Vec<Answer> {
             subscribe,
             SubscriptionResultValue::Subscribe(SubscribeGrant::refused(1, refusal)),
             r#"{
-                "subscriptionGrant": true,
+                "subscriptionGrant": false,
                 "sourcesCount": 1,
                 "error": {"code": "access_denied"}
             }"#,
@@ -272,6 +274,7 @@ pub(super) fn grants() -> Vec<Answer> {
 pub(super) fn rows() -> Vec<Answer> {
     let cursor = r#"{
         "op": "create_cursor",
+        "query_version": 5,
         "db": "app",
         "query": {"from": "users"},
         "page_size": 2
@@ -392,14 +395,18 @@ pub(super) fn transactions() -> Vec<Answer> {
                 transaction: TransactionInfo::indeterminate(2, 3, 4),
             },
             r#"{
-                "kind": "tx_committed",
+                "kind": "error",
+                "code": "wal_outcome_unknown",
+                "message": "WAL outcome unknown",
+                "outcome": "unknown",
+                "retryable": false,
+                "fault": {"code": "wal_outcome_unknown"},
                 "transaction": {
                     "tx_id": 2,
                     "status": "indeterminate",
                     "error": "wal_outcome_unknown",
                     "snapshot_version": 3,
-                    "commit_version": 4,
-                    "materialized": false
+                    "commit_version": 4
                 }
             }"#,
         ),
@@ -412,13 +419,17 @@ pub(super) fn transactions() -> Vec<Answer> {
                 ),
             },
             r#"{
-                "kind": "tx_committed",
+                "kind": "error",
+                "code": "tx_conflict",
+                "message": "Transaction conflict",
+                "outcome": "not_applied",
+                "retryable": true,
+                "fault": {"code": "tx_conflict"},
                 "transaction": {
                     "tx_id": 2,
                     "status": "aborted",
                     "reason": "tx_conflict",
-                    "abort_code": 15,
-                    "materialized": true
+                    "abort_code": 15
                 }
             }"#,
         ),

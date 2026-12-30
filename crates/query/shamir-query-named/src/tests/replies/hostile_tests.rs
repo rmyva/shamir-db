@@ -9,6 +9,7 @@ use shamir_query_types::write::DVal;
 use super::support::{
     batch_with, batch_with_record, by_plan, ids_for, plan_of, rendered, unhex, Answer,
 };
+use super::typed::Typed;
 use super::{roots, typed};
 use crate::tests::cases::{request_of, vectors, MAIN_NAMES, SECOND_NAMES};
 use crate::{json, render, wanted_ids, IdNames, Ids, NamedErrorKind, ReplyPlan};
@@ -41,14 +42,15 @@ fn all() -> Vec<(&'static str, String, Vec<u8>)> {
     roots.chain(typed).collect()
 }
 
-/// The request and the whole reply for a vector with these bytes.
-fn wrapped(vector: &Value, bytes: &str) -> Option<(String, Vec<u8>)> {
+/// The request and the whole reply for a vector with these bytes. `typed` are
+/// the cases of the typed replies.
+fn wrapped(vector: &Value, bytes: &str, typed: &[Typed]) -> Option<(String, Vec<u8>)> {
     let bytes = unhex(bytes);
     match vector["type"].as_str()? {
         "DbResponse" => Some((one(PEOPLE), bytes)),
         "TypedReplyDto" | "QueryRecord" => {
             // The operation whose reply has this number, else a read.
-            let typed = typed().into_iter().find(|typed| {
+            let typed = typed.iter().find(|typed| {
                 let known = typed.reply.get(13..15);
                 known.is_some() && known == bytes.get(..2)
             });
@@ -68,13 +70,14 @@ fn wrapped(vector: &Value, bytes: &str) -> Option<(String, Vec<u8>)> {
 /// What the codec refuses this crate refuses too.
 #[test]
 fn the_shared_vectors_that_are_refused() {
+    let typed = typed();
     let mut checked = 0;
     for vector in vectors() {
         let (Some("reject"), Some(bytes)) = (vector["kind"].as_str(), vector["hex"].as_str())
         else {
             continue;
         };
-        let Some((request, reply)) = wrapped(&vector, bytes) else {
+        let Some((request, reply)) = wrapped(vector, bytes, &typed) else {
             continue;
         };
         let name = &vector["name"];
@@ -90,31 +93,25 @@ fn the_shared_vectors_that_are_refused() {
 /// Members of a newer server change nothing.
 #[test]
 fn the_shared_vectors_with_unknown_members() {
-    let mut refused = Vec::new();
+    let typed = typed();
     let mut checked = 0;
     for vector in vectors() {
         let Some(canonical) = vector["canonicalHex"].as_str() else {
             continue;
         };
+        let newer = vector["hex"].as_str().unwrap();
         let (Some((request, newer)), Some((_, reply))) = (
-            wrapped(&vector, vector["hex"].as_str().unwrap()),
-            wrapped(&vector, canonical),
+            wrapped(vector, newer, &typed),
+            wrapped(vector, canonical, &typed),
         ) else {
             continue;
         };
         let plan = plan_of(&request);
-        let name = vector["name"].as_str().unwrap().to_owned();
-        match (by_plan(&plan, &newer), by_plan(&plan, &reply)) {
-            (Ok(newer), Ok(text)) => assert_eq!(newer, text, "{name}"),
-            (Err(_), Err(_)) => refused.push(name),
-            (newer, text) => panic!("{name}: {newer:?}, {text:?}"),
-        }
+        let name = &vector["name"];
+        let text = |reply| by_plan(&plan, reply).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(text(&newer), text(&reply), "{name}");
         checked += 1;
     }
-    // Its rule has a reference to another operation as a default, which has no
-    // form a client could write.
-    let only = ["typed-reply-describe-table-default-nested-unknown-member"];
-    assert_eq!(refused, only);
     assert!(checked > 25, "{checked} vectors");
 }
 
@@ -248,11 +245,11 @@ fn the_size_of_the_text_is_bounded() {
     let text = by_plan(&plan, &reply).unwrap();
     assert!(text.contains(r#"{"$map":{"$fn":null}}"#), "{text}");
     for limit in 0..text.len() {
-        let error = render(&plan, &reply, &ids, limit).unwrap_err();
+        let error = render(&plan, &reply, &ids, limit).text.unwrap_err();
         assert_eq!(error.kind, NamedErrorKind::Limit, "{limit}: {error}");
         assert!(error.message.contains(&limit.to_string()), "{error}");
     }
-    let exact = render(&plan, &reply, &ids, text.len()).unwrap();
+    let exact = render(&plan, &reply, &ids, text.len()).text.unwrap();
     assert_eq!(exact, text.as_bytes());
 }
 
@@ -308,32 +305,35 @@ fn names_that_were_not_given() {
     let main = || IdNames::new(MAIN_NAMES.incarnation(), [(3, "age".to_owned())]);
     let far = SECOND_NAMES.id("age").unwrap();
     let nines = "09".repeat(16);
-    let refused = |second: Option<IdNames>, parts: &[&str]| {
+    let refused = |second: Option<IdNames>, kind: NamedErrorKind, parts: &[&str]| {
         let mut ids = Ids::new();
         ids.insert("main", main());
         if let Some(second) = second {
             ids.insert("second", second);
         }
-        let error = render(&plan, &reply, &ids, 1 << 10).unwrap_err();
-        assert_eq!(error.kind, NamedErrorKind::Name, "{error}");
+        let error = render(&plan, &reply, &ids, 1 << 10).text.unwrap_err();
+        assert_eq!(error.kind, kind, "{error}");
         assert_eq!(error.path, "$.response.results.b.records[0]", "{error}");
         for part in parts {
             assert!(error.message.contains(part), "{part}: {error}");
         }
     };
     let id = far.to_string();
-    refused(None, &["second", &id, &nines]);
+    // Both may be there when the dictionary is read again.
+    let missing = NamedErrorKind::Name;
+    refused(None, missing, &["second", &id, &nines]);
     let empty = IdNames::new(SECOND_NAMES.incarnation(), []);
-    refused(Some(empty), &["second", &id, &nines]);
-    // The dictionary was replaced after the request.
+    refused(Some(empty), missing, &["second", &id, &nines]);
+    // The dictionary was replaced after the request: no reading helps.
     let name = [(far, "age".to_owned())];
     let foreign = IdNames::new([5; 16], name.clone());
-    refused(Some(foreign), &["second", &id, &nines, &"05".repeat(16)]);
+    let parts = ["second", &id, &nines, &"05".repeat(16)];
+    refused(Some(foreign), NamedErrorKind::Replaced, &parts);
 
     let mut ids = Ids::new();
     ids.insert("main", main());
     ids.insert("second", IdNames::new(SECOND_NAMES.incarnation(), name));
-    assert!(render(&plan, &reply, &ids, 1 << 10).is_ok());
+    assert!(render(&plan, &reply, &ids, 1 << 10).text.is_ok());
 }
 
 #[test]
@@ -356,12 +356,16 @@ fn the_pages_of_a_cursor() {
     let cursor = plan_of(
         r#"{
             "op": "create_cursor",
+            "query_version": 5,
             "db": "app",
-            "query": {"from": "users"}
+            "query": {"from": "users"},
+            "page_size": 2
         }"#,
     );
     // {22: {0: 5, 1: {1: rows}, 2: false}}
     let page = |rows: &str| unhex(&format!("8116830005018101{rows}02c2"));
+    // A `fetch_next` does not name the database either.
+    assert_eq!((next.db(), cursor.db()), (None, Some("app")));
     let empty = r#"{"kind":"cursor_page","cursor_id":5,"page":{"records":[]},"has_more":false}"#;
     assert_eq!(by_plan(&next, &page("90")).unwrap(), empty);
     let row = page("9181168100c40581c40103c0");

@@ -140,28 +140,26 @@ fn columns_by_their_labels() {
     assert_eq!(rows, object(expected), "{rows:#}");
 }
 
-/// A grouping key hides the column of its name, and a column of that label the
-/// record id, as in the objects the TypeScript client gives.
+/// A column with the name of the record id takes its place, and only where the
+/// row has the column.
 #[test]
-fn of_two_columns_with_one_label_the_last_is_given() {
+fn a_column_that_is_called_like_the_record_id() {
     let entry = r#"{
         "from": "users",
         "select": {
             "items": [
-                {"type": "count_all", "alias": "city"},
+                {"type": "count_all"},
                 {"type": "field", "path": ["name"], "alias": "_id"}
             ]
-        },
-        "group_by": {
-            "fields": [["address", "city"]]
         }
     }"#;
-    let row = columns(
-        [(0, DVal::Int(3)), (1, string("ann")), (2, string("Bonn"))],
-        id(),
-    );
-    let rows = rows(entry, vec![row]);
-    let expected = r#"[{"_id": "ann", "city": "Bonn"}]"#;
+    let both = columns([(0, DVal::Int(3)), (1, string("ann"))], id());
+    let one = columns([(0, DVal::Int(4))], id());
+    let rows = rows(entry, vec![both, one]);
+    let expected = r#"[
+        {"count": 3, "_id": "ann"},
+        {"_id": "8C2kCzsB2fJy9MiZos1mS", "count": 4}
+    ]"#;
     assert_eq!(rows, object(expected), "{rows:#}");
 }
 
@@ -250,7 +248,7 @@ fn a_field_that_is_called_like_the_record_id() {
     let mut ids = Ids::new();
     let names = [(1, "_id".to_owned()), (2, "name".to_owned())];
     ids.insert("main", IdNames::new(MAIN_NAMES.incarnation(), names));
-    let text = render(&plan, &reply, &ids, 1 << 10).unwrap();
+    let text = render(&plan, &reply, &ids, 1 << 10).text.unwrap();
     let text = String::from_utf8(text).unwrap();
     assert!(
         text.contains(r#""records":[{"name":"ann","_id":7}]"#),
@@ -303,7 +301,7 @@ fn the_shared_vectors_of_rows() {
             false => "main",
         };
         let request = request_of(&queries.replace("REPO", repo));
-        let reply = batch_with_record(&unhex(&vector_hex(name)));
+        let reply = batch_with_record(&unhex(vector_hex(name)));
         let mut named = named(&request, &reply).unwrap_or_else(|error| panic!("{name}: {error}"));
         let row = named["response"]["results"]["a"]["records"][0].take();
         let expected = object(&expected.replace("ID", "1111111111111111"));

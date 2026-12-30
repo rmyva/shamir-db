@@ -9,4 +9,4 @@ mod plan;
 mod subscribe;
 
 pub(super) use body::{base_name, Body, Params};
-pub(crate) use plan::reply_root;
+pub(crate) use plan::request_plan;

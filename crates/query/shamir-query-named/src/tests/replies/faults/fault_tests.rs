@@ -6,8 +6,8 @@ use std::fs::read_to_string;
 use shamir_query_types::read::{FieldId, IdPath, OpSlot, OutputSlot};
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 
-use super::support::{encoded, named, object, unhex};
 use crate::tests::cases::{request_of, MAIN_NAMES, SECOND_NAMES};
+use crate::tests::replies::support::{encoded, named, object, unhex};
 
 /// Two operations; the scope table has `main` at slot 0 and `second` at 1.
 const QUERIES: &str = r#"{
@@ -61,6 +61,8 @@ fn a_field_and_its_repository() {
             "kind": "error",
             "code": "missing_required",
             "message": "Required field missing",
+            "outcome": "unknown",
+            "retryable": false,
             "details": [
                 {"code": "missing_required", "repo": "second", "path": ["address", "city"]}
             ],
@@ -94,6 +96,8 @@ fn every_refused_field_of_a_row() {
             "kind": "error",
             "code": "validation",
             "message": "Validation failed",
+            "outcome": "unknown",
+            "retryable": false,
             "details": [
                 {"code": "type_mismatch", "repo": "main", "path": ["age"]},
                 {"code": "too_long", "repo": "main", "path": ["name"]},
@@ -123,6 +127,8 @@ fn an_operation_and_its_column() {
             "kind": "error",
             "code": "ambiguous_output",
             "message": "Ambiguous output",
+            "outcome": "unknown",
+            "retryable": false,
             "fault": {
                 "code": "ambiguous_output",
                 "op_trace": ["inner", "sums"],
@@ -143,6 +149,8 @@ fn a_limit_stands_in_the_message() {
             "kind": "error",
             "code": "nesting_too_deep",
             "message": "The request is nested past a server limit; simplify it (limit 128)",
+            "outcome": "unknown",
+            "retryable": false,
             "fault": {"code": "nesting_too_deep", "numeric_limit": 128}
         }"#,
     );
@@ -160,12 +168,15 @@ fn the_rest_of_the_members() {
             "kind": "error",
             "code": "invalid_request",
             "message": "Invalid request",
+            "outcome": "unknown",
+            "retryable": false,
             "fault": {"code": "invalid_request", "iteration_index": 3, "grammar_member": 9}
         }"#,
     );
 }
 
-/// A refusal is told even if nothing in it can be named.
+/// A refusal is told even if nothing in it can be named. The names of a path
+/// that are known stand in their places.
 #[test]
 fn numbers_without_a_name_keep_theirs() {
     // {14: {0: 13, 2: 7, 3: [2], 4: [1, 9], 6: 5}}
@@ -175,6 +186,8 @@ fn numbers_without_a_name_keep_theirs() {
             "kind": "error",
             "code": "ambiguous_output",
             "message": "Ambiguous output",
+            "outcome": "unknown",
+            "retryable": false,
             "details": [{"code": "ambiguous_output", "repo_slot": 7, "path_ids": [2]}],
             "fault": {
                 "code": "ambiguous_output",
@@ -192,8 +205,10 @@ fn numbers_without_a_name_keep_theirs() {
             "kind": "error",
             "code": "unknown_field_id",
             "message": "Unknown field id",
-            "details": [{"code": "unknown_field_id", "repo": "main", "path_ids": [2, 77]}],
-            "fault": {"code": "unknown_field_id", "repo": "main", "path_ids": [2, 77]}
+            "outcome": "unknown",
+            "retryable": false,
+            "details": [{"code": "unknown_field_id", "repo": "main", "path": ["name", null], "path_ids": [2, 77]}],
+            "fault": {"code": "unknown_field_id", "repo": "main", "path": ["name", null], "path_ids": [2, 77]}
         }"#,
     );
 }
@@ -224,6 +239,17 @@ fn codes_and_members_of_a_newer_server() {
         checked += 1;
     }
     assert!(checked >= 3, "{checked} rows");
+}
+
+/// Of an unknown code no member is read: it may have another type.
+#[test]
+fn members_of_an_unknown_code() {
+    // {14: {0: 114, 3: "x"}}, and {14: {0: 6, 10: [{3: "x", 0: 114}]}}
+    let ping = r#"{"op": "ping"}"#;
+    let error = named(ping, &unhex("810e82007203a178")).unwrap();
+    assert_eq!(error["fault"], object(r#"{"code": "unknown_fault(114)"}"#));
+    let leaf = named(ping, &unhex("810e8200060a918203a1780072")).unwrap();
+    assert_eq!(leaf["fault"], object(r#"{"code": "validation"}"#));
 }
 
 /// The words are those of the other clients: `errors.ts` has the same table.

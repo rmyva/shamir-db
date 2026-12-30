@@ -109,3 +109,21 @@ impl Entries {
         self.seen.contains(number)
     }
 }
+
+/// The value of one member of the struct at the reader, which stays where it
+/// is; `None` when it is left out or nil.
+pub(in crate::reply) fn member<'b>(
+    mut reader: Reader<'b>,
+    number: u64,
+    at: &Place<'_>,
+) -> Result<Option<Reader<'b>>, NamedError> {
+    let mut entries = Entries::open(&mut reader, at)?;
+    let mut found = None;
+    while let Some(other) = entries.next(&mut reader, at)? {
+        if other == number && !reader.at_nil() {
+            found = Some(reader);
+        }
+        reader.skip(at)?;
+    }
+    Ok(found)
+}

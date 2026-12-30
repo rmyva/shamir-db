@@ -10,8 +10,8 @@ use shamir_query_types::wire::preflight::{decode_db_request, RequestDecodeError}
 use super::repos::{reads_only, scope_repos};
 use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
 use crate::json::{self, Json};
-use crate::lower::{reply_root, Lowering};
-use crate::reply::{ReplyPlan, RootPlan};
+use crate::lower::{request_plan, Lowering};
+use crate::reply::{ReplyPlan, RequestPlan};
 use crate::tables::tables;
 use crate::{NamedError, NamedErrorKind};
 
@@ -26,7 +26,7 @@ pub struct NamedRequest {
     scope_repos: Vec<String>,
     reads_only: bool,
     wanted: Wanted,
-    reply: Arc<RootPlan>,
+    reply: Arc<RequestPlan>,
 }
 
 /// The values may be passwords and signatures, so none is shown.
@@ -57,7 +57,7 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
     let trial = encode(&request.lower(&collector)?)?;
     decode_db_request(&trial).map_err(|error| undecodable(&error))?;
     let mut named = collector.into_repos();
-    request.reply = Arc::new(reply_root(&request.root, tables()?)?);
+    request.reply = Arc::new(request_plan(&request.root, tables()?)?);
     for repo in &request.scope_repos {
         let names = named.shift_remove(repo).unwrap_or_default();
         request.wanted.repos.insert(repo.clone(), names);

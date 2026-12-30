@@ -8,7 +8,7 @@
 //!
 //! NamedRequest::reply_plan(names)   -> ReplyPlan      labels, nested bodies, repositories
 //! wanted_ids(plan, reply)           -> WantedIds      field ids per repository that need a name
-//! render(plan, reply, ids, limit)   -> Vec<u8>        the named JSON of the reply
+//! render(plan, reply, ids, limit)   -> Rendered       what the request did, and the named JSON
 //! ```
 //!
 //! The caller resolves names and ids between the steps; this crate has no
@@ -25,7 +25,9 @@ mod request;
 mod tables;
 
 pub use json::{NamedError, NamedErrorKind};
-pub use reply::{render, wanted_ids, IdNames, Ids, ReplyPlan, RepoIds, WantedIds};
+pub use reply::{
+    render, wanted_ids, IdNames, Ids, Outcome, Rendered, ReplyPlan, RepoIds, WantedIds,
+};
 pub use request::{parse, NameUse, NamedRequest, Names, RepoNames, Wanted};
 
 #[cfg(test)]

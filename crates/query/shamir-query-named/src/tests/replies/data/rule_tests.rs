@@ -1,8 +1,9 @@
 //! The rules `describe_table` gives are the rules `set_table_schema` takes.
 
 use shamir_query_builder::filter;
+use shamir_query_types::filter::filter_value::ReactiveEventField;
 use shamir_query_types::filter::{Cond, FilterExpr, FilterExprOp, FilterValue, FnCall};
-use shamir_query_types::read::{BindingSlot, FieldTarget, IdPath, TypedReplyDto};
+use shamir_query_types::read::{BindingSlot, FieldTarget, IdPath, OpSlot, RefStep, TypedReplyDto};
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::write::DVal;
 
@@ -10,7 +11,7 @@ use super::round_trip_tests::check;
 use crate::tests::cases::{request_of, MAIN_NAMES};
 use crate::tests::replies::support::{rendered, typed_record};
 use crate::tests::replies::typed::ruled_table;
-use crate::NamedError;
+use crate::{parse, NamedError, NamedErrorKind};
 
 /// The rules in the reply to `describe_table` when a rule has this default,
 /// with their bytes.
@@ -118,16 +119,71 @@ fn a_document_as_a_default() {
     }
 }
 
-/// A binding means nothing outside of the request that made it.
+/// The rest of the reply is told all the same, and the request half refuses the
+/// mark: what cannot be written is not lost in silence.
 #[test]
 fn a_default_without_a_named_form() {
-    let (rules, _) = rules(FilterValue::Param {
-        slot: BindingSlot(0),
-    });
-    let error = rules.unwrap_err();
-    assert_eq!(
-        error.path, "$.response.results.a.records[0].schema[0].default",
-        "{error}"
-    );
-    assert!(error.message.contains("without a named form"), "{error}");
+    let key = || FilterValue::LiteralKey {
+        key: MAIN_NAMES.field("city"),
+    };
+    let call = |name: &str, args| FilterValue::FnCall {
+        call: FnCall::Complex {
+            name: name.to_owned(),
+            args,
+        },
+    };
+    for (default, expected) in [
+        (
+            call("has_key", vec![key()]),
+            r#"{"$fn":{"name":"has_key","args":[{"$unnamed":"key"}]}}"#,
+        ),
+        (
+            call("pick", vec![FilterValue::Array(vec![key(), key()])]),
+            r#"{"$fn":{"name":"pick","args":[[{"$unnamed":"key"},{"$unnamed":"key"}]]}}"#,
+        ),
+        (
+            call("exists", vec![FilterValue::Navigation { steps: vec![] }]),
+            r#"{"$fn":{"name":"exists","args":[{"$unnamed":"path"}]}}"#,
+        ),
+        (
+            FilterValue::Param {
+                slot: BindingSlot(0),
+            },
+            r#"{"$unnamed":"param"}"#,
+        ),
+        (
+            FilterValue::QueryRef {
+                reference: RefStep {
+                    op: OpSlot(0),
+                    steps: vec![],
+                },
+            },
+            r#"{"$unnamed":"query"}"#,
+        ),
+        (
+            FilterValue::Reactive {
+                field: ReactiveEventField::Op,
+            },
+            r#"{"$unnamed":"event"}"#,
+        ),
+    ] {
+        let (rules, _) = rules(default);
+        let rules = rules.unwrap();
+        assert!(
+            rules.contains(&format!(r#""default":{expected},"#)),
+            "{expected}: {rules}"
+        );
+        let entry = format!(r#"{{"set_table_schema": "users", "schema": {rules}}}"#);
+        let error = parse(request_of(&format!("{{\"a\": {entry}}}")).as_bytes()).unwrap_err();
+        let place = "$.batch.queries.a.schema[0].default";
+        assert!(error.path.starts_with(place), "{expected}: {error}");
+        assert_eq!(error.kind, NamedErrorKind::Shape, "{expected}: {error}");
+    }
+    // As data it is refused too, unless it is said to be data.
+    let insert = |value: &str| {
+        let entry = format!(r#"{{"insert_into": "users", "values": [{{"body": {value}}}]}}"#);
+        parse(request_of(&format!("{{\"a\": {entry}}}")).as_bytes())
+    };
+    assert!(insert(r#"{"$unnamed": "key"}"#).is_err());
+    assert!(insert(r#"{"$map": {"$unnamed": "key"}}"#).is_ok());
 }

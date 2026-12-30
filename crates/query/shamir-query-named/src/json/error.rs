@@ -12,8 +12,12 @@ pub enum NamedErrorKind {
     Limit,
     /// A member, a type or a reference is not what stands in this place.
     Shape,
-    /// A field name or a repository has no dictionary entry.
+    /// A field name, a field id or a repository has no entry in the
+    /// dictionaries that were given: reading them again may help.
     Name,
+    /// The dictionary was replaced since the request declared it. Its ids belong
+    /// to other fields now, so reading it again does not help.
+    Replaced,
     /// The tables of this crate contradict themselves.
     Internal,
 }

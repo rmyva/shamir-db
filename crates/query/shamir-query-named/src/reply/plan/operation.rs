@@ -1,6 +1,15 @@
 //! What each operation of a request answers with (`request-plan.ts`).
 
-use super::Labels;
+use super::{Deed, Effects, Labels};
+
+/// What a request keeps for its reply.
+#[derive(Debug, Default)]
+pub(crate) struct RequestPlan {
+    pub(crate) root: RootPlan,
+    /// What a refusal of it may leave on the server.
+    pub(crate) effects: Effects,
+    pub(crate) db: Option<String>,
+}
 
 /// What the reply to a request holds.
 #[derive(Debug, Default)]
@@ -23,6 +32,7 @@ pub(crate) enum RootPlan {
 #[derive(Debug, Default)]
 pub(crate) struct BodyPlan {
     pub(crate) ops: Vec<OpPlan>,
+    pub(crate) transactional: bool,
 }
 
 #[derive(Debug)]
@@ -32,6 +42,7 @@ pub(crate) struct OpPlan {
     pub(crate) repo: String,
     /// The member that names the operation, such as `from` or `create_table`.
     pub(crate) op: &'static str,
+    pub(crate) deed: Deed,
     pub(crate) kind: OpKind,
 }
 

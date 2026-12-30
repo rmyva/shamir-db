@@ -2,7 +2,7 @@
 //! slots; a slot the request does not have is refused (`decodeDbReply`).
 
 use crate::json::Place;
-use crate::reply::bytes::{Reader, Seen};
+use crate::reply::bytes::{member, Reader, Seen};
 use crate::reply::walk::dictionary::Scope;
 use crate::reply::walk::root::Walk;
 use crate::reply::{BodyPlan, OpKind, OpPlan, RootPlan};
@@ -10,6 +10,9 @@ use crate::tables::Ty;
 use crate::NamedError;
 
 const EDGE_KIND: Ty = Ty::Named("EdgeKind");
+
+/// The member of a `SubscribeGrant` with the refusal.
+const GRANT_ERROR: u64 = 3;
 
 impl<'w> Walk<'w> {
     /// The correlation id as the caller wrote it.
@@ -69,6 +72,22 @@ impl<'w> Walk<'w> {
             // write to become visible.
             OpKind::Read(_) | OpKind::Other { .. } => self.data(reader, at, scope),
         }
+    }
+
+    /// The answer to a `subscribe`. The wire marks it as a grant also when the
+    /// subscription is refused; here the mark says what is the case.
+    pub(in crate::reply::walk) fn grant(
+        &mut self,
+        reader: &mut Reader<'_>,
+        at: &Place<'_>,
+        scope: &Scope<'w>,
+    ) -> Result<(), NamedError> {
+        let is_refused = member(*reader, GRANT_ERROR, at)?.is_some();
+        self.out.open_object(at)?;
+        self.out.key("subscriptionGrant", at)?;
+        self.out.boolean(!is_refused, at)?;
+        self.struct_members("SubscribeGrant", reader, at, scope)?;
+        self.out.close_object(at)
     }
 
     /// One operation of a stage of the execution plan.

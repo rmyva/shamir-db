@@ -1,7 +1,7 @@
 //! A fault in names: the repository for its slot, field names for ids, aliases
 //! and labels for slots. Where the TypeScript client keeps `path` as ids beside
-//! `fields`, the names stand in `path` here, and only ids without a name are
-//! told as such, in `path_ids`.
+//! `fields`, the names stand in `path` here, and the ids only follow, in
+//! `path_ids`, where one of them has no name.
 
 use std::borrow::Cow;
 
@@ -9,6 +9,7 @@ use shamir_query_types::wire::preflight::unknown_fault_label;
 
 use super::read::Fault;
 use super::words::fault_words;
+use super::Refusal;
 use crate::json::Place;
 use crate::reply::bytes::Reader;
 use crate::reply::walk::root::Walk;
@@ -16,29 +17,28 @@ use crate::reply::{OpKind, OpPlan};
 use crate::NamedError;
 
 impl<'w> Walk<'w> {
-    /// The root `error`: the code, its meaning, the refused fields and the
-    /// fault itself.
+    /// The members of an `error`: the code and its meaning, what the request
+    /// left, the refused fields and the fault itself.
     pub(in crate::reply::walk) fn refusal(
         &mut self,
-        reader: &mut Reader<'_>,
+        refusal: &Refusal,
         at: &Place<'_>,
     ) -> Result<(), NamedError> {
-        let fault = Fault::read(reader, at)?;
-        self.meaning(&fault, at)?;
+        self.meaning(refusal, at)?;
         self.out.key("fault", at)?;
-        self.fault_object(&fault, &at.key("fault")?)
+        self.fault_object(&refusal.fault, &at.key("fault")?)
     }
 
     /// The member `fault` of a reply that refuses with more than a fault; what
-    /// it means stands beside it, as in the root `error`.
+    /// it means stands beside it, as in an `error`.
     pub(in crate::reply::walk) fn fault_of_reply(
         &mut self,
         reader: &mut Reader<'_>,
         at: &Place<'_>,
     ) -> Result<(), NamedError> {
-        let fault = Fault::read(reader, at)?;
-        self.fault_object(&fault, at)?;
-        self.meaning(&fault, at)
+        let refusal = Refusal::of(Fault::read(reader, at)?, self.plan.effects());
+        self.fault_object(&refusal.fault, at)?;
+        self.meaning(&refusal, at)
     }
 
     /// A fault inside of a reply that is no refusal itself.
@@ -61,20 +61,9 @@ impl<'w> Walk<'w> {
         self.out.text(&label(&fault), at)
     }
 
-    /// Why a transaction ended: the code, and the refused fields as `faults`
-    /// beside it (`projectTransactionInfo`).
-    pub(in crate::reply::walk) fn abort_reason(
-        &mut self,
-        reader: &mut Reader<'_>,
-        at: &Place<'_>,
-    ) -> Result<(), NamedError> {
-        let fault = Fault::read(reader, at)?;
-        self.out.text(&label(&fault), at)?;
-        self.refusals(&fault, "faults", at)
-    }
-
-    /// `code`, `message` and `details` of a refusal.
-    fn meaning(&mut self, fault: &Fault, at: &Place<'_>) -> Result<(), NamedError> {
+    /// `code`, `message`, `outcome`, `retryable` and `details` of a refusal.
+    fn meaning(&mut self, refusal: &Refusal, at: &Place<'_>) -> Result<(), NamedError> {
+        let fault = &refusal.fault;
         let label = label(fault);
         self.out.key("code", at)?;
         self.out.text(&label, at)?;
@@ -87,15 +76,19 @@ impl<'w> Walk<'w> {
             Some(limit) => self.out.text(&format!("{words} (limit {limit})"), at)?,
             None => self.out.text(words, at)?,
         }
-        self.refusals(fault, "details", at)
+        self.out.key("outcome", at)?;
+        self.out.text(refusal.outcome.as_str(), at)?;
+        self.out.key("retryable", at)?;
+        self.out.boolean(refusal.retryable, at)?;
+        self.refused_fields(fault, at)
     }
 
-    /// The refused fields under `name`, if there are any.
-    fn refusals(&mut self, fault: &Fault, name: &str, at: &Place<'_>) -> Result<(), NamedError> {
+    /// The refused fields as `details`, if there are any.
+    fn refused_fields(&mut self, fault: &Fault, at: &Place<'_>) -> Result<(), NamedError> {
         if fault.refusals().is_empty() {
             return Ok(());
         }
-        self.out.key(name, at)?;
+        self.out.key("details", at)?;
         self.out.open_array(at)?;
         for refusal in fault.refusals() {
             self.out.open_object(at)?;
@@ -162,16 +155,25 @@ impl<'w> Walk<'w> {
         let Some(path) = &fault.path else {
             return Ok(());
         };
-        let names: Option<Vec<&str>> = repo.and_then(|repo| {
+        let mut is_complete = false;
+        if let Some(repo) = repo {
             let dictionary = self.dictionary(repo);
-            path.iter().map(|id| dictionary.known(*id)).collect()
-        });
-        match names {
-            Some(names) => {
-                self.out.key("path", at)?;
-                self.texts(names.into_iter(), at)
+            let names: Vec<_> = path.iter().map(|id| dictionary.known(*id)).collect();
+            is_complete = names.iter().all(Option::is_some);
+            self.out.key("path", at)?;
+            self.out.open_array(at)?;
+            for name in names {
+                match name {
+                    Some(name) => self.out.text(name, at)?,
+                    None => self.out.null(at)?,
+                }
             }
-            None => self.numbers("path_ids", path, at),
+            self.out.close_array(at)?;
+        }
+        if is_complete {
+            Ok(())
+        } else {
+            self.numbers("path_ids", path, at)
         }
     }
 

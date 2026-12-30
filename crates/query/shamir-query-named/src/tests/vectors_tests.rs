@@ -261,7 +261,7 @@ fn the_runner_judges_a_row() {
     names.insert("main", RepoNames::new([7; 16], [("n".to_owned(), 1)]));
     let bytes = parse(request.as_bytes()).unwrap().encode(&names).unwrap();
     // The shared vector `insertop-records-idmsgpack` is this very operation.
-    assert!(hex(&bytes).contains(&vector_hex("insertop-records-idmsgpack")));
+    assert!(hex(&bytes).contains(vector_hex("insertop-records-idmsgpack")));
 
     let corpus = |kind: &str, bytes: &str, place: &str| {
         let text = format!(
