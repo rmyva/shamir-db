@@ -269,6 +269,39 @@ async fn shutdown_names_a_wedged_listener_without_hiding_the_poller() {
     );
 }
 
+#[tokio::test]
+async fn typed_read_matches_http_body_for_live_gauges_and_histogram() {
+    let recorder = PrometheusBuilder::new()
+        .set_buckets(&[1.0, 2.0])
+        .expect("bounds")
+        .build_recorder();
+    metrics::with_local_recorder(&recorder, || {
+        metrics::histogram!("ops_http_duration").record(1.5);
+        metrics::counter!("ops_http_count").increment(7);
+    });
+    let state = ObservabilityState::new();
+    let (app, owner) =
+        crate::observability::start_metrics(state.clone(), Some(recorder.handle()), None, None)
+            .expect("collector");
+    let response = metrics_handler(State(app)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = std::str::from_utf8(&bytes).expect("text");
+    for (prefix, count) in [("ops_http_", 2), ("shamir_active_", 4)] {
+        let typed = crate::ops::read_metrics(&state, prefix, 10)
+            .await
+            .expect("typed");
+        assert_eq!(typed.len(), count);
+        assert_eq!(
+            typed,
+            crate::ops::read_metrics_from_exposition(text, prefix, 10).expect("HTTP samples")
+        );
+    }
+    assert!(owner.shutdown().await);
+}
+
 // Pins the already-cancelled handler path: with a recorder and database
 // present, a pre-cancelled request answers `503 not ready` without sampling.
 // This does not prove cancellation interrupts a sample already in flight.

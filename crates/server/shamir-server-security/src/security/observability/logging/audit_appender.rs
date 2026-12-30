@@ -40,6 +40,7 @@ mod rotation;
 mod shutdown;
 
 use format::entry_to_line;
+pub(crate) use recovery::{archive_name, parse_audit_projection, probe_archive_handle};
 use rotation::RotationState;
 pub use shutdown::{AuditFinalFlush, AuditShutdownOutcome, FlusherJoinFailure};
 

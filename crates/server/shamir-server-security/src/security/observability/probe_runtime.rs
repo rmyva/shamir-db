@@ -1,14 +1,51 @@
 //! The probe listener runs on a thread of its own, so `/healthz` answers
 //! while every worker of the server runtime is busy.
 
+use super::{
+    start_metrics, ByteBudget, CancelOnDrop, ObservabilityError, ObservabilityState,
+    OBS_TASK_JOIN_TIMEOUT,
+};
 use std::io;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+/// Owns collection when no HTTP listener is configured. Drop cancels the poller.
+#[must_use]
+pub struct MetricsHandle {
+    pub(super) shutdown: CancelOnDrop,
+    pub(super) task: JoinHandle<()>,
+}
+
+impl MetricsHandle {
+    pub fn cancel(&self) {
+        self.shutdown.0.cancel();
+    }
+    /// True only when the poller joined cleanly before its deadline.
+    pub async fn shutdown(self) -> bool {
+        self.cancel();
+        matches!(
+            tokio::time::timeout(OBS_TASK_JOIN_TIMEOUT, self.task).await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+/// Alternative to HTTP spawn, not an additional poller.
+pub fn spawn_metrics_only(
+    state: Arc<ObservabilityState>,
+    byte_budget: Option<ByteBudget>,
+    db: Option<Arc<shamir_db::ShamirDb>>,
+) -> Result<MetricsHandle, ObservabilityError> {
+    let prom = crate::ops::install_metrics_recorder()
+        .map_err(|e| ObservabilityError::RecorderInstall(e.to_string()))?;
+    let (_, owner) = start_metrics(state, Some(prom), byte_budget, db)?;
+    Ok(owner)
+}
 
 /// One per process, never dropped: dropping a runtime inside another panics.
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();

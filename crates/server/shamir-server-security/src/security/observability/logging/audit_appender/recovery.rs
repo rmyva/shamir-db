@@ -238,6 +238,36 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
+/// Public fields decoded from an audit line; chain authentication remains local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditProjection {
+    pub seq: u64,
+    pub ts_ns: u64,
+    pub event: String,
+    pub transport: String,
+    pub user: String,
+    pub ip_subnet: String,
+    pub session_id_prefix: [u8; 8],
+    pub result: String,
+    pub details_canonical_msgpack: Vec<u8>,
+}
+
+/// Decode the appender's fixed line format without exposing chain digests.
+pub(crate) fn parse_audit_projection(line: &str) -> Result<AuditProjection, AppenderError> {
+    let entry = line_to_entry(line.trim_end_matches('\r'))?;
+    Ok(AuditProjection {
+        seq: entry.seq,
+        ts_ns: entry.ts_ns,
+        event: entry.event,
+        transport: entry.transport,
+        user: entry.user,
+        ip_subnet: entry.ip_subnet,
+        session_id_prefix: entry.session_id_prefix,
+        result: entry.result,
+        details_canonical_msgpack: entry.details_canonical_msgpack,
+    })
+}
+
 /// Parse one fixed-format log line back into an [`AuditEntry`].
 fn line_to_entry(line: &str) -> Result<AuditEntry, AppenderError> {
     let invalid = |msg: &'static str| {
@@ -367,7 +397,7 @@ fn require_regular(path: &Path) -> Result<(), AuditRecoveryError> {
 /// exactly `u64::MAX`, is a refusal. The `u64::MAX` refusal happens at
 /// boot because the next size rotation would otherwise latch the writer
 /// fail-closed after new records were already synced.
-pub(super) fn archive_name(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
+pub(crate) fn archive_name(path: &Path) -> Result<Option<u64>, AuditRecoveryError> {
     let Some(name) = path.file_name() else {
         return Ok(None);
     };
@@ -483,6 +513,17 @@ const SEQ_PROBE_BYTES: usize = 21;
 /// byte of the file exactly once.
 fn probe_first_seq(path: &Path) -> Result<u64, AuditRecoveryError> {
     let mut file = open_archive(path, false).map_err(|source| io_at(path, source))?;
+    match probe_archive_handle(&mut file, path)? {
+        Some(seq) => Ok(seq),
+        None => first_record_seq(path),
+    }
+}
+
+/// Probe an already-open no-follow handle without reopening by name.
+pub(crate) fn probe_archive_handle(
+    file: &mut File,
+    path: &Path,
+) -> Result<Option<u64>, AuditRecoveryError> {
     // Fixed fast path: one bounded window read straight off the file (no
     // buffered reader, no hidden read-ahead, no allocation). A short read
     // is EOF: a field with no tab before it cannot classify.
@@ -503,7 +544,7 @@ fn probe_first_seq(path: &Path) -> Result<u64, AuditRecoveryError> {
         .position(|&byte| byte == b'\t')
         .and_then(|tab| parse_first_seq(&window[..tab]))
     {
-        return Ok(first_seq);
+        return Ok(Some(first_seq));
     }
     // Buffered legacy continuation ONLY for a full window with no tab, no
     // LF, and a prefix-shaped decimal field (optional leading `+`, then
@@ -517,15 +558,15 @@ fn probe_first_seq(path: &Path) -> Result<u64, AuditRecoveryError> {
         // both parts, so parsing `rest` alone would misorder (or wrongly
         // fall back when the tab lands in the first continuation byte).
         let mut field = window.to_vec();
-        (&mut BufReader::new(&mut file))
+        (&mut BufReader::new(file))
             .take((MAX_RECORD_BYTES + 1 - len) as u64)
             .read_until(b'\t', &mut field)
             .map_err(|source| io_at(path, source))?;
         if let Some(first_seq) = field.strip_suffix(b"\t").and_then(parse_first_seq) {
-            return Ok(first_seq);
+            return Ok(Some(first_seq));
         }
     }
-    first_record_seq(path)
+    Ok(None)
 }
 
 /// Parse a first sequence field (the bytes before the tab) exactly like

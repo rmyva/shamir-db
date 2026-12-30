@@ -47,6 +47,7 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, registry, Layer};
 
 use crate::config::LoggingConfig;
+use crate::ops::{global_log_ring, LogRingLayer};
 
 /// In-memory buffer threshold that triggers an early flush. 256 KiB.
 const BURST_FLUSH_THRESHOLD: usize = 256 * 1024;
@@ -515,21 +516,30 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
                 let fmt_layer = fmt::layer()
                     .with_ansi(std::io::stdout().is_terminal())
                     .with_writer(w);
-                registry().with(fmt_layer.with_filter(mask_filter)).init();
+                registry()
+                    .with(fmt_layer.with_filter(mask_filter))
+                    .with(LogRingLayer::new(global_log_ring()).with_filter(MaskFilter))
+                    .init();
                 return LogGuard::Stdout(g);
             }
         };
         let fmt_layer = fmt::layer()
             .with_ansi(false)
             .with_writer(move || sender.clone());
-        registry().with(fmt_layer.with_filter(mask_filter)).init();
+        registry()
+            .with(fmt_layer.with_filter(mask_filter))
+            .with(LogRingLayer::new(global_log_ring()).with_filter(MaskFilter))
+            .init();
         LogGuard::File(guard)
     } else {
         let (writer, guard) = counted_stdout();
         let fmt_layer = fmt::layer()
             .with_ansi(std::io::stdout().is_terminal())
             .with_writer(writer);
-        registry().with(fmt_layer.with_filter(mask_filter)).init();
+        registry()
+            .with(fmt_layer.with_filter(mask_filter))
+            .with(LogRingLayer::new(global_log_ring()).with_filter(MaskFilter))
+            .init();
         LogGuard::Stdout(guard)
     }
 }
