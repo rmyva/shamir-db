@@ -87,7 +87,7 @@ impl NamedRequest {
     /// The numeric MessagePack of the request, with the scope table of the
     /// given dictionaries.
     pub fn encode(&self, names: &Names) -> Result<Vec<u8>, NamedError> {
-        encode(&self.lower(&Lookup(names))?)
+        encode(&self.lower(&Lookup::new(names))?)
     }
 
     fn lower(&self, names: &dyn Resolver) -> Result<Wire<'_>, NamedError> {

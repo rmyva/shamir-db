@@ -9,7 +9,9 @@ use crate::json::{clip, Place};
 use crate::{NamedError, NamedErrorKind};
 
 /// The id no dictionary issues: a name nobody has written, in a read
-/// (`dictionary-cache.ts`: `NEVER_ISSUED_FIELD_ID`).
+/// (`dictionary-cache.ts`: `NEVER_ISSUED_FIELD_ID`). Further such names of a
+/// repository count down from it: one id for two names would be one column or
+/// one key twice, which the decoder refuses.
 const NEVER_ISSUED: u64 = u64::MAX;
 
 /// Longest name a dictionary takes, in bytes.
@@ -103,7 +105,19 @@ impl Resolver for Collector {
 
 /// Looks the names up in what the caller resolved.
 #[derive(Debug)]
-pub(crate) struct Lookup<'n>(pub(crate) &'n Names);
+pub(crate) struct Lookup<'n> {
+    names: &'n Names,
+    absent: Collector,
+}
+
+impl<'n> Lookup<'n> {
+    pub(crate) fn new(names: &'n Names) -> Self {
+        Self {
+            names,
+            absent: Collector::default(),
+        }
+    }
+}
 
 impl Resolver for Lookup<'_> {
     fn field(
@@ -114,7 +128,7 @@ impl Resolver for Lookup<'_> {
         at: &Place<'_>,
     ) -> Result<u64, NamedError> {
         let refuse = |message: String| at.fail(NamedErrorKind::Name, message);
-        let known: &RepoNames = self.0.repo(repo).ok_or_else(|| {
+        let known: &RepoNames = self.names.repo(repo).ok_or_else(|| {
             refuse(format!(
                 "repository {:?} has no dictionary, so its field names have no ids",
                 clip(repo)
@@ -127,7 +141,9 @@ impl Resolver for Lookup<'_> {
                 clip(repo)
             ))),
             Some(id) => Ok(*id),
-            None if usage == NameUse::Read => Ok(NEVER_ISSUED),
+            None if usage == NameUse::Read => {
+                Ok(NEVER_ISSUED - (self.absent.remember(repo, name, usage) - 1))
+            }
             None => Err(refuse(format!(
                 "field {:?} of repository {:?} is not registered",
                 clip(name),
@@ -139,6 +155,6 @@ impl Resolver for Lookup<'_> {
     fn note(&self, _: &str, _: &str, _: NameUse) {}
 
     fn incarnation(&self, repo: &str) -> Option<[u8; 16]> {
-        self.0.repo(repo).map(|names| names.incarnation)
+        self.names.repo(repo).map(|names| names.incarnation)
     }
 }
