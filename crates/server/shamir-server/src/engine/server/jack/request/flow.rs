@@ -7,8 +7,10 @@ use std::sync::Arc;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_query_named::{
-    parse_with_draft, render, wanted_ids, NamedErrorKind, NamedRequest, Names, ReplyPlan,
+    parse_with_draft, render, wanted_ids, Ids, NamedErrorKind, NamedRequest, Names, Outcome,
+    Rendered, ReplyPlan,
 };
+use shamir_query_types::batch::{TransactionInfo, TransactionStatus};
 use shamir_query_types::wire::preflight::{decode_db_request, decode_db_response, encode_reply};
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
 use shamir_transport_jack::{JackDispatchError, JackReply};
@@ -18,10 +20,10 @@ use tokio_util::sync::CancellationToken;
 use super::super::identity::{AdmittedRequest, DirectoryKeys, KeySessions};
 use super::super::listener::JackServices;
 use super::super::observe::{subnet_name, RequestOutcome, RequestRecord};
-use super::super::reply::{outcome_of_reply, Held, HeldKind, Outcome, Refusal};
+use super::super::reply::{cursor_of_page, not_applied, Held, HeldKind, Refusal};
 use super::confirm::confirm;
 use super::dictionaries::Dictionaries;
-use super::kinds::{excluded, may_change, may_repeat, operation, NEW_LOGIN};
+use super::kinds::{excluded, left_when_ended, may_change, may_repeat, operation, NEW_LOGIN};
 use super::off_worker::off_worker;
 use crate::byte_budget::{run_with_handoff, ByteBudgetGuard};
 use crate::db_handler::subscribe_handler::with_projected_reply_slot;
@@ -65,24 +67,21 @@ struct Numeric {
     _budget: Option<ByteBudgetGuard>,
 }
 
-/// By what a reply is named: the plan of the request, or that of the cursor a
-/// page belongs to, and the database of its repositories.
-struct ReplyNames {
-    plan: ReplyPlan,
-    db: Option<String>,
-}
-
 /// A request as the handler takes it, and what its reply needs. What was read of
 /// its text is gone by then: the tree of a large one takes far more than the
 /// text.
 struct Ready {
     request: DbRequest,
-    reply_names: ReplyNames,
+    /// Names the reply: the plan of the request, or that of the cursor a page
+    /// belongs to.
+    plan: ReplyPlan,
     may_repeat: bool,
     /// Opens a transaction or a cursor.
     opens: bool,
     /// What ends when the reply cannot be shown.
     useless_without_reply: Option<HeldKind>,
+    /// What is left of the request after that.
+    left_when_ended: Outcome,
 }
 
 enum Prepared {
@@ -177,12 +176,13 @@ impl RequestFlow {
         record: &mut RequestRecord,
     ) -> Result<Vec<u8>, Refusal> {
         // Read again from its text for the second attempt.
-        for is_last in [false, true] {
-            let reply = self.attempt(admitted, arguments, record, is_last).await?;
+        for _ in 0..2 {
+            let reply = self.attempt(admitted, arguments, record).await?;
             if let Some(reply) = reply {
                 return Ok(reply);
             }
         }
+        // Nothing has run, and the next request reads the dictionary anew.
         Err(Refusal::not_now(
             WireFaultCode::DictionaryMismatch,
             "a repository of the request is being replaced",
@@ -196,7 +196,6 @@ impl RequestFlow {
         admitted: &AdmittedRequest,
         arguments: &[u8],
         record: &mut RequestRecord,
-        is_last: bool,
     ) -> Result<Option<Vec<u8>>, Refusal> {
         let ready = match self.prepare(admitted, arguments, record).await? {
             Prepared::Ready(ready) => *ready,
@@ -204,36 +203,45 @@ impl RequestFlow {
         };
         let Ready {
             request,
-            reply_names,
+            plan,
             may_repeat,
             opens,
             useless_without_reply,
+            left_when_ended,
         } = ready;
-        record.starts(self.moved_by(admitted, &request));
+        record.starts(self.moved_by(admitted, &request), left_when_ended);
         #[cfg(test)]
         self.services.before_handler.wait().await;
         let numeric = self.handle(admitted, request, record.request_id()).await?;
         let small = small_reply(&numeric.bytes);
-        if may_repeat && !is_last && small.as_ref().is_some_and(is_moved) {
+        if may_repeat && small.as_ref().is_some_and(is_moved) {
             record.did_not_run();
             return Ok(None);
         }
-        record.ended(match &small {
-            Some(DbResponse::Error { .. }) => RequestOutcome::Refused,
-            _ => RequestOutcome::Answered,
+        record.ended(if small.as_ref().is_some_and(is_refused) {
+            RequestOutcome::Refused
+        } else {
+            RequestOutcome::Answered
         });
         if opens {
-            record.opened(self.opened_by(admitted, &numeric.bytes, &reply_names.plan));
+            record.opened(self.opened_by(admitted, small, &numeric.bytes, &plan));
         }
-        let reply = self
-            .name(
-                admitted,
-                &reply_names,
-                &numeric.bytes,
-                useless_without_reply,
-            )
-            .await;
-        reply.map(Some)
+        let Rendered { outcome, text } = self.name(admitted, &plan, &numeric.bytes).await;
+        record.left(outcome);
+        let text = text.map_err(|error| {
+            let rolled_back = record.not_shown() == Some(HeldKind::Transaction);
+            let left = match outcome {
+                Outcome::NotApplied => outcome,
+                // Another request has begun to commit it, this one's part too.
+                _ if useless_without_reply == Some(HeldKind::Transaction) && !rolled_back => {
+                    Outcome::Unknown
+                }
+                _ => left_when_ended,
+            };
+            let ended = useless_without_reply.map(|kind| (kind, rolled_back, left));
+            self.not_shown(error.kind, outcome, ended)
+        });
+        text.map(Some)
     }
 
     /// Everything before the handler.
@@ -265,14 +273,15 @@ impl RequestFlow {
             Resolved::Names(names) => names,
             Resolved::Refused(numeric) => {
                 record.ended(RequestOutcome::Refused);
-                let names = ReplyNames {
-                    plan: named.reply_plan(&Names::new()),
-                    db: named.db().map(str::to_owned),
+                let plan = named.reply_plan(&Names::new());
+                let refusal = self.name(admitted, &plan, &numeric).await.text;
+                return match refusal {
+                    Ok(text) => Ok(Prepared::Refused(not_applied(text))),
+                    Err(_) => Err(Refusal::not_run(
+                        WireFaultCode::Internal,
+                        "the request was refused",
+                    )),
                 };
-                let reply = self.name(admitted, &names, &numeric, None).await;
-                return reply.map(Prepared::Refused).map_err(|_| {
-                    Refusal::not_run(WireFaultCode::Internal, "the request was refused")
-                });
             }
         };
         let encoded = off_worker(arguments.len(), || {
@@ -285,8 +294,9 @@ impl RequestFlow {
         let mut request = encoded?;
         confirm(&mut request, &key)?;
         Ok(Prepared::Ready(Box::new(Ready {
-            reply_names: self.reply_names(admitted, &named, &names, &request),
+            plan: self.plan_of(admitted, &named, &names, &request),
             may_repeat: may_repeat(&request),
+            left_when_ended: left_when_ended(&request),
             opens: matches!(
                 request,
                 DbRequest::TxBegin { .. } | DbRequest::CreateCursor { .. }
@@ -390,29 +400,21 @@ impl RequestFlow {
     }
 
     /// A page is named by the request that opened its cursor.
-    fn reply_names(
+    fn plan_of(
         &self,
         admitted: &AdmittedRequest,
         named: &NamedRequest,
         names: &Names,
         request: &DbRequest,
-    ) -> ReplyNames {
-        if let DbRequest::FetchNext { cursor_id, .. } = request {
-            let registry = self.services.handler.cursor_registry();
-            let sid = admitted.identity().as_bytes();
-            if let Ok(cursor) = registry.get_owned(cursor_id.0, sid) {
-                if let Some(plan) = cursor.reply_plan() {
-                    return ReplyNames {
-                        plan: plan.clone(),
-                        db: Some(cursor.db().to_owned()),
-                    };
-                }
-            }
-        }
-        ReplyNames {
-            plan: named.reply_plan(names),
-            db: named.db().map(str::to_owned),
-        }
+    ) -> ReplyPlan {
+        let own = || named.reply_plan(names);
+        let DbRequest::FetchNext { cursor_id, .. } = request else {
+            return own();
+        };
+        let registry = self.services.handler.cursor_registry();
+        let cursor = registry.get_owned(cursor_id.0, admitted.identity().as_bytes());
+        let kept = cursor.ok().and_then(|cursor| cursor.reply_plan().cloned());
+        kept.unwrap_or_else(own)
     }
 
     /// The transaction or cursor the request works on, which moves with it.
@@ -435,56 +437,56 @@ impl RequestFlow {
     fn opened_by(
         &self,
         admitted: &AdmittedRequest,
+        small: Option<DbResponse>,
         numeric: &[u8],
         plan: &ReplyPlan,
     ) -> Option<Held> {
         let handler = &self.services.handler;
         let sid = admitted.identity().as_bytes();
-        match off_worker(numeric.len(), || decode_db_response(numeric)).ok()? {
-            DbResponse::TxOpened { tx_handle, .. } => Held::transaction(handler, tx_handle, sid),
-            DbResponse::CursorPage { cursor_id, .. } => {
-                // A cursor whose first page was the last is not kept.
-                let cursor = handler.cursor_registry().get_owned(cursor_id.0, sid).ok()?;
-                cursor.keep_reply_plan(plan.clone());
-                Held::cursor(handler, cursor_id.0, sid)
+        if let Some(DbResponse::TxOpened { tx_handle, .. }) = small {
+            return Held::transaction(handler, tx_handle, sid);
+        }
+        let id = cursor_of_page(numeric)?;
+        // A cursor whose first page was the last is not kept.
+        let cursor = handler.cursor_registry().get_owned(id, sid).ok()?;
+        cursor.keep_reply_plan(plan.clone());
+        Held::cursor(handler, id, sid)
+    }
+
+    /// The numeric reply in the named form, and what the request did: that is
+    /// known also when there is no text.
+    async fn name(&self, admitted: &AdmittedRequest, plan: &ReplyPlan, numeric: &[u8]) -> Rendered {
+        let rendered_with = |ids: &Ids| {
+            off_worker(numeric.len(), || {
+                render(plan, numeric, ids, self.limits.reply_bytes)
+            })
+        };
+        let Ok(wanted) = off_worker(numeric.len(), || wanted_ids(plan, numeric)) else {
+            return rendered_with(&Ids::new());
+        };
+        let dictionaries = Dictionaries::new(
+            self.services.handler.db(),
+            admitted.session(),
+            plan.db().unwrap_or_default(),
+        );
+        let rendered = rendered_with(&dictionaries.names_of(&wanted).await);
+        // Of all errors only this one can pass: a dictionary was not readable.
+        match &rendered.text {
+            Err(error) if error.kind == NamedErrorKind::Name => {
+                rendered_with(&dictionaries.names_of(&wanted).await)
             }
-            _ => None,
+            _ => rendered,
         }
     }
 
-    /// The numeric reply in the named form. By now the request has run, and a
-    /// refusal says so. The caller ends what `useless` names then.
-    async fn name(
-        &self,
-        admitted: &AdmittedRequest,
-        names: &ReplyNames,
-        numeric: &[u8],
-        useless: Option<HeldKind>,
-    ) -> Result<Vec<u8>, Refusal> {
-        let not_shown = |kind: NamedErrorKind| self.not_shown(kind, numeric, useless);
-        let wanted = off_worker(numeric.len(), || wanted_ids(&names.plan, numeric))
-            .map_err(|error| not_shown(error.kind))?;
-        let handler = &self.services.handler;
-        let ids = Dictionaries::new(
-            handler.db(),
-            admitted.session(),
-            names.db.as_deref().unwrap_or_default(),
-        )
-        .names_of(&wanted)
-        .await;
-        off_worker(numeric.len(), || {
-            render(&names.plan, numeric, &ids, self.limits.reply_bytes)
-        })
-        .map_err(|error| not_shown(error.kind))
-    }
-
-    /// Why an executed request has no reply, and what to do. With the
-    /// transaction or cursor gone nothing of the request is left.
+    /// Why an executed request has no reply, and what to do. `outcome` is what
+    /// it did. `ended` is what is over for the missing reply, whether by a
+    /// rollback, and what is left of the request then.
     fn not_shown(
         &self,
         kind: NamedErrorKind,
-        numeric: &[u8],
-        useless: Option<HeldKind>,
+        outcome: Outcome,
+        ended: Option<(HeldKind, bool, Outcome)>,
     ) -> Refusal {
         let limit = self.limits.reply_bytes;
         let (code, why) = match kind {
@@ -492,26 +494,45 @@ impl RequestFlow {
                 WireFaultCode::ResultTooLarge,
                 format!("the reply is over {limit} bytes"),
             ),
+            NamedErrorKind::Replaced => (
+                WireFaultCode::RepositoryReplaced,
+                "the repository was replaced, and the field names of the reply with it".to_owned(),
+            ),
             _ => (
                 WireFaultCode::Internal,
                 "the reply could not be named".to_owned(),
             ),
         };
-        let (what_now, outcome) = match useless {
-            Some(HeldKind::Transaction) => (
+        let (what_now, outcome) = match ended {
+            Some((HeldKind::Transaction, false, left)) => (
+                "so it is not shown, and the transaction is over: read what it was to change \
+                 before you begin it again",
+                left,
+            ),
+            Some((HeldKind::Transaction, true, Outcome::NotApplied)) => (
                 "so it is not shown, and the transaction was rolled back: begin it again and read \
                  less at once with `limit` or `select`",
                 Outcome::NotApplied,
             ),
-            Some(HeldKind::Cursor) => (
+            Some((HeldKind::Transaction, true, left)) => (
+                "so it is not shown, and the transaction was rolled back, but not the \
+                 administrative operations of this request: look at what they did, then begin the \
+                 transaction again",
+                left,
+            ),
+            Some((HeldKind::Cursor, _, left)) => (
                 "so the page is not shown, and the cursor was closed: open it again with a smaller \
                  `page_size`",
-                Outcome::NotApplied,
+                left,
+            ),
+            None if outcome == Outcome::NotApplied => (
+                "so it is not shown; nothing of the request is in effect",
+                outcome,
             ),
             None => (
                 "so it is not shown, but the request has run: do not repeat a write; read less at \
                  once with `limit` or `select`",
-                outcome_of_reply(numeric),
+                outcome,
             ),
         };
         Refusal::not_shown(code, format!("{why}, {what_now}"), outcome)
@@ -531,6 +552,21 @@ fn is_moved(reply: &DbResponse) -> bool {
         reply,
         DbResponse::Error { fault } if fault.code == WireFaultCode::DictionaryMismatch
     )
+}
+
+/// Whether the reply is an `error` in the named form: a refusal, or a
+/// transaction that is not committed.
+fn is_refused(reply: &DbResponse) -> bool {
+    let open_end =
+        |transaction: &TransactionInfo| transaction.status != TransactionStatus::Committed;
+    match reply {
+        DbResponse::Error { .. } | DbResponse::AsOfVisibilityTimeout { .. } => true,
+        DbResponse::Batch { response } | DbResponse::TxBatch { response } => {
+            response.transaction.as_ref().is_some_and(open_end)
+        }
+        DbResponse::TxCommitted { transaction } => open_end(transaction),
+        _ => false,
+    }
 }
 
 fn encoded(reply: &DbResponse) -> Result<Vec<u8>, Refusal> {

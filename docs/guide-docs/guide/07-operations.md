@@ -382,8 +382,8 @@ The same login key must not be active at two accounts: the listener then serves 
 **A caller that does not wait.** The client of the mcp-jack SDK gives up after 15 seconds by default, while a request may run for `security.query_limits.max_execution_time_secs` and 30 seconds more. The request goes on without its caller. What the caller has to do then:
 
 1. Give the client a longer timeout than the longest request, or ask for less at once.
-2. After a write, read the data before the write is repeated: it may have happened. The audit log has it as `jack_reply_lost`.
-3. After a step of a transaction, or its begin, begin the transaction again: the server has rolled it back. After a commit, read the data first.
+2. After a write, read the data before the write is repeated: it may have happened. The audit log has it as `jack_reply_lost`, with `outcome`: `applied`, `not_applied` or `unknown`.
+3. After a step of a transaction, or its begin, begin the transaction again: the server has rolled it back. Administrative operations of the step, such as `create_table`, have taken effect all the same. After a commit, read the data first.
 4. After a page of a cursor, open the cursor again: the server has closed it.
 
 The server learns of a caller that has gone from its closed connection. When the caller vanishes without closing it, or in the moment the reply is sent, the transaction ends by itself after 30 seconds without a request and the cursor after 60.

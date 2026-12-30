@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::audit_chain::AuditChainWriter;
+use shamir_query_named::Outcome;
 use shamir_transport_jack::JackReceipt;
 
 use super::metrics::{count_request, RequestOutcome};
@@ -21,7 +22,7 @@ struct Caller {
 /// Follows the request and goes with its reply to the transport, which says
 /// whether the reply was delivered. Dropped without that word, the reply is lost:
 /// what the request opened or moved in its session ends, and a write is told in
-/// the audit log, for only there it can be read that it may have happened.
+/// the audit log, for only there it can be read what it did.
 pub(in crate::engine::server::jack) struct RequestRecord {
     audit: Arc<AuditChainWriter>,
     request_id: u32,
@@ -33,6 +34,10 @@ pub(in crate::engine::server::jack) struct RequestRecord {
     held: Option<Held>,
     /// What had to end because its reply cannot be shown or was lost.
     ended: Option<HeldKind>,
+    /// What the request left on the server, and what of it is left when `held`
+    /// has ended.
+    left: Outcome,
+    left_when_ended: Outcome,
     outcome: RequestOutcome,
     delivered: bool,
 }
@@ -42,7 +47,9 @@ struct LostReplyDetails<'a> {
     kid: &'a str,
     request_id: u32,
     operation: &'static str,
-    /// `transaction` when it was rolled back, so that the write did not happen.
+    /// `applied`, `not_applied` or `unknown`, as in the replies.
+    outcome: &'static str,
+    /// `transaction` when it was rolled back.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<&'static str>,
 }
@@ -61,6 +68,8 @@ impl RequestRecord {
             started: false,
             held: None,
             ended: None,
+            left: Outcome::NotApplied,
+            left_when_ended: Outcome::NotApplied,
             outcome: RequestOutcome::NotRun,
             delivered: false,
         }
@@ -93,16 +102,37 @@ impl RequestRecord {
         self.writes = writes;
     }
 
-    /// The handler gets the request now, which moves `held`.
-    pub(in crate::engine::server::jack) fn starts(&mut self, held: Option<Held>) {
+    /// The handler gets the request now, which moves `held`. From here on nobody
+    /// knows what it did until [`Self::left`] is told.
+    pub(in crate::engine::server::jack) fn starts(
+        &mut self,
+        held: Option<Held>,
+        left_when_ended: Outcome,
+    ) {
         self.started = true;
         self.held = held;
+        self.left = Outcome::Unknown;
+        self.left_when_ended = left_when_ended;
+    }
+
+    /// The reply of the server says what the request did.
+    pub(in crate::engine::server::jack) fn left(&mut self, left: Outcome) {
+        self.left = left;
+    }
+
+    /// What the request left, now that its transaction or cursor may have ended.
+    fn left_now(&self) -> Outcome {
+        match self.left {
+            Outcome::Applied | Outcome::Unknown if self.ended.is_some() => self.left_when_ended,
+            left => left,
+        }
     }
 
     /// The handler refused the request before anything of it ran.
     pub(in crate::engine::server::jack) fn did_not_run(&mut self) {
         self.started = false;
         self.held = None;
+        self.left = Outcome::NotApplied;
     }
 
     /// The request opened `held`.
@@ -115,10 +145,11 @@ impl RequestRecord {
     }
 
     /// The reply cannot be shown, so its state is as useless as after a lost
-    /// one.
-    pub(in crate::engine::server::jack) fn not_shown(&mut self) {
+    /// one. Returns what has ended for it.
+    pub(in crate::engine::server::jack) fn not_shown(&mut self) -> Option<HeldKind> {
         self.outcome = RequestOutcome::NotShown;
         self.end_held();
+        self.ended
     }
 
     /// Once: a second call would forget what the first has ended.
@@ -150,13 +181,14 @@ impl Drop for RequestRecord {
         let Some(caller) = self.caller.as_ref().filter(|_| untold) else {
             return;
         };
-        let outcome = self.outcome.label();
+        let result = self.outcome.label();
+        let outcome = self.left_now().as_str();
         let ended = self.ended.map(HeldKind::label);
         if !self.writes {
             tracing::debug!(
                 request_id = self.request_id,
                 operation = self.operation,
-                outcome,
+                result,
                 ended,
                 "the caller of a mcp-jack request got no reply"
             );
@@ -167,10 +199,10 @@ impl Drop for RequestRecord {
             kid = caller.kid,
             request_id = self.request_id,
             operation = self.operation,
+            result,
             outcome,
             ended,
-            "the caller of a mcp-jack write got no reply; unless its transaction ended, the write \
-             may have happened"
+            "the caller of a mcp-jack write got no reply"
         );
         let Ok(now) = UnixNanos::try_now() else {
             tracing::error!("audit append skipped: clock unavailable");
@@ -180,7 +212,7 @@ impl Drop for RequestRecord {
             &self.audit,
             Event {
                 name: "jack_reply_lost",
-                result: outcome,
+                result,
                 user: &caller.user,
                 subnet: &caller.subnet,
                 sid: Some(&caller.sid),
@@ -189,6 +221,7 @@ impl Drop for RequestRecord {
                 kid: &caller.kid,
                 request_id: self.request_id,
                 operation: self.operation,
+                outcome,
                 ended,
             },
             now.0,

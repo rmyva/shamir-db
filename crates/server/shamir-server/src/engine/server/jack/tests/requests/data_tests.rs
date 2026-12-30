@@ -6,7 +6,9 @@ use std::sync::Arc;
 use futures_util::FutureExt as _;
 use serde_json::json;
 use shamir_db::access::{principal64, Actor};
-use shamir_query_named::parse_with_draft;
+use shamir_query_named::{parse_with_draft, render, Ids, Names, Outcome};
+use shamir_query_types::wire::preflight::encode_reply;
+use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 use shamir_types::access::{ResourceMeta, ResourcePath};
 
 use super::super::support::{assert_not_applied, replace_main, rows, JackServer};
@@ -128,6 +130,7 @@ async fn each_caller_has_the_rights_of_its_own_account() {
         .await;
     assert_eq!(refused["kind"], "error", "{refused}");
     assert_eq!(refused["code"], "access_denied", "{refused}");
+    assert_eq!(refused["outcome"], "not_applied", "{refused}");
     assert!(server.registered(&["bobs_field"]).await.is_empty());
 
     server.stop().await;
@@ -238,7 +241,8 @@ async fn a_dictionary_that_moved_is_read_again_once() {
     server.stop().await;
 }
 
-/// A repository that is replaced each time ends in the refusal of the server.
+/// A repository that is replaced each time ends in a refusal. The same request
+/// can succeed later: the listener reads the dictionary for each one anew.
 #[tokio::test]
 async fn a_dictionary_that_keeps_moving_is_not_tried_a_third_time() {
     let server = JackServer::start().await;
@@ -254,8 +258,8 @@ async fn a_dictionary_that_keeps_moving_is_not_tried_a_third_time() {
     });
 
     let reply = root.batch(ALL).await;
-    assert_eq!(reply["kind"], "error", "{reply}");
-    assert_eq!(reply["code"], "dictionary_mismatch", "{reply}");
+    assert_not_applied(&reply, "dictionary_mismatch");
+    assert_eq!(reply["retryable"], true, "{reply}");
     assert_eq!(given.load(Ordering::SeqCst), 2);
 
     server.stop().await;
@@ -285,6 +289,8 @@ async fn a_batch_with_a_call_is_never_sent_twice() {
         )
         .await;
     assert_eq!(reply["code"], "dictionary_mismatch", "{reply}");
+    // The reply cannot know either whether the function was the one refused.
+    assert_eq!(reply["outcome"], "unknown", "{reply}");
     assert_eq!(given.load(Ordering::SeqCst), 1);
     server.stop().await;
 }
@@ -302,9 +308,19 @@ fn only_plain_reads_and_writes_are_sent_again() {
             }}"#
         )
     };
+    // The rule of the replies is told beside: what is sent again they call "not
+    // applied" for this code, and whatever has a call they do not.
+    let fault = Box::new(WireFault::code(WireFaultCode::DictionaryMismatch));
+    let refusal = encode_reply(&DbResponse::Error { fault }).expect("encode");
     let repeats = |text: String| {
-        let (_, request) = parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
-        may_repeat(&request)
+        let (named, request) = parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        let plan = named.reply_plan(&Names::new());
+        let outcome = render(&plan, &refusal, &Ids::new(), 1024).outcome;
+        let repeats = may_repeat(&request);
+        let has_call = text.contains(r#""call""#);
+        assert!(!repeats || outcome == Outcome::NotApplied, "{text}");
+        assert!(!has_call || outcome == Outcome::Unknown, "{text}");
+        repeats
     };
     let plain = r#"{
         "add": {"insert_into": "users", "values": [{"n": 1}]},

@@ -1,12 +1,13 @@
 //! The form of a refusal, and that it always fits.
 
 use serde_json::{json, Value};
-use shamir_query_types::batch::{BatchResponse, TransactionAbortReason, TransactionInfo};
+use shamir_query_named::Outcome;
+use shamir_query_types::read::QueryResult;
 use shamir_query_types::wire::preflight::encode_reply;
-use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
+use shamir_query_types::wire::{CursorId, DbResponse, WireFaultCode};
 
 use crate::engine::server::jack::identity::SessionRefusal;
-use crate::engine::server::jack::reply::{outcome_of_reply, Outcome, Refusal, MAX_REFUSAL_BYTES};
+use crate::engine::server::jack::reply::{cursor_of_page, not_applied, Refusal, MAX_REFUSAL_BYTES};
 
 fn read(refusal: Refusal) -> Value {
     let json = refusal.into_json(7);
@@ -103,43 +104,51 @@ fn session_refusals_say_whether_waiting_helps() {
     }
 }
 
-/// What a reply that cannot be shown says about its request.
+/// The id stands at the start of every page the server writes, whatever its size.
 #[test]
-fn the_outcome_is_read_from_the_numeric_reply() {
-    let batch = |transaction| DbResponse::Batch {
-        response: BatchResponse::default().with_transaction(transaction),
+fn the_cursor_of_a_page_is_read_without_its_rows() {
+    let page = |id| DbResponse::CursorPage {
+        cursor_id: CursorId(id),
+        page: Box::new(QueryResult::default()),
+        has_more: true,
     };
-    let committed = TransactionInfo::committed(1, 2, 3, true);
-    let aborted = TransactionInfo::aborted_reason(1, TransactionAbortReason::DictionaryMismatch);
-    let doubtful = TransactionInfo::indeterminate(1, 2, 3);
-    for (reply, outcome) in [
-        (DbResponse::Pong, Outcome::Applied),
-        (batch(None), Outcome::Applied),
-        (batch(Some(committed)), Outcome::Applied),
-        (batch(Some(aborted.clone())), Outcome::NotApplied),
-        (batch(Some(doubtful.clone())), Outcome::Unknown),
-        (
-            DbResponse::TxCommitted {
-                transaction: aborted,
-            },
-            Outcome::NotApplied,
-        ),
-        (
-            DbResponse::TxCommitted {
-                transaction: doubtful,
-            },
-            Outcome::Unknown,
-        ),
-        // The operations before the one that failed may have been written.
-        (
-            DbResponse::Error {
-                fault: Box::new(WireFault::code(WireFaultCode::Internal)),
-            },
-            Outcome::Unknown,
-        ),
-    ] {
-        let numeric = encode_reply(&reply).expect("encode");
-        assert_eq!(outcome_of_reply(&numeric), outcome, "{reply:?}");
+    for id in [0, 1, 127, 128, 255, 256, 65_536, 1 << 32, u64::MAX] {
+        let numeric = encode_reply(&page(id)).expect("encode");
+        assert_eq!(cursor_of_page(&numeric), Some(id));
+        assert_eq!(cursor_of_page(&numeric[..2]), None);
     }
-    assert_eq!(outcome_of_reply(b"no reply"), Outcome::Unknown);
+    for other in [
+        DbResponse::Pong,
+        DbResponse::CursorClosed {
+            cursor_id: CursorId(7),
+        },
+        DbResponse::TxRolledBack { tx_handle: 7 },
+    ] {
+        let numeric = encode_reply(&other).expect("encode");
+        assert_eq!(cursor_of_page(&numeric), None, "{other:?}");
+    }
+    assert_eq!(cursor_of_page(b""), None);
+}
+
+/// A refusal from before the handler is certain, whatever its code can mean.
+#[test]
+fn a_refusal_from_before_the_handler_says_not_applied() {
+    let named = br#"{
+        "kind": "error",
+        "code": "access_denied",
+        "outcome": "unknown",
+        "retryable": false,
+        "fault": {"code": "access_denied", "repo": "main"}
+    }"#;
+    let reply: Value = serde_json::from_slice(&not_applied(named.to_vec())).expect("JSON");
+    assert_eq!(
+        reply,
+        json!({
+            "kind": "error",
+            "code": "access_denied",
+            "outcome": "not_applied",
+            "retryable": false,
+            "fault": {"code": "access_denied", "repo": "main"}
+        })
+    );
 }

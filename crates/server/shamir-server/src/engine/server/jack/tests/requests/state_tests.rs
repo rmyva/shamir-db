@@ -2,8 +2,10 @@
 //! are connections of their own.
 
 use serde_json::json;
+use shamir_query_named::{parse_with_draft, Outcome};
 
 use super::super::support::{assert_not_applied, rows, users_in, JackClient, JackServer};
+use crate::engine::server::jack::request::left_when_ended;
 
 async fn begin(client: &JackClient) -> u64 {
     let reply = client
@@ -305,4 +307,37 @@ async fn a_step_over_the_reply_limit_rolls_its_transaction_back() {
     assert_eq!(refused["code"], "tx_not_found", "{refused}");
     assert_eq!(users_in(&server.shamir).await, 1);
     server.stop().await;
+}
+
+/// Records wait for the commit, so nothing of them is left. What an
+/// administrator defines in the same step stays.
+#[test]
+fn a_step_that_defines_something_is_not_undone_by_the_rollback() {
+    let left = |queries: &str| {
+        let text = format!(
+            r#"{{
+                "op": "tx_execute",
+                "query_version": 5,
+                "db": "app",
+                "tx_handle": 1,
+                "batch": {{"id": 1, "queries": {queries}}}
+            }}"#
+        );
+        let (_, request) = parse_with_draft(text.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        left_when_ended(&request)
+    };
+    let records = r#"{
+        "add": {"insert_into": "users", "values": [{"n": 1}]},
+        "all": {"from": "users"}
+    }"#;
+    assert_eq!(left(records), Outcome::NotApplied);
+    let nested = r#"{
+        "inner": {
+            "batch": {
+                "id": 1,
+                "queries": {"new": {"create_table": "orders", "repo": "main"}}
+            }
+        }
+    }"#;
+    assert_eq!(left(nested), Outcome::Unknown);
 }

@@ -1,6 +1,7 @@
 //! What the listener knows of a request by its kind: its name in the log,
 //! whether it can change anything, and what it cannot carry.
 
+use shamir_query_named::Outcome;
 use shamir_query_types::batch::{BatchOp, BatchRequest, BatchTreeVisitor};
 use shamir_query_types::wire::DbRequest;
 
@@ -56,6 +57,32 @@ pub(super) fn may_change(request: &DbRequest) -> bool {
     }
 }
 
+/// What is left of the request when its transaction is rolled back or its cursor
+/// closed. Operations on records wait for the commit. All others that change
+/// something take effect at once, in a transaction too, and stay.
+pub(in crate::engine::server::jack) fn left_when_ended(request: &DbRequest) -> Outcome {
+    let DbRequest::TxExecute { batch, .. } = request else {
+        return Outcome::NotApplied;
+    };
+    let stays = BatchTreeVisitor::new(&batch.queries).any(|visit| {
+        let op = &visit.entry.op;
+        let waits = matches!(
+            op,
+            BatchOp::Insert(_)
+                | BatchOp::Update(_)
+                | BatchOp::Set(_)
+                | BatchOp::Delete(_)
+                | BatchOp::Call(_)
+        );
+        visit.body_depth().is_none() && op.is_write() && !waits
+    });
+    if stays {
+        Outcome::Unknown
+    } else {
+        Outcome::NotApplied
+    }
+}
+
 /// Whether the request may be sent once more after `dictionary_mismatch`.
 ///
 /// Nothing of it has run then. The server gives this code where it compares the
@@ -67,7 +94,9 @@ pub(super) fn may_change(request: &DbRequest) -> bool {
 /// operations before it have written. So a batch is repeated only when all its
 /// operations are plain reads and writes of records; one that calls a function,
 /// has steps of its own or defines something is not. A transaction is bound to
-/// the repository that is gone, so its batch is not repeated either.
+/// the repository that is gone, so its batch is not repeated either. The replies
+/// read the code by the same rule: `Effects::is_before_all` in
+/// `shamir-query-named` calls it `not_applied` only without a call.
 pub(in crate::engine::server::jack) fn may_repeat(request: &DbRequest) -> bool {
     match request {
         DbRequest::Execute { batch, .. } => batch.queries.values().all(|entry| {

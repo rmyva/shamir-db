@@ -14,4 +14,4 @@ pub(in crate::engine::server::jack) use dispatcher::RequestDispatcher;
 pub(in crate::engine::server::jack) use flow::Call;
 pub(in crate::engine::server::jack) use flow::{FlowLimits, RequestFlow};
 #[cfg(test)]
-pub(in crate::engine::server::jack) use kinds::may_repeat;
+pub(in crate::engine::server::jack) use kinds::{left_when_ended, may_repeat};

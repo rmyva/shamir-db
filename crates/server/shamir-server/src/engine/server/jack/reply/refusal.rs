@@ -1,13 +1,15 @@
-//! A refusal of this listener, in the form of the server's own.
+//! A refusal of this listener, in the form of the server's own: `NAMED_FORM.md`
+//! of `shamir-query-named`, section 14. It has the members `outcome` and
+//! `retryable` in the same sense, and `request_id` beside them.
 
 use std::borrow::Cow;
 
 use serde::Serialize;
-use shamir_query_named::{NamedError, NamedErrorKind};
+use serde_json::Value;
+use shamir_query_named::{NamedError, NamedErrorKind, Outcome};
 use shamir_query_types::wire::WireFaultCode;
 
 use super::super::identity::SessionRefusal;
-use super::Outcome;
 
 /// The longest refusal; every allowed reply limit has room for it.
 pub(in crate::engine::server::jack) const MAX_REFUSAL_BYTES: usize = 768;
@@ -39,7 +41,7 @@ struct Body<'a> {
     kind: &'static str,
     code: &'static str,
     message: &'a str,
-    outcome: Outcome,
+    outcome: &'static str,
     retryable: bool,
     request_id: u32,
     fault: Fault,
@@ -116,7 +118,7 @@ impl Refusal {
             kind: "error",
             code,
             message,
-            outcome: self.outcome,
+            outcome: self.outcome.as_str(),
             retryable: self.retryable,
             request_id,
             fault: Fault { code },
@@ -152,6 +154,16 @@ impl From<SessionRefusal> for Refusal {
             ),
         }
     }
+}
+
+/// The named refusal of a request the server never got. Its code alone may leave
+/// open whether something ran before it; here nothing did.
+pub(in crate::engine::server::jack) fn not_applied(named: Vec<u8>) -> Vec<u8> {
+    let Ok(mut reply) = serde_json::from_slice::<Value>(&named) else {
+        return named;
+    };
+    reply["outcome"] = Outcome::NotApplied.as_str().into();
+    serde_json::to_vec(&reply).unwrap_or(named)
 }
 
 fn clip(message: &str) -> &str {

@@ -97,6 +97,7 @@ async fn a_lost_step_of_a_transaction_rolls_it_back() {
     let (_, details) = lost_write(&direct);
     assert_eq!(details["operation"], "tx_execute");
     assert_eq!(details["ended"], "transaction");
+    assert_eq!(details["outcome"], "not_applied");
 
     let again = direct.ask(&insert_in(handle)).await;
     assert_eq!(again["code"], "tx_not_found", "{again}");
@@ -133,6 +134,7 @@ async fn a_lost_commit_is_told_in_the_audit_log() {
     let (_, details) = lost_write(&direct);
     assert_eq!(details["operation"], "tx_commit");
     assert_eq!(details.get("ended"), None, "{details}");
+    assert_eq!(details["outcome"], "applied");
     assert_eq!(users_in(&direct.server.shamir).await, 1);
     direct.server.stop().await;
 }
@@ -147,6 +149,7 @@ async fn a_lost_write_runs_to_its_end_and_is_told_in_the_audit_log() {
         ("jack", "V4([127, 0, 0])")
     );
     assert_eq!(details["operation"], "execute");
+    assert_eq!(details["outcome"], "applied");
     assert_eq!(users_in(&direct.server.shamir).await, 1);
 
     // A read changed nothing, so it is no audit record.
@@ -235,6 +238,8 @@ async fn a_commit_that_is_cut_leaves_nothing() {
     cut(&direct, commit(handle), reached).await;
     let (_, details) = lost_write(&direct);
     assert_eq!(details["operation"], "tx_commit");
+    // Nobody was told how it ended.
+    assert_eq!(details["outcome"], "unknown");
     assert_eq!(open_transactions(&direct), 0);
     assert_eq!(users_in(&direct.server.shamir).await, 0);
     // The key can go on at once.

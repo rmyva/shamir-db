@@ -2,9 +2,9 @@
 //! refusal of this listener in the same form. And what ends without a reply.
 
 mod held;
-mod outcome;
+mod page_id;
 mod refusal;
 
 pub(in crate::engine::server::jack) use held::{Held, HeldKind};
-pub(in crate::engine::server::jack) use outcome::{outcome_of_reply, Outcome};
-pub(in crate::engine::server::jack) use refusal::{Refusal, MAX_REFUSAL_BYTES};
+pub(in crate::engine::server::jack) use page_id::cursor_of_page;
+pub(in crate::engine::server::jack) use refusal::{not_applied, Refusal, MAX_REFUSAL_BYTES};

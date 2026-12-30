@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 use shamir_connect::common::crypto::Ed25519Keypair;
+use shamir_query_named::Outcome;
 use shamir_server_security::jack_key_id;
 use shamir_transport_jack::{
     JackAuthenticationRefusal, JackKeyStore as _, JackReceipt as _, JackServerEvent,
@@ -51,7 +52,7 @@ fn connections_and_requests_are_counted_by_what_became_of_them() {
         }
         let answered = |request_id| {
             let mut record = Box::new(RequestRecord::new(Arc::clone(&writer), request_id));
-            record.starts(None);
+            record.starts(None, Outcome::NotApplied);
             record.ended(RequestOutcome::Answered);
             record
         };
