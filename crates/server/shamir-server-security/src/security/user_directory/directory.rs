@@ -40,6 +40,8 @@ mod key_admin;
 
 // Commit of a changed account together with its key records.
 mod epoch_change;
+#[path = "directory/key_admin/jack/index.rs"]
+mod jack_key_index;
 
 // What a write means for the account's live sessions.
 mod session_fence;
@@ -93,6 +95,8 @@ pub struct FjallUserDirectory {
     auth_keys: Keyspace,
     /// Keyspace for key-administration audit records (`auth_key_audit_v1`).
     auth_audit: Keyspace,
+    /// Concurrent index of active, current-epoch Ed25519 keys.
+    jack_key_index: jack_key_index::ActiveJackKeyIndex,
     /// Monotonic audit sequence counter, warmed once at `open()` from the
     /// maximum sequence number durably stored in `auth_audit`.
     audit_seq: AtomicU64,
@@ -165,6 +169,7 @@ impl FjallUserDirectory {
             superuser_count: AtomicU64::new(superuser_count),
             auth_keys,
             auth_audit,
+            jack_key_index: Default::default(),
             audit_seq: AtomicU64::new(audit_seq),
             session_fence: ArcSwapOption::const_empty(),
             background_jobs: Arc::default(),

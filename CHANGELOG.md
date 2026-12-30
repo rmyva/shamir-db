@@ -216,6 +216,10 @@ What changed for those who built from source before is in
   now drains raw bytes without parsing frames; WebSocket transports keep the
   frame-based fallback (#2690).
 
+- Imported ACL entries must resolve to one exported database, repository, table or setting and match its owner and mode.
+- Logical import retry validation rejects extra index descriptors, validator/FK/transform bindings, schema state and durability changes.
+- Online backup self-verification compares the encoded manifest digest with the exact bytes verified.
+
 ### Breaking
 - The delayed-write repository wrappers `BoxRepoFactory::membuffer` and
   `BoxRepoFactory::cached` (and the matching `BoxRepo::MemBuffer` /

@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 use super::super::buffer_settings;
 use super::progress::{byte_counter, ByteCounter, CheckedIo};
 use super::projection::{
-    fields, record_value, rename_provenance, resource, text, Projection, LEFT_OUT, LEFT_OUT_JOURNAL,
+    fields, logical_table_refusal, record_value, rename_provenance,
+    repository_has_default_durability, resource, text, Projection, LEFT_OUT, LEFT_OUT_JOURNAL,
 };
 use super::sorting::{
     checkpoint, next_item, spawn_chunk_sorter, ChunkMerger, ChunkQueue, RECORDS_CHUNK_BYTES,
@@ -467,7 +468,7 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
                                 "logical-export supports only persisted Fjall repositories; in-memory/hybrid state is unsupported",
                             ));
                         }
-                        if !matches!(row.get("durability"), None | Some(QueryValue::Null)) {
+                        if !repository_has_default_durability(row.get("durability")) {
                             return Err(unsupported(
                                 "logical-export repository durability overrides are not representable in the initial projection",
                             ));
@@ -516,19 +517,8 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
                         // (the portable item names the table as it is now).
                         rename_provenance(&row)?;
                         let view = reader.table(repo, name)?;
-                        if view.regular_indexes().next().is_some()
-                            || view.unique_indexes().next().is_some()
-                            || !view.sorted_indexes().is_empty()
-                            || view.next_index2(0).await?.is_some()
-                        {
-                            return Err(unsupported(format!(
-                                "logical-export index descriptors are not implemented for '{repo}/{name}'"
-                            )));
-                        }
-                        if !view.bindings().is_empty() || !view.transforms().is_empty() {
-                            return Err(unsupported(format!(
-                                "logical-export validator/FK/transform bindings are not implemented for '{repo}/{name}'"
-                            )));
+                        if let Some(reason) = logical_table_refusal(&view).await? {
+                            return Err(unsupported(format!("{reason} for '{repo}/{name}'")));
                         }
                         let (buffer_ttl_ms, buffer_settings) =
                             buffer_settings::to_dump(view.buffer_config().await?.as_ref());

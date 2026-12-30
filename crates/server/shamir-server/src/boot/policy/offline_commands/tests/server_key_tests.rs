@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use crate::audit_appender::FjallAuditAppender;
 use crate::server::{Cli, Subcmd};
 use crate::server_key::{run, ReplaceKeyError, ReplaceServerKeyArgs, ReplaceServerKeyReport};
-use crate::server_meta::ServerMetaStore;
+use crate::server_meta::{validate_jack_answer_for_replace, ServerMetaStore};
 use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ struct Keys {
     server_secret: [u8; 32],
     lockout_secret: [u8; 32],
     ticket: ([u8; 32], Option<[u8; 32]>),
+    jack: Option<[u8; 32]>,
     audit: [u8; 32],
 }
 
@@ -30,15 +31,22 @@ fn meta(temp: &TempDir) -> ServerMetaStore {
 fn keys(temp: &TempDir) -> Keys {
     let store = meta(temp);
     let identity = store.identity_state().expect("identity");
+    let public = identity.current_pub();
+    let has_jack = store.has_jack_answer_seed().expect("answer presence");
+    let jack = has_jack.then(|| {
+        let keypair = store.jack_answer_key().expect("answer key");
+        keypair.public_bytes()
+    });
     let secrets = store.server_secrets().expect("secrets");
     Keys {
-        public: identity.current_pub(),
+        public,
         previous: identity.previous_pub(),
         overlap_until: identity.rotation_until_ns(),
         version: identity.current_version(),
         server_secret: secrets.server_secret,
         lockout_secret: secrets.lockout_secret,
         ticket: store.ticket_keys().expect("ticket"),
+        jack,
         audit: store.audit_chain_key().expect("audit key"),
     }
 }
@@ -47,6 +55,7 @@ fn keys(temp: &TempDir) -> Keys {
 fn data_dir() -> TempDir {
     let temp = TempDir::new().expect("tempdir");
     let store = meta(&temp);
+    let _answer = store.jack_answer_key().expect("answer key");
     store
         .store_identity_after_rotate([2; 32], [1; 32], u64::MAX, 1)
         .expect("rotate identity");
@@ -87,6 +96,7 @@ fn the_new_key_stands_alone_and_the_copied_secrets_are_gone() {
     assert_eq!(after.audit, before.audit);
     assert_eq!(report.previous_pin, sha256(&before.public));
     assert_eq!(report.pin, sha256(&after.public));
+    assert_eq!(report.jack_public_key, after.jack);
     assert_eq!(report.key_version, after.version);
     assert_eq!(report.unrecorded, None);
 
@@ -167,6 +177,67 @@ fn a_directory_without_metadata_is_refused_and_stays_without() {
 }
 
 #[test]
+fn replacement_keeps_an_absent_answer_seed_absent() {
+    let temp = TempDir::new().expect("tempdir");
+    let _store = meta(&temp);
+    drop(_store);
+    let report = replace(&temp, true).expect("replace");
+    assert_eq!(report.jack_public_key, None);
+    let reopened = meta(&temp);
+    assert!(!reopened
+        .has_jack_answer_seed()
+        .expect("answer remains absent"));
+}
+
+#[test]
+fn replacement_rotates_existing_answer_key_and_reports_its_public_key() {
+    let temp = data_dir();
+    let before = keys(&temp).jack.expect("answer created");
+    let report = replace(&temp, true).expect("replace");
+    let after = keys(&temp).jack.expect("answer remains present");
+    assert_ne!(before, after);
+    assert_eq!(report.jack_public_key, Some(after));
+    assert!(report.to_string().contains(&hex::encode(after)));
+    assert!(report
+        .to_string()
+        .contains(&shamir_server_security::jack_key_id(&after)));
+}
+
+#[test]
+fn replacement_refuses_malformed_answer_row_without_key_changes() {
+    let temp = data_dir();
+    let before = keys(&temp);
+    let store = meta(&temp);
+    let malformed_answer = b"hostile malformed answer row";
+    store.set_raw_row_for_test("jack_answer_v1", malformed_answer);
+    assert!(validate_jack_answer_for_replace(&store).is_err());
+    drop(store);
+    let refused = replace(&temp, true);
+    assert!(matches!(refused, Err(ReplaceKeyError::Meta(_))));
+    let after = meta(&temp);
+    let identity = after.identity_state().expect("identity remains readable");
+    let secrets = after.server_secrets().expect("secrets remain readable");
+    assert_eq!(identity.current_pub(), before.public);
+    assert_eq!(identity.previous_pub(), before.previous);
+    assert_eq!(identity.rotation_until_ns(), before.overlap_until);
+    assert_eq!(identity.current_version(), before.version);
+    assert_eq!(secrets.server_secret, before.server_secret);
+    assert_eq!(secrets.lockout_secret, before.lockout_secret);
+    assert_eq!(
+        after.ticket_keys().expect("ticket remains readable"),
+        before.ticket
+    );
+    assert_eq!(
+        after.audit_chain_key().expect("audit key remains readable"),
+        before.audit
+    );
+    assert_eq!(
+        after.blob_for_test("jack_answer_v1").as_deref(),
+        Some(malformed_answer.as_slice())
+    );
+}
+
+#[test]
 fn a_damaged_identity_row_is_refused_and_nothing_else_changes() {
     let temp = data_dir();
     let store = meta(&temp);
@@ -183,6 +254,19 @@ fn a_damaged_identity_row_is_refused_and_nothing_else_changes() {
         secrets
     );
     assert!(store.identity_state().is_err());
+}
+
+#[test]
+fn the_command_line_names_jack_public_key() {
+    let cli = Cli::try_parse_from([
+        "shamir-server",
+        "--config",
+        "server.ktav",
+        "jack-public-key",
+    ])
+    .expect("parse");
+
+    assert!(matches!(cli.command, Some(Subcmd::JackPublicKey)));
 }
 
 #[test]

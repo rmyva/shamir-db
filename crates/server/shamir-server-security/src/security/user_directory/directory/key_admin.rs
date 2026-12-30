@@ -107,6 +107,7 @@ impl FjallUserDirectory {
         self.validate_label(label)?;
         let fingerprint = auth_key_fingerprint(algorithm, public_key)?;
 
+        let _index_refresh;
         let _guard = self.write_lock.lock();
         let (user_id, user) = self.load_user_for_auth_key_op(username)?;
         if expected_epoch.is_some_and(|epoch| epoch != user.credential_epoch) {
@@ -165,6 +166,7 @@ impl FjallUserDirectory {
         let mut batch = self.db.batch();
         batch.insert(&self.auth_keys, key.as_slice(), value.as_slice());
         self.stage_audit(&mut batch, &audit)?;
+        _index_refresh = self.index_refresh_notice(user_id);
         self.commit_batch(batch)?;
         Ok(AuthKeyEnrollmentOutcome {
             key: record,

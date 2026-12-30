@@ -14,6 +14,7 @@ use tempfile::TempDir;
 
 use crate::sync::durability::backup::online::copy_engine::test_seams;
 use crate::sync::durability::backup::online::progress::{BackupStage, CancelFlag};
+use crate::sync::durability::backup::online::protocol::{OnlineBackupError, OnlineBackupFailure};
 use crate::sync::durability::backup::snapshot_lease;
 use crate::sync::durability::backup::verify_manifest;
 
@@ -78,6 +79,91 @@ fn writer_run_completes_while_exclusive_delete_lease_is_held() {
             .expect("snapshot must verify once the delete lease is released");
         worker.join().expect("writer worker must not panic");
     });
+}
+
+#[test]
+fn writer_verification_rejects_manifest_replaced_after_publication() {
+    let source = TempDir::new().expect("source temp dir");
+    let to = TempDir::new().expect("destination temp dir");
+    let (source, to) = (source.path(), to.path());
+    TestPort::source_with_data(source);
+    let port = TestPort::single_repo(source);
+    let cancel = CancelFlag::default();
+    let _replace = test_seams::set_before_writer_verify(Box::new(|snapshot| {
+        let manifest = snapshot.join("manifest.json");
+        let mut bytes = std::fs::read(&manifest).expect("read published manifest");
+        // Valid JSON with identical semantics; only the encoded digest differs.
+        bytes.push(b' ');
+        std::fs::write(manifest, bytes).expect("replace published manifest");
+    }));
+
+    let error = run(&port, source, to, &cancel).expect_err("replacement must fail verification");
+    assert!(
+        matches!(
+            &error,
+            OnlineBackupError::Failed {
+                stage: BackupStage::Verifying,
+                source: OnlineBackupFailure::Verify(message),
+                ..
+            } if message == "manifest.json changed during self-verification"
+        ),
+        "unexpected failure: {error:?}"
+    );
+}
+
+#[test]
+fn writer_verification_preserves_manifest_read_diagnostic() {
+    let source = TempDir::new().expect("source temp dir");
+    let to = TempDir::new().expect("destination temp dir");
+    let (source, to) = (source.path(), to.path());
+    TestPort::source_with_data(source);
+    let port = TestPort::single_repo(source);
+    let cancel = CancelFlag::default();
+    let _remove = test_seams::set_before_writer_verify(Box::new(|snapshot| {
+        std::fs::remove_file(snapshot.join("manifest.json")).expect("remove manifest");
+    }));
+
+    let error = run(&port, source, to, &cancel).expect_err("missing manifest must fail");
+    assert!(
+        matches!(
+            &error,
+            OnlineBackupError::Failed {
+                stage: BackupStage::Verifying,
+                source: OnlineBackupFailure::Io(io),
+                ..
+            } if io.kind() == std::io::ErrorKind::NotFound
+        ),
+        "read failure must remain distinct from verifier failure: {error:?}"
+    );
+    assert_eq!(error.stage_and_reason(), "verifying: io-not-found");
+}
+
+#[test]
+fn writer_verification_preserves_manifest_decode_diagnostic() {
+    let source = TempDir::new().expect("source temp dir");
+    let to = TempDir::new().expect("destination temp dir");
+    let (source, to) = (source.path(), to.path());
+    TestPort::source_with_data(source);
+    let port = TestPort::single_repo(source);
+    let cancel = CancelFlag::default();
+    let _corrupt = test_seams::set_before_writer_verify(Box::new(|snapshot| {
+        std::fs::write(snapshot.join("manifest.json"), b"not json")
+            .expect("corrupt published manifest");
+    }));
+
+    let error = run(&port, source, to, &cancel).expect_err("invalid manifest must fail");
+    assert!(
+        matches!(
+            &error,
+            OnlineBackupError::Failed {
+                stage: BackupStage::Verifying,
+                source: OnlineBackupFailure::Manifest(_),
+                ..
+            }
+        ),
+        "decode failure must remain distinct from verifier failure: {error:?}"
+    );
+    assert_eq!(error.stage_and_reason(), "verifying: manifest-failed");
 }
 
 /// Step-F self-verification must NOT pre-hash the manifest entries
