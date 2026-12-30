@@ -46,7 +46,7 @@ const filters: readonly NamedCase[] = [
   where('between', ['Filter:between'], () => filter.between('age', 18, 65)),
   where('fts', ['Filter:fts'], () => filter.fts('body', 'red fox', 'or')),
   // The lowering has `limit`, the public type does not.
-  where('fts with a limit', ['Filter:fts'], () => ({ ...filter.fts('body', 'red fox'), limit: 5 }) as Filter),
+  where('fts with a limit', ['Filter:fts'], () => ({ ...filter.fts('body', 'red fox'), limit: 5 }) as unknown as Filter),
   where('vector_similarity', ['Filter:vector_similarity'], () =>
     filter.vectorSimilarity('embedding', [0.1, 1, -2.5], 5, { efSearch: 64, oversample: 2 })),
   where('computed', ['Filter:computed'], () => filter.computed('mod', 'age', 'eq', 1, [2])),
@@ -149,7 +149,7 @@ const selections: readonly NamedCase[] = [
   columns('an aggregate of the row', ['SelectItem:aggregate', 'AggregateField:All'], () => [select.count()]),
   // The dictionary and the lowering have `input`, the builder does not.
   columns('an aggregate of a value', ['SelectItem:aggregate', 'FilterValue:Expr'], () => [
-    { ...select.aggregate('max', null), input: filter.expr('add', [filter.ref('age'), 1]) } as SelectItem,
+    { ...select.aggregate('max', null), input: filter.expr('add', [filter.ref('age'), 1]) } as unknown as SelectItem,
   ]),
   columns('aggregate_fn', ['SelectItem:aggregate_fn'], () => [select.aggregateFn('percentile', 'age', { args: [0.9] })]),
   columns('function', ['SelectItem:function'], () => [
