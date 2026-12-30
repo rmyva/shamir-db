@@ -254,7 +254,7 @@ pub(crate) struct AuditProjection {
 
 /// Decode the appender's fixed line format without exposing chain digests.
 pub(crate) fn parse_audit_projection(line: &str) -> Result<AuditProjection, AppenderError> {
-    let entry = line_to_entry(line.trim_end_matches('\r'))?;
+    let entry = line_to_entry(line.strip_suffix('\r').unwrap_or(line))?;
     Ok(AuditProjection {
         seq: entry.seq,
         ts_ns: entry.ts_ns,
@@ -513,17 +513,6 @@ const SEQ_PROBE_BYTES: usize = 21;
 /// byte of the file exactly once.
 fn probe_first_seq(path: &Path) -> Result<u64, AuditRecoveryError> {
     let mut file = open_archive(path, false).map_err(|source| io_at(path, source))?;
-    match probe_archive_handle(&mut file, path)? {
-        Some(seq) => Ok(seq),
-        None => first_record_seq(path),
-    }
-}
-
-/// Probe an already-open no-follow handle without reopening by name.
-pub(crate) fn probe_archive_handle(
-    file: &mut File,
-    path: &Path,
-) -> Result<Option<u64>, AuditRecoveryError> {
     // Fixed fast path: one bounded window read straight off the file (no
     // buffered reader, no hidden read-ahead, no allocation). A short read
     // is EOF: a field with no tab before it cannot classify.
@@ -544,7 +533,7 @@ pub(crate) fn probe_archive_handle(
         .position(|&byte| byte == b'\t')
         .and_then(|tab| parse_first_seq(&window[..tab]))
     {
-        return Ok(Some(first_seq));
+        return Ok(first_seq);
     }
     // Buffered legacy continuation ONLY for a full window with no tab, no
     // LF, and a prefix-shaped decimal field (optional leading `+`, then
@@ -558,15 +547,15 @@ pub(crate) fn probe_archive_handle(
         // both parts, so parsing `rest` alone would misorder (or wrongly
         // fall back when the tab lands in the first continuation byte).
         let mut field = window.to_vec();
-        (&mut BufReader::new(file))
+        (&mut BufReader::new(&mut file))
             .take((MAX_RECORD_BYTES + 1 - len) as u64)
             .read_until(b'\t', &mut field)
             .map_err(|source| io_at(path, source))?;
         if let Some(first_seq) = field.strip_suffix(b"\t").and_then(parse_first_seq) {
-            return Ok(Some(first_seq));
+            return Ok(first_seq);
         }
     }
-    Ok(None)
+    first_record_seq(path)
 }
 
 /// Parse a first sequence field (the bytes before the tab) exactly like

@@ -40,7 +40,8 @@ mod rotation;
 mod shutdown;
 
 use format::entry_to_line;
-pub(crate) use recovery::{archive_name, parse_audit_projection, probe_archive_handle};
+pub(crate) use recovery::{archive_name, parse_audit_projection};
+pub(crate) use rotation::chain_order;
 use rotation::RotationState;
 pub use shutdown::{AuditFinalFlush, AuditShutdownOutcome, FlusherJoinFailure};
 
@@ -273,7 +274,7 @@ pub struct FjallAuditAppender {
     /// Internal rotation state; carries the policy and the precomputed
     /// legacy archive suffix order the retention sweep emits before
     /// suffix-ordered post-boot archives.
-    rotation: Option<RotationState>,
+    rotation: RotationState,
     #[cfg(test)]
     after_extract_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -366,7 +367,7 @@ impl FjallAuditAppender {
         log_path: PathBuf,
         log_file: File,
         (checkpoint_db, checkpoint_ks): (Arc<Database>, Keyspace),
-        rotation: Option<RotationState>,
+        rotation: RotationState,
         latest_fsynced: Option<Position>,
     ) -> Self {
         Self {
@@ -445,7 +446,7 @@ impl FjallAuditAppender {
         log_file: File,
         (checkpoint_db, checkpoint_ks): (Arc<Database>, Keyspace),
         flush_every: Duration,
-        rotation: Option<RotationState>,
+        rotation: RotationState,
         latest_fsynced: Option<Position>,
         meta_hook: Option<ServerMetaHook>,
     ) -> Arc<Self> {
@@ -600,18 +601,14 @@ impl FjallAuditAppender {
             recovered.log_file,
             recovered.checkpoint,
             flush_every,
-            max_size_bytes.map(|max_size_bytes| RotationState {
-                policy: RotationPolicy {
+            RotationState {
+                policy: max_size_bytes.map(|max_size_bytes| RotationPolicy {
                     max_size_bytes,
                     current_size: std::sync::atomic::AtomicU64::new(recovered.initial_size),
                     retention_days,
-                },
-                // Recovered order truncated to `None` when retention is
-                // disabled.
-                legacy_archive_order: (retention_days != 0)
-                    .then_some(recovered.legacy_archive_order)
-                    .flatten(),
-            }),
+                }),
+                legacy_archive_order: recovered.legacy_archive_order,
+            },
             Some(position),
             meta_hook,
         );
@@ -662,7 +659,10 @@ impl FjallAuditAppender {
             recovered.log_path,
             recovered.log_file,
             recovered.checkpoint,
-            None,
+            RotationState {
+                policy: None,
+                legacy_archive_order: recovered.legacy_archive_order,
+            },
             Some(position),
         ));
         Ok((appender, position))
@@ -774,16 +774,15 @@ impl FjallAuditAppender {
                 })?;
                 *self.latest_fsynced.lock() = Some((next_seq, last.hmac));
             }
-            if let Some(rot) = &self.rotation {
-                let new_size = rot
-                    .policy
+            if let Some(policy) = &self.rotation.policy {
+                let new_size = policy
                     .current_size
                     .fetch_add(bytes_written, std::sync::atomic::Ordering::Relaxed)
                     + bytes_written;
-                if new_size >= rot.policy.max_size_bytes {
+                if new_size >= policy.max_size_bytes {
                     // A rotation failure at or after the rename leaves an
                     // unanchored rotated file behind — latch fail-closed.
-                    rotation::rotate_locked(self, &mut f, rot.legacy_archive_order.as_deref())?;
+                    rotation::rotate_locked(self, &mut f)?;
                 }
             }
             Ok::<(), AppenderError>(())
@@ -810,17 +809,16 @@ impl FjallAuditAppender {
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, AUDIT_SEQ_EXHAUSTED))?;
         *self.latest_fsynced.lock() = Some((next_seq, entry.hmac));
-        if let Some(rot) = &self.rotation {
-            let new_size = rot
-                .policy
+        if let Some(policy) = &self.rotation.policy {
+            let new_size = policy
                 .current_size
                 .fetch_add(bytes_written, std::sync::atomic::Ordering::Relaxed)
                 + bytes_written;
-            if new_size >= rot.policy.max_size_bytes {
+            if new_size >= policy.max_size_bytes {
                 // A rotation failure at or after the rename leaves an
                 // unanchored rotated file behind; the error returned here
                 // reaches `append_entry`, which latches it fail-closed.
-                rotation::rotate_locked(self, &mut f, rot.legacy_archive_order.as_deref())?;
+                rotation::rotate_locked(self, &mut f)?;
             }
         }
         Ok(())

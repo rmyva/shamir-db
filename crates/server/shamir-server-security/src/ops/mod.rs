@@ -4,10 +4,9 @@ mod audit_reader;
 mod file_reader;
 mod log_ring;
 mod metrics;
+mod regular_file;
 
-pub use audit_reader::{
-    AuditContinuation, AuditFilter, AuditPage, AuditReader, AuditRecord, FileStamp,
-};
+pub use audit_reader::{AuditContinuation, AuditFilter, AuditPage, AuditReader, AuditRecord};
 pub use file_reader::{FileChange, FileContinuation, FileLogPage, FileLogRecord, LogFileReader};
 pub use log_ring::{
     global_log_ring, LogFilter, LogLevel, LogRecord, LogRing, LogRingLayer, LogRingPage,

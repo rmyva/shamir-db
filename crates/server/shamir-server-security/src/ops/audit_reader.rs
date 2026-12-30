@@ -1,64 +1,76 @@
-//! Bounded reverse reader for the durable audit appender's line format.
+//! Bounded reverse reader for the durable audit appender's line format. It
+//! never locks, blocks or changes the appender.
+use super::regular_file::{entry_id, open_regular, FileId};
 use crate::security::observability::logging::audit_appender::{
-    archive_name, parse_audit_projection, probe_archive_handle,
+    archive_name, chain_order, parse_audit_projection, FjallAuditAppender,
 };
-use std::fs::{self, File, OpenOptions};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ACTIVE_NAME: &str = "audit.log";
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_PAGE_RECORDS: usize = 4096;
 
-/// Snapshot metadata only. No path, raw lines, or authentication columns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where the next page goes on: plain numbers, no name, path or content. The
+/// default value is the newest end of the history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AuditContinuation {
-    pub files: Vec<FileStamp>,
-    pub file_index: usize,
+    /// Number in the name of the archive to read; `None` is the active file.
+    pub archive: Option<u64>,
+    /// Identity of that file, once a page has opened it.
+    pub file_id: Option<[u64; 2]>,
     /// Exclusive end of the next backwards window.
     pub offset: u64,
     /// End of an already reported oversized row while seeking its start.
     pub discard_end: u64,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileStamp {
-    pub name: String,
-    pub length: u64,
-    pub identity: Option<[u64; 2]>,
+    /// Newest archive when the active file was opened. A rotation during the
+    /// walk only adds newer ones, which do not belong to it.
+    pub newest_archive: Option<u64>,
 }
 
 impl AuditContinuation {
-    pub fn is_done(&self) -> bool {
-        self.file_index == self.files.len()
+    fn at_archive(number: u64) -> Self {
+        Self {
+            archive: Some(number),
+            ..Self::default()
+        }
     }
-    fn advance(&mut self) {
-        self.file_index += 1;
-        self.offset = self.files.get(self.file_index).map_or(0, |f| f.length);
-        self.discard_end = 0;
+
+    fn file_name(&self) -> String {
+        self.archive.map_or_else(
+            || ACTIVE_NAME.to_owned(),
+            |number| format!("{ACTIVE_NAME}.{number:020}"),
+        )
     }
-    fn validate(&self, current: &[FileStamp]) -> io::Result<()> {
-        let matches =
-            self.files.len() == current.len()
-                && self.files.iter().zip(current).all(|(a, b)| {
-                    a.name == b.name && a.identity == b.identity && a.length <= b.length
-                });
-        let valid = match self.files.get(self.file_index) {
-            Some(f) => {
-                self.offset <= f.length
-                    && (self.discard_end == 0
-                        || (self.offset > 0
-                            && self.offset < self.discard_end
-                            && self.discard_end <= f.length))
+
+    /// The parts come back from a client: refuse what no page has written.
+    fn check(&self) -> io::Result<()> {
+        let unopened = self.file_id.is_none() && (self.offset != 0 || self.discard_end != 0);
+        let discard =
+            self.discard_end != 0 && (self.offset == 0 || self.offset >= self.discard_end);
+        if unopened || discard {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    /// Starts at the end of a file that is opened for the first time; a later
+    /// page must find the same file, at least as long as it was.
+    fn bind(&mut self, id: FileId, length: u64) -> io::Result<()> {
+        match self.file_id {
+            None => {
+                self.file_id = Some(id);
+                self.offset = length;
             }
-            None => self.is_done() && self.offset == 0 && self.discard_end == 0,
-        };
-        if !matches || !valid {
-            return Err(invalid_data("audit continuation is stale or foreign"));
+            Some(known) => {
+                if known != id || self.offset.max(self.discard_end) > length {
+                    return Err(stale());
+                }
+            }
         }
         Ok(())
     }
@@ -94,45 +106,93 @@ impl AuditFilter {
             && self.result.as_ref().is_none_or(|v| r.result == *v)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+
+/// What one call may read and return.
+struct PageLimits<'a> {
+    filter: &'a AuditFilter,
+    bytes: usize,
+    records: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditPage {
+    /// Newest first.
     pub records: Vec<AuditRecord>,
-    pub continuation: AuditContinuation,
+    /// `None` once the whole history has been read.
+    pub continuation: Option<AuditContinuation>,
     pub bytes_read: usize,
     pub too_long_lines: u64,
     pub damaged_lines: u64,
+    /// Files that hold the lines counted above.
     pub damaged_files: Vec<String>,
+    /// Files that could not be opened or read; the walk went on without them.
+    pub unreadable_files: Vec<String>,
 }
 
 impl AuditPage {
+    fn is_full(&self, limits: &PageLimits<'_>) -> bool {
+        self.records.len() >= limits.records || self.bytes_read >= limits.bytes
+    }
+
     fn name_damage(&mut self, name: &str) {
         if self.damaged_files.last().is_none_or(|last| last != name) {
             self.damaged_files.push(name.to_owned());
         }
     }
 
+    /// Reads one window backwards from the cursor and takes its rows. The
+    /// window holds the rest of the file or the rest of the budget, so an
+    /// offset above zero afterwards means that this page is full.
+    fn read_file(
+        &mut self,
+        file: &mut File,
+        cursor: &mut AuditContinuation,
+        limits: &PageLimits<'_>,
+    ) -> io::Result<()> {
+        let end = cursor.offset;
+        if end == 0 {
+            return Ok(());
+        }
+        let extend = self.bytes_read == 0 && cursor.discard_end == 0;
+        let window = end.min((limits.bytes - self.bytes_read) as u64) as usize;
+        let mut bytes = vec![0; window];
+        read_at(file, end - window as u64, &mut bytes, &mut self.bytes_read)?;
+        // Look one byte farther for an exact fit, then double. Do not read
+        // the suffix again or extend a later partial row on this page.
+        while extend
+            && (bytes.len() as u64) < end
+            && bytes.len() <= MAX_LINE_BYTES
+            && !bytes.strip_suffix(b"\n").unwrap_or(&bytes).contains(&b'\n')
+        {
+            let old = bytes.len();
+            let target = if old == window { old + 1 } else { old * 2 };
+            let size = end.min(target.min(MAX_LINE_BYTES + 1) as u64) as usize;
+            let extra = size - old;
+            bytes.resize(size, 0);
+            bytes.copy_within(..old, extra);
+            let left = &mut bytes[..extra];
+            read_at(file, end - size as u64, left, &mut self.bytes_read)?;
+        }
+        self.consume(&bytes, cursor, limits);
+        Ok(())
+    }
+
     // A row is complete only at BOF or after a visible LF. Leave a partial
     // left edge for the next full window unless even a fresh page cannot fit it.
-    fn consume(
-        &mut self,
-        bytes: &[u8],
-        name: &str,
-        filter: &AuditFilter,
-        budget: usize,
-        limit: usize,
-    ) {
-        let start = self.continuation.offset - bytes.len() as u64;
+    fn consume(&mut self, bytes: &[u8], cursor: &mut AuditContinuation, limits: &PageLimits<'_>) {
+        let name = cursor.file_name();
+        let start = cursor.offset - bytes.len() as u64;
         let mut end = bytes.len();
-        if self.continuation.discard_end != 0 {
+        if cursor.discard_end != 0 {
             let Some(i) = bytes.iter().rposition(|b| *b == b'\n') else {
-                self.continuation.offset = start;
+                cursor.offset = start;
                 return;
             };
             end = i + 1;
-            self.continuation.offset = start + end as u64;
-            self.continuation.discard_end = 0;
+            cursor.offset = start + end as u64;
+            cursor.discard_end = 0;
         }
-        while end > 0 && bytes.len() - end < budget && self.records.len() < limit {
+        while end > 0 && bytes.len() - end < limits.bytes && self.records.len() < limits.records {
             let before = if bytes[end - 1] == b'\n' {
                 end - 1
             } else {
@@ -145,45 +205,67 @@ impl AuditPage {
             if left == 0 && start > 0 {
                 if end > MAX_LINE_BYTES {
                     self.too_long_lines += 1;
-                    self.name_damage(name);
-                    self.continuation.discard_end = self.continuation.offset;
-                    self.continuation.offset = start;
+                    self.name_damage(&name);
+                    cursor.discard_end = cursor.offset;
+                    cursor.offset = start;
                 }
                 break;
             }
             if end - left > MAX_LINE_BYTES {
                 self.too_long_lines += 1;
-                self.name_damage(name);
+                self.name_damage(&name);
             } else {
                 match parse_record(&bytes[left..end]) {
-                    Some(record) if filter.matches(&record) => self.records.push(record),
+                    Some(record) if limits.filter.matches(&record) => self.records.push(record),
                     Some(_) => {}
                     None => {
                         self.damaged_lines += 1;
-                        self.name_damage(name);
+                        self.name_damage(&name);
                     }
                 }
             }
             end = left;
-            self.continuation.offset = start + end as u64;
+            cursor.offset = start + end as u64;
         }
     }
 }
 
+/// An open file with its identity and its length at that moment.
+type Opened = (File, FileId, u64);
+/// Paths of the archives by the number in their name.
+type Archives = BTreeMap<u64, PathBuf>;
+/// Archives before a file in the chain, oldest first.
+type Older = Vec<(u64, PathBuf)>;
+
 pub struct AuditReader {
-    directory: PathBuf,
+    active: PathBuf,
+    /// See [`chain_order`]; `None` when the names increase along the chain.
+    legacy_order: Option<Vec<u64>>,
 }
 impl AuditReader {
-    pub fn open(directory: impl AsRef<Path>) -> io::Result<Self> {
-        let directory = directory.as_ref();
-        check_directory(directory)?;
-        Ok(Self {
-            directory: directory.to_owned(),
-        })
+    /// Reader of the history that `appender` writes. The appender has verified
+    /// the chain order of its archives at boot, so none is opened to find it;
+    /// an appender opened without recovery has the order of the names.
+    pub fn new(appender: &FjallAuditAppender) -> Self {
+        let (active, legacy_order) = appender.history();
+        Self {
+            active: active.to_owned(),
+            legacy_order: legacy_order.map(<[u64]>::to_vec),
+        }
     }
-    /// Only the first row may extend the window, up to one MiB plus a
-    /// delimiter. `bytes_read` includes the extension. Archive ordering
-    /// uses the appender's separate bounded sequence probe during discovery.
+
+    /// One page of the history, newest first; `None` starts at its end.
+    ///
+    /// Reads at most `byte_budget` bytes (capped at one MiB), with one
+    /// exception: a page always gets on, so the window of its FIRST row grows
+    /// until the row fits, up to one MiB plus a delimiter. `bytes_read` counts
+    /// all of it. Finding the files and their order reads no content. A zero
+    /// budget or limit opens nothing.
+    ///
+    /// A file that cannot be opened or read is named in the page and skipped,
+    /// also between two pages. A continuation is refused as stale only when
+    /// its file opens and is another or a shorter one, or when no page can
+    /// have written it.
     pub fn read_page(
         &self,
         continuation: Option<AuditContinuation>,
@@ -191,181 +273,147 @@ impl AuditReader {
         byte_budget: usize,
         limit: usize,
     ) -> io::Result<AuditPage> {
-        let current = discover_files(&self.directory)?;
-        let cursor = if let Some(cursor) = continuation {
-            cursor.validate(&current)?;
-            cursor
-        } else {
-            AuditContinuation {
-                offset: current.first().map_or(0, |f| f.length),
-                files: current.clone(),
-                file_index: 0,
-                discard_end: 0,
-            }
+        let mut cursor = continuation.unwrap_or_default();
+        cursor.check()?;
+        let limits = PageLimits {
+            filter,
+            bytes: byte_budget.min(MAX_PAGE_BYTES),
+            records: limit.min(MAX_PAGE_RECORDS),
         };
-        let mut page = AuditPage {
-            records: Vec::new(),
-            continuation: cursor,
-            bytes_read: 0,
-            too_long_lines: 0,
-            damaged_lines: 0,
-            damaged_files: Vec::new(),
-        };
-        let budget = byte_budget.min(MAX_PAGE_BYTES);
-        let limit = limit.min(MAX_PAGE_RECORDS);
-        let mut bytes = Vec::new();
-        while page.records.len() < limit && page.bytes_read < budget && !page.continuation.is_done()
-        {
-            let index = page.continuation.file_index;
-            // Paths always originate in this scan, never in caller-controlled state.
-            let stamp = &current[index];
-            let end = page.continuation.offset;
-            if stamp.identity.is_none() {
-                page.damaged_files.push(stamp.name.clone());
-                page.continuation.advance();
-                continue;
-            }
-            if end == 0 {
-                page.continuation.advance();
-                continue;
-            }
-            let count = end.min((budget - page.bytes_read) as u64) as usize;
-            bytes.resize(count, 0);
-            let extend = page.bytes_read == 0 && page.continuation.discard_end == 0;
-            if read_window(
-                &self.directory.join(&stamp.name),
-                stamp,
-                end,
-                extend,
-                &mut bytes,
-                &mut page.bytes_read,
-            )
-            .is_err()
-            {
-                page.damaged_files.push(stamp.name.clone());
-                page.continuation.advance();
-                continue;
-            }
-            page.consume(&bytes, &stamp.name, filter, budget, limit);
-            if page.continuation.offset == 0 {
-                page.continuation.advance();
-            }
+        let mut page = AuditPage::default();
+        if page.is_full(&limits) {
+            page.continuation = Some(cursor);
+            return Ok(page);
         }
-        page.damaged_files.sort_unstable();
-        page.damaged_files.dedup();
-        Ok(page)
+        let (mut opened, mut older) = self.files_of(&mut cursor)?;
+        loop {
+            let read = match opened {
+                Ok((mut file, id, length)) => {
+                    cursor.bind(id, length)?;
+                    page.read_file(&mut file, &mut cursor, &limits)
+                }
+                Err(error) => Err(error),
+            };
+            if read.is_err() {
+                page.unreadable_files.push(cursor.file_name());
+            } else if cursor.offset > 0 {
+                page.continuation = Some(cursor);
+                return Ok(page);
+            }
+            let Some((number, path)) = older.pop() else {
+                return Ok(page);
+            };
+            cursor = AuditContinuation::at_archive(number);
+            if page.is_full(&limits) {
+                page.continuation = Some(cursor);
+                return Ok(page);
+            }
+            opened = open_file(&path);
+        }
     }
+
     pub async fn read_page_blocking(
-        self: &std::sync::Arc<Self>,
+        self: &Arc<Self>,
         continuation: Option<AuditContinuation>,
         filter: AuditFilter,
         byte_budget: usize,
         limit: usize,
     ) -> io::Result<AuditPage> {
-        let reader = std::sync::Arc::clone(self);
+        let reader = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             reader.read_page(continuation, &filter, byte_budget, limit)
         })
         .await
         .map_err(io::Error::other)?
     }
+
+    /// The file of the cursor, opened, and the archives before it. Every path
+    /// comes from this listing.
+    fn files_of(&self, cursor: &mut AuditContinuation) -> io::Result<(io::Result<Opened>, Older)> {
+        let Some(current) = cursor.archive else {
+            let (active, archives) = self.open_active()?;
+            if cursor.file_id.is_none() {
+                cursor.newest_archive = archives.keys().next_back().copied();
+            }
+            let newest = cursor.newest_archive;
+            let of_walk = archives
+                .into_iter()
+                .filter(|(number, _)| Some(*number) <= newest);
+            return Ok((active, self.in_order(of_walk)));
+        };
+        let mut archives = self.archives()?;
+        let opened = match archives.get(&current) {
+            Some(path) => open_file(path),
+            None => Err(io::ErrorKind::NotFound.into()),
+        };
+        // Pruned since the last page: its place in the order is still known.
+        archives.entry(current).or_default();
+        let mut older = self.in_order(archives);
+        let place = older.iter().position(|(number, _)| *number == current);
+        older.truncate(place.unwrap_or(0));
+        Ok((opened, older))
+    }
+
+    fn in_order(&self, archives: impl IntoIterator<Item = (u64, PathBuf)>) -> Older {
+        let numbered = archives
+            .into_iter()
+            .map(|(number, path)| (number, (number, path)))
+            .collect();
+        chain_order(numbered, self.legacy_order.as_deref())
+    }
+
+    /// The active file, and the archives of a moment at which it was active: a
+    /// rotation between the two would show one file twice or not at all.
+    fn open_active(&self) -> io::Result<(io::Result<Opened>, Archives)> {
+        let mut tries = 3;
+        loop {
+            tries -= 1;
+            let active = open_file(&self.active);
+            let archives = self.archives()?;
+            let settled = match &active {
+                Ok((_, id, _)) => entry_id(&self.active).is_ok_and(|now| now == *id),
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            };
+            if settled || tries == 0 {
+                return Ok((active, archives));
+            }
+        }
+    }
+
+    fn archives(&self) -> io::Result<Archives> {
+        let directory = self.active.parent().unwrap_or(Path::new("."));
+        let mut archives = Archives::new();
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            // A number out of range is no part of a chain: recovery refuses it.
+            if let Ok(Some(number)) = archive_name(&path) {
+                archives.insert(number, path);
+            }
+        }
+        Ok(archives)
+    }
 }
 
-fn read_window(
-    path: &Path,
-    stamp: &FileStamp,
-    end: u64,
-    extend: bool,
-    bytes: &mut Vec<u8>,
-    total: &mut usize,
-) -> io::Result<()> {
-    let (mut file, id, len) = open_regular(path)?;
-    if Some(id) != stamp.identity || len < stamp.length {
-        return Err(invalid_data("audit file changed"));
-    }
-    let initial = bytes.len();
-    read_at(&mut file, end - initial as u64, bytes, total)?;
-    // Look one byte farther for an exact fit, then double. Do not read
-    // the suffix again or extend a later partial row on this page.
-    while extend
-        && (bytes.len() as u64) < end
-        && bytes.len() <= MAX_LINE_BYTES
-        && !bytes.strip_suffix(b"\n").unwrap_or(bytes).contains(&b'\n')
-    {
-        let old = bytes.len();
-        let target = if old == initial { old + 1 } else { old * 2 };
-        let size = end.min(target.min(MAX_LINE_BYTES + 1) as u64) as usize;
-        let extra = size - old;
-        bytes.resize(size, 0);
-        bytes.copy_within(..old, extra);
-        read_at(&mut file, end - size as u64, &mut bytes[..extra], total)?;
-    }
-    Ok(())
+fn open_file(path: &Path) -> io::Result<Opened> {
+    let (file, id) = open_regular(path)?;
+    let length = file.metadata()?.len();
+    Ok((file, id, length))
 }
 
 fn read_at(file: &mut File, start: u64, mut bytes: &mut [u8], total: &mut usize) -> io::Result<()> {
     file.seek(SeekFrom::Start(start))?;
     while !bytes.is_empty() {
-        let n = file.read(bytes)?;
-        if n == 0 {
-            return Err(invalid_data("short audit read"));
-        }
-        *total += n;
-        bytes = &mut bytes[n..];
-    }
-    Ok(())
-}
-
-fn check_directory(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir() || is_link(&metadata) {
-        return Err(invalid_data("not a real audit directory"));
-    }
-    Ok(())
-}
-fn discover_files(directory: &Path) -> io::Result<Vec<FileStamp>> {
-    check_directory(directory)?;
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let active = name == ACTIVE_NAME;
-        let path = entry.path();
-        let suffix = if active {
-            0
-        } else {
-            let Ok(Some(n)) = archive_name(&path) else {
-                continue;
-            };
-            n
-        };
-        let mut stamp = FileStamp {
-            name,
-            length: 0,
-            identity: None,
-        };
-        let mut seq = None;
-        if let Ok((mut file, id, len)) = open_regular(&path) {
-            stamp.identity = Some(id);
-            stamp.length = len;
-            if !active {
-                match probe_archive_handle(&mut file, &path) {
-                    Ok(first) => seq = first,
-                    Err(_) => {
-                        stamp.identity = None;
-                        stamp.length = 0;
-                    }
-                }
+        match file.read(bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                *total += n;
+                bytes = &mut bytes[n..];
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        // Unreadable entries have no trustworthy sequence. Report them
-        // before the readable archives, never behind a page of history.
-        files.push(((active, stamp.identity.is_none(), seq, suffix), stamp));
     }
-    files.sort_unstable_by_key(|(key, _)| std::cmp::Reverse(*key));
-    Ok(files.into_iter().map(|(_, stamp)| stamp).collect())
+    Ok(())
 }
 
 fn parse_record(bytes: &[u8]) -> Option<AuditRecord> {
@@ -384,43 +432,9 @@ fn parse_record(bytes: &[u8]) -> Option<AuditRecord> {
     })
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-fn open_regular(path: &Path) -> io::Result<(File, [u64; 2], u64)> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || is_link(&meta) {
-        return Err(invalid_data("not a regular audit file"));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    options.custom_flags(0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    options.custom_flags(0x100 | 0x4); // Darwin/BSD O_NOFOLLOW | O_NONBLOCK
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    let file = options.open(path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() || is_link(&opened) {
-        return Err(invalid_data("invalid opened audit file"));
-    }
-    #[cfg(unix)]
-    let id = [opened.dev(), opened.ino()];
-    #[cfg(windows)]
-    let id = super::file_reader::handle_id(&file)?;
-    #[cfg(not(any(unix, windows)))]
-    let id = Err(io::Error::from(io::ErrorKind::Unsupported))?;
-    Ok((file, id, opened.len()))
-}
-
-fn invalid_data(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn stale() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "audit continuation is stale or foreign",
+    )
 }

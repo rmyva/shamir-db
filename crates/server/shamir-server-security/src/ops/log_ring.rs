@@ -1,5 +1,5 @@
 //! Fixed-capacity lock-free log ring with monotonically increasing sequence ids.
-use std::fmt::{self, Write as FmtWrite};
+use std::fmt::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,12 +7,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwapOption;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
+use tracing_subscriber::fmt::format::{DefaultFields, Writer};
+use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::Layer;
 
-const MAX_LINE_BYTES: usize = 4096;
-const DEFAULT_LINES: usize = 1024;
 // Payload ceiling: 1024 slots × 4096 bytes = 4 MiB (plus small slot metadata).
+const MAX_LINES: usize = 1024;
+const MAX_LINE_BYTES: usize = 4096;
+/// Part of a line that its numbers and flags take.
+const LINE_OVERHEAD: usize = 40;
+const CUT_MARK: &str = "...[truncated]";
 static GLOBAL_RING: OnceLock<Arc<LogRing>> = OnceLock::new();
 
 /// Ordered tracing severity.
@@ -88,7 +93,7 @@ pub struct LogRing {
 
 impl Default for LogRing {
     fn default() -> Self {
-        Self::new(DEFAULT_LINES, MAX_LINE_BYTES * DEFAULT_LINES)
+        Self::new(MAX_LINES)
     }
 }
 
@@ -98,11 +103,11 @@ pub fn global_log_ring() -> Arc<LogRing> {
 }
 
 impl LogRing {
-    /// Capacity is bounded to 1024 slots, each with records capped at 4096 bytes.
-    pub fn new(max_lines: usize, _max_bytes: usize) -> Self {
-        let max_lines = max_lines.min(DEFAULT_LINES);
-        let slots: Box<[ArcSwapOption<LogRecord>]> =
-            (0..max_lines).map(|_| ArcSwapOption::empty()).collect();
+    /// At most 1024 slots, each for a line of at most 4096 bytes.
+    pub fn new(lines: usize) -> Self {
+        let slots: Box<[ArcSwapOption<LogRecord>]> = (0..lines.min(MAX_LINES))
+            .map(|_| ArcSwapOption::empty())
+            .collect();
         Self {
             next_seq: AtomicU64::new(1),
             slots,
@@ -111,43 +116,29 @@ impl LogRing {
 
     /// Append a record to the bounded, lock-free tracing ring.
     pub fn push(&self, time_ns: u64, level: LogLevel, target: &str, message: &str) -> u64 {
-        self.push_bounded(time_ns, level, target, message, false)
+        self.push_with(time_ns, level, target, |text| text.write_str(message))
     }
 
-    fn push_bounded(
+    /// `write` writes the message into a text that stops at the limit.
+    fn push_with(
         &self,
         time_ns: u64,
         level: LogLevel,
         target: &str,
-        message: &str,
-        message_truncated: bool,
+        write: impl FnOnce(&mut BoundedText) -> fmt::Result,
     ) -> u64 {
-        let target_limit = MAX_LINE_BYTES.saturating_sub(40);
-        let (target, target_truncated) = bounded_text(target, target_limit);
-        let message_limit = MAX_LINE_BYTES.saturating_sub(target.len() + 40);
-        let (mut message, truncated) = bounded_text(message, message_limit);
-        if message_truncated && !truncated {
-            let marker = "...[truncated]";
-            let suffix = &marker[..marker.len().min(message_limit)];
-            let mut end = message
-                .len()
-                .min(message_limit.saturating_sub(suffix.len()));
-            while !message.is_char_boundary(end) {
-                end = end.saturating_sub(1);
-            }
-            message.truncate(end);
-            message.push_str(suffix);
-        }
+        let limit = MAX_LINE_BYTES - LINE_OVERHEAD;
+        let (target, target_cut) = bounded(limit, |text| text.write_str(target));
+        let (message, message_cut) = bounded(limit - target.len(), write);
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let record = Arc::new(LogRecord {
+        self.publish(Arc::new(LogRecord {
             seq,
             time_ns,
             level,
             target,
             message,
-            truncated: target_truncated || truncated || message_truncated,
-        });
-        self.publish(record);
+            truncated: target_cut || message_cut,
+        }));
         seq
     }
 
@@ -239,7 +230,8 @@ pub struct LogRingPage {
     pub next_seq: u64,
 }
 
-/// Tracing layer for the process-wide operator ring. Apply masking in the subscriber layer filter.
+/// Tracing layer that fills the ring. Install it with the filter of the log
+/// output, so that both hold the same lines.
 pub struct LogRingLayer {
     ring: Arc<LogRing>,
 }
@@ -253,33 +245,46 @@ impl LogRingLayer {
 impl<S: Subscriber> Layer<S> for LogRingLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let metadata = event.metadata();
-        let mut visitor = MessageVisitor::new();
-        event.record(&mut visitor);
-        let (message, truncated) = visitor.finish();
-        self.ring.push_bounded(
+        let origin = log_crate_target(event);
+        self.ring.push_with(
             now_ns(),
             LogLevel::from_tracing(metadata.level()),
-            metadata.target(),
-            &message,
-            truncated,
+            origin.as_deref().unwrap_or(metadata.target()),
+            // The formatter of the log itself, so that both print the same.
+            |text| DefaultFields::new().format_fields(Writer::new(text), event),
         );
     }
 }
 
+/// Target of an event that came through the `log` crate, where the log prints
+/// the origin of the record and not the name of the bridge.
+fn log_crate_target(event: &Event<'_>) -> Option<String> {
+    if event.metadata().target() != "log" {
+        return None;
+    }
+    let mut origin = LogCrateTarget(None);
+    event.record(&mut origin);
+    origin.0
+}
+
+struct LogCrateTarget(Option<String>);
+
+impl Visit for LogCrateTarget {
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "log.target" {
+            self.0 = Some(value.to_owned());
+        }
+    }
+}
+
+/// Text that refuses what goes beyond its limit, so that nothing longer is
+/// ever built.
 struct BoundedText {
     text: String,
     limit: usize,
     truncated: bool,
-}
-
-impl BoundedText {
-    fn new(limit: usize) -> Self {
-        Self {
-            text: String::with_capacity(limit),
-            limit,
-            truncated: false,
-        }
-    }
 }
 
 impl fmt::Write for BoundedText {
@@ -301,107 +306,32 @@ impl fmt::Write for BoundedText {
     }
 }
 
-struct MessageVisitor {
-    message: BoundedText,
-    fields: BoundedText,
-}
-
-impl MessageVisitor {
-    fn new() -> Self {
-        Self {
-            message: BoundedText::new(MAX_LINE_BYTES),
-            fields: BoundedText::new(MAX_LINE_BYTES),
+/// The written text, cut at a character and marked when it met the limit.
+fn bounded(limit: usize, write: impl FnOnce(&mut BoundedText) -> fmt::Result) -> (String, bool) {
+    let mut out = BoundedText {
+        text: String::new(),
+        limit,
+        truncated: false,
+    };
+    // An error is the limit or a value that cannot be printed; what was
+    // written before it stays.
+    let _ = write(&mut out);
+    let BoundedText {
+        mut text,
+        truncated,
+        ..
+    } = out;
+    if truncated {
+        let mark = &CUT_MARK[..CUT_MARK.len().min(limit)];
+        let mut end = text.len().min(limit - mark.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
         }
+        text.truncate(end);
+        text.push_str(mark);
     }
-
-    fn record_value(&mut self, key: &str, write_value: impl FnOnce(&mut BoundedText)) {
-        let output = if key == "message" {
-            &mut self.message
-        } else {
-            &mut self.fields
-        };
-        if output.truncated || (!output.text.is_empty() && output.write_str(" ").is_err()) {
-            return;
-        }
-        if key != "message" && write!(output, "{key}=").is_err() {
-            return;
-        }
-        write_value(output);
-    }
-
-    fn finish(self) -> (String, bool) {
-        let mut combined = BoundedText::new(MAX_LINE_BYTES);
-        if !self.message.text.is_empty() {
-            let _ = combined.write_str(&self.message.text);
-        }
-        if !self.fields.text.is_empty() {
-            if !combined.text.is_empty() {
-                let _ = combined.write_str(" ");
-            }
-            let _ = combined.write_str(&self.fields.text);
-        }
-        let truncated = combined.truncated || self.message.truncated || self.fields.truncated;
-        let marker = "...[truncated]";
-        if truncated && !combined.text.ends_with(marker) {
-            let suffix = &marker[..marker.len().min(combined.limit)];
-            let mut end = combined.limit.saturating_sub(suffix.len());
-            while !combined.text.is_char_boundary(end) {
-                end = end.saturating_sub(1);
-            }
-            combined.text.truncate(end);
-            combined.text.push_str(suffix);
-        }
-        (combined.text, truncated)
-    }
-}
-
-impl Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.record_value(field.name(), |output| {
-            let _ = write!(output, "{value:?}");
-        });
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_value(field.name(), |output| {
-            let _ = output.write_str(value);
-        });
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.record_value(field.name(), |output| {
-            let _ = write!(output, "{value}");
-        });
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.record_value(field.name(), |output| {
-            let _ = write!(output, "{value}");
-        });
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.record_value(field.name(), |output| {
-            let _ = write!(output, "{value}");
-        });
-    }
-}
-
-fn bounded_text(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text.to_owned(), false);
-    }
-    let suffix = "...[truncated]";
-    let suffix_len = suffix.len().min(max_bytes);
-    let suffix = &suffix[..suffix_len];
-    let mut bounded = String::with_capacity(max_bytes);
-    let mut end = max_bytes.saturating_sub(suffix_len).min(text.len());
-    while !text.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    bounded.push_str(&text[..end]);
-    bounded.push_str(suffix);
-    (bounded, true)
+    text.shrink_to_fit();
+    (text, truncated)
 }
 
 fn now_ns() -> u64 {

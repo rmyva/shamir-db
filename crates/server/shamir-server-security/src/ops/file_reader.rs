@@ -1,17 +1,15 @@
 //! Bounded reverse reader for the configured diagnostic log file.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(unix)]
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-#[cfg(windows)]
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-
+use super::regular_file::{entry_id, open_regular, FileId};
 use super::{LogFilter, LogLevel};
 use crate::config::LoggingConfig;
 
@@ -31,63 +29,6 @@ pub enum FileChange {
 pub struct FileContinuation {
     pub offset: u64,
     pub file_id: [u64; 2],
-}
-
-#[cfg(unix)]
-fn handle_id(file: &File) -> io::Result<[u64; 2]> {
-    let metadata = file.metadata()?;
-    Ok([metadata.dev(), metadata.ino()])
-}
-
-#[cfg(unix)]
-fn path_id(path: &Path) -> io::Result<[u64; 2]> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(invalid_path());
-    }
-    Ok([metadata.dev(), metadata.ino()])
-}
-
-#[cfg(windows)]
-fn path_id(path: &Path) -> io::Result<[u64; 2]> {
-    // Probe metadata only; never switch the handle used for log data.
-    let probe = OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(0x0020_0000)
-        .open(path)?;
-    handle_id(&probe)
-}
-
-#[cfg(windows)]
-pub(super) fn handle_id(file: &File) -> io::Result<[u64; 2]> {
-    // BY_HANDLE_FILE_INFORMATION: each FILETIME is two DWORDs.
-    #[repr(C)]
-    #[derive(Default)]
-    struct HandleInfo {
-        attributes: u32,
-        times: [[u32; 2]; 3],
-        volume: u32,
-        size: [u32; 2],
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut HandleInfo) -> i32;
-    }
-    let mut info = HandleInfo::default();
-    // SAFETY: file owns the live HANDLE throughout the synchronous call. The
-    // exclusive output has the Win32 C layout above; neither pointer escapes.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // Reject reparse points and directories, including a concurrent substitution.
-    if info.attributes & (0x400 | 0x10) != 0 {
-        return Err(invalid_path());
-    }
-    let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
-    Ok([u64::from(info.volume), index])
 }
 
 /// One parsed line from the configured file.
@@ -115,7 +56,7 @@ pub struct FileLogPage {
 pub struct LogFileReader {
     path: PathBuf,
     file: File,
-    identity: [u64; 2],
+    identity: FileId,
 }
 
 impl LogFileReader {
@@ -128,20 +69,7 @@ impl LogFileReader {
 
     pub(super) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        if !fs::symlink_metadata(path)?.is_file() {
-            return Err(invalid_path());
-        }
-        let file = open_no_follow(path)?;
-        let identity = handle_id(&file)?;
-        if !file.metadata()?.is_file() || identity != path_id(path)? {
-            return Err(invalid_path());
-        }
-        if identity.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "file identity unavailable",
-            ));
-        }
+        let (file, identity) = open_regular(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
@@ -149,10 +77,14 @@ impl LogFileReader {
         })
     }
 
-    /// A fresh query starts at current EOF. The offset is an exclusive upper bound.
-    /// A position alone cannot reconstruct a record wider than the window: only
-    /// when no boundary was found, extend up to one line plus its delimiter.
-    /// bytes_read includes this bounded overrun; the hard page cap still applies.
+    /// One page of the file, newest first; `None` starts at its present end, and
+    /// an offset of zero in the continuation means that all of it was read.
+    ///
+    /// Reads at most `byte_budget` bytes (capped at one MiB), with one
+    /// exception: a page always gets on, so the window of its FIRST line grows
+    /// until the line fits, up to 64 KiB plus one byte. `bytes_read` counts all
+    /// of it. A longer line is skipped and counted once in `too_long_lines`. A
+    /// zero budget or limit reads nothing.
     pub fn read_page(
         &self,
         continuation: Option<FileContinuation>,
@@ -177,7 +109,7 @@ impl LogFileReader {
             page.change = Some(FileChange::Rotated);
             return Ok(page);
         }
-        page.change = match path_id(&self.path) {
+        page.change = match entry_id(&self.path) {
             Ok(id) if id == self.identity => None,
             Ok(_) => Some(FileChange::Rotated),
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(FileChange::Rotated),
@@ -312,7 +244,7 @@ fn parse_line(offset: u64, line: &str) -> Option<FileLogRecord> {
     let time_ns = Some(parse_timestamp_ns(timestamp)?);
     let level_line = rest.trim_start();
     let (level_name, rest) = level_line.split_once(char::is_whitespace)?;
-    let rest = rest.trim_start();
+    let rest = skip_spans(rest.trim_start());
     let level = match level_name {
         "ERROR" => LogLevel::Error,
         "WARN" => LogLevel::Warn,
@@ -332,6 +264,37 @@ fn parse_line(offset: u64, line: &str) -> Option<FileLogRecord> {
         target: target.to_owned(),
         message: message.to_owned(),
     })
+}
+
+/// Drops the spans that the log prints before the target,
+/// `name{field=value}:name{field=value}: `. A span without fields looks like a
+/// target and stays, and so does one whose braces do not match.
+fn skip_spans(line: &str) -> &str {
+    let mut rest = line;
+    while let Some(open) = rest
+        .find(|c: char| c == '{' || c.is_whitespace())
+        .filter(|&at| rest[at..].starts_with('{'))
+    {
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut escaped = false;
+        let close = rest[open..].find(|c: char| {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '{' if !quoted => depth += 1,
+                '}' if !quoted => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        match close.and_then(|close| rest[open + close..].strip_prefix("}:")) {
+            Some(after) => rest = after,
+            None => return line,
+        }
+    }
+    rest.trim_start()
 }
 
 fn parse_timestamp_ns(timestamp: &str) -> Option<u64> {
@@ -437,71 +400,4 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
 #[cfg(windows)]
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     file.seek_read(buffer, offset)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut cloned = file.try_clone()?;
-    cloned.seek(SeekFrom::Start(offset))?;
-    cloned.read(buffer)
-}
-
-fn open_no_follow(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    configure_no_follow(&mut options)?;
-    options.open(path)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn configure_no_follow(options: &mut OpenOptions) -> io::Result<()> {
-    options.custom_flags(0x0002_0000);
-    Ok(())
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-fn configure_no_follow(options: &mut OpenOptions) -> io::Result<()> {
-    options.custom_flags(0x0000_0100);
-    Ok(())
-}
-
-#[cfg(windows)]
-fn configure_no_follow(options: &mut OpenOptions) -> io::Result<()> {
-    options.custom_flags(0x0020_0000);
-    Ok(())
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))
-))]
-fn configure_no_follow(_options: &mut OpenOptions) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "no-follow log opens are unsupported on this platform",
-    ))
-}
-
-fn invalid_path() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "configured log path is not a regular non-link file",
-    )
 }

@@ -134,6 +134,40 @@ fn counts_bad_utf8_bad_dates_and_unfinished_tail_and_filters_history() {
 }
 
 #[test]
+fn spans_before_the_target_are_no_part_of_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("server.log");
+    let time = "2026-01-01T00:00:00Z  INFO";
+    fs::write(
+        &path,
+        [
+            format!("{time} outer{{a=1}}:inner{{b=\"}}: \\\"\" c=X {{ y: 2 }}}}: api: one: two\n"),
+            format!("{time} api::x: value {{ y: 2 }}: text\n"),
+            format!("{time} odd{{a=}}}}: api: text\n"),
+        ]
+        .concat(),
+    )
+    .expect("history");
+    let page = LogFileReader::open(&path)
+        .expect("open")
+        .read_page(None, &LogFilter::default(), 4096, 10)
+        .expect("page");
+    assert_eq!(page.damaged_lines, 0);
+    assert_eq!(
+        page.records
+            .iter()
+            .map(|record| (record.target.as_str(), record.message.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            // Braces that do not match are no span: the line stays readable.
+            ("odd{a=}}", "api: text"),
+            ("api::x", "value { y: 2 }: text"),
+            ("api", "one: two"),
+        ]
+    );
+}
+
+#[test]
 fn checks_identity_range_and_shrink_before_reading() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("server.log");

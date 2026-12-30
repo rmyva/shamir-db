@@ -36,7 +36,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -120,7 +120,8 @@ type PollerParkSlot = (
 /// `/readyz` reads it.
 #[derive(Debug)]
 pub struct ObservabilityState {
-    metrics: Mutex<Weak<AppState>>,
+    /// Sources of the running collection, which its poller owns.
+    metrics: ArcSwapOption<Weak<AppState>>,
     pub ready: AtomicBool,
     pub started_at: std::time::Instant,
     pub bound_addrs: ArcSwap<Vec<SocketAddr>>,
@@ -152,7 +153,7 @@ pub struct ObservabilityState {
 impl ObservabilityState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            metrics: Mutex::default(),
+            metrics: ArcSwapOption::empty(),
             ready: AtomicBool::new(false),
             started_at: std::time::Instant::now(),
             bound_addrs: ArcSwap::from_pointee(Vec::new()),
@@ -164,11 +165,6 @@ impl ObservabilityState {
             #[cfg(test)]
             poller_park: std::sync::Mutex::new(None),
         })
-    }
-
-    pub(crate) async fn metrics_exposition(&self) -> Option<String> {
-        let app = self.metrics.lock().ok()?.upgrade()?;
-        render_metrics(&app, app.prom.as_ref()?).await
     }
 
     /// `/readyz` is 503 while `health` has a listener down.
@@ -549,14 +545,6 @@ fn start_metrics(
     byte_budget: Option<ByteBudget>,
     db: Option<Arc<shamir_db::ShamirDb>>,
 ) -> Result<(AppState, MetricsHandle), ObservabilityError> {
-    let mut slot = state
-        .metrics
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot.upgrade().is_some() {
-        return Err(ObservabilityError::MetricsRunning);
-    }
-    let collector = register_metrics();
     // F-68b (#922): `CancellationToken`, not `Notify::notify_waiters()` — see
     // `ObservabilityHandle::shutdown`'s doc comment (`lifecycle/handle.rs`) for the
     // lossy-`Notify` missed-wakeup bug this replaced (confirmed root cause of
@@ -573,7 +561,10 @@ fn start_metrics(
     };
     // The poller keeps the sources alive; the state only points back weakly.
     let sources = Arc::new(app.clone());
-    *slot = Arc::downgrade(&sources);
+    if !state.claim_metrics(&sources) {
+        return Err(ObservabilityError::MetricsRunning);
+    }
+    let collector = register_metrics();
     let poller_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         // Burn the immediate first tick — we already collected once.

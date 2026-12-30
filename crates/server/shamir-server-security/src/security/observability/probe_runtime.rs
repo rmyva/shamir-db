@@ -2,8 +2,8 @@
 //! while every worker of the server runtime is busy.
 
 use super::{
-    start_metrics, ByteBudget, CancelOnDrop, ObservabilityError, ObservabilityState,
-    OBS_TASK_JOIN_TIMEOUT,
+    render_metrics, start_metrics, AppState, ByteBudget, CancelOnDrop, ObservabilityError,
+    ObservabilityState, OBS_TASK_JOIN_TIMEOUT,
 };
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -35,7 +35,29 @@ impl MetricsHandle {
     }
 }
 
-/// Alternative to HTTP spawn, not an additional poller.
+impl ObservabilityState {
+    /// The body of `/metrics`; `None` while no collection runs.
+    pub(crate) async fn metrics_exposition(&self) -> Option<String> {
+        let app = self.metrics.load_full()?.upgrade()?;
+        render_metrics(&app, app.prom.as_ref()?).await
+    }
+
+    /// Makes `sources` the running collection, unless another one runs.
+    pub(super) fn claim_metrics(&self, sources: &Arc<AppState>) -> bool {
+        let current = self.metrics.load_full();
+        let running = current.as_ref().and_then(|app| app.upgrade());
+        if running.is_some_and(|app| !app.shutdown.is_cancelled()) {
+            return false;
+        }
+        let claim = Some(Arc::new(Arc::downgrade(sources)));
+        let found = self.metrics.compare_and_swap(&current, claim);
+        found.as_ref().map(Arc::as_ptr) == current.as_ref().map(Arc::as_ptr)
+    }
+}
+
+/// Registers and collects the metrics without an HTTP listener. It takes the
+/// place of the HTTP spawn: a second collection over one state is refused with
+/// [`ObservabilityError::MetricsRunning`].
 pub fn spawn_metrics_only(
     state: Arc<ObservabilityState>,
     byte_budget: Option<ByteBudget>,
