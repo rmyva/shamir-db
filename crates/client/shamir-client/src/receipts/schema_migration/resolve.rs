@@ -61,22 +61,25 @@ impl UnknownApply {
 pub enum UnknownApplyResolution {
     /// The journal proves the attempt's migration applied with the SAME id,
     /// ordinal and checksum as an entry ANYWHERE in the valid contiguous
-    /// reported prefix (server-verified persisted checksum): report
-    /// success, never resend — including when a LATER migration has since
-    /// overtaken the head. A later migration's own unresolved state does
-    /// not shadow this proof.
+    /// reported prefix (server-verified persisted checksum). Exact proof
+    /// shadows state codes 60/61 only for a flight with a DIFFERENT id and a
+    /// STRICTLY GREATER ordinal; other flights still undergo applied-head
+    /// validation and cannot be contradicted by this verdict. With no flight
+    /// and no error, report success, never resend.
     Applied {
         migration_id: String,
         ordinal: u64,
         checksum: [u8; 32],
     },
-    /// The attempt's migration IS the unresolved journal head — running
-    /// (`started` / `operation_intent`) or in the uncertain window
-    /// (`in_doubt` / `failed`), or it is applied (`applied`) and its fence is
-    /// not released yet: `apply_next` finishes that. Typed in-doubt verdict with the server's
-    /// recorded reason and pending operation index when reported: no auto
-    /// replay; reconciliation goes through the matching resume path or
-    /// operator evidence.
+    /// The attempt's migration IS the unresolved journal head. State code 60
+    /// returns `Err(InProgress)`; code 61 returns this `Ok(InDoubt)` verdict.
+    /// When neither code is present, the legacy event-kind fallback classifies
+    /// running (`started` / `operation_intent`) as in progress and the
+    /// uncertain window (`in_doubt` / `failed`) as in doubt. An applied head
+    /// with an unreleased fence is also in doubt: `apply_next` finishes that.
+    /// The verdict carries the server's recorded reason and pending operation
+    /// index when reported: no auto replay; reconciliation goes through the
+    /// matching resume path or operator evidence.
     InDoubt {
         journal_status: String,
         fence_generation: u64,
@@ -112,7 +115,12 @@ impl Client {
     ///
     /// The attempt is first validated against `set` (id, ordinal and
     /// checksum must match exactly), so every verdict below is bound to the
-    /// identical body the token was created for.
+    /// identical body the token was created for. A matching flight uses
+    /// state code 60/61 first (`Err(InProgress)` / `Ok(InDoubt)`), then the
+    /// legacy event-kind fallback. Exact prefix proof shadows either state
+    /// code only for a DIFFERENT flight with a STRICTLY GREATER ordinal;
+    /// every other applied flight remains subject to `applied_head` shape
+    /// validation.
     pub async fn resolve_unknown_apply(
         &self,
         attempt: &UnknownApply,
@@ -141,11 +149,24 @@ impl Client {
                 String::from("the status target does not match the attempt's target identity"),
             ));
         }
-        // Classification order: the attempt's OWN unresolved head first,
-        // then the exact prefix-entry proof, then overtake/others.
-        let release_pending = applied_head(&decoded.raw)?.is_some();
+        // The attempt's own matching unresolved head is classified first.
         if let Some(flight) = &decoded.raw.in_flight {
             if flight.migration_id == attempt.migration_id && flight.ordinal == attempt.ordinal {
+                let in_doubt = match decoded.raw.error {
+                    Some(SchemaMigrationErrorCode::SchemaMigrationInProgress) => false,
+                    Some(SchemaMigrationErrorCode::SchemaMigrationInDoubt) => true,
+                    _ => matches!(flight.status.as_str(), "applied" | "in_doubt" | "failed"),
+                };
+                if !in_doubt {
+                    return Err(super::apply::in_flight_error(
+                        &flight.status,
+                        decoded.raw.error,
+                        flight.operation_index,
+                        decoded.in_doubt_reason.as_deref(),
+                    ));
+                }
+                let release_pending =
+                    flight.status == "applied" && applied_head(&decoded.raw)?.is_some();
                 return Ok(UnknownApplyResolution::InDoubt {
                     journal_status: flight.status.clone(),
                     fence_generation: flight.fence_generation,
@@ -162,7 +183,9 @@ impl Client {
         // The attempt's exact entry anywhere in the VALID REPORTED prefix
         // (remote-only shape/contiguity/head/checksum verification — the
         // local set may legitimately end before a later head) proves it
-        // applied — even when the head has since overtaken it.
+        // applied. It shadows lifecycle state codes only for a different
+        // flight with a strictly greater ordinal; all other applied flights
+        // still go through applied_head validation and cannot yield Applied.
         let attempt_in_prefix = match verify_reported_prefix(raw) {
             PrefixCoverage::Verified { .. } => raw.applied.iter().any(|entry| {
                 entry.ordinal == attempt.ordinal
@@ -171,11 +194,23 @@ impl Client {
             }),
             _ => false,
         };
-        // A server-reported in-doubt error from a LATER migration does not
-        // shadow a proven applied attempt; any other error maps typed.
+        let later_foreign_flight = raw.in_flight.as_ref().is_some_and(|flight| {
+            flight.migration_id != attempt.migration_id && flight.ordinal > attempt.ordinal
+        });
+        // Exact proof bypasses applied-head validation only for a strictly
+        // later flight owned by a different migration.
+        if !(attempt_in_prefix && later_foreign_flight) {
+            applied_head(raw)?;
+        }
+        // A later foreign flight's lifecycle state does not shadow exact
+        // proof; all other server errors remain typed.
         if let Some(code) = raw.error {
-            let shadowed =
-                code == SchemaMigrationErrorCode::SchemaMigrationInDoubt && attempt_in_prefix;
+            let shadowed = matches!(
+                code,
+                SchemaMigrationErrorCode::SchemaMigrationInProgress
+                    | SchemaMigrationErrorCode::SchemaMigrationInDoubt
+            ) && attempt_in_prefix
+                && later_foreign_flight;
             if !shadowed {
                 return Err(MigrationError::from_result_code(
                     code,
@@ -185,16 +220,26 @@ impl Client {
                 ));
             }
         }
-        if attempt_in_prefix {
+        if attempt_in_prefix && (raw.in_flight.is_none() || later_foreign_flight) {
             return Ok(UnknownApplyResolution::Applied {
                 migration_id: attempt.migration_id.clone(),
                 ordinal: attempt.ordinal,
                 checksum: attempt.checksum,
             });
         }
-        if raw.in_flight.is_some() {
-            // An unresolved event for a DIFFERENT migration: the outcome of
-            // THIS attempt cannot be proven from the journal.
+        if let Some(flight) = raw.in_flight.as_ref() {
+            if matches!(
+                flight.status.as_str(),
+                "started" | "in_doubt" | "failed" | "operation_intent" | "operation_complete"
+            ) {
+                return Err(super::apply::in_flight_error(
+                    &flight.status,
+                    None,
+                    flight.operation_index,
+                    decoded.in_doubt_reason.as_deref(),
+                ));
+            }
+            // Settled events for another migration do not prove this attempt.
             return Ok(UnknownApplyResolution::UnmatchedUnresolved {
                 journal_ordinal: raw.last_applied_ordinal,
             });

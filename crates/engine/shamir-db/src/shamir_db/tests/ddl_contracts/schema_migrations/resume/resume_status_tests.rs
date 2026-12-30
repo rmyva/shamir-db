@@ -6,8 +6,8 @@
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::types::schema_migration::{
-    SchemaMigrationBody, SchemaMigrationStatusRequest, SchemaMigrationStatusResult,
-    SchemaMigrationTarget,
+    SchemaMigrationBody, SchemaMigrationPlanRequest, SchemaMigrationStatusRequest,
+    SchemaMigrationStatusResult, SchemaMigrationTarget,
 };
 use shamir_query_types::read::OpSlot;
 use shamir_query_types::wire::{WireFault, WireFaultCode};
@@ -153,6 +153,25 @@ fn status_reports_in_doubt_reason_for_unresolved_migration() {
         // STATUS has no `in_flight` record at all.
         let (_dir2, db2, migration2) = crash_started_only_and_reopen().await;
         let target2 = identity(&db2).await;
+        let mut plan_batch = Batch::new();
+        plan_batch.op(
+            "plan",
+            shamir_query_builder::application_schema_plan(SchemaMigrationPlanRequest {
+                protocol_version: 1,
+                target: SchemaMigrationTarget {
+                    database_identity: target2.0,
+                },
+                expected_predecessor: empty_predecessor(),
+                migrations: vec![submission(&migration2)],
+            }),
+        );
+        let plan_request = plan_batch.try_build().unwrap();
+        let plan_error = db2
+            .execute_as(super::helpers::OWNER, "testdb", &plan_request)
+            .await
+            .expect_err("a restarted unresolved journal refuses plan");
+        assert_code(plan_error, "schema_migration_in_doubt");
+
         let value2 = run_apply(
             &db2,
             apply_request(&target2, empty_predecessor(), 0, submission(&migration2)),
