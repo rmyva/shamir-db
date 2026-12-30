@@ -395,8 +395,9 @@ impl KeyConnection {
     }
 }
 
-/// Hard cap for a hex credential file; a longer file is refused, never
-/// truncated.
+/// Hard cap for a key credential file. Files of exactly 32 bytes are raw
+/// Ed25519 seeds; all other accepted file contents retain the legacy 64-hex
+/// parser, including its ASCII-whitespace behavior. Longer files are refused.
 const MAX_KEY_FILE_BYTES: usize = 4096;
 
 /// A file another account can read or change is refused unread, and the
@@ -404,6 +405,23 @@ const MAX_KEY_FILE_BYTES: usize = 4096;
 pub(in crate::shell) fn read_credential_file(
     path: &str,
     stderr: &mut dyn std::io::Write,
+) -> Result<CredentialKey, ShellError> {
+    read_credential_file_inner(path, stderr, false)
+}
+
+/// Reads an enrollment seed from a protected file; exactly 32 bytes are raw
+/// seed bytes, otherwise the legacy 64-hex format is used.
+pub(in crate::shell) fn read_enrollment_credential_file(
+    path: &str,
+    stderr: &mut dyn std::io::Write,
+) -> Result<CredentialKey, ShellError> {
+    read_credential_file_inner(path, stderr, true)
+}
+
+fn read_credential_file_inner(
+    path: &str,
+    stderr: &mut dyn std::io::Write,
+    allow_raw_seed: bool,
 ) -> Result<CredentialKey, ShellError> {
     let file = std::fs::File::open(path).map_err(|_| ShellError::InvalidSecret)?;
     if let Some(repair) = shamir_private_dir::private_file_repair(&file, std::path::Path::new(path))
@@ -420,7 +438,7 @@ pub(in crate::shell) fn read_credential_file(
     if bytes.is_empty() || bytes.len() > MAX_KEY_FILE_BYTES {
         return Err(ShellError::InvalidCredential);
     }
-    parse_credential(&bytes)
+    parse_credential(&bytes, allow_raw_seed)
 }
 
 pub(in crate::shell) fn read_credential_prompt(
@@ -428,10 +446,15 @@ pub(in crate::shell) fn read_credential_prompt(
     stderr: &mut dyn std::io::Write,
 ) -> Result<CredentialKey, ShellError> {
     let bytes = crate::shell::terminal::secret::read_key_prompt_with_writer(terminal, stderr)?;
-    parse_credential(&bytes)
+    parse_credential(&bytes, false)
 }
 
-fn parse_credential(bytes: &[u8]) -> Result<CredentialKey, ShellError> {
+fn parse_credential(bytes: &[u8], allow_raw_seed: bool) -> Result<CredentialKey, ShellError> {
+    if allow_raw_seed {
+        if let Ok(seed) = <[u8; 32]>::try_from(bytes) {
+            return Ok(CredentialKey::from_seed(seed));
+        }
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| ShellError::InvalidCredential)?;
     CredentialKey::from_hex(text).map_err(|_| ShellError::InvalidCredential)
 }

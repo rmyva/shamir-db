@@ -20,6 +20,9 @@ use tokio_util::sync::CancellationToken;
 use super::super::super::buffer_settings;
 use super::super::error::LogicalImportError;
 use super::preflight::{record_digest, Preflight, RecordSummary};
+use crate::boot::config::diagnostics::logical::logical_dump::{
+    logical_table_refusal, repository_has_default_durability,
+};
 
 /// Validate the staged database against the artifact. `home` stays open;
 /// the freeze admission is attempt-owned like the export driver's. Both
@@ -227,6 +230,11 @@ async fn check_definitions(
                         let item = expected.repos.get(&name).ok_or_else(|| {
                             mismatch(format!("staged repository '{name}' is not in the artifact"))
                         })?;
+                        if !repository_has_default_durability(row.get("durability")) {
+                            return Err(mismatch(format!(
+                                "repository '{name}' durability does not match the artifact"
+                            )));
+                        }
                         if ResourceMeta::from_record(&row) != *item {
                             return Err(mismatch(format!(
                                 "repository '{name}' ownership or mode does not match the artifact"
@@ -244,6 +252,13 @@ async fn check_definitions(
                         let item = expected.tables.get(&key).ok_or_else(|| {
                             mismatch(format!("staged table '{key}' is not in the artifact"))
                         })?;
+                        if !matches!(row.get("schema_version"), None | Some(QueryValue::Int(0)))
+                            || !matches!(row.get("schema"), None | Some(QueryValue::Null))
+                        {
+                            return Err(mismatch(format!(
+                                "table '{key}' schema state does not match the artifact"
+                            )));
+                        }
                         match row.get("enable_indexes") {
                             Some(QueryValue::Bool(actual)) if *actual == item.enable_indexes => {}
                             _ => {
@@ -258,6 +273,9 @@ async fn check_definitions(
                             )));
                         }
                         let view = reader.table(&repo, &name)?;
+                        if let Some(reason) = logical_table_refusal(&view).await? {
+                            return Err(mismatch(format!("table '{key}' {reason}")));
+                        }
                         let buffer = view.buffer_config().await?;
                         if buffer_settings::to_dump(buffer.as_ref()) != item.buffer {
                             return Err(mismatch(format!(

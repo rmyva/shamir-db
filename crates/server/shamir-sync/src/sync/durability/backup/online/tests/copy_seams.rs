@@ -79,6 +79,9 @@ pub type FsyncDirHook = Box<dyn FnMut(&Path) -> Option<std::io::Result<()>> + 's
 /// the real rename, `None` falls through. Lets a test fail the manifest
 /// publication at its final step.
 pub type ManifestRenameHook = Box<dyn FnMut(&Path) -> Option<std::io::Result<()>> + 'static>;
+/// Fired after both manifest publications and immediately before the writer
+/// self-verifier opens the manifest; used to test post-publication replacement.
+pub type BeforeWriterVerifyHook = Box<dyn FnMut(&Path) + 'static>;
 
 use crate::sync::durability::backup::online::progress::BackupStage;
 
@@ -96,6 +99,7 @@ thread_local! {
     static REMOVE_DIR_ALL: RefCell<Option<RemoveDirAllHook>> = RefCell::new(None);
     static FSYNC_DIR: RefCell<Option<FsyncDirHook>> = RefCell::new(None);
     static MANIFEST_RENAME: RefCell<Option<ManifestRenameHook>> = RefCell::new(None);
+    static BEFORE_WRITER_VERIFY: RefCell<Option<BeforeWriterVerifyHook>> = RefCell::new(None);
 }
 
 /// The thread-local slot a [`SeamGuard`] owns.
@@ -114,6 +118,7 @@ enum SeamSlot {
     RemoveDirAll,
     FsyncDir,
     ManifestRename,
+    BeforeWriterVerify,
 }
 
 /// Scoped registration of exactly ONE hook: dropping the guard clears
@@ -140,6 +145,9 @@ impl Drop for SeamGuard {
             SeamSlot::RemoveDirAll => REMOVE_DIR_ALL.with(|slot| *slot.borrow_mut() = None),
             SeamSlot::FsyncDir => FSYNC_DIR.with(|slot| *slot.borrow_mut() = None),
             SeamSlot::ManifestRename => MANIFEST_RENAME.with(|slot| *slot.borrow_mut() = None),
+            SeamSlot::BeforeWriterVerify => {
+                BEFORE_WRITER_VERIFY.with(|slot| *slot.borrow_mut() = None)
+            }
         }
     }
 }
@@ -207,6 +215,19 @@ pub fn set_fsync_dir(hook: FsyncDirHook) -> SeamGuard {
 pub fn set_manifest_rename(hook: ManifestRenameHook) -> SeamGuard {
     MANIFEST_RENAME.with(|slot| *slot.borrow_mut() = Some(hook));
     SeamGuard(SeamSlot::ManifestRename)
+}
+
+pub fn set_before_writer_verify(hook: BeforeWriterVerifyHook) -> SeamGuard {
+    BEFORE_WRITER_VERIFY.with(|slot| *slot.borrow_mut() = Some(hook));
+    SeamGuard(SeamSlot::BeforeWriterVerify)
+}
+
+pub fn fire_before_writer_verify(path: &Path) {
+    BEFORE_WRITER_VERIFY.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(path);
+        }
+    });
 }
 
 /// The gate's clock read: the registered hook's verdict, else the real

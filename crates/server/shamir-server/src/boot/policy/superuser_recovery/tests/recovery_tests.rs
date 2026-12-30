@@ -20,7 +20,9 @@ use crate::config::KdfConfig;
 use crate::server::{Cli, Subcmd};
 use crate::server_meta::ServerMetaStore;
 use crate::superuser_recovery::{run, RecoveryError, SuperuserRecoveryArgs};
-use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
+use crate::tests::boot::format_stamp::support::{
+    assert_jack_lookups_match_records, jack_fixture_keys, write_newer_stamp, DirSnapshot,
+};
 use crate::user_directory::FjallUserDirectory;
 
 pub(super) fn kdf_config() -> KdfConfig {
@@ -61,7 +63,11 @@ fn record(data_dir: &Path, name: &str) -> UserRecord {
     users(data_dir).lookup_by_name(name).expect("account")
 }
 
-/// Superusers `root` and `second`, plain user `reader`; `root` has a key.
+fn fixture_keys() -> [[u8; 32]; 1] {
+    jack_fixture_keys(&[7]).try_into().expect("one fixture key")
+}
+
+/// Superusers `root` and `second`, plain user `reader`; `root` has active keys.
 pub(super) fn data_dir() -> TempDir {
     let temp = TempDir::new().expect("tempdir");
     {
@@ -75,9 +81,18 @@ pub(super) fn data_dir() -> TempDir {
         for name in ["root", "second"] {
             directory.set_superuser(name, true, 0).expect("superuser");
         }
-        directory
-            .enroll_auth_key("root", AuthKeyAlgorithm::Ed25519, &[7; 32], "k", "root", 1)
-            .expect("key");
+        for public_key in jack_fixture_keys(&[7]) {
+            directory
+                .enroll_auth_key(
+                    "root",
+                    AuthKeyAlgorithm::Ed25519,
+                    &public_key,
+                    "recovery-key",
+                    "root",
+                    1,
+                )
+                .expect("key");
+        }
     }
     drop(meta(temp.path()));
     temp
@@ -134,6 +149,7 @@ fn newer_format_refuses_recovery_without_changes() {
 #[test]
 fn a_privileged_run_resets_the_named_superuser_only() {
     let temp = data_dir();
+    let keys = fixture_keys();
     let second = record(temp.path(), "second");
     let reader = record(temp.path(), "reader");
     let old_root = record(temp.path(), "root");
@@ -142,7 +158,7 @@ fn a_privileged_run_resets_the_named_superuser_only() {
     let report = run(temp.path(), &args("root"), &kdf_config(), || true).expect("recovery");
 
     assert_eq!(report.user, "root");
-    assert_eq!(report.revoked_keys, 1);
+    assert_eq!(report.revoked_keys, keys.len());
     assert!(!format!("{report:?}").contains(report.token.as_str()));
     assert!(!temp.path().join(BOOTSTRAP_TOKEN_FILE).exists());
 
@@ -160,16 +176,23 @@ fn a_privileged_run_resets_the_named_superuser_only() {
         );
     }
     {
-        let directory = users(temp.path());
+        let directory = FjallUserDirectory::open(temp.path().join("users")).expect("reopen users");
+        directory
+            .attach_jack_key_index()
+            .expect("attach Jack-key index");
+        assert_jack_lookups_match_records(&directory, "root", &keys);
         assert!(!directory.password_chosen("root").expect("flag"));
-        let keys = directory.list_auth_keys("root").expect("keys");
-        assert!(keys.iter().all(|key| !key.is_active()));
+        let auth_keys = directory.list_auth_keys("root").expect("keys");
+        assert!(auth_keys.iter().all(|key| !key.is_active()));
         let audit = directory.list_auth_key_audit_records().expect("audit");
         let last = audit.last().expect("record");
         assert_eq!(last.action, AuthKeyAuditAction::RecoverSuperuser);
         assert_eq!(last.actor, "test-operator");
         assert_eq!(last.target_username, "root");
-        assert_eq!(last.revoked_keys, Some(1));
+        assert_eq!(
+            last.revoked_keys,
+            Some(u64::try_from(keys.len()).expect("key count fits u64"))
+        );
     }
     let token = meta(temp.path())
         .read_bootstrap_token_state(0)

@@ -31,6 +31,8 @@ pub struct ReplaceServerKeyReport {
     pub previous_pin: [u8; 32],
     /// `SHA256` of the new public key.
     pub pin: [u8; 32],
+    /// Replaced Jack answer public key, when one had already been created.
+    pub jack_public_key: Option<[u8; 32]>,
     /// Version of the new key.
     pub key_version: u64,
     /// The key is replaced, but the closing audit entry failed.
@@ -43,6 +45,14 @@ impl fmt::Display for ReplaceServerKeyReport {
         writeln!(f, "server key replaced, version {}", self.key_version)?;
         writeln!(f, "old pin: {}", hex::encode(self.previous_pin))?;
         writeln!(f, "new pin: {}", hex::encode(self.pin))?;
+        if let Some(public_key) = self.jack_public_key {
+            writeln!(f, "new jack answer public key: {}", hex::encode(public_key))?;
+            writeln!(
+                f,
+                "jack answer key id: {}",
+                shamir_server_security::jack_key_id(&public_key)
+            )?;
+        }
         f.write_str(
             "\
 also replaced: server_secret, lockout_secret (failed-login counters and
@@ -132,6 +142,8 @@ pub fn run(
         .as_u64();
     let meta = open_existing(meta_dir)?;
     let previous_pin = sha256(&meta.identity_state()?.current_pub());
+    // A malformed optional answer row must refuse before audit intent or mutation.
+    crate::server_meta::validate_jack_answer_for_replace(&meta)?;
     if !confirm() {
         return Err(ReplaceKeyError::Declined);
     }
@@ -143,7 +155,7 @@ pub fn run(
         pin: None,
     };
     audit.intend("replace_server_key", "", &details, now_ns)?;
-    let key_version = audit.meta().replace_stolen_keys(now_ns)?;
+    let (key_version, jack_public_key) = audit.meta().replace_stolen_keys(now_ns)?;
     let pin = sha256(&audit.meta().identity_state()?.current_pub());
     details.pin = Some(hex::encode(pin));
     // The key is replaced: a failure here must not hide the new pin.
@@ -154,6 +166,7 @@ pub fn run(
     Ok(ReplaceServerKeyReport {
         previous_pin,
         pin,
+        jack_public_key,
         key_version,
         unrecorded,
     })

@@ -343,6 +343,7 @@ impl Inventory {
             }
         }
         let access = access_settings(&database.settings)?;
+        validate_acls(&database, &self.repos, &self.tables, &access, &self.acls)?;
         let mut owners = BTreeSet::new();
         push_owner(&mut owners, database.owner.as_deref());
         for setting in &access {
@@ -375,6 +376,60 @@ impl Inventory {
             artifact_sha256,
         })
     }
+}
+
+/// Every optional ACL entry must resolve to exactly one portable definition;
+/// partial ACL sections are valid, but a supplied row cannot point outside
+/// the selected database/repository/table/setting inventory or disagree with
+/// the corresponding owner and mode.
+pub(super) fn validate_acls(
+    database: &DatabaseItem,
+    repos: &BTreeMap<String, RepositoryItem>,
+    tables: &BTreeMap<String, TableItem>,
+    settings: &[AccessSetting],
+    acls: &BTreeMap<Vec<String>, AclItem>,
+) -> Result<(), LogicalImportError> {
+    for acl in acls.values() {
+        if acl.resource.database != database.name {
+            return Err(refuse(format!(
+                "ACL resource database '{}' does not match artifact database '{}'",
+                acl.resource.database, database.name
+            )));
+        }
+        let expected = match (
+            acl.resource.repository.as_deref(),
+            acl.resource.table.as_deref(),
+            acl.resource.object.as_deref(),
+        ) {
+            (None, None, None) => Some((&database.owner, database.mode, "database".to_owned())),
+            (Some(repo), None, None) => repos
+                .get(repo)
+                .map(|item| (&item.owner, item.mode, format!("repository '{repo}'"))),
+            (Some(repo), Some(table), None) => {
+                let key = format!("{repo}/{table}");
+                tables
+                    .get(&key)
+                    .filter(|item| item.repository == repo && item.name == table)
+                    .map(|item| (&item.owner, item.mode, format!("table '{key}'")))
+            }
+            (None, None, Some(object)) => settings
+                .iter()
+                .find(|setting| setting.stored_key() == object)
+                .map(|setting| (&setting.owner, setting.mode, format!("setting '{object}'"))),
+            _ => None,
+        };
+        let Some((owner, mode, resource)) = expected else {
+            return Err(refuse(
+                "ACL resource does not resolve to an exported database, repository, table or setting",
+            ));
+        };
+        if acl.owner.as_ref() != owner.as_ref() || acl.mode != mode {
+            return Err(refuse(format!(
+                "ACL metadata for {resource} does not match its owner and mode"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses, before any mutation, a duplicate entry, a shape the exporter
