@@ -1,21 +1,34 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mcp_jack::client::{
-    transport::{HttpRequest, Transport, TransportError},
-    Client, ClientError, InMemorySigner, RpcClientBuilder, Signer,
+    transport::{HttpRequest, HttpResponse, SigningTransport, Transport, TransportError},
+    Client, ClientEra, ClientError, InMemorySigner, RpcClientBuilder, Signer,
 };
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::loopback_transport::LoopbackHttpTransport;
+use crate::server::serve_from;
 use crate::{
-    JackConnectionGate, JackDispatcher, JackEncryption, JackKey, JackKeyStore, JackReply,
-    JackServeDeps, JackServerConfig, JackServerEvent, JackServerObserver,
+    JackConnectionGate, JackDispatchError, JackDispatcher, JackEncryption, JackKey, JackKeyStore,
+    JackReply, JackServeDeps, JackServerConfig, JackServerEvent, JackServerObserver,
 };
+
+pub(super) const AUDIENCE: &str = "https://jack.test/mcp";
+
+/// How long a test waits for something that must happen; only a failure waits this long.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The clock of the server and of the clients, Unix seconds.
+pub(super) fn wall_seconds() -> i64 {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    i64::try_from(elapsed.as_secs()).unwrap()
+}
 
 pub(super) struct Keys {
     pub(super) signer: Arc<dyn Signer>,
@@ -43,9 +56,16 @@ impl JackConnectionGate for Gate {
     }
 }
 
-struct Observer {
+#[derive(Clone, Default)]
+pub(super) struct Observer {
     events: Arc<Mutex<Vec<JackServerEvent>>>,
     changed: Arc<Notify>,
+}
+
+impl Observer {
+    pub(super) fn events(&self) -> Vec<JackServerEvent> {
+        self.events.lock().unwrap().clone()
+    }
 }
 
 impl JackServerObserver for Observer {
@@ -55,12 +75,15 @@ impl JackServerObserver for Observer {
     }
 }
 
-struct Dispatch {
-    reply: Option<Vec<u8>>,
-    delay: Duration,
-    entered: Option<Arc<Notify>>,
-    release: Option<Arc<Notify>>,
-    calls: Arc<AtomicUsize>,
+/// Answers with `reply`, else with the arguments, unless it is told to fail.
+#[derive(Default)]
+pub(super) struct Dispatch {
+    pub(super) reply: Option<Vec<u8>>,
+    pub(super) failure: Option<JackDispatchError>,
+    pub(super) delay: Duration,
+    pub(super) entered: Option<Arc<Notify>>,
+    pub(super) release: Option<Arc<Notify>>,
+    pub(super) calls: Arc<AtomicUsize>,
 }
 
 impl JackDispatcher for Dispatch {
@@ -71,6 +94,7 @@ impl JackDispatcher for Dispatch {
     ) -> crate::dispatch::JackDispatchFuture<'a> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let reply = self.reply.clone();
+        let failure = self.failure;
         let delay = self.delay;
         let entered = self.entered.clone();
         let release = self.release.clone();
@@ -84,9 +108,12 @@ impl JackDispatcher for Dispatch {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
-            Ok(JackReply {
-                json: reply.unwrap_or_else(|| arguments.to_vec()),
-            })
+            match failure {
+                Some(failure) => Err(failure),
+                None => Ok(JackReply {
+                    json: reply.unwrap_or_else(|| arguments.to_vec()),
+                }),
+            }
         })
     }
 }
@@ -99,8 +126,7 @@ pub(super) struct TestServer {
     pub(super) shutdown: CancellationToken,
     pub(super) task: tokio::task::JoinHandle<Result<(), crate::JackServeError>>,
     pub(super) calls: Arc<AtomicUsize>,
-    events: Arc<Mutex<Vec<JackServerEvent>>>,
-    event_changed: Arc<Notify>,
+    observer: Observer,
 }
 
 impl TestServer {
@@ -110,25 +136,35 @@ impl TestServer {
     }
 
     pub(super) async fn wait_for_event(&self, expected: JackServerEvent) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        self.wait_for_events(expected, 1).await;
+    }
+
+    /// Waits until `expected` was reported `count` times. A connection reports once, so the
+    /// count tells its event from those of earlier connections.
+    pub(super) async fn wait_for_events(&self, expected: JackServerEvent, count: usize) {
+        let reported = tokio::time::timeout(PATIENCE, async {
             loop {
-                let notified = self.event_changed.notified();
+                let notified = self.observer.changed.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let registered = self.events.lock().unwrap().contains(&expected);
-                if registered {
+                let events = self.observer.events();
+                if events.iter().filter(|event| **event == expected).count() >= count {
                     return;
                 }
                 notified.await;
             }
         })
-        .await
-        .expect("server observer event timed out");
+        .await;
+        assert!(
+            reported.is_ok(),
+            "waited for {count} of {expected:?}, got {:?}",
+            self.observer.events()
+        );
     }
 }
 
 pub(super) async fn wait_for_notify(notify: &Notify) {
-    tokio::time::timeout(Duration::from_secs(5), notify.notified())
+    tokio::time::timeout(PATIENCE, notify.notified())
         .await
         .expect("test notification timed out");
 }
@@ -149,8 +185,7 @@ pub(super) async fn start_server(
         dispatch_delay,
         Control {
             entered,
-            release: None,
-            admit: true,
+            ..Control::default()
         },
     )
     .await
@@ -161,6 +196,22 @@ pub(super) struct Control {
     pub(super) entered: Option<Arc<Notify>>,
     pub(super) release: Option<Arc<Notify>>,
     pub(super) admit: bool,
+    pub(super) failure: Option<JackDispatchError>,
+    /// The start of the server. `optional` refuses what was signed soon after it, so the
+    /// default lies far enough back.
+    pub(super) start: i64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            entered: None,
+            release: None,
+            admit: true,
+            failure: None,
+            start: wall_seconds() - 3600,
+        }
+    }
 }
 
 pub(super) async fn start_server_options(
@@ -174,24 +225,20 @@ pub(super) async fn start_server_options(
     let signer: Arc<dyn Signer> = Arc::new(InMemorySigner::from_seed(&signer_seed).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let event_changed = Arc::new(Notify::new());
+    let observer = Observer::default();
     let config = Arc::new(
-        JackServerConfig::new(addr, "https://jack.test/mcp", encryption)
+        JackServerConfig::new(addr, AUDIENCE, encryption)
             .unwrap()
             .with_limits(limits)
             .unwrap()
-            .with_observer(Arc::new(Observer {
-                events: Arc::clone(&events),
-                changed: Arc::clone(&event_changed),
-            })),
+            .with_observer(Arc::new(observer.clone())),
     );
     let response_seed = [93; 32];
     let response_key = mcp_jack::user_key::ServerSigningKey::from_seed(&response_seed).unwrap();
     let shutdown = CancellationToken::new();
     let attempted = Arc::new(Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
-    let task = tokio::spawn(crate::serve(
+    let task = tokio::spawn(serve_from(
         listener,
         config,
         JackServeDeps {
@@ -200,6 +247,7 @@ pub(super) async fn start_server_options(
             }),
             dispatcher: Arc::new(Dispatch {
                 reply,
+                failure: control.failure,
                 delay: dispatch_delay,
                 entered: control.entered,
                 release: control.release,
@@ -212,6 +260,7 @@ pub(super) async fn start_server_options(
         },
         response_seed,
         shutdown.clone(),
+        control.start,
     ));
     TestServer {
         addr,
@@ -221,8 +270,7 @@ pub(super) async fn start_server_options(
         shutdown,
         task,
         calls,
-        events,
-        event_changed,
+        observer,
     }
 }
 
@@ -249,6 +297,25 @@ pub(super) async fn make_client_with_transport(
     encryption: mcp_jack::encryption::Encryption,
     transport: Arc<dyn Transport>,
 ) -> Arc<Client> {
+    make_client_of_era(
+        server,
+        signer,
+        audience,
+        encryption,
+        transport,
+        ClientEra::Legacy,
+    )
+    .await
+}
+
+pub(super) async fn make_client_of_era(
+    server: &TestServer,
+    signer: Arc<dyn Signer>,
+    audience: &str,
+    encryption: mcp_jack::encryption::Encryption,
+    transport: Arc<dyn Transport>,
+    era: ClientEra,
+) -> Arc<Client> {
     let addr = server.addr;
     let public_key = server.public_key;
     let audience = audience.to_owned();
@@ -263,7 +330,7 @@ pub(super) async fn make_client_with_transport(
         .encryption(encryption)
         .try_build()
         .unwrap()
-        .with_era(mcp_jack::client::ClientEra::Legacy)
+        .with_era(era)
     })
     .await
     .unwrap();
@@ -294,7 +361,7 @@ pub(super) async fn make_client_with_transport_and_nonce(
             .nonce_source(nonce)
             .try_build()
             .unwrap()
-            .with_era(mcp_jack::client::ClientEra::Legacy)
+            .with_era(ClientEra::Legacy)
         })
         .await
         .unwrap(),
@@ -305,10 +372,7 @@ pub(super) struct StatusRecordingTransport {
 }
 
 impl Transport for StatusRecordingTransport {
-    fn round_trip(
-        &self,
-        request: HttpRequest,
-    ) -> Result<mcp_jack::client::HttpResponse, TransportError> {
+    fn round_trip(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
         let response = LoopbackHttpTransport.round_trip(request)?;
         self.statuses.lock().unwrap().push(response.status);
         Ok(response)
@@ -327,7 +391,7 @@ pub(super) async fn make_client_with_clock_transport(
         tokio::task::spawn_blocking(move || {
             RpcClientBuilder::new(
                 format!("http://{addr}/mcp"),
-                "https://jack.test/mcp",
+                AUDIENCE,
                 signer,
                 public_key,
                 transport,
@@ -336,7 +400,7 @@ pub(super) async fn make_client_with_clock_transport(
             .clock(clock)
             .try_build()
             .unwrap()
-            .with_era(mcp_jack::client::ClientEra::Legacy)
+            .with_era(ClientEra::Legacy)
         })
         .await
         .unwrap(),
@@ -365,4 +429,52 @@ pub(super) async fn call_rpc(
 
 pub(super) fn required_limits() -> crate::JackLimits {
     crate::JackLimits::default()
+}
+
+/// Sends one signed plain request with a body of the test's own.
+///
+/// The JSON-RPC text itself is what these tests are about, so no client builds it.
+pub(super) async fn signed_post(
+    server: &TestServer,
+    headers: &[(&str, &str)],
+    body: impl Into<Vec<u8>>,
+) -> HttpResponse {
+    let signer = Arc::clone(&server.signer);
+    let public_key = server.public_key;
+    let request = HttpRequest {
+        method: "POST".to_owned(),
+        url: format!("http://{}/mcp", server.addr),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: body.into(),
+    };
+    tokio::task::spawn_blocking(move || {
+        SigningTransport::new(LoopbackHttpTransport, AUDIENCE, signer, public_key)
+            .round_trip(request)
+    })
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// The head of an unsigned request to the endpoint; each header line ends in CRLF.
+pub(super) fn request_head(method: &str, headers: &str) -> String {
+    format!("{method} /mcp HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n")
+}
+
+/// Sends `request` in one write, then only reads until the server closes.
+///
+/// The server has read every byte when it answers, so closing cannot reset the connection and
+/// take the answer with it.
+pub(super) async fn raw_exchange(addr: SocketAddr, request: impl AsRef<[u8]>) -> String {
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    socket.write_all(request.as_ref()).await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(PATIENCE, socket.read_to_end(&mut reply))
+        .await
+        .expect("the server neither answered nor closed")
+        .unwrap();
+    String::from_utf8(reply).unwrap()
 }

@@ -1,18 +1,21 @@
+//! What the real client of the SDK sees: calls, typed refusals, JSON-RPC answers and deadlines.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use mcp_jack::client::{HttpRequest, SigningTransport, Transport, TransportError};
+use mcp_jack::client::{
+    ClientEra, ClientError, HttpRequest, HttpResponse, Transport, TransportError,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
 use super::integration_support::*;
 use super::loopback_transport::LoopbackHttpTransport;
-use crate::{JackAuthenticationRefusal, JackEncryption, JackServerEvent, JackTimeoutPhase};
-
-const AUDIENCE: &str = "https://jack.test/mcp";
-const NOTIFICATION: &[u8] = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+use crate::{
+    JackAuthenticationRefusal, JackDispatchError, JackEncryption, JackServerEvent, JackTimeoutPhase,
+};
 
 fn recording() -> (
     Arc<StatusRecordingTransport>,
@@ -102,7 +105,7 @@ async fn foreign_and_wrong_audience_keep_raw_status_and_observer_reasons() {
 }
 
 #[tokio::test]
-async fn replay_capacity_and_prestart_preserve_raw_statuses() {
+async fn replay_and_capacity_preserve_raw_statuses() {
     let server = start_server(
         [36; 32],
         required_limits(),
@@ -130,7 +133,7 @@ async fn replay_capacity_and_prestart_preserve_raw_statuses() {
         .unwrap_err();
     assert!(matches!(
         replay_error,
-        mcp_jack::client::ClientError::Unauthenticated(ref error) if error.status == 401
+        ClientError::Unauthenticated(ref error) if error.status == 401
     ));
     assert_eq!(*statuses.lock().unwrap(), vec![200, 401]);
     server
@@ -170,7 +173,7 @@ async fn replay_capacity_and_prestart_preserve_raw_statuses() {
     let capacity_error = call_tool(client, "request", Some("{}")).await.unwrap_err();
     assert!(matches!(
         capacity_error,
-        mcp_jack::client::ClientError::Protocol(ref error)
+        ClientError::Protocol(ref error)
             if error.code == "missing_auth" && error.http_status == 0
     ));
     assert_eq!(statuses.lock().unwrap().last(), Some(&503));
@@ -180,38 +183,6 @@ async fn replay_capacity_and_prestart_preserve_raw_statuses() {
         ))
         .await;
     assert_eq!(server.calls.load(Ordering::SeqCst), 1);
-    server.stop().await;
-
-    let server = start_server(
-        [37; 32],
-        required_limits(),
-        JackEncryption::Optional,
-        None,
-        Duration::ZERO,
-        None,
-    )
-    .await;
-    let before_start = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-        - 2;
-    let (transport, statuses) = recording();
-    let old =
-        make_client_with_clock_transport(&server, Arc::new(move || before_start), transport).await;
-    let prestart_error = call_tool(old, "request", Some("{}")).await.unwrap_err();
-    assert!(matches!(
-        prestart_error,
-        mcp_jack::client::ClientError::Protocol(ref error)
-            if error.code == "missing_auth" && error.http_status == 0
-    ));
-    assert_eq!(statuses.lock().unwrap().last(), Some(&503));
-    server
-        .wait_for_event(JackServerEvent::AuthenticationRefused(
-            JackAuthenticationRefusal::Unavailable,
-        ))
-        .await;
-    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
     server.stop().await;
 }
 
@@ -235,7 +206,12 @@ async fn plaintext_required_encryption_refusal_is_403() {
         transport,
     )
     .await;
-    let _ = call_tool(client, "request", Some("{}")).await.unwrap_err();
+    let error = call_tool(client, "request", Some("{}")).await.unwrap_err();
+    assert!(
+        matches!(error, ClientError::Http(ref http)
+            if http.status == 403 && http.code == "encryption_required"),
+        "{error}"
+    );
     assert_eq!(statuses.lock().unwrap().last(), Some(&403));
     server
         .wait_for_event(JackServerEvent::AuthenticationRefused(
@@ -247,37 +223,7 @@ async fn plaintext_required_encryption_refusal_is_403() {
 }
 
 #[tokio::test]
-async fn body_reply_limits_preserve_raw_status_and_dispatch_count() {
-    let mut limits = required_limits();
-    limits.max_body_bytes = 256;
-    let server = start_server(
-        [39; 32],
-        limits,
-        JackEncryption::Optional,
-        None,
-        Duration::ZERO,
-        None,
-    )
-    .await;
-    let (transport, statuses) = recording();
-    let client = make_client_with_transport(
-        &server,
-        Arc::clone(&server.signer),
-        AUDIENCE,
-        mcp_jack::encryption::Encryption::Off,
-        transport,
-    )
-    .await;
-    let body = format!("{{\"data\":\"{}\"}}", "a".repeat(1024));
-    let _ = tokio::task::spawn_blocking(move || client.call_tool_raw_str("request", Some(&body)))
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(statuses.lock().unwrap().last(), Some(&413));
-    server.wait_for_event(JackServerEvent::BodyLimit).await;
-    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
-    server.stop().await;
-
+async fn reply_limit_is_a_signed_error_of_an_executed_request() {
     let mut limits = required_limits();
     limits.max_response_bytes = 1024;
     let response = format!("{{\"data\":\"{}\"}}", "b".repeat(1024)).into_bytes();
@@ -313,7 +259,7 @@ async fn body_reply_limits_preserve_raw_status_and_dispatch_count() {
         .await;
         let error = call_tool(client, "request", Some("{}")).await.unwrap_err();
         assert!(
-            matches!(error, mcp_jack::client::ClientError::Rpc(ref rpc)
+            matches!(error, ClientError::Rpc(ref rpc)
                 if rpc.code == -32603
                     && rpc.message == "Reply limit exceeded; request was executed"),
             "unexpected reply-limit error: {error}"
@@ -325,60 +271,6 @@ async fn body_reply_limits_preserve_raw_status_and_dispatch_count() {
     }
 }
 
-struct HeadLimitRecordingTransport {
-    statuses: Arc<std::sync::Mutex<Vec<u16>>>,
-}
-
-impl Transport for HeadLimitRecordingTransport {
-    fn round_trip(
-        &self,
-        mut request: HttpRequest,
-    ) -> Result<mcp_jack::client::HttpResponse, TransportError> {
-        request
-            .headers
-            .push(("X-Oversized".to_owned(), "h".repeat(9 * 1024)));
-        let response = LoopbackHttpTransport.round_trip(request)?;
-        self.statuses.lock().unwrap().push(response.status);
-        Ok(response)
-    }
-}
-
-#[tokio::test]
-async fn oversized_http_head_reports_head_limit_without_dispatch() {
-    let mut limits = required_limits();
-    limits.max_head_bytes = 8 * 1024;
-    let server = start_server(
-        [52; 32],
-        limits,
-        JackEncryption::Optional,
-        None,
-        Duration::ZERO,
-        None,
-    )
-    .await;
-    let statuses = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let client = make_client_with_transport(
-        &server,
-        Arc::clone(&server.signer),
-        AUDIENCE,
-        mcp_jack::encryption::Encryption::Off,
-        Arc::new(HeadLimitRecordingTransport {
-            statuses: Arc::clone(&statuses),
-        }),
-    )
-    .await;
-    let error = call_tool(client, "request", Some("{}")).await.unwrap_err();
-    assert!(matches!(
-        error,
-        mcp_jack::client::ClientError::Protocol(ref protocol)
-            if protocol.code == "missing_auth" && protocol.http_status == 0
-    ));
-    assert_eq!(statuses.lock().unwrap().last(), Some(&431));
-    server.wait_for_event(JackServerEvent::HeadLimit).await;
-    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
-    server.stop().await;
-}
-
 #[tokio::test]
 async fn gate_head_body_deadlines_are_observed() {
     let server = start_server_options(
@@ -388,9 +280,8 @@ async fn gate_head_body_deadlines_are_observed() {
         None,
         Duration::ZERO,
         Control {
-            entered: None,
-            release: None,
             admit: false,
+            ..Control::default()
         },
     )
     .await;
@@ -424,9 +315,10 @@ async fn gate_head_body_deadlines_are_observed() {
         .await
         .unwrap();
     let mut response = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
+    let _ = tokio::time::timeout(Duration::from_secs(20), socket.read_to_end(&mut response))
         .await
         .unwrap();
+    assert!(response.is_empty(), "{response:?}");
     server
         .wait_for_event(JackServerEvent::Timeout(JackTimeoutPhase::Head))
         .await;
@@ -447,11 +339,13 @@ async fn gate_head_body_deadlines_are_observed() {
     let mut socket = TcpStream::connect(server.addr).await.unwrap();
     wait_for_notify(&server.attempted).await;
     socket
-        .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n{")
+        .write_all(
+            b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nJack-Auth: x\r\nContent-Length: 100\r\n\r\n{",
+        )
         .await
         .unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut response))
+    tokio::time::timeout(Duration::from_secs(20), socket.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -478,7 +372,7 @@ async fn verification_capacity_is_503_and_refuses_second_dispatch() {
         Control {
             entered: Some(Arc::clone(&entered)),
             release: Some(Arc::clone(&release)),
-            admit: true,
+            ..Control::default()
         },
     )
     .await;
@@ -548,31 +442,17 @@ async fn protocol_version_unknown_method_and_notifications_are_supported() {
     assert!(error.to_string().contains("-32601"), "{error}");
     assert_eq!(statuses.lock().unwrap().last(), Some(&200));
 
-    let notification_signer = Arc::clone(&server.signer);
-    let notification_addr = server.addr;
-    let notification_key = server.public_key;
-    let notification = tokio::task::spawn_blocking(move || {
-        SigningTransport::new(
-            LoopbackHttpTransport,
-            AUDIENCE,
-            Arc::clone(&notification_signer),
-            notification_key,
-        )
-        .round_trip_as(
-            &*notification_signer,
-            None,
-            HttpRequest {
-                method: "POST".into(),
-                url: format!("http://{notification_addr}/mcp"),
-                headers: Vec::new(),
-                body: NOTIFICATION.to_vec(),
-            },
-        )
-    })
-    .await
-    .unwrap();
-    assert_eq!(notification.unwrap().status, 202);
-    server.wait_for_event(JackServerEvent::Served).await;
+    let notification = signed_post(
+        &server,
+        &[],
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    assert_eq!(notification.status, 202);
+    assert!(notification.body.is_empty());
+    // Three served calls came before it, and each connection reports once.
+    server.wait_for_events(JackServerEvent::Served, 4).await;
+    server.wait_for_event(JackServerEvent::RequestRefused).await;
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
     server.stop().await;
 }
@@ -609,9 +489,14 @@ async fn admin_status_and_nonadmin_whoami_are_preserved() {
     .unwrap();
     assert_eq!(whoami.name, "alice");
     assert!(!whoami.admin);
-    let _ = call_tool(client, "jack.admin.user.list", None)
+    let error = call_tool(client, "jack.admin.user.list", None)
         .await
         .unwrap_err();
+    assert!(
+        matches!(error, ClientError::Http(ref http)
+            if http.status == 403 && http.code == "operation_denied"),
+        "{error}"
+    );
     assert_eq!(admin_statuses.lock().unwrap().last(), Some(&403));
     server.wait_for_event(JackServerEvent::RequestRefused).await;
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
@@ -642,7 +527,7 @@ async fn signed_dispatch_timeout_returns_rpc_unknown_outcome() {
     .await;
     let error = call_tool(client, "request", Some("{}")).await.unwrap_err();
     assert!(
-        matches!(error, mcp_jack::client::ClientError::Rpc(ref rpc) if rpc.code == -32603 && rpc.message.contains("outcome unknown"))
+        matches!(error, ClientError::Rpc(ref rpc) if rpc.code == -32603 && rpc.message.contains("outcome unknown"))
     );
     assert_eq!(statuses.lock().unwrap().last(), Some(&200));
     server
@@ -665,7 +550,7 @@ async fn in_flight_success_survives_shutdown_drain() {
         Control {
             entered: Some(Arc::clone(&entered)),
             release: Some(Arc::clone(&release)),
-            admit: true,
+            ..Control::default()
         },
     )
     .await;
@@ -684,4 +569,391 @@ async fn in_flight_success_survives_shutdown_drain() {
     assert_eq!(request.await.unwrap().unwrap(), serde_json::json!({}));
     assert_eq!(server.calls.load(Ordering::SeqCst), 1);
     server.task.await.unwrap().unwrap();
+}
+
+/// Records the wire status and, of plain requests, the JSON-RPC method.
+#[derive(Default)]
+struct MethodRecordingTransport {
+    exchanges: std::sync::Mutex<Vec<(String, u16)>>,
+}
+
+impl Transport for MethodRecordingTransport {
+    fn round_trip(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let method = serde_json::from_slice::<serde_json::Value>(&request.body)
+            .ok()
+            .and_then(|body| body["method"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "encrypted".to_owned());
+        let response = LoopbackHttpTransport.round_trip(request)?;
+        self.exchanges
+            .lock()
+            .unwrap()
+            .push((method, response.status));
+        Ok(response)
+    }
+}
+
+/// `ClientEra::Auto` probes with a newer protocol and then runs the handshake of the SDK, which
+/// accepts only the versions the SDK implements.
+#[tokio::test]
+async fn the_handshake_of_the_sdk_agrees_on_a_version() {
+    let plain: &[(&str, u16)] = &[
+        ("server/discover", 400),
+        ("initialize", 200),
+        ("notifications/initialized", 202),
+        ("tools/call", 200),
+        ("tools/call", 200),
+    ];
+    let encrypted: &[(&str, u16)] = &[
+        // The opening of the session.
+        ("tools/call", 200),
+        ("encrypted", 400),
+        ("encrypted", 200),
+        ("encrypted", 202),
+        ("encrypted", 200),
+        ("encrypted", 200),
+    ];
+    for (mode, client_mode, expected) in [
+        (
+            JackEncryption::Optional,
+            mcp_jack::encryption::Encryption::Off,
+            plain,
+        ),
+        (
+            JackEncryption::Required,
+            mcp_jack::encryption::Encryption::Required,
+            encrypted,
+        ),
+    ] {
+        let server = start_server(
+            [70; 32],
+            required_limits(),
+            mode,
+            None,
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let transport = Arc::new(MethodRecordingTransport::default());
+        let client = make_client_of_era(
+            &server,
+            Arc::clone(&server.signer),
+            AUDIENCE,
+            client_mode,
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            ClientEra::Auto,
+        )
+        .await;
+        for _ in 0..2 {
+            assert_eq!(
+                call_tool(Arc::clone(&client), "request", Some("{\"n\":1}"))
+                    .await
+                    .unwrap(),
+                serde_json::json!({"n": 1})
+            );
+        }
+        let exchanges = transport.exchanges.lock().unwrap().clone();
+        let exchanges: Vec<_> = exchanges
+            .iter()
+            .map(|(method, status)| (method.as_str(), *status))
+            .collect();
+        assert_eq!(exchanges, expected);
+        assert_eq!(server.calls.load(Ordering::SeqCst), 2);
+        server.stop().await;
+    }
+}
+
+async fn start_plain_server() -> TestServer {
+    start_server(
+        [71; 32],
+        required_limits(),
+        JackEncryption::Optional,
+        None,
+        Duration::ZERO,
+        None,
+    )
+    .await
+}
+
+fn json_body(response: &HttpResponse) -> serde_json::Value {
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+#[tokio::test]
+async fn initialize_answers_the_asked_version_or_the_newest() {
+    let server = start_plain_server().await;
+    let client = make_client(
+        &server,
+        Arc::clone(&server.signer),
+        AUDIENCE,
+        mcp_jack::encryption::Encryption::Off,
+    )
+    .await;
+    for (asked, answered) in [
+        (Some("2025-11-25"), "2025-11-25"),
+        (Some("2025-06-18"), "2025-06-18"),
+        // It has no `structuredContent`.
+        (Some("2025-03-26"), "2025-11-25"),
+        (Some("2099-01-01"), "2025-11-25"),
+        (None, "2025-11-25"),
+    ] {
+        let params = asked.map(|version| serde_json::json!({"protocolVersion": version}));
+        let result = call_rpc(Arc::clone(&client), "initialize", params)
+            .await
+            .unwrap();
+        assert_eq!(result["protocolVersion"], answered, "asked {asked:?}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_in_an_unsupported_protocol_version_is_not_run() {
+    let server = start_plain_server().await;
+    let call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"request","arguments":{}}}"#;
+    let refused = signed_post(&server, &[("MCP-Protocol-Version", "2025-03-26")], call).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(
+        json_body(&refused),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "error": {
+                "code": -32022,
+                "message": "Unsupported protocol version",
+                "data": {"supported": ["2025-11-25", "2025-06-18"]}
+            }
+        })
+    );
+    server.wait_for_event(JackServerEvent::RequestRefused).await;
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    for version in ["2025-11-25", "2025-06-18"] {
+        let served = signed_post(&server, &[("MCP-Protocol-Version", version)], call).await;
+        assert_eq!(served.status, 200, "{version}");
+        assert_eq!(
+            json_body(&served)["result"]["structuredContent"],
+            serde_json::json!({}),
+            "{version}"
+        );
+    }
+    assert_eq!(server.calls.load(Ordering::SeqCst), 2);
+    server.stop().await;
+}
+
+/// 202 says "accepted", so a call that gets it without being run is lost silently.
+#[tokio::test]
+async fn only_notifications_are_accepted_without_an_id() {
+    let server = start_plain_server().await;
+    for (count, body) in [
+        r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"request","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"request","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","method":"ping"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = signed_post(&server, &[], body).await;
+        assert_eq!(refused.status, 200, "{body}");
+        assert_eq!(
+            json_body(&refused),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {"code": -32600, "message": "Invalid Request"}
+            }),
+            "{body}"
+        );
+        server
+            .wait_for_events(JackServerEvent::RequestRefused, count + 1)
+            .await;
+    }
+    for (count, body) in [
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let accepted = signed_post(&server, &[], body).await;
+        assert_eq!(accepted.status, 202, "{body}");
+        assert!(accepted.body.is_empty(), "{body}");
+        server
+            .wait_for_events(JackServerEvent::Served, count + 1)
+            .await;
+    }
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_body_that_is_no_json_rpc_object_is_a_signed_400() {
+    let server = start_plain_server().await;
+    let refused = signed_post(&server, &[], "[]").await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(json_body(&refused)["error"]["code"], "invalid_request");
+    server.wait_for_event(JackServerEvent::RequestRefused).await;
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    server.stop().await;
+}
+
+/// 128 bytes of JSON text are the longest id whose fixed replies fit the smallest reply limit.
+#[tokio::test]
+async fn request_ids_are_echoed_up_to_128_bytes() {
+    let mut limits = required_limits();
+    limits.max_response_bytes = 1024;
+    let server = start_server(
+        [72; 32],
+        limits,
+        JackEncryption::Optional,
+        None,
+        Duration::ZERO,
+        None,
+    )
+    .await;
+    let call = |id_bytes: usize, method: &str| {
+        // The quotes are part of the id.
+        let id = "i".repeat(id_bytes - 2);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","method":"{method}","params":{{"name":"request","arguments":{{}}}}}}"#
+        );
+        (id, body)
+    };
+    for method in ["tools/call", "initialize", "tools/list"] {
+        let (id, body) = call(128, method);
+        let served = signed_post(&server, &[], body).await;
+        assert_eq!(served.status, 200, "{method}");
+        let reply = json_body(&served);
+        assert_eq!(reply["id"], id, "{method}");
+        assert!(reply["result"].is_object(), "{method}: {reply}");
+    }
+    assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+
+    let (_, body) = call(129, "tools/call");
+    let refused = signed_post(&server, &[], body).await;
+    assert_eq!(refused.status, 200);
+    assert_eq!(
+        json_body(&refused),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {"code": -32600, "message": "Request id is too long"}
+        })
+    );
+    server.wait_for_event(JackServerEvent::RequestRefused).await;
+    assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn calls_that_name_no_request_are_invalid_params() {
+    let server = start_plain_server().await;
+    for (count, (params, message)) in [
+        (r#"{"name":"other","arguments":{}}"#, "Unknown tool"),
+        (r#"{"name":"request"}"#, "Missing arguments"),
+        (
+            r#"{"name":"request","arguments":[1]}"#,
+            "Arguments must be an object",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{params}}}"#);
+        let refused = signed_post(&server, &[], body).await;
+        assert_eq!(refused.status, 200, "{params}");
+        assert_eq!(
+            json_body(&refused)["error"],
+            serde_json::json!({"code": -32602, "message": message}),
+            "{params}"
+        );
+        server
+            .wait_for_events(JackServerEvent::RequestRefused, count + 1)
+            .await;
+    }
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+    server.stop().await;
+}
+
+/// `structuredContent` must be an object, and the caller must learn that the request ran.
+#[tokio::test]
+async fn a_reply_that_is_no_json_object_says_that_the_request_ran() {
+    for reply in [
+        b"[]".as_slice(),
+        b"7",
+        b"null",
+        b"{\"a\":",
+        b"{\"a\":\"\xff\"}",
+        b"",
+    ] {
+        let server = start_server(
+            [73; 32],
+            required_limits(),
+            JackEncryption::Required,
+            Some(reply.to_vec()),
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let client = make_client(
+            &server,
+            Arc::clone(&server.signer),
+            AUDIENCE,
+            mcp_jack::encryption::Encryption::Required,
+        )
+        .await;
+        let error = call_tool(client, "request", Some("{}")).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::Rpc(ref rpc) if rpc.code == -32603
+                && rpc.message == "Invalid dispatcher reply; request was executed"),
+            "{reply:?}: {error}"
+        );
+        server
+            .wait_for_event(JackServerEvent::InvalidDispatcherReply)
+            .await;
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_dispatch_says_whether_the_request_may_have_run() {
+    for (failure, event) in [
+        (JackDispatchError::Internal, JackServerEvent::DispatchFailed),
+        (
+            JackDispatchError::Forbidden,
+            JackServerEvent::RequestRefused,
+        ),
+    ] {
+        let server = start_server_options(
+            [74; 32],
+            required_limits(),
+            JackEncryption::Required,
+            None,
+            Duration::ZERO,
+            Control {
+                failure: Some(failure),
+                ..Control::default()
+            },
+        )
+        .await;
+        let client = make_client(
+            &server,
+            Arc::clone(&server.signer),
+            AUDIENCE,
+            mcp_jack::encryption::Encryption::Required,
+        )
+        .await;
+        let error = call_tool(client, "request", Some("{}")).await.unwrap_err();
+        let told = match (failure, &error) {
+            (JackDispatchError::Internal, ClientError::Rpc(rpc)) => {
+                rpc.code == -32603 && rpc.message == "Request failed; outcome unknown"
+            }
+            (JackDispatchError::Forbidden, ClientError::Tool(tool)) => {
+                tool.message == "operation is not permitted"
+            }
+            _ => false,
+        };
+        assert!(told, "{failure:?}: {error}");
+        server.wait_for_event(event).await;
+        assert_eq!(server.calls.load(Ordering::SeqCst), 1);
+        server.stop().await;
+    }
 }

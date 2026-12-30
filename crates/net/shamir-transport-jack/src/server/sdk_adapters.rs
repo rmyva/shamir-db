@@ -5,11 +5,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mcp_jack::encoding::{encode_b64url, key_id};
 use mcp_jack::error::JackError;
+use mcp_jack::server::nonce::{NonceAdmission, NonceAdmissionError, NonceDecision};
 use mcp_jack::server::state::{RegistryEntry, StateEdit, StateStore, StateView};
 use mcp_jack::server::verify::{NativeCall, NativeResult, NativeTools, TOOL_WHOAMI};
 
+use crate::config::JackEncryption;
 use crate::dispatch::JackKeyStore;
 use crate::nonce::BoundedNonceAdmission;
+
+/// How far the signing time of a request may be from the clock of the verifier.
+pub(super) const WINDOW_SECONDS: i64 = 30;
 
 pub(super) fn unix_seconds() -> i64 {
     SystemTime::now()
@@ -61,22 +66,36 @@ impl StateStore for KeyState {
     }
 }
 
-pub(super) struct SdkNonceAdapter {
-    pub(super) bounded: Arc<BoundedNonceAdmission>,
-    pub(super) start: i64,
-    pub(super) window: i64,
+/// The earliest signing time accepted by a listener that started at `start` (Unix seconds).
+///
+/// Nonces are forgotten with the process. A plain request signed up to one window after the start
+/// may come from a clock that is ahead and may have run before the restart, so it is refused.
+/// Encrypted sessions end with the process, so `Required` needs no margin; the nonce admission
+/// does not see which requests were encrypted, so the margin covers all of `Optional`. The start
+/// lies somewhere inside the second `start`, therefore the end of the window is refused as well.
+pub(super) fn earliest_signing_time(encryption: JackEncryption, start: i64) -> i64 {
+    match encryption {
+        JackEncryption::Required => start,
+        JackEncryption::Optional => start.saturating_add(WINDOW_SECONDS + 1),
+    }
 }
-impl mcp_jack::server::nonce::NonceAdmission for SdkNonceAdapter {
+
+/// The bounded store behind the rule of [`earliest_signing_time`].
+pub(super) struct SdkNonceAdapter {
+    pub(super) bounded: BoundedNonceAdmission,
+    pub(super) signed_from: i64,
+}
+impl NonceAdmission for SdkNonceAdapter {
     fn admit_nonce(
         &self,
         kid: &str,
         nonce: &str,
         now: i64,
         retain_until: i64,
-    ) -> Result<mcp_jack::server::nonce::NonceDecision, mcp_jack::server::nonce::NonceAdmissionError>
-    {
-        if retain_until.saturating_sub(self.window) < self.start {
-            return Err(mcp_jack::server::nonce::NonceAdmissionError::Unavailable);
+    ) -> Result<NonceDecision, NonceAdmissionError> {
+        // The SDK passes the signing time plus the window.
+        if retain_until.saturating_sub(WINDOW_SECONDS) < self.signed_from {
+            return Err(NonceAdmissionError::Unavailable);
         }
         self.bounded.decide(kid, nonce, now, retain_until)
     }

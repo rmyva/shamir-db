@@ -1,11 +1,15 @@
-//! Configuration and bounded-admission regressions.
+//! Configuration, per-host admission and nonce store regressions.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Barrier};
+use std::thread;
 use std::time::Duration;
 
-use crate::{BoundedNonceAdmission, JackConfigError, JackEncryption, JackLimits, JackServerConfig};
 use mcp_jack::server::nonce::{NonceAdmissionError, NonceDecision};
+use tokio::sync::Semaphore;
+
+use crate::admission::{AddressAdmission, AddressRefusal};
+use crate::{BoundedNonceAdmission, JackConfigError, JackEncryption, JackLimits, JackServerConfig};
 
 fn config() -> JackServerConfig {
     JackServerConfig::new(
@@ -16,447 +20,390 @@ fn config() -> JackServerConfig {
     .unwrap()
 }
 
+/// The answer to the default limits with one change.
+fn with_change(change: impl FnOnce(&mut JackLimits)) -> Result<(), JackConfigError> {
+    let mut limits = JackLimits::default();
+    change(&mut limits);
+    config().with_limits(limits).map(|_| ())
+}
+
+fn host(last: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, last))
+}
+
 #[test]
 fn optional_encryption_rejects_public_addresses_and_accepts_loopback() {
-    assert!(JackServerConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8080),
-        "aud",
-        JackEncryption::Optional
-    )
-    .is_err());
-    assert!(JackServerConfig::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
-        "aud",
-        JackEncryption::Optional
-    )
-    .is_ok());
+    let optional = |ip| {
+        JackServerConfig::new(
+            SocketAddr::new(IpAddr::V4(ip), 8080),
+            "aud",
+            JackEncryption::Optional,
+        )
+    };
+    assert!(matches!(
+        optional(Ipv4Addr::UNSPECIFIED),
+        Err(JackConfigError::OptionalEncryptionRequiresLoopback)
+    ));
+    assert!(optional(Ipv4Addr::LOCALHOST).is_ok());
 }
 
 #[test]
-fn limits_default_buffer_and_named_validation_errors() {
+fn empty_and_control_character_audiences_are_rejected() {
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    assert!(matches!(
-        JackServerConfig::new(address, "", JackEncryption::Required),
-        Err(JackConfigError::InvalidAudience)
-    ));
-    assert!(matches!(
-        JackServerConfig::new(address, "bad\naud", JackEncryption::Required),
-        Err(JackConfigError::InvalidAudience)
-    ));
-    let config = config();
-    assert_eq!(config.limits().max_buffered_bytes, 64 * 1024 * 1024);
-
-    macro_rules! rejects {
-        ($limits:expr, $error:pat) => {
-            assert!(matches!(config.clone().with_limits($limits), Err($error)));
-        };
+    for audience in ["", "bad\naud"] {
+        assert!(matches!(
+            JackServerConfig::new(address, audience, JackEncryption::Required),
+            Err(JackConfigError::InvalidAudience)
+        ));
     }
+}
 
-    rejects!(
-        JackLimits {
-            max_buffered_bytes: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
+#[test]
+fn head_and_reply_limits_have_a_lower_bound() {
+    assert_eq!(
+        with_change(|limits| limits.max_head_bytes = 8191),
+        Err(JackConfigError::HeadTooSmall)
     );
-    rejects!(
-        JackLimits {
-            max_body_bytes: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
+    assert_eq!(with_change(|limits| limits.max_head_bytes = 8192), Ok(()));
+    assert_eq!(
+        with_change(|limits| limits.max_response_bytes = 1023),
+        Err(JackConfigError::ReplyTooSmall)
     );
-    rejects!(
-        JackLimits {
-            max_buffered_bytes: 15 * 1024 * 1024,
-            ..Default::default()
-        },
-        JackConfigError::BufferTooSmall
+    assert_eq!(
+        with_change(|limits| limits.max_response_bytes = 1024),
+        Ok(())
     );
+}
 
-    let permit_limit = tokio::sync::Semaphore::MAX_PERMITS as usize;
-    rejects!(
-        JackLimits {
-            max_headers: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_buffered_bytes: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_connections: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_requests: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_per_address: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_requests_per_address: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_nonces_per_key: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-    rejects!(
-        JackLimits {
-            max_nonces_total: permit_limit + 1,
-            ..Default::default()
-        },
-        JackConfigError::CountLimitTooLarge
-    );
-
-    rejects!(
-        JackLimits {
-            max_headers: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-    rejects!(
-        JackLimits {
-            max_connections: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-    rejects!(
-        JackLimits {
-            max_requests: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-    rejects!(
-        JackLimits {
-            max_per_address: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-    rejects!(
-        JackLimits {
-            max_requests_per_address: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-    rejects!(
-        JackLimits {
-            max_nonces_per_key: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-    rejects!(
-        JackLimits {
-            max_nonces_total: 0,
-            ..Default::default()
-        },
-        JackConfigError::ZeroLimit
-    );
-
-    rejects!(
-        JackLimits {
-            head_timeout: Duration::ZERO,
-            ..Default::default()
-        },
-        JackConfigError::ZeroTimeout
-    );
-    rejects!(
-        JackLimits {
-            body_timeout: Duration::ZERO,
-            ..Default::default()
-        },
-        JackConfigError::ZeroTimeout
-    );
-    rejects!(
-        JackLimits {
-            dispatch_timeout: Duration::ZERO,
-            ..Default::default()
-        },
-        JackConfigError::ZeroTimeout
-    );
-    rejects!(
-        JackLimits {
-            write_timeout: Duration::ZERO,
-            ..Default::default()
-        },
-        JackConfigError::ZeroTimeout
-    );
-    rejects!(
-        JackLimits {
-            connection_drain_timeout: Duration::ZERO,
-            ..Default::default()
-        },
-        JackConfigError::ZeroTimeout
-    );
-    rejects!(
-        JackLimits {
-            per_address_window: Duration::ZERO,
-            ..Default::default()
-        },
-        JackConfigError::ZeroTimeout
-    );
-
-    let too_long = Duration::from_secs(86_401);
-    rejects!(
-        JackLimits {
-            head_timeout: too_long,
-            ..Default::default()
-        },
-        JackConfigError::DurationTooLong
-    );
-    rejects!(
-        JackLimits {
-            body_timeout: too_long,
-            ..Default::default()
-        },
-        JackConfigError::DurationTooLong
-    );
-    rejects!(
-        JackLimits {
-            dispatch_timeout: too_long,
-            ..Default::default()
-        },
-        JackConfigError::DurationTooLong
-    );
-    rejects!(
-        JackLimits {
-            write_timeout: too_long,
-            ..Default::default()
-        },
-        JackConfigError::DurationTooLong
-    );
-    rejects!(
-        JackLimits {
-            connection_drain_timeout: too_long,
-            ..Default::default()
-        },
-        JackConfigError::DurationTooLong
-    );
-    rejects!(
-        JackLimits {
-            per_address_window: too_long,
-            ..Default::default()
-        },
-        JackConfigError::DurationTooLong
-    );
-    rejects!(
-        JackLimits {
-            max_head_bytes: 8191,
-            ..Default::default()
-        },
-        JackConfigError::HeadTooSmall
-    );
-    rejects!(
-        JackLimits {
-            max_response_bytes: 1023,
-            ..Default::default()
-        },
-        JackConfigError::ReplyTooSmall
-    );
-
-    let over_u32 = (u32::MAX as usize).checked_add(1);
-    if let Some(over_u32) = over_u32 {
-        rejects!(
-            JackLimits {
-                max_body_bytes: over_u32,
-                max_buffered_bytes: over_u32,
-                ..Default::default()
-            },
-            JackConfigError::ByteLimitTooLarge
+#[test]
+fn zero_and_oversized_counts_are_refused_by_name() {
+    let counts: [fn(&mut JackLimits) -> &mut usize; 9] = [
+        |limits| &mut limits.max_headers,
+        |limits| &mut limits.max_body_bytes,
+        |limits| &mut limits.max_buffered_bytes,
+        |limits| &mut limits.max_connections,
+        |limits| &mut limits.max_requests,
+        |limits| &mut limits.max_per_address,
+        |limits| &mut limits.max_requests_per_address,
+        |limits| &mut limits.max_nonces_per_key,
+        |limits| &mut limits.max_nonces_total,
+    ];
+    for (index, count) in counts.into_iter().enumerate() {
+        assert_eq!(
+            with_change(|limits| *count(limits) = 0),
+            Err(JackConfigError::ZeroLimit),
+            "count {index}"
+        );
+        assert_eq!(
+            with_change(|limits| *count(limits) = Semaphore::MAX_PERMITS + 1),
+            Err(JackConfigError::CountLimitTooLarge),
+            "count {index}"
         );
     }
-    assert!(config
-        .with_limits(JackLimits {
-            per_address_window: Duration::from_secs(86_400),
-            ..Default::default()
-        })
-        .is_ok());
-}
-
-#[test]
-fn address_limits_use_lockout_host_keys_and_u128_windows() {
-    let admission = Arc::new(crate::admission::AddressAdmission::with_limits(
-        1,
-        1,
-        Duration::from_secs(30),
-    ));
-    let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
-    let first = admission.admit(peer).unwrap();
-    assert!(matches!(
-        admission.admit(mapped_loopback),
-        Err(crate::admission::AddressRefusal::Active)
-    ));
-    drop(first);
-    assert!(matches!(
-        admission.admit(peer),
-        Err(crate::admission::AddressRefusal::Rate)
-    ));
-
-    let canonical = Arc::new(crate::admission::AddressAdmission::with_limits(
-        4,
-        1,
-        Duration::from_secs(60),
-    ));
-    let v6_a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
-    let v6_b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
-    assert!(canonical.admit(v6_a).is_ok());
-    assert!(matches!(
-        canonical.admit(v6_b),
-        Err(crate::admission::AddressRefusal::Rate)
-    ));
-    let mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped());
-    let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-    assert!(canonical.admit(mapped).is_ok());
-    assert!(matches!(
-        canonical.admit(v4),
-        Err(crate::admission::AddressRefusal::Rate)
-    ));
-    assert!(canonical
-        .admit(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-        .is_ok());
-    drop(canonical);
-
-    let window_peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8));
-    assert!(admission.reserve_request(window_peer, 4));
-    assert!(admission.reserve_request(window_peer, 5));
-    assert!(!admission.reserve_request(window_peer, 4));
     assert_eq!(
-        crate::admission::AddressAdmission::window_index_for(
-            Duration::from_secs(u32::MAX as u64 + 1),
-            Duration::from_secs(1),
-        ),
-        u32::MAX as u128 + 1
+        with_change(|limits| limits.max_connections = Semaphore::MAX_PERMITS),
+        Ok(())
     );
 }
 
 #[test]
-fn simultaneous_address_token_drops_remove_idle_counters() {
-    let admission = Arc::new(crate::admission::AddressAdmission::with_limits(
-        2,
-        4,
-        Duration::from_secs(30),
-    ));
-    let address = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
-    let first = admission.admit(address).unwrap();
-    let second = admission.admit(address).unwrap();
-    let barrier = Arc::new(Barrier::new(3));
-    let first_thread = {
-        let barrier = Arc::clone(&barrier);
-        std::thread::spawn(move || {
-            barrier.wait();
-            drop(first);
-        })
-    };
-    let second_thread = {
-        let barrier = Arc::clone(&barrier);
-        std::thread::spawn(move || {
-            barrier.wait();
-            drop(second);
-        })
-    };
-    barrier.wait();
-    first_thread.join().unwrap();
-    second_thread.join().unwrap();
-    assert!(!admission.has_active_counter(address));
+fn zero_and_overlong_durations_are_refused_by_name() {
+    let durations: [fn(&mut JackLimits) -> &mut Duration; 6] = [
+        |limits| &mut limits.head_timeout,
+        |limits| &mut limits.body_timeout,
+        |limits| &mut limits.dispatch_timeout,
+        |limits| &mut limits.write_timeout,
+        |limits| &mut limits.connection_drain_timeout,
+        |limits| &mut limits.per_address_window,
+    ];
+    let day = Duration::from_secs(24 * 60 * 60);
+    for (index, duration) in durations.into_iter().enumerate() {
+        assert_eq!(
+            with_change(|limits| *duration(limits) = Duration::ZERO),
+            Err(JackConfigError::ZeroTimeout),
+            "duration {index}"
+        );
+        assert_eq!(
+            with_change(|limits| *duration(limits) = day + Duration::from_nanos(1)),
+            Err(JackConfigError::DurationTooLong),
+            "duration {index}"
+        );
+        assert_eq!(
+            with_change(|limits| *duration(limits) = day),
+            Ok(()),
+            "duration {index}"
+        );
+    }
 }
 
 #[test]
-fn bounded_nonces_enforce_capacity_and_replay_priority() {
+fn body_budget_defaults_to_64_mib_and_holds_at_least_one_body() {
+    assert_eq!(JackLimits::default().max_buffered_bytes, 64 * 1024 * 1024);
+    let body = JackLimits::default().max_body_bytes;
+    assert_eq!(
+        with_change(|limits| limits.max_buffered_bytes = body - 1),
+        Err(JackConfigError::BufferTooSmall)
+    );
+    assert_eq!(
+        with_change(|limits| limits.max_buffered_bytes = body),
+        Ok(())
+    );
+    // Only where `usize` can hold more than one charge can.
+    if let Ok(too_large) = usize::try_from(u64::from(u32::MAX) + 1) {
+        assert_eq!(
+            with_change(|limits| {
+                limits.max_body_bytes = too_large;
+                limits.max_buffered_bytes = too_large;
+            }),
+            Err(JackConfigError::BodyLimitTooLarge)
+        );
+        assert_eq!(
+            with_change(|limits| limits.max_buffered_bytes = too_large),
+            Ok(())
+        );
+    }
+}
+
+/// The rule of `host_of` in `shamir-connect/src/server/limits/lockout.rs`.
+#[test]
+fn hosts_are_counted_by_the_rule_of_the_shamir_connect_lockout() {
+    let same_host = [
+        ("2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:ffff"),
+        ("192.0.2.1", "::ffff:192.0.2.1"),
+    ];
+    for (first, second) in same_host {
+        let admission = Arc::new(AddressAdmission::with_limits(1, 9, Duration::from_secs(30)));
+        let token = admission.admit(first.parse().unwrap()).unwrap();
+        assert!(
+            matches!(
+                admission.admit(second.parse().unwrap()),
+                Err(AddressRefusal::Active)
+            ),
+            "{second}"
+        );
+        drop(token);
+        assert!(admission.admit(second.parse().unwrap()).is_ok(), "{second}");
+    }
+    let other_host = [
+        ("2001:db8:1:2::1", "2001:db8:1:3::1"),
+        ("192.0.2.1", "192.0.2.2"),
+    ];
+    for (first, second) in other_host {
+        let admission = Arc::new(AddressAdmission::with_limits(1, 9, Duration::from_secs(30)));
+        let _token = admission.admit(first.parse().unwrap()).unwrap();
+        assert!(admission.admit(second.parse().unwrap()).is_ok(), "{second}");
+    }
+}
+
+#[test]
+fn active_and_rate_limits_are_distinct_and_refill_in_a_later_window() {
+    let admission = AddressAdmission::with_limits(1, 2, Duration::from_secs(30));
+    assert_eq!(admission.reserve(host(1), 5), Ok(()));
+    assert_eq!(admission.reserve(host(1), 5), Err(AddressRefusal::Active));
+    admission.release(host(1), 5);
+    assert_eq!(admission.reserve(host(1), 5), Ok(()));
+    admission.release(host(1), 5);
+    assert_eq!(admission.reserve(host(1), 5), Err(AddressRefusal::Rate));
+    // A clock read before the change of the window counts in the newer one.
+    assert_eq!(admission.reserve(host(1), 6), Ok(()));
+    admission.release(host(1), 6);
+    assert_eq!(admission.reserve(host(1), 5), Ok(()));
+    admission.release(host(1), 6);
+    assert_eq!(admission.reserve(host(1), 6), Err(AddressRefusal::Rate));
+}
+
+#[test]
+fn window_numbers_do_not_saturate_at_32_bits() {
+    assert_eq!(
+        AddressAdmission::window_number_at(
+            Duration::from_secs(u64::from(u32::MAX) + 1),
+            Duration::from_secs(1),
+        ),
+        u64::from(u32::MAX) + 1
+    );
+}
+
+#[test]
+fn a_new_window_forgets_idle_hosts_and_keeps_active_ones() {
+    let admission = AddressAdmission::with_limits(2, 9, Duration::from_secs(30));
+    admission.reserve(host(1), 1).unwrap();
+    admission.release(host(1), 1);
+    admission.reserve(host(2), 1).unwrap();
+    // The window of the idle host still runs, so its requests stay counted.
+    assert!(admission.tracks(host(1)));
+
+    admission.reserve(host(3), 2).unwrap();
+    assert!(!admission.tracks(host(1)));
+    assert!(admission.tracks(host(2)));
+
+    // A connection that outlived its window leaves nothing behind.
+    admission.release(host(2), 2);
+    assert!(!admission.tracks(host(2)));
+}
+
+/// Two tokens dropped at once left a zero counter behind when each saw the other's reference.
+#[test]
+fn simultaneous_token_drops_leave_no_host_behind() {
+    let admission = AddressAdmission::with_limits(2, usize::MAX, Duration::from_secs(30));
+    for window in 1..500 {
+        admission.reserve(host(1), window).unwrap();
+        admission.reserve(host(1), window).unwrap();
+        let barrier = Barrier::new(2);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    admission.release(host(1), window);
+                });
+            }
+        });
+        admission.reserve(host(2), window + 1).unwrap();
+        assert!(!admission.tracks(host(1)), "window {window}");
+        admission.release(host(2), window + 1);
+    }
+}
+
+#[test]
+fn concurrent_admissions_never_pass_the_active_limit() {
+    let admission = AddressAdmission::with_limits(3, usize::MAX, Duration::from_secs(30));
+    let barrier = Barrier::new(8);
+    let admitted: usize = thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    usize::from(admission.reserve(host(1), 1).is_ok())
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .sum()
+    });
+    assert_eq!(admitted, 3);
+}
+
+#[test]
+fn bounded_nonces_enforce_per_key_and_total_capacity_with_replay_priority() {
     let nonces = BoundedNonceAdmission::new(2, 1).unwrap();
-    assert!(matches!(
+    assert_eq!(
         nonces.decide("alice", "one", 10, 20),
         Ok(NonceDecision::Recorded)
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         nonces.decide("alice", "one", 10, 20),
         Ok(NonceDecision::Replay)
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         nonces.decide("alice", "two", 10, 20),
         Err(NonceAdmissionError::Unavailable)
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
         nonces.decide("bob", "one", 10, 20),
         Ok(NonceDecision::Recorded)
-    ));
-    assert!(matches!(
+    );
+    assert_eq!(
+        nonces.decide("alice", "one", 10, 20),
+        Ok(NonceDecision::Replay)
+    );
+    assert_eq!(
         nonces.decide("carol", "one", 10, 20),
         Err(NonceAdmissionError::Unavailable)
-    ));
+    );
     assert_eq!(nonces.purge(20), 2);
-    assert!(matches!(
+    assert_eq!(
         nonces.decide("carol", "one", 21, 30),
         Ok(NonceDecision::Recorded)
-    ));
+    );
     assert_eq!(nonces.purge(31), 0);
     assert_eq!(nonces.retained(), 0);
 }
 
 #[test]
-fn purged_nonce_cannot_be_recreated_by_a_late_signature_copy() {
+fn a_late_copy_is_not_recorded_again_after_the_purge() {
     let nonces = BoundedNonceAdmission::new(4, 2).unwrap();
-    assert!(matches!(
+    assert_eq!(
         nonces.decide("alice", "copy", 100, 110),
         Ok(NonceDecision::Recorded)
-    ));
-    let prior_until = nonces
-        .entries
-        .read_sync(&("alice".to_owned(), "copy".to_owned()), |_, until| *until);
-    assert_eq!(prior_until, Some(110));
-    assert!(matches!(
-        nonces.decide("alice", "copy", 150, 190),
+    );
+    // The last valid second is still remembered.
+    assert_eq!(nonces.purge(110), 1);
+    assert_eq!(
+        nonces.decide("alice", "copy", 109, 110),
+        Ok(NonceDecision::Replay)
+    );
+    // The copy read its clock in second 109 and arrives after the purge of second 111.
+    assert_eq!(nonces.purge(111), 0);
+    assert_eq!(
+        nonces.decide("alice", "copy", 109, 110),
         Err(NonceAdmissionError::Unavailable)
-    ));
+    );
     assert_eq!(nonces.retained(), 0);
-    assert!(matches!(
-        nonces.decide("alice", "at-boundary", 150, 200),
+    // A signature that is still valid at the purge time is new.
+    assert_eq!(
+        nonces.decide("alice", "fresh", 109, 111),
         Ok(NonceDecision::Recorded)
-    ));
+    );
+    // The purge that another request causes counts as well.
+    assert_eq!(
+        nonces.decide("bob", "later", 120, 150),
+        Ok(NonceDecision::Recorded)
+    );
+    assert_eq!(
+        nonces.decide("alice", "fresh", 109, 111),
+        Err(NonceAdmissionError::Unavailable)
+    );
 }
 
 #[test]
-fn reply_limit_below_fixed_replies_is_refused() {
-    assert!(matches!(
-        config().with_limits(JackLimits {
-            max_response_bytes: 1023,
-            ..JackLimits::default()
-        }),
-        Err(JackConfigError::ReplyTooSmall)
-    ));
-    assert!(config()
-        .with_limits(JackLimits {
-            max_response_bytes: 1024,
-            ..JackLimits::default()
-        })
-        .is_ok());
+fn an_expired_nonce_gives_its_slots_back() {
+    let nonces = BoundedNonceAdmission::new(1, 1).unwrap();
+    for start in [0, 100, 200] {
+        assert_eq!(
+            nonces.decide("alice", "one", start, start + 10),
+            Ok(NonceDecision::Recorded)
+        );
+        // Refused by the total: it must not leave a counter that takes a slot later.
+        assert_eq!(
+            nonces.decide("bob", "one", start, start + 10),
+            Err(NonceAdmissionError::Unavailable)
+        );
+        assert_eq!(nonces.purge(start + 11), 0);
+        assert_eq!(
+            nonces.decide("bob", "one", start + 11, start + 20),
+            Ok(NonceDecision::Recorded)
+        );
+    }
+}
+
+/// Admissions and purges race; no slot of the key or of the total may be lost or counted twice.
+#[test]
+fn concurrent_purges_lose_no_count() {
+    const PER_KEY: usize = 8;
+    let nonces = BoundedNonceAdmission::new(4 * PER_KEY, PER_KEY).unwrap();
+    let barrier = Barrier::new(4);
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            let (nonces, barrier) = (&nonces, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                for now in 0..500_i64 {
+                    let _ = nonces.decide("alice", &format!("{worker}-{now}"), now, now + 1);
+                }
+            });
+        }
+    });
+    assert_eq!(nonces.purge(1_000), 0);
+    for nonce in 0..PER_KEY {
+        assert_eq!(
+            nonces.decide("alice", &nonce.to_string(), 1_000, 1_030),
+            Ok(NonceDecision::Recorded)
+        );
+    }
+    assert_eq!(
+        nonces.decide("alice", "over", 1_000, 1_030),
+        Err(NonceAdmissionError::Unavailable)
+    );
+    assert_eq!(nonces.retained(), PER_KEY);
 }

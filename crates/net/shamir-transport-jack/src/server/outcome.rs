@@ -70,9 +70,10 @@ pub(super) fn mark_outcome(outcome: &AtomicU8, event: JackServerEvent) {
     }
 }
 
-pub(super) struct OutcomeGuard {
-    pub(super) outcome: Arc<AtomicU8>,
-    pub(super) observer: Arc<dyn JackServerObserver>,
+/// Reports the marked outcome of one connection when it is dropped.
+pub(crate) struct OutcomeGuard {
+    pub(crate) outcome: Arc<AtomicU8>,
+    pub(crate) observer: Arc<dyn JackServerObserver>,
 }
 impl Drop for OutcomeGuard {
     fn drop(&mut self) {

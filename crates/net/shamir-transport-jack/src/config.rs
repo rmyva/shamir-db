@@ -5,12 +5,15 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+
 /// Required or optional mcp-jack request encryption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JackEncryption {
     /// Reject plaintext requests in the Jack layer.
     Required,
-    /// Permit plaintext only when the listener binds a loopback address.
+    /// Permit plaintext only when the listener binds a loopback address. For the first 30
+    /// seconds after a start such a listener refuses every request (see the crate documentation).
     Optional,
 }
 
@@ -23,7 +26,10 @@ pub struct JackLimits {
     pub max_headers: usize,
     /// Maximum request body bytes.
     pub max_body_bytes: usize,
-    /// Maximum request body bytes retained across all in-flight connections (default 64 MiB); >= `max_body_bytes`.
+    /// Request body bytes that all connections together may hold, at least `max_body_bytes`.
+    /// A request is charged its declared length, or `max_body_bytes` without one, from its head
+    /// until its reply is built. The SDK copies a body while it verifies and decrypts it, so the
+    /// memory in use can be a small multiple of the charge.
     pub max_buffered_bytes: usize,
     /// Maximum signed response body bytes.
     pub max_response_bytes: usize,
@@ -106,11 +112,11 @@ pub enum JackServerEvent {
     BodyLimit,
     /// The wrapped application reply exceeded the configured byte cap.
     ReplyLimit,
-    /// The global request-body buffer budget was reached.
+    /// The shared budget for request bodies (`max_buffered_bytes`) had no room.
     BufferLimit,
-    /// A dispatcher returned bytes that are not a valid structured JSON reply.
+    /// The dispatcher executed the request but its reply was no JSON object.
     InvalidDispatcherReply,
-    /// Dispatch failed and the execution outcome may be unknown.
+    /// The dispatcher failed; whether the request was executed is unknown.
     DispatchFailed,
     /// Another malformed, incomplete, or unsupported request was refused.
     RequestRefused,
@@ -199,6 +205,9 @@ impl fmt::Debug for JackServerConfig {
 /// Every fixed reply and every error fits into this many bytes.
 const MIN_RESPONSE_BYTES: usize = 1024;
 
+/// Longest accepted deadline or rate window.
+const MAX_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+
 impl JackServerConfig {
     /// Constructs a listener config. Optional encryption on a public address is refused.
     pub fn new(
@@ -222,7 +231,7 @@ impl JackServerConfig {
         })
     }
 
-    /// Overrides listener limits; all admission bounds must be nonzero.
+    /// Overrides listener limits, or names the first rule they break.
     pub fn with_limits(mut self, limits: JackLimits) -> Result<Self, JackConfigError> {
         if limits.max_head_bytes < 8 * 1024 {
             return Err(JackConfigError::HeadTooSmall);
@@ -230,58 +239,43 @@ impl JackServerConfig {
         if limits.max_response_bytes < MIN_RESPONSE_BYTES {
             return Err(JackConfigError::ReplyTooSmall);
         }
-        if limits.max_body_bytes == 0 || limits.max_buffered_bytes == 0 {
+        let counts = [
+            limits.max_headers,
+            limits.max_body_bytes,
+            limits.max_buffered_bytes,
+            limits.max_connections,
+            limits.max_requests,
+            limits.max_per_address,
+            limits.max_requests_per_address,
+            limits.max_nonces_per_key,
+            limits.max_nonces_total,
+        ];
+        if counts.contains(&0) {
             return Err(JackConfigError::ZeroLimit);
+        }
+        if counts.iter().any(|count| *count > Semaphore::MAX_PERMITS) {
+            return Err(JackConfigError::CountLimitTooLarge);
+        }
+        // One request is charged by a single `u32` of permits.
+        if u32::try_from(limits.max_body_bytes).is_err() {
+            return Err(JackConfigError::BodyLimitTooLarge);
         }
         if limits.max_buffered_bytes < limits.max_body_bytes {
             return Err(JackConfigError::BufferTooSmall);
         }
-        if limits.max_body_bytes > u32::MAX as usize
-            || limits.max_buffered_bytes > u32::MAX as usize
-        {
-            return Err(JackConfigError::ByteLimitTooLarge);
-        }
-        let semaphore_limit = tokio::sync::Semaphore::MAX_PERMITS as usize;
-        if limits.max_buffered_bytes > semaphore_limit
-            || limits.max_headers > semaphore_limit
-            || limits.max_connections > semaphore_limit
-            || limits.max_requests > semaphore_limit
-            || limits.max_per_address > semaphore_limit
-            || limits.max_requests_per_address > semaphore_limit
-            || limits.max_nonces_per_key > semaphore_limit
-            || limits.max_nonces_total > semaphore_limit
-        {
-            return Err(JackConfigError::CountLimitTooLarge);
-        }
-        if limits.head_timeout.is_zero()
-            || limits.body_timeout.is_zero()
-            || limits.dispatch_timeout.is_zero()
-            || limits.write_timeout.is_zero()
-            || limits.connection_drain_timeout.is_zero()
-            || limits.per_address_window.is_zero()
-        {
+        let durations = [
+            limits.head_timeout,
+            limits.body_timeout,
+            limits.dispatch_timeout,
+            limits.write_timeout,
+            limits.connection_drain_timeout,
+            limits.per_address_window,
+        ];
+        if durations.iter().any(Duration::is_zero) {
             return Err(JackConfigError::ZeroTimeout);
         }
-        let max_duration = Duration::from_secs(24 * 60 * 60);
-        if limits.head_timeout > max_duration
-            || limits.body_timeout > max_duration
-            || limits.dispatch_timeout > max_duration
-            || limits.write_timeout > max_duration
-            || limits.connection_drain_timeout > max_duration
-            || limits.per_address_window > max_duration
-        {
+        if durations.iter().any(|duration| *duration > MAX_DURATION) {
             return Err(JackConfigError::DurationTooLong);
-        }
-        if limits.max_headers == 0
-            || limits.max_body_bytes == 0
-            || limits.max_connections == 0
-            || limits.max_requests == 0
-            || limits.max_per_address == 0
-            || limits.max_requests_per_address == 0
-            || limits.max_nonces_per_key == 0
-            || limits.max_nonces_total == 0
-        {
-            return Err(JackConfigError::ZeroLimit);
         }
         self.limits = limits;
         Ok(self)
@@ -338,20 +332,20 @@ pub enum JackConfigError {
     /// Fixed replies and errors must fit the response limit.
     #[error("mcp-jack max_response_bytes must be at least 1024")]
     ReplyTooSmall,
-    /// Request body budget is smaller than the largest permitted body.
+    /// The shared body budget is smaller than the largest permitted body.
     #[error("mcp-jack max_buffered_bytes must be at least max_body_bytes")]
     BufferTooSmall,
-    /// A body or aggregate buffer byte cap cannot be represented by the permit API.
-    #[error("mcp-jack body byte limits must not exceed u32::MAX")]
-    ByteLimitTooLarge,
-    /// A resource count exceeds Tokio's maximum semaphore permit count.
-    #[error("mcp-jack resource counts must not exceed Semaphore::MAX_PERMITS")]
+    /// One request body could not be charged against the shared budget.
+    #[error("mcp-jack max_body_bytes must be at most 4294967295")]
+    BodyLimitTooLarge,
+    /// A count or the shared body budget is over what a Tokio semaphore takes.
+    #[error("mcp-jack counts and max_buffered_bytes must be at most Semaphore::MAX_PERMITS")]
     CountLimitTooLarge,
-    /// A timeout or rate window was set to zero.
-    #[error("mcp-jack timeouts and rate windows must be nonzero")]
+    /// A timeout or the rate window was set to zero.
+    #[error("mcp-jack timeouts and the rate window must be nonzero")]
     ZeroTimeout,
-    /// A timeout or rate window exceeds one day.
-    #[error("mcp-jack durations must not exceed one day")]
+    /// A timeout or the rate window exceeds one day.
+    #[error("mcp-jack timeouts and the rate window must be at most one day")]
     DurationTooLong,
     /// A resource bound was set to zero.
     #[error("mcp-jack resource limits must be nonzero")]

@@ -3,11 +3,14 @@
 mod connection;
 mod endpoint;
 mod outcome;
+mod request;
 mod sdk_adapters;
 mod serve;
 
 #[cfg(test)]
-pub(crate) use connection::{serve_connection, write_deadline_channel};
+pub(crate) use connection::serve_connection;
 #[cfg(test)]
-pub(crate) use serve::{accept_with_retry, serve_at_start};
+pub(crate) use outcome::OutcomeGuard;
+#[cfg(test)]
+pub(crate) use serve::{accept_with_retry, request_handler, serve_from};
 pub use serve::{serve, JackServeError};
