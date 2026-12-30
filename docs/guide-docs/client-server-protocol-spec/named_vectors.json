@@ -4504,6 +4504,289 @@
       }
     },
     {
+      "name": "read_log",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_log",
+        "LogSource:file",
+        "LogLevel:warn"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_log": true,
+              "source": "file",
+              "min_level": "warn",
+              "target_prefix": "shamir_server",
+              "substring": "refused",
+              "from_time_ns": {
+                "$i64": "1700000000000000000"
+              },
+              "through_time_ns": {
+                "$i64": "1700000060000000000"
+              },
+              "limit": 50,
+              "continuation": "page-2"
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c20781008200815f880001010302ad7368616d69725f73657276657203a77265667573656404cf17979cfe362a000005cf17979d0c2e715800063207a6706167652d3201c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_log of the newest lines",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_log"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_log": true
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c20781008200815f8001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_log from trace",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_log",
+        "LogSource:ring",
+        "LogLevel:trace"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_log": true,
+              "source": "ring",
+              "min_level": "trace"
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c20781008200815f820000010001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_log from debug",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_log",
+        "LogSource:ring",
+        "LogLevel:debug"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_log": true,
+              "source": "ring",
+              "min_level": "debug"
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c20781008200815f820000010101c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_log from info",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_log",
+        "LogSource:ring",
+        "LogLevel:info"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_log": true,
+              "source": "ring",
+              "min_level": "info"
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c20781008200815f820000010201c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_log from error",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_log",
+        "LogSource:ring",
+        "LogLevel:error"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_log": true,
+              "source": "ring",
+              "min_level": "error"
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c20781008200815f820000010401c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_audit",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_audit"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_audit": true,
+              "from_time_ns": {
+                "$i64": "1700000000000000000"
+              },
+              "through_time_ns": {
+                "$i64": "1700000060000000000"
+              },
+              "user": "alice",
+              "event": "restore",
+              "result": "ok",
+              "limit": 50,
+              "continuation": "page-2"
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c2078100820081608700cf17979cfe362a000001cf17979d0c2e71580002a5616c69636503a7726573746f726504a26f6b053206a6706167652d3201c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "read_audit of the newest records",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:read_audit"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "read_audit": true
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c2078100820081608001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "server_metrics",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:server_metrics"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "server_metrics": true,
+              "name_prefix": "shamir_",
+              "limit": 50
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c2078100820081618200a77368616d69725f013201c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
+      "name": "server_metrics without a filter",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:server_metrics"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "server_metrics": true
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700285000102c2078100820081618001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f4240",
+      "names": {}
+    },
+    {
       "name": "application_schema_status",
       "kind": "request",
       "db": "app",
@@ -5844,6 +6127,54 @@
       }
     },
     {
+      "name": "read vector_similarity of floats that look like integers",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:from",
+        "Filter:vector_similarity"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "where": {
+                "op": "vector_similarity",
+                "field": [
+                  "embedding"
+                ],
+                "query": [
+                  1,
+                  {
+                    "$f64": "1152921504606847000"
+                  },
+                  {
+                    "$f64": "-0"
+                  }
+                ],
+                "k": 5
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081008300a57573657273018200910001c2028119830091cf00000002000000000193ca3f800000ca5d800000ca80000000020501c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [
+            "embedding"
+          ],
+          "write": []
+        }
+      }
+    },
+    {
       "name": "read computed",
       "kind": "request",
       "db": "app",
@@ -6450,6 +6781,47 @@
         }
       },
       "hex": "810283000501a36170700286000102c2078100820081008300a57573657273018200910001c20281008200910e018103cb3ff400000000000001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [
+            "score"
+          ],
+          "write": []
+        }
+      }
+    },
+    {
+      "name": "read literal whole float",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:from",
+        "FilterValue:Float"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "where": {
+                "op": "eq",
+                "field": [
+                  "score"
+                ],
+                "value": {
+                  "$f64": "5"
+                }
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081008300a57573657273018200910001c20281008200910e018103cb401400000000000001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
       "names": {
         "main": {
           "read": [
@@ -12785,6 +13157,98 @@
       }
     },
     {
+      "name": "insert floats given as such",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:insert_into",
+        "DVal:Float"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "insert_into": "users",
+              "values": [
+                {
+                  "body": [
+                    {
+                      "$f64": "5"
+                    },
+                    {
+                      "$f64": "-0"
+                    },
+                    {
+                      "$f64": "1e+300"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081018200a575736572730291c42081c4010893cb4014000000000000cb8000000000000000cb7e37e43c8800759c01c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [],
+          "write": [
+            "body"
+          ]
+        }
+      }
+    },
+    {
+      "name": "update to floats given as such",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:update",
+        "DVal:Float"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "update": "users",
+              "set": {
+                "body": [
+                  {
+                    "$f64": "5"
+                  },
+                  {
+                    "$f64": "-0"
+                  },
+                  {
+                    "$f64": "1e+300"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081028200a575736572730281c4010893cb4014000000000000cb8000000000000000cb7e37e43c8800759c01c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [],
+          "write": [
+            "body"
+          ]
+        }
+      }
+    },
+    {
       "name": "insert texts",
       "kind": "request",
       "db": "app",
@@ -13238,11 +13702,6 @@
                     },
                     {
                       "$map": {
-                        "$ref": "no field"
-                      }
-                    },
-                    {
-                      "$map": {
                         "$i64": {
                           "$map": {
                             "$i64": null
@@ -13257,13 +13716,12 @@
           }
         }
       },
-      "hex": "810283000501a36170700286000102c2078100820081018200a575736572730291c43581c401089481c4010aa66e6f2074616782c4010aa66e6f20746167c401010181c40109a86e6f206669656c6481c4010a81c4010ac001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "hex": "810283000501a36170700286000102c2078100820081018200a575736572730291c42881c401089381c4010aa66e6f2074616782c4010aa66e6f20746167c401010181c4010a81c4010ac001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
       "names": {
         "main": {
           "read": [],
           "write": [
             "$i64",
-            "$ref",
             "body",
             "id"
           ]
@@ -13301,11 +13759,6 @@
                   },
                   {
                     "$map": {
-                      "$ref": "no field"
-                    }
-                  },
-                  {
-                    "$map": {
                       "$i64": {
                         "$map": {
                           "$i64": null
@@ -13319,13 +13772,12 @@
           }
         }
       },
-      "hex": "810283000501a36170700286000102c2078100820081028200a575736572730281c401089481c4010aa66e6f2074616782c4010aa66e6f20746167c401010181c40109a86e6f206669656c6481c4010a81c4010ac001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "hex": "810283000501a36170700286000102c2078100820081028200a575736572730281c401089381c4010aa66e6f2074616782c4010aa66e6f20746167c401010181c4010a81c4010ac001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
       "names": {
         "main": {
           "read": [],
           "write": [
             "$i64",
-            "$ref",
             "body",
             "id"
           ]
@@ -13524,6 +13976,46 @@
             "name",
             "score",
             "tags"
+          ]
+        }
+      }
+    },
+    {
+      "name": "update to a map with the key $ref",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:update",
+        "DVal:Map"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "update": "users",
+              "set": {
+                "body": {
+                  "$map": {
+                    "$ref": "no field"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081028200a575736572730281c4010881c40109a86e6f206669656c6401c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [],
+          "write": [
+            "$ref",
+            "body"
           ]
         }
       }
@@ -17579,6 +18071,458 @@
       "hex": "8103810084000101810081019181198b00a17401a46d61696e02918400910101a6737472696e6703c30c8108830005019009c0030204918300a16901c202a5627472656505918200a17601cd03e806810164078200ce0010000001cd01f408a5616c69636509a573746166660acd01c0029191000405"
     },
     {
+      "name": "dbresponse-read-log-ring",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_log",
+      "covers": [
+        "DbResponse:read_log"
+      ],
+      "named": {
+        "kind": "read_log",
+        "records": [
+          {
+            "seq": 4097,
+            "time_ns": {
+              "$i64": "1700000000000000001"
+            },
+            "level": "warn",
+            "target": "shamir_server::boot",
+            "message": "listener refused port=8443",
+            "truncated": false
+          },
+          {
+            "seq": 4098,
+            "time_ns": {
+              "$i64": "1700000000000000002"
+            },
+            "level": "error",
+            "target": "shamir_server",
+            "message": "x...[truncated]",
+            "truncated": true
+          }
+        ],
+        "continuation": "AQID",
+        "ring_id": {
+          "$u64": "18446744073709551615"
+        },
+        "lost": 3,
+        "restarted": true,
+        "damaged_lines": 0,
+        "too_long_lines": 0,
+        "bytes_read": 0,
+        "truncated": false
+      },
+      "hex": "81238900928600cd100102cf17979cfe362a0001030304b37368616d69725f7365727665723a3a626f6f7405ba6c697374656e6572207265667573656420706f72743d3834343306c28600cd100202cf17979cfe362a0002030404ad7368616d69725f73657276657205af782e2e2e5b7472756e63617465645d06c301a44151494402cfffffffffffffffff030304c306000700080009c2"
+    },
+    {
+      "name": "dbresponse-read-log-file",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_log",
+      "covers": [
+        "DbResponse:read_log"
+      ],
+      "named": {
+        "kind": "read_log",
+        "records": [
+          {
+            "offset": 5000000000,
+            "time_ns": {
+              "$i64": "1700000000000000003"
+            },
+            "level": "info",
+            "target": "shamir_tx",
+            "message": "opened",
+            "truncated": false
+          }
+        ],
+        "lost": 0,
+        "restarted": false,
+        "damaged_lines": 1,
+        "too_long_lines": 2,
+        "bytes_read": 65537,
+        "truncated": false
+      },
+      "hex": "81238700918601cf000000012a05f20002cf17979cfe362a0003030204a97368616d69725f747805a66f70656e656406c2030004c20601070208ce0001000109c2"
+    },
+    {
+      "name": "dbresponse-read-log-rotated",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_log",
+      "covers": [
+        "DbResponse:read_log"
+      ],
+      "named": {
+        "kind": "read_log",
+        "records": [],
+        "lost": 0,
+        "restarted": false,
+        "file_change": "rotated",
+        "damaged_lines": 0,
+        "too_long_lines": 0,
+        "bytes_read": 0,
+        "truncated": false
+      },
+      "hex": "8123880090030004c2050006000700080009c2"
+    },
+    {
+      "name": "dbresponse-read-log-truncated",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_log",
+      "covers": [
+        "DbResponse:read_log"
+      ],
+      "named": {
+        "kind": "read_log",
+        "records": [
+          {
+            "seq": 4098,
+            "time_ns": {
+              "$i64": "1700000000000000002"
+            },
+            "level": "error",
+            "target": "shamir_server",
+            "message": "x...[truncated]",
+            "truncated": true
+          }
+        ],
+        "continuation": "AQID",
+        "ring_id": {
+          "$u64": "18446744073709551615"
+        },
+        "lost": 0,
+        "restarted": false,
+        "damaged_lines": 0,
+        "too_long_lines": 0,
+        "bytes_read": 0,
+        "truncated": true
+      },
+      "hex": "81238900918600cd100202cf17979cfe362a0002030404ad7368616d69725f73657276657205af782e2e2e5b7472756e63617465645d06c301a44151494402cfffffffffffffffff030004c206000700080009c3"
+    },
+    {
+      "name": "dbresponse-read-audit",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_audit",
+      "covers": [
+        "DbResponse:read_audit"
+      ],
+      "named": {
+        "kind": "read_audit",
+        "records": [
+          {
+            "seq": 7,
+            "time_ns": {
+              "$i64": "1700000000000000004"
+            },
+            "event": "alter_repo",
+            "transport": "tcp",
+            "user": "alice",
+            "ip_subnet": "192.0.2.0/24",
+            "session_id_prefix": {
+              "$bin": "AQIDBAUGBwg"
+            },
+            "result": "ok",
+            "details": {
+              "db": "app",
+              "repo": "main"
+            }
+          },
+          {
+            "seq": 6,
+            "time_ns": {
+              "$i64": "1700000000000000000"
+            },
+            "event": "restore",
+            "transport": "offline",
+            "user": "",
+            "ip_subnet": "",
+            "session_id_prefix": {
+              "$bin": ""
+            },
+            "result": "ok",
+            "details": null
+          }
+        ],
+        "continuation": "AQID",
+        "damaged_lines": 1,
+        "too_long_lines": 2,
+        "damaged_files": [
+          "audit.log"
+        ],
+        "unreadable_files": [
+          "audit.log.00000000000000000001"
+        ],
+        "bytes_read": 4096
+      },
+      "hex": "812487009289000701cf17979cfe362a000402aa616c7465725f7265706f03a374637004a5616c69636505ac3139322e302e322e302f323406c408010203040506070807a26f6b08c41282a26462a3617070a47265706fa46d61696e89000601cf17979cfe362a000002a7726573746f726503a76f66666c696e6504a005a006c40007a26f6b08c401c001a441514944020103020491a961756469742e6c6f670591be61756469742e6c6f672e303030303030303030303030303030303030303106cd1000"
+    },
+    {
+      "name": "dbresponse-server-metrics",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "server_metrics",
+      "covers": [
+        "DbResponse:server_metrics"
+      ],
+      "named": {
+        "kind": "server_metrics",
+        "samples": [
+          {
+            "name": "shamir_requests_total",
+            "labels": [
+              {
+                "name": "op",
+                "value": "read"
+              },
+              {
+                "name": "result",
+                "value": "ok"
+              }
+            ],
+            "kind": "counter",
+            "value": {
+              "counter": 1099511627776
+            }
+          },
+          {
+            "name": "shamir_wait_ms",
+            "labels": [],
+            "kind": "histogram",
+            "buckets": [
+              {
+                "upper_bound": 0.5,
+                "count": 1
+              },
+              {
+                "count": 2
+              }
+            ],
+            "sum": 1.25,
+            "count": 2
+          },
+          {
+            "name": "shamir_wait_summary",
+            "labels": [],
+            "kind": "summary",
+            "sum": 1.25,
+            "count": 2,
+            "quantiles": [
+              {
+                "quantile": 0.5,
+                "value": 0.25
+              },
+              {
+                "quantile": 0.99,
+                "value": 1
+              }
+            ]
+          },
+          {
+            "name": "shamir_wal_lag",
+            "labels": [],
+            "kind": "gauge",
+            "value": {
+              "gauge": -0.5
+            }
+          }
+        ],
+        "total": 9,
+        "truncated": true
+      },
+      "hex": "81258300948400b57368616d69725f72657175657374735f746f74616c01928200a26f7001a4726561648200a6726573756c7401a26f6b0200038100cf00000100000000008600ae7368616d69725f776169745f6d730190020204928200cb3fe0000000000000010181010205cb3ff400000000000006028600b37368616d69725f776169745f73756d6d6172790190020305cb3ff4000000000000060207928200cb3fe000000000000001cb3fd00000000000008200cb3fefae147ae147ae01cb3ff00000000000008400ae7368616d69725f77616c5f6c616701900201038101cbbfe0000000000000010902c3"
+    },
+    {
+      "name": "dbresponse-read-log-nested-unknown-member",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_log",
+      "covers": [
+        "DbResponse:read_log"
+      ],
+      "named": {
+        "kind": "read_log",
+        "records": [
+          {
+            "seq": 4097,
+            "time_ns": {
+              "$i64": "1700000000000000001"
+            },
+            "level": "warn",
+            "target": "shamir_server::boot",
+            "message": "listener refused port=8443",
+            "truncated": false
+          },
+          {
+            "seq": 4098,
+            "time_ns": {
+              "$i64": "1700000000000000002"
+            },
+            "level": "error",
+            "target": "shamir_server",
+            "message": "x...[truncated]",
+            "truncated": true
+          }
+        ],
+        "continuation": "AQID",
+        "ring_id": {
+          "$u64": "18446744073709551615"
+        },
+        "lost": 3,
+        "restarted": true,
+        "damaged_lines": 0,
+        "too_long_lines": 0,
+        "bytes_read": 0,
+        "truncated": false
+      },
+      "hex": "81238a00928700cd100102cf17979cfe362a0001030304b37368616d69725f7365727665723a3a626f6f7405ba6c697374656e6572207265667573656420706f72743d3834343306c207810092a178c08600cd100202cf17979cfe362a0002030404ad7368616d69725f73657276657205af782e2e2e5b7472756e63617465645d06c301a44151494402cfffffffffffffffff030304c306000700080009c20a810092a178c0"
+    },
+    {
+      "name": "dbresponse-read-audit-nested-unknown-member",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "read_audit",
+      "covers": [
+        "DbResponse:read_audit"
+      ],
+      "named": {
+        "kind": "read_audit",
+        "records": [
+          {
+            "seq": 7,
+            "time_ns": {
+              "$i64": "1700000000000000004"
+            },
+            "event": "alter_repo",
+            "transport": "tcp",
+            "user": "alice",
+            "ip_subnet": "192.0.2.0/24",
+            "session_id_prefix": {
+              "$bin": "AQIDBAUGBwg"
+            },
+            "result": "ok",
+            "details": {
+              "db": "app",
+              "repo": "main"
+            }
+          },
+          {
+            "seq": 6,
+            "time_ns": {
+              "$i64": "1700000000000000000"
+            },
+            "event": "restore",
+            "transport": "offline",
+            "user": "",
+            "ip_subnet": "",
+            "session_id_prefix": {
+              "$bin": ""
+            },
+            "result": "ok",
+            "details": null
+          }
+        ],
+        "continuation": "AQID",
+        "damaged_lines": 1,
+        "too_long_lines": 2,
+        "damaged_files": [
+          "audit.log"
+        ],
+        "unreadable_files": [
+          "audit.log.00000000000000000001"
+        ],
+        "bytes_read": 4096
+      },
+      "hex": "81248800928a000701cf17979cfe362a000402aa616c7465725f7265706f03a374637004a5616c69636505ac3139322e302e322e302f323406c408010203040506070807a26f6b08c41282a26462a3617070a47265706fa46d61696e09810092a178c089000601cf17979cfe362a000002a7726573746f726503a76f66666c696e6504a005a006c40007a26f6b08c401c001a441514944020103020491a961756469742e6c6f670591be61756469742e6c6f672e303030303030303030303030303030303030303106cd100007810092a178c0"
+    },
+    {
+      "name": "dbresponse-server-metrics-nested-unknown-member",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "server_metrics",
+      "covers": [
+        "DbResponse:server_metrics"
+      ],
+      "named": {
+        "kind": "server_metrics",
+        "samples": [
+          {
+            "name": "shamir_requests_total",
+            "labels": [
+              {
+                "name": "op",
+                "value": "read"
+              },
+              {
+                "name": "result",
+                "value": "ok"
+              }
+            ],
+            "kind": "counter",
+            "value": {
+              "counter": 1099511627776
+            }
+          },
+          {
+            "name": "shamir_wait_ms",
+            "labels": [],
+            "kind": "histogram",
+            "buckets": [
+              {
+                "upper_bound": 0.5,
+                "count": 1
+              },
+              {
+                "count": 2
+              }
+            ],
+            "sum": 1.25,
+            "count": 2
+          },
+          {
+            "name": "shamir_wait_summary",
+            "labels": [],
+            "kind": "summary",
+            "sum": 1.25,
+            "count": 2,
+            "quantiles": [
+              {
+                "quantile": 0.5,
+                "value": 0.25
+              },
+              {
+                "quantile": 0.99,
+                "value": 1
+              }
+            ]
+          },
+          {
+            "name": "shamir_wal_lag",
+            "labels": [],
+            "kind": "gauge",
+            "value": {
+              "gauge": -0.5
+            }
+          }
+        ],
+        "total": 9,
+        "truncated": true
+      },
+      "hex": "81258400948500b57368616d69725f72657175657374735f746f74616c01928200a26f7001a4726561648200a6726573756c7401a26f6b0200038100cf000001000000000008810092a178c08600ae7368616d69725f776169745f6d730190020204928200cb3fe0000000000000010181010205cb3ff400000000000006028600b37368616d69725f776169745f73756d6d6172790190020305cb3ff4000000000000060207928200cb3fe000000000000001cb3fd00000000000008200cb3fefae147ae147ae01cb3ff00000000000008400ae7368616d69725f77616c5f6c616701900201038101cbbfe0000000000000010902c303810092a178c0"
+    },
+    {
       "name": "reply create_db",
       "kind": "reply",
       "db": "app",
@@ -19724,6 +20668,219 @@
         }
       },
       "hex": "810381008400010181008201900482c40102a3416461c4022c0192a15acb3ff8000000000000029191000405"
+    },
+    {
+      "name": "reply with a receipt",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "insert",
+      "covers": [
+        "DbResponse:batch"
+      ],
+      "named": {
+        "kind": "batch",
+        "response": {
+          "id": 1,
+          "results": {
+            "a": {
+              "receipt": {
+                "tx_id": 1,
+                "status": "committed",
+                "snapshot_version": 41,
+                "commit_version": 42,
+                "materialized": true,
+                "visibility": {
+                  "state": "visible"
+                }
+              },
+              "records": []
+            }
+          },
+          "execution_plan": [
+            [
+              "a"
+            ]
+          ],
+          "execution_time_us": 5
+        }
+      },
+      "hex": "81038100840001018100820086000101000529062a07c308000190029191000405"
+    },
+    {
+      "name": "reply with a receipt in a nested batch",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "batch in a batch",
+      "covers": [
+        "Row:projection"
+      ],
+      "named": {
+        "kind": "batch",
+        "response": {
+          "id": 1,
+          "results": {
+            "source": {
+              "records": [
+                {
+                  "age": 37
+                }
+              ]
+            },
+            "nested": {
+              "records": [],
+              "value": {
+                "add": {
+                  "receipt": {
+                    "tx_id": 1,
+                    "status": "committed",
+                    "snapshot_version": 41,
+                    "commit_version": 42,
+                    "materialized": true,
+                    "visibility": {
+                      "state": "visible"
+                    }
+                  },
+                  "records": []
+                }
+              }
+            }
+          },
+          "execution_plan": [
+            [
+              "source",
+              "nested"
+            ]
+          ],
+          "execution_time_us": 5
+        }
+      },
+      "hex": "810381008400010182008101918117810081002501820190048100820086000101000529062a07c30800019002919200010405"
+    },
+    {
+      "name": "reply with the receipts of a loop",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "loop in another repository",
+      "covers": [
+        "DbResponse:batch"
+      ],
+      "named": {
+        "kind": "batch",
+        "response": {
+          "id": 1,
+          "results": {
+            "loop": {
+              "records": [],
+              "value": [
+                {
+                  "add": {
+                    "receipt": {
+                      "tx_id": 1,
+                      "status": "committed",
+                      "snapshot_version": 41,
+                      "commit_version": 42,
+                      "materialized": true,
+                      "visibility": {
+                        "state": "visible"
+                      }
+                    },
+                    "records": []
+                  }
+                },
+                {
+                  "add": {
+                    "receipt": {
+                      "tx_id": 1,
+                      "status": "committed",
+                      "snapshot_version": 42,
+                      "commit_version": 43,
+                      "materialized": true,
+                      "visibility": {
+                        "state": "visible"
+                      }
+                    },
+                    "records": []
+                  }
+                }
+              ]
+            }
+          },
+          "execution_plan": [
+            [
+              "loop"
+            ]
+          ],
+          "execution_time_us": 5
+        }
+      },
+      "hex": "8103810084000101810082019004928100820086000101000529062a07c308000190810082008600010100052a062b07c308000190029191000405"
+    },
+    {
+      "name": "reply with the limits of a repository",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "status",
+      "covers": [
+        "DbResponse:status"
+      ],
+      "named": {
+        "kind": "status",
+        "status": {
+          "server_version": "0.0.0-test",
+          "format_epoch": 1,
+          "stamp_outcome": "unchanged",
+          "uptime_ms": 42,
+          "role": "follower",
+          "node_id": "node-a",
+          "replication": [
+            {
+              "db": "db0",
+              "repo": "main",
+              "gap_versions_merged": 0,
+              "age": null,
+              "receipt_age_ns": 7
+            }
+          ],
+          "repositories": [
+            {
+              "db": "db0",
+              "repo": "main",
+              "effective": {
+                "wal_retention_max_bytes": 4096,
+                "changelog_retention_max_age_secs": 60,
+                "changelog_retention_max_bytes": {
+                  "$u64": "18446744073709551615"
+                }
+              },
+              "stored": {
+                "wal_retention_max_bytes": 4096,
+                "changelog_retention_max_age_secs": 60,
+                "changelog_retention_max_bytes": {
+                  "$u64": "18446744073709551615"
+                }
+              },
+              "wal": {
+                "backend_mem": false,
+                "watermark_w": 10,
+                "recoverable_through": 9,
+                "pending_versions": 1,
+                "first_pending_version": 10,
+                "first_pending_age_ns": 3,
+                "sync_now_calls": 2,
+                "sync_rounds": 2,
+                "sync_coalesced": 0,
+                "sync_errors": 0,
+                "sync_duration_ns": 100
+              }
+            }
+          ]
+        }
+      },
+      "hex": "811a81008800aa302e302e302d7465737401010202032a040005a66e6f64652d6106918500a364623001a46d61696e020003c0040707918500a364623001a46d61696e028301a43430393604a2363005b43138343436373434303733373039353531363135038301a43430393604a2363005b43138343436373434303733373039353531363135048b00c2010a02090301040a050306020702080009000a64"
     },
     {
       "name": "reply to an id of text",
