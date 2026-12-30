@@ -31,7 +31,7 @@ use super::config::NodeMode;
 use super::cursor_handlers::error_response;
 use super::handler::{abandon_with_session, SlowExecute};
 use super::handlers::backup_handlers;
-use super::operator_state::table_unavailable_response;
+use super::operator_state::{server_read_refusal, table_unavailable_response};
 use super::repo_audit;
 use super::scope_fence;
 use super::subscribe_handler::{
@@ -207,35 +207,17 @@ impl ShamirDbHandler {
             );
         }
 
-        if let Some((name, nested)) = BatchTreeVisitor::new(&batch.queries).find_map(|visit| {
-            let name = match &visit.entry.op {
-                BatchOp::ReadLog(_) => "ReadLog",
-                BatchOp::ReadAudit(_) => "ReadAudit",
-                BatchOp::ServerMetrics(_) => "ServerMetrics",
-                _ => return None,
-            };
-            Some((name, visit.body_depth().is_some()))
-        }) {
-            if !session.permissions.is_superuser {
-                return crate::db_handler::db_error_response(
-                    "permission_denied",
-                    "log, audit, and metrics operations require superuser",
-                );
-            }
-            if nested || batch.transactional || batch.queries.len() != 1 {
-                return crate::db_handler::db_error_response(
-                    "invalid_request",
-                    format!("{name} form refused"),
-                );
-            }
-            return crate::db_handler::db_error_response(
-                "unsupported_operation",
-                format!("{name} is not available in this build"),
-            );
-        }
-
-        // R3-2b: valid exports use the standalone dispatcher, outside the
-        // maintenance gate and byte budget; export_gate owns its form checks.
+        // R3-2b — online-export dispatch (replaces the fail-closed
+        // refusal). Atomic wire preflight in `repo_admin/export_gate.rs`:
+        // SCRAM + superuser first (a non-privileged caller learns nothing
+        // about form or configuration), then the standalone form check,
+        // then the envelope equality — all BEFORE any admission, budget
+        // or maintenance interaction. `Err` is an atomic static refusal;
+        // `Ok(Some(dispatch))` is a valid standalone export request, run
+        // by the standalone worker below and never enrolled in the
+        // maintenance gate or the response-byte budget (start/status/
+        // cancel must stay callable while the gate is held — `start`
+        // arbitrates the gate itself, inside the service).
         match super::export_gate::export_dispatch(session, &batch, db_name) {
             Err(refusal) => return *refusal,
             Ok(Some(dispatch)) => {
@@ -247,8 +229,13 @@ impl ShamirDbHandler {
             Ok(None) => {}
         }
 
-        // R4b-1: activity and control-op forms are checked before admission
-        // in this shared visitor pass.
+        // R4b-1 — form validation for the `ListActivity` operation. A
+        // listing is ONLY valid as a standalone, nontransactional
+        // single-op batch; every other form is rejected here, in the same
+        // single pre-execution visitor pass that resolves nested
+        // visibility waits AND derives the batch's op-kind summary —
+        // BEFORE admission, the budget wait and any writes, and without
+        // scanning the tree a second time.
         enum PreFlightError {
             Db(shamir_db::DbError),
             ActivityForm(&'static str, &'static str),
@@ -295,6 +282,9 @@ impl ShamirDbHandler {
                     // node-local telemetry, not the batch's data view).
                     BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
                     BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
+                    BatchOp::ReadLog(_) => Some("ReadLog"),
+                    BatchOp::ReadAudit(_) => Some("ReadAudit"),
+                    BatchOp::ServerMetrics(_) => Some("ServerMetrics"),
                     _ => None,
                 };
                 if let Some(name) = control_op {
@@ -554,6 +544,8 @@ impl ShamirDbHandler {
                 } else {
                     error_response(&BatchError::Cancelled)
                 }
+            } else if let Some(refusal) = server_read_refusal(&batch) {
+                refusal
             } else {
                 // Always await the DB; dropping it can interrupt a commit.
                 let repo_observer = self
@@ -986,8 +978,12 @@ pub(super) fn finalize_batch_reply(
     // B6: the caller-cap exceptions are typed unknown-table and server_busy
     // refusals with server-owned fixed text. Their possible bytes were reserved
     // before execution as part of FIXED_ERROR_ALLOWANCE; never grow a live guard.
-    // All other replies are caller-capped; hold the guard through writer completion.
-    // Lane 4 typed grant unions release the gate only after ack serialization and stash acceptance.
+    // All other replies, including resync/as-of errors with contextual
+    // fields, are caller-capped. The guard is stashed until writer completion.
+    // Lane 4: the reply carries the typed grant unions when the opted-in cohort selected
+    // the numeric triple; the gate is released only after the real ack serialization,
+    // per-alias cap, envelope feasibility and stash acceptance — on cancel, failed encode
+    // or oversize ALL of this request's reservations are removed and no Event/Closed is emitted.
     subscribe_handler::finalize_reply(
         final_response,
         pending_activation,

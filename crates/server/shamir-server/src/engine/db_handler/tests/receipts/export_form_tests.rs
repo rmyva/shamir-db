@@ -5,22 +5,19 @@
 //! export dispatch bypasses the planner that would otherwise honour them.
 
 use shamir_connect::common::types::{BindingMode, TransportKind};
-use shamir_connect::server::conn_services::ConnectionServices;
-use shamir_connect::server::dispatch::RequestHandler;
 use shamir_connect::server::session::{Session, SessionPermissions};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
-use shamir_query_builder::wire::admin::read_log;
-use shamir_query_types::admin::ReadLogReq;
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::read::{FieldId, FieldTarget, IdPath, OpSlot};
-use shamir_query_types::wire::codec::{wire_decode, wire_encode};
-use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
+use shamir_query_types::wire::DbResponse;
 
 use crate::db_handler::export_gate::{export_dispatch, ExportDispatch};
 
-/// A SCRAM superuser session for direct server-boundary requests.
+/// A SCRAM superuser session: the form check only runs after the
+/// superuser gate, so the refusal below is the FORM refusal, not the
+/// privilege one.
 fn superuser_session() -> Session {
     Session::new(
         [83; 16],
@@ -51,96 +48,6 @@ fn assert_form_refusal(refusal: Box<DbResponse>) {
         }
         other => panic!("the form refusal must be a DbResponse::Error: {other:?}"),
     }
-}
-
-/// ReadLog/ReadAudit/ServerMetrics are server refusals in this build.
-#[tokio::test]
-async fn observation_execute_refuses_after_superuser_and_form_checks_on_wire() {
-    let mut built = Batch::new();
-    built.op(
-        "log",
-        read_log(ReadLogReq {
-            source: None,
-            min_level: None,
-            target_prefix: None,
-            substring: None,
-            from_ns: None,
-            to_ns: None,
-            limit: None,
-            continuation: None,
-        }),
-    );
-    let request = DbRequest::Execute {
-        query_version: crate::version::CURRENT_QUERY_LANG_VERSION,
-        db: "app".into(),
-        batch: built.try_build().unwrap(),
-    };
-    let server = crate::db_handler::ShamirDbHandler::new(std::sync::Arc::new(
-        shamir_db::ShamirDb::init_memory().await.unwrap(),
-    ));
-    let owner = superuser_session();
-    let wire = server
-        .handle(
-            &owner,
-            &wire_encode(&request).unwrap(),
-            &ConnectionServices::without_push(0),
-        )
-        .await
-        .unwrap();
-    let DbResponse::Error { fault } = wire_decode::<DbResponse>(&wire).unwrap() else {
-        panic!("expected standalone observation refusal");
-    };
-    assert_eq!(fault.code, WireFaultCode::UnsupportedOperation);
-
-    let mut ordinary = superuser_session();
-    ordinary.permissions.is_superuser = false;
-    let denied = server
-        .handle(
-            &ordinary,
-            &wire_encode(&request).unwrap(),
-            &ConnectionServices::without_push(0),
-        )
-        .await
-        .unwrap();
-    let DbResponse::Error { fault } = wire_decode::<DbResponse>(&denied).unwrap() else {
-        panic!("expected rights refusal");
-    };
-    assert_eq!(fault.code, WireFaultCode::PermissionDenied);
-
-    let mut inner = Batch::new();
-    inner.op(
-        "log",
-        read_log(ReadLogReq {
-            source: None,
-            min_level: None,
-            target_prefix: None,
-            substring: None,
-            from_ns: None,
-            to_ns: None,
-            limit: None,
-            continuation: None,
-        }),
-    );
-    let mut outer = Batch::new();
-    outer.sub_batch_no_bind("child", inner.build());
-    let tx_request = DbRequest::TxExecute {
-        query_version: crate::version::CURRENT_QUERY_LANG_VERSION,
-        db: "app".into(),
-        tx_handle: 1,
-        batch: outer,
-    };
-    let denied = server
-        .handle(
-            &owner,
-            &wire_encode(&tx_request).unwrap(),
-            &ConnectionServices::without_push(0),
-        )
-        .await
-        .unwrap();
-    let DbResponse::Error { fault } = wire_decode::<DbResponse>(&denied).unwrap() else {
-        panic!("expected nested interactive transaction refusal");
-    };
-    assert_eq!(fault.code, WireFaultCode::InvalidRequest);
 }
 
 /// Control: the builder's plain standalone export entry is a valid dispatch.

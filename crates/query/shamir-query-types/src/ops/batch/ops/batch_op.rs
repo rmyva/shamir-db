@@ -5,7 +5,7 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use crate::admin::backup::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
+use crate::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use crate::admin::types::schema_migration::SchemaMigrationAdminOp;
 use crate::admin::{
     AccessTreeOp, AddGroupMemberOp, AddSchemaRuleOp, AlterBufferConfigOp, AlterFunctionOp,
@@ -243,11 +243,16 @@ pub enum BatchOp {
     /// Cancel a journal hold (superuser; audited). Node-local operator state,
     /// like the other cancellations: not a data write.
     CancelJournalHold(CancelJournalHoldOp),
-    /// Read the bounded node-local log view (read-only, superuser only).
+    /// Lines of the server log (read-only, superuser). Like the two below it is
+    /// about the node, not a database, and must be the sole operation of a
+    /// standalone nontransactional batch. The server answers with
+    /// `DbResponse::ReadLog`.
     ReadLog(ReadLogReq),
-    /// Read HMAC-free node-local audit records (read-only, superuser only).
+    /// Records of the audit log (read-only, superuser; audited itself). The
+    /// server answers with `DbResponse::ReadAudit`.
     ReadAudit(ReadAuditReq),
-    /// Read a bounded snapshot of the shared server metrics registry.
+    /// The current metrics of the server (read-only, superuser). The server
+    /// answers with `DbResponse::ServerMetrics`.
     ServerMetrics(ServerMetricsReq),
 }
 

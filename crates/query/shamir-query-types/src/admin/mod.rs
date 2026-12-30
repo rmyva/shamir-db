@@ -3,9 +3,9 @@
 pub mod access;
 pub mod activity;
 pub mod backup;
-pub mod observe;
 pub mod shape_stats;
 pub mod types;
+pub use types::observe;
 pub use types::schema_migration;
 
 #[cfg(test)]
@@ -15,15 +15,11 @@ pub use access::{
     AccessTreeOp, AddGroupMemberOp, ChgrpOp, ChmodOp, ChownOp, CreateGroupOp, DropGroupOp,
     GroupRef, RemoveGroupMemberOp, RenameGroupOp, ResourceRef,
 };
-pub use backup::observe::{
-    AuditRecord, LogLevel, LogRecord, MetricBucket, MetricKind, MetricLabel, MetricSample,
-    ReadAuditReply, ReadAuditReq, ReadLogReply, ReadLogReq, ReadLogSource, ServerMetricsReply,
-    ServerMetricsReq,
-};
 pub use activity::{
     ActivityKind, ActivityPage, ActivityRequestState, ActivityRow, ActivityScope, ActivityTxState,
     CancelOutcome, ListActivityReq, RequestExecId,
 };
+pub use backup::{BackupCancelReceipt, BackupStartReceipt, BackupStatusReceipt};
 pub use shape_stats::{
     ListShapeStatsReq, ResetShapeStatsReq, ShapeStatsPage, ShapeStatsRow, ShapeStatsTotals,
 };

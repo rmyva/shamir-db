@@ -83,24 +83,6 @@ impl serde::Serialize for DbResponse {
                 map.serialize_entry(&ids::ACTIVITY_PAGE, &payload)?;
                 map.end()
             }
-            Self::ReadLog { reply } => {
-                let payload = __WireCodecDbResponseReadLogRef { reply };
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(&ids::READ_LOG, &payload)?;
-                map.end()
-            }
-            Self::ReadAudit { reply } => {
-                let payload = __WireCodecDbResponseReadAuditRef { reply };
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(&ids::READ_AUDIT, &payload)?;
-                map.end()
-            }
-            Self::ServerMetrics { reply } => {
-                let payload = __WireCodecDbResponseServerMetricsRef { reply };
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(&ids::SERVER_METRICS, &payload)?;
-                map.end()
-            }
             Self::ShapeStatsPage { page } => {
                 let payload = __WireCodecDbResponseShapeStatsPageRef { page };
                 let mut map = serializer.serialize_map(Some(1))?;
@@ -285,6 +267,21 @@ impl serde::Serialize for DbResponse {
                 map.serialize_entry(&ids::SESSIONS_ENDED, value)?;
                 map.end()
             }
+            Self::ReadLog(value) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&ids::READ_LOG, value)?;
+                map.end()
+            }
+            Self::ReadAudit(value) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&ids::READ_AUDIT, value)?;
+                map.end()
+            }
+            Self::ServerMetrics(value) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&ids::SERVER_METRICS, value)?;
+                map.end()
+            }
         }
     }
 }
@@ -349,9 +346,6 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                     | ids::SUPERUSER_SET
                     | ids::REPLICATOR_SET
                     | ids::ACTIVITY_PAGE
-                    | ids::READ_LOG
-                    | ids::READ_AUDIT
-                    | ids::SERVER_METRICS
                     | ids::SHAPE_STATS_PAGE
                     | ids::ERROR
                     | ids::TX_OPENED
@@ -481,21 +475,6 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                     ids::ACTIVITY_PAGE => map
                         .next_value::<__WireCodecDbResponseActivityPagePayload>()
                         .map(|payload| DbResponse::ActivityPage { page: payload.page }),
-                    ids::READ_LOG => map
-                        .next_value::<__WireCodecDbResponseReadLogPayload>()
-                        .map(|payload| DbResponse::ReadLog {
-                            reply: payload.reply,
-                        }),
-                    ids::READ_AUDIT => map
-                        .next_value::<__WireCodecDbResponseReadAuditPayload>()
-                        .map(|payload| DbResponse::ReadAudit {
-                            reply: payload.reply,
-                        }),
-                    ids::SERVER_METRICS => map
-                        .next_value::<__WireCodecDbResponseServerMetricsPayload>()
-                        .map(|payload| DbResponse::ServerMetrics {
-                            reply: payload.reply,
-                        }),
                     ids::SHAPE_STATS_PAGE => map
                         .next_value::<__WireCodecDbResponseShapeStatsPagePayload>()
                         .map(|payload| DbResponse::ShapeStatsPage { page: payload.page }),
@@ -613,6 +592,9 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                         .next_value::<__WireCodecDbResponseAuthKeyRevokedPayload>()
                         .map(|payload| DbResponse::AuthKeyRevoked { kid: payload.kid }),
                     ids::SESSIONS_ENDED => map.next_value().map(DbResponse::SessionsEnded),
+                    ids::READ_LOG => map.next_value().map(DbResponse::ReadLog),
+                    ids::READ_AUDIT => map.next_value().map(DbResponse::ReadAudit),
+                    ids::SERVER_METRICS => map.next_value().map(DbResponse::ServerMetrics),
                     _ => Err(serde::de::Error::custom(
                         crate::wire::codec::external_enum::EXTERNAL_ENUM_INVALID_IDENTIFIER,
                     )),

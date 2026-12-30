@@ -92,7 +92,7 @@ use shamir_collections::TFxMap;
 use shamir_connect::server::session::Session;
 use shamir_db::engine::repo::durability_policy::DurabilityMetricsSnapshot;
 use shamir_db::engine::repo::DurabilityPolicy;
-use shamir_db::query::batch::BatchError;
+use shamir_db::query::batch::{BatchError, BatchOp, BatchRequest};
 use shamir_query_types::durability::DurabilityOverride;
 use shamir_query_types::read::{QueryRecord, ScopeTable};
 use shamir_query_types::wire::preflight::encode_reply;
@@ -163,6 +163,24 @@ pub(super) fn table_unavailable_response() -> DbResponse {
         "unknown_table".to_string(),
         TABLE_UNAVAILABLE_MESSAGE.to_string(),
     )
+}
+
+/// The answer to `read_log`, `read_audit` and `server_metrics` while their
+/// readers are not connected (#2830); `None` for any other batch. The caller
+/// has checked the form and the rights: the operation stands alone and comes
+/// from a superuser.
+pub(super) fn server_read_refusal(batch: &BatchRequest) -> Option<DbResponse> {
+    let entry = batch.queries.values().next()?;
+    let name = match &entry.op {
+        BatchOp::ReadLog(_) => "read_log",
+        BatchOp::ReadAudit(_) => "read_audit",
+        BatchOp::ServerMetrics(_) => "server_metrics",
+        _ => return None,
+    };
+    Some(crate::db_handler::db_error_response(
+        "unsupported_operation",
+        format!("{name} is not available in this build"),
+    ))
 }
 
 /// The SAME refusal as a [`BatchError`], for the cursor-support gate whose

@@ -937,7 +937,7 @@ async fn guest_gateway_refuses_nested_disallowed_op_inside_container() {
 async fn guest_gateway_allowlist_exhaustively_covers_all_batch_ops() {
     let (_shamir, gateway) = seeded_facade().await;
     let all = ledger_variants::all_variants();
-    assert_eq!(all.len(), 91, "ledger must list all 91 BatchOp variants");
+    assert_eq!(all.len(), 94, "ledger must list all 94 BatchOp variants");
     let allowed = all
         .iter()
         .filter(|op| guest_surface(op) == GuestSurface::Allowed)

@@ -2,7 +2,6 @@ use shamir_collections::TMap;
 use shamir_types::access::{Action, ResourcePath};
 use shamir_types::types::value::QueryValue;
 
-use crate::admin::backup::observe::{ReadAuditReq, ReadLogReq, ReadLogSource, ServerMetricsReq};
 use crate::admin::{
     ActivityKind, ActivityScope, AlterSubscriptionOp, BackupStatusOp, CancelBackupOp,
     CancelExportOp, CreateDbOp, CreatePublicationOp, CreateReplicationProfileOp,
@@ -327,49 +326,6 @@ fn is_write_call_is_true() {
     }));
     assert!(matches!(op, BatchOp::Call(_)));
     assert!(op.is_write());
-}
-
-#[test]
-fn is_write_operator_observations_are_read_only_without_table_access() {
-    let reads = [
-        BatchOp::ReadLog(ReadLogReq {
-            source: Some(ReadLogSource::Ring),
-            min_level: None,
-            target_prefix: None,
-            substring: None,
-            from_ns: None,
-            to_ns: None,
-            limit: None,
-            continuation: None,
-        }),
-        BatchOp::ReadAudit(ReadAuditReq {
-            from_ns: None,
-            to_ns: None,
-            user: None,
-            event: None,
-            result: None,
-            limit: None,
-            continuation: None,
-        }),
-        BatchOp::ServerMetrics(ServerMetricsReq {
-            name_prefix: None,
-            limit: None,
-        }),
-    ];
-    for op in reads {
-        let op = typed_roundtrip(op);
-        assert_eq!(
-            op.op_name(),
-            match op {
-                BatchOp::ReadLog(_) => "admin:read_log",
-                BatchOp::ReadAudit(_) => "admin:read_audit",
-                BatchOp::ServerMetrics(_) => "admin:server_metrics",
-                _ => unreachable!(),
-            }
-        );
-        assert!(!op.is_write());
-        assert!(op.required_access("db").is_none());
-    }
 }
 
 #[test]

@@ -4,6 +4,7 @@
 //! (never hand-assembled wire bytes); [`variant_name`] derives the enum
 //! variant name from the value's `Debug` output.
 
+use shamir_query_types::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationAdminOp, SchemaMigrationStatusRequest, SchemaMigrationTarget,
 };
@@ -26,7 +27,6 @@ use shamir_query_types::admin::{
     SetBufferConfigOp, SetRetentionOp, SetTableSchemaOp, StartBackupOp, StartExportOp, SubAction,
     UnbindValidatorOp,
 };
-use shamir_query_types::admin::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use shamir_query_types::auth::{CreateUserOp, DropUserOp, GrantRoleOp, RevokeRoleOp, SecretString};
 use shamir_query_types::batch::{BatchOp, BatchRequest, ForEachOp, SubBatchOp};
 use shamir_query_types::call::CallOp;
@@ -545,28 +545,8 @@ pub fn all_variants() -> Vec<BatchOp> {
             cancel_journal_hold: "h".into(),
             repo: "m".into(),
         }),
-        BatchOp::ReadLog(ReadLogReq {
-            source: None,
-            min_level: None,
-            target_prefix: None,
-            substring: None,
-            from_ns: None,
-            to_ns: None,
-            limit: None,
-            continuation: None,
-        }),
-        BatchOp::ReadAudit(ReadAuditReq {
-            from_ns: None,
-            to_ns: None,
-            user: None,
-            event: None,
-            result: None,
-            limit: None,
-            continuation: None,
-        }),
-        BatchOp::ServerMetrics(ServerMetricsReq {
-            name_prefix: None,
-            limit: None,
-        }),
+        BatchOp::ReadLog(ReadLogReq::default()),
+        BatchOp::ReadAudit(ReadAuditReq::default()),
+        BatchOp::ServerMetrics(ServerMetricsReq::default()),
     ]
 }

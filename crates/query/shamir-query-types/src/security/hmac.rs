@@ -317,6 +317,7 @@ pub fn hmac_policy(op: &BatchOp) -> HmacPolicy {
         // only and no stored data is touched.
         | ListJournalHolds(_)
         | CancelJournalHold(_)
+        // The server's own log, audit log and metrics are only read.
         | ReadLog(_)
         | ReadAudit(_)
         | ServerMetrics(_)

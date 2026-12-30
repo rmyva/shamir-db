@@ -212,6 +212,9 @@ fn slot_manifest_freezes_every_root_slot_and_tombstone() {
         ("DbResponse", 32, "SessionsEnded"),
         ("DbResponse", 33, "RestSessionOpened"),
         ("DbResponse", 34, "RestNoncesIssued"),
+        ("DbResponse", 35, "ReadLog"),
+        ("DbResponse", 36, "ReadAudit"),
+        ("DbResponse", 37, "ServerMetrics"),
     ] {
         assert!(
             parsed.iter().any(|slot| slot.root == root

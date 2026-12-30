@@ -1,4 +1,9 @@
-//! Admin DTOs for the activity view (R4b step 1): activity and cancellation.
+//! Admin DTOs for the activity view (R4b step 1): the typed
+//! `BatchOp::ListActivity` request and the `ActivityPage` response rows.
+//!
+//! Pure wire/serde types; classification (read-only, server-owned state
+//! introspection, follower-safe) lives in `BatchOp`, authorization and
+//! rendering in the server's admin handler (§5.1–§5.2).
 
 mod activity_page;
 mod activity_row;

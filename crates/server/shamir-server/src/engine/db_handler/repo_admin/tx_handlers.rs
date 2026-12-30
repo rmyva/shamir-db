@@ -243,7 +243,8 @@ impl ShamirDbHandler {
     /// keep their `activity_name`; heterogeneous ones are conservatively
     /// `write`), derived in the same pre-flight visitor pass that rejects
     /// `ListActivity`, `CancelRequest`, `CancelTx`, `CancelCursorAdmin`,
-    /// `ListShapeStats` and `ResetShapeStats` —
+    /// `ListShapeStats`, `ResetShapeStats`, `ReadLog`, `ReadAudit` and
+    /// `ServerMetrics` —
     /// never from arguments (privacy, D3).
     pub(super) async fn tx_execute_with_rid(
         &self,
@@ -340,6 +341,7 @@ impl ShamirDbHandler {
                 // the repository.
                 BatchOp::ListShapeStats(_) => Some("ListShapeStats"),
                 BatchOp::ResetShapeStats(_) => Some("ResetShapeStats"),
+                // The log, the audit log and the metrics are about the node.
                 BatchOp::ReadLog(_) => Some("ReadLog"),
                 BatchOp::ReadAudit(_) => Some("ReadAudit"),
                 BatchOp::ServerMetrics(_) => Some("ServerMetrics"),

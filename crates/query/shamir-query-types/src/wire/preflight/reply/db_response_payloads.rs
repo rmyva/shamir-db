@@ -5,7 +5,6 @@ use super::{
     ActivityPage, BatchResponse, CancelOutcome, CursorId, OperatorStatus, QueryRecord, QueryResult,
     ShapeStatsPage, TransactionInfo, VisibilityState,
 };
-use crate::admin::backup::observe::{ReadAuditReply, ReadLogReply, ServerMetricsReply};
 
 use crate::auth::auth_key::AuthKeyView;
 
@@ -78,30 +77,6 @@ pub(super) struct __WireCodecDbResponseActivityPageRef<'__wire_codec> {
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseActivityPagePayload {
     pub(super) page: ActivityPage,
-}
-#[derive(serde::Serialize)]
-pub(super) struct __WireCodecDbResponseReadLogRef<'__wire_codec> {
-    pub(super) reply: &'__wire_codec ReadLogReply,
-}
-#[derive(serde::Deserialize)]
-pub(super) struct __WireCodecDbResponseReadLogPayload {
-    pub(super) reply: ReadLogReply,
-}
-#[derive(serde::Serialize)]
-pub(super) struct __WireCodecDbResponseReadAuditRef<'__wire_codec> {
-    pub(super) reply: &'__wire_codec ReadAuditReply,
-}
-#[derive(serde::Deserialize)]
-pub(super) struct __WireCodecDbResponseReadAuditPayload {
-    pub(super) reply: ReadAuditReply,
-}
-#[derive(serde::Serialize)]
-pub(super) struct __WireCodecDbResponseServerMetricsRef<'__wire_codec> {
-    pub(super) reply: &'__wire_codec ServerMetricsReply,
-}
-#[derive(serde::Deserialize)]
-pub(super) struct __WireCodecDbResponseServerMetricsPayload {
-    pub(super) reply: ServerMetricsReply,
 }
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseShapeStatsPageRef<'__wire_codec> {

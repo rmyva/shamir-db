@@ -84,9 +84,6 @@ fn response_variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SuperuserSet { .. } => "superuser_set",
         DbResponse::ReplicatorSet { .. } => "replicator_set",
         DbResponse::ActivityPage { .. } => "activity_page",
-        DbResponse::ReadLog { .. } => "read_log",
-        DbResponse::ReadAudit { .. } => "read_audit",
-        DbResponse::ServerMetrics { .. } => "server_metrics",
         DbResponse::ShapeStatsPage { .. } => "shape_stats_page",
         DbResponse::ShapeStatsReset => "shape_stats_reset",
         DbResponse::Error { .. } => "error",
@@ -110,9 +107,9 @@ fn response_variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SessionsEnded(_) => "sessions_ended",
         DbResponse::RestSessionOpened { .. } => "rest_session_opened",
         DbResponse::RestNoncesIssued { .. } => "rest_nonces_issued",
-        DbResponse::ReadLog { .. } => "read_log",
-        DbResponse::ReadAudit { .. } => "read_audit",
-        DbResponse::ServerMetrics { .. } => "server_metrics",
+        DbResponse::ReadLog(_) => "read_log",
+        DbResponse::ReadAudit(_) => "read_audit",
+        DbResponse::ServerMetrics(_) => "server_metrics",
     }
 }
 

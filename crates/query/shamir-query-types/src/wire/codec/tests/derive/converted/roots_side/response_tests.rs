@@ -117,9 +117,6 @@ fn variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SuperuserSet { .. } => "SuperuserSet",
         DbResponse::ReplicatorSet { .. } => "ReplicatorSet",
         DbResponse::ActivityPage { .. } => "ActivityPage",
-        DbResponse::ReadLog { .. } => "ReadLog",
-        DbResponse::ReadAudit { .. } => "ReadAudit",
-        DbResponse::ServerMetrics { .. } => "ServerMetrics",
         DbResponse::ShapeStatsPage { .. } => "ShapeStatsPage",
         DbResponse::ShapeStatsReset => "ShapeStatsReset",
         DbResponse::Error { .. } => "Error",
@@ -143,6 +140,9 @@ fn variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SessionsEnded(_) => "SessionsEnded",
         DbResponse::RestSessionOpened { .. } => "RestSessionOpened",
         DbResponse::RestNoncesIssued { .. } => "RestNoncesIssued",
+        DbResponse::ReadLog(_) => "ReadLog",
+        DbResponse::ReadAudit(_) => "ReadAudit",
+        DbResponse::ServerMetrics(_) => "ServerMetrics",
     }
 }
 
@@ -389,37 +389,12 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
                 ttl_ms: 30_000,
             },
         ),
-        (
-            "ReadLog",
-            35,
-            DbResponse::ReadLog {
-                reply: crate::admin::backup::observe::ReadLogReply {
-                    entries: Vec::new(),
-                    continuation: None,
-                    dropped: false,
-                },
-            },
-        ),
-        (
-            "ReadAudit",
-            36,
-            DbResponse::ReadAudit {
-                reply: crate::admin::backup::observe::ReadAuditReply {
-                    records: Vec::new(),
-                    continuation: None,
-                    unreadable_files: Vec::new(),
-                },
-            },
-        ),
+        ("ReadLog", 35, DbResponse::ReadLog(Default::default())),
+        ("ReadAudit", 36, DbResponse::ReadAudit(Default::default())),
         (
             "ServerMetrics",
             37,
-            DbResponse::ServerMetrics {
-                reply: crate::admin::backup::observe::ServerMetricsReply {
-                    samples: Vec::new(),
-                    truncated: false,
-                },
-            },
+            DbResponse::ServerMetrics(Default::default()),
         ),
     ]
 }
@@ -475,7 +450,8 @@ fn db_response_numeric_oracle_exhaustive_all_34_variants() {
         };
 
         // 3. Numeric variant prefix/id: unit -> bare id; payload -> {id: ..}
-        //    as a one-entry fixmap (response ids 0..=37 fit a positive fixint).
+        //    as a one-entry fixmap (every id here is < 16, so the header is
+        //    0x81 and the id is a single-byte positive fixint).
         if is_unit {
             if numeric != [id] {
                 failures.push(format!(

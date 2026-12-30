@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::batch::options::deserialize_optional_field;
 use crate::wire::codec::WireCodec;
 
+use crate::admin::observe::{ReadAuditReply, ReadLogReply, ServerMetricsReply};
 use crate::admin::{ActivityPage, CancelOutcome, ShapeStatsPage};
 use crate::auth::auth_key::{AuthKeyAlgorithm, AuthKeyView};
 
@@ -49,8 +50,7 @@ use shamir_types::types::record_id::RecordId;
 /// ChangePasswordOk, `22` CursorPage, `23` CursorClosed, `24` DdlOpStatus, `25`
 /// CancelOutcome, `26` Status, `27` Record, `28`–`31` auth keys, `32`
 /// SessionsEnded, `33` RestSessionOpened, `34` RestNoncesIssued, `35` ReadLog,
-/// `36` ReadAudit and `37` ServerMetrics; `Error` is flat
-/// `{14: <WireFault>}`.
+/// `36` ReadAudit, `37` ServerMetrics; `Error` is flat `{14: <WireFault>}`.
 pub const CURRENT_QUERY_LANG_VERSION: u32 = 5;
 
 fn deserialize_tx_isolation<'de, D>(deserializer: D) -> Result<Option<IsolationLevel>, D::Error>
@@ -731,25 +731,6 @@ pub enum DbResponse {
     /// names, table names or credentials.
     ShapeStatsReset,
 
-    /// Successful [`crate::batch::BatchOp::ReadLog`] — bounded log entries.
-    /// The continuation token is opaque to the client; `dropped` marks a ring gap.
-    ReadLog {
-        /// Log page and ring continuation/drop indicator.
-        reply: crate::admin::backup::observe::ReadLogReply,
-    },
-    /// Successful [`crate::batch::BatchOp::ReadAudit`] — HMAC-free audit
-    /// records, newest first, with opaque pagination state.
-    ReadAudit {
-        /// Audit records plus optional unreadable-file diagnostics.
-        reply: crate::admin::backup::observe::ReadAuditReply,
-    },
-    /// Successful [`crate::batch::BatchOp::ServerMetrics`] — a bounded view
-    /// of the shared metrics registry.
-    ServerMetrics {
-        /// Samples from the shared server registry and truncation indicator.
-        reply: crate::admin::backup::observe::ServerMetricsReply,
-    },
-
     /// DB-layer failure (permission, planner, query, lock-timeout, …).
     /// Not a protocol error; the wire frame is a normal `ResponseEnvelope`.
     Error {
@@ -918,6 +899,13 @@ pub enum DbResponse {
         /// Lifetime of each nonce in milliseconds.
         ttl_ms: u32,
     },
+    /// Reply to [`crate::batch::BatchOp::ReadLog`].
+    ReadLog(ReadLogReply),
+    /// Reply to [`crate::batch::BatchOp::ReadAudit`]. It has no authentication
+    /// codes of the audit chain.
+    ReadAudit(ReadAuditReply),
+    /// Reply to [`crate::batch::BatchOp::ServerMetrics`].
+    ServerMetrics(ServerMetricsReply),
 }
 
 /// How many sessions a logout or a kick ended.

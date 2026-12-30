@@ -268,15 +268,9 @@ const SAMPLE_JSON: &[(&str, &str)] = &[
         "CancelJournalHold",
         r#"{"cancel_journal_hold":"x","repo":"main"}"#,
     ),
-    (
-        "ReadLog",
-        r#"{"read_log":{"limit":40,"continuation":"opaque"}}"#,
-    ),
-    (
-        "ReadAudit",
-        r#"{"read_audit":{"limit":40,"continuation":"opaque"}}"#,
-    ),
-    ("ServerMetrics", r#"{"server_metrics":{"limit":40}}"#),
+    ("ReadLog", r#"{"source":"file","limit":1}"#),
+    ("ReadAudit", r#"{"user":"x","limit":1}"#),
+    ("ServerMetrics", r#"{"name_prefix":"x"}"#),
 ];
 
 /// Variants whose payload reaches a type this branch has not converted.
@@ -450,29 +444,6 @@ fn typed_sample(variant: &str) -> Option<BatchOp> {
             bind_row: BindingSlot(0),
             batch: sample_request(),
         }),
-        "ReadLog" => BatchOp::ReadLog(crate::admin::ReadLogReq {
-            source: None,
-            min_level: None,
-            target_prefix: None,
-            substring: None,
-            from_ns: None,
-            to_ns: None,
-            limit: Some(40),
-            continuation: Some("opaque".into()),
-        }),
-        "ReadAudit" => BatchOp::ReadAudit(crate::admin::ReadAuditReq {
-            from_ns: None,
-            to_ns: None,
-            user: None,
-            event: None,
-            result: None,
-            limit: Some(40),
-            continuation: Some("opaque".into()),
-        }),
-        "ServerMetrics" => BatchOp::ServerMetrics(crate::admin::ServerMetricsReq {
-            name_prefix: None,
-            limit: Some(40),
-        }),
         "InternerDump" => BatchOp::InternerDump(InternerDumpOp {
             interner_dump: "main".into(),
             since: Some(5),
@@ -608,6 +579,9 @@ fn payload_sample(variant: &str, json: &str) -> Result<BatchOp, String> {
         "ResetShapeStats" => BatchOp::ResetShapeStats(parse(json)?),
         "ListJournalHolds" => BatchOp::ListJournalHolds(parse(json)?),
         "CancelJournalHold" => BatchOp::CancelJournalHold(parse(json)?),
+        "ReadLog" => BatchOp::ReadLog(parse(json)?),
+        "ReadAudit" => BatchOp::ReadAudit(parse(json)?),
+        "ServerMetrics" => BatchOp::ServerMetrics(parse(json)?),
         other => return Err(format!("{other}: no payload sample constructor")),
     })
 }
@@ -897,8 +871,14 @@ fn batch_op_hand_derived_numeric_bytes_pin_the_simple_payloads() {
         &[0x81, 0x13, 0x82, 0x00, 0xa1, b'x', 0x01, 0xa4, b'm', b'a', b'i', b'n']
     );
     // The three Cancel variants carry the bare scalar.
-    assert_eq!(wire_encode(by_name("CancelRequest")).unwrap(), &[0x81, 0x58, 0x07]);
-    assert_eq!(wire_encode(by_name("CancelTx")).unwrap(), &[0x81, 0x59, 0x07]);
+    assert_eq!(
+        wire_encode(by_name("CancelRequest")).unwrap(),
+        &[0x81, 0x58, 0x07]
+    );
+    assert_eq!(
+        wire_encode(by_name("CancelTx")).unwrap(),
+        &[0x81, 0x59, 0x07]
+    );
     assert_eq!(
         wire_encode(by_name("CancelCursorAdmin")).unwrap(),
         &[0x81, 0x5a, 0x07]
@@ -948,8 +928,8 @@ fn batch_op_numeric_rejects_invalid_external_shapes_with_typed_errors() {
         (&[0x81, 0xd0, 0x59, 0x07], |e| {
             matches!(e, StrictIdsError::InvalidIdentifier)
         }),
-        // an unknown unsigned id (95 and above)
-        (&[0x81, 0x5f, 0xc0], |e| {
+        // an unknown unsigned id (98 and above)
+        (&[0x81, 0x62, 0xc0], |e| {
             matches!(e, StrictIdsError::InvalidIdentifier)
         }),
         // the empty map

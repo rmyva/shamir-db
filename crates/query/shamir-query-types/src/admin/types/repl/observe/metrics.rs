@@ -1,161 +1,98 @@
-//! `server_metrics` request and reply DTOs.
+//! `server_metrics`: the metrics of the server as typed samples.
 
-use crate::wire::codec::{serialize_indexed, WireCodec};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-/// Prometheus metric sample kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireCodec)]
-#[wire_codec(crate = "crate")]
+/// `server_metrics` request: the current samples, sorted by name and labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerMetricsReq {
+    /// How the name of a metric begins; absent means every metric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_prefix: Option<String>,
+    /// Most samples in the reply: [`Self::DEFAULT_LIMIT`] when absent. A number
+    /// above [`Self::MAX_LIMIT`] counts as that one, 0 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl ServerMetricsReq {
+    /// There is no continuation, so it leaves room for all metrics of a server.
+    pub const DEFAULT_LIMIT: u32 = 1000;
+    pub const MAX_LIMIT: u32 = 10_000;
+}
+
+/// What a metric counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MetricKind {
     Counter,
     Gauge,
     Histogram,
     Summary,
-    Untyped,
 }
 
-/// One label on a Prometheus metric sample.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The number of a counter or of a gauge.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricValue {
+    Counter(u64),
+    /// It may be infinite or not a number.
+    Gauge(f64),
+}
+
+/// One label of a sample.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricLabel {
     pub name: String,
     pub value: String,
 }
 
-impl Serialize for MetricLabel {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            name: &'a str,
-            value: &'a str,
-        }
-        serialize_indexed(
-            &Wire {
-                name: &self.name,
-                value: &self.value,
-            },
-            serializer,
-        )
-    }
-}
-
-/// One cumulative histogram bucket. `upper_bound: None` represents `+Inf`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One bucket of a histogram.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MetricBucket {
-    #[serde(default)]
+    /// Largest value that belongs to it; absent for the last bucket, which has
+    /// no bound (`+Inf` in the text format).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upper_bound: Option<f64>,
-    pub cumulative_count: u64,
+    /// Values up to that bound, those of the smaller buckets included.
+    pub count: u64,
 }
 
-impl Serialize for MetricBucket {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            upper_bound: Option<&'a f64>,
-            cumulative_count: &'a u64,
-        }
-        serialize_indexed(
-            &Wire {
-                upper_bound: self.upper_bound.as_ref(),
-                cumulative_count: &self.cumulative_count,
-            },
-            serializer,
-        )
-    }
+/// One quantile of a summary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MetricQuantile {
+    /// From 0 to 1.
+    pub quantile: f64,
+    pub value: f64,
 }
 
-/// One typed sample from the server's shared metrics registry.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One metric with one set of labels. A counter and a gauge have a `value`, a
+/// histogram has `buckets`, a summary `quantiles`, and both of them `sum` and
+/// `count`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetricSample {
     pub name: String,
     pub labels: Vec<MetricLabel>,
-    pub value: f64,
     pub kind: MetricKind,
-    #[serde(default)]
-    pub histogram_buckets: Vec<MetricBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<MetricValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<MetricBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quantiles: Vec<MetricQuantile>,
 }
 
-impl Serialize for MetricSample {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            name: &'a str,
-            labels: &'a Vec<MetricLabel>,
-            value: &'a f64,
-            kind: &'a MetricKind,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            histogram_buckets: Option<&'a Vec<MetricBucket>>,
-        }
-        serialize_indexed(
-            &Wire {
-                name: &self.name,
-                labels: &self.labels,
-                value: &self.value,
-                kind: &self.kind,
-                histogram_buckets: (!self.histogram_buckets.is_empty())
-                    .then_some(&self.histogram_buckets),
-            },
-            serializer,
-        )
-    }
-}
-
-/// Filters and page controls for `server_metrics`. The server defaults `limit`
-/// to 100 and caps each request at 1000 samples.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerMetricsReq {
-    #[serde(default)]
-    pub name_prefix: Option<String>,
-    /// Requested page size; server default is 100, with a maximum of 1000.
-    #[serde(default)]
-    pub limit: Option<u32>,
-}
-
-impl Serialize for ServerMetricsReq {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            name_prefix: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            limit: Option<&'a u32>,
-        }
-        serialize_indexed(
-            &Wire {
-                name_prefix: self.name_prefix.as_deref(),
-                limit: self.limit.as_ref(),
-            },
-            serializer,
-        )
-    }
-}
-
-/// Page returned by `server_metrics`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `server_metrics` reply.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServerMetricsReply {
+    /// Sorted by name and labels, so the same limit gives the same series.
     pub samples: Vec<MetricSample>,
-    /// True when matching samples exceeded the requested or server limit.
+    /// Samples that match, also those beyond the limit.
+    pub total: u64,
+    /// The reply was cut; ask with a longer prefix or a larger limit.
     pub truncated: bool,
-}
-
-impl Serialize for ServerMetricsReply {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            samples: &'a Vec<MetricSample>,
-            truncated: &'a bool,
-        }
-        serialize_indexed(
-            &Wire {
-                samples: &self.samples,
-                truncated: &self.truncated,
-            },
-            serializer,
-        )
-    }
 }

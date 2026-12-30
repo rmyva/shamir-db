@@ -1,132 +1,86 @@
-//! `read_audit` request and reply DTOs.
+//! `read_audit`: records of the server's audit log.
 
-use crate::wire::codec::{serialize_indexed, WireCodec};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-/// Filters and page controls for `read_audit`. The server defaults `limit`
-/// to 100 and caps each request at 1000 records.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// `read_audit` request: one page of the audit log. A filter that is absent
+/// lets every record pass, a text has to be equal; the filters are not part of
+/// a continuation and are sent again with it. The server writes a record about
+/// the request itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadAuditReq {
-    /// Inclusive lower bound, Unix nanoseconds.
-    #[serde(default)]
-    pub from_ns: Option<u64>,
-    /// Inclusive upper bound, Unix nanoseconds.
-    #[serde(default)]
-    pub to_ns: Option<u64>,
-    #[serde(default)]
+    /// Earliest time, inclusive, in nanoseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_time_ns: Option<u64>,
+    /// Latest time, inclusive, in nanoseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_time_ns: Option<u64>,
+    /// [`AuditRecord::user`] to look for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    #[serde(default)]
+    /// [`AuditRecord::event`] to look for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
-    #[serde(default)]
+    /// [`AuditRecord::result`] to look for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
-    /// Requested page size; server default is 100, with a maximum of 1000.
-    #[serde(default)]
+    /// Most records in the reply: [`Self::DEFAULT_LIMIT`] when absent. A number
+    /// above [`Self::MAX_LIMIT`] counts as that one, 0 is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
-    /// Opaque continuation token from a previous page.
-    #[serde(default)]
+    /// [`ReadAuditReply::continuation`] of an earlier reply, unchanged: an
+    /// opaque text of the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
 }
 
-impl Serialize for ReadAuditReq {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            from_ns: Option<&'a u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            to_ns: Option<&'a u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            user: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            event: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            result: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            limit: Option<&'a u32>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            continuation: Option<&'a str>,
-        }
-        serialize_indexed(
-            &Wire {
-                from_ns: self.from_ns.as_ref(),
-                to_ns: self.to_ns.as_ref(),
-                user: self.user.as_deref(),
-                event: self.event.as_deref(),
-                result: self.result.as_deref(),
-                limit: self.limit.as_ref(),
-                continuation: self.continuation.as_deref(),
-            },
-            serializer,
-        )
-    }
+impl ReadAuditReq {
+    pub const DEFAULT_LIMIT: u32 = 100;
+    pub const MAX_LIMIT: u32 = 1000;
 }
 
-/// One HMAC-free audit record returned by `read_audit`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One record of the audit log, without its authentication codes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
-    /// Unix timestamp in nanoseconds.
-    pub timestamp_ns: u64,
-    #[serde(default)]
-    pub user: Option<String>,
+    /// Number of the record; it grows by one with every record.
+    pub seq: u64,
+    /// Nanoseconds since the Unix epoch.
+    pub time_ns: u64,
     pub event: String,
+    pub transport: String,
+    /// Empty when the event has no user.
+    pub user: String,
+    /// Network of the client, not its full address. Empty when unknown.
+    pub ip_subnet: String,
+    /// The first eight bytes of the session id, empty for an event outside of a
+    /// session.
+    #[serde(with = "serde_bytes")]
+    pub session_id_prefix: Vec<u8>,
     pub result: String,
+    /// What the event says beyond the members above, as one MessagePack value
+    /// with texts for keys; nil when that is nothing.
+    #[serde(with = "serde_bytes")]
+    pub details: Vec<u8>,
 }
 
-impl Serialize for AuditRecord {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            timestamp_ns: &'a u64,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            user: Option<&'a str>,
-            event: &'a str,
-            result: &'a str,
-        }
-        serialize_indexed(
-            &Wire {
-                timestamp_ns: &self.timestamp_ns,
-                user: self.user.as_deref(),
-                event: &self.event,
-                result: &self.result,
-            },
-            serializer,
-        )
-    }
-}
-
-/// Page returned by `read_audit`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `read_audit` reply. A file that is damaged or cannot be read does not end the
+/// reading: it is named, and the older files follow.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadAuditReply {
-    /// Records are ordered newest first.
+    /// Newest first.
     pub records: Vec<AuditRecord>,
-    #[serde(default)]
+    /// Where the next request goes on, to older records. Absent once the whole
+    /// history has been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
-    /// Names of rotated or current audit files that could not be read.
-    #[serde(default)]
+    /// Lines that are no audit records.
+    pub damaged_lines: u64,
+    /// Lines that were skipped because of their length.
+    pub too_long_lines: u64,
+    /// Names of the files that hold the lines counted above.
+    pub damaged_files: Vec<String>,
+    /// Names of the files that could not be opened or read.
     pub unreadable_files: Vec<String>,
-}
-
-impl Serialize for ReadAuditReply {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            records: &'a Vec<AuditRecord>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            continuation: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            unreadable_files: Option<&'a Vec<String>>,
-        }
-        serialize_indexed(
-            &Wire {
-                records: &self.records,
-                continuation: self.continuation.as_deref(),
-                unreadable_files: (!self.unreadable_files.is_empty())
-                    .then_some(&self.unreadable_files),
-            },
-            serializer,
-        )
-    }
+    /// Bytes that were read for this reply.
+    pub bytes_read: u64,
 }

@@ -1,39 +1,20 @@
-//! Builders for activity and operational-observation admin requests.
-
+//! Activity-view listing request builder (release-1 R4b step 1).
+//!
+//! The typed [`ListActivityReq`] produced by the query-types crate is the
+//! whole request; this constructor only wraps it into the typed
+//! [`BatchOp::ListActivity`] arm so callers never hand-assemble wire values.
 #![warn(missing_docs)]
 
 use shamir_query_types::admin::activity::ListActivityReq;
-use shamir_query_types::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use shamir_query_types::batch::BatchOp;
 
 /// Build a read-only operator activity-view listing operation.
 ///
-/// `scope: Own` is available to authenticated users; `scope: All` is
-/// authorized by the server through ActivityView + Manage.
+/// Read-only by design (operational-views §5.2): `scope: Own` is open to
+/// any authenticated user, `scope: All` requires the `ActivityView`
+/// resource with `Action::Manage`; the server authorizes. Sent as the sole
+/// operation of a standalone nontransactional batch; the server answers
+/// with `DbResponse::ActivityPage`.
 pub fn list_activity(request: ListActivityReq) -> BatchOp {
     BatchOp::ListActivity(request)
-}
-
-/// Build a bounded server-log read operation from `request`.
-///
-/// `None` request options retain the server defaults. The server applies the
-/// hard page ceiling and keeps any continuation opaque to the client.
-pub fn read_log(request: ReadLogReq) -> BatchOp {
-    BatchOp::ReadLog(request)
-}
-
-/// Build a bounded audit-log read operation.
-///
-/// The server authorizes the request and records the read as an audit event.
-/// Continuations are opaque and must be returned unchanged by callers.
-pub fn read_audit(request: ReadAuditReq) -> BatchOp {
-    BatchOp::ReadAudit(request)
-}
-
-/// Build a bounded server-metrics observation operation.
-///
-/// The server applies the default and maximum sample limits; this operation
-/// reads the shared metrics registry regardless of HTTP endpoint exposure.
-pub fn server_metrics(request: ServerMetricsReq) -> BatchOp {
-    BatchOp::ServerMetrics(request)
 }
