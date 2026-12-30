@@ -267,6 +267,8 @@ crates/server/shamir-server-security/src/security/user_directory/directory/hosti
 crates/server/shamir-server-security/src/security/user_directory/directory/key_admin.rs	quarantine_all_credentials	to_vec_named	1	user-directory	let bytes = rmp_serde::to_vec_named(&user)
 crates/server/shamir-server/src/boot/config/diagnostics/restore.rs	write_pending	to_vec_named	1	offline-audit	let bytes = rmp_serde::to_vec_named(entry).map_err(AuditRecordError::from)?;
 crates/server/shamir-server/src/boot/policy/offline_access/audit_record.rs	write	to_vec_named	1	offline-audit	let details = rmp_serde::to_vec_named(details)?;
+crates/server/shamir-server/src/engine/db_handler/handlers/guards/operator/observe/audit.rs	left_out	to_vec_named	1	audit-details	rmp_serde::to_vec_named(&details).unwrap_or_else(|_| vec![NO_DETAILS])
+crates/server/shamir-server/src/engine/db_handler/handlers/guards/operator/observe/audit.rs	read_audit	to_vec_named	1	audit-details	let details = rmp_serde::to_vec_named(&details).map_err(failed)?;
 crates/server/shamir-server/src/engine/db_handler/repo_admin/repo_audit.rs	append	to_vec_named	1	audit-details	let Ok(bytes) = rmp_serde::to_vec_named(&details) else {
 crates/server/shamir-server/src/engine/db_handler/repo_admin/repo_audit.rs	enqueue_operator_cancel_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(&CancelAuditDetails { target, outcome }) {
 crates/server/shamir-server/src/engine/db_handler/repo_admin/support/detached_audit.rs	enqueue_security_audit	to_vec_named	1	audit-details	let details = match rmp_serde::to_vec_named(details) {

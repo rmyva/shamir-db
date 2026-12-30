@@ -7,9 +7,9 @@ use std::fs::read_to_string;
 use serde_json::Value;
 use shamir_collections::{TFxSet, TMap};
 use shamir_query_types::admin::{FkAction, ReplDirection, ReplMode};
-use shamir_query_types::batch::{BatchTreeVisitor, ResultEncoding};
+use shamir_query_types::batch::BatchTreeVisitor;
 use shamir_query_types::read::{OrderDirection, Pagination, Temporal};
-use shamir_query_types::subscribe::DeliverMode;
+use shamir_query_types::subscribe::{DeliverMode, EventMask};
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::DbRequest;
@@ -165,12 +165,6 @@ fn every_override_still_corrects_the_dictionary() {
     for entry in OVERRIDES {
         let owner = entry.owner;
         let up_to_date = match &entry.change {
-            Change::Add(member) => {
-                let member = parse_member(member).unwrap();
-                fields_of(&plain, owner)
-                    .iter()
-                    .all(|field| field.id != member.id && field.name != member.name)
-            }
             Change::Set(member) => {
                 let member = parse_member(member).unwrap();
                 !fields_of(&plain, owner).contains(&member)
@@ -190,12 +184,12 @@ fn every_override_still_corrects_the_dictionary() {
 fn default_variants_are_those_of_the_rust_types() {
     let expected = [
         ("DeliverMode", wire_encode(&DeliverMode::default())),
+        ("EventMask", wire_encode(&EventMask::default())),
         ("FkAction", wire_encode(&FkAction::default())),
         ("OrderDirection", wire_encode(&OrderDirection::default())),
         ("Pagination", wire_encode(&Pagination::default())),
         ("ReplDirection", wire_encode(&ReplDirection::default())),
         ("ReplMode", wire_encode(&ReplMode::default())),
-        ("ResultEncoding", wire_encode(&ResultEncoding::default())),
         ("Temporal", wire_encode(&Temporal::default())),
         (
             "UpdateReturnMode",
@@ -223,7 +217,6 @@ fn default_variants_are_those_of_the_rust_types() {
         assert_eq!(&encoded, bytes.as_ref().unwrap(), "default of {name}");
         checked.insert(*name);
     }
-    // `ResultEncoding` stands only in a retired member.
     assert_eq!(checked.len(), expected.len(), "{checked:?}");
 }
 
@@ -236,7 +229,6 @@ const RULED: [&str; 25] = [
     "Edges",
     "FaultLabel",
     "FieldName",
-    "FieldPath",
     "InsertRow",
     "Leaf",
     "Mappings",
@@ -244,6 +236,7 @@ const RULED: [&str; 25] = [
     "OpTable",
     "OutputSlots",
     "PackedRecord",
+    "PackedValue",
     "Queries",
     "RecordKey",
     "ReplyFault",
@@ -260,7 +253,13 @@ const RULED: [&str; 25] = [
 
 /// Types of the dictionary the tables name and nothing reads: values of the
 /// wire, which have a rule each, and members that take another type here.
-const UNREAD: [&str; 4] = ["DVal", "InternerDelta", "QueryResultValue", "QueryValue"];
+const UNREAD: [&str; 5] = [
+    "DVal",
+    "DictionaryDumpReceipt",
+    "FieldTarget",
+    "QueryResultValue",
+    "QueryValue",
+];
 
 pub(super) fn type_names(ty: &Ty, out: &mut Vec<&'static str>) {
     match ty {
@@ -275,9 +274,9 @@ pub(super) fn type_names(ty: &Ty, out: &mut Vec<&'static str>) {
 fn the_tables_read_and_name_only_known_types() {
     let tables = tables().unwrap();
     assert!(tables.types.len() > 150, "{}", tables.types.len());
-    assert_eq!(tables.enumeration("BatchOp").unwrap().variants.len(), 91);
+    assert_eq!(tables.enumeration("BatchOp").unwrap().variants.len(), 94);
     assert_eq!(tables.enumeration("DbRequest").unwrap().variants.len(), 27);
-    assert_eq!(tables.enumeration("DbResponse").unwrap().variants.len(), 31);
+    assert_eq!(tables.enumeration("DbResponse").unwrap().variants.len(), 34);
 
     let mut unknown = Vec::new();
     for (owner, def) in &tables.types {

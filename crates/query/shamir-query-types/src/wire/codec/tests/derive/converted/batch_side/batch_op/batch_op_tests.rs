@@ -928,8 +928,8 @@ fn batch_op_numeric_rejects_invalid_external_shapes_with_typed_errors() {
         (&[0x81, 0xd0, 0x59, 0x07], |e| {
             matches!(e, StrictIdsError::InvalidIdentifier)
         }),
-        // an unknown unsigned id (98 and above)
-        (&[0x81, 0x62, 0xc0], |e| {
+        // an unknown unsigned id, the largest of one byte
+        (&[0x81, 0x7f, 0xc0], |e| {
             matches!(e, StrictIdsError::InvalidIdentifier)
         }),
         // the empty map

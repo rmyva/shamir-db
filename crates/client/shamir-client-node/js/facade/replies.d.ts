@@ -478,6 +478,9 @@ export type NamedReply =
   | { kind: 'status'; status: OperatorStatus }
   | { kind: 'activity_page'; page: ActivityPage }
   | { kind: 'shape_stats_page'; page: ShapeStatsPage }
+  | ({ kind: 'read_log' } & ReadLogReply)
+  | ({ kind: 'read_audit' } & ReadAuditReply)
+  | ({ kind: 'server_metrics' } & ServerMetricsReply)
   | { kind: 'user_created'; name: string; user_id: Uint8Array }
   | { kind: 'superuser_set' | 'replicator_set'; user: string; on: boolean }
   | { kind: 'sessions_ended'; count: number }

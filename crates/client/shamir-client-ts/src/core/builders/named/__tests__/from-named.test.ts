@@ -204,6 +204,35 @@ describe('a reply', () => {
     });
   });
 
+  it('of the log and the audit log has the types of the client', () => {
+    const line = { level: 'warn', target: 'shamir_server', message: 'refused', truncated: false };
+    const log = { kind: 'read_log', lost: 0, restarted: false, damaged_lines: 0, too_long_lines: 0, bytes_read: 0, truncated: true };
+    expect(fromNamedReply({ ...log, records: [{ seq: 5, time_ns: { $i64: '1700000000000000001' }, ...line }], ring_id: 7 }))
+      .toEqual({ ...log, records: [{ seq: 5n, time_ns: 1700000000000000001n, ...line }], ring_id: 7n });
+    expect(fromNamedReply({ ...log, records: [{ offset: 9, ...line }] }))
+      .toEqual({ ...log, records: [{ offset: 9n, ...line }] });
+
+    const record = (details: unknown): object => ({
+      seq: 1,
+      time_ns: 2,
+      event: 'alter_repo',
+      session_id_prefix: { $bin: 'AQI' },
+      details,
+    });
+    const reply = fromNamedReply({
+      kind: 'read_audit',
+      records: [record({ repo: 'main' }), record({ $map: { $fn: 1 } }), record({ $bin: '_w' })],
+    });
+    expect(reply).toMatchObject({
+      records: [
+        { seq: 1n, time_ns: 2n, session_id_prefix: new Uint8Array([1, 2]), details: { repo: 'main' } },
+        { details: { $fn: 1 } },
+        // No single value: the bytes as they are.
+        { details: new Uint8Array([255]) },
+      ],
+    });
+  });
+
   it('of a schema has the default as an expression that can be set again', () => {
     const [record] = recordsOf(batchOf({
       get_table_schema: 'users',

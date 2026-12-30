@@ -135,10 +135,9 @@ fn the_types_with_a_rule_exist() {
 }
 
 /// Types with a rule of their own below these are not looked into.
-const RULED: [&str; 7] = [
+const RULED: [&str; 6] = [
     "DVal",
     "FilterValue",
-    "InternerDelta",
     "QueryRecord",
     "QueryResultValue",
     "QueryValue",

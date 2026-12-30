@@ -22,16 +22,30 @@ type Members = Record<string, unknown>;
 
 const TRANSACTION_POSITIONS = ['tx_id', 'snapshot_version', 'commit_version'] as const;
 
+/** `raw` with those of `members` it has as `bigint`. */
+function exact(raw: Members, members: readonly string[]): Members {
+  const out: Members = { ...raw };
+  for (const name of members) {
+    if (out[name] !== undefined) out[name] = position(out[name]);
+  }
+  return keepBigInt(out, members);
+}
+
+/** The `records` of `reply` with those of `members` they have as `bigint`. */
+function exactRecords(reply: Members, members: readonly string[]): unknown {
+  const { records } = reply;
+  return Array.isArray(records)
+    ? records.map((record) => (isMembers(record) ? exact(record, members) : record))
+    : records;
+}
+
 /** What a reply tells of a transaction, committed or not. */
 export function transactionInfo(raw: Members): Members {
-  const transaction: Members = { ...raw };
-  for (const name of TRANSACTION_POSITIONS) {
-    if (transaction[name] !== undefined) transaction[name] = position(transaction[name]);
-  }
+  const transaction = exact(raw, TRANSACTION_POSITIONS);
   if (transaction['visibility'] !== undefined) {
     transaction['visibility'] = normalizeVisibility(transaction['visibility'] as VisibilityState);
   }
-  return keepBigInt(transaction, TRANSACTION_POSITIONS);
+  return transaction;
 }
 
 /** The transaction of a success. Any other is a refusal, so another status proves no commit. */
@@ -119,6 +133,10 @@ export function typedReply(reply: Members, batch: unknown): NamedReply {
         }), ['version']);
       case 'activity_page':
         return withMembers({ page: decodeActivityPage(reply['page']) });
+      case 'read_log':
+        return exact(withMembers({ records: exactRecords(reply, ['seq', 'offset', 'time_ns']) }), ['ring_id']);
+      case 'read_audit':
+        return withMembers({ records: exactRecords(reply, ['seq', 'time_ns']) });
       case 'auth_keys_listed':
         return withMembers({ keys: decodeAuthKeysListed(reply).keys });
       case 'auth_key_enrollment_challenge':

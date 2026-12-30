@@ -50,7 +50,7 @@ impl<'w> Walk<'w> {
         }
     }
 
-    fn scalar(&mut self, scalar: &Token<'_>, at: &Place<'_>) -> Result<(), NamedError> {
+    pub(super) fn scalar(&mut self, scalar: &Token<'_>, at: &Place<'_>) -> Result<(), NamedError> {
         match *scalar {
             Token::Nil => self.out.null(at),
             Token::Bool(value) => self.out.boolean(value, at),

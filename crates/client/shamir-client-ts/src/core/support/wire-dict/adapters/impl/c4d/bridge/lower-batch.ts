@@ -15,7 +15,7 @@
  *   batch}` — the wire key differs because `SubBatchOp` already owns
  *   `batch`), `SubscribeOp`/`DeliverMode` and `TableRef`.
  *
- * The 95 discriminator keys come from the adapter's own closed variant
+ * The 94 discriminator keys come from the adapter's own closed variant
  * table (`adapters/c4m/batch-op.ts` `BATCH_OP_VARIANTS`), which the
  * existing drift test pins against the Rust `op_kind!` macro, so a new
  * public constructor without a lowering path cannot slip through: an

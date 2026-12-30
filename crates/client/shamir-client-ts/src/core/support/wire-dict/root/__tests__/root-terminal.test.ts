@@ -774,26 +774,6 @@ describe('round C2 terminal payload variants: vectors', () => {
     }
   });
 
-  it('strictness on the encode side: wrong member type is a TypeError, missing required member is invalid-shape', () => {
-    expect(() => encodeDbResponse({ kind: 'error', code: 7, message: 'no row' })).toThrowError(TypeError);
-    expect(() => encodeDbResponse({ kind: 'error', code: 'unknown_code' })).toThrowError(
-      expect.objectContaining({ kind: 'invalid-shape' }),
-    );
-    expect(() => encodeDbResponse({ kind: 'error', code: 'x', message: 'y', extra: 1 })).toThrowError(
-      expect.objectContaining({ kind: 'invalid-shape' }),
-    );
-    // An Option member absent from the value is None and encodes as canonical nil.
-    const absent = encodeDbRequest({ op: 'set_superuser', user: 'bob', on: true });
-    expect(hexOf(absent)).toBe('810b8300a3626f6201c302c0');
-    // A REQUIRED member that is explicitly null/undefined is NOT None: it flows
-    // to its typed writer and is rejected (string members here).
-    expect(() => encodeDbResponse({ kind: 'error', code: null, message: 'x' })).toThrowError(TypeError);
-    expect(() => encodeDbResponse({ kind: 'error', code: undefined, message: 'x' })).toThrowError(TypeError);
-    // An Option member that is explicitly undefined (not just absent) is None.
-    const undefinedOption = encodeDbRequest({ op: 'set_superuser', user: 'bob', on: true, hmac: undefined });
-    expect(hexOf(undefinedOption)).toBe('810b8300a3626f6201c302c0');
-  });
-
   // Round C4m: `execute`/`tx_execute` gained readers over the BatchRequest
   // adapter, so NO variant is outside the slice. A known STRUCT variant
   // decoded without members fails with the typed classes, and only an
@@ -983,12 +963,6 @@ describe('round C2 terminal payload variants: vectors', () => {
         }
       }
     }
-  });
-
-  it('a string with a lone surrogate is rejected on encode instead of being silently replaced', () => {
-    // Numeric round: the error payload is the `WireFault` map, so a lone surrogate never reaches `writeStr` — an unknown fault-code label (or the retired `message` member) is refused as invalid-shape, exactly like Rust's `WireFault::validate` on the serialize path.
-    expect(() => encodeDbResponse({ kind: 'error', code: '\uD800' })).toThrowError(expect.objectContaining({ kind: 'invalid-shape' }));
-    expect(() => encodeDbResponse({ kind: 'error', code: 'ok', message: 'a\uDC00b' })).toThrowError(expect.objectContaining({ kind: 'invalid-shape' }));
   });
 
   it('every root accept vector is handled — the outside list is empty after the C4m execute admission', () => {

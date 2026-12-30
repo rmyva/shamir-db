@@ -78,6 +78,8 @@ What changed for those who built from source before is in
   of the request; a longer one is cut and says so. Before, one request could write megabytes.
 - The metrics are collected also with `observability.addr: ""`. Before, a server without the
   HTTP endpoint had none.
+- `toNamedRequest` and `fromNamedReply` take the three operations and their replies, too. The
+  details of an audit record are plain JSON there.
 
 ### Breaking
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer

@@ -31,7 +31,7 @@
  * ## Why the lowering is type-driven
  *
  * Every payload type is resolved from the generated wire-dictionary tables
- * (`lower-schema.ts`), so the 23 request roots, the 95 batch ops, the 27
+ * (`lower-schema.ts`), so the 23 request roots, the 94 batch ops, the 27
  * filter variants and the 127 slice structs share ONE path: a member is
  * lowered by its DECLARED type, never by recursively renaming keys. A type
  * the bridge cannot represent (today only BatchOp id 80

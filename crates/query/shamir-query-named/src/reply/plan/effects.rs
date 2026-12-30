@@ -45,7 +45,7 @@ const UNSTORED_REQUESTS: [&str; 7] = [
 /// Requests with a challenge, which the first try uses up.
 const SPENT_REQUESTS: [&str; 2] = ["change_password_verify", "add_auth_key"];
 
-const READS: [&str; 21] = [
+const READS: [&str; 24] = [
     "from",
     "list",
     "access_tree",
@@ -60,6 +60,9 @@ const READS: [&str; 21] = [
     "changes_since",
     "list_activity",
     "list_shape_stats",
+    "read_log",
+    "read_audit",
+    "server_metrics",
     "backup_status",
     "export_status",
     "list_publications",

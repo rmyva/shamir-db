@@ -8,12 +8,12 @@ use crate::request::{Key, Wire};
 /// `default`; a test compares them with the Rust types.
 pub(super) const ENUM_DEFAULTS: &[(&str, u64)] = &[
     ("DeliverMode", 0),
+    ("EventMask", 0),
     ("FkAction", 0),
     ("OrderDirection", 0),
     ("Pagination", 3),
     ("ReplDirection", 0),
     ("ReplMode", 0),
-    ("ResultEncoding", 0),
     ("Temporal", 0),
     ("UpdateReturnMode", 1),
 ];
@@ -41,7 +41,7 @@ pub(super) fn of_function(name: &'static str) -> Option<Fallback> {
     let value = match name {
         "default_query_version" => Wire::U64(0),
         "default_repo" => Wire::Str("main"),
-        "default_return_all" | "default_materialized" => Wire::Bool(true),
+        "default_return" | "default_return_all" | "default_materialized" => Wire::Bool(true),
         "default_fts_mode" => Wire::Str("and"),
         "default_max_queries" => Wire::U64(50),
         "default_max_dependency_depth" => Wire::U64(10),

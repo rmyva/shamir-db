@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { readAudit, readLog } from '../../admin/activity/wire.js';
 import { kickSessions, setSuperuser } from '../../admin/admin.js';
 import {
   migrationDdl, migrationFloat, migrationFloat as float, schemaMigration,
@@ -78,6 +79,16 @@ describe('a body', () => {
     expect(toNamedRequest(batch.build(), app)).toEqual(named);
     expect(operation(update('users').set({ age: 38 }))).toEqual({ update: 'users', set: { age: 38 } });
     expect(operation(insert('users', { age: 38 }))).toEqual({ insert_into: 'users', values: [{ age: 38 }] });
+  });
+
+  it('may ask the server about itself: its filters are texts, no names of fields', () => {
+    const from_time_ns = 1_700_000_000_000_000_000n;
+    expect(operation(readLog({ source: 'file', min_level: 'warn', substring: 'age', from_time_ns }))).toEqual({
+      read_log: true, source: 'file', min_level: 'warn', substring: 'age', from_time_ns: { $i64: String(from_time_ns) },
+    });
+    // It destroys nothing, so there is nothing to confirm.
+    expect(operation(readAudit({ user: 'ada', limit: 5 }), { ...app, confirm: true }))
+      .toEqual({ read_audit: true, user: 'ada', limit: 5 });
   });
 
   it('is left as it was', () => {
