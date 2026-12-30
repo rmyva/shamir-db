@@ -1,7 +1,7 @@
 //! What a request may leave on the server when it is refused. The operations are
 //! told apart as in `repeatable.ts`. The outcome is not: what is no transaction
 //! left nothing only by a code of `codes.rs`, and where the clients say so on
-//! less, it is unknown here.
+//! less, it is unknown here. Places in the server are shortened as there.
 
 use shamir_query_types::wire::WireFaultCode as Code;
 
@@ -125,8 +125,11 @@ enum Reach {
     /// It changes nothing.
     #[default]
     Nothing,
-    /// Its writes wait for the commit, which is a request of its own.
-    Staged,
+    /// Whatever refuses it, nothing is left. Its writes wait for the commit,
+    /// which is a request of its own (`db_handler/repo_admin/tx_handlers.rs`,
+    /// `tx_execute_inner`), or it only starts subscriptions, and a refusal ends
+    /// them (`db_handler/handlers/subscribe_handler.rs`).
+    Held,
     /// One transaction, or a request that stores nothing.
     Whole,
     /// One operation or request, by its name, that is no transaction.
@@ -184,8 +187,7 @@ impl Effects {
             administers: administers(body),
             migrates: has(MIGRATION),
             calls: has("call"),
-            activates: has("subscribe")
-                && any(body, &|op, deed| deed != Deed::Reads && op != "subscribe"),
+            activates: has("subscribe") && !only_subscribes(body),
         }
     }
 
@@ -204,7 +206,7 @@ impl Effects {
                 return Outcome::Applied;
             }
             (_, Code::WriteCommittedVisibilityPending) => false,
-            (Reach::Staged, _) => !IN_DOUBT.contains(&code),
+            (Reach::Held, _) => true,
             (Reach::Whole, _) => {
                 !(IN_DOUBT.contains(&code)
                     || AFTER.contains(&code)
@@ -229,8 +231,12 @@ impl Effects {
             // Without the operation it comes from one that ran in its turn
             // (`engine/shamir-engine/src/query/batch/control/scope_fence/preflight.rs`).
             Code::UnknownRepoScope => names_operation,
-            // Also given in turn to an administrative write and to a function.
-            Code::SchemaMigrationInProgress => !(self.migrates || self.administers || self.calls),
+            // Also given in turn to an administrative write and to a function
+            // (`execute/admin_db/schema_migration/fence.rs`,
+            // `maintenance_fence_refusal`; `execute/repo_admin/db_execute.rs`).
+            Code::SchemaMigrationInProgress | Code::SchemaMigrationInDoubt | Code::UnknownDb => {
+                !(self.migrates || self.administers || self.calls)
+            }
             // A request of a function declares dictionaries too.
             Code::DictionaryMismatch => !self.calls,
             code => {
@@ -275,10 +281,10 @@ impl Effects {
             // The transaction is over, or the commit is refused again.
             Reach::Commit => false,
             Reach::Alone(op) if SPENT_REQUESTS.contains(&op) => false,
-            // An operation that waited or lost has spoiled the transaction, a
-            // request that was not let in has not.
-            _ if self.in_tx => code == Code::ServerBusy,
-            _ => true,
+            // A write may have been staged before the refusal, also when a busy
+            // validator gave it. Then the transaction can only be rolled back.
+            Reach::Nothing if self.in_tx => code == Code::ServerBusy,
+            _ => !self.in_tx,
         }
     }
 }
@@ -296,13 +302,21 @@ fn administers(body: &BodyPlan) -> bool {
     any(body, &|_, deed| deed == Deed::Administers)
 }
 
+/// Whether nothing but its subscriptions is more than a read.
+fn only_subscribes(body: &BodyPlan) -> bool {
+    !any(body, &|op, deed| deed != Deed::Reads && op != "subscribe")
+}
+
 fn reach_of(body: &BodyPlan, in_tx: bool) -> Reach {
     if !any(body, &|_, deed| deed != Deed::Reads) {
         return Reach::Nothing;
     }
+    if only_subscribes(body) {
+        return Reach::Held;
+    }
     if !administers(body) {
         if in_tx {
-            return Reach::Staged;
+            return Reach::Held;
         }
         if body.transactional {
             return Reach::Whole;

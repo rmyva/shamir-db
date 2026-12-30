@@ -28,6 +28,7 @@
 //! | `bind_validator`, `unbind_validator` | a binding in doubt until the server starts again | `engine/shamir-engine-table/src/table_manager/accessors/table_manager_validators.rs` |
 //! | `create_function_folder`, `rename_function_folder` | some of the folders | `db/function/management.rs` |
 //! | `create_subscription`, `alter_subscription`, `drop_subscription` | an unfinished, stopped or released subscription | `execute/admin_db/admin_replication.rs`, `engine/shamir-db/src/repl_binding/pending.rs` |
+//! | `create_publication`, `drop_publication`, `create_replication_profile`, `drop_replication_profile` | the change itself, when only its flush failed | `execute/admin_db/admin_replication.rs` |
 //! | `purge_history` | some of the history is gone | `execute/admin_db/admin_retention.rs` |
 //! | `interner_touch` | the names before the refused one | `execute/admin_meta/admin_interner.rs` |
 //! | `application_schema` | the operations before the refused one; the same migration goes on from there | `execute/admin_db/schema_migration/apply/` |
@@ -88,14 +89,16 @@ struct Guard {
 }
 
 /// Before every operation but a migration, which gives them between its steps:
-/// a right, a database, a migration that runs (`execute/repo_admin/db_execute.rs`,
-/// `execute/core/admin_dispatch.rs`), a repository that is another one by now
+/// a right, a database, a migration that runs or is in doubt
+/// (`execute/repo_admin/db_execute.rs`, `execute/core/admin_dispatch.rs`,
+/// `execute/admin_db/schema_migration/fence.rs`), a repository that is another one by now
 /// (`pinned_repos.rs`, `require_live`), and the queues of the server
 /// (`db_handler/handlers/admin.rs`, `server/shamir-sync/src/sync/ports.rs`).
 const EVERY: &[Code] = &[
     Code::AccessDenied,
     Code::UnknownDb,
     Code::SchemaMigrationInProgress,
+    Code::SchemaMigrationInDoubt,
     Code::RepositoryReplaced,
     Code::ServerBusy,
 ];
@@ -146,6 +149,11 @@ const GUARDS: &[Guard] = &[
         of: &["drop_db", "drop_repo", "drop_table", "drop_function"],
         codes: &[Code::StillReferenced],
     },
+    // A `path` is given: `admin_db_repo.rs`.
+    Guard {
+        of: &["create_repo"],
+        codes: &[Code::UnsupportedOperation],
+    },
     // The user still owns something: `admin_users_roles.rs`.
     Guard {
         of: &["drop_user"],
@@ -164,6 +172,16 @@ const GUARDS: &[Guard] = &[
             "remove_schema_rule",
         ],
         codes: &[Code::TxConflict],
+    },
+    // The table follows a leader or is being renamed. What fails later in these
+    // two has no code: `admin_table_index.rs`.
+    Guard {
+        of: &["create_index", "drop_table"],
+        codes: &[Code::ReplicationDestinationBound],
+    },
+    Guard {
+        of: &["drop_table"],
+        codes: &[Code::TableRenameInProgress],
     },
     // `admin_index_ops.rs`.
     Guard {
@@ -238,10 +256,15 @@ const GUARDS: &[Guard] = &[
         of: &["add_auth_key"],
         codes: &[Code::ConflictingBinding],
     },
+    // No run is registered; at most the empty folder of the destination is there:
     // `server/shamir-server/src/boot/config/diagnostics/backup_online/registry/core.rs`.
     Guard {
         of: &["start_backup"],
-        codes: &[Code::BackupInvalidDestination, Code::BackupUnavailable],
+        codes: &[
+            Code::BackupInvalidDestination,
+            Code::BackupUnavailable,
+            Code::BackupAlreadyRunning,
+        ],
     },
     // `db_handler/repo_admin/support/export_gate.rs`,
     // `server/shamir-server/src/boot/config/diagnostics/logical/export_online/service.rs`.
@@ -260,12 +283,17 @@ const GUARDS: &[Guard] = &[
         of: &["cancel_export"],
         codes: &[Code::UnsupportedOperation, Code::OnlineExportNotFound],
     },
-    // Before the fence: `execute/admin_db/schema_migration/apply/apply.rs`. A
+    // Before the fence: `execute/admin_db/schema_migration/apply/apply.rs`
+    // (`authorize_superuser_operations`, `refuse_hmac_gated` and the checks of the
+    // journal) or the gate of the server (`db_handler/repo_admin/execute.rs`). A
     // step of the run that is refused gives none of these codes
     // (`effects/refusal.rs` beside it).
     Guard {
         of: &[MIGRATION],
         codes: &[
+            Code::PermissionDenied,
+            Code::HmacRequired,
+            Code::HmacMismatch,
             Code::SchemaMigrationFollowerReadOnly,
             Code::SchemaMigrationIdentityMismatch,
             Code::SchemaMigrationPredecessorMismatch,
@@ -285,7 +313,10 @@ pub(super) fn precedes(op: &str, code: Code) -> bool {
 
 /// Given when the server itself cannot tell what became of a write. A
 /// transaction is judged by this list and the next two: its other codes come
-/// before the commit.
+/// before the commit. Not here is `timeout`: the deadline is asked before a
+/// commit and never after it
+/// (`engine/shamir-engine/src/query/batch/exec/batch_execute/transactional.rs`,
+/// `engine/shamir-engine/src/query/batch/control/receipts/propagation.rs`).
 pub(super) const IN_DOUBT: &[Code] = &[
     Code::WalOutcomeUnknown,
     Code::WalDurability,
@@ -293,18 +324,11 @@ pub(super) const IN_DOUBT: &[Code] = &[
     // (`db_handler/repo_admin/execute.rs`, `engine_error_reply`).
     Code::WalRequiresReopen,
     Code::Internal,
-    Code::Timeout,
-    Code::SchemaMigrationInDoubt,
     Code::SchemaMigrationPostconditionFailed,
 ];
 
 /// Also given after the operations ran.
-pub(super) const AFTER: &[Code] = &[
-    Code::ResultTooLarge,
-    Code::Cancelled,
-    Code::WalDurability,
-    Code::SchemaMigrationInDoubt,
-];
+pub(super) const AFTER: &[Code] = &[Code::ResultTooLarge, Code::Cancelled, Code::WalDurability];
 
 /// Also given when the operations are committed and the subscriptions beside
 /// them do not start (`db_handler/repo_admin/execute.rs`;

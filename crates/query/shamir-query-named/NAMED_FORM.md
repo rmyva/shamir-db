@@ -396,18 +396,21 @@ A request that was refused, and a transaction that was not committed, is an `err
 
    1. A batch that is not transactional commits operation by operation, yet one error answers it all. Only the
       codes from before the first operation are `not_applied`: the version, the declared dictionaries, the
-      rights of an administrator, a node that only reads.
+      database, the rights of an administrator, a node that only reads, a migration that runs or is in doubt.
+      A batch that only reads and subscribes leaves nothing after any refusal.
    2. A transactional batch, and a single operation on records, apply as a whole. They are `unknown` for the
       codes of a commit whose end the server does not know (`wal_requires_reopen`, `wal_durability`,
-      `internal`, `timeout`), for `cancelled` and `result_too_large`, and for `unknown_table` and `server_busy`
-      when a `subscribe` stands beside a write: subscriptions start after the commit.
+      `internal`), for `cancelled` and `result_too_large`, and for `unknown_table` and `server_busy` when a
+      `subscribe` stands beside a write: subscriptions start after the commit. After a `timeout` nothing is
+      left: the deadline counts up to the commit.
    3. Administrative operations and requests have several steps and commit on their own, in a transaction too.
       `rename_index` can leave both indexes, `create_scram_user` a user without its roles, `drop_db` a part of
       the tables. They are `not_applied` for what is checked first: a missing right, a name that is taken or
       not there, a schema version that is another one.
    4. In an open transaction (`tx_execute`) the operations on records wait for the commit, so a refused batch
-      is `not_applied`. If it had already staged something, the transaction can only be rolled back: every
-      later batch and the commit get `tx_rollback_only`. If it had staged nothing, the transaction goes on.
+      is `not_applied` for every code this version knows. If it had already staged something, the transaction
+      can only be rolled back: every later batch and the commit get `tx_rollback_only`. If it had staged
+      nothing, the transaction goes on.
       `timeout`, `cancelled`, `tx_too_large` and `result_too_large` end it.
    5. `tx_commit` is `unknown` for `tx_not_found`: it may be the second try of a commit whose reply was lost.
 
@@ -419,7 +422,8 @@ A request that was refused, and a transaction that was not committed, is an `err
    1. when the request belongs to the leader (`read_only_replica` and its like);
    2. after a refused or failed `tx_commit`: the program begins a new transaction and repeats all of it, but
       not the administrative operations it sent by `tx_execute`, which have taken effect;
-   3. in an open transaction for every code but `server_busy`;
+   3. in an open transaction, unless the batch only reads and the code is `server_busy`: a write may have been
+      staged before the refusal, and then the transaction can only be rolled back;
    4. for requests whose challenge is used up (`change_password_verify`, `add_auth_key`).
 4. A commit that did not happen or may not have, and a transactional batch that was rolled back, also have
    `transaction`: `tx_id`, `status` (`aborted`, `indeterminate`), `reason` or `error` as a code, `abort_code`,
@@ -470,6 +474,7 @@ section 9.
 | `retryable` is `false` for the codes of a node that only reads, in an open transaction and after a commit | `true` by the code alone | the same request is refused again |
 | `unknown` for operations that may be repeated (`cancel_request`), and for a write refused as `cancelled` or `result_too_large` | not told | something may have changed |
 | `not_applied` for a request that only reads, whatever the code | `internal` and `timeout` count as unknown | nothing can be left |
+| `not_applied` for a transaction after `timeout` and `schema_migration_in_doubt` | unknown | both come before the commit |
 | no `clientAction` | what the application should do next | `code`, `message`, `outcome` and `retryable` have to do |
 | `path` of a fault has names | `path` has ids, `fields` the names | a reader of the text has no dictionary |
 | `details` and `message` stand in the reply | an exception has them | a text has no exceptions |

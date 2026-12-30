@@ -1,6 +1,6 @@
 //! The lists the outcome of a request is told by are those of the TypeScript
 //! client, but for the differences named here. A test fails when the client
-//! catches up (#2838): then the difference is taken out.
+//! changes its own (#2838): then the difference is taken out.
 
 use std::fs::read_to_string;
 
@@ -35,9 +35,16 @@ type Difference = (
     &'static [&'static str],
 );
 
-const DIFFERENCES: [Difference; 2] = [
-    // A commit without a known end is answered with this code.
-    ("UNKNOWN_OUTCOME_CODES", &["wal_requires_reopen"], &[]),
+const DIFFERENCES: [Difference; 3] = [
+    // A commit without a known end is answered with the code only this crate
+    // has. The others come before a commit: a transaction left nothing.
+    (
+        "UNKNOWN_OUTCOME_CODES",
+        &["wal_requires_reopen"],
+        &["schema_migration_in_doubt", "timeout"],
+    ),
+    // A migration in doubt refuses other requests before they run.
+    ("AFTER_OPS", &[], &["schema_migration_in_doubt"]),
     // They need the leader, the same request is refused again.
     (
         "RETRYABLE_ERROR_CODES",

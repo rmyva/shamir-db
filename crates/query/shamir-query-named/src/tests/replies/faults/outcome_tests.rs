@@ -52,7 +52,9 @@ fn a_batch_that_writes_operation_by_operation() {
         (Code::DictionaryMismatch, false),
         (Code::ReadOnlyReplica, false),
         (Code::PermissionDenied, false),
+        (Code::UnknownDb, false),
         (Code::SchemaMigrationInProgress, true),
+        (Code::SchemaMigrationInDoubt, false),
     ] {
         check(request, code, Outcome::NotApplied, retryable);
     }
@@ -65,9 +67,14 @@ fn a_batch_that_writes_operation_by_operation() {
 fn a_batch_with_administrative_writes() {
     let request = &batch(&[CREATE, INSERT]);
     check(request, Code::PermissionDenied, Outcome::NotApplied, false);
-    // An administrative write is refused with it in its turn.
-    let code = Code::SchemaMigrationInProgress;
-    check(request, code, Outcome::Unknown, false);
+    // An administrative write is refused with these in its turn.
+    for code in [
+        Code::SchemaMigrationInProgress,
+        Code::SchemaMigrationInDoubt,
+        Code::UnknownDb,
+    ] {
+        check(request, code, Outcome::Unknown, false);
+    }
     // It commits on its own, in a transaction too.
     for request in [
         transactional(&[INSERT, CREATE]),
@@ -90,14 +97,20 @@ fn a_request_that_applies_as_a_whole() {
         batch(&[&alone]),
         transactional(&[INSERT, INSERT]),
     ] {
-        check(&request, Code::Validation, Outcome::NotApplied, false);
+        // The deadline is asked for the last time before the commit.
+        for code in [
+            Code::Validation,
+            Code::Timeout,
+            Code::SchemaMigrationInDoubt,
+        ] {
+            check(&request, code, Outcome::NotApplied, false);
+        }
         check(&request, Code::ServerBusy, Outcome::NotApplied, true);
         // It ran, or nobody can tell.
         for code in [
             Code::ResultTooLarge,
             Code::Cancelled,
             Code::Internal,
-            Code::Timeout,
             Code::WalOutcomeUnknown,
             Code::WalRequiresReopen,
             Code::WalDurability,
@@ -123,9 +136,21 @@ fn a_subscription_beside_a_write() {
         check(request, code, Outcome::Unknown, false);
     }
     check(request, Code::UniqueViolation, Outcome::NotApplied, false);
-    // Without a write nothing is left.
-    for request in [batch(&[SUBSCRIBE]), transactional(&[READ, SUBSCRIBE])] {
-        check(&request, Code::UnknownTable, Outcome::NotApplied, false);
+    // Without a write a refusal leaves nothing, whatever it is.
+    for request in [
+        batch(&[SUBSCRIBE]),
+        batch(&[READ, SUBSCRIBE]),
+        batch(&[SUBSCRIBE, SUBSCRIBE]),
+        transactional(&[READ, SUBSCRIBE]),
+    ] {
+        for code in [
+            Code::UnknownTable,
+            Code::ResultTooLarge,
+            Code::Cancelled,
+            Code::Internal,
+        ] {
+            check(&request, code, Outcome::NotApplied, false);
+        }
         check(&request, Code::ServerBusy, Outcome::NotApplied, true);
     }
 }
@@ -143,17 +168,28 @@ fn one_operation_that_does_not_apply_as_a_whole() {
     }
     // The function gives them too, for a request of its own.
     let call = &batch(&[r#"{"call": "report", "params": []}"#]);
-    for code in [Code::DictionaryMismatch, Code::SchemaMigrationInProgress] {
+    for code in [
+        Code::DictionaryMismatch,
+        Code::UnknownDb,
+        Code::SchemaMigrationInProgress,
+        Code::SchemaMigrationInDoubt,
+    ] {
         check(call, code, Outcome::Unknown, false);
     }
 }
 
-/// The writes only wait for the commit. A refused operation can spoil the
-/// transaction, and then the same request is refused for good.
+/// The writes only wait for the commit, so none is left. A refused operation can
+/// spoil the transaction, and then the same request is refused for good.
 #[test]
 fn a_batch_in_an_open_transaction() {
     let request = &in_transaction(&[INSERT, INSERT]);
     for code in [
+        Code::Internal,
+        Code::Timeout,
+        Code::WalDurability,
+        Code::WalRequiresReopen,
+        // Also given by a busy validator when the first row is staged.
+        Code::ServerBusy,
         Code::Validation,
         Code::ResultTooLarge,
         Code::Cancelled,
@@ -163,11 +199,7 @@ fn a_batch_in_an_open_transaction() {
     ] {
         check(request, code, Outcome::NotApplied, false);
     }
-    for code in [Code::Internal, Code::WalRequiresReopen] {
-        check(request, code, Outcome::Unknown, false);
-    }
-    // It was not let in.
-    check(request, Code::ServerBusy, Outcome::NotApplied, true);
+    // A read stages nothing.
     let request = &in_transaction(&[READ]);
     check(request, Code::LockTimeout, Outcome::NotApplied, false);
     check(request, Code::ServerBusy, Outcome::NotApplied, true);
@@ -194,6 +226,57 @@ fn a_commit_that_is_refused() {
         Code::Internal,
     ] {
         check(COMMIT, code, Outcome::Unknown, false);
+    }
+}
+
+/// What people meet every day: a missing right, a table that is not there, a
+/// wrong value, a wrong form. With the usual requests nothing is left, and it
+/// has to stay said.
+#[test]
+fn refusals_of_every_day() {
+    let every_day = [
+        Code::AccessDenied,
+        Code::UnknownDb,
+        Code::UnknownTable,
+        Code::UnknownFieldId,
+        Code::InvalidRequest,
+        Code::Validation,
+        Code::TypeMismatch,
+        Code::MissingRequired,
+        Code::NullNotAllowed,
+        Code::OutOfRange,
+        Code::UniqueViolation,
+        Code::FkViolation,
+        Code::VersionConflict,
+        Code::UnsupportedOperation,
+    ];
+    let inner = nested(&body(&[INSERT, INSERT], r#""transactional": true,"#));
+    let writes = [
+        INSERT,
+        r#"{
+            "update": "users",
+            "where": {"op": "eq", "field": ["name"], "value": "ann"},
+            "set": {"age": 38}
+        }"#,
+        r#"{"set": "users", "key": {"name": "ann"}, "value": {"name": "ann", "age": 38}}"#,
+        r#"{
+            "delete_from": "users",
+            "where": {"op": "eq", "field": ["name"], "value": "ann"}
+        }"#,
+        &inner,
+    ];
+    let mut requests: Vec<String> = writes.iter().map(|write| batch(&[write])).collect();
+    requests.extend([
+        batch(&[READ]),
+        batch(&[READ, READ]),
+        batch(&[SUBSCRIBE]),
+        transactional(&writes[..4]),
+        in_transaction(&writes[..4]),
+    ]);
+    for request in &requests {
+        for code in every_day {
+            check(request, code, Outcome::NotApplied, false);
+        }
     }
 }
 
