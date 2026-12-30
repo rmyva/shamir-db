@@ -690,8 +690,8 @@ describe('wire dictionary id tables drift', () => {
 
 describe('nested slice tables drift', () => {
   /** The all-unit slice enums whose snapshot variants carry EXPLICIT ids
-   * (round fk-fault: the `SPARSE_ENUM_IDS` seeded family, today exactly
-   * `WireFaultCode`). Never emitted into `SLICE_ENUMS` by declaration order. */
+   * (round fk-fault: the `SPARSE_ENUM_IDS` seeded family, today `WireFaultCode`
+   * and `SchemaMigrationOperationKind`). Never emitted into `SLICE_ENUMS` by declaration order. */
   function sparseEnumNames(): ReadonlySet<string> {
     const sparse = new Set<string>();
     for (const name of Object.keys(snapshot.types)) {
@@ -871,7 +871,7 @@ describe('nested slice tables drift', () => {
         // Round SW6a: PushKind/SubscriptionDataOp have no standalone serde impl (the hand-written subscription adapters project their ids).
         const impl = ['PushKind', 'SubscriptionDataOp', 'OrderDirection', 'NullsOrder', 'WireFaultCode', 'ReactiveEventField', 'TransactionStatus', 'UpdateReturnMode', 'AggFunc'].includes(name) ? 'hand_written' : 'derived';
         expect(entry.verdict, name).toBe('indexed'); expect(entry.impl, name).toBe(impl); // Round fk-fault: the seeded sparse family rides the SPARSE pair table, not the dense SLICE_ENUMS grid.
-        expect(Object.hasOwn(name === 'WireFaultCode' ? SLICE_SPARSE_ENUMS : SLICE_ENUMS, name), name).toBe(true);
+        expect(Object.hasOwn(['WireFaultCode', 'SchemaMigrationOperationKind'].includes(name) ? SLICE_SPARSE_ENUMS : SLICE_ENUMS, name), name).toBe(true);
         enums += 1; continue;
       }
       if (

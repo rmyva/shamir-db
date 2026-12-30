@@ -20114,114 +20114,133 @@
    "variants": [
     {
      "name": "CreateTable",
+     "id": 1,
      "wire": "CreateTable",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "DropTable",
+     "id": 2,
      "wire": "DropTable",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "RenameTable",
+     "id": 3,
      "wire": "RenameTable",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "CreateIndex",
+     "id": 4,
      "wire": "CreateIndex",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "DropIndex",
+     "id": 5,
      "wire": "DropIndex",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "RenameIndex",
+     "id": 6,
      "wire": "RenameIndex",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "SetTableSchema",
+     "id": 7,
      "wire": "SetTableSchema",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "AddSchemaRule",
+     "id": 8,
      "wire": "AddSchemaRule",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "RemoveSchemaRule",
+     "id": 9,
      "wire": "RemoveSchemaRule",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "CreateFunction",
+     "id": 10,
      "wire": "CreateFunction",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "DropFunction",
+     "id": 11,
      "wire": "DropFunction",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "RenameFunction",
+     "id": 12,
      "wire": "RenameFunction",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "CheckFunction",
+     "id": 13,
      "wire": "CheckFunction",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "AlterFunction",
+     "id": 14,
      "wire": "AlterFunction",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "CreateValidator",
+     "id": 15,
      "wire": "CreateValidator",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "DropValidator",
+     "id": 16,
      "wire": "DropValidator",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "RenameValidator",
+     "id": 17,
      "wire": "RenameValidator",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "BindValidator",
+     "id": 18,
      "wire": "BindValidator",
      "shape": "unit",
      "serde": []
     },
     {
      "name": "UnbindValidator",
+     "id": 19,
      "wire": "UnbindValidator",
      "shape": "unit",
      "serde": []

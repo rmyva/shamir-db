@@ -193,7 +193,7 @@ fn what_is_never_on_the_wire_is_refused_by_the_encoder() {
 /// Former mistakes of the dictionary, put back, are reported at their place.
 #[test]
 fn a_wrong_description_of_a_handwritten_codec_is_reported() {
-    let spoiled: [Mistake; 10] = [
+    let spoiled: [Mistake; 12] = [
         ("GroupBy", "GroupBy.", |by| by.fields.truncate(2)),
         ("NavStep", "NavStep::All", |step| {
             step.variants[2].id = Some(3);
@@ -238,6 +238,20 @@ fn a_wrong_description_of_a_handwritten_codec_is_reported() {
             receipt.variants[0].id = Some(53);
             receipt.variants[1].id = Some(52);
         }),
+        // Two flags, each written only when it is set.
+        ("DropDbOp", "DropDbOp.cascade", |op| {
+            op.fields[2].id = Some(3);
+            op.fields[3].id = Some(2);
+        }),
+        // The codes of this enum count from 1.
+        (
+            "SchemaMigrationOperationKind",
+            "SchemaMigrationOperationKind::DropTable",
+            |kind| {
+                let variants = kind.variants.iter_mut();
+                variants.for_each(|variant| variant.id = None);
+            },
+        ),
     ];
     for (name, place, spoil) in spoiled {
         assert_reported(&wrong_places(&with(name, spoil)), place);

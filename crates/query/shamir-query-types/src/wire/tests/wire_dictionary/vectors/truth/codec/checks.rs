@@ -1,5 +1,7 @@
 //! What can be wrong about the dictionary, each finding with the name of its place.
 
+use rmpv::Value;
+
 use super::super::shape::dictionary::{numbers, Dictionary, Entry};
 use super::super::shape::fit::Reader;
 use super::super::shape::maker::{second_word, unit};
@@ -85,10 +87,10 @@ fn wrong_split(dictionary: &Dictionary, name: &str, entry: &Entry) -> Vec<String
 fn wrong_place(truth: &Truth<'_>, name: &str, place: &Place) -> Result<(), Refusal> {
     let sample = truth.maker.sample(place)?;
     let send = |value| {
-        let value = truth.maker.put(name, place, Some(value))?;
+        let value = truth.maker.put(name, place, value)?;
         truth.send(name, &place.name, value)
     };
-    let text = send(sample.clone())?;
+    let text = send(Some(sample.clone()))?;
     match &place.at {
         // The rows are tuples: their members have no names, only the variant has.
         At::Member { member, .. } if name != "QueryRecord" => {
@@ -99,7 +101,11 @@ fn wrong_place(truth: &Truth<'_>, name: &str, place: &Place) -> Result<(), Refus
                 .into_iter()
                 .chain(second_word(&place.name));
             let far = std::iter::once_with(|| truth.maker.others(&place.ty)).flatten();
-            let mut read = near.chain(far).filter_map(|other| send(other).ok());
+            // A flag that is written only when it is set has no other value
+            // than its absence.
+            let absent = (sample == Value::from(true)).then_some(None);
+            let others = near.chain(far).map(Some).chain(absent);
+            let mut read = others.filter_map(|other| send(other).ok());
             let other = read.find(|other| *other != text);
             let other = other.ok_or_else(|| {
                 Refusal::Other("no second value of it can be told from the first".to_owned())

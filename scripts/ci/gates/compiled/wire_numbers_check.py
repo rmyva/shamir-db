@@ -137,6 +137,27 @@ HISTORICAL_CORRECTIONS = {
         {22: "Full", 23: "Projection", 24: "Result"},
         [],
     ),
+    # Its codes count from 1.
+    "SchemaMigrationOperationKind": (
+        [
+            "CreateTable", "DropTable", "RenameTable", "CreateIndex",
+            "DropIndex", "RenameIndex", "SetTableSchema", "AddSchemaRule",
+            "RemoveSchemaRule", "CreateFunction", "DropFunction",
+            "RenameFunction", "CheckFunction", "AlterFunction",
+            "CreateValidator", "DropValidator", "RenameValidator",
+            "BindValidator", "UnbindValidator",
+        ],
+        {
+            1: "CreateTable", 2: "DropTable", 3: "RenameTable",
+            4: "CreateIndex", 5: "DropIndex", 6: "RenameIndex",
+            7: "SetTableSchema", 8: "AddSchemaRule", 9: "RemoveSchemaRule",
+            10: "CreateFunction", 11: "DropFunction", 12: "RenameFunction",
+            13: "CheckFunction", 14: "AlterFunction", 15: "CreateValidator",
+            16: "DropValidator", 17: "RenameValidator", 18: "BindValidator",
+            19: "UnbindValidator",
+        },
+        [],
+    ),
     "TypedReplyDto": (
         [
             "ExportStartReceipt", "ExportStatusReceipt", "ExportCancelReceipt",

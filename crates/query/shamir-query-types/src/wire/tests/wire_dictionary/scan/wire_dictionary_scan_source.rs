@@ -31,7 +31,8 @@ pub(in super::super) struct VariantRec {
     pub(in super::super) wire: String,
     pub(in super::super) shape: &'static str, // "unit" | "newtype" | "tuple" | "struct"
     pub(in super::super) flags: SerdeFlags,
-    /// Explicit wire id from `#[wire_codec(id = N)]`, when present.
+    /// Explicit wire id from `#[wire_codec(id = N)]`, or the discriminant of
+    /// an enum that travels as an integer and does not count from 0.
     pub(in super::super) id: Option<u64>,
     pub(in super::super) fields: Vec<Member>,
 }
@@ -232,6 +233,32 @@ fn parse_wire_codec_variant_id(
     found
 }
 
+/// The discriminants of an enum with an integer `into`, which are its
+/// numbers on the wire; `None` where they are the positions of the variants.
+fn integer_codes(item: &syn::ItemEnum, into: Option<&str>) -> Option<Vec<u64>> {
+    if !matches!(into?, "u8" | "u16" | "u32" | "u64") {
+        return None;
+    }
+    let mut next = 0;
+    let codes = item.variants.iter().map(|variant| {
+        if let Some((_, value)) = &variant.discriminant {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(value),
+                ..
+            }) = value
+            else {
+                return None;
+            };
+            next = value.base10_parse().ok()?;
+        }
+        next += 1;
+        Some(next - 1)
+    });
+    let codes: Vec<u64> = codes.collect::<Option<_>>()?;
+    let counts_from_zero = (0..).zip(&codes).all(|(position, code)| position == *code);
+    (!counts_from_zero).then_some(codes)
+}
+
 /// Structural kind, shared by structs and enum variants: named fields →
 /// "struct", exactly one unnamed field → "newtype", several unnamed →
 /// "tuple", unit → "unit".
@@ -388,10 +415,12 @@ fn collect_items_scoped(items: &[Item], context: &mut ScanContext<'_>) {
                 let reserved_ids =
                     parse_wire_codec_reserved(&e.attrs, &name, context.file, context.errs);
                 let rule = container.rule_deserialize();
+                let codes = integer_codes(e, container.into.as_deref());
                 let variants = e
                     .variants
                     .iter()
-                    .map(|v| {
+                    .enumerate()
+                    .map(|(position, v)| {
                         let vname = v.ident.unraw().to_string();
                         let flags = SerdeFlags::from_attrs(
                             &v.attrs,
@@ -432,7 +461,7 @@ fn collect_items_scoped(items: &[Item], context: &mut ScanContext<'_>) {
                             name: vname.clone(),
                             wire: variant_wire(&vname, flags.rename(), rule),
                             shape: shape_of_fields(&v.fields),
-                            id,
+                            id: id.or_else(|| codes.as_ref().map(|codes| codes[position])),
                             fields: fields_to_members(
                                 &v.fields,
                                 field_rule,

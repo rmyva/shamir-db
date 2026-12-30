@@ -794,10 +794,12 @@ export const PLAIN_SERDE_EXT_ENUMS: ReadonlySet<string> = new Set([
  * `generate-nested.ts` instead of silently riding declaration order.
  * Pinned by `query/shamir-query-types/src/wire/scalars/wire_fault.rs`
  * (explicit `WireFaultCode` discriminants) and by
- * `primitives/__tests__/fault-codes.test.ts`.
+ * `primitives/__tests__/fault-codes.test.ts`. The codes 1..19 of
+ * `SchemaMigrationOperationKind` have no holes, but do not count from 0.
  */
 export const SPARSE_ENUM_IDS: ReadonlySet<string> = new Set([
   'WireFaultCode',
+  'SchemaMigrationOperationKind',
 ]);
 
 /**
