@@ -238,14 +238,23 @@ fn an_unknown_name_of_a_read_matches_nothing() {
 }
 
 /// One id for both would be one grouping key twice, which the decoder refuses.
+/// They count down in the order of the names, as in the TypeScript client.
 #[test]
 fn unknown_names_of_a_read_have_different_ids() {
     let request = request(
         r#"{
-            "a": {"from": "t", "group_by": {"fields": [["nowhere"], ["neither"]]}}
+            "a": {"from": "t", "group_by": {"fields": [["nowhere"], ["neither"], ["known"]]}}
         }"#,
     );
-    batch_of(&request.encode(&empty(&["main"])).unwrap());
+    let mut names = Names::new();
+    names.insert("main", RepoNames::new([3; 16], [("known".to_owned(), 7)]));
+    let batch = batch_of(&request.encode(&names).unwrap());
+    let shamir_query_types::batch::BatchOp::Read(query) = &batch.queries[0].op else {
+        panic!("not a read");
+    };
+    let group = query.group_by.as_ref().unwrap();
+    let ids = group.fields.iter().map(|path| path.segments()[0].get());
+    assert_eq!(ids.collect::<Vec<_>>(), [u64::MAX - 1, u64::MAX, 7]);
 }
 
 #[test]

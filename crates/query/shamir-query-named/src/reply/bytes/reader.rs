@@ -1,6 +1,8 @@
 //! A cursor over MessagePack. Nothing is allocated by a length the bytes
 //! declare, and a value is passed over without recursion.
 
+use std::borrow::Cow;
+
 use crate::json::Place;
 use crate::NamedError;
 
@@ -248,6 +250,21 @@ impl<'b> Reader<'b> {
             Token::Bin(value) => Ok(value),
             other => Err(unexpected("bytes", &other, at)),
         }
+    }
+
+    /// Bytes where the codec writes BIN or an array of numbers.
+    pub(in crate::reply) fn bytes(&mut self, at: &Place<'_>) -> Result<Cow<'b, [u8]>, NamedError> {
+        let count = match self.token(at)? {
+            Token::Bin(bytes) => return Ok(Cow::Borrowed(bytes)),
+            Token::Array(count) => count,
+            other => return Err(unexpected("bytes", &other, at)),
+        };
+        let bytes = (0..count).map(|_| {
+            let byte = self.number(at)?;
+            u8::try_from(byte).map_err(|_| at.refuse("the reply has a byte above 255"))
+        });
+        let bytes: Vec<u8> = bytes.collect::<Result<_, _>>()?;
+        Ok(Cow::Owned(bytes))
     }
 
     pub(in crate::reply) fn array_len(&mut self, at: &Place<'_>) -> Result<usize, NamedError> {

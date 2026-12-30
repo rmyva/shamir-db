@@ -1,9 +1,14 @@
-//! What a request may leave on the server when it is refused: a port of
-//! `repeatable.ts` and of `Refusal` (`client_action.rs`). Where the two differ,
-//! and where neither is sure, the outcome is unknown.
+//! What a request may leave on the server when it is refused. The operations are
+//! told apart as in `repeatable.ts`. The outcome is not: what is no transaction
+//! left nothing only by a code of `codes.rs`, and where the clients say so on
+//! less, it is unknown here.
 
 use shamir_query_types::wire::WireFaultCode as Code;
 
+use super::codes::{
+    precedes, ACTIVATION, AFTER, BEFORE, BEFORE_COMMIT, BEFORE_IN_TRANSACTION,
+    BEFORE_WITHOUT_MIGRATION, IN_DOUBT, MIGRATION, RETRYABLE,
+};
 use super::{BodyPlan, OpKind};
 use crate::reply::Outcome;
 
@@ -17,7 +22,8 @@ const READING_REQUESTS: [&str; 6] = [
     "get_ddl_op_status",
 ];
 
-/// Requests that do no more when they are sent twice.
+/// Requests that do no more when they are sent twice. Like the next ones they
+/// store nothing: what they open or end is in the memory of the server.
 const REPEATABLE_REQUESTS: [&str; 5] = [
     "cancel_cursor",
     "tx_rollback",
@@ -25,6 +31,19 @@ const REPEATABLE_REQUESTS: [&str; 5] = [
     "open_rest_session",
     "issue_rest_nonces",
 ];
+
+const UNSTORED_REQUESTS: [&str; 7] = [
+    "tx_begin",
+    "create_cursor",
+    "fetch_next",
+    "change_password_challenge",
+    "begin_auth_key_enrollment",
+    "logout",
+    "kick_sessions",
+];
+
+/// Requests with a challenge, which the first try uses up.
+const SPENT_REQUESTS: [&str; 2] = ["change_password_verify", "add_auth_key"];
 
 const READS: [&str; 21] = [
     "from",
@@ -68,60 +87,6 @@ const WRITES: [&str; 7] = [
     "unsubscribe",
 ];
 
-const MIGRATION: &str = "application_schema";
-
-/// Given when the server itself cannot tell what became of a write
-/// (`UNKNOWN_OUTCOME_CODES` in `errors.ts`).
-const IN_DOUBT: [Code; 6] = [
-    Code::WalOutcomeUnknown,
-    Code::WalDurability,
-    Code::Internal,
-    Code::Timeout,
-    Code::SchemaMigrationInDoubt,
-    Code::SchemaMigrationPostconditionFailed,
-];
-
-/// Also given after the operations ran.
-const AFTER: [Code; 4] = [
-    Code::ResultTooLarge,
-    Code::Cancelled,
-    Code::WalDurability,
-    Code::SchemaMigrationInDoubt,
-];
-
-/// Given only before any operation of a batch runs.
-const BEFORE: [Code; 5] = [
-    Code::UnsupportedQueryVersion,
-    Code::DictionaryMismatch,
-    Code::ReadOnlyReplica,
-    Code::OnlineBackupFollowerReadOnly,
-    Code::VisibilityWaitInvalid,
-];
-
-/// The same, unless the batch holds a schema migration, which gives them itself.
-const BEFORE_WITHOUT_MIGRATION: [Code; 3] = [
-    Code::PermissionDenied,
-    Code::HmacRequired,
-    Code::HmacMismatch,
-];
-
-/// The same request may succeed later (`RETRYABLE_ERROR_CODES` in `errors.ts`).
-const RETRYABLE: [Code; 13] = [
-    Code::LockTimeout,
-    Code::TxConflict,
-    Code::ReadOnlyReplica,
-    Code::WalRetentionExceeded,
-    Code::ServerBusy,
-    Code::OnlineExportScopeUnavailable,
-    Code::IndexDrainInProgress,
-    Code::SchemaMigrationInProgress,
-    Code::SchemaMigrationFollowerReadOnly,
-    Code::TxHandleConflict,
-    Code::OnlineBackupFollowerReadOnly,
-    Code::CursorIdConflict,
-    Code::TableRenameInProgress,
-];
-
 /// What one operation does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Deed {
@@ -154,81 +119,125 @@ impl Deed {
     }
 }
 
+/// How a request takes effect, which decides what its refusal proves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Reach {
+    /// It changes nothing.
+    #[default]
+    Nothing,
+    /// Its writes wait for the commit, which is a request of its own.
+    Staged,
+    /// One transaction, or a request that stores nothing.
+    Whole,
+    /// One operation or request, by its name, that is no transaction.
+    Alone(&'static str),
+    /// The commit of an open transaction.
+    Commit,
+    /// Operation by operation.
+    Steps,
+}
+
 /// What a request may leave behind.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Effects {
-    changes: bool,
+    reach: Reach,
+    /// Done twice it does no more than once.
     repeatable: bool,
-    /// Refused, it leaves nothing of itself.
-    whole: bool,
-    /// Its writes only wait for the commit, which is a request of its own.
-    stages: bool,
-    migrates: bool,
+    in_tx: bool,
     administers: bool,
+    migrates: bool,
+    /// A function runs in it, which sends requests of its own.
+    calls: bool,
+    /// Subscriptions start when its writes are committed.
+    activates: bool,
 }
 
 impl Effects {
     /// Of a request that is no batch.
-    pub(crate) fn of_request(op: &str) -> Self {
-        let reads = READING_REQUESTS.contains(&op);
+    pub(crate) fn of_request(op: &'static str) -> Self {
+        let repeatable = REPEATABLE_REQUESTS.contains(&op);
+        let reach = if READING_REQUESTS.contains(&op) {
+            Reach::Nothing
+        } else if op == "tx_commit" {
+            Reach::Commit
+        } else if repeatable || UNSTORED_REQUESTS.contains(&op) {
+            Reach::Whole
+        } else {
+            Reach::Alone(op)
+        };
         Self {
-            changes: !reads,
-            repeatable: reads || REPEATABLE_REQUESTS.contains(&op),
-            whole: true,
+            reach,
+            repeatable: repeatable || reach == Reach::Nothing,
             ..Self::default()
         }
     }
 
     /// Of a batch, `in_tx` when it runs in a transaction that is open.
     pub(crate) fn of_batch(body: &BodyPlan, in_tx: bool) -> Self {
-        let administers = any(body, |_, deed| deed == Deed::Administers);
+        let has = |name: &str| any(body, &|op, _| op == name);
         Self {
-            changes: any(body, |_, deed| deed != Deed::Reads),
-            repeatable: !any(body, |_, deed| {
+            reach: reach_of(body, in_tx),
+            repeatable: !any(body, &|_, deed| {
                 matches!(deed, Deed::Writes | Deed::Administers)
             }),
-            whole: if in_tx {
-                is_one_operation(body, true)
-            } else {
-                is_all_or_nothing(body)
-            },
-            stages: in_tx && !administers,
-            migrates: any(body, |op, _| op == MIGRATION),
-            administers,
+            in_tx,
+            administers: administers(body),
+            migrates: has(MIGRATION),
+            calls: has("call"),
+            activates: has("subscribe")
+                && any(body, &|op, deed| deed != Deed::Reads && op != "subscribe"),
         }
     }
 
     /// After a refusal. Only the static check of the scopes names the operation
     /// it refused. `None` is a code this version does not know.
     pub(in crate::reply) fn refused(&self, code: Option<Code>, names_operation: bool) -> Outcome {
-        if !self.changes {
-            return Outcome::NotApplied;
-        }
         let Some(code) = code else {
-            return Outcome::Unknown;
+            return self.without_reply();
         };
-        let nothing_left = match code {
-            // One write is behind it. What else the request did is not said.
-            Code::WriteCommittedVisibilityPending if self.whole && !self.stages => {
+        let nothing_left = match (self.reach, code) {
+            (Reach::Nothing, _) => true,
+            // One write is behind it, and all of the request is that write.
+            (Reach::Whole | Reach::Commit, Code::WriteCommittedVisibilityPending)
+                if !self.activates =>
+            {
                 return Outcome::Applied;
             }
-            Code::WriteCommittedVisibilityPending => false,
-            code if IN_DOUBT.contains(&code) => false,
-            _ if self.stages => true,
-            code if AFTER.contains(&code) => false,
-            _ if self.whole => true,
-            Code::UnknownRepoScope => names_operation,
-            // Also given in turn to an administrative write.
-            Code::SchemaMigrationInProgress => !self.migrates && !self.administers,
-            code => {
-                BEFORE.contains(&code)
-                    || (!self.migrates && BEFORE_WITHOUT_MIGRATION.contains(&code))
+            (_, Code::WriteCommittedVisibilityPending) => false,
+            (Reach::Staged, _) => !IN_DOUBT.contains(&code),
+            (Reach::Whole, _) => {
+                !(IN_DOUBT.contains(&code)
+                    || AFTER.contains(&code)
+                    || (self.activates && ACTIVATION.contains(&code)))
             }
+            (Reach::Commit, _) => BEFORE_COMMIT.contains(&code),
+            (Reach::Alone(op), _) => {
+                self.is_before_all(code, names_operation) || precedes(op, code)
+            }
+            (Reach::Steps, _) => self.is_before_all(code, names_operation),
         };
         if nothing_left {
             Outcome::NotApplied
         } else {
             Outcome::Unknown
+        }
+    }
+
+    /// Whether `code` is only given before the first operation of the batch.
+    fn is_before_all(&self, code: Code, names_operation: bool) -> bool {
+        match code {
+            // Without the operation it comes from one that ran in its turn
+            // (`engine/shamir-engine/src/query/batch/control/scope_fence/preflight.rs`).
+            Code::UnknownRepoScope => names_operation,
+            // Also given in turn to an administrative write and to a function.
+            Code::SchemaMigrationInProgress => !(self.migrates || self.administers || self.calls),
+            // A request of a function declares dictionaries too.
+            Code::DictionaryMismatch => !self.calls,
+            code => {
+                BEFORE.contains(&code)
+                    || (!self.migrates && BEFORE_WITHOUT_MIGRATION.contains(&code))
+                    || (self.in_tx && BEFORE_IN_TRANSACTION.contains(&code))
+            }
         }
     }
 
@@ -247,53 +256,72 @@ impl Effects {
 
     /// When there is no reply that could be read.
     pub(in crate::reply) fn without_reply(&self) -> Outcome {
-        if self.changes {
-            Outcome::Unknown
-        } else {
+        if self.reach == Reach::Nothing {
             Outcome::NotApplied
+        } else {
+            Outcome::Unknown
         }
     }
 
-    /// Whether the same request may be sent again after `outcome`. After a
-    /// transaction that was rolled back it is the whole transaction.
+    /// Whether the same request can succeed later, with nothing else done for it.
     pub(in crate::reply) fn is_retryable(&self, code: Option<Code>, outcome: Outcome) -> bool {
-        let is_transient = code.is_some_and(|code| RETRYABLE.contains(&code));
-        is_transient && (outcome == Outcome::NotApplied || self.repeatable)
+        let Some(code) = code.filter(|code| RETRYABLE.contains(code)) else {
+            return false;
+        };
+        if outcome != Outcome::NotApplied && !self.repeatable {
+            return false;
+        }
+        match self.reach {
+            // The transaction is over, or the commit is refused again.
+            Reach::Commit => false,
+            Reach::Alone(op) if SPENT_REQUESTS.contains(&op) => false,
+            // An operation that waited or lost has spoiled the transaction, a
+            // request that was not let in has not.
+            _ if self.in_tx => code == Code::ServerBusy,
+            _ => true,
+        }
     }
 }
 
 /// Whether `test` holds for an operation of the body or of one under it.
-fn any(body: &BodyPlan, test: fn(&str, Deed) -> bool) -> bool {
+fn any(body: &BodyPlan, test: &dyn Fn(&str, Deed) -> bool) -> bool {
     body.ops.iter().any(|op| match &op.kind {
         OpKind::Batch(body) | OpKind::Loop(body) => any(body, test),
         _ => test(op.op, op.deed),
     })
 }
 
-fn is_all_or_nothing(body: &BodyPlan) -> bool {
-    if body.transactional {
-        !any(body, |_, deed| deed == Deed::Administers)
-    } else {
-        is_one_operation(body, false)
-    }
+/// Whether something in the body commits on its own, in a transaction too.
+fn administers(body: &BodyPlan) -> bool {
+    any(body, &|_, deed| deed == Deed::Administers)
 }
 
-/// Whether the body is one operation that applies as a whole. In a transaction
-/// a nested `transactional` adds nothing.
-fn is_one_operation(body: &BodyPlan, in_tx: bool) -> bool {
+fn reach_of(body: &BodyPlan, in_tx: bool) -> Reach {
+    if !any(body, &|_, deed| deed != Deed::Reads) {
+        return Reach::Nothing;
+    }
+    if !administers(body) {
+        if in_tx {
+            return Reach::Staged;
+        }
+        if body.transactional {
+            return Reach::Whole;
+        }
+    }
     let [only] = body.ops.as_slice() else {
-        return false;
+        return Reach::Steps;
     };
-    match &only.kind {
-        OpKind::Batch(body) if in_tx => is_one_operation(body, true),
-        OpKind::Batch(body) => is_all_or_nothing(body),
-        OpKind::Loop(_) => false,
-        _ => !["call", MIGRATION].contains(&only.op),
+    match (&only.kind, only.deed) {
+        (OpKind::Batch(body), _) => reach_of(body, in_tx),
+        (OpKind::Loop(_), _) => Reach::Steps,
+        // It may write more than once.
+        _ if only.op == "call" => Reach::Steps,
+        (_, Deed::Writes) => Reach::Whole,
+        _ => Reach::Alone(only.op),
     }
 }
 
-/// The lists of this file under their names in TypeScript, for the test that
-/// compares them.
+/// The lists under their names in TypeScript, for the test that compares them.
 #[cfg(test)]
 pub(crate) fn lists() -> [(&'static str, Vec<&'static str>); 8] {
     let labels = |codes: &[Code]| codes.iter().map(|code| code.label()).collect();
@@ -308,13 +336,13 @@ pub(crate) fn lists() -> [(&'static str, Vec<&'static str>); 8] {
             "DATA_OPS",
             [WRITES.as_slice(), &["from", "batch", "for_each"]].concat(),
         ),
-        ("BEFORE_ANY_OP", labels(&BEFORE)),
+        ("BEFORE_ANY_OP", labels(BEFORE)),
         (
             "BEFORE_ANY_OP_WITHOUT_MIGRATION",
-            labels(&BEFORE_WITHOUT_MIGRATION),
+            labels(BEFORE_WITHOUT_MIGRATION),
         ),
-        ("AFTER_OPS", labels(&AFTER)),
-        ("UNKNOWN_OUTCOME_CODES", labels(&IN_DOUBT)),
-        ("RETRYABLE_ERROR_CODES", labels(&RETRYABLE)),
+        ("AFTER_OPS", labels(AFTER)),
+        ("UNKNOWN_OUTCOME_CODES", labels(IN_DOUBT)),
+        ("RETRYABLE_ERROR_CODES", labels(RETRYABLE)),
     ]
 }

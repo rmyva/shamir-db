@@ -2,15 +2,17 @@
 
 use crate::NamedError;
 
-/// Whether a request was carried out.
+/// Whether this request was carried out. An earlier one whose reply was lost is
+/// not part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Nothing of it is left on the server.
+    /// Nothing of it is left on the server: its code or the status of its
+    /// transaction proves it.
     NotApplied,
     /// All of it was carried out.
     Applied,
-    /// Some or all of it may be in effect: the state has to be read before
-    /// anything is repeated.
+    /// Some or all of it may be in effect, or nothing: the state has to be read
+    /// before anything is repeated.
     Unknown,
 }
 

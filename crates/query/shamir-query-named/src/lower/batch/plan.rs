@@ -4,8 +4,11 @@
 use super::operation::operation_name;
 use super::Body;
 use crate::json::{Json, Members, Place};
+use crate::lower::engine::unsigned;
 use crate::lower::read::ReadShape;
-use crate::reply::{BodyPlan, Deed, Effects, Labels, OpKind, OpPlan, RequestPlan, RootPlan};
+use crate::reply::{
+    BodyPlan, CallerId, Deed, Effects, Labels, OpKind, OpPlan, RequestPlan, RootPlan,
+};
 use crate::request::{repository_of, MAIN};
 use crate::tables::{EnumDef, Tables};
 use crate::NamedError;
@@ -16,7 +19,10 @@ pub(crate) fn request_plan(
     tables: &'static Tables,
 ) -> Result<RequestPlan, NamedError> {
     let at = &Place::ROOT;
-    let op = root.get("op").and_then(Json::as_str).unwrap_or_default();
+    let op = root.get("op").and_then(Json::as_str);
+    let requests = tables.enumeration("DbRequest");
+    let op = requests.zip(op).and_then(|(def, op)| def.variant(op));
+    let op = op.map_or("", |variant| variant.name);
     let mut effects = Effects::of_request(op);
     let plan = match op {
         "execute" | "tx_execute" => {
@@ -28,7 +34,7 @@ pub(crate) fn request_plan(
             effects = Effects::of_batch(&plan, op == "tx_execute");
             let id = batch.and_then(|batch| batch.get("id"));
             RootPlan::Batch {
-                id: id.and_then(Json::as_str).map(str::to_owned),
+                id: caller_id(id, &at.key("id")?)?,
                 body: plan,
             }
         }
@@ -53,6 +59,15 @@ pub(crate) fn request_plan(
         root: plan,
         effects,
         db: root.get("db").and_then(Json::as_str).map(str::to_owned),
+    })
+}
+
+/// The id of a batch; without one it is refused before this.
+fn caller_id(id: Option<&Json>, at: &Place<'_>) -> Result<CallerId, NamedError> {
+    Ok(match id {
+        Some(Json::Str(text)) => CallerId::Text(text.clone()),
+        Some(number) => CallerId::Number(unsigned(number, u64::MAX, at)?),
+        None => CallerId::Number(0),
     })
 }
 

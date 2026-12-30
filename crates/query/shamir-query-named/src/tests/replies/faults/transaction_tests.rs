@@ -164,6 +164,21 @@ fn an_abort_without_its_reason() {
     }
 }
 
+/// A batch is the whole transaction and can be sent again. A commit is only its
+/// end, and the transaction is over.
+#[test]
+fn what_can_be_sent_again_after_a_conflict() {
+    let conflict = TransactionInfo::aborted(2, WireFault::code(WireFaultCode::TxConflict));
+    for (request, reply, retryable) in [
+        (insert(), empty(conflict.clone()), true),
+        (COMMIT.to_owned(), committed(conflict), false),
+    ] {
+        let named = named(&request, &reply).unwrap();
+        assert_eq!(named["outcome"], "not_applied", "{named:#}");
+        assert_eq!(named["retryable"], retryable, "{named:#}");
+    }
+}
+
 /// A warning is no failure: the transaction is committed.
 #[test]
 fn a_commit_with_a_warning() {

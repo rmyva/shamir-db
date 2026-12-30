@@ -3,70 +3,20 @@
 
 use shamir_query_types::wire::WireFaultCode as Code;
 
-use crate::tests::cases::{migrations, request_of};
+use super::refusals::{
+    batch, body, check, in_transaction, nested, refusal, transactional, CANCEL, CREATE, INSERT,
+    READ, SUBSCRIBE,
+};
+use crate::tests::cases::request_of;
 use crate::tests::replies::support::{named, plan_of};
 use crate::{render, Ids, NamedErrorKind, Outcome};
 
-const INSERT: &str = r#"{"insert_into": "users", "values": [{"name": "ann"}]}"#;
-const READ: &str = r#"{"from": "users"}"#;
-const CREATE: &str = r#"{"create_table": "notes", "repo": "main"}"#;
-const CANCEL: &str = r#"{"cancel_request": 7}"#;
-
-fn body(entries: &[&str], options: &str) -> String {
-    let entries: Vec<String> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| format!("\"q{index}\": {entry}"))
-        .collect();
-    format!(
-        "{{\"id\": 1, {options} \"queries\": {{{}}}}}",
-        entries.join(", ")
-    )
-}
-
-/// Each operation commits on its own.
-fn batch(entries: &[&str]) -> String {
-    let batch = body(entries, "");
-    format!(r#"{{"op": "execute", "query_version": 5, "db": "app", "batch": {batch}}}"#)
-}
-
-fn transactional(entries: &[&str]) -> String {
-    let batch = body(entries, r#""transactional": true,"#);
-    format!(r#"{{"op": "execute", "query_version": 5, "db": "app", "batch": {batch}}}"#)
-}
-
-/// In a transaction that is open: its commit is a request of its own.
-fn in_transaction(entries: &[&str]) -> String {
-    let batch = body(entries, "");
-    format!(
-        r#"{{"op": "tx_execute", "query_version": 5, "db": "app", "tx_handle": 9, "batch": {batch}}}"#
-    )
-}
-
-fn nested(body: &str) -> String {
-    format!("{{\"batch\": {body}}}")
-}
-
-/// The refusal `{14: {0: code}}`, or one that names the operation 0 as well.
-fn refusal(code: Code, names_operation: bool) -> Vec<u8> {
-    if names_operation {
-        vec![0x81, 14, 0x82, 0, code as u8, 4, 0x91, 0]
-    } else {
-        vec![0x81, 14, 0x81, 0, code as u8]
-    }
-}
-
-#[track_caller]
-fn check(request: &str, code: Code, outcome: Outcome, retryable: bool) {
-    let reply = refusal(code, false);
-    let error = named(request, &reply).unwrap();
-    let told = (error["outcome"].as_str(), error["retryable"].as_bool());
-    let expected = (Some(outcome.as_str()), Some(retryable));
-    assert_eq!(told, expected, "{code:?}\n{request}");
-    // The caller has it without reading the text.
-    let rendered = render(&plan_of(request), &reply, &Ids::new(), 0);
-    assert_eq!(rendered.outcome, outcome);
-}
+const COMMIT: &str = r#"{
+    "op": "tx_commit",
+    "query_version": 5,
+    "db": "app",
+    "tx_handle": 9
+}"#;
 
 #[test]
 fn a_request_that_changes_nothing() {
@@ -89,6 +39,9 @@ fn a_batch_that_writes_operation_by_operation() {
         Code::AsOfFutureVersion,
         Code::WriteCommittedVisibilityPending,
         Code::UnknownRepoScope,
+        Code::UnknownTable,
+        Code::AccessDenied,
+        Code::InvalidRequest,
         Code::Internal,
         Code::Cancelled,
     ] {
@@ -97,7 +50,7 @@ fn a_batch_that_writes_operation_by_operation() {
     // Given before the first operation runs.
     for (code, retryable) in [
         (Code::DictionaryMismatch, false),
-        (Code::ReadOnlyReplica, true),
+        (Code::ReadOnlyReplica, false),
         (Code::PermissionDenied, false),
         (Code::SchemaMigrationInProgress, true),
     ] {
@@ -122,23 +75,9 @@ fn a_batch_with_administrative_writes() {
     ] {
         check(&request, Code::Validation, Outcome::Unknown, false);
     }
-}
-
-#[test]
-fn a_batch_with_a_migration() {
-    let request = migrations()
-        .into_iter()
-        .map(|case| case.named)
-        .find(|named| named.contains("\"apply_application_schema_migration\""));
-    // It gives this code itself, after it has begun.
-    let request = &request.unwrap();
-    check(request, Code::PermissionDenied, Outcome::Unknown, false);
-    check(
-        request,
-        Code::DictionaryMismatch,
-        Outcome::NotApplied,
-        false,
-    );
+    // The transaction is over before the first operation.
+    let request = &in_transaction(&[INSERT, CREATE]);
+    check(request, Code::TxNotFound, Outcome::NotApplied, false);
 }
 
 #[test]
@@ -147,11 +86,9 @@ fn a_request_that_applies_as_a_whole() {
     let alone = nested(&body(&[INSERT], ""));
     for request in [
         batch(&[INSERT]),
-        batch(&[CREATE]),
         batch(&[&inner]),
         batch(&[&alone]),
         transactional(&[INSERT, INSERT]),
-        r#"{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": 9}"#.to_owned(),
     ] {
         check(&request, Code::Validation, Outcome::NotApplied, false);
         check(&request, Code::ServerBusy, Outcome::NotApplied, true);
@@ -162,12 +99,34 @@ fn a_request_that_applies_as_a_whole() {
             Code::Internal,
             Code::Timeout,
             Code::WalOutcomeUnknown,
+            Code::WalRequiresReopen,
             Code::WalDurability,
         ] {
             check(&request, code, Outcome::Unknown, false);
         }
         let code = Code::WriteCommittedVisibilityPending;
         check(&request, code, Outcome::Applied, false);
+    }
+}
+
+/// The subscriptions start when the writes beside them are committed, and one
+/// error answers both.
+#[test]
+fn a_subscription_beside_a_write() {
+    let request = &transactional(&[INSERT, SUBSCRIBE]);
+    for code in [
+        Code::UnknownTable,
+        Code::ServerBusy,
+        Code::ResultTooLarge,
+        Code::WriteCommittedVisibilityPending,
+    ] {
+        check(request, code, Outcome::Unknown, false);
+    }
+    check(request, Code::UniqueViolation, Outcome::NotApplied, false);
+    // Without a write nothing is left.
+    for request in [batch(&[SUBSCRIBE]), transactional(&[READ, SUBSCRIBE])] {
+        check(&request, Code::UnknownTable, Outcome::NotApplied, false);
+        check(&request, Code::ServerBusy, Outcome::NotApplied, true);
     }
 }
 
@@ -180,18 +139,62 @@ fn one_operation_that_does_not_apply_as_a_whole() {
     for entry in [r#"{"call": "report", "params": []}"#, &two, &each] {
         let request = &batch(&[entry]);
         check(request, Code::Validation, Outcome::Unknown, false);
+        check(request, Code::PermissionDenied, Outcome::NotApplied, false);
+    }
+    // The function gives them too, for a request of its own.
+    let call = &batch(&[r#"{"call": "report", "params": []}"#]);
+    for code in [Code::DictionaryMismatch, Code::SchemaMigrationInProgress] {
+        check(call, code, Outcome::Unknown, false);
     }
 }
 
-/// The writes only wait for the commit; a refused operation spoils it.
+/// The writes only wait for the commit. A refused operation can spoil the
+/// transaction, and then the same request is refused for good.
 #[test]
 fn a_batch_in_an_open_transaction() {
     let request = &in_transaction(&[INSERT, INSERT]);
-    for code in [Code::Validation, Code::ResultTooLarge, Code::Cancelled] {
+    for code in [
+        Code::Validation,
+        Code::ResultTooLarge,
+        Code::Cancelled,
+        Code::LockTimeout,
+        Code::TxConflict,
+        Code::TxRollbackOnly,
+    ] {
         check(request, code, Outcome::NotApplied, false);
     }
-    check(request, Code::LockTimeout, Outcome::NotApplied, true);
-    check(request, Code::Internal, Outcome::Unknown, false);
+    for code in [Code::Internal, Code::WalRequiresReopen] {
+        check(request, code, Outcome::Unknown, false);
+    }
+    // It was not let in.
+    check(request, Code::ServerBusy, Outcome::NotApplied, true);
+    let request = &in_transaction(&[READ]);
+    check(request, Code::LockTimeout, Outcome::NotApplied, false);
+    check(request, Code::ServerBusy, Outcome::NotApplied, true);
+}
+
+/// A refused commit is never repeated: the transaction is over, or it is refused
+/// again.
+#[test]
+fn a_commit_that_is_refused() {
+    for code in [
+        Code::TxRollbackOnly,
+        Code::ReadOnlyReplica,
+        Code::VisibilityWaitInvalid,
+    ] {
+        check(COMMIT, code, Outcome::NotApplied, false);
+    }
+    // An earlier commit, whose reply was lost, may have ended the transaction.
+    for code in [
+        Code::TxNotFound,
+        Code::AccessDenied,
+        Code::TxWrongDb,
+        Code::InvalidRequest,
+        Code::ServerBusy,
+        Code::Internal,
+    ] {
+        check(COMMIT, code, Outcome::Unknown, false);
+    }
 }
 
 /// They change something, and twice no more than once: unlike the clients this
@@ -202,7 +205,8 @@ fn a_batch_that_can_be_repeated() {
     check(request, Code::UnknownTable, Outcome::Unknown, false);
     check(request, Code::LockTimeout, Outcome::Unknown, true);
     let request = &batch(&[CANCEL]);
-    check(request, Code::NotFound, Outcome::NotApplied, false);
+    check(request, Code::PermissionDenied, Outcome::NotApplied, false);
+    check(request, Code::NotFound, Outcome::Unknown, false);
 }
 
 #[test]

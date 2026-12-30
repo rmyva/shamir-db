@@ -291,7 +291,7 @@ names an operation was about. The caller reads the names between the two steps f
    ```
 
 2. `results`, `execution_plan` and `edge_provenance` have the aliases of the request, without a leading `@`.
-   An operation whose result was not asked for is not in `results`. A text `id` of the batch comes back.
+   An operation whose result was not asked for is not in `results`. `id` is that of the request, a text too.
 3. A row is an object. `_id` is the record id; a field or a column of that name takes its place. A whole
    record has its field names, a projection the labels of section 4.
 4. `value` of a result is the object of aliases of a nested `batch`, one such object per turn of a
@@ -383,21 +383,44 @@ A request that was refused, and a transaction that was not committed, is an `err
 
 1. `code` is the word of the fault code, `message` what it means, in the words of the TypeScript client, with
    `(limit N)` when the fault has a limit. `details` are the refused fields, if there are any.
-2. `outcome` is what the request left on the server:
+2. `outcome` is what this request left on the server, and what a program does next:
 
-   | `outcome` | Meaning |
-   |---|---|
-   | `not_applied` | nothing of it |
-   | `applied` | all of it was written, only a later step failed |
-   | `unknown` | some or all of it may be in effect: read the state before anything is repeated |
+   | `outcome` | Meaning | What to do |
+   |---|---|---|
+   | `not_applied` | nothing of it: the server gives this answer before the first change, or a transaction undid all of it | send it again when `retryable` is `true`; otherwise correct what `code` names first |
+   | `applied` | all of it was written, only a later step failed | go on as after a success, and do not send it again |
+   | `unknown` | some, all or nothing of it is in effect | read what it was to change, and send only what is missing |
 
-   A batch that is not transactional commits operation by operation, yet one error answers it all. So a
-   refusal in it is `unknown`, unless the code is only given before the first operation. The same holds for
-   administrative operations inside of a transaction, which commit on their own. In an open transaction
-   (`tx_execute`) the operations only wait for the commit, and one that failed spoils the transaction.
-3. `retryable` says that the same request may succeed later: at once, after a pause, or at the leader. After a
-   failed commit it is the whole transaction. It is `false` when a write may be in effect; operations that do
-   no more when they run twice, such as `cancel_request`, are no writes here.
+   `not_applied` needs a proof, `unknown` does not. Where the server gives a code before the first change and
+   also later, the outcome is `unknown`:
+
+   1. A batch that is not transactional commits operation by operation, yet one error answers it all. Only the
+      codes from before the first operation are `not_applied`: the version, the declared dictionaries, the
+      rights of an administrator, a node that only reads.
+   2. A transactional batch, and a single operation on records, apply as a whole. They are `unknown` for the
+      codes of a commit whose end the server does not know (`wal_requires_reopen`, `wal_durability`,
+      `internal`, `timeout`), for `cancelled` and `result_too_large`, and for `unknown_table` and `server_busy`
+      when a `subscribe` stands beside a write: subscriptions start after the commit.
+   3. Administrative operations and requests have several steps and commit on their own, in a transaction too.
+      `rename_index` can leave both indexes, `create_scram_user` a user without its roles, `drop_db` a part of
+      the tables. They are `not_applied` for what is checked first: a missing right, a name that is taken or
+      not there, a schema version that is another one.
+   4. In an open transaction (`tx_execute`) the operations on records wait for the commit, so a refused batch
+      is `not_applied`. If it had already staged something, the transaction can only be rolled back: every
+      later batch and the commit get `tx_rollback_only`. If it had staged nothing, the transaction goes on.
+      `timeout`, `cancelled`, `tx_too_large` and `result_too_large` end it.
+   5. `tx_commit` is `unknown` for `tx_not_found`: it may be the second try of a commit whose reply was lost.
+
+   The outcome is that of the request that was answered. `already_exists` can be the work of an earlier try
+   whose reply was lost.
+3. `retryable` says that the same request can succeed later without anything else being done: at once or after
+   a pause. It is `false` when a write may be in effect; operations that do no more when they run twice, such
+   as `cancel_request`, are no writes here. It is also `false`
+   1. when the request belongs to the leader (`read_only_replica` and its like);
+   2. after a refused or failed `tx_commit`: the program begins a new transaction and repeats all of it, but
+      not the administrative operations it sent by `tx_execute`, which have taken effect;
+   3. in an open transaction for every code but `server_busy`;
+   4. for requests whose challenge is used up (`change_password_verify`, `add_auth_key`).
 4. A commit that did not happen or may not have, and a transactional batch that was rolled back, also have
    `transaction`: `tx_id`, `status` (`aborted`, `indeterminate`), `reason` or `error` as a code, `abort_code`,
    `snapshot_version`, `commit_version`. The results of such a batch are empty.
@@ -443,6 +466,8 @@ section 9.
 |---|---|---|
 | a commit that failed and a batch that was rolled back are `error` | `commit` throws, a batch keeps its kind | a reader of `kind` must not take a failure for a success |
 | `outcome`, for every refusal | `unknownOutcome`, only where it is so | a text has no methods to ask |
+| `unknown` for `wal_requires_reopen`, for a write beside a `subscribe` and for administrative operations and `tx_commit` without a proof | not told | something may have changed |
+| `retryable` is `false` for the codes of a node that only reads, in an open transaction and after a commit | `true` by the code alone | the same request is refused again |
 | `unknown` for operations that may be repeated (`cancel_request`), and for a write refused as `cancelled` or `result_too_large` | not told | something may have changed |
 | `not_applied` for a request that only reads, whatever the code | `internal` and `timeout` count as unknown | nothing can be left |
 | no `clientAction` | what the application should do next | `code`, `message`, `outcome` and `retryable` have to do |

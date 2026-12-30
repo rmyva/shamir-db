@@ -5,7 +5,7 @@ use crate::json::Place;
 use crate::reply::bytes::{member, Reader, Seen};
 use crate::reply::walk::dictionary::Scope;
 use crate::reply::walk::root::Walk;
-use crate::reply::{BodyPlan, OpKind, OpPlan, RootPlan};
+use crate::reply::{BodyPlan, CallerId, OpKind, OpPlan, RootPlan};
 use crate::tables::Ty;
 use crate::NamedError;
 
@@ -15,16 +15,19 @@ const EDGE_KIND: Ty = Ty::Named("EdgeKind");
 const GRANT_ERROR: u64 = 3;
 
 impl<'w> Walk<'w> {
-    /// The correlation id as the caller wrote it.
+    /// The correlation id as the caller wrote it; the reply only repeats it.
     pub(in crate::reply::walk) fn caller_id(
         &mut self,
         reader: &mut Reader<'_>,
         at: &Place<'_>,
     ) -> Result<(), NamedError> {
-        let id = reader.number(at)?;
+        let repeated = reader.number(at)?;
         match self.plan.root() {
-            RootPlan::Batch { id: Some(text), .. } => self.out.text(text, at),
-            _ => self.out.unsigned(id, at),
+            RootPlan::Batch { id, .. } => match id {
+                CallerId::Number(id) => self.out.unsigned(*id, at),
+                CallerId::Text(id) => self.out.text(id, at),
+            },
+            _ => self.out.unsigned(repeated, at),
         }
     }
 

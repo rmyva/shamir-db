@@ -2,7 +2,7 @@
 //! their own.
 
 use crate::json::Place;
-use crate::reply::bytes::{Reader, Token};
+use crate::reply::bytes::Reader;
 use crate::reply::walk::dictionary::Scope;
 use crate::reply::walk::root::Walk;
 use crate::tables::{Ty, TypeDef};
@@ -47,32 +47,19 @@ impl<'w> Walk<'w> {
         }
     }
 
-    /// Bytes: the codec writes them as BIN or as an array of numbers.
+    /// Bytes, `len` of them where the type says how many.
     fn byte_text(
         &mut self,
         len: Option<usize>,
         reader: &mut Reader<'_>,
         at: &Place<'_>,
     ) -> Result<(), NamedError> {
-        let mut read = Vec::new();
-        let bytes = match reader.token(at)? {
-            Token::Bin(bytes) => bytes,
-            Token::Array(count) => {
-                for _ in 0..count {
-                    let byte = u8::try_from(reader.number(at)?).ok();
-                    read.push(byte.ok_or_else(|| at.refuse("the reply has a byte above 255"))?);
-                }
-                read.as_slice()
-            }
-            other => {
-                return Err(at.refuse(format!("the reply has {} where bytes belong", other.kind())));
-            }
-        };
+        let bytes = reader.bytes(at)?;
         match len {
             Some(len) if len != bytes.len() => {
                 Err(at.refuse(format!("the reply has {} bytes, not {len}", bytes.len())))
             }
-            _ => self.out.bytes(bytes, at),
+            _ => self.out.bytes(&bytes, at),
         }
     }
 

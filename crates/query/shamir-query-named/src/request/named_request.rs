@@ -92,7 +92,7 @@ impl NamedRequest {
     /// The numeric MessagePack of the request, with the scope table of the
     /// given dictionaries.
     pub fn encode(&self, names: &Names) -> Result<Vec<u8>, NamedError> {
-        encode(&self.lower(&Lookup::new(names))?)
+        encode(&self.lower(&Lookup::new(names, &self.wanted))?)
     }
 
     /// What the reply to this request is named by. `names` are those given to

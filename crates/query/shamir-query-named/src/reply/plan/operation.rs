@@ -11,6 +11,14 @@ pub(crate) struct RequestPlan {
     pub(crate) db: Option<String>,
 }
 
+/// The correlation id of a batch as the request has it.
+#[derive(Debug)]
+pub(crate) enum CallerId {
+    Number(u64),
+    /// The wire has no place for it and carries 0.
+    Text(String),
+}
+
 /// What the reply to a request holds.
 #[derive(Debug, Default)]
 pub(crate) enum RootPlan {
@@ -18,8 +26,7 @@ pub(crate) enum RootPlan {
     #[default]
     Plain,
     Batch {
-        /// The correlation id, when it is a text: the wire had no place for it.
-        id: Option<String>,
+        id: CallerId,
         body: BodyPlan,
     },
     /// The rows of one read: a new cursor or a point read.

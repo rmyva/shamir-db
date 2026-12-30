@@ -99,7 +99,7 @@ pub(super) fn batches() -> Vec<Answer> {
                 r#"{
                     "kind": "batch",
                     "response": {
-                        "id": 7,
+                        "id": 1,
                         "results": {
                             "a": {
                                 "records": [{"_id": "8C2kCzsB2fJy9MiZos1mS", "id": 1}],
@@ -410,29 +410,38 @@ pub(super) fn transactions() -> Vec<Answer> {
                 }
             }"#,
         ),
-        written(
-            "a transaction that was aborted",
-            &DbResponse::TxCommitted {
+        Answer {
+            name: "a transaction that was aborted",
+            request: r#"{
+                "op": "tx_commit",
+                "query_version": 5,
+                "db": "app",
+                "tx_handle": 2
+            }"#
+            .to_owned(),
+            reply: encoded(&DbResponse::TxCommitted {
                 transaction: TransactionInfo::aborted(
                     2,
                     WireFault::code(WireFaultCode::TxConflict),
                 ),
-            },
-            r#"{
-                "kind": "error",
-                "code": "tx_conflict",
-                "message": "Transaction conflict",
-                "outcome": "not_applied",
-                "retryable": true,
-                "fault": {"code": "tx_conflict"},
-                "transaction": {
-                    "tx_id": 2,
-                    "status": "aborted",
-                    "reason": "tx_conflict",
-                    "abort_code": 15
-                }
-            }"#,
-        ),
+            }),
+            expected: object(
+                r#"{
+                    "kind": "error",
+                    "code": "tx_conflict",
+                    "message": "Transaction conflict",
+                    "outcome": "not_applied",
+                    "retryable": false,
+                    "fault": {"code": "tx_conflict"},
+                    "transaction": {
+                        "tx_id": 2,
+                        "status": "aborted",
+                        "reason": "tx_conflict",
+                        "abort_code": 15
+                    }
+                }"#,
+            ),
+        },
         written(
             "a version that is not visible yet",
             &DbResponse::VisibilityObserved {

@@ -3,9 +3,11 @@
 use shamir_collections::TFxSet;
 use shamir_query_types::read::ReplyTypeId;
 
-use super::receipts::typed;
+use super::receipts::{typed, Typed};
 use crate::tables::tables;
-use crate::tests::replies::support::{named_record, object};
+use crate::tests::cases::hex;
+use crate::tests::replies::support::{named_record, object, unhex};
+use crate::NamedErrorKind;
 
 #[test]
 fn every_typed_reply_in_names() {
@@ -14,6 +16,35 @@ fn every_typed_reply_in_names() {
             .unwrap_or_else(|error| panic!("{}: {error}", typed.name));
         assert_eq!(named, object(typed.expected), "{}: {named:#}", typed.name);
     }
+}
+
+/// The value of a change is an array of numbers on the wire and its key is BIN.
+/// Each of them is read in both forms.
+#[test]
+fn the_bytes_of_a_change_in_both_forms() {
+    let typed = typed();
+    let changes = |typed: &&Typed| typed.name == "typed-reply-changes-since-events";
+    let typed = typed.iter().find(changes).unwrap();
+    // The key 01 02 and the value 05 c8 of the first change.
+    let sent = hex(&typed.reply);
+    let with = |key: &str, value: &str| {
+        let reply = sent
+            .replacen("c4020102", key, 1)
+            .replacen("9205ccc8", value, 1);
+        named_record(typed.entry, &unhex(&reply))
+    };
+    assert_ne!(sent.replacen("9205ccc8", "", 1), sent);
+    assert_ne!(sent.replacen("c4020102", "", 1), sent);
+    for (key, value) in [("c4020102", "c40205c8"), ("920102", "9205ccc8")] {
+        assert_eq!(
+            with(key, value).unwrap(),
+            object(typed.expected),
+            "{key} {value}"
+        );
+    }
+    // No byte is above 255.
+    let error = with("c4020102", "9205cd0100").unwrap_err();
+    assert_eq!(error.kind, NamedErrorKind::Shape, "{error}");
 }
 
 /// Where the record begins in the replies of `support.rs`:

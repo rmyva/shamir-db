@@ -99,10 +99,10 @@ impl<'w> Walk<'w> {
         reader: &mut Reader<'_>,
         at: &Place<'_>,
     ) -> Result<(), NamedError> {
-        let key = reader.bin(at)?;
-        match <[u8; 16]>::try_from(key) {
+        let key = reader.bytes(at)?;
+        match <[u8; 16]>::try_from(key.as_ref()) {
             Ok(id) => self.out.text(&RecordId(id).to_string(), at),
-            Err(_) => self.out.bytes(key, at),
+            Err(_) => self.out.bytes(&key, at),
         }
     }
 
@@ -114,7 +114,7 @@ impl<'w> Walk<'w> {
         at: &Place<'_>,
         scope: &Scope<'w>,
     ) -> Result<(), NamedError> {
-        let bytes = reader.bin(at)?;
+        let bytes = &reader.bytes(at)?;
         if self.is_record(bytes, at, scope) {
             self.full_row(None, &mut Reader::new(bytes), at, scope)
         } else {
