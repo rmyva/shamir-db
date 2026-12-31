@@ -1,6 +1,7 @@
 //! A schema that was read can be set again: its rules hold field ids, and the
 //! client declares the dictionary they belong to.
 
+use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::filter;
@@ -10,7 +11,7 @@ use shamir_query_types::admin::FieldRuleDto;
 use shamir_query_types::batch::{BatchOp, BatchRequest};
 use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::receipts::{SchemaGetReceipt, SchemaReceiptDto};
-use shamir_query_types::read::{QueryRecord, TypedReplyDto};
+use shamir_query_types::read::{QueryRecord, ScopeTable, TypedReplyDto};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 
 use super::server::{connect, refusal, rows, Fake, INC, INC2};
@@ -105,6 +106,36 @@ async fn a_schema_that_was_read_is_set_again_with_the_same_bytes() {
         })
         .await
         .expect("set again");
+
+    // The ordinary `execute` holds the rules to their dictionary as well:
+    // another repository, and a newer incarnation of the same one.
+    let batches_before_ordinary = fake.lock().expect("fake state").batches.len();
+    for (repo, incarnation) in [("other", INC), ("main", INC2)] {
+        let mut batch = Batch::new();
+        let set = ddl::set_table_schema("users")
+            .repo(repo)
+            .rules(receipt.schema.clone());
+        batch.set_table_schema("ordinary", set);
+        let mut request = batch.try_into_request().expect("batch");
+        request.scopes.push(ScopeTable {
+            repo: repo.to_owned(),
+            incarnation: incarnation.to_vec(),
+        });
+        let error = client
+            .execute("db", request)
+            .await
+            .expect_err("typed rule ids belong to another dictionary");
+        assert!(
+            matches!(&error, crate::error::ClientError::NotSent(message)
+                if message.contains("read the schema again")),
+            "{repo}: {error}"
+        );
+    }
+    assert_eq!(
+        fake.lock().expect("fake state").batches.len(),
+        batches_before_ordinary,
+        "nothing of it must be sent"
+    );
 
     fake.lock().expect("fake state").incarnation = INC2;
     let batches_before_cross_repo = fake.lock().expect("fake state").batches.len();

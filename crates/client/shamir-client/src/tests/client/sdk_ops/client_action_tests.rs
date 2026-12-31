@@ -759,3 +759,36 @@ fn an_unknown_envelope_code_leaves_a_write_in_doubt() {
         assert!(!refused(code).is_outcome_unknown(), "{code}");
     }
 }
+
+// Red before: a busy server's refusal of a spent challenge was retryable.
+#[test]
+fn a_spent_proof_is_never_retryable_as_it_is() {
+    let request = DbRequest::AddAuthKey {
+        for_user: None,
+        challenge_id: "c".into(),
+        public_key: vec![1; 32],
+        signature: vec![2; 64],
+    };
+    // Only a repeating action is taken back.
+    for (code, action) in [
+        ("server_busy", None),
+        ("read_only_replica", Some(ClientAction::ConnectToPrimary)),
+    ] {
+        let error = refused(&request, code);
+        assert!(matches!(&error, ClientError::ProofSpent(source)
+            if matches!(source.as_ref(), ClientError::Db { code: actual, .. } if actual == code)));
+        assert!(!error.is_retryable(), "{code}");
+        assert_eq!(error.client_action(), action, "{code}");
+        assert!(!error.is_outcome_unknown(), "{code}");
+    }
+    // A refusal that does not pass stays as it was.
+    assert!(matches!(
+        refused(&request, "validation"),
+        ClientError::Db { .. }
+    ));
+    // Opening the challenge spends nothing.
+    let challenge = DbRequest::ChangePasswordChallenge {
+        client_nonce_cp: vec![3; 32],
+    };
+    assert!(refused(&challenge, "server_busy").is_retryable());
+}

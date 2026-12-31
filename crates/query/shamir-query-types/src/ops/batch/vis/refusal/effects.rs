@@ -207,13 +207,19 @@ impl Effects {
         }
     }
 
+    /// Whether the request carried a proof or challenge that can be used only
+    /// once: as it is, it is never tried again.
+    pub fn spends_challenge(&self) -> bool {
+        matches!(self.reach, Reach::Alone(op) if SPENT_REQUESTS.contains(&op))
+    }
+
     /// Whether the same request can be sent again after `code`, a refusal that
     /// passes, with nothing else done for it.
     pub fn stays_valid(&self, code: Code) -> bool {
         match self.reach {
             // The transaction is over, or the commit is refused again.
             Reach::Commit => false,
-            Reach::Alone(op) if SPENT_REQUESTS.contains(&op) => false,
+            _ if self.spends_challenge() => false,
             // A write may have been staged before the refusal, also when a busy
             // validator gave it. Then the transaction can only be rolled back.
             Reach::Nothing if self.in_tx => code == Code::ServerBusy,

@@ -372,19 +372,18 @@ export function refusedRequest(error: Error, request: object, reply: Rec): Error
   if (typeof code !== 'string') return error;
   const markedDictionaryFence = code === 'dictionary_mismatch' && isDictionaryFenceMarker(reply['repo']);
   if (markedDictionaryFence) Object.assign(error, { repo: reply['repo'] });
-  if (!mayHaveWritten(
+  const unknownOutcome = mayHaveWritten(
     request as Rec,
     code,
     Array.isArray(reply['op_trace']),
     markedDictionaryFence,
-  )) {
-    return Object.assign(error, {
-      unknownOutcome: false,
-      ...(SPENT_REQUESTS.has(String((request as Rec)['op'])) ? { retryable: false } : {}),
-    });
+  );
+  // As it is, such a request is never sent again.
+  if (!unknownOutcome && !SPENT_REQUESTS.has(String((request as Rec)['op']))) {
+    return Object.assign(error, { unknownOutcome });
   }
   return Object.assign(error, {
-    unknownOutcome: true,
+    unknownOutcome,
     retryable: false,
     ...(clientAction !== undefined && REPEATING_ACTIONS.has(clientAction) ? { clientAction: undefined } : {}),
   });

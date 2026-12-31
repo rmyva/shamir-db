@@ -328,6 +328,8 @@ fn error_reply(error: core::ClientError) -> Result<Buffer> {
             fault,
             outcome,
         } => encode_db_error(code, message, fault, outcome),
+        // JavaScript knows the spent requests by their name, too.
+        core::ClientError::ProofSpent(refusal) => error_reply(*refusal),
         core::ClientError::AsOfVisibilityTimeout {
             code,
             message,

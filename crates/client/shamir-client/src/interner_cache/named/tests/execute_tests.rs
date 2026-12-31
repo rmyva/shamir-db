@@ -321,6 +321,8 @@ async fn names_of_a_repository_that_takes_over_a_name_are_refused() {
 }
 
 // Red before: each was a `Protocol` error, which says "may have been applied".
+// A batch that cannot be built is `NotSent`; a failed step before the request
+// keeps its own error under `BeforeSending`.
 #[tokio::test]
 async fn what_the_client_refuses_before_sending_leaves_nothing_unknown() {
     fn unbuildable(_: &mut Batch, _: &NameScopes) -> Result<Handle, NamedBuildError> {
@@ -355,8 +357,19 @@ async fn what_the_client_refuses_before_sending_leaves_nothing_unknown() {
             .expect_err("dump"),
     ];
 
+    assert!(
+        matches!(errors[0], ClientError::NotSent(_)),
+        "{:?}",
+        errors[0]
+    );
+    for error in &errors[1..] {
+        assert!(
+            matches!(error, ClientError::BeforeSending(source)
+                if matches!(source.as_ref(), ClientError::Protocol(_))),
+            "{error:?}"
+        );
+    }
     for error in errors {
-        assert!(matches!(error, ClientError::NotSent(_)), "{error:?}");
         assert!(!error.is_outcome_unknown(), "{error}");
         assert!(!error.is_retryable(), "{error}");
     }

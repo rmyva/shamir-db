@@ -22,6 +22,7 @@ use super::scopes::{NameScopes, NamedBuildError, Resolution};
 use crate::client::subscription::CheckedSlot;
 use crate::error::ClientError;
 use crate::interner_cache::naming::{pins_of, Absent, Declared, NamePlan, RepoNames};
+use crate::interner_cache::ops::scoping::check_rule_origins;
 use crate::{Client, LostOutcome};
 
 /// A reply, its checked grants and the scope table that was sent.
@@ -81,51 +82,6 @@ fn pin_schema_result(result: &mut QueryResult, db: &str, pinned: &[(String, [u8;
         }
         _ => {}
     }
-}
-
-fn validate_typed_rules(
-    request: &BatchRequest,
-    db: &str,
-    repos: Option<&TFxMap<String, Resolution>>,
-) -> Result<(), ClientError> {
-    let check = |repo: &str, rule: &shamir_query_types::admin::FieldRuleDto| {
-        let Some(origin) = rule.path.dictionary_origin() else {
-            return Ok(());
-        };
-        let same_scope = origin.database == db && origin.repo == repo;
-        let same_incarnation = repos.is_none_or(|repos| {
-            repos
-                .get(repo)
-                .and_then(|resolution| resolution.incarnation)
-                == Some(origin.incarnation)
-        });
-        if same_scope && same_incarnation {
-            return Ok(());
-        }
-        Err(ClientError::not_sent(format!(
-            "typed schema rule belongs to repo {:?} in db {:?} at dictionary {:?}, not repo {:?} in db {:?}; use that scope or read the schema again",
-            origin.repo, origin.database, origin.incarnation, repo, db
-        )))
-    };
-    for visit in BatchTreeVisitor::new(&request.queries) {
-        match &visit.entry.op {
-            BatchOp::SetTableSchema(op) => {
-                for rule in &op.schema {
-                    check(&op.repo, rule)?;
-                }
-            }
-            BatchOp::CreateTable(op) => {
-                if let Some(rules) = &op.schema {
-                    for rule in rules {
-                        check(&op.repo, rule)?;
-                    }
-                }
-            }
-            BatchOp::AddSchemaRule(op) => check(&op.repo, &op.rule)?,
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// A typed rule carries numeric ids. Receipt rules retain their origin, but a
@@ -295,7 +251,7 @@ impl Client {
         let (analysis, wanted, ready) = {
             let scopes = self.probing_scopes(db);
             let (handles, request) = scopes.build(&build)?;
-            validate_typed_rules(&request, db, None)?;
+            check_rule_origins(db, &request, |_, _| true)?;
             let analysis = analyze(&request);
             for repo in &analysis.row_repos {
                 scopes.require(repo, None);
@@ -340,7 +296,12 @@ impl Client {
             }
         };
 
-        validate_typed_rules(&request, db, Some(&repos))?;
+        check_rule_origins(db, &request, |repo, incarnation| {
+            repos
+                .get(repo)
+                .and_then(|resolution| resolution.incarnation)
+                == Some(*incarnation)
+        })?;
 
         let absent: Absent = repos
             .values()

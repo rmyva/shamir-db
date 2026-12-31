@@ -341,6 +341,7 @@ impl ShellError {
         }
     }
 
+    /// Fixed local message; design §3.2/§3.3 inventory strings verbatim
     /// where one exists.
     pub(in crate::shell) fn message(self) -> &'static str {
         match self {

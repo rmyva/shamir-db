@@ -112,6 +112,12 @@ pub enum ClientError {
         outcome: LostOutcome,
     },
 
+    /// A refusal that would pass, of a request whose one-time proof or
+    /// challenge it used up: the same request can not be sent again. The
+    /// source is the server's refusal.
+    #[error("the one-time proof of the request is used up: {0}")]
+    ProofSpent(#[source] Box<ClientError>),
+
     /// The server is not the pinned one: its key differs, or its proof of the
     /// key did not verify. A verified signed rotation rides on the error and is
     /// not a separate outcome.

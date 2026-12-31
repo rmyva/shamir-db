@@ -109,7 +109,16 @@ impl Refusal {
             }
             _ => {}
         }
-        error
+        match &error {
+            ClientError::Db { code, .. }
+                if self.0.spends_challenge()
+                    && !error.is_outcome_unknown()
+                    && label_is_retryable(code) =>
+            {
+                ClientError::ProofSpent(Box::new(error))
+            }
+            _ => error,
+        }
     }
 
     /// `error` of its transaction. A rollback undoes no administrative operation
@@ -411,6 +420,14 @@ impl ClientError {
     /// What the application should do, for the faults that name an action.
     /// No repeating action is named where writes may be behind the refusal.
     pub fn client_action(&self) -> Option<ClientAction> {
+        if let Self::ProofSpent(refusal) = self {
+            return refusal.client_action().filter(|action| {
+                !matches!(
+                    action,
+                    ClientAction::RetryWithBackoff | ClientAction::RefreshOrBackoff
+                )
+            });
+        }
         let code = match self {
             Self::Db { code, .. } | Self::Server { code, .. } => WireFaultCode::from_label(code),
             Self::AsOfBelowHistoryFloor { .. } => Some(WireFaultCode::AsOfBelowHistoryFloor),
@@ -463,6 +480,7 @@ impl ClientError {
             | Self::NotSent(_)
             | Self::NamedSubscriptionUnavailable { .. }
             | Self::RefreshFailed(_)
+            | Self::ProofSpent(_)
             | Self::Encode(_)
             | Self::IdEncodingWithRefs { .. }
             | Self::AsOfFutureVersion { .. }

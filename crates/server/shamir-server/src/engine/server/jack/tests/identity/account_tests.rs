@@ -128,8 +128,14 @@ async fn a_non_superuser_cannot_change_an_account_and_leaves_it_unchanged() {
     assert_eq!(after.database, before.database);
     assert_eq!(after.user_id, before.user_id);
     assert_eq!(after.credential_epoch, before.credential_epoch);
-    assert_eq!(after.password_login_disabled, before.password_login_disabled);
-    assert_eq!(after.credentials_quarantined, before.credentials_quarantined);
+    assert_eq!(
+        after.password_login_disabled,
+        before.password_login_disabled
+    );
+    assert_eq!(
+        after.credentials_quarantined,
+        before.credentials_quarantined
+    );
     assert_eq!(after.disabled, before.disabled);
     assert_eq!(
         after.tickets_invalid_before_ns,

@@ -115,6 +115,14 @@ What changed for those who built from source before is in
   outcome; TypeScript and Node keep the aborted reply, while named form reports
   unknown outcome when administrative effects may survive. The shell prints
   unknown outcomes as `outcome_unknown` and exits 7 (#2838).
+- A request with a one-time proof or challenge (`ChangePasswordVerify`, `AddAuthKey`) is
+  never retryable as it is. Rust gives a passing refusal of it as
+  `ClientError::ProofSpent`, whose source is the server's refusal; TypeScript also takes
+  `retry_with_backoff` and `refresh_or_backoff` away (#2838).
+- TypeScript client: a request is copied when it is sent. Changing the caller's object
+  afterwards changes neither what is retried nor how a refusal is judged (#2838).
+- Rust client: the ordinary `execute` and `tx_execute` refuse, before sending, schema rules
+  that were read under another dictionary, as `execute_named` does (#2852).
 - Rust client: the client refusal before sending is now `ClientError::NotSent`,
   not `ClientError::Protocol`, whose `is_outcome_unknown()` is true (#2838).
 - TypeScript and Node clients: schema reads preserve the shape accepted by

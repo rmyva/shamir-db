@@ -304,7 +304,6 @@ function isOutcomeUnknown(error) {
     && (UNKNOWN_OUTCOME_CODES.has(error.code) || error.code.startsWith('unknown_fault('));
 }
 
-
 /**
  * `true` for an optimistic-concurrency refusal: read the record again, then
  * write with its new `expected_version`.

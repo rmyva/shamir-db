@@ -34,9 +34,7 @@ fn marked_dictionary_mismatch(repo: &str, scope_slot: u64) -> BatchError {
     fault.repo = Some(scope_slot);
     BatchError::Rejected {
         alias: String::new(),
-        message: format!(
-            "scope incarnation does not match the live dictionary of repo '{repo}'"
-        ),
+        message: format!("scope incarnation does not match the live dictionary of repo '{repo}'"),
         fault: Box::new(fault),
     }
 }

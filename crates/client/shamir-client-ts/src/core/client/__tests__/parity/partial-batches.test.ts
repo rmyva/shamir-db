@@ -66,6 +66,7 @@ describe('shared refused-request decisions', () => {
       const error = refusedRequest(new ShamirDbError('server_busy', ''), { op }, {}) as ShamirDbError;
       expect(error.unknownOutcome, op).toBe(false);
       expect(error.retryable, op).toBe(false);
+      expect(error.clientAction, op).toBeUndefined();
     }
   });
 

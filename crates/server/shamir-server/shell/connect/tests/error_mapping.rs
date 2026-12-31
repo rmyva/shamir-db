@@ -479,3 +479,15 @@ fn a_write_lost_with_its_connection_is_not_retryable() {
     assert_eq!(lost(LostOutcome::NothingApplied).exit(), 2);
     assert!(lost(LostOutcome::NothingApplied).retryable());
 }
+
+/// A spent proof keeps the code the server refused with.
+#[test]
+fn a_spent_proof_reads_as_its_refusal() {
+    let spent = ClientError::ProofSpent(Box::new(ClientError::Db {
+        code: "server_busy".into(),
+        message: String::new(),
+        fault: None,
+        outcome: LostOutcome::NothingApplied,
+    }));
+    assert_eq!(request_error(spent), server_code("server_busy"));
+}

@@ -14,7 +14,9 @@ import { DictionaryFieldError, type DictionaryCache } from '../dictionary-cache.
 import { dbFaultDetail, ShamirDbError, type FieldFault } from '../../errors.js';
 import { collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
 import { ReplyNamer } from './name-reply.js';
-import { keyedReplyRepos, planBatch, planRead, planSubscribe, type AliasPlan, type BatchPlan } from './request-plan.js';
+import {
+  keyedReplyRepos, planBatch, planRead, planSubscribe, snapshotRequest, type AliasPlan, type BatchPlan,
+} from './request-plan.js';
 
 type Rec = Record<string, unknown>;
 /** Repo -> spellings lowered as matching nothing. */
@@ -475,7 +477,8 @@ export class NumericSession {
    * it, is re-lowered and sent once more.
    */
   send(req: object, send: Send): Promise<Rec> {
-    const record = req as Rec;
+    // The caller keeps its object and may change it while the request runs.
+    const record = snapshotRequest(req) as Rec;
     // Before a name of the batch is registered.
     const misuse = soleOpMisuse(record['batch'], record['op'] === 'tx_execute');
     if (misuse !== undefined) return Promise.reject(new ShamirDbError('validation', misuse));

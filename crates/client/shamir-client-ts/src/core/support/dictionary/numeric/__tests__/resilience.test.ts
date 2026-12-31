@@ -69,6 +69,35 @@ describe('stale dictionary', () => {
     }
   });
 
+  it('judges and resends what was sent, not what the caller made of it since', async () => {
+    const written = () => ({ set: 't', key: { age: 1 }, value: { age: 1 } });
+    const mixed = execute({ c: { call: 'report', repo: 'main' }, w: written() }) as {
+      batch: { queries: Record<string, unknown> };
+    };
+    let sent = 0;
+    await expect(new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(mixed, async () => {
+      sent += 1;
+      // The caller takes the call away while the request is out.
+      delete mixed.batch.queries['c'];
+      throw new ShamirDbError('dictionary_mismatch', 'unmarked');
+    })).rejects.toMatchObject({ code: 'dictionary_mismatch' });
+    expect(sent).toBe(1);
+
+    const value = { age: 1 };
+    const changed = execute({ w: { set: 't', key: { age: 1 }, value } });
+    const seen: unknown[] = [];
+    await new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(changed, async (r) => {
+      seen.push((r as typeof changed & { batch: { queries: { w: { value: { age: number } } } } })
+        .batch.queries.w.value.age);
+      value.age = 2;
+      if (seen.length === 1) {
+        throw Object.assign(new ShamirDbError('dictionary_mismatch', 'outer fence'), { repo: 0 });
+      }
+      return OK();
+    });
+    expect(seen).toEqual([1, 1]);
+  });
+
   it('a batch with a stored call is not replayed after an inner refusal', async () => {
     const cache = cacheWith(['age']);
     const batch = execute({ c: { call: 'report', repo: 'main' }, r: Query.from('t').where(filter.eq('age', 1)).build() });

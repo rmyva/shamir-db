@@ -478,6 +478,8 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
                 retryable: error.is_retryable(),
             }
         }
+        // The next run of the command asks for a new challenge.
+        ClientError::ProofSpent(refusal) => request_error(*refusal),
         // Sent and no response within the deadline: outcome unknown (§6).
         ClientError::RequestTimeout(..) => ShellError::Timeout,
         // A bad-password proof is the one SCRAM rejection without a server
