@@ -151,11 +151,11 @@ impl TableManager {
         // in the backend-build match and the backfill), so a failed create
         // never leaves writers stuck on the barrier forever.
         let (_barrier, _uwl_guard) = self
-            .begin_write_barrier_admitted(
+            .begin_build_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::INDEX2_CREATE,
                 permit,
             )
-            .await;
+            .await?;
         self.write_domain.sync_wal().await?;
 
         // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE

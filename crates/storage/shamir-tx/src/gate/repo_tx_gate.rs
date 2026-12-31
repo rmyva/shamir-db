@@ -194,6 +194,8 @@ pub struct RepoTxGate {
     next_visibility_warning_ns: AtomicU64,
     #[cfg(test)]
     visibility_warning_count: AtomicU64,
+    #[cfg(test)]
+    replay_wait_reports: AtomicU64,
 
     /// D2 P1e — durable-progress signal. Notified by
     /// [`mark_durable`](Self::mark_durable) every time a version is marked

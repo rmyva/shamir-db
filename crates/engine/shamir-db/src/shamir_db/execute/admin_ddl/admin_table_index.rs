@@ -505,16 +505,25 @@ impl ShamirAdminExecutor {
 
         check_create_index_shape(op)?;
 
+        // Before it holds a backup off, and while it can still be given up: the
+        // drain may need long to apply a commit that broke off.
+        let permit = self
+            .claim
+            .unless_given_up(table.admit_index_create(op))
+            .await?
+            .map_err(|e| err(e.to_string()))?;
+
         // An index is built outside the barrier a backup seals the repository
         // with: a copy taken meanwhile would hold it half built.
         let _change = self
             .shamir
             .hold_off_backup("create index")
             .map_err(|e| err_code("tx_conflict", e.to_string()))?;
+        self.claim.claim()?;
 
         if op.index_type.as_deref().is_some_and(|t| t != "btree") {
             table
-                .create_index_v2(op)
+                .create_index_v2_admitted(op, &permit)
                 .await
                 .map_err(|e| err(e.to_string()))?;
             return Ok(admin_result(mpack!({
@@ -526,17 +535,22 @@ impl ShamirAdminExecutor {
 
         if op.sorted {
             table
-                .create_sorted_index_with_include(&op.create_index, &path_refs, include_names)
+                .create_sorted_index_with_include_admitted(
+                    &op.create_index,
+                    &path_refs,
+                    include_names,
+                    &permit,
+                )
                 .await
                 .map_err(|e| err(e.to_string()))?;
         } else if op.unique {
             table
-                .create_unique_index(&op.create_index, &path_refs)
+                .create_unique_index_admitted(&op.create_index, &path_refs, &permit)
                 .await
                 .map_err(|e| err(e.to_string()))?;
         } else {
             table
-                .create_index(&op.create_index, &path_refs)
+                .create_index_admitted(&op.create_index, &path_refs, &permit)
                 .await
                 .map_err(|e| err(e.to_string()))?;
         }

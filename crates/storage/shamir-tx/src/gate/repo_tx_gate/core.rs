@@ -44,6 +44,8 @@ impl RepoTxGate {
             next_visibility_warning_ns: AtomicU64::new(0),
             #[cfg(test)]
             visibility_warning_count: AtomicU64::new(0),
+            #[cfg(test)]
+            replay_wait_reports: AtomicU64::new(0),
             durable_progress: Arc::new(tokio::sync::Notify::new()),
             drain_work: Arc::new(tokio::sync::Notify::new()),
         }

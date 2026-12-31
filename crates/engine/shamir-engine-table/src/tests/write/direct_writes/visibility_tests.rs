@@ -1,13 +1,16 @@
 //! #2822 — a direct write publishes its version last, also when a posting
 //! failed.
 
+use std::pin::pin;
 use std::sync::Arc;
 
+use futures::poll;
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
+use shamir_storage::types::Store;
 use shamir_tx::predicate_set::PredicateDep;
 
-use super::support::ScoreTable;
+use super::support::{LateAnswerStore, ScoreTable};
 use crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook;
 
 async fn scores() -> ScoreTable {
@@ -150,4 +153,58 @@ async fn the_writes_of_one_handle_share_one_clone() {
         .clone()
         .with_changefeed(Arc::clone(&scores.gate));
     assert!(!Arc::ptr_eq(&shared, &changed.shared_handle()));
+}
+
+/// While a write is under way it holds the shared handle itself.
+///
+/// Red if a write clones its table: the handle has no owner besides the table
+/// and this test then.
+#[tokio::test]
+async fn a_write_under_way_holds_the_shared_handle() {
+    let scores = scores().await;
+    let table = &scores.table;
+    let id = scores.insert(1).await;
+    let shared = table.shared_handle();
+    let idle = Arc::strong_count(&shared);
+    let pause = scores.pause_next_write();
+    let (new, changed) = (scores.row(2), scores.row(3));
+
+    // Polled here and not spawned: a task needs a handle of its own.
+    let mut insert = pin!(table.insert(&new));
+    assert!(poll!(insert.as_mut()).is_pending());
+    assert_eq!(Arc::strong_count(&shared), idle + 1, "insert");
+    pause.release();
+    insert.await.unwrap();
+
+    let mut set = pin!(table.set(id, &changed));
+    assert!(poll!(set.as_mut()).is_pending());
+    assert_eq!(Arc::strong_count(&shared), idle + 1, "set");
+    pause.release();
+    set.await.unwrap();
+
+    let mut delete = pin!(table.delete(id));
+    assert!(poll!(delete.as_mut()).is_pending());
+    assert_eq!(Arc::strong_count(&shared), idle + 1, "delete");
+    pause.release();
+    assert!(delete.await.unwrap());
+    assert_eq!(Arc::strong_count(&shared), idle);
+}
+
+/// The same for a batch, stopped in its append.
+#[tokio::test]
+async fn a_batch_under_way_holds_the_shared_handle() {
+    let history = Arc::new(LateAnswerStore::default());
+    let scores = ScoreTable::new(Arc::clone(&history) as Arc<dyn Store>).await;
+    let table = &scores.table;
+    let shared = table.shared_handle();
+    let idle = Arc::strong_count(&shared);
+    let rows = [scores.row(1), scores.row(2)];
+
+    history.hold_next_append();
+    let mut batch = pin!(table.insert_many(&rows));
+    assert!(poll!(batch.as_mut()).is_pending());
+    assert_eq!(Arc::strong_count(&shared), idle + 1);
+    history.answer.notify_one();
+    assert_eq!(batch.await.unwrap().len(), 2);
+    assert_eq!(Arc::strong_count(&shared), idle);
 }

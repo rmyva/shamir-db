@@ -38,6 +38,26 @@ fn chunk_key(idx: usize) -> RecordKey {
     RecordId::system(&format!("i.d{idx:09}")).to_bytes().into()
 }
 
+/// A caller that remains can persist with no Tokio runtime at all.
+#[test]
+fn interner_persist_does_not_require_a_runtime_when_not_cancelled() {
+    futures::executor::block_on(async {
+        let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+        let manager = InternerManager::new(Arc::clone(&store));
+        let interner = manager.get().await.unwrap();
+        interner.touch_ind("inline-persist").unwrap();
+        manager.persist().await.unwrap();
+
+        let reopened = InternerManager::new(store);
+        assert!(reopened
+            .get()
+            .await
+            .unwrap()
+            .get_ind("inline-persist")
+            .is_some());
+    });
+}
+
 #[tokio::test]
 async fn test_interner_lazy_loading() {
     let manager = create_manager().await;

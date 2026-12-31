@@ -419,6 +419,7 @@ impl MvccStore {
                     vacuum_anchor: 0,
                     reserved_by: txn_id,
                     removed: false,
+                    overtook: false,
                 });
                 true
             }
@@ -465,8 +466,10 @@ impl MvccStore {
                     let gone = cell.removed && cell.version > snapshot_version;
                     cell.version = version;
                     cell.removed = removes;
+                    cell.overtook = false;
                     gone
                 } else {
+                    cell.overtook |= version < cell.version;
                     removes && version < cell.version
                 };
                 (uncounted, has_older)
@@ -477,6 +480,7 @@ impl MvccStore {
                     vacuum_anchor: 0,
                     reserved_by: 0,
                     removed: removes,
+                    overtook: false,
                 });
                 // Something was removed, whether its version is known or not.
                 (false, removes)

@@ -44,6 +44,10 @@ impl TableManager {
         if !indexes.row_proof_open(name_interned) {
             return Ok(indexes.holds_every_row(name_interned));
         }
+        // Its rows are not among the scanned ones, below the version noted.
+        if self.has_unreplayed_commit() {
+            return Ok(false);
+        }
         let mut every_row = true;
         let stream = self.applied_record_stream(FULL_SCAN_BATCH);
         futures::pin_mut!(stream);
@@ -101,7 +105,7 @@ impl TableManager {
     /// residual (partial index on `select!`/`timeout`) remains — the doctor's
     /// `repair()` is the documented recovery path.
     pub async fn create_sorted_index(&self, index_name: &str, field_path: &[&str]) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build("an index build").await?;
         self.create_sorted_index_with_include_admitted(index_name, field_path, Vec::new(), &permit)
             .await
     }
@@ -114,7 +118,7 @@ impl TableManager {
         field_path: &[&str],
         included_fields: Vec<Vec<String>>,
     ) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build("an index build").await?;
         self.create_sorted_index_with_include_admitted(
             index_name,
             field_path,
@@ -197,11 +201,11 @@ impl TableManager {
         // `TableManager::begin_write_barrier` and `writer_drain_barrier`'s
         // "F-70" doc section).
         let (_barrier, _uwl_guard) = self
-            .begin_write_barrier_admitted(
+            .begin_build_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::SORTED_INDEX_CREATE,
                 permit,
             )
-            .await;
+            .await?;
         self.write_domain.sync_wal().await?;
         // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
         // holding `ddl_admission` (via the barrier above) — see

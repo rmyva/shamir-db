@@ -48,6 +48,19 @@ async fn scanner(
     (tx, pin, own)
 }
 
+/// A new id whose row lock is not that of `other`: two rows can share one, and
+/// a commit of `other` would wait for the parked write of the new one.
+fn apart_from(table: &TableManager, other: RecordId) -> RecordId {
+    loop {
+        let id = RecordId::new();
+        let rows = [other.to_bytes(), id.to_bytes()];
+        let locks = table.row_commit_locks();
+        if locks.of_rows(rows.iter().map(|row| row.as_ref())).len() == 2 {
+            return id;
+        }
+    }
+}
+
 /// Start the direct write of row `id` and stop it with the row durable and
 /// footprint, postings and publication still to come.
 async fn parked_direct_write(
@@ -88,7 +101,7 @@ fn assert_phantom(result: Result<TxOutcome, CommitError>, why: &str) {
 async fn a_direct_write_between_its_halves_is_seen_by_nobody() {
     let (repo, table) = fixture().await;
     let (t, _t_pin, own) = scanner(&repo, &table).await;
-    let direct = RecordId::new();
+    let direct = apart_from(&table, own);
     let (hook, write) = parked_direct_write(&table, direct).await;
 
     let (observer, _observer_pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();

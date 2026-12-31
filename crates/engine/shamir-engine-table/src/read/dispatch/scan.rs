@@ -366,6 +366,9 @@ impl TableManager {
                     if let Some(meter) = meter {
                         meter.charge(held_bytes(&values, &raw))?;
                     }
+                    if let Some(versions) = ctx.row_versions {
+                        versions.met(id, &raw);
+                    }
                     rows.push((values, id, raw));
                 }
             }
@@ -457,12 +460,8 @@ impl TableManager {
             },
         )
         .with_pagination(pagination)
-        .with_versions(collect_versions(
-            // An as-of read reports no versions.
-            query.with_version && as_of.is_none(),
-            self.mvcc_store_ref(),
-            &ids,
-        ))
+        // An as-of read reports none.
+        .with_versions(collect_versions(ctx, &ids).await?)
         .with_corrupt_records(corrupt))
     }
 }

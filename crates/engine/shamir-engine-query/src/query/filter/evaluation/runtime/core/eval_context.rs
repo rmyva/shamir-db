@@ -16,6 +16,7 @@ use crate::query::filter::caches::cond_cache::{new_local_cond_cache, CondCache, 
 use crate::query::filter::caches::field_path_cache::FieldPathCache;
 use crate::query::filter::caches::query_ref_cache::QueryRefCache;
 use crate::query::filter::read_budget::{ReadByteMeter, ReadVisibilityScope};
+use crate::query::filter::row_versions::RowVersions;
 use crate::query::filter::{Names, Producers};
 use crate::query::read::QueryResult;
 
@@ -47,6 +48,8 @@ pub struct FilterContext<'a> {
     pub(crate) read_visibility_budget: Option<Duration>,
     pub(crate) read_visibility_scope: Option<&'a dyn ReadVisibilityScope>,
     pub row_byte_meter: Option<&'a dyn ReadByteMeter>,
+    /// Set while a read that reports versions runs.
+    pub row_versions: Option<&'a RowVersions<'a>>,
     max_accumulator_bytes: Option<usize>,
     /// Interner for resolving field paths. `pub(crate)`, not `pub` (S5c-X
     /// Round 7): the `Interner` is interior-mutable (`touch_ind`), so a
@@ -242,6 +245,7 @@ impl<'a> FilterContext<'a> {
         cloned.read_visibility_budget = self.read_visibility_budget;
         cloned.read_visibility_scope = self.read_visibility_scope;
         cloned.row_byte_meter = self.row_byte_meter;
+        cloned.row_versions = self.row_versions;
         cloned.cond_cache = self.cond_cache;
         cloned.field_path_cache = self.field_path_cache;
         cloned.query_ref_cache = self.query_ref_cache;
@@ -260,6 +264,7 @@ impl<'a> FilterContext<'a> {
             read_visibility_budget: Some(Duration::from_millis(5000)),
             read_visibility_scope: None,
             row_byte_meter: None,
+            row_versions: None,
             max_accumulator_bytes: None,
             interner,
             producer_interner: None,
@@ -331,11 +336,21 @@ impl<'a> FilterContext<'a> {
         cloned.read_visibility_budget = self.read_visibility_budget;
         cloned.read_visibility_scope = self.read_visibility_scope;
         cloned.row_byte_meter = self.row_byte_meter;
+        cloned.row_versions = self.row_versions;
         cloned.cond_cache = self.cond_cache;
         cloned.field_path_cache = self.field_path_cache;
         cloned.query_ref_cache = self.query_ref_cache;
         cloned.local_cond_cache = new_local_cond_cache();
         cloned
+    }
+
+    /// This context for a read that reports the versions of its rows.
+    pub fn with_row_versions<'s>(&'s self, versions: &'s RowVersions<'s>) -> FilterContext<'s> {
+        let mut versioned = self.row_context(self.slot_values);
+        versioned.interner_overlay = self.interner_overlay.clone();
+        versioned.interner_overlay_ids = self.interner_overlay_ids.clone();
+        versioned.row_versions = Some(versions);
+        versioned
     }
 
     pub fn with_row_byte_meter(mut self, meter: Option<&'a dyn ReadByteMeter>) -> Self {

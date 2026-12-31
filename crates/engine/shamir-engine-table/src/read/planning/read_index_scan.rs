@@ -26,7 +26,7 @@ use crate::read::dispatch::explain::{
     apply_select_value_bytes, finalize_qvs, order_slot_keys, paginate_ids, try_project_page_only,
     try_project_page_only_bytes,
 };
-use crate::read::execution::dispatch::{collect_versions, versions_from_matched};
+use crate::read::execution::dispatch::{collect_versions, note_versions, versions_from_matched};
 use crate::read::execution::eq_index::EqIndex;
 use crate::read::execution::page_bound::{page_bound, readable_row};
 use crate::read::numeric_row::RowContract;
@@ -402,6 +402,7 @@ impl TableManager {
                 meter.viewed(read);
             }
 
+            note_versions(ctx, &matched);
             let records_scanned = matched.len() as u64;
             // Row accounting is single-point at the get_many_bytes fetch above;
             // do not also count matched here (same rows, would double-count).
@@ -427,11 +428,7 @@ impl TableManager {
                     },
                 )
                 .with_pagination(pagination)
-                .with_versions(versions_from_matched(
-                    query,
-                    self.mvcc_store_ref(),
-                    &matched,
-                ))
+                .with_versions(versions_from_matched(query, ctx, &matched).await?)
                 .with_corrupt_records(corrupt));
             }
 
@@ -468,11 +465,7 @@ impl TableManager {
                 },
             )
             .with_pagination(pagination)
-            .with_versions(collect_versions(
-                query.with_version,
-                self.mvcc_store_ref(),
-                &paged_ids,
-            ))
+            .with_versions(collect_versions(ctx, &paged_ids).await?)
             .with_corrupt_records(corrupt))
         }
     }
@@ -607,6 +600,7 @@ impl TableManager {
                 meter.viewed(read);
             }
 
+            note_versions(ctx, &matched);
             let records_scanned = matched.len() as u64;
             // Row accounting is single-point at the get_many_bytes fetch above;
             // do not also count matched here (same rows, would double-count).
@@ -634,11 +628,7 @@ impl TableManager {
                         },
                     )
                     .with_pagination(pagination)
-                    .with_versions(versions_from_matched(
-                        query,
-                        self.mvcc_store_ref(),
-                        &matched,
-                    ))
+                    .with_versions(versions_from_matched(query, ctx, &matched).await?)
                     .with_corrupt_records(corrupt),
                 ));
             }
@@ -679,11 +669,7 @@ impl TableManager {
                     },
                 )
                 .with_pagination(pagination)
-                .with_versions(collect_versions(
-                    query.with_version,
-                    self.mvcc_store_ref(),
-                    &row_ids,
-                ))
+                .with_versions(collect_versions(ctx, &row_ids).await?)
                 .with_corrupt_records(corrupt),
             ))
         }
