@@ -13,6 +13,9 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use smallvec::SmallVec;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 fn intern(i: &Interner, s: &str) -> u64 {
     match i.touch_ind(s).unwrap() {
@@ -97,6 +100,176 @@ async fn snapshot_threshold_grows_with_the_index_unless_set_by_hand() {
     );
     assert!(make_backend(&i).snapshot_due(1234, 1_000_000));
     std::env::remove_var(shamir_tunables::instance_defaults::VECTOR_SNAPSHOT_DELTA_THRESHOLD_ENV);
+}
+
+fn hnsw_backend(i: &Interner) -> (VectorBackend, Arc<HnswAdapter>) {
+    let backend = make_backend(i);
+    let graph = Arc::new(HnswAdapter::new(
+        3,
+        VectorMetric::Cosine,
+        HnswConfig::default(),
+    ));
+    backend.set_slot_for_test(crate::vector_backend::AdapterSlot::live(graph.clone()));
+    (backend, graph)
+}
+
+#[tokio::test]
+async fn hnsw_overlap_stale_slots_and_vectorless_reinsert() {
+    let i = Interner::new();
+    let (backend, graph) = hnsw_backend(&i);
+    let rid = RecordId::new();
+    let other = RecordId::new();
+    let rec = make_rec(&i, &[1.0, 0.0, 0.0]);
+    let absent = InnerValue::Map(new_map_wc(0));
+    let (tx, rx) = oneshot::channel();
+    backend.park_writer_after_primary_for_test(tx);
+    let first = backend.plan_insert_versioned(rid, &rec, 1);
+    let overlap = async {
+        let release = rx.await.unwrap();
+        backend
+            .apply_staged_vector_batch(&[(rid, vec![0.0, 1.0, 0.0])], &[], 5)
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+    };
+    timeout(Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(first, overlap);
+        result.unwrap();
+    })
+    .await
+    .expect("newer slot must not wait for an older writer");
+    backend.plan_delete_versioned(rid, &rec, 4).await.unwrap();
+    backend.plan_insert_versioned(rid, &rec, 3).await.unwrap();
+    backend
+        .apply_staged_vector_batch(
+            &[(rid, vec![1.0, 0.0, 0.0]), (other, vec![0.0, 0.0, 1.0])],
+            &[rid],
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (graph.next_id_value(), graph.deleted_count(), graph.len()),
+        (3, 1, 2)
+    );
+    let hits = graph
+        .search(&[0.0, 1.0, 0.0], 2, crate::SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].0, rid);
+    assert!(hits[0].1.abs() < 1e-6);
+
+    // Hold the older delete before adapter dispatch. The vectorless insert
+    // must clear the live vector itself, before the delete is released.
+    let (release, parked) = oneshot::channel();
+    let delayed = async {
+        parked.await.unwrap();
+        backend.plan_delete_versioned(rid, &rec, 6).await.unwrap();
+    };
+    let reinsert = async {
+        backend
+            .plan_insert_versioned(rid, &absent, 7)
+            .await
+            .unwrap();
+        assert_eq!(graph.live_ids().unwrap(), vec![other]);
+        release.send(()).unwrap();
+    };
+    tokio::join!(biased; delayed, reinsert);
+    backend
+        .apply_staged_vector_batch(&[(rid, vec![1.0, 0.0, 0.0])], &[], 6)
+        .await
+        .unwrap();
+    assert_eq!(graph.live_ids().unwrap(), vec![other]);
+    assert_eq!((graph.next_id_value(), graph.deleted_count()), (3, 2));
+}
+
+#[tokio::test]
+async fn versioned_writes_reject_stale_delete_and_update_in_search() {
+    let interner = Interner::new();
+    let (backend, _) = hnsw_backend(&interner);
+    let rid = RecordId::new();
+    let old = make_rec(&interner, &[0.0, 1.0, 0.0]);
+    let current = make_rec(&interner, &[1.0, 0.0, 0.0]);
+    let stale = make_rec(&interner, &[0.0, 0.0, 1.0]);
+
+    backend.plan_insert_versioned(rid, &old, 4).await.unwrap();
+    backend
+        .plan_update_versioned(rid, &old, &current, 8)
+        .await
+        .unwrap();
+    backend.plan_delete_versioned(rid, &old, 7).await.unwrap();
+    backend
+        .plan_update_versioned(rid, &current, &stale, 6)
+        .await
+        .unwrap();
+
+    let result = backend
+        .lookup(IndexQuery::Vector {
+            vec: vec![1.0, 0.0, 0.0],
+            k: 4,
+            opts: crate::SearchOpts::default(),
+        })
+        .await
+        .unwrap();
+    match result {
+        IndexResult::Ranked(ranked) => {
+            assert_eq!(ranked.len(), 1);
+            assert_eq!(ranked[0].0, rid);
+            assert!(ranked[0].1.abs() < 1e-6);
+        }
+        _ => panic!("expected Ranked"),
+    }
+
+    backend
+        .plan_delete_versioned(rid, &current, 10)
+        .await
+        .unwrap();
+    backend
+        .plan_update_versioned(rid, &current, &stale, 9)
+        .await
+        .unwrap();
+    let result = backend
+        .lookup(IndexQuery::Vector {
+            vec: vec![0.0, 0.0, 1.0],
+            k: 4,
+            opts: crate::SearchOpts::default(),
+        })
+        .await
+        .unwrap();
+    match result {
+        IndexResult::Ranked(ranked) => assert!(ranked.is_empty()),
+        _ => panic!("expected Ranked"),
+    }
+}
+
+#[tokio::test]
+async fn same_version_delete_then_insert_keeps_replacement_searchable() {
+    let interner = Interner::new();
+    let (backend, _) = hnsw_backend(&interner);
+    let rid = RecordId::new();
+    let old = make_rec(&interner, &[1.0, 0.0, 0.0]);
+    backend.plan_insert_versioned(rid, &old, 3).await.unwrap();
+    backend
+        .apply_staged_vector_batch(&[(rid, vec![0.0, 1.0, 0.0])], &[rid], 12)
+        .await
+        .unwrap();
+
+    let result = backend
+        .lookup(IndexQuery::Vector {
+            vec: vec![0.0, 1.0, 0.0],
+            k: 1,
+            opts: crate::SearchOpts::default(),
+        })
+        .await
+        .unwrap();
+    match result {
+        IndexResult::Ranked(ranked) => {
+            assert_eq!(ranked.len(), 1);
+            assert_eq!(ranked[0].0, rid);
+            assert!(ranked[0].1.abs() < 1e-6);
+        }
+        _ => panic!("expected Ranked"),
+    }
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use crate::tx::commit::{
 };
 use crate::tx::tests::recovery::snapshot_gc::snapshot_visibility_park_tests::spawn_settled_commit;
 
-pub(crate) async fn fixture(name: &str) -> (RepoInstance, Arc<PostWalPrePublishHook>) {
+pub(super) fn install_hook(name: &str) -> Arc<PostWalPrePublishHook> {
     let hook = Arc::new(PostWalPrePublishHook {
         repo_name: name.into(),
         pre_wal: AtomicBool::new(false),
@@ -36,6 +36,11 @@ pub(crate) async fn fixture(name: &str) -> (RepoInstance, Arc<PostWalPrePublishH
         .set(Arc::clone(&hook))
         .ok()
         .unwrap();
+    hook
+}
+
+pub(crate) async fn fixture(name: &str) -> (RepoInstance, Arc<PostWalPrePublishHook>) {
+    let hook = install_hook(name);
     // InMemory has no MemBuffer or disk fsync worker. repo_wal still uses
     // begin_grouped with a Mem sink, so this exercises the real WAL path.
     let repo = RepoInstance::from_factory(

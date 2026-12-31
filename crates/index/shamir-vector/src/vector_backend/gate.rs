@@ -169,3 +169,183 @@ impl Drop for WriteLease {
         self.slot.gate.release();
     }
 }
+
+/// Version state belongs to the backend, not the replaceable graph. Only the
+/// synchronous slot transition is ordered; graph workers never inherit it.
+pub(crate) mod row_order {
+    use super::{CompactionTarget, RecordId, THasher};
+    use crate::admission::split_admissible;
+    use crate::vector_backend::maintenance::ve;
+    use crate::VectorBackend;
+    use shamir_index_core::backend::IndexError;
+    use std::sync::Arc;
+
+    type Rows = scc::HashMap<RecordId, u64, THasher>;
+    pub(crate) struct RowOrderMap(Arc<Rows>);
+
+    struct Mutation {
+        rows: Arc<Rows>,
+        version: u64,
+        mirror: Option<Arc<Claims>>,
+    }
+
+    // Only armed generations need to remember which primary slots won.
+    // Release claims before the enclosing lease releases its writer count.
+    struct Claims {
+        target: Arc<CompactionTarget>,
+        ids: scc::HashMap<RecordId, (), THasher>,
+    }
+
+    impl Drop for Claims {
+        fn drop(&mut self) {
+            self.ids.iter_sync(|rid, _| {
+                self.target.release(*rid);
+                true
+            });
+        }
+    }
+
+    tokio::task_local! { static CURRENT: Mutation; }
+
+    /// Called WITH the HNSW RID entry held, before allocating an internal.
+    pub(crate) fn accept(rid: RecordId) -> bool {
+        transition(rid, || ())
+    }
+
+    /// A reserved channel permit makes enqueue synchronous and FIFO. Never
+    /// wait for capacity under the watermark entry.
+    pub(crate) fn enqueue(rid: RecordId, send: impl FnOnce()) {
+        transition(rid, send);
+    }
+
+    fn transition(rid: RecordId, apply: impl FnOnce()) -> bool {
+        let mut apply = Some(apply);
+        CURRENT
+            .try_with(|m| {
+                let mut entry = m.rows.entry_sync(rid).or_default();
+                if *entry.get() > m.version {
+                    return false;
+                }
+                *entry.get_mut() = m.version;
+                if let Some(claims) = &m.mirror {
+                    if !claims.ids.contains_sync(&rid) {
+                        if claims.target.claim(rid) {
+                            let _ = claims.ids.insert_sync(rid, ());
+                        } else {
+                            claims.target.fail(
+                                "overlapping mutation to the same RID inside one generation".into(),
+                            );
+                        }
+                    }
+                }
+                if let Some(f) = apply.take() {
+                    f();
+                }
+                true
+            })
+            .unwrap_or_else(|_| {
+                if let Some(f) = apply {
+                    f();
+                }
+                true
+            })
+    }
+
+    impl RowOrderMap {
+        pub(crate) fn new() -> Self {
+            Self(Arc::new(Rows::with_hasher(THasher::default())))
+        }
+
+        fn mutation(&self, version: u64, target: Option<&Arc<CompactionTarget>>) -> Mutation {
+            Mutation {
+                rows: self.0.clone(),
+                version,
+                mirror: target.map(|target| {
+                    Arc::new(Claims {
+                        target: target.clone(),
+                        ids: scc::HashMap::with_hasher(THasher::default()),
+                    })
+                }),
+            }
+        }
+
+        pub(crate) async fn direct(
+            &self,
+            backend: &VectorBackend,
+            rid: RecordId,
+            vector: Option<Vec<f32>>,
+            version: u64,
+        ) -> Result<(), IndexError> {
+            let mut lease = backend.enter_write().await;
+            let mutation = self.mutation(version, lease.target());
+            let mirror = mutation.mirror.clone();
+            let adapter = &lease.slot().adapter;
+            CURRENT
+                .scope(mutation, async {
+                    match &vector {
+                        Some(v) => adapter.upsert(rid, v).await,
+                        None => adapter.delete(rid).await,
+                    }
+                })
+                .await
+                .map_err(ve)?;
+            #[cfg(test)]
+            backend.fire_after_primary_hook().await;
+            if let Some(claims) = mirror {
+                if claims.ids.contains_sync(&rid) {
+                    match vector {
+                        Some(v) => claims.target.mirror_upsert(rid, &v).await,
+                        None => mirror_delete(&claims.target, rid).await,
+                    }
+                }
+            }
+            lease.finish();
+            Ok(())
+        }
+
+        pub(crate) async fn apply_versioned_batch(
+            &self,
+            backend: &VectorBackend,
+            vecs: &[(RecordId, Vec<f32>)],
+            deleted: &[RecordId],
+            version: u64,
+        ) -> Result<(), IndexError> {
+            let mut lease = backend.enter_write().await;
+            let mutation = self.mutation(version, lease.target());
+            let mirror = mutation.mirror.clone();
+            let adapter = &lease.slot().adapter;
+            let (mut vecs, refused) = split_admissible(vecs, adapter.dim());
+            CURRENT
+                .scope(mutation, async {
+                    for &rid in deleted.iter().chain(&refused) {
+                        adapter.delete(rid).await?;
+                    }
+                    adapter.apply_committed_vectors(&vecs).await
+                })
+                .await
+                .map_err(ve)?;
+            if let Some(claims) = mirror {
+                for &rid in deleted.iter().chain(&refused) {
+                    if claims.ids.contains_sync(&rid) {
+                        mirror_delete(&claims.target, rid).await;
+                    }
+                }
+                vecs.retain(|(rid, _)| claims.ids.contains_sync(rid));
+                if !vecs.is_empty() {
+                    claims.target.mirror_committed(&vecs).await;
+                }
+            }
+            lease.finish();
+            Ok(())
+        }
+    }
+
+    async fn mirror_delete(target: &CompactionTarget, rid: RecordId) {
+        if let Some(hnsw) = target.adapter.as_hnsw_adapter() {
+            if let Some(deleted) = &hnsw.state.compaction_deleted_rids {
+                let _ = deleted.insert_sync(rid, ());
+            }
+        }
+        target.mirror_delete(rid).await;
+    }
+}

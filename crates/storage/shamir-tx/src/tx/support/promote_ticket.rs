@@ -25,6 +25,7 @@ pub trait VectorPromoteTurn: Send + Sync {
         &'a self,
         vecs: &'a [(RecordId, Vec<f32>)],
         deleted: &'a [RecordId],
+        commit_version: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
     /// Release the turn: finished-set insert + advance + notify. Sync so a
     /// ticket `Drop` can call it (covers failed promotes and cancelled
@@ -83,12 +84,13 @@ impl VectorPromoteTicket {
         &self,
         vecs: &[(RecordId, Vec<f32>)],
         deleted: &[RecordId],
+        commit_version: u64,
     ) -> Result<(), String> {
         if self.released.load(Ordering::Acquire) {
             return Err("promote ticket already released".into());
         }
         match self.turn.get() {
-            Some(t) => t.promote(vecs, deleted).await,
+            Some(t) => t.promote(vecs, deleted, commit_version).await,
             None => Err("promote ticket has no turn".into()),
         }
     }

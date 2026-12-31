@@ -368,7 +368,7 @@ impl Drainer {
         cancel: Option<&CancelHandle>,
         sync_wal: bool,
     ) -> DbResult<usize> {
-        let _replay_guard = if let Some(cancel) = cancel {
+        let replay_guard = if let Some(cancel) = cancel {
             let _park = cancel.park(WaitState::Lock);
             let guard = tokio::select! {
                 biased;
@@ -384,7 +384,22 @@ impl Drainer {
         };
         // After acquisition, replay may mutate durable state across awaits.
         // Finish this pass before observing another request cancellation.
-        self.replay_locked(repo, sync_wal).await
+        let mut promotions = Vec::new();
+        let replay = self.replay_locked(repo, sync_wal, &mut promotions).await;
+        drop(replay_guard);
+        // A later truncation error cannot undo publication. Finish all settled
+        // graph work even then, preserving the original replay error. Failed
+        // chunks remain unacked for reopen; never retry their durable append.
+        let mut result = replay;
+        for promotion in promotions {
+            if let Err(error) = promotion.apply().await {
+                log::warn!("orphan vector promotion failed: {error}");
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
     }
 
     fn request_cancelled() -> DbError {

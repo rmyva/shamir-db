@@ -60,7 +60,7 @@ async fn rv_index_l3b_promote_order_cancelled_ticket_releases_turn() {
     let ticket = shamir_index_core::promote_ticket(erased, idx1);
     within(ticket.wait_turn()).await;
     ticket
-        .promote(std::slice::from_ref(&x), &[])
+        .promote(std::slice::from_ref(&x), &[], 1)
         .await
         .expect("the promoted batch must apply cleanly inside the turn");
     drop(ticket);
@@ -203,7 +203,7 @@ async fn rv_index_l3b_promote_order_cancelled_append_releases_turn() {
     let ticket = shamir_index_core::promote_ticket(erased, idx1);
     within(ticket.wait_turn()).await;
     ticket
-        .promote(std::slice::from_ref(&x), &[])
+        .promote(std::slice::from_ref(&x), &[], 1)
         .await
         .expect("the promoted batch must apply cleanly inside the turn");
     ticket.release_turn();

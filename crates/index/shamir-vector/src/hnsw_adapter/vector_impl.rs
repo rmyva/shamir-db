@@ -3,6 +3,7 @@ use super::config::{ShamirDist, BRUTE_FORCE_MAX, FIT_THRESHOLD, MAX_EF_SEARCH, M
 #[cfg(test)]
 use super::search::TEST_SEARCH_F32_GATE;
 use crate::adapter::{SearchOpts, VectorAdapter, VectorError};
+use crate::vector_backend::row_order;
 use async_trait::async_trait;
 use hnsw_rs::anndists::dist::distances::Distance;
 use scc::hash_map::Entry::{Occupied, Vacant};
@@ -63,25 +64,9 @@ impl VectorAdapter for HnswAdapter {
         // `entry_sync` (not `entry_async`) ensures a worker can never PARK
         // while owning the `rid_to_internal` bucket, closing the
         // cross-map chain into `deleted`.
-        let internal = self.state.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut replaced: Option<usize> = None;
-        {
-            match self.state.rid_to_internal.entry_sync(rid) {
-                Occupied(mut occ) => {
-                    let old_internal = *occ.get();
-                    // Tombstone the previous (or concurrently-serialised) internal.
-                    if self.state.deleted.insert_sync(old_internal, ()).is_ok() {
-                        self.state.deleted_count.fetch_add(1, Ordering::Relaxed);
-                        self.bump_migrated_on_tombstone(old_internal);
-                    }
-                    *occ.get_mut() = internal;
-                    replaced = Some(old_internal);
-                }
-                Vacant(vac) => {
-                    vac.insert_entry(internal);
-                }
-            }
-        } // scc entry guard dropped here — NOT held across the await below.
+        let Some((internal, replaced)) = self.claim_slot(rid) else {
+            return Ok(());
+        };
 
         // V5.2 (#411) — quantized post-fit path: quantize + insert into
         // the u8 graph. Pre-fit (or unquantized) falls through to the
@@ -263,32 +248,15 @@ impl VectorAdapter for HnswAdapter {
         let mut insert_rows: Vec<(usize, RecordId, Vec<f32>)> = Vec::with_capacity(items.len());
         let mut replaced: Vec<usize> = Vec::with_capacity(items.len());
         for (rid, vec) in items {
-            let internal = self.state.next_id.fetch_add(1, Ordering::Relaxed);
-            {
-                // DEADLOCK FIX (#589 class, commit `7a4abf62`, H1+H2 commit
-                // `621776bd`): `entry_sync`, NOT `entry_async` — same
-                // rationale as single `upsert` (amplifier: this guard is
-                // held across the `deleted.insert_sync` tombstone below).
-                match self.state.rid_to_internal.entry_sync(*rid) {
-                    Occupied(mut occ) => {
-                        let old_internal = *occ.get();
-                        // Tombstone the previous (or concurrently-serialised /
-                        // earlier-in-this-batch) internal. Same rationale as
-                        // single `upsert`: the transition is atomic per rid
-                        // while the entry is held.
-                        if self.state.deleted.insert_sync(old_internal, ()).is_ok() {
-                            self.state.deleted_count.fetch_add(1, Ordering::Relaxed);
-                            self.bump_migrated_on_tombstone(old_internal);
-                        }
-                        *occ.get_mut() = internal;
-                        replaced.push(old_internal);
-                    }
-                    Vacant(vac) => {
-                        vac.insert_entry(internal);
-                    }
-                }
-            } // scc entry guard dropped — NOT held across the await below.
+            let Some((internal, old)) = self.claim_slot(*rid) else {
+                continue;
+            };
+            replaced.extend(old);
             insert_rows.push((internal, *rid, vec.clone()));
+        }
+
+        if insert_rows.is_empty() {
+            return Ok(());
         }
 
         // V5.2 (#411) — quantized post-fit path: quantize the batch and
@@ -469,12 +437,18 @@ impl VectorAdapter for HnswAdapter {
         // call's lock-HANDOFF wait with those sync accessors risks a
         // whole-runtime deadlock. The fn stays `async` (trait shape
         // unchanged); it no longer suspends.
-        if let Some(internal) = self.state.rid_to_internal.read_sync(&rid, |_, v| *v) {
+        let entry = self.state.rid_to_internal.entry_sync(rid);
+        // Even an absent slot must retain the delete watermark.
+        if !row_order::accept(rid) {
+            return Ok(());
+        }
+        if let Occupied(occ) = entry {
+            let internal = *occ.get();
             if self.state.deleted.insert_sync(internal, ()).is_ok() {
                 self.state.deleted_count.fetch_add(1, Ordering::Relaxed);
                 self.bump_migrated_on_tombstone(internal);
             }
-            let _ = self.state.rid_to_internal.remove_sync(&rid);
+            let _ = occ.remove_entry();
             let _ = self.state.vectors.remove_sync(&internal);
             // V5.2 (#411) — also drop codes from the u8 buffer post-fit.
             // The graph node stays (hnsw_rs has no delete) but search
@@ -786,5 +760,31 @@ impl HnswAdapter {
         } else {
             self.search_quantized_graph(query, k, ef).await
         }
+    }
+}
+
+impl HnswAdapter {
+    fn claim_slot(&self, rid: RecordId) -> Option<(usize, Option<usize>)> {
+        let entry = self.state.rid_to_internal.entry_sync(rid);
+        if !row_order::accept(rid) {
+            return None;
+        }
+        let internal = self.state.next_id.fetch_add(1, Ordering::Relaxed);
+        let replaced = match entry {
+            Occupied(mut occ) => {
+                let old = *occ.get();
+                if self.state.deleted.insert_sync(old, ()).is_ok() {
+                    self.state.deleted_count.fetch_add(1, Ordering::Relaxed);
+                    self.bump_migrated_on_tombstone(old);
+                }
+                *occ.get_mut() = internal;
+                Some(old)
+            }
+            Vacant(vac) => {
+                vac.insert_entry(internal);
+                None
+            }
+        };
+        Some((internal, replaced))
     }
 }

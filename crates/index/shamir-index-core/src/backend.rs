@@ -42,10 +42,11 @@ impl shamir_tx::VectorPromoteTurn for BackendPromoteTurn {
         &'a self,
         vecs: &'a [(RecordId, Vec<f32>)],
         deleted: &'a [RecordId],
+        commit_version: u64,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
-        Box::pin(async {
+        Box::pin(async move {
             self.backend
-                .promote_graph_batch(vecs, deleted)
+                .apply_staged_vector_batch(vecs, deleted, commit_version)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -290,6 +291,36 @@ pub trait IndexBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Direct-write forms carry their committed row version through graph
+    /// admission; backends without a versioned graph use the existing planner.
+    async fn plan_insert_versioned(
+        &self,
+        rid: RecordId,
+        rec: &(dyn RecordRef + Sync + '_),
+        _version: u64,
+    ) -> Result<Vec<IndexWriteOp>, IndexError> {
+        self.plan_insert_tx(rid, rec, None).await
+    }
+
+    async fn plan_update_versioned(
+        &self,
+        rid: RecordId,
+        old: &(dyn RecordRef + Sync + '_),
+        new: &(dyn RecordRef + Sync + '_),
+        _version: u64,
+    ) -> Result<Vec<IndexWriteOp>, IndexError> {
+        self.plan_update_tx(rid, old, new, None).await
+    }
+
+    async fn plan_delete_versioned(
+        &self,
+        rid: RecordId,
+        rec: &(dyn RecordRef + Sync + '_),
+        _version: u64,
+    ) -> Result<Vec<IndexWriteOp>, IndexError> {
+        self.plan_delete(rid, rec).await
+    }
+
     /// tx-aware planning variant of [`plan_insert`].
     ///
     /// Default forwards to `plan_insert` (tx-unaware). Backends that
@@ -381,6 +412,16 @@ pub trait IndexBackend: Send + Sync {
     /// until commit (no ghost).
     async fn apply_staged_vector_deletes(&self, _deleted: &[RecordId]) -> Result<(), IndexError> {
         Ok(())
+    }
+
+    async fn apply_staged_vector_batch(
+        &self,
+        vecs: &[(RecordId, Vec<f32>)],
+        deleted: &[RecordId],
+        _version: u64,
+    ) -> Result<(), IndexError> {
+        self.apply_staged_vector_deletes(deleted).await?;
+        self.apply_staged_vectors(vecs).await
     }
 
     /// Restore in-memory state from persisted artefacts at table open.

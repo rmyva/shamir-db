@@ -237,27 +237,7 @@ pub(in crate::tx) async fn materialize(
     // inflight WAL marker survives → recovery re-applies idempotently.
     maybe_crash("phase5c", repo).await;
 
-    // HIGH-A: release the per-table unique_write_lock guards now that the
-    // unique postings are published (Phase 5c done). The window the Phase
-    // 2.6 guard had to dominate — re-check → posting write — is closed, so
-    // a non-tx unique writer may resume. Phases 6/6.5/7 (and the post-lock
-    // HNSW promote) do not touch unique postings, so holding the locks past
-    // here would only add contention.
-    //
-    // F-48b (#867): drop the kept-alive writer-drain guards at the SAME
-    // point — the tx's actual data/index writes have now landed, so a
-    // schema-activation / index2-create DDL waiting in `drain_writers()`
-    // observes the completed writes via the Release fetch_sub → Acquire
-    // load pairing (see `writer_drain_barrier`'s memory-model doc). The
-    // guards' Release-drop happens-after the Phase 5a/5c data-store writes
-    // above, so the drainer's count-proof / backfill snapshot sees them.
-    //
-    // A commit whose data or postings failed keeps them until it is an orphan,
-    // in Phase 6.
     let visible = ok;
-    if visible {
-        guards = None;
-    }
 
     // Phase 5d (HNSW promote) is NO LONGER here. It moved OUT of the
     // commit critical section: `commit_tx_inner` drops `commit_lock` after
@@ -278,7 +258,16 @@ pub(in crate::tx) async fn materialize(
     // mutation) stays post-lock in `promote_vectors` (III.5). A
     // delta-append failure flips `ok` → `Deferred` (detectable pre-ack,
     // unlike the prior silent post-ack loss).
+    // The guard bundle includes staged row stripes (or the table lock
+    // for unique indexes). A direct set/delete must not reserve its delta
+    // between our row write and our delta, reversing restart replay order.
     apply_vector_delta_phase(tx, repo, commit_version).await;
+    // Data and postings are now visible to draining DDL and direct writers.
+    // Release before graph promotion; failed data/postings still need the
+    // orphan handoff in settle_visible before another writer can enter.
+    if visible {
+        guards = None;
+    }
     if tx.async_prefix_failed {
         ok = false;
     }
@@ -568,6 +557,7 @@ pub(crate) async fn apply_vector_graph_batch(
     vecs: &[(shamir_types::types::record_id::RecordId, Vec<f32>)],
     deleted: &[shamir_types::types::record_id::RecordId],
     _tx_id: u64,
+    commit_version: u64,
     tickets: &[shamir_tx::VectorPromoteTicket],
 ) -> Result<(), DbError> {
     // Test-only failure injection: simulate a persistent post-lock HNSW
@@ -658,7 +648,7 @@ pub(crate) async fn apply_vector_graph_batch(
                     continue;
                 }
                 res = t
-                    .promote(vecs, deleted)
+                    .promote(vecs, deleted, commit_version)
                     .await
                     .map_err(|e| DbError::Internal(format!("hnsw ordered promote at commit: {e}")));
                 if res.is_ok() {
@@ -677,23 +667,12 @@ pub(crate) async fn apply_vector_graph_batch(
 
     if let Some(tbl) = repo.table_by_token(token).await? {
         for backend in tbl.index2_registry().all_backends().await {
-            // gap#1: tombstone the deleted rids on the live graph FIRST,
-            // so a replace (same rid) leaves the NEW vector live after the
-            // insert promote below. `apply_staged_vector_deletes` is a
-            // no-op for non-vector backends.
-            if !deleted.is_empty() {
-                backend
-                    .apply_staged_vector_deletes(deleted)
-                    .await
-                    .map_err(|e| {
-                        DbError::Internal(format!(
-                            "hnsw apply_staged_vector_deletes at commit: {e}"
-                        ))
-                    })?;
-            }
-            backend.apply_staged_vectors(vecs).await.map_err(|e| {
-                DbError::Internal(format!("hnsw apply_staged_vectors at commit: {e}"))
-            })?;
+            backend
+                .apply_staged_vector_batch(vecs, deleted, commit_version)
+                .await
+                .map_err(|e| {
+                    DbError::Internal(format!("hnsw apply_staged_vector_batch at commit: {e}"))
+                })?;
         }
     }
     Ok(())

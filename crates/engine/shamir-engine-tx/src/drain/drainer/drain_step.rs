@@ -56,7 +56,12 @@ impl Drainer {
     }
 
     /// cancel-safe: NO — replay, durability and WAL finalization span awaits.
-    pub(super) async fn replay_locked(&self, repo: &RepoCore, sync_wal: bool) -> DbResult<usize> {
+    pub(super) async fn replay_locked(
+        &self,
+        repo: &RepoCore,
+        sync_wal: bool,
+        promotions: &mut Vec<orphan_repair::Promotion>,
+    ) -> DbResult<usize> {
         let gate = repo.tx_gate().await?;
         let mut unresolved_ceiling = u64::MAX;
         let mut blocked_by_unresolved = false;
@@ -872,13 +877,32 @@ impl Drainer {
                     // Failed metrics are settled too; never retry them forever.
                     self.mark_counter_applied(*v, *table_id_interned);
                 }
-                for (table_id, pass) in &table_batches {
+                // Match commit ticket order across tables and backends. Drop
+                // unacknowledged tickets if any part of settlement fails.
+                let mut pending = Vec::new();
+                let mut batches: Vec<_> = table_batches.iter().collect();
+                batches.sort_unstable_by_key(|(token, _)| **token);
+                for (table_id, pass) in batches {
                     let Some(orphan_pass) = pass.last().filter(|(version, _)| version == v) else {
                         continue;
                     };
                     let Some(tbl) = orphan_tables.get(table_id) else {
                         break 'finalize;
                     };
+                    if let Err(e) = Box::pin(orphan_repair::prepare_vectors(
+                        repo,
+                        tbl,
+                        *table_id,
+                        *v,
+                        &orphan_pass.1,
+                        &mut pending,
+                    ))
+                    .await
+                    {
+                        self.record_orphan_failure(&mut orphan_failed, &e);
+                        log::warn!("orphan {v} vector repair for table {table_id} failed: {e}");
+                        break 'finalize;
+                    }
                     if let Some(mvcc) = tbl.mvcc_store() {
                         if let Err(e) = mvcc
                             .write_replayed_to_history(&orphan_pass.1, *v, entry.committed_at_ms())
@@ -898,6 +922,7 @@ impl Drainer {
                     break 'finalize;
                 }
                 gate.complete_orphaned_post_wal(*v);
+                promotions.append(&mut pending);
                 self.orphan_replay_consecutive_failures
                     .store(0, Ordering::Relaxed);
                 self.orphan_replay_last_error.store(None);
@@ -946,20 +971,8 @@ impl Drainer {
             self.drained_total
                 .fetch_add(drained as u64, Ordering::Relaxed);
 
-            // D2 P1e — overlay GC. The durable watermark advanced (each
-            // `mark_durable` above moved it; read the post-pass value once).
-            // Every overlay entry with `version <= durable_watermark` is now
-            // durable in `history`, so its overlay copy is redundant and is
-            // dropped across ALL per-table overlays. This bounds the overlay to
-            // the still-undrained `(durable_watermark, last_committed]` window
-            // instead of letting it grow without limit. Lock-free: each
-            // `gc_overlay_to` is a B+-tree sweep with no `.await` and no shared
-            // mutex (see `MvccStore::gc_overlay_to`).
-            //
-            // CRIT-2 (#436): overlay GC uses `durable_watermark` (read
-            // visibility) — the overlay copy is redundant once the value is in
-            // `history`, which is independent of WAL-segment truncation. Only
-            // F6b below must use the interner-safe ceiling.
+            // History is durable through the watermark. Only WAL truncation
+            // needs the lower interner-safe ceiling, not overlay GC.
             let durable = gate.durable_watermark();
             repo.per_table_mvcc().iter_sync(|_, mvcc| {
                 mvcc.gc_overlay_to(durable);

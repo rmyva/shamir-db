@@ -210,6 +210,7 @@ impl TableManager {
         version: u64,
         postings: &DirectPostings,
         sorted: DbResult<Vec<IndexWriteOp>>,
+        fresh: bool,
     ) -> DbResult<()> {
         match postings {
             DirectPostings::Created(value) => {
@@ -223,7 +224,8 @@ impl TableManager {
                 self.sorted_indexes
                     .apply_planned_ops(&sorted?, version)
                     .await?;
-                self.index2_on_insert(id, value).await
+                self.index2_on_insert_versioned(id, value, version, fresh)
+                    .await
             }
             DirectPostings::Updated { old, new } => {
                 self.index_manager.on_record_updated(id, old, new).await?;
@@ -235,7 +237,7 @@ impl TableManager {
                 self.sorted_indexes
                     .apply_planned_ops(&sorted?, version)
                     .await?;
-                self.index2_on_update(id, old, new).await
+                self.index2_on_update_versioned(id, old, new, version).await
             }
             DirectPostings::Deleted(old) => {
                 self.counter.increment(-1).await?;
@@ -246,7 +248,7 @@ impl TableManager {
                 self.sorted_indexes
                     .apply_planned_ops(&sorted?, version)
                     .await?;
-                self.index2_on_delete(id, old).await
+                self.index2_on_delete_versioned(id, old, version).await
             }
         }
     }
@@ -254,7 +256,7 @@ impl TableManager {
     /// Counter and postings of a table without versions.
     async fn post_unversioned(&self, id: &RecordId, postings: &DirectPostings) -> DbResult<()> {
         let sorted = self.plan_direct_sorted(id, 0, postings);
-        self.apply_direct_postings(id, 0, postings, sorted).await
+        self.apply_direct_postings(id, 0, postings, sorted, false).await
     }
 
     /// Footprint and postings, then the version.
@@ -283,8 +285,9 @@ impl TableManager {
         if let Some(hook) = &hook {
             hook.wait_at_window(true).await;
         }
+        let fresh = matches!(row, DeferredRow::Fresh(_));
         let posted = self
-            .apply_direct_postings(&id, version, &postings, sorted)
+            .apply_direct_postings(&id, version, &postings, sorted, fresh)
             .await;
         row.complete().await;
         self.retire_nontx_ssi_footprint();

@@ -213,6 +213,11 @@ pub(crate) async fn apply_data_phase(tx: &mut TxContext, repo: &RepoCore, commit
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
+pub static TEST_PRE_VECTOR_DELTA: std::sync::OnceLock<
+    (&'static str, super::materialize::PreVisibilityPublishHook),
+> = std::sync::OnceLock::new();
+
 /// VR-4 (#426) Phase 5d durability — variant A: append the durable
 /// delta-log chunk(s) for this tx's staged vectors + deletes BEFORE
 /// `version_guard.commit()` (pre-publish), so `restore_on_open`'s
@@ -249,6 +254,15 @@ pub(crate) async fn apply_vector_delta_phase(
     commit_version: u64,
 ) {
     let tx_id = tx.tx_id.0;
+
+    // Shared sync/AsyncIndex boundary, before even the first reservation.
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some((name, hook)) = TEST_PRE_VECTOR_DELTA.get() {
+        if repo.name() == *name && hook.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            hook.reached.notify_one();
+            hook.resume.notified().await;
+        }
+    }
 
     // P0 index promote order (round-2 finding 2): reservations must follow
     // the SAME global total order (ascending table token) that
@@ -526,7 +540,6 @@ pub(crate) async fn promote_vectors(tx: &TxContext, repo: &RepoCore, commit_vers
     vector_tokens.sort_unstable();
     vector_tokens.dedup();
     for token in vector_tokens {
-        let has_inserts = tx.staged_vectors.get(&token).is_some_and(|v| !v.is_empty());
         // gap#1: gather this table's staged vector deletes so they ride
         // the SAME commit-ack promote pass as the inserts. A replace
         // (delete old + insert new on the same rid) lands BOTH here: the
@@ -552,18 +565,10 @@ pub(crate) async fn promote_vectors(tx: &TxContext, repo: &RepoCore, commit_vers
             .remove_sync(&token)
             .map(|(_, t)| t)
             .unwrap_or_default();
-        let res = if has_inserts {
-            retry_materialize(MATERIALIZE_ATTEMPTS, || {
-                apply_vector_graph_batch(repo, token, vecs, &deleted, tx_id, &tickets)
-            })
-            .await
-        } else {
-            // gap#1 delete-only table: empty vecs, tombstones only.
-            retry_materialize(MATERIALIZE_ATTEMPTS, || {
-                apply_vector_graph_batch(repo, token, &[], &deleted, tx_id, &tickets)
-            })
-            .await
-        };
+        let res = retry_materialize(MATERIALIZE_ATTEMPTS, || {
+            apply_vector_graph_batch(repo, token, vecs, &deleted, tx_id, commit_version, &tickets)
+        })
+        .await;
         if res.is_ok() {
             // P0 delta-prune: the chunk's mutations are in the live graph;
             // acknowledge them so the backend's applied prefix advances and

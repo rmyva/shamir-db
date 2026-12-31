@@ -6,6 +6,7 @@ use crate::adapter::VectorAdapter;
 use crate::admission::{refuse_bad_vector, row_vector, split_admissible, stored_vector, RowVector};
 use crate::snapshot::{self, SnapshotError, SnapshotManifest};
 use crate::vector_backend::maintenance::ve;
+use crate::vector_backend::row_order::RowOrderMap;
 use crate::vector_backend::slot::AdapterSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
@@ -30,35 +31,15 @@ use tokio::sync::{oneshot, Notify};
 #[cfg(test)]
 use crate::vector_backend::cutover::CompactionHooks;
 
-/// Keyspace prefix every vector-snapshot record lives under in the info
-/// store. The full keyspace is `__vec_snap__<index_id>` where `<index_id>`
-/// is the `IndexDescriptor::id` (a stable, persisted, auto-incremented u32).
-/// Using the numeric id — not the human name — keeps the keyspace stable
-/// across renames and immune to path/encoding concerns.
-///
-/// `snapshot::dump_snapshot` / `load_snapshot` prefix every chunk, sidecar,
-/// and manifest key with `<keyspace>.`, so the actual on-disk keys look like
-/// `__vec_snap__7.g0.graph.000000`, `__vec_snap__7.g0.sidecar`,
-/// `__vec_snap__7.manifest`.
+/// Snapshot keys use the stable descriptor id, e.g. `__vec_snap__7.manifest`.
 pub(super) const SNAPSHOT_KEYSPACE_PREFIX: &str = "__vec_snap__";
 
-/// (the slot struct itself lives in [`super::slot`] — see there for the
-/// RV-INDEX-9F62C8DF single-control-word design; the slot stays swappable:
-/// #402 generation flips and #408 compaction rebuild-aside swap a
-/// freshly-built graph into a LIVE backend; readers snapshot via
-/// `load_full()` — an `Arc`, never a `Guard` held across `.await` — so a
-/// concurrent swap is wait-free RCU.)
+/// Readers snapshot the swappable [`super::slot`] with `load_full()` before awaiting.
 pub struct VectorBackend {
     descriptor: IndexDescriptor,
     field_path: Vec<u64>,
-    /// Hot-swappable adapter (RCU snapshot pattern). The open path's
-    /// `restore_on_open` swaps a freshly-loaded snapshot adapter in for the
-    /// empty placeholder constructed by `build_index2_backend_with_resolver`;
-    /// every read-side method grabs a cheap `load()` snapshot, so a
-    /// concurrent query never sees a half-swapped adapter. Mirrors
-    /// `BruteForceAdapter`'s use of `ArcSwap`.
-    ///
-    /// `Arc<ArcSwap<AdapterSlot>>` — see [`super::slot`].
+    row_order: RowOrderMap,
+    /// Published atomically on snapshot restore and compaction cutover.
     pub(crate) adapter: Arc<ArcSwap<AdapterSlot>>,
     // Weak on purpose (P1 reopen fix): a strong Arc here would keep the
     // engine's Fjall keyspace alive after the repo drops its own handle,
@@ -69,38 +50,12 @@ pub struct VectorBackend {
     /// load. Exposed via [`rebuild_count`] (tests prove the snapshot path).
     full_rebuild_count: AtomicU64,
     skipped_rows: AtomicU64,
-    /// V2.3 (#402) — number of vector mutations (upserts + deletes) appended
-    /// to the delta-log since the last successful generation flip. Bumped by
-    /// `append_vector_delta` (Phase 5d) and reset to 0 by the background
-    /// snapshot task after a flip lands. Compared against the tunable
-    /// threshold to decide whether to spawn the dump + flip + prune.
-    /// Relaxed ordering is sufficient: a missed threshold crossing on one
-    /// ack is harmless (the next ack re-checks); the only invariant is
-    /// monotonic growth between flips, which `fetch_add` guarantees.
-    ///
-    /// `Arc`-shared so the single-flight background snapshot task can reset
-    /// it after a successful flip without holding a borrow on the backend
-    /// (the task is `'static`, and an inline `AtomicU64` cannot move into
-    /// a spawned task).
+    /// Mutations since the last successful snapshot flip. A missed threshold
+    /// crossing is harmless: the next append checks again.
     pub(super) delta_count: Arc<AtomicU64>,
-    /// V2.3 (#402) — single-flight guard for the background snapshot task.
-    /// `compare_exchange(false, true)` on the threshold crossing arms the
-    /// guard; the spawned task clears it (`store(false)`) on completion
-    /// (success OR failure). A second crossing while the first task is in
-    /// flight is a no-op — the counter keeps climbing and the next ack
-    /// re-arms once the in-flight task clears the flag.
-    ///
-    /// `Arc`-shared for the same reason as `delta_count`.
+    /// Single-flight guard cleared by the snapshot task on success or failure.
     pub(super) snapshot_in_flight: Arc<AtomicBool>,
-    /// V2.3 (#402) — monotonic index of the next delta chunk to write.
-    /// Seeded by `restore_on_open` from `highest_delta_index` so a restart
-    /// does not collide with existing chunks; bumped by
-    /// `append_vector_delta` on every chunk write. Touched only on the
-    /// commit-ack path (Phase 5d is serial per tx) so a plain `fetch_add`
-    /// is correct without a lock.
-    ///
-    /// `Arc`-shared so the background snapshot task can read the
-    /// `delta_applied_upto` for the new manifest.
+    /// Next delta chunk, seeded above surviving chunks and the manifest on open.
     pub(super) next_delta_idx: Arc<AtomicU64>,
     /// P0 delta-prune (brief 164) — contiguous APPLIED prefix: every chunk
     /// below was acknowledged (`mark_delta_applied`). Sampled BEFORE the
@@ -183,6 +138,7 @@ impl VectorBackend {
         Self {
             descriptor,
             field_path,
+            row_order: RowOrderMap::new(),
             adapter: Arc::new(ArcSwap::from(Arc::new(AdapterSlot::live(adapter)))),
             info_store: store_lock,
             full_rebuild_count: AtomicU64::new(0),
@@ -306,22 +262,8 @@ impl IndexBackend for VectorBackend {
         descriptor
     }
 
-    // HNSW mutation goes through the adapter. The non-tx variants
-    // (`plan_insert` / `plan_update` / `plan_delete`) commit to the
-    // live HNSW graph immediately. The tx-aware overrides below
-    // (`plan_insert_tx` / `plan_update_tx` / `plan_delete_tx`) do NOT
-    // touch the live graph when `tx_id == Some`: the executor instead
-    // extracts the vector via [`staged_vector`] and buffers it in
-    // `TxContext::staged_vectors`, so a rolled-back tx leaves no ghost
-    // vectors on the live graph (HIGH-6).
-    //
-    // HIGH-6 (resolved, fully RAII): staged vectors live inside the
-    // `TxContext` (tx-local state), not on the adapter. The commit
-    // pipeline (`commit::commit_tx` Phase 5d) calls
-    // `apply_staged_vectors` under the commit lock to promote the tx's
-    // staged vectors into the live graph. Abort needs no counterpart —
-    // a dropped tx discards `staged_vectors` by RAII. Non-tx queries
-    // still see only the committed graph (see `HnswAdapter::search`).
+    // Direct writes mutate immediately. Transactions stage in TxContext
+    // until commit, so abort simply drops the staged changes.
 
     async fn plan_insert(
         &self,
@@ -439,6 +381,44 @@ impl IndexBackend for VectorBackend {
             t.mirror_delete(rid).await;
         }
         lease.finish();
+        Ok(Vec::new())
+    }
+
+    async fn plan_insert_versioned(
+        &self,
+        rid: RecordId,
+        rec: &(dyn RecordRef + Sync + '_),
+        version: u64,
+    ) -> Result<Vec<IndexWriteOp>, IndexError> {
+        self.validate_write(None, rec)?;
+        self.row_order
+            .direct(self, rid, self.vector_of(rec), version)
+            .await?;
+        Ok(Vec::new())
+    }
+
+    async fn plan_update_versioned(
+        &self,
+        rid: RecordId,
+        old: &(dyn RecordRef + Sync + '_),
+        new: &(dyn RecordRef + Sync + '_),
+        version: u64,
+    ) -> Result<Vec<IndexWriteOp>, IndexError> {
+        if self.validate_write(Some(old), new)? {
+            self.row_order
+                .direct(self, rid, self.vector_of(new), version)
+                .await?;
+        }
+        Ok(Vec::new())
+    }
+
+    async fn plan_delete_versioned(
+        &self,
+        rid: RecordId,
+        _rec: &(dyn RecordRef + Sync + '_),
+        version: u64,
+    ) -> Result<Vec<IndexWriteOp>, IndexError> {
+        self.row_order.direct(self, rid, None, version).await?;
         Ok(Vec::new())
     }
 
@@ -976,6 +956,17 @@ impl IndexBackend for VectorBackend {
         deleted: &[RecordId],
     ) -> Result<(), IndexError> {
         self.promote_graph_in_turn(vecs, deleted).await
+    }
+
+    async fn apply_staged_vector_batch(
+        &self,
+        vecs: &[(RecordId, Vec<f32>)],
+        deleted: &[RecordId],
+        version: u64,
+    ) -> Result<(), IndexError> {
+        self.row_order
+            .apply_versioned_batch(self, vecs, deleted, version)
+            .await
     }
 
     /// P0 delta-prune (brief 164) — see [`IndexBackend::mark_delta_applied`].

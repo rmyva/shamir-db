@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[cfg(feature = "fjall")]
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures::StreamExt;
 
 #[cfg(feature = "fjall")]
@@ -193,19 +194,20 @@ async fn nearest(table: &TableManager, query: [f32; 3]) -> Vec<RecordId> {
 }
 
 /// Delta chunks of the table's vector indexes.
-async fn delta_chunks(table: &TableManager) -> usize {
+async fn delta_chunks(table: &TableManager) -> Vec<(Vec<u8>, Bytes)> {
     let mut stream = table
         .info_store()
         .scan_prefix_stream("__vec_snap__".into(), 100);
-    let mut count = 0;
+    let mut chunks = Vec::new();
     while let Some(batch) = stream.next().await {
-        count += batch
-            .unwrap()
-            .iter()
-            .filter(|(key, _)| key.as_slice().windows(7).any(|part| part == b".delta."))
-            .count();
+        for (key, bytes) in batch.unwrap() {
+            if key.as_slice().windows(7).any(|part| part == b".delta.") {
+                chunks.push((key.as_slice().to_vec(), bytes));
+            }
+        }
     }
-    count
+    chunks.sort_unstable();
+    chunks
 }
 
 /// A table with one indexed row; returns the version of that row.
@@ -399,6 +401,43 @@ async fn vector_index_follows_an_update_and_a_delete_of_the_wal() {
     assert_eq!(nearest(&table, [0.0, 1.0, 0.0]).await, vec![ids[0], ids[2]]);
 }
 
+#[tokio::test]
+async fn direct_deltas_skip_unchanged_vectors_but_fence_vectorless_reinserts() {
+    let store = Arc::new(InMemoryRepo::new());
+    let (_repo, table) = vector_table(&store).await;
+    let absent = InnerValue::Map(new_map());
+    let id = table.insert(&absent).await.unwrap();
+    table
+        .insert_many(std::slice::from_ref(&absent))
+        .await
+        .unwrap();
+    assert!(delta_chunks(&table).await.is_empty());
+
+    let first = vector_row(&table, [1.0, 0.0, 0.0]).await;
+    assert!(!table.set(id, &first).await.unwrap());
+    let written = delta_chunks(&table).await;
+    assert_eq!(written.len(), 1);
+    let mut edited = first;
+    let interner = table.interner().get().await.unwrap();
+    if let InnerValue::Map(fields) = &mut edited {
+        fields.insert(
+            interner.touch_ind("email").unwrap().into_key(),
+            InnerValue::Str("changed".into()),
+        );
+    }
+    assert!(!table.set(id, &edited).await.unwrap());
+    assert_eq!(delta_chunks(&table).await, written);
+
+    let moved = vector_row(&table, [0.0, 1.0, 0.0]).await;
+    assert!(!table.set(id, &moved).await.unwrap());
+    assert_eq!(delta_chunks(&table).await.len(), 2);
+    assert!(table.delete(id).await.unwrap());
+    assert_eq!(delta_chunks(&table).await.len(), 3);
+    assert!(table.set(id, &absent).await.unwrap());
+    assert_eq!(delta_chunks(&table).await.len(), 4);
+    assert!(nearest(&table, [0.0, 1.0, 0.0]).await.is_empty());
+}
+
 /// Red before: the repair appended to a `Failed` backend, whose chunk counter
 /// nothing had set.
 #[tokio::test]
@@ -417,10 +456,12 @@ async fn failed_vector_backend_is_left_alone() {
         .await
         .unwrap();
     let body = vector_row(&table, [0.0, 1.0, 0.0]).await;
+    let before = delta_chunks(&table).await;
+    assert_eq!(before.len(), 1);
     drop(table);
 
     let table = restart_with_wal_row(&store, repo, body, version + 1).await;
-    assert_eq!(delta_chunks(&table).await, 0);
+    assert_eq!(delta_chunks(&table).await, before);
 }
 
 #[cfg(feature = "fjall")]
@@ -452,7 +493,7 @@ async fn close(repo: RepoInstance) {
 
 #[cfg(feature = "fjall")]
 async fn chunks_of(repo: &RepoInstance) -> usize {
-    delta_chunks(&repo.get_table("t").await.unwrap()).await
+    delta_chunks(&repo.get_table("t").await.unwrap()).await.len()
 }
 
 /// Red before: the WAL keeps its frames after a clean stop, and every open
