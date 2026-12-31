@@ -252,6 +252,7 @@ describe('NumericSession translating once and remembering refusals', () => {
     }
 
     const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    const read = execute({ r: Query.from('t').where(filter.eq('age', 1)).build() });
     let sent = 0;
     await expect(session.send(read, async () => {
       sent += 1;
