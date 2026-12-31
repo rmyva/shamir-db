@@ -150,7 +150,7 @@ impl TableManager {
         // can be rebuilt after the sort reorders rows. Only allocated when the
         // client asked for versions AND this table is MVCC-backed (mirrors the
         // tracking_versions pattern in read_counting and the index2 path).
-        let tracking_versions = query.with_version && self.mvcc_store_ref().is_some();
+        let tracking_versions = ctx.row_versions.is_some();
         let keep_ids = (contract.is_numeric() || tracking_versions)
             && !has_group_by
             && !has_agg
@@ -253,6 +253,9 @@ impl TableManager {
                             None => true,
                         };
                         if passes {
+                            if let Some(versions) = ctx.row_versions {
+                                versions.met(id, &b);
+                            }
                             if let Some(heap) = topk_heap.as_mut() {
                                 // F-53a (#874): inline bounded heap — project
                                 // and push straight in, never accumulating the
@@ -311,6 +314,9 @@ impl TableManager {
                             None => true,
                         };
                         if passes {
+                            if let Some(versions) = ctx.row_versions {
+                                versions.met_decoded(id, &record);
+                            }
                             if let Some(heap) = topk_heap.as_mut() {
                                 // F-53a (#874): inline bounded heap (Owned arm
                                 // — already-decoded InnerValue, e.g. from MVCC).
@@ -520,7 +526,7 @@ impl TableManager {
         // only the surviving page's ids map to the surviving page's records.
         // collect_versions returns None when with_version is false or the
         // table has no MVCC backing (mirrors the existing FG-2 pattern).
-        let versions = collect_versions(query.with_version, self.mvcc_store_ref(), &paged_ids);
+        let versions = collect_versions(ctx, &paged_ids).await?;
 
         Ok(QueryResult::with_stats(
             records,

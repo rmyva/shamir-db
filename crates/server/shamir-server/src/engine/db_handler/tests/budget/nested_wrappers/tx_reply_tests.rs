@@ -1,6 +1,7 @@
 //! TxExecute writer handoff, encoded limits and detached worker ownership (#2778).
 
 use shamir_query_types::wire::codec::wire_encode;
+use shamir_sync::connection::with_reply_room;
 
 use super::*;
 use crate::byte_budget::take_stashed_serialized_response;
@@ -81,6 +82,33 @@ fn encoded_write_overflow_discards_staged_changes_and_refuses_commit() {
             handler.tx_commit(&session, "app", handle).await,
             WireFaultCode::TxNotFound,
         );
+        assert_removed(&handler, &session, handle).await;
+    });
+}
+
+/// The write runs on a detached worker, which does not see the room itself.
+#[test]
+fn a_reply_without_room_in_a_frame_rolls_the_transaction_back() {
+    on_big_stack(|| async {
+        let budget = ByteBudget::new(Some(CAP));
+        let (handler, session, handle) =
+            fixture_with_budget(Duration::from_secs(300), budget.clone()).await;
+        let handler = handler.with_query_limits(QueryLimitsCap::UNLIMITED);
+        let batch = write_one(&handler).await;
+        let roomy = checked_reply(&handler, &session, handle, batch.clone(), &budget);
+        let (response, len) = with_reply_room(CAP, roomy).await;
+        assert!(
+            matches!(response, DbResponse::TxBatch { .. }),
+            "{response:?}"
+        );
+
+        let narrow = run_with_guard_slot(async {
+            let response = execute(&handler, &session, handle, batch).await;
+            assert_fault(response, WireFaultCode::ResultTooLarge);
+            assert!(take_stashed_serialized_response().is_none());
+        });
+        with_reply_room(len / 2, narrow).await;
+        assert_eq!(budget.used(), 0);
         assert_removed(&handler, &session, handle).await;
     });
 }

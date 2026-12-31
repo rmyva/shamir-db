@@ -46,7 +46,7 @@ use futures_util::{
 use shamir_transport_tcp::framing::{
     read_frame_body, read_frame_into as tcp_read_frame_into, read_frame_len,
     write_frame_into as tcp_write_frame_into,
-    write_frame_prereserved as tcp_write_frame_prereserved,
+    write_frame_prereserved as tcp_write_frame_prereserved, MAX_FRAME_SIZE_DEFAULT,
 };
 use shamir_transport_ws::framing::{
     ws_send_sink, ws_send_sink_prereserved, WsFrameError, MAX_WS_FRAME_SIZE,
@@ -193,6 +193,10 @@ pub trait FrameReader: Send {
 /// operation; can be moved to a dedicated writer task for future duplex
 /// request loops.
 pub trait FrameWriter: Send {
+    /// Longest payload of a frame this writer sends. A longer one is an error,
+    /// and the connection ends with it: whoever builds a frame asks before.
+    fn max_frame(&self) -> usize;
+
     /// Write one frame. Identical semantics to [`Framer::write_frame_into`].
     fn write_frame_into<'a>(
         &'a mut self,
@@ -409,6 +413,10 @@ impl<S> FrameWriter for TcpFrameWriter<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    fn max_frame(&self) -> usize {
+        MAX_FRAME_SIZE_DEFAULT
+    }
+
     async fn write_frame_into(
         &mut self,
         payload: &[u8],
@@ -570,6 +578,9 @@ impl<S> FrameWriter for WsFrameWriter<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    fn max_frame(&self) -> usize {
+        MAX_WS_FRAME_SIZE
+    }
     async fn write_frame_into(
         &mut self,
         payload: &[u8],

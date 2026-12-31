@@ -101,7 +101,8 @@ pub enum DdlOpKind {
 pub enum DdlOpState {
     /// Operation started, not yet durably complete.
     ///
-    /// Written by the dispatch handler before the first mutating step.
+    /// Written before the first mutating step: of a drop by the dispatch
+    /// handler, of a rename once nothing can refuse it any more.
     InProgress,
     /// Completed successfully on the synchronous (non-crash) path.
     ///
@@ -128,7 +129,9 @@ pub enum DdlOpState {
     ///
     /// Written at the existing enriched-error sites (replaces the free-text
     /// `DbError::Internal` workaround from #967). The client may need to
-    /// call `TableManager::verify()`/`repair()` to recover.
+    /// call `TableManager::verify()`/`repair()` to recover. Open-time recovery
+    /// may finish a begun operation, but sorted DROP/RENAME recovery does not
+    /// reconcile this status record.
     Failed {
         /// Typed failure only; prose is intentionally not sent on the wire.
         fault: crate::wire::WireFault,

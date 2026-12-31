@@ -46,6 +46,7 @@
 - **[TRANSPORT_WS.md](TRANSPORT_WS.md)** — WebSocket (wss; native + browser endpoints).
 - **[TRANSPORT_QUIC.md](TRANSPORT_QUIC.md)** — QUIC v1 (один поток; native и браузерный профиль WebTransport).
 - **[TRANSPORT_UNIX.md](TRANSPORT_UNIX.md)** — local IPC (Unix domain socket / Windows Named Pipe).
+- **[TRANSPORT_JACK.md](TRANSPORT_JACK.md)** — mcp-jack: подписанные запросы без соединения, один JSON-запрос в именованном виде (экспериментально, по умолчанию выключен).
 - **[ADMIN_UI_HOSTING.md](ADMIN_UI_HOSTING.md)** — removal notice: no HTTP admin UI (observability listener and native clients instead).
 
 ### Clients

@@ -411,6 +411,34 @@ fn refused(request: &DbRequest, code: &str) -> ClientError {
 }
 
 #[test]
+fn unlisted_write_requests_are_unknown_on_lost_reply_and_keep_atomic_refusals_known() {
+    let commit = DbRequest::TxCommit {
+        query_version: 1,
+        visibility_wait: None,
+        db: "app".into(),
+        tx_handle: 7,
+    };
+    let begin = DbRequest::TxBegin {
+        query_version: 1,
+        db: "app".into(),
+        repo: "main".into(),
+        isolation: None,
+    };
+    for request in [&commit, &begin] {
+        assert_eq!(LostOutcome::of(request), LostOutcome::Unknown);
+
+        let lost = ClientError::RequestTimeout(Duration::from_secs(1), LostOutcome::Unknown)
+            .of_request(request);
+        assert!(lost.is_outcome_unknown());
+
+        let refused = db("unknown_table").of_request(request);
+        assert!(!refused.is_outcome_unknown());
+        let after_ops = db("result_too_large").of_request(request);
+        assert!(after_ops.is_outcome_unknown());
+    }
+}
+
+#[test]
 fn a_refused_batch_that_applies_op_by_op_may_be_partly_applied() {
     let mut batch = Batch::new();
     batch.create_db("d", ddl::create_db("shop"));
@@ -734,6 +762,10 @@ fn a_transaction_batch_commits_its_administrative_writes_at_once() {
     let staged = tx_execute(&mut staged);
     for code in ["tx_conflict", "cancelled"] {
         assert!(!refused(&staged, code).is_outcome_unknown(), "{code}");
+    }
+    assert!(!refused(&staged, "result_too_large").is_outcome_unknown());
+    for code in ["wal_durability", "schema_migration_in_doubt"] {
+        assert!(refused(&staged, code).is_outcome_unknown(), "{code}");
     }
 }
 

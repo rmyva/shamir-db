@@ -220,9 +220,9 @@ pub(crate) fn apply_transforms(
                         }
                         Err(e) => {
                             log::warn!(
-                                "computed default for field '{}' failed to \
+                                "computed default for field {} failed to \
                                  evaluate, skipping stamp (fail-open): {}",
-                                field,
+                                log_text(&field),
                                 log_text(&e)
                             );
                         }

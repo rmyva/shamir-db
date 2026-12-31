@@ -19,6 +19,12 @@ pub trait PushSink: Send + Sync {
     /// budgets, but a budgeted one must not charge for the refusal.
     fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected>;
 
+    /// Longest `frame` that [`Self::prepare_push`] can send at all; `None`
+    /// where the sink has no such bound. A longer one is refused each time.
+    fn max_push_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// One-shot enqueue: prepare, then attempt the enqueue once.
     fn try_push(&self, frame: Vec<u8>) -> Result<(), PushRejected> {
         self.prepare_push(frame)?()

@@ -81,6 +81,21 @@ describe('shared refused-request decisions', () => {
   });
 });
 
+describe('a refused request outside a batch', () => {
+  it('marks writes only for the same after-operations faults as a lost write', () => {
+    for (const code of ['result_too_large', 'cancelled', 'wal_durability', 'schema_migration_in_doubt']) {
+      const error = refusedRequest(new ShamirDbError(code, code), { op: 'tx_commit' }, {});
+      expect(isOutcomeUnknown(error), code).toBe(true);
+      const outcome = error as ShamirDbError & { unknownOutcome?: boolean };
+      expect(outcome.unknownOutcome, code).toBe(true);
+      expect(outcome.retryable, code).toBe(false);
+    }
+
+    const read = refusedRequest(new ShamirDbError('result_too_large', 'read'), { op: 'ping' }, {});
+    expect(isOutcomeUnknown(read)).toBe(false);
+  });
+});
+
 describe('a refused batch', () => {
   it('that applies operation by operation is unknown, not retryable', async () => {
     for (const code of ['tx_conflict', 'lock_timeout', 'access_denied', 'unknown_table']) {
@@ -198,6 +213,10 @@ describe('a refused batch', () => {
     expect(isOutcomeUnknown(await txRefused(one(), 'result_too_large'))).toBe(true);
     for (const code of ['tx_conflict', 'cancelled']) {
       expect(isOutcomeUnknown(await txRefused(staged(), code)), code).toBe(false);
+    }
+    expect(isOutcomeUnknown(await txRefused(staged(), 'result_too_large'))).toBe(false);
+    for (const code of ['wal_durability', 'schema_migration_in_doubt']) {
+      expect(isOutcomeUnknown(await txRefused(staged(), code)), code).toBe(true);
     }
   });
 

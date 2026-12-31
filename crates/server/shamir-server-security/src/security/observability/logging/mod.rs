@@ -47,7 +47,7 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, registry, Layer, Registry};
 
 use crate::config::LoggingConfig;
-use crate::ops::{global_log_ring, LogRingLayer};
+use crate::ops::{global_log_ring, LogLineFields, LogRingLayer};
 
 /// In-memory buffer threshold that triggers an early flush. 256 KiB.
 const BURST_FLUSH_THRESHOLD: usize = 256 * 1024;
@@ -531,6 +531,7 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
                 );
                 let (w, g) = counted_stdout();
                 let fmt_layer = fmt::layer()
+                    .fmt_fields(LogLineFields)
                     .with_ansi(std::io::stdout().is_terminal())
                     .with_writer(w);
                 install(fmt_layer);
@@ -538,6 +539,7 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
             }
         };
         let fmt_layer = fmt::layer()
+            .fmt_fields(LogLineFields)
             .with_ansi(false)
             .with_writer(move || sender.clone());
         install(fmt_layer);
@@ -546,6 +548,7 @@ pub(crate) fn init_for(cfg: &LoggingConfig, sink: SinkMode) -> LogGuard {
     } else {
         let (writer, guard) = counted_stdout();
         let fmt_layer = fmt::layer()
+            .fmt_fields(LogLineFields)
             .with_ansi(std::io::stdout().is_terminal())
             .with_writer(writer);
         install(fmt_layer);

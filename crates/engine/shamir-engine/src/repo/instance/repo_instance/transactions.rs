@@ -102,6 +102,11 @@ impl RepoInstance {
     /// Wrapper around [`crate::tx::commit_tx`]. The free function is
     /// the canonical implementation; this method exposes it on the
     /// natural semantic owner.
+    ///
+    /// Once started, poll it to its end or drop it: a commit that is dropped
+    /// after its journal entry goes on in a task of its own. One that is kept
+    /// and not polled can hold the locks of its rows, and another commit or
+    /// direct write of such a row, or of a row that shares its lock, waits.
     pub async fn commit_tx(
         &self,
         tx: shamir_tx::TxContext,

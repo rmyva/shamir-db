@@ -140,6 +140,7 @@ pub struct ExecScope {
     work: AtomicU64,
     bytes: AtomicU64,
     enforce_result_size: bool,
+    max_reply_bytes: Option<usize>,
     root_metadata: Option<RequestMetadata>,
     unreadable_sets: TFxSet<(String, String)>,
     /// This request's repo scope table (FK1 §B `R` slots). Minted ONCE at the
@@ -166,6 +167,7 @@ impl ExecScope {
             work: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             enforce_result_size,
+            max_reply_bytes: None,
             root_metadata: None,
             unreadable_sets: TFxSet::default(),
             scopes: Vec::new(),
@@ -281,6 +283,7 @@ impl ExecScope {
             work: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             enforce_result_size: false,
+            max_reply_bytes: None,
             root_metadata: None,
             unreadable_sets: TFxSet::default(),
             scopes: Vec::new(),
@@ -359,6 +362,19 @@ impl ExecScope {
                 max: self.limits.max_total_work,
             }),
         }
+    }
+
+    pub(in crate::query::batch) fn with_max_reply_bytes(mut self, max: Option<usize>) -> Self {
+        self.max_reply_bytes = max;
+        self
+    }
+
+    /// The bound of an encoded reply whose estimate is close enough that it
+    /// may be understated. `None` when there is no bound or the estimate is
+    /// below seven eighths of it; then nobody has to measure.
+    pub(in crate::query::batch) fn reply_bound_in_doubt(&self) -> Option<usize> {
+        self.max_reply_bytes
+            .filter(|max| u128::from(self.bytes()) * 8 >= (*max as u128) * 7)
     }
 
     /// Whether insertion should run the estimator (OFF never traverses values).

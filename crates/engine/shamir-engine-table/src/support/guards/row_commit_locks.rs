@@ -1,4 +1,4 @@
-//! Locks that keep two commits of one row apart.
+//! Locks that keep two writes of one row apart.
 
 use std::hash::BuildHasher;
 use std::sync::{Arc, OnceLock};
@@ -13,21 +13,27 @@ const STRIPES: usize = 1024;
 type StripeCell = OnceLock<Arc<Mutex<()>>>;
 
 /// The stripe of one row.
-#[cfg(test)]
 pub(crate) fn stripe_of(row: &[u8]) -> usize {
     let hash = THasher::default().hash_one(row);
     (hash ^ (hash >> 32)) as usize % STRIPES
 }
 
-/// Row locks of one table, built on the first commit that needs them.
+/// Row locks of one table, built on the first write that needs them.
 ///
 /// A commit holds the locks of its rows from the moment it reads their current
-/// values until its index entries are written: the entries it removes are then
-/// the ones the previous commit left. `tokio::sync::Mutex`, because the guards
-/// live across the journal write; only commits of one row (or of two rows that
-/// share a stripe) wait for each other.
+/// values until its index entries are written, a direct set or delete that of
+/// its row until its version is published: the entries they remove are then the
+/// ones the previous write left. `tokio::sync::Mutex`, because the guards live
+/// across the journal write; only writes of one row (or of two rows that share
+/// a stripe) wait for each other.
 ///
-/// The stripe array itself is allocated on the first commit, but every stripe
+/// Taken after the writer-drain guard or the table lock, the last lock of a
+/// direct write; a commit takes only `commit_lock` after it. So whoever holds a
+/// row waits for no drain guard, table or row, and no cycle can close. A direct
+/// write takes it before its version is allocated: no version that others wait
+/// for stands behind a row lock.
+///
+/// The stripe array itself is allocated on the first use, but every stripe
 /// cell is filled on its own first use: a table touched in few stripes never
 /// pays for the rest.
 #[derive(Debug, Default)]
@@ -43,6 +49,11 @@ impl RowCommitLocks {
         Arc::clone(&self.retry_turn)
     }
 
+    /// The lock of one row, for a write of this row alone.
+    pub(crate) fn of_row(&self, row: &[u8]) -> &Arc<Mutex<()>> {
+        self.cells()[stripe_of(row)].get_or_init(Arc::default)
+    }
+
     /// The locks of `rows`, each once, in the one order every commit takes
     /// them, as borrowed stripes. The caller clones a stripe only when it
     /// takes the lock: once for the immediate `try_lock_owned`, once more
@@ -51,11 +62,9 @@ impl RowCommitLocks {
         &self,
         rows: impl Iterator<Item = &'r [u8]>,
     ) -> Vec<&Arc<Mutex<()>>> {
-        let hasher = THasher::default();
         let mut wanted = [false; STRIPES];
         for row in rows {
-            let hash = hasher.hash_one(row);
-            wanted[(hash ^ (hash >> 32)) as usize % STRIPES] = true;
+            wanted[stripe_of(row)] = true;
         }
         self.cells()
             .iter()

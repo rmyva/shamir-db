@@ -7,5 +7,7 @@
 
 pub(super) mod ddl_barriers;
 pub(super) mod guard;
+mod unreplayed_commits;
 
 pub use ddl_barriers::RenameFreezeError;
+pub(super) use unreplayed_commits::UnreplayedRow;

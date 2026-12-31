@@ -120,6 +120,12 @@ impl ShamirDbHandler {
     }
 
     fn batch_reply_cap(&self, batch: &BatchRequest, include_error_allowance: bool) -> usize {
+        self.batch_result_cap(batch, include_error_allowance)
+            .min(self.query_limits.reply_cap())
+    }
+
+    /// What `batch` may hold while it runs, also where its reply has less room.
+    fn batch_result_cap(&self, batch: &BatchRequest, include_error_allowance: bool) -> usize {
         let limit = self.query_limits.max_result_size_bytes;
         let bytes = batch.limits.max_result_size.min(limit);
         if include_error_allowance {
@@ -138,7 +144,7 @@ impl ShamirDbHandler {
         if self.byte_budget.cap().is_none() {
             return Ok((None, None));
         }
-        let reservation_bytes = self.batch_reply_cap(batch, true);
+        let reservation_bytes = self.batch_result_cap(batch, true);
         // Any write at any nesting depth needs the full reservation before effects.
         // Pure reads can still be refused as their results grow.
         let any_write = !self.execution_policy().enforce_result_size

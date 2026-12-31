@@ -13,7 +13,9 @@ use crate::repo::{BoxRepoFactory, RepoInstance};
 use crate::table::table_manager::table_token_for;
 use crate::table::TableConfig;
 use crate::tx::commit::{PostWalPrePublishHook, TEST_POST_WAL_PRE_PUBLISH_HOOK};
-use crate::tx::tests::recovery::snapshot_gc::snapshot_visibility_park_tests::spawn_settled_commit;
+use crate::tx::tests::recovery::snapshot_gc::snapshot_visibility_park_tests::{
+    spawn_settled_commit, stage_apart_from,
+};
 
 /// The embedded store releases its directory lock when its background workers
 /// notice the drop, so a reopen right after `drop` may briefly see `Locked`.
@@ -101,11 +103,7 @@ async fn post_wal_cancel_survives_drain_truncation_and_reopen_with_pre_wal_contr
     within("reached@63", hook.reached.notified()).await;
     let active_version = *repo.drainer().window_keys().last().unwrap();
     assert!(gate.is_active_post_wal(active_version));
-    let (mut tx, later_snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
-    let later_rid = tbl
-        .insert_tx(&InnerValue::Str("later".into()), Some(&mut tx))
-        .await
-        .unwrap();
+    let (tx, later_snapshot, later_rid) = stage_apart_from(&repo, &tbl, "later", active_rid).await;
     let (later_version, later_task) = spawn_settled_commit(&repo, tx).await;
     assert!(!later_task.is_finished());
     drop(later_snapshot);
@@ -118,11 +116,8 @@ async fn post_wal_cancel_survives_drain_truncation_and_reopen_with_pre_wal_contr
     assert_eq!(gate.orphan_max(), 0);
 
     hook.armed.store(true, Ordering::Release);
-    let (mut tx, orphan_snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
-    let scan_orphan_rid = tbl
-        .insert_tx(&InnerValue::Str("scan-orphan".into()), Some(&mut tx))
-        .await
-        .unwrap();
+    let (tx, orphan_snapshot, scan_orphan_rid) =
+        stage_apart_from(&repo, &tbl, "scan-orphan", active_rid).await;
     let owned = repo.clone();
     hook.panic_after_resume.store(true, Ordering::Release);
     let orphan_task = tokio::spawn(async move { owned.commit_tx(tx).await });

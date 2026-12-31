@@ -60,25 +60,47 @@ pub static TEST_POST_PRELOCK_PRE_MATERIALIZE_HOOK: std::sync::OnceLock<
 pub(super) async fn fire_post_prelock_pre_materialize_test_hook() {
     #[cfg(any(test, feature = "test-util"))]
     if let Some(hook) = TEST_POST_PRELOCK_PRE_MATERIALIZE_HOOK.get() {
-        hook.reached
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // One-shot: only the FIRST committer to reach this seam actually
-        // parks (CAS true→false). Every later arrival passes straight
-        // through — see `PostPrelockPreMaterializeHook::armed`'s doc for
-        // why this is load-bearing (a concurrent committer / the harness's
-        // own DDL-side writer must not deadlock here).
-        let should_pause = hook
-            .armed
-            .compare_exchange(
-                true,
-                false,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_ok();
-        if should_pause {
-            hook.resume.notified().await;
-        }
+        park_once(hook).await;
+    }
+}
+
+/// Test-only pause seam between the claim of the write set and the allocation
+/// of the commit version: the rows are taken, the version is not. Same
+/// handshake as [`TEST_POST_PRELOCK_PRE_MATERIALIZE_HOOK`].
+#[cfg(any(test, feature = "test-util"))]
+pub static TEST_POST_CLAIM_PRE_VERSION_HOOK: std::sync::OnceLock<
+    std::sync::Arc<PostPrelockPreMaterializeHook>,
+> = std::sync::OnceLock::new();
+
+/// Parks on `TEST_POST_CLAIM_PRE_VERSION_HOOK` if a test installed one; a true
+/// no-op otherwise.
+pub(super) async fn fire_post_claim_pre_version_test_hook() {
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some(hook) = TEST_POST_CLAIM_PRE_VERSION_HOOK.get() {
+        park_once(hook).await;
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+async fn park_once(hook: &PostPrelockPreMaterializeHook) {
+    hook.reached
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // One-shot: only the FIRST committer to reach this seam actually
+    // parks (CAS true→false). Every later arrival passes straight
+    // through — see `PostPrelockPreMaterializeHook::armed`'s doc for
+    // why this is load-bearing (a concurrent committer / the harness's
+    // own DDL-side writer must not deadlock here).
+    let should_pause = hook
+        .armed
+        .compare_exchange(
+            true,
+            false,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok();
+    if should_pause {
+        hook.resume.notified().await;
     }
 }
 

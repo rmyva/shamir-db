@@ -24,12 +24,28 @@ fn a_longer_text_keeps_its_beginning_and_says_how_long_it_was() {
 
 #[test]
 fn a_log_line_gets_no_more_than_its_bound() {
-    assert_eq!(log_text(&7), "7");
-    let whole = "x".repeat(LOG_TEXT_BYTES);
-    assert_eq!(log_text(&whole), whole);
+    assert_eq!(log_text(&7), "\"7\"");
+    let whole = "x".repeat(LOG_TEXT_BYTES - 2);
+    assert_eq!(log_text(&whole), format!("\"{whole}\""));
     let cut = log_text(&"x".repeat(1_000_000));
     assert_eq!(cut.len(), LOG_TEXT_BYTES);
-    assert!(cut.ends_with("x...[cut, 1000000 bytes]"));
+    assert!(cut.ends_with("x...[cut, 1000000 bytes]\""));
+    // Escaped, each of these takes more room than in the request.
+    let grown = log_text(&"\n".repeat(LOG_TEXT_BYTES));
+    assert!(grown.len() <= LOG_TEXT_BYTES);
+    assert!(grown.ends_with("\\n...[cut, 2048 bytes]\""));
+}
+
+/// A request cannot write a line or a field of the server.
+#[test]
+fn a_text_of_a_request_stays_one_quoted_text_in_the_log() {
+    let forged = "x' not found\nT INFO server: bound key=\"evil\"\r\x1b[31m\u{9b}";
+    let shown = log_text(forged);
+    assert_eq!(
+        shown,
+        r#""x' not found\nT INFO server: bound key=\"evil\"\r\u{1b}[31m\u{9b}""#
+    );
+    assert!(!shown.chars().any(char::is_control));
 }
 
 /// The texts about access name what the request has named.
