@@ -2159,6 +2159,47 @@
       }
     },
     {
+      "name": "add_schema_rule with the default null",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:add_schema_rule",
+        "FilterValue:Null"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "add_schema_rule": "users",
+              "repo": "main",
+              "rule": {
+                "path": [
+                  "score"
+                ],
+                "type": "any",
+                "nullable": true,
+                "default": null
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081358300a5757365727301a46d61696e028400910e01a3616e7904c30c0001c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [],
+          "write": [
+            "score"
+          ]
+        }
+      }
+    },
+    {
       "name": "add_schema_rule without an action",
       "kind": "request",
       "db": "app",
@@ -9286,6 +9327,58 @@
           "read": [
             "age"
           ],
+          "write": []
+        }
+      }
+    },
+    {
+      "name": "read select an aggregate of the value null",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "full",
+      "covers": [
+        "BatchOp:from",
+        "SelectItem:aggregate",
+        "SelectItem:aggregate_fn",
+        "FilterValue:Null"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "aggregate",
+                    "func": "count",
+                    "field": null,
+                    "distinct": false,
+                    "input": null
+                  },
+                  {
+                    "type": "aggregate_fn",
+                    "name": "median",
+                    "field": null,
+                    "args": [],
+                    "distinct": false,
+                    "input": null
+                  }
+                ],
+                "distinct": false
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078100820081008200a5757365727301820092810285000001010200030004c281048600a66d656469616e010102000390040105c201c201c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41001010101010101010101010101010101",
+      "names": {
+        "main": {
+          "read": [],
           "write": []
         }
       }

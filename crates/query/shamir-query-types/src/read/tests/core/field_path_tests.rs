@@ -1,5 +1,10 @@
-use crate::read::{BindingSlot, FieldId, FieldTarget, IdPath, OutputSlot};
+use crate::filter::FilterValue;
+use crate::read::{
+    with_local_field_ids, BindingSlot, FieldId, FieldTarget, IdPath, NavStep, OpSlot, OutputSlot,
+    RefStep, LOCAL_FIELD_ID_END, LOCAL_FIELD_ID_FLOOR, RESERVED_ABSENT_FIELD_ID_FLOOR,
+};
 use crate::wire::codec::{wire_decode, wire_encode};
+use crate::write::DVal;
 
 #[test]
 fn field_ids_are_unsigned_nonzero_and_paths_are_arrays() {
@@ -74,4 +79,70 @@ fn binding_slots_reject_signed_markers_on_the_wire() {
     assert!(wire_decode::<BindingSlot>(&[0xd1, 0x00, 0x01]).is_err());
     // Shortest-unsigned serialization is unchanged.
     assert_eq!(wire_encode(&BindingSlot(1)).unwrap(), [0x01]);
+}
+
+/// Every value that can carry a field id, with this one.
+fn carriers(id: FieldId) -> [Result<Vec<u8>, String>; 5] {
+    let path = IdPath::new(vec![id]).unwrap();
+    let encoded = |value: &FilterValue| wire_encode(value).map_err(|error| error.to_string());
+    let row = DVal::Map([(id, DVal::Int(1))].into_iter().collect());
+    [
+        wire_encode(&path).map_err(|error| error.to_string()),
+        encoded(&FilterValue::FieldRef {
+            path: FieldTarget::Source(path),
+        }),
+        encoded(&FilterValue::QueryRef {
+            reference: RefStep {
+                op: OpSlot(0),
+                steps: vec![NavStep::Index(0), NavStep::Field(id)],
+            },
+        }),
+        encoded(&FilterValue::LiteralKey { key: id }),
+        // The keys of a record are written by a codec of their own.
+        wire_encode(&row).map_err(|error| error.to_string()),
+    ]
+}
+
+#[test]
+fn a_local_field_id_is_no_part_of_the_wire() {
+    for id in [LOCAL_FIELD_ID_FLOOR, LOCAL_FIELD_ID_END - 1] {
+        let id = FieldId::new(id).unwrap();
+        assert!(id.is_local() && id.is_reserved_absent());
+        for refused in carriers(id) {
+            let error = refused.unwrap_err();
+            assert!(error.contains("a program without a server"), "{error}");
+        }
+        // What was written with leave is read with leave only.
+        let written = with_local_field_ids(|| carriers(id)).map(Result::unwrap);
+        let [path, field, reference, key, row] = &written;
+        let is_read = || {
+            let values = [field, reference, key];
+            [
+                wire_decode::<IdPath>(path).is_ok(),
+                values.map(|value| wire_decode::<FilterValue>(value).is_ok()) == [true; 3],
+                wire_decode::<DVal>(row).is_ok(),
+            ]
+        };
+        assert_eq!(is_read(), [false; 3]);
+        assert_eq!(with_local_field_ids(is_read), [true; 3]);
+        assert!(carriers(id).iter().all(Result::is_err), "the leave ended");
+    }
+}
+
+#[test]
+fn the_ids_beside_the_local_ones_are_as_before() {
+    for id in [
+        1,
+        1 << 62,
+        RESERVED_ABSENT_FIELD_ID_FLOOR,
+        LOCAL_FIELD_ID_FLOOR - 1,
+        LOCAL_FIELD_ID_END,
+        u64::MAX,
+    ] {
+        let id = FieldId::new(id).unwrap();
+        assert!(!id.is_local());
+        let [path, ..] = carriers(id).map(Result::unwrap);
+        let read: IdPath = wire_decode(&path).unwrap();
+        assert_eq!(read.segments(), [id]);
+    }
 }

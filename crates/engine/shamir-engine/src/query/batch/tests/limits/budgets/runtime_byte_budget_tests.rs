@@ -561,6 +561,7 @@ async fn exact_loop_boundary_and_embedded_policy_opt_out() {
         read_visibility_timeout_ms: 5000,
         caps: BatchLimits::CEILING,
         enforce_result_size: true,
+        max_reply_bytes: None,
     });
     assert_eq!(
         execute_batch(auth, &Resolver, None, Some(&invoker))

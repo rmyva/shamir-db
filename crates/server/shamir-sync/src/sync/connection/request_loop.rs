@@ -57,6 +57,7 @@ use super::flow::request::{
 use super::in_flight_guard::InFlightGuard;
 use super::session::writer_task::run_writer_task;
 use super::support::push_sink::MpscPushSink;
+use super::support::reply_room::{refusal_without_room, room_in_frame, with_reply_room};
 use super::ConnectionContext;
 
 use shamir_transport_tcp::framing::MAX_FRAME_SIZE_DEFAULT;
@@ -256,12 +257,17 @@ async fn run_request_loop<R, W>(
         None => return,
     };
 
+    // Replies and pushes are measured before they reach the writer, which
+    // ends the connection for a frame that is too long.
+    let max_frame = writer.max_frame();
+    let room = room_in_frame(max_frame);
     // Build a ConnectionServices with a real push channel so subscription
     // bridges can send server-initiated frames to this connection's writer.
     let push_sink = Arc::new(MpscPushSink::new(
         tx.clone(),
         ctx.response_budget.clone(),
         session_key,
+        max_frame,
     ));
     let registry = Arc::new(SubscriptionRegistry::new());
     // Close immediately after the registry, so unwinding the loop closes it too.
@@ -640,22 +646,28 @@ async fn run_request_loop<R, W>(
             // after the socket write completes. The admission permit
             // is held for the whole dispatch and released right after
             // it returns, before the reply send.
-            let (dispatch_result, budget_guard) =
+            let (dispatch_result, mut budget_guard) = with_reply_room(
+                room,
                 byte_budget::run_with_handoff(dispatch_request_view(
                     &view,
                     &ctx_clone.session_store,
                     lookup_tib,
                     ctx_clone.handler.as_ref(),
                     &conn_clone,
-                ))
-                .await;
+                )),
+            )
+            .await;
             drop(admission);
             // The body is freed, and its bytes returned, before the reply send.
             drop(view);
             drop(body_bytes);
 
             let msg = match dispatch_result {
-                Ok(DispatchOutcome::Response(resp)) => {
+                Ok(DispatchOutcome::Response(mut resp)) => {
+                    if let Some(refusal) = refusal_without_room(resp.res.len(), room) {
+                        resp.res = refusal;
+                        budget_guard = None;
+                    }
                     // §3.4: serialize directly into a length-prefixed
                     // buffer to avoid the memcpy in write_frame_into.
                     match encode_prereserved(&(

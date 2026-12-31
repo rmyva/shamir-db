@@ -8,7 +8,7 @@ pub enum NameUse {
     /// The request only reads: an unknown name matches nothing.
     Read,
     /// The name has to exist: the caller registers it under the rights of the
-    /// user before [`NamedRequest::encode`](crate::NamedRequest::encode).
+    /// user before [`NamedRequest::encode`](crate::server::NamedRequest::encode).
     Write,
 }
 

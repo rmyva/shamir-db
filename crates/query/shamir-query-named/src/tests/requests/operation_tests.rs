@@ -9,7 +9,11 @@ use crate::tests::cases::{
 use crate::{parse, parse_with_draft, NamedOperation};
 
 /// Every operation under `batch` with its slots, containers included.
-fn walk<'b>(batch: &'b BatchRequest, outer: &[u64], found: &mut Vec<(Vec<u64>, &'b BatchOp)>) {
+pub(super) fn walk<'b>(
+    batch: &'b BatchRequest,
+    outer: &[u64],
+    found: &mut Vec<(Vec<u64>, &'b BatchOp)>,
+) {
     for (slot, entry) in &batch.queries {
         let slots = [outer, &[slot.0]].concat();
         if let BatchOp::Batch(SubBatchOp { batch, .. })

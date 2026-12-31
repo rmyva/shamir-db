@@ -58,7 +58,7 @@ impl Walk<'_> {
                 }
                 self.out.close_user_map(map, at)
             }
-            scalar => self.scalar(&scalar, at),
+            scalar => self.out.scalar(&scalar, at),
         }
     }
 }

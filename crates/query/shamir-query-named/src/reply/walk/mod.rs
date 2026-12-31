@@ -10,6 +10,7 @@ mod root;
 mod value;
 
 pub use root::{render, wanted_ids};
+pub(crate) use value::value_id;
 
 #[cfg(test)]
 pub(crate) use engine::named_structs;

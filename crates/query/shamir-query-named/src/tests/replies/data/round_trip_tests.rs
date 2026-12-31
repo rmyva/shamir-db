@@ -12,7 +12,7 @@ use crate::tests::cases::{hex, names_for, request_of, MAIN_NAMES};
 use crate::tests::replies::support::{batch_with, rendered};
 
 /// A deterministic stream of numbers (splitmix64), so a failure comes again.
-struct Numbers(u64);
+pub(in crate::tests) struct Numbers(pub(in crate::tests) u64);
 
 impl Numbers {
     fn number(&mut self) -> u64 {
@@ -23,7 +23,7 @@ impl Numbers {
         mixed ^ (mixed >> 31)
     }
 
-    fn below(&mut self, limit: usize) -> usize {
+    pub(in crate::tests) fn below(&mut self, limit: usize) -> usize {
         (self.number() % limit as u64) as usize
     }
 
@@ -87,7 +87,7 @@ const TEXTS: [&str; 9] = [
     "9007199254740993",
 ];
 
-fn value(numbers: &mut Numbers, depth: usize) -> DVal {
+pub(in crate::tests) fn value(numbers: &mut Numbers, depth: usize) -> DVal {
     // Containers only while there is depth left.
     let kinds = if depth == 0 { 9 } else { 12 };
     match numbers.below(kinds) {

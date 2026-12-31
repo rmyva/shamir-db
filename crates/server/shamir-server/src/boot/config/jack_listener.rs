@@ -54,7 +54,8 @@ pub struct JackListenerConfig {
     #[serde(default = "default_max_sessions_per_user")]
     pub max_sessions_per_user: usize,
     /// Requests of one key that may run at once; one more is refused before it
-    /// runs. At most 64. Default 16.
+    /// runs. At most 64. Default 16. Above 16, one address may have as many
+    /// connections.
     #[serde(default = "default_max_requests_per_key")]
     pub max_requests_per_key: usize,
 }
@@ -138,6 +139,9 @@ impl JackListenerConfig {
             max_response_bytes: self.max_reply_bytes,
             max_sessions_per_user: self.max_sessions_per_user,
             max_requests_per_key: Some(self.max_requests_per_key),
+            // Each request is a connection: a lower limit would refuse, without an
+            // answer, what the key may do.
+            max_per_address: defaults.max_per_address.max(self.max_requests_per_key),
             dispatch_timeout: Duration::from_secs(max_execution_secs)
                 .saturating_add(TIME_BESIDE_EXECUTION),
             max_requests_per_address: REQUESTS_PER_ADDRESS_AND_MINUTE,

@@ -17,7 +17,7 @@ use crate::{parse, NamedErrorKind, Names, RepoNames, Wanted};
 
 /// The corpus; a missing file fails. The reader keeps the order of the members,
 /// which numbers the operations.
-fn corpus() -> Json {
+pub(super) fn corpus() -> Json {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../docs/guide-docs/client-server-protocol-spec/named_vectors.json"

@@ -215,7 +215,7 @@ impl ShamirAdminExecutor {
             // the mutation will happen, and we'll try to write Succeeded after.
             // Log the error loudly so operators know the crash-safety contract is weakened.
             error!(
-                "DDL op #1069: failed to write InProgress status for DROP INDEX '{}': {}. \
+                "DDL op #1069: failed to write InProgress status for DROP INDEX {}: {}. \
                  Crash-safety contract weakened — if this process crashes before Succeeded \
                  is written, polling will not find the op.",
                 log_text(&op.drop_index),

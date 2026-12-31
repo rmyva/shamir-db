@@ -6,9 +6,10 @@ use shamir_db::access::{principal64, Actor};
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::interner_touch;
-use shamir_query_named::{IdNames, Ids, NameUse, Names, RepoNames, Wanted, WantedIds};
+use shamir_query_named::server::{IdNames, Ids, NameUse, Names, RepoNames, Wanted, WantedIds};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::wire::{DbRequest, WireFaultCode};
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::interner::quota::MAX_REGISTRATION_NAMES_PER_REQUEST;
 use shamir_types::core::interner::Interner;
 
@@ -70,7 +71,7 @@ impl<'a> Dictionaries<'a> {
             return Ok(None);
         };
         let failed = |error: shamir_db::DbError| {
-            tracing::warn!(%error, "a field dictionary could not be read");
+            tracing::warn!(error = %log_text(&error), "a field dictionary could not be read");
             Unread::Failed
         };
         // Both of the same instance: a repository replaced meanwhile is found
@@ -173,7 +174,7 @@ impl<'a> Dictionaries<'a> {
             batch.op(format!("names{index}"), touch.clone());
         }
         let batch = batch.try_into_request().map_err(|error| {
-            tracing::error!(%error, "the registration of field names could not be built");
+            tracing::error!(error = %log_text(&error), "the registration of field names could not be built");
             Refusal::not_run(
                 WireFaultCode::Internal,
                 "field names could not be registered",

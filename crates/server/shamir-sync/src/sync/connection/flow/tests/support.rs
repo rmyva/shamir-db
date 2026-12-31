@@ -242,6 +242,10 @@ pub(crate) struct PeerWriter {
 }
 
 impl FrameWriter for PeerWriter {
+    fn max_frame(&self) -> usize {
+        usize::MAX
+    }
+
     async fn write_frame_into(
         &mut self,
         payload: &[u8],

@@ -1,8 +1,9 @@
 use super::Batch;
+use crate::batch::offline::BatchKind;
 use crate::batch::{Handle, IntoBatchOp};
 use shamir_query_types::batch::BatchOp;
 
-impl Batch {
+impl<K: BatchKind> Batch<K> {
     pub(super) fn add_entry(
         &mut self,
         alias: impl Into<String>,

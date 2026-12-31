@@ -9,11 +9,10 @@ use std::future::Future;
 use std::task::Poll;
 
 use shamir_engine::function::Security;
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::types::value::QueryValue;
 
-use crate::access::{
-    escape_resource_diagnostic, Actor, Mode, ResourceMeta, ResourcePath, ResourcePathRef,
-};
+use crate::access::{Actor, Mode, ResourceMeta, ResourcePath, ResourcePathRef};
 #[cfg(test)]
 use crate::shamir_db::shamir_db::core::FunctionDdlHookPoint;
 use crate::{DbError, DbResult};
@@ -208,9 +207,9 @@ impl ShamirDb {
                 Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
                 Err(e) => {
                     log::warn!(
-                        "resource_meta: failed to load database '{}' meta: {}",
-                        escape_resource_diagnostic(db),
-                        escape_resource_diagnostic(&e.to_string())
+                        "resource_meta: failed to load database {} meta: {}",
+                        log_text(db),
+                        log_text(&e)
                     );
                     Err(e)
                 }
@@ -222,10 +221,10 @@ impl ShamirDb {
                     Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
                     Err(e) => {
                         log::warn!(
-                            "resource_meta: failed to load store '{}/{}' meta: {}",
-                            escape_resource_diagnostic(db),
-                            escape_resource_diagnostic(store),
-                            escape_resource_diagnostic(&e.to_string())
+                            "resource_meta: failed to load store {}/{} meta: {}",
+                            log_text(db),
+                            log_text(store),
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -238,11 +237,11 @@ impl ShamirDb {
                     Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
                     Err(e) => {
                         log::warn!(
-                            "resource_meta: failed to load table '{}/{}/{}' meta: {}",
-                            escape_resource_diagnostic(db),
-                            escape_resource_diagnostic(store),
-                            escape_resource_diagnostic(table),
-                            escape_resource_diagnostic(&e.to_string())
+                            "resource_meta: failed to load table {}/{}/{} meta: {}",
+                            log_text(db),
+                            log_text(store),
+                            log_text(table),
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -254,9 +253,9 @@ impl ShamirDb {
                     Ok(None) => Ok(ResourceMeta::default()), // genuinely absent — still open by design
                     Err(e) => {
                         log::warn!(
-                            "resource_meta: failed to load function '{}' meta: {}",
-                            escape_resource_diagnostic(name),
-                            escape_resource_diagnostic(&e.to_string())
+                            "resource_meta: failed to load function {} meta: {}",
+                            log_text(name),
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -295,9 +294,9 @@ impl ShamirDb {
                             _ => unreachable!(),
                         };
                         log::warn!(
-                            "resource_meta: failed to load function folder '{}' meta: {}",
-                            escape_resource_diagnostic(&path_key),
-                            escape_resource_diagnostic(&e.to_string())
+                            "resource_meta: failed to load function folder {} meta: {}",
+                            log_text(&path_key),
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -310,7 +309,7 @@ impl ShamirDb {
                     Err(e) => {
                         log::warn!(
                             "resource_meta: failed to load function namespace meta: {}",
-                            escape_resource_diagnostic(&e.to_string())
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -341,10 +340,7 @@ impl ShamirDb {
                     mode: 0o751,
                 }),
                 Err(e) => {
-                    log::warn!(
-                        "resource_meta: failed to load root meta: {}",
-                        escape_resource_diagnostic(&e.to_string())
-                    );
+                    log::warn!("resource_meta: failed to load root meta: {}", log_text(&e));
                     Err(e)
                 }
             },
@@ -363,7 +359,7 @@ impl ShamirDb {
                     Err(e) => {
                         log::warn!(
                             "resource_meta: failed to load wasm compiler meta: {}",
-                            escape_resource_diagnostic(&e.to_string())
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -388,7 +384,7 @@ impl ShamirDb {
                     Err(e) => {
                         log::warn!(
                             "resource_meta: failed to load activity view meta: {}",
-                            escape_resource_diagnostic(&e.to_string())
+                            log_text(&e)
                         );
                         Err(e)
                     }
@@ -444,9 +440,9 @@ impl ShamirDb {
                     Ok(None) => Ok(ResourceMeta::open()),
                     Err(e) => {
                         log::warn!(
-                            "resource_meta: failed to load group '{}' meta: {}",
-                            escape_resource_diagnostic(name),
-                            escape_resource_diagnostic(&e.to_string())
+                            "resource_meta: failed to load group {} meta: {}",
+                            log_text(name),
+                            log_text(&e)
                         );
                         Err(e)
                     }

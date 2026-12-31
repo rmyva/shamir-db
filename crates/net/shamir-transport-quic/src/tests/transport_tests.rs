@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use quinn::crypto::rustls::QuicClientConfig;
@@ -117,6 +118,39 @@ async fn a_server_shutdown_close_reads_as_end_of_stream() {
 
     let mut byte = [0u8; 1];
     assert_eq!(client_stream.read(&mut byte).await.expect("orderly end"), 0);
+}
+
+/// The client has finished the handshake and the server has it, too, but has not
+/// taken the connection yet when it stops. Code 0 would tell the client that he
+/// was refused.
+#[tokio::test]
+async fn a_stop_during_the_handshake_is_told_as_a_stop() {
+    let patience = Duration::from_secs(60);
+    let (listener, addr) = listener();
+    let (stop, stopping) = oneshot::channel::<()>();
+    let client = tokio::spawn(connect(addr, "localhost"));
+    let incoming = listener.accept().await.expect("incoming");
+    let mut handshake = Box::pin(incoming.handshake_unless(async {
+        let _ = stopping.await;
+    }));
+    assert!((&mut handshake).now_or_never().is_none(), "nothing to stop");
+    let client = client.await.expect("the client").expect("client handshake");
+    // Sent once the server has the last message of the handshake.
+    tokio::time::timeout(patience, async {
+        while !client.handshake_confirmed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the end of the handshake at the server");
+
+    stop.send(()).expect("the server waits for it");
+    let taken = handshake.await.expect("no error of the handshake");
+    assert!(taken.is_none(), "a connection of a server that stops");
+
+    let code = tokio::time::timeout(patience, client.closed_with()).await;
+    let code = code.expect("the close of the server");
+    assert_eq!(code, Some(u64::from(limits::CLOSE_SHUTDOWN)));
 }
 
 #[tokio::test]

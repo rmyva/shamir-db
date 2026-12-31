@@ -26,6 +26,12 @@ pub(crate) enum Ty {
 }
 
 impl Ty {
+    /// Whether `null` is one of its values. An option of such a type that is `null`
+    /// holds this value; only the member that is not there holds none.
+    pub(crate) fn has_null(&self) -> bool {
+        matches!(self, Ty::Named("FilterValue"))
+    }
+
     /// Read a type expression without spaces; `None` when it has another form.
     pub(super) fn parse(text: &'static str) -> Option<Ty> {
         if let Some(inner) = text.strip_prefix('[') {

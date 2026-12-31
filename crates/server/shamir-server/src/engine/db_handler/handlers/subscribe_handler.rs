@@ -1,3 +1,4 @@
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::own_frame::on_heap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -429,8 +430,8 @@ pub(crate) async fn activate_subscriptions(
                 .is_err()
         {
             tracing::warn!(
-                repo = %source.table.repo,
-                table = %source.table.table,
+                repo = %log_text(&source.table.repo),
+                table = %log_text(&source.table.table),
                 "subscription activation failed: source is no longer readable",
             );
             activation_failed = true;
@@ -693,7 +694,7 @@ pub(crate) fn finalize_reply(
 /// execute path uses for unrecoverable internal failures), with the
 /// encoder's own diagnostics in the message.
 pub(crate) fn failed_projection_reply(error: &ReplyEncodeError) -> DbResponse {
-    tracing::error!(source = %error.source, "projected reply encode failed");
+    tracing::error!(source = %log_text(&error.source), "projected reply encode failed");
     // "internal_error" is the existing code the execute path uses for
     // unrecoverable internal failures (`repo_admin/execute.rs`); there is
     // no constant for it in `wire::error_code` (only `CANCELLED`), so the

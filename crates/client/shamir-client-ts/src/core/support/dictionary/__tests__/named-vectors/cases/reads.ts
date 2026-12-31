@@ -155,6 +155,10 @@ const selections: readonly NamedCase[] = [
   columns('an aggregate of a value', ['SelectItem:aggregate', 'FilterValue:Expr'], () => [
     { ...select.aggregate('max', null), input: filter.expr('add', [filter.ref('age'), 1]) } as unknown as SelectItem,
   ]),
+  columns('an aggregate of the value null', ['SelectItem:aggregate', 'SelectItem:aggregate_fn', 'FilterValue:Null'], () => [
+    { ...select.count(), input: null } as unknown as SelectItem,
+    { ...select.aggregateFn('median', null), input: null } as unknown as SelectItem,
+  ]),
   columns('aggregate_fn', ['SelectItem:aggregate_fn'], () => [select.aggregateFn('percentile', 'age', { args: [0.9] })]),
   columns('function', ['SelectItem:function'], () => [
     select.func('strings/upper', [filter.ref('name')], 'loud'), select.func('NOW'),
