@@ -348,7 +348,7 @@ impl TableManager {
         let row_versions = self
             .mvcc_store_ref()
             .filter(|_| query.with_version)
-            .map(|store| Box::new(RowVersions::begin(store, tx.map(|tx| tx.snapshot_version))));
+            .map(|store| Box::new(RowVersions::begin_for_tx(store, tx)));
         let versioned_ctx = row_versions
             .as_deref()
             .map(|versions| Box::new(ctx.with_row_versions(versions)));

@@ -20,7 +20,7 @@ use shamir_storage::types::{KvOp, RecordKey, Store};
 
 use crate::mvcc_store::tests::gc::test_stores::counting_store::CountingStore;
 use crate::mvcc_store::tests::gc::test_stores::failing_store::FailingStore;
-use crate::mvcc_store::MvccStore;
+use crate::mvcc_store::{MvccStore, ReadSince};
 
 use crate::mvcc_store::tests::gc::helpers::{make_gate, make_mvcc_with_gate};
 
@@ -131,6 +131,38 @@ async fn history_many_matches_single_and_uses_one_range() {
     assert_eq!(history.range_count.load(Ordering::Relaxed), 1);
     assert!(mvcc.history_of_many(&[]).await.unwrap().is_empty());
     assert_eq!(history.range_count.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn written_row_walk_grows_bounded_batches_and_finds_old_archived_bytes() {
+    let gate = make_gate();
+    let history = Arc::new(CountingStore::new());
+    let entries = Arc::clone(&history.range_entries);
+    let mvcc = MvccStore::new(history.clone(), gate.clone());
+    const VERSIONS: usize = 130;
+    for n in 0..VERSIONS {
+        let value = Bytes::from(format!("value-{n}"));
+        let version = gate.assign_next_version();
+        let ops = vec![KvOp::Set(RecordKey::from_slice(b"growth"), value)];
+        mvcc.apply_committed_visible(&ops, version);
+        mvcc.write_committed_to_history(&ops, version)
+            .await
+            .unwrap();
+        mvcc.gc_overlay_to(version);
+    }
+    // The read starts at the beginning and returns the oldest archived bytes;
+    // finding their version walks back over the full timeline.
+    let old = Bytes::from_static(b"value-0");
+    entries.store(0, Ordering::Relaxed);
+    let batch_sizes = Arc::clone(&history.range_batch_sizes);
+    let rows: &[(&[u8], Option<Bytes>)] = &[(b"growth", Some(old))];
+    let found = mvcc
+        .versions_of_read(ReadSince::After(0), rows)
+        .await
+        .unwrap();
+    assert_eq!(found[0], 1);
+    assert_eq!(*batch_sizes.lock().unwrap(), [4, 8, 16, 32, 64, 64]);
+    assert_eq!(entries.load(Ordering::Relaxed), VERSIONS);
 }
 
 #[tokio::test]

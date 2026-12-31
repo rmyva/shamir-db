@@ -18,6 +18,7 @@ use shamir_types::types::value::InnerValue;
 pub struct RowVersions<'a> {
     store: &'a MvccStore,
     since: u64,
+    after_snapshot: bool,
     /// `None` in a transaction, whose snapshot keeps the versions.
     pin: Option<SnapshotGuard>,
     written: scc::HashMap<RecordId, Bytes, THasher>,
@@ -26,10 +27,27 @@ pub struct RowVersions<'a> {
 impl<'a> RowVersions<'a> {
     /// Before the first row is read. `snapshot`: that of the transaction.
     pub fn begin(store: &'a MvccStore, snapshot: Option<u64>) -> Self {
+        Self::begin_with_policy(store, snapshot, false)
+    }
+
+    /// Before a transaction's first row is read, preserving its isolation policy.
+    pub fn begin_for_tx(store: &'a MvccStore, tx: Option<&shamir_tx::TxContext>) -> Self {
+        let snapshot = tx.map(|tx| tx.snapshot_version);
+        let after_snapshot =
+            tx.is_some_and(|tx| tx.isolation == shamir_tx::IsolationLevel::Pessimistic);
+        Self::begin_with_policy(store, snapshot, after_snapshot)
+    }
+
+    fn begin_with_policy(
+        store: &'a MvccStore,
+        snapshot: Option<u64>,
+        after_snapshot: bool,
+    ) -> Self {
         let pin = snapshot.is_none().then(|| store.pin_current());
         Self {
             store,
             since: snapshot.unwrap_or_else(|| pin.as_ref().map_or(0, SnapshotGuard::version)),
+            after_snapshot,
             pin,
             written: scc::HashMap::with_hasher(THasher::default()),
         }
@@ -60,6 +78,7 @@ impl<'a> RowVersions<'a> {
     pub async fn of(&self, ids: &[RecordId]) -> DbResult<Vec<u64>> {
         let read = match self.pin {
             Some(_) => ReadSince::After(self.since),
+            None if self.after_snapshot => ReadSince::After(self.since),
             None => ReadSince::AsOf(self.since),
         };
         let rows: Vec<(&[u8], Option<Bytes>)> = ids

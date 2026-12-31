@@ -47,6 +47,32 @@ async fn state(table: &TableManager, id: RecordId) -> Option<DdlOpState> {
     status.unwrap().map(|status| status.state)
 }
 
+async fn run_overlapping_drops(shamir: &ShamirDb, requests: &[BatchRequest; 2]) {
+    let repo = shamir.get_db("testdb").unwrap().get_repo("main").unwrap();
+    let contended = std::sync::Arc::new(tokio::sync::Notify::new());
+    repo.write_domain()
+        .install_contended_admission_for_test(std::sync::Arc::clone(&contended));
+    let turn = repo.write_domain().admit().await.unwrap();
+
+    let mut first = Box::pin(shamir.execute("testdb", &requests[0]));
+    tokio::select! {
+        biased;
+        _ = contended.notified() => {},
+        _ = &mut first => panic!("first DROP handler completed before reaching repo admission"),
+    }
+    let mut second = Box::pin(shamir.execute("testdb", &requests[1]));
+    tokio::select! {
+        biased;
+        _ = contended.notified() => {},
+        _ = &mut second => panic!("second DROP handler completed before reaching repo admission"),
+    }
+
+    drop(turn);
+    let (first, second) = tokio::join!(first, second);
+    first.unwrap();
+    second.unwrap();
+}
+
 /// Red while the status was written before the rename was checked: it said "in
 /// progress" for ever, and the same request was answered from it.
 #[tokio::test]
@@ -102,22 +128,7 @@ async fn a_drop_that_finds_nothing_left_has_a_final_status() {
     let (shamir, table) = db_with_index().await;
     let ids = [RecordId::new(), RecordId::new()];
     let requests = ids.map(drop_city);
-    let repo = shamir.get_db("testdb").unwrap().get_repo("main").unwrap();
-    let turn = repo.write_domain().admit().await.unwrap();
-    let mut drops = Box::pin(async {
-        tokio::join!(
-            shamir.execute("testdb", &requests[0]),
-            shamir.execute("testdb", &requests[1]),
-        )
-    });
-    for _ in 0..64 {
-        assert!(futures::poll!(&mut drops).is_pending());
-        tokio::task::yield_now().await;
-    }
-    drop(turn);
-    let (first, second) = drops.await;
-    first.unwrap();
-    second.unwrap();
+    run_overlapping_drops(&shamir, &requests).await;
 
     let (mut succeeded, mut failed) = (0, 0);
     for id in ids {
@@ -128,4 +139,67 @@ async fn a_drop_that_finds_nothing_left_has_a_final_status() {
         }
     }
     assert_eq!((succeeded, failed), (1, 1));
+}
+
+/// Deterministically replay an overlapping DROP with the same request id.
+#[tokio::test]
+async fn overlapping_drop_with_same_request_id_replays_final_status() {
+    let (shamir, table) = db_with_index().await;
+    let id = RecordId::new();
+    let requests = [drop_city(id), drop_city(id)];
+    run_overlapping_drops(&shamir, &requests).await;
+
+    assert!(matches!(
+        state(&table, id).await,
+        Some(DdlOpState::Succeeded { .. })
+    ));
+    assert!(!table.index_exists("by_city").await);
+}
+
+/// Duplicate RENAME requests with one id must replay after the first rename.
+#[tokio::test]
+async fn overlapping_rename_with_same_request_id_replays_final_status() {
+    let (shamir, table) = db_with_index().await;
+    let id = RecordId::new();
+    let requests = [rename("by_city", "city", id), rename("by_city", "city", id)];
+    let repo = shamir.get_db("testdb").unwrap().get_repo("main").unwrap();
+    let contended = std::sync::Arc::new(tokio::sync::Notify::new());
+    repo.write_domain()
+        .install_contended_admission_for_test(std::sync::Arc::clone(&contended));
+    let turn = repo.write_domain().admit().await.unwrap();
+    let mut first = Box::pin(shamir.execute("testdb", &requests[0]));
+    tokio::select! {
+        biased;
+        _ = contended.notified() => {},
+        _ = &mut first => panic!("first RENAME handler completed before reaching repo admission"),
+    }
+    let mut second = Box::pin(shamir.execute("testdb", &requests[1]));
+    tokio::select! {
+        biased;
+        _ = contended.notified() => {},
+        _ = &mut second => panic!("second RENAME handler completed before reaching repo admission"),
+    }
+    drop(turn);
+    let (first, second) = tokio::join!(first, second);
+    first.unwrap();
+    second.unwrap();
+
+    assert!(matches!(
+        state(&table, id).await,
+        Some(DdlOpState::Succeeded { .. })
+    ));
+    assert!(!table.index_exists("by_city").await);
+    assert!(table.index_exists("city").await);
+}
+
+/// A DROP that fails before mutation does not leave a status behind.
+#[tokio::test]
+async fn drop_of_missing_index_returns_error_without_status() {
+    let (shamir, table) = db_with_index().await;
+    let id = RecordId::new();
+    let op = ddl::drop_index("missing", "items").request_id(id);
+    let request = request(op.hmac("test").build().expect("build op"));
+
+    assert!(shamir.execute("testdb", &request).await.is_err());
+    assert_eq!(state(&table, id).await, None);
 }

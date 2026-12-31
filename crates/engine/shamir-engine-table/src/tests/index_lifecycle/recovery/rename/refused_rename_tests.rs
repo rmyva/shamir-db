@@ -131,6 +131,35 @@ async fn a_rename_refused_beside_a_broken_off_commit_is_not_done_at_the_next_ope
     }
 }
 
+/// A renamed index and its interner name survive reopening for each family.
+#[tokio::test]
+async fn renamed_name_is_durable_for_each_family() {
+    for family in [Family::Regular, Family::Unique, Family::Sorted] {
+        let stores = Stores::new();
+        let (table, _gate) = stores.open().await;
+        let interner = table.interner().get().await.unwrap();
+        let mut row = new_map();
+        row.insert(
+            interner.touch_ind("n").unwrap().into_key(),
+            InnerValue::Int(1),
+        );
+        table.insert(&InnerValue::Map(row)).await.unwrap();
+        family.create(&table, "old").await;
+
+        let rename_target = "new";
+        table
+            .rename_index("old", rename_target, None)
+            .await
+            .unwrap();
+        drop(table);
+
+        let (reopened, _gate) = stores.open().await;
+        let interner = reopened.interner().get().await.unwrap();
+        assert!(interner.get_ind(rename_target).is_some(), "{family:?}");
+        assert!(family.exists(&reopened, rename_target).await, "{family:?}");
+    }
+}
+
 /// An operation that has ended keeps its final state; one that has not is ended
 /// as failed.
 #[tokio::test]

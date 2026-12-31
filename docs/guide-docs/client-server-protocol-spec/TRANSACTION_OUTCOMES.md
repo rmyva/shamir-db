@@ -311,6 +311,8 @@ without MVCC, which has no versions.
 - A caller cancelled before the row is written leaves nothing behind. After that the
   write runs to its end without the caller and becomes visible, so observe before
   writing again. Bound only post-known-outcome observation, never the entire write.
+  The embedding application must keep the Tokio runtime running after cancellation
+  long enough for detached owned writes to finish and release their row/version state.
 - Where the outcome cannot be known (the case above, a write that panics, or a runtime that
   shuts down in the middle of it) the repository refuses further writes until it is
   reopened. Each direct write gets `repo_requires_reopen` then, and nothing of it is written.
