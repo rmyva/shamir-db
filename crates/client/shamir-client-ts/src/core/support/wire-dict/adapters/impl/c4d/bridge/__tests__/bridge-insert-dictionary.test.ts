@@ -229,6 +229,14 @@ describe('bridge: INSERT lowering through the dictionary', () => {
     ).toThrow(/dictionary scope/);
   });
 
+  it('a_refused_record_says_why_before_the_missing_dictionary_scope', () => {
+    const lowered = (values: unknown[]) => () =>
+      lowerDbRequest(executeRoot({ id: 1, queries: { i: { insert_into: 'users', values } } }));
+    expect(lowered([{ n: 7 }, undefined])).toThrow(/a required member cannot be undefined/);
+    expect(lowered([new Date(0)])).toThrow(/plain objects only/);
+    expect(lowered([{ $fn: 'NOW' }])).toThrow(/build an expression with filter/);
+  });
+
   it('an_executable_operand_rides_the_ext_type_1_extension', () => {
     // The operand VALUE rides ext type 1, but its map KEY is still a named
     // field: the spelling `created_at` interns through the dictionary —
