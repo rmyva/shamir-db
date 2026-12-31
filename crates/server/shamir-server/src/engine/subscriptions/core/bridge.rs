@@ -282,8 +282,8 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
             {
                 tracing::warn!(
                     sub_id,
-                    repo = %source.table.repo,
-                    table = %source.table.table,
+                    repo = %log_text(&source.table.repo),
+                    table = %log_text(&source.table.table),
                     "subscription activation failed: source is no longer readable",
                 );
                 #[cfg(test)]
@@ -357,7 +357,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     return;
                 }
                 Err(error) => {
-                    tracing::warn!(sub_id, repo = %repo, %error, "changefeed refused");
+                    tracing::warn!(sub_id, repo = %repo, error = %log_text(&error), "changefeed refused");
                     return;
                 }
             }
@@ -600,7 +600,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             Err(error) => {
                                 tracing::warn!(
                                     sub_id,
-                                    %error,
+                                    error = %log_text(&error),
                                     "deliver payload encoding failed; closing the subscription",
                                 );
                                 return false;
@@ -659,7 +659,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 )
                 .await
                 {
-                    tracing::warn!(sub_id, %error, "journal resume terminated");
+                    tracing::warn!(sub_id, error = %log_text(&error), "journal resume terminated");
                     return;
                 }
             }
@@ -676,7 +676,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                     {
                         Ok(open) => open,
                         Err(error) => {
-                            tracing::warn!(sub_id, %error, "initial snapshot begin failed");
+                            tracing::warn!(sub_id, error = %log_text(&error), "initial snapshot begin failed");
                             return;
                         }
                     };
@@ -691,16 +691,18 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         if target_repo != repo {
                             continue;
                         }
-                        let mut query =
-                            match Query::with_repo(target_repo.as_str(), target_table.as_str())
-                                .build()
-                            {
-                                Ok(query) => query,
-                                Err(error) => {
-                                    tracing::warn!(sub_id, %error, "snapshot query build failed");
-                                    return;
-                                }
-                            };
+                        let mut query = match Query::with_repo(
+                            target_repo.as_str(),
+                            target_table.as_str(),
+                        )
+                        .build()
+                        {
+                            Ok(query) => query,
+                            Err(error) => {
+                                tracing::warn!(sub_id, error = %log_text(&error), "snapshot query build failed");
+                                return;
+                            }
+                        };
                         if filter.is_some() {
                             query.r#where = filter.clone();
                         }
@@ -713,7 +715,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         let find_req = match batch.try_build() {
                             Ok(req) => req,
                             Err(error) => {
-                                tracing::warn!(sub_id, %error, "snapshot batch build failed");
+                                tracing::warn!(sub_id, error = %log_text(&error), "snapshot batch build failed");
                                 return;
                             }
                         };
@@ -757,7 +759,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                         let Some(record_id) = record_id else {
                                             tracing::warn!(
                                                 sub_id,
-                                                table = %target_table,
+                                                table = %log_text(target_table),
                                                 "snapshot record has no storage key; closing the subscription"
                                             );
                                             return;
@@ -791,7 +793,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                             Err(error) => {
                                                 tracing::warn!(
                                                     sub_id,
-                                                    %error,
+                                                    error = %log_text(&error),
                                                     "snapshot serialization failed",
                                                 );
                                                 return;
@@ -827,7 +829,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                             Err(e) => {
                                 tracing::warn!(
                                     sub_id,
-                                    table = %target_table,
+                                    table = %log_text(target_table),
                                     "initial snapshot failed: {}",
                                     log_text(&e),
                                 );
@@ -851,7 +853,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 let frame = match encode_outer_frame(PushKind::Ready, sub_id, s, None, None) {
                     Ok(frame) => frame,
                     Err(error) => {
-                        tracing::warn!(sub_id, %error, "control serialization failed");
+                        tracing::warn!(sub_id, error = %log_text(&error), "control serialization failed");
                         return;
                     }
                 };
@@ -877,7 +879,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
             )
             .await
             {
-                tracing::warn!(sub_id, %error, "journal subscription terminated");
+                tracing::warn!(sub_id, error = %log_text(&error), "journal subscription terminated");
             }
         };
         let first_closed = wait_for_closed(&terminal_gates);

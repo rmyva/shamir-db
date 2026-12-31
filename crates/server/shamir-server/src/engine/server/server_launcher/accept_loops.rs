@@ -20,6 +20,7 @@ use shamir_transport_ws::server::{
 };
 use shamir_transport_ws::tls_exporter::BROWSER_CHANNEL_BINDING;
 use shamir_transport_ws::{PreAuthLimited, MAX_PRE_AUTH_BYTES};
+use shamir_types::core::bounded_text::log_text;
 
 use tokio::net::TcpListener;
 use tokio::time::Instant;
@@ -430,24 +431,22 @@ async fn serve_quic(
     let peer_addr = incoming.remote_address();
     // One bound for everything up to the first frame.
     let deadline = Instant::now() + ctx.auth_init_timeout;
-    let handshake = tokio::time::timeout_at(deadline, incoming.handshake());
-    let connection = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        result = handshake => match result {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(e)) => {
-                tracing::debug!(?peer_addr, %e, "quic handshake failed");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!(
-                    ?peer_addr,
-                    timeout = ?ctx.auth_init_timeout,
-                    "quic handshake timed out",
-                );
-                return;
-            }
+    let handshake = incoming.handshake_unless(shutdown.cancelled());
+    let connection = match tokio::time::timeout_at(deadline, handshake).await {
+        Ok(Ok(Some(connection))) => connection,
+        // Closed with the code of the shutdown.
+        Ok(Ok(None)) => return,
+        Ok(Err(e)) => {
+            tracing::debug!(?peer_addr, error = %log_text(&e), "quic handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(
+                ?peer_addr,
+                timeout = ?ctx.auth_init_timeout,
+                "quic handshake timed out",
+            );
+            return;
         }
     };
     let mut delivery = None;
@@ -500,7 +499,7 @@ async fn serve_quic_stream(
     let exporter = match connection.exporter() {
         Ok(exporter) => exporter,
         Err(e) => {
-            tracing::warn!(?peer_addr, %e, "TLS exporter unavailable; closing connection");
+            tracing::warn!(?peer_addr, error = %log_text(&e), "TLS exporter unavailable; closing connection");
             return;
         }
     };
@@ -511,7 +510,7 @@ async fn serve_quic_stream(
             let framer = quic_framer(stream, connection, deadline);
             handle_connection(ctx, peer_addr, framer, exporter).await;
         }
-        Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "quic stream not opened"),
+        Ok(Err(e)) => tracing::debug!(?peer_addr, error = %log_text(&e), "quic stream not opened"),
         Err(_) => tracing::debug!(?peer_addr, "quic stream not opened in time"),
     }
 }
@@ -549,7 +548,9 @@ async fn serve_webtransport(
             handle_connection(ctx, peer_addr, framer, BROWSER_CHANNEL_BINDING).await;
         }
         Ok(Ok(None)) => {}
-        Ok(Err(e)) => tracing::debug!(?peer_addr, %e, "webtransport session not opened"),
+        Ok(Err(e)) => {
+            tracing::debug!(?peer_addr, error = %log_text(&e), "webtransport session not opened")
+        }
         Err(_) => tracing::debug!(?peer_addr, "webtransport session not opened in time"),
     }
 }
@@ -815,3 +816,7 @@ pub(super) async fn accept_loop_ws_browser(
 #[cfg(test)]
 #[path = "tests/metrics/quic_failure_tests.rs"]
 mod quic_failure_tests;
+
+#[cfg(test)]
+#[path = "tests/quic_stop_tests.rs"]
+mod quic_stop_tests;
