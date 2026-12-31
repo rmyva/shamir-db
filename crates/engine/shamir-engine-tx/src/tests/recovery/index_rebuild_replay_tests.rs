@@ -493,7 +493,9 @@ async fn close(repo: RepoInstance) {
 
 #[cfg(feature = "fjall")]
 async fn chunks_of(repo: &RepoInstance) -> usize {
-    delta_chunks(&repo.get_table("t").await.unwrap()).await.len()
+    delta_chunks(&repo.get_table("t").await.unwrap())
+        .await
+        .len()
 }
 
 /// Red before: the WAL keeps its frames after a clean stop, and every open

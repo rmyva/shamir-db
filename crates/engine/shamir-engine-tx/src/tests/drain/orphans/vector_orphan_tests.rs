@@ -107,8 +107,14 @@ async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen()
         InnerValue::Map(map)
     };
     let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
-    let gone = table.insert_tx(&row(1.0, 0.0), Some(&mut tx)).await.unwrap();
-    let kept = table.insert_tx(&row(0.0, 1.0), Some(&mut tx)).await.unwrap();
+    let gone = table
+        .insert_tx(&row(1.0, 0.0), Some(&mut tx))
+        .await
+        .unwrap();
+    let kept = table
+        .insert_tx(&row(0.0, 1.0), Some(&mut tx))
+        .await
+        .unwrap();
     let version = within("orphan", panic_post_wal(&repo, &hook, tx)).await;
     drop(pin);
     assert_eq!(chunks(&table).await, 0);
@@ -117,10 +123,11 @@ async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen()
     let backends = table.index2_registry().all_backends().await;
     let backend = &backends[0];
     let vector = backend.as_any().downcast_ref::<VectorBackend>().unwrap();
-    let (idx, predecessor) = shamir_index::append_ticket(backend.clone(), table.info_store(), &[], &[kept])
-        .await
-        .unwrap()
-        .unwrap();
+    let (idx, predecessor) =
+        shamir_index::append_ticket(backend.clone(), table.info_store(), &[], &[kept])
+            .await
+            .unwrap()
+            .unwrap();
     let (signal, parked) = tokio::sync::oneshot::channel();
     vector.arm_promote_turn_wait_hook_for_test(signal);
     let owned = repo.clone();

@@ -256,7 +256,8 @@ impl TableManager {
     /// Counter and postings of a table without versions.
     async fn post_unversioned(&self, id: &RecordId, postings: &DirectPostings) -> DbResult<()> {
         let sorted = self.plan_direct_sorted(id, 0, postings);
-        self.apply_direct_postings(id, 0, postings, sorted, false).await
+        self.apply_direct_postings(id, 0, postings, sorted, false)
+            .await
     }
 
     /// Footprint and postings, then the version.

@@ -90,7 +90,10 @@ async fn race(async_index: bool, delete: bool, staging: Staging) {
         .row_commit_locks()
         .of_rows([rid.as_bytes().as_slice()].into_iter());
     let stripe = &locks[0];
-    assert!(stripe.try_lock().is_err(), "row released before reservation");
+    assert!(
+        stripe.try_lock().is_err(),
+        "row released before reservation"
+    );
     let owners = Arc::strong_count(stripe);
     let row = vec_record(emb, &latest);
     let mut direct = std::pin::pin!(async {
