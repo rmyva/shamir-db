@@ -152,9 +152,12 @@ impl MvccStore {
                         }
                     }
                 }
-                if oldest.is_some() {
+                if oldest.is_some() && batch_size < WALK_BACK_MAX_BATCH {
                     break;
                 }
+            }
+            if batch_size == WALK_BACK_MAX_BATCH {
+                break;
             }
             let Some(oldest) = oldest else {
                 break;

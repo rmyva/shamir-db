@@ -5,9 +5,11 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use bytes::Bytes;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use shamir_query_types::batch::VisibilityWait;
 use shamir_storage::error::DbError;
+use shamir_storage::types::{RecordKey, Repo as _};
 use shamir_tx::IsolationLevel;
 use shamir_types::types::record_id::RecordId;
 
@@ -41,6 +43,12 @@ async fn insert(table: &TableManager, n: i64) -> (RecordId, u64) {
 
 /// The end of the runtime is the stop.
 fn write_and_stop(path: &Path) -> Told {
+    write_and_stop_with_old_version_time(path, false)
+}
+
+/// A stop whose highest direct write's timestamp predates the version below the
+/// marker, as it did when an earlier build gave a version out twice.
+fn write_and_stop_with_old_version_time(path: &Path, old_version_time: bool) -> Told {
     let before = runtime();
     let (told, no_pass) = before.block_on(async {
         let repo = open(path, &TABLES).await;
@@ -68,6 +76,18 @@ fn write_and_stop(path: &Path) -> Told {
             last,
             highest,
         };
+        if old_version_time {
+            let history = repo.core.repo().store_get("__history__b").await.unwrap();
+            let mut key = [0; 9];
+            key[1..].copy_from_slice(&highest.to_be_bytes());
+            history
+                .set(
+                    RecordKey::from_slice(&key),
+                    Bytes::copy_from_slice(&0_u64.to_le_bytes()),
+                )
+                .await
+                .unwrap();
+        }
         (told, no_pass)
     });
     drop(before);
@@ -197,6 +217,24 @@ impl Log for Warnings {
         }
     }
     fn flush(&self) {}
+}
+
+#[test]
+fn the_open_warns_about_direct_writes_older_than_ones_below() {
+    log::set_logger(&WARNINGS).unwrap();
+    log::set_max_level(LevelFilter::Warn);
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("repo");
+    write_and_stop_with_old_version_time(&path, true);
+
+    let after = runtime();
+    after.block_on(async { drop(open(&path, &TABLES).await) });
+    drop(after);
+
+    let mut said = WARNINGS.0.lock().unwrap().clone();
+    said.retain(|line| line.contains("An earlier build hid them"));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(r#"in ["b"]"#), "{said:?}");
 }
 
 #[test]

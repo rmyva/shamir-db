@@ -76,12 +76,22 @@ impl Store for KeyedRangeFailureStore {
         end: Option<Bytes>,
         _: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>> {
-        let message = if end.is_some() {
-            "shared range"
-        } else if start.as_ref().is_some_and(|key| key.starts_with(b"z\xff")) {
+        let start_row = start.as_ref().and_then(|key| {
+            crate::version_codec::decode_version_key(key).map(|(row, _)| row.to_vec())
+        });
+        let end_row = end.as_ref().and_then(|key| {
+            crate::version_codec::decode_version_key(key).map(|(row, _)| row.to_vec())
+        });
+        let message = if start_row.as_deref() == Some(b"z".as_slice())
+            && end_row.as_deref() == Some(b"z".as_slice())
+        {
             "z error"
-        } else {
+        } else if start_row.as_deref() == Some(b"a".as_slice())
+            && end_row.as_deref() == Some(b"a".as_slice())
+        {
             "a error"
+        } else {
+            "shared range"
         };
         Box::pin(futures::stream::once(async move {
             Err(DbError::Storage(message.into()))
@@ -98,7 +108,10 @@ async fn history_many_range_error_retries_in_input_order() {
         ([b"a".as_slice(), b"z".as_slice()], "a error"),
     ] {
         let error = mvcc.history_of_many(&keys).await.unwrap_err();
-        assert!(matches!(error, DbError::Storage(message) if message == expected));
+        assert!(
+            matches!(&error, DbError::Storage(message) if message == expected),
+            "unexpected history range error: {error}"
+        );
     }
 }
 
@@ -161,7 +174,7 @@ async fn written_row_walk_grows_bounded_batches_and_finds_old_archived_bytes() {
         .await
         .unwrap();
     assert_eq!(found[0], 1);
-    assert_eq!(*batch_sizes.lock().unwrap(), [4, 8, 16, 32, 64, 64]);
+    assert_eq!(*batch_sizes.lock().unwrap(), [4, 8, 16, 32, 64]);
     assert_eq!(entries.load(Ordering::Relaxed), VERSIONS);
 }
 
