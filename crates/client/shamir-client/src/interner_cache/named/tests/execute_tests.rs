@@ -13,7 +13,7 @@ use shamir_query_builder::select;
 use shamir_query_builder::write::{doc, insert, Insert};
 use shamir_query_types::batch::{BatchOp, SubBatchOp};
 use shamir_query_types::read::{FieldId, QueryRecord};
-use shamir_query_types::wire::{WireFault, WireFaultCode};
+use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
 use shamir_types::mpack;
 use shamir_types::types::record_id::RecordId;

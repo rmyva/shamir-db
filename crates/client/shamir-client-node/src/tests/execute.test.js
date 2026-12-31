@@ -117,6 +117,7 @@ function start(...names) {
 }
 
 const builders = () => import('@shamir/client');
+const refused = (client, call) => call(client).then(() => assert.fail('refused'), error => error);
 const hex = name => requests.get(name).toString('hex');
 const ID1 = '8C2kCzsB2fJy9MiZos1mS';
 const ID2 = 'FP4VQzjM4KcwHiS8cj2Xs';
@@ -1163,7 +1164,6 @@ test('a refusal is judged by the request it answers', async () => {
   const beside = { ...Batch.create('w').add('w', write.insert('items', {}))
     .add('s', subscribe({ table: 'items' })).build(), transactional: true };
   const read = Batch.create('r').add('r', Query.from('items')).build();
-  const refused = (client, call) => call(client).then(() => assert.fail('refused'), error => error);
   for (const [batch, code, unknown] of [
     // The write-ahead log does not say whether the write is there.
     [insert(), 17, true],
@@ -1192,6 +1192,20 @@ test('a batch with a stored call is not sent again for a stale dictionary', asyn
   await assert.rejects(() => client.execute('shop', Batch.create('c').add('c', call('report', [])).build()), error =>
     error.code === 'dictionary_mismatch' && wrapper.isOutcomeUnknown(error));
   assert.equal(sent.length, 1);
+});
+
+test('a marked dictionary fence dumps and retries a batch with a stored call once', async () => {
+  const { Batch, call } = await builders();
+  const client = start(
+    Buffer.from([0x81, 0x0e, 0x82, 0x00, 0x02, 0x02, 0x00]),
+    'dump_named',
+    'ack',
+  );
+  await client.execute('shop', Batch.create('c').add('c', call('report', [])).build());
+  assert.equal(sent.length, 3);
+  assert.equal(sent[1].bytes.toString('hex'), hex('dump'));
+  assert.equal(sent[0].db, 'shop');
+  assert.equal(sent[2].db, 'shop');
 });
 
 test('a schema that was read is set again with the same bytes', async () => {

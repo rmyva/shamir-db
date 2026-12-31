@@ -180,14 +180,6 @@ pub(super) fn refusal(code: WireFaultCode) -> DbResponse {
     }
 }
 
-fn refusal_with_scope_marker(code: WireFaultCode, slot: u64) -> DbResponse {
-    let mut fault = WireFault::code(code);
-    fault.repo = Some(slot);
-    DbResponse::Error {
-        fault: Box::new(fault),
-    }
-}
-
 /// A client wired to `fake` over in-memory pipes.
 pub(super) fn connect(fake: Fake) -> (Client, Arc<Mutex<Fake>>) {
     let (to_server, mut server_reader) = duplex(64 * 1024);

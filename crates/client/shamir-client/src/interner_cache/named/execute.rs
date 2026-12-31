@@ -5,17 +5,16 @@ use std::future::Future;
 
 use shamir_collections::{TFxMap, TFxSet, TMap};
 use shamir_query_builder::batch::Batch;
-use shamir_query_types::batch::refusal::{Body, Effects};
+use shamir_query_types::batch::refusal::{Body, Effects, Outcome};
 use shamir_query_types::batch::{
     subscription_reserved_field, BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor,
-    TransactionAbortReason,
 };
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::receipts::SchemaReceiptDto;
 use shamir_query_types::read::{
     FieldIdDictionaryOrigin, QueryRecord, QueryResult, ScopeTable, TypedReplyDto,
 };
-use shamir_query_types::wire::WireFault;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 
 use super::batch::{NamedBatch, NamedReply, ReplyNames};
 use super::learn::{analyze, Analysis, HISTORY_NAMES};
@@ -47,18 +46,23 @@ fn pin_schema_result(result: &mut QueryResult, db: &str, pinned: &[(String, [u8;
         let QueryRecord::TypedReply(reply) = record else {
             continue;
         };
-        let TypedReplyDto::SchemaReceipt(SchemaReceiptDto::Get(receipt)) = reply.as_mut() else {
-            continue;
+        let (repo, schema) = match reply.as_mut() {
+            TypedReplyDto::SchemaReceipt(SchemaReceiptDto::Get(receipt)) => {
+                (&receipt.repo, &mut receipt.schema)
+            }
+            TypedReplyDto::DescribeTable(receipt) => (&receipt.repo, &mut receipt.schema),
+            _ => continue,
         };
-        let Some((_, incarnation)) = pinned.iter().find(|(repo, _)| repo == &receipt.repo) else {
+        let Some((_, incarnation)) = pinned.iter().find(|(pinned_repo, _)| pinned_repo == repo)
+        else {
             continue;
         };
         let origin = FieldIdDictionaryOrigin {
             database: db.to_owned(),
-            repo: receipt.repo.clone(),
+            repo: repo.to_owned(),
             incarnation: *incarnation,
         };
-        for rule in &mut receipt.schema {
+        for rule in schema {
             rule.path.set_dictionary_origin(origin.clone());
         }
     }
@@ -217,40 +221,34 @@ impl Client {
                 handles,
             } = self.prepare_named_attempt(db, &build, retried).await?;
             let has_typed_rule_ids = has_typed_rule_ids(&request);
-            validate_typed_rules(&request, db, None)?;
+            let effects = Effects::of_batch(&Body::of(&request), false);
             // Asked for only when the transaction was rolled back.
-            let administers = request.transactional
-                && Effects::of_batch(&Body::of(&request), false).administers();
+            let administers = request.transactional && effects.administers();
             match send(request).await {
                 Err(error) => {
-                    let (code, outer_scope_fence) = match &error {
-                        ClientError::Db { code, fault, .. } => (
-                            code.as_str(),
-                            fault.as_ref().is_some_and(|fault| {
-                                fault.code
-                                    == shamir_query_types::wire::WireFaultCode::DictionaryMismatch
-                                    && fault.repo.is_some()
-                            }),
-                        ),
-                        _ => ("", false),
+                    let code = match &error {
+                        ClientError::Db { code, .. } => code.as_str(),
+                        _ => "",
                     };
-                    let mismatch = code == "dictionary_mismatch" && outer_scope_fence;
+                    let mismatch = code == "dictionary_mismatch" && !error.is_outcome_unknown();
                     if mismatch || code == "unknown_field_id" {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried || error.is_outcome_unknown() || has_typed_rule_ids {
+                    if !mismatch || retried || has_typed_rule_ids {
                         return Err(self.with_field_names(&names, error).await);
                     }
                 }
                 Ok((response, grants, scopes)) => {
                     names.pinned = pins_of(&scopes);
                     let mismatch = response.transaction.as_ref().is_some_and(|tx| {
-                        tx.abort_reason() == Some(TransactionAbortReason::DictionaryMismatch)
-                            && tx.reason.as_ref().is_some_and(|fault| {
-                                fault.code
-                                    == shamir_query_types::wire::WireFaultCode::DictionaryMismatch
-                                    && fault.repo.is_some()
-                            })
+                        tx.reason.as_ref().is_some_and(|fault| {
+                            fault.code == WireFaultCode::DictionaryMismatch
+                                && effects.refused_with_scope_marker(
+                                    Some(fault.code),
+                                    false,
+                                    fault.repo.is_some(),
+                                ) == Outcome::NotApplied
+                        })
                     });
                     if mismatch {
                         self.forget_reply_repos(&names);
@@ -297,6 +295,7 @@ impl Client {
         let (analysis, wanted, ready) = {
             let scopes = self.probing_scopes(db);
             let (handles, request) = scopes.build(&build)?;
+            validate_typed_rules(&request, db, None)?;
             let analysis = analyze(&request);
             for repo in &analysis.row_repos {
                 scopes.require(repo, None);

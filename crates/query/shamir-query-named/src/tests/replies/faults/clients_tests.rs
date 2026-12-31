@@ -36,6 +36,10 @@ const NODE_WRAPPER: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../client/shamir-client-node/js/wrapper.js"
 );
+const NODE_NUMERIC: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../client/shamir-client-node/js/numeric.js"
+);
 
 const FILES: [&str; 2] = [
     concat!(
@@ -210,8 +214,8 @@ fn shared_lists_match_rust_typescript_and_node() {
         .map(|path| read_to_string(path).expect("TypeScript source"))
         .collect();
     assert_eq!(source_set(&ts[1], "UNKNOWN_OUTCOME_CODES"), expected);
-    let node = read_to_string(NODE_WRAPPER).expect("Node wrapper source");
-    assert_eq!(source_set(&node, "UNKNOWN_OUTCOME_CODES"), expected);
+    let node_wrapper = read_to_string(NODE_WRAPPER).expect("Node wrapper source");
+    assert_eq!(source_set(&node_wrapper, "UNKNOWN_OUTCOME_CODES"), expected);
 
     let spent = strings(&rule_data["spent_requests"]);
     let rust_spent: TFxSet<String> = SPENT_REQUESTS.iter().map(|op| (*op).to_owned()).collect();
@@ -226,7 +230,8 @@ fn shared_lists_match_rust_typescript_and_node() {
     }
     assert!(Effects::of_request("ping").stays_valid(WireFaultCode::ServerBusy));
     assert_eq!(source_set(&ts[0], "SPENT_REQUESTS"), spent);
-    assert_eq!(source_set(&node, "SPENT_REQUESTS"), spent);
+    let node_numeric = read_to_string(NODE_NUMERIC).expect("Node numeric source");
+    assert_eq!(source_set(&node_numeric, "SPENT_REQUESTS"), spent);
 }
 
 #[test]

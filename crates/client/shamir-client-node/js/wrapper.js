@@ -42,7 +42,7 @@ const native = require('../native/index.js');
 const { errorClasses, typed } = require('./errors.js');
 const {
   copied, snapshot, publicNumbers, loadSdk, requireSdk, requireNumeric, executorCache,
-  serverRefusals, refused, answered,
+  serverRefusals, refused, answered, SPENT_REQUESTS,
 } = require('./numeric.js');
 const { operations } = require('./operations.js');
 const { abortable } = require('./facade/abort.js');
@@ -279,12 +279,6 @@ class ShamirDbError extends Error {
     this.faults = faults;
   }
 }
-
-/** Requests with a challenge consumed by their first attempt. */
-const SPENT_REQUESTS = new Set([
-  'change_password_verify',
-  'add_auth_key',
-]);
 
 /** Codes that leave a write in doubt although it is one transaction (as in the TS SDK). */
 const UNKNOWN_OUTCOME_CODES = new Set([

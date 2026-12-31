@@ -123,17 +123,7 @@ impl Client {
                     return Ok(self.resolution(db, repo, TFxMap::default()));
                 }
                 Ok(Fenced::Moved(message)) => moved = message,
-                Err(ClientError::Db {
-                    code,
-                    message,
-                    fault,
-                    ..
-                }) if code == "dictionary_mismatch"
-                    && fault.as_ref().is_some_and(|fault| {
-                        fault.code == shamir_query_types::wire::WireFaultCode::DictionaryMismatch
-                            && fault.repo.is_some()
-                    }) =>
-                {
+                Err(ClientError::Db { code, message, .. }) if code == "dictionary_mismatch" => {
                     moved = message;
                 }
                 Err(ClientError::Db { code, .. }) if code == "access_denied" && reads_only => {

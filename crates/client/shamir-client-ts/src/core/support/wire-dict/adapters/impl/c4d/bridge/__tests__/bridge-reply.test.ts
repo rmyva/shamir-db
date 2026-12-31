@@ -371,6 +371,17 @@ describe('numeric dial bridge: reply projection', () => {
     expect(projectTransactionInfo({
       tx_id: 7,
       status: 'aborted',
+      reason: { code: 34 },
+      materialized: false,
+    })).toEqual({
+      tx_id: 7n,
+      status: 'aborted',
+      reason: 'cursor_expired',
+      materialized: false,
+    });
+    expect(projectTransactionInfo({
+      tx_id: 7,
+      status: 'aborted',
       reason: { code: 2, repo: 0 },
       materialized: false,
     })).toMatchObject({

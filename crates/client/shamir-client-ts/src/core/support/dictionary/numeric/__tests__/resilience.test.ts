@@ -9,7 +9,7 @@ import { del, insert, upsert } from '../../../../builders/write/write.js';
 import { NumericSession } from '../session.js';
 import { lowerForWire } from '../executor.js';
 import { ReplyNamer } from '../name-reply.js';
-import { cacheWith, execute, fakeServer, snapshot } from './fixtures.js';
+import { cacheWith, execute, fakeServer, INC, snapshot } from './fixtures.js';
 
 const OK = async () => ({ kind: 'batch', response: { results: {} } }) as Record<string, unknown>;
 const read = execute({ r: Query.from('t').where(filter.eq('age', 1)).build() });

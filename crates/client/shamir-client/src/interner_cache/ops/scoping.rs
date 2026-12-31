@@ -2,10 +2,9 @@
 //! go out with the request, and a `dictionary_mismatch` fetches them and sends
 //! it once more, if that refusal proves that nothing was executed.
 
-use shamir_query_types::batch::refusal::Effects;
+use shamir_query_types::batch::refusal::{Effects, Outcome};
 use shamir_query_types::batch::{
     addressed_repos, field_id_op, field_id_repos, keyed_reply_repos, BatchRequest,
-    TransactionAbortReason,
 };
 use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
@@ -34,26 +33,25 @@ impl Declaration {
         reply: Result<&DbResponse, &ClientError>,
     ) -> bool {
         match reply {
-            Err(ClientError::Db { code, fault, .. }) => {
+            Err(error @ ClientError::Db { code, .. }) => {
                 !self.repos.is_empty()
                     && code == "dictionary_mismatch"
-                    && fault.as_ref().is_some_and(|fault| {
-                        fault.code == WireFaultCode::DictionaryMismatch && fault.repo.is_some()
-                    })
+                    && !error.is_outcome_unknown()
             }
             Ok(DbResponse::Batch { response } | DbResponse::TxBatch { response }) => {
+                let effects = Effects::of(request);
                 !self.repos.is_empty()
-                    && response
-                        .transaction
-                        .as_ref()
-                        .and_then(|tx| tx.abort_reason())
-                        == Some(TransactionAbortReason::DictionaryMismatch)
                     && response.transaction.as_ref().is_some_and(|tx| {
                         tx.reason.as_ref().is_some_and(|fault| {
-                            fault.code == WireFaultCode::DictionaryMismatch && fault.repo.is_some()
+                            fault.code == WireFaultCode::DictionaryMismatch
+                                && effects.refused_with_scope_marker(
+                                    Some(fault.code),
+                                    false,
+                                    fault.repo.is_some(),
+                                ) == Outcome::NotApplied
                         })
                     })
-                    && !Effects::of(request).administers()
+                    && !effects.administers()
             }
             _ => false,
         }

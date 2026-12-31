@@ -548,14 +548,32 @@ fn a_call_dictionary_fence_is_known_but_an_inner_function_refusal_is_not() {
     let inner = refusal_for(WireFaultCode::InvalidRequest, false).of_request(&request);
     assert!(inner.is_outcome_unknown(), "{inner}");
     assert!(!inner.is_retryable(), "{inner}");
+
+    let mut noncall = Batch::new();
+    noncall.unsubscribe("a", 1);
+    noncall.unsubscribe("b", 2);
+    let noncall = execute(&mut noncall);
+    let unmarked_noncall =
+        refusal_for(WireFaultCode::DictionaryMismatch, false).of_request(&noncall);
+    assert!(!unmarked_noncall.is_outcome_unknown(), "{unmarked_noncall}");
 }
 
 #[test]
 fn a_call_can_be_refused_by_a_dictionary_after_it_wrote() {
     let mut call = Batch::new();
     call.call("c", "f", Vec::<i64>::new());
-    let request = execute(&mut call);
-    assert!(refused(&request, "timeout").is_outcome_unknown());
+    let call = execute(&mut call);
+    for code in ["dictionary_mismatch", "timeout"] {
+        assert!(refused(&call, code).is_outcome_unknown(), "{code}");
+    }
+
+    let mut batch = Batch::new();
+    batch.unsubscribe("a", 1);
+    batch.unsubscribe("b", 2);
+    let batch = execute(&mut batch);
+    assert!(!refused(&batch, "dictionary_mismatch").is_outcome_unknown());
+    // The operations before the deadline stay.
+    assert!(refused(&batch, "timeout").is_outcome_unknown());
 }
 
 #[test]

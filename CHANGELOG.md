@@ -94,25 +94,36 @@ What changed for those who built from source before is in
   dropped it, so the rule had no default and an insert without a required field failed. A
   rule object that has no default leaves the member out instead of `default: null`; the
   rules `getTableSchema` gives do so (#2811).
-- All clients: a refusal that is told as "nothing was written" now proves it, by one rule for
-  the Rust, TypeScript and Node clients and the named form. `is_outcome_unknown()` and
-  `isOutcomeUnknown(error)` are now true, and the refusal is not retryable, for
-  `wal_requires_reopen`; for `unknown_table` and `server_busy` when a `subscribe` stands beside
-  a write; for `dictionary_mismatch` of a batch with a `call`; for one administrative operation
-  or request (`rename_index`, `create_scram_user`, …) unless the code comes before its first
-  step; for `tx_commit` refused with `tx_not_found`; for an aborted batch that also holds an
-  administrative operation. They are now false for `timeout` and `schema_migration_in_doubt` of
-  one operation on records or of a transaction, and for every refusal of a request that only
-  reads. `unknownOutcome` of a refusal in TypeScript and Node is always `true` or `false`. The
-  shell prints the unknown ones as `outcome_unknown` and ends with 7 (#2838).
-- Rust client: what the client refuses before it sends anything is `ClientError::NotSent`, no
-  longer `ClientError::Protocol`, for which `is_outcome_unknown()` is true (#2838).
-- TypeScript and Node clients: the rules `getTableSchema` and `describeTable` give have the form
-  `setTableSchema` takes. An expression or a list as `default`, and a map or a float in `one_of`,
-  came in the form of the codec, with field ids inside, or the reply could not be read. A whole
-  number that is stored as a float comes back as `float(n)`, in `min` and `max` too, also from
-  `fromNamedReply`; it computes and prints as its number. A part of a default that no request can
-  say is `{ $unnamed: … }` (#2852).
+- Refusal outcomes and retries depend on the request path, not one blanket
+  cross-client rule. For a batch containing a `call`, an unmarked
+  `dictionary_mismatch` is outcome-unknown and is not retried. A marked outer
+  repository-scope fence proves the batch did not start and permits one retry
+  even with a `call`; the marker is not required for every safe retry of batches
+  without a `call`, which follow each client's normal refusal rules. Rust
+  `execute_named` still does not retry batches carrying typed schema field ids.
+  Raw `tx_commit` and named-form commit requests treat `tx_not_found`,
+  `tx_wrong_db` and `access_denied` as outcome-unknown, as they do a commit
+  `timeout`. Managed single-transaction commits (`Transaction::commit` in Rust
+  and `db.tx()` in TypeScript/Node) classify those three refusals from that
+  commit attempt as nothing applied, but do not make a commit timeout known.
+  `wal_requires_reopen`; `unknown_table` and `server_busy` beside a write and
+  `subscribe`; and administrative operations refused after their first step
+  remain outcome-unknown. A refused read-only request is known not to have
+  written. For an aborted transactional batch containing administrative
+  operations, Rust `execute_transactional` converts
+  `ClientError::TransactionOutcome` to `ClientError::Db` with an unknown
+  outcome; TypeScript and Node keep the aborted reply, while named form reports
+  unknown outcome when administrative effects may survive. The shell prints
+  unknown outcomes as `outcome_unknown` and exits 7 (#2838).
+- Rust client: the client refusal before sending is now `ClientError::NotSent`,
+  not `ClientError::Protocol`, whose `is_outcome_unknown()` is true (#2838).
+- TypeScript and Node clients: schema reads preserve the shape accepted by
+  `setTableSchema`, keeping field names and expressions intact. A literal document
+  schema default has no named-form representation and is explicitly refused there.
+  A whole-number float in a schema rule is returned as `float(n)`, including `min`
+  and `max`, and from `fromNamedReply`; it coerces and prints like its numeric value,
+  but is a wrapper, not strictly equal (`===`) to a primitive number. Defaults with
+  no named representation contain `{ $unnamed: … }` (#2852).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -123,11 +134,6 @@ What changed for those who built from source before is in
   differs from the url is refused, as are more than 1024 request headers. On Windows
   revoked certificates are no longer detected, and a public root certificate that is
   not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
-- TypeScript/Node: the literal document variant of a schema default has no named JSON form; the named form now explicitly refuses it with the limit named instead of a generic expression refusal (#2838).
-- TypeScript/Node: a whole-number float returned by schema reads has `Symbol.toPrimitive`, so it computes and prints as its number without losing its float marker when sent again (#2838).
-- Rust: only `execute_transactional` maps an aborted transactional batch containing an administrative operation to `ClientError::Db` with an unknown outcome. TypeScript/Node return the aborted reply without adding that Rust-specific hint; the named form does not synthesize a Rust client error (#2838).
-- TypeScript/Node: aggregate inputs explicitly accept wire-legal `null`; the aggregate constructors preserve their discriminated public types so spreading `select.count()` and `select.aggregateFn()` accepts that null without `any` (#2838).
-- Fixed spacing in the named-vector `found` helper (`replies.ts`).
 - Administrative shell: an ambiguous refused write is reported as `outcome_unknown` (exit 7), with its allowlisted stable `server_code` shown beside it. A lost reply is described separately from a refusal that replied but may have partial effects; unknown server strings remain redacted (#2838).
 - Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
@@ -168,8 +174,12 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
-- Clients: a batch with a `call` that is refused with `dictionary_mismatch` is not sent a second
-  time. The refusal can come from a request of the function, after it wrote (#2838).
+- A `dictionary_mismatch` retry follows each client's refusal rules; a marker
+  is not needed for every safe retry. For a batch containing a `call`, only the
+  server's `repo` marker on an outer repository-scope fence proves no operation
+  ran and allows retry. Without it, the mismatch may come from the function
+  after it wrote. Rust `execute_named` also stops instead of retrying batches
+  with typed schema field ids from an earlier read (#2838).
 - Clients: field names of a repository that takes over a name in the same batch (`rename_repo` to
   it; in TypeScript and Node also `create_repo` after `drop_repo`) are refused before anything is
   sent. They were lowered with the dictionary of the repository that is gone; the server did

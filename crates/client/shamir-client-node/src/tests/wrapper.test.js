@@ -166,7 +166,7 @@ test('raw createScramUser does not infer unknown from unknown fault code 128', a
   response = errorBuf(128);
   await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error =>
     error instanceof wrapper.ShamirDbError && error.code === 'unknown_fault(128)'
-      && error.unknownOutcome === undefined && wrapper.isOutcomeUnknown(error));
+      && wrapper.isOutcomeUnknown(error));
 });
 test('native refusal metadata keeps spent challenges and marked dictionary controls safe', async () => {
   const { Batch, Query, call } = await import('@shamir/client');
@@ -206,39 +206,45 @@ test('native refusal metadata keeps spent challenges and marked dictionary contr
   assert.strictEqual(await numeric.refused(unmarked, callRequest), unmarked);
   assert.equal(unmarked.unknownOutcome, false);
 
-  response = errorBuf(2, { 2: 0 });
-  let markedFence;
-  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error => {
-    markedFence = error;
-    return error instanceof wrapper.ShamirDbError && error.repo === 0 && error.unknownOutcome === undefined;
-  });
+  const markedFence = new wrapper.ShamirDbError('dictionary_mismatch', '');
+  numeric.serverRefusals.set(markedFence, { repo: 0 });
   assert.strictEqual(await numeric.refused(markedFence, callRequest), markedFence);
+  assert.equal(markedFence.repo, 0);
   assert.equal(markedFence.unknownOutcome, false);
 
-  response = errorBuf(2);
-  let unmarkedCall;
-  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error => {
-    unmarkedCall = error;
-    return error instanceof wrapper.ShamirDbError && error.repo === undefined && error.unknownOutcome === undefined;
-  });
+  const unmarkedCall = new wrapper.ShamirDbError('dictionary_mismatch', '');
+  numeric.serverRefusals.set(unmarkedCall, {});
   assert.strictEqual(await numeric.refused(unmarkedCall, callRequest), unmarkedCall);
+  assert.equal(unmarkedCall.repo, undefined);
   assert.equal(unmarkedCall.unknownOutcome, true);
   assert.equal(unmarkedCall.retryable, false);
 
-  response = errorBuf(2);
-  let unmarkedRead;
-  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error => {
-    unmarkedRead = error;
-    return error instanceof wrapper.ShamirDbError && error.unknownOutcome === undefined;
-  });
+  const unmarkedRead = new wrapper.ShamirDbError('dictionary_mismatch', '');
+  numeric.serverRefusals.set(unmarkedRead, {});
   assert.strictEqual(await numeric.refused(unmarkedRead, readRequest), unmarkedRead);
   assert.equal(unmarkedRead.unknownOutcome, false);
 
-  const retry = Object.assign(new wrapper.ShamirDbError('server_busy', ''), { unknownOutcome: true });
-  numeric.serverRefusals.set(retry, []);
-  assert.strictEqual(await numeric.refused(retry, { op: 'execute', batch: {} }), retry);
-  assert.equal(retry.retryable, false);
-  assert.equal(retry.clientAction, undefined);
+  const unknown = Object.assign(new wrapper.ShamirDbError('server_busy', ''), {
+    unknownOutcome: true,
+    clientAction: 'retry_with_backoff',
+  });
+  numeric.serverRefusals.set(unknown, []);
+  assert.strictEqual(await numeric.refused(unknown, { op: 'execute', batch: {} }), unknown);
+  assert.equal(unknown.retryable, false);
+  assert.equal(unknown.clientAction, undefined);
+
+  assert.strictEqual(wrapper.SPENT_REQUESTS, numeric.SPENT_REQUESTS);
+  for (const op of numeric.SPENT_REQUESTS) {
+    const retry = Object.assign(new wrapper.ShamirDbError('server_busy', ''), {
+      unknownOutcome: false,
+      clientAction: 'retry_with_backoff',
+    });
+    numeric.serverRefusals.set(retry, []);
+    assert.strictEqual(await numeric.refused(retry, { op }), retry);
+    assert.equal(retry.unknownOutcome, false);
+    assert.equal(retry.retryable, false);
+    assert.equal(retry.clientAction, undefined);
+  }
 });
 test('a nesting refusal keeps its limit and is not retryable', async () => {
   response = errorBuf(85, { 9: 64 });

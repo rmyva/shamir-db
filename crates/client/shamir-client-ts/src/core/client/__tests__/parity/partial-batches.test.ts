@@ -13,10 +13,12 @@ import { isOutcomeUnknown, RestHttpError, ShamirDbError } from '../../../support
 import { createNumericExecutor } from '../../../support/dictionary/numeric/executor.js';
 import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import { createDb, createTable, renameIndex, renameTable } from '../../../builders/ddl/index.js';
+import { filter } from '../../../builders/read/filter.js';
+import { Query } from '../../../builders/read/query.js';
 import { subscribe, unsubscribeOp } from '../../../builders/stream/subscribe.js';
 import { Batch } from '../../../builders/write/batch.js';
 import { SPENT_REQUESTS, refusedRequest } from '../../api/repeatable.js';
-import { openSession, reply, request } from './harness.js';
+import { batchReply, INC, openSession, reply, request, soleOp } from './harness.js';
 
 const OUTCOME_RULES = new URL(
   '../../../../../../../../docs/guide-docs/client-server-protocol-spec/request_outcome_rules.json',
@@ -231,6 +233,43 @@ describe('a refused batch', () => {
     ) as ShamirDbError;
     expect(error.repo).toBe(0);
     expect(isOutcomeUnknown(error)).toBe(false);
+  });
+
+  it('retries a marked outer WireFault.repo fence once, even for a call', async () => {
+    const s = await openSession();
+    open.push(s);
+    const call = s.client.execute('app', {
+      id: 1,
+      queries: {
+        c: { call: 'f', repo: 'main', params: [] },
+        r: Query.from('items').where(filter.eq('qty', 1)).build(),
+      },
+    });
+
+    const first = await request(s);
+    expect(first['op']).toBe('execute');
+    const firstScopes = (first['batch'] as { scopes: [string, Uint8Array][] }).scopes;
+    expect(firstScopes).toHaveLength(1);
+    expect(firstScopes[0]?.[0]).toBe('main');
+    expect(firstScopes[0]?.[1]).toEqual(INC);
+    reply(s, { kind: 'error', code: 'dictionary_mismatch', repo: 0 });
+
+    const dump = await request(s, 2);
+    expect(soleOp(dump)['variant']).toBe('interner_dump');
+    const refreshed = new Uint8Array(16).fill(0x22);
+    reply(s, batchReply({ typedReply: 21, '0': 60, '1': refreshed, '2': 2n,
+      '3': [[1n, 'name'], [2n, 'qty']] }), 2);
+
+    const retry = await request(s, 3);
+    expect(retry['op']).toBe('execute');
+    const retryScopes = (retry['batch'] as { scopes: [string, Uint8Array][] }).scopes;
+    expect(retryScopes).toHaveLength(1);
+    expect(retryScopes[0]?.[0]).toBe('main');
+    expect(retryScopes[0]?.[1]).toEqual(refreshed);
+    reply(s, { kind: 'batch', response: { id: 1, results: {}, execution_plan: [], execution_time_us: 0 } }, 3);
+    const result = await call;
+    expect(result.results).toEqual({});
+    expect(s.requestFrames()).toHaveLength(3);
   });
 
   it('leaves an unmarked outer dictionary refusal unknown and does not retry a call', async () => {
