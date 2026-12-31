@@ -16,7 +16,7 @@ pub(crate) use commit::{commit_implicit, commit_implicit_with_cancel};
 // implicit insert/upsert arms inside `crate::query::batch` — re-exported at
 // that bounded visibility, matching their definition visibility.
 pub(in crate::query::batch) use commit::commit_implicit_with_cancel_probed;
-pub(in crate::query::batch) use propagation::{attach, execute_plan, filter, stamp};
+pub(in crate::query::batch) use propagation::{attach, execute_plan, filter, is_selected, stamp};
 
 #[cfg(test)]
 mod tests;

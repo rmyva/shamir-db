@@ -134,7 +134,7 @@ async fn push_sink_reserves_and_the_writer_holds_the_charge_while_parked() {
     let (server, mut client) = io_duplex(8);
     let (_reader, mut writer_half) = TcpFramer::new(server).split();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let sink = MpscPushSink::new(tx.clone(), budget.clone(), session);
+    let sink = MpscPushSink::new(tx.clone(), budget.clone(), session, MAX_FRAME_SIZE_DEFAULT);
 
     // Edge first: from an EMPTY ledger, f+1 (one data byte, same seq)
     // is refused while the slot stays free.
@@ -226,8 +226,18 @@ fn full_or_closed_queue_and_teardown_never_leak_reservations() {
     // cap = 4f, share 2f: each session could hold two pushes.
     let budget = ByteBudget::new(Some(4 * f));
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-    let a = MpscPushSink::new(tx.clone(), budget.clone(), [0x3Au8; 32]);
-    let b = MpscPushSink::new(tx.clone(), budget.clone(), [0x3Bu8; 32]);
+    let a = MpscPushSink::new(
+        tx.clone(),
+        budget.clone(),
+        [0x3Au8; 32],
+        MAX_FRAME_SIZE_DEFAULT,
+    );
+    let b = MpscPushSink::new(
+        tx.clone(),
+        budget.clone(),
+        [0x3Bu8; 32],
+        MAX_FRAME_SIZE_DEFAULT,
+    );
 
     a.try_push(encode_push(&push).expect("encode"))
         .expect("queued");
@@ -263,7 +273,12 @@ async fn two_sessions_share_the_budget_and_pushes_arrive_contiguous() {
     let (server_a, client_a) = io_duplex(8);
     let (_reader_a, mut writer_a_half) = TcpFramer::new(server_a).split();
     let (tx_a, mut rx_a) = tokio::sync::mpsc::channel(4);
-    let sink_a = MpscPushSink::new(tx_a.clone(), budget.clone(), [0x4Au8; 32]);
+    let sink_a = MpscPushSink::new(
+        tx_a.clone(),
+        budget.clone(),
+        [0x4Au8; 32],
+        MAX_FRAME_SIZE_DEFAULT,
+    );
     for seq in 1..=2u64 {
         sink_a
             .try_push(encode_push(&SubscriptionPush::event(9, seq, vec![0x62])).expect("encode"))
@@ -286,7 +301,12 @@ async fn two_sessions_share_the_budget_and_pushes_arrive_contiguous() {
     let (server_b, mut client_b) = io_duplex(8);
     let (_reader_b, mut writer_b_half) = TcpFramer::new(server_b).split();
     let (tx_b, mut rx_b) = tokio::sync::mpsc::channel(4);
-    let sink_b = MpscPushSink::new(tx_b.clone(), budget.clone(), [0x4Bu8; 32]);
+    let sink_b = MpscPushSink::new(
+        tx_b.clone(),
+        budget.clone(),
+        [0x4Bu8; 32],
+        MAX_FRAME_SIZE_DEFAULT,
+    );
     sink_b
         .try_push(encode_push(&SubscriptionPush::event(9, 1, vec![0x71])).expect("encode"))
         .expect("session B fits its own share");
@@ -357,9 +377,19 @@ fn prepared_push_reserves_once_and_retries_only_the_slot() {
     // cap = 4f, each session's share 2f.
     let budget = ByteBudget::new(Some(4 * f));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    let sink = Arc::new(MpscPushSink::new(tx.clone(), budget.clone(), [0x5Au8; 32]));
+    let sink = Arc::new(MpscPushSink::new(
+        tx.clone(),
+        budget.clone(),
+        [0x5Au8; 32],
+        MAX_FRAME_SIZE_DEFAULT,
+    ));
     let dyn_sink: Arc<dyn PushSink> = sink;
-    let other = MpscPushSink::new(tx.clone(), budget.clone(), [0x5Bu8; 32]);
+    let other = MpscPushSink::new(
+        tx.clone(),
+        budget.clone(),
+        [0x5Bu8; 32],
+        MAX_FRAME_SIZE_DEFAULT,
+    );
 
     // Fill the single slot with an independently accounted message first.
     other
@@ -416,7 +446,7 @@ fn refused_prepare_charges_nothing_and_drops_the_frame() {
     let f = push_wire(&push).len() + 4;
     let budget = ByteBudget::new(Some(2 * f));
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let sink = MpscPushSink::new(tx, budget.clone(), [0x6Au8; 32]);
+    let sink = MpscPushSink::new(tx, budget.clone(), [0x6Au8; 32], MAX_FRAME_SIZE_DEFAULT);
 
     // One byte over the session share: refused at prepare time.
     let bigger = SubscriptionPush::event(3, 1, vec![0x61, 0x62]);
@@ -437,4 +467,27 @@ fn refused_prepare_charges_nothing_and_drops_the_frame() {
     assert_eq!(budget.used(), f, "the earlier charge is untouched");
     drop(prepared);
     assert_eq!(budget.used(), 0);
+}
+
+/// A push over the frame of the writer is refused before it is charged; one that
+/// fills the frame goes out.
+#[test]
+fn a_push_without_room_in_a_frame_is_refused_and_not_charged() {
+    let push = SubscriptionPush::event(3, 1, vec![0x61]);
+    let max_frame = push_wire(&push).len();
+    let budget = ByteBudget::new(Some(1024 * 1024));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let sink = MpscPushSink::new(tx, budget.clone(), [0x7Au8; 32], max_frame);
+
+    let fits = encode_push(&push).expect("encode");
+    assert_eq!(sink.max_push_bytes(), Some(fits.len()));
+    let longer = SubscriptionPush::event(3, 1, vec![0x61, 0x62]);
+    let longer = encode_push(&longer).expect("encode");
+    assert_eq!(longer.len(), fits.len() + 1);
+
+    assert!(sink.try_push(longer).is_err());
+    assert_eq!(budget.used(), 0);
+    assert!(rx.try_recv().is_err(), "nothing reaches the writer");
+    sink.try_push(fits).expect("a push that fills the frame");
+    assert!(rx.try_recv().is_ok());
 }

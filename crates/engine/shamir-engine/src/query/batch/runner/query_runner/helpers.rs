@@ -531,7 +531,7 @@ pub(in crate::query::batch) fn plan_abort_reason(error: &BatchError) -> Transact
                 Some(reason) => reason,
                 None => {
                     log::warn!(
-                        "unregistered batch-error code {:?} on a plan-stage abort ({}); mapping to the safe `internal` wire fault",
+                        "unregistered batch-error code {} on a plan-stage abort ({}); mapping to the safe `internal` wire fault",
                         log_text(code),
                         log_text(error)
                     );

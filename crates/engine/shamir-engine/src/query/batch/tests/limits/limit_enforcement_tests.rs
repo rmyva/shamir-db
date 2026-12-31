@@ -180,6 +180,7 @@ async fn limit_enforcement_policy_page_size_boundary() {
             ..BatchLimits::CEILING
         },
         enforce_result_size: false,
+        max_reply_bytes: None,
     };
     for mode in 0..3 {
         for limit in [11, 10] {
@@ -307,6 +308,7 @@ fn limit_enforcement_root_clamps_every_field_to_ceiling() {
             read_visibility_timeout_ms: 5000,
             caps,
             enforce_result_size: false,
+            max_reply_bytes: None,
         });
         assert_eq!(auth.root_scope().limits(), &BatchLimits::CEILING);
     }

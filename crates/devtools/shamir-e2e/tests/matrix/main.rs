@@ -8,8 +8,8 @@
 //! (`browser/webtransport/`). `ops/`: interactive
 //! transactions, superuser and HMAC-signed operations, logout and kick,
 //! revocations, the nesting limits, database REST, access settings carried by a
-//! logical export, and data replies (`ops/data/`: computed numbers, dictionary delivery, user
-//! dictionary, write refusals).
+//! logical export, and data replies (`ops/data/`: computed numbers, dictionary delivery, a reply
+//! over one frame, user dictionary, write refusals).
 
 mod browser;
 mod common;

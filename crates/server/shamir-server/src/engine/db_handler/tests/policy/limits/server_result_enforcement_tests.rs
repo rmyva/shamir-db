@@ -18,6 +18,8 @@ use shamir_query_builder::query::Query;
 use shamir_query_builder::write::insert;
 use shamir_query_types::batch::{BatchLimits, BatchRequest, BatchResponse};
 use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
+use shamir_query_types::wire::WireFaultCode;
+use shamir_sync::connection::with_reply_room;
 
 use crate::config::QueryLimitsConfig;
 use crate::db_handler::config::QueryLimitsCap;
@@ -228,5 +230,59 @@ async fn server_result_enforcement_below_cap_commits_and_filters_intermediate() 
 async fn server_result_enforcement_false_preserves_over_cap_batch() {
     let (handler, observer) = fixture(false).await;
     assert_committed_marker(execute(&handler, materializing_batch(&handler, 2).await).await);
+    assert_eq!(marker_count(&observer).await, 1);
+}
+
+/// Insert a marker, then read the long row and show it.
+async fn marker_and_long_reply(handler: &ShamirDbHandler, transactional: bool) -> BatchRequest {
+    let (resolver, scope) = repo_scope(handler).await;
+    let mut batch = Batch::new();
+    batch.scopes([scope]);
+    if transactional {
+        batch.transactional();
+    }
+    batch.limits(BatchLimits::CEILING);
+    let marker = batch.insert(
+        "marker",
+        insert("markers")
+            .row(doc! { "name" => "written" })
+            .build(resolver.as_ref())
+            .expect("marker insert builds"),
+    );
+    let read = batch.query("long", Query::from("items").build().expect("read query"));
+    batch.after(&read, &marker);
+    batch.build()
+}
+
+/// Less than the long row takes; the caps of the server and the request allow it.
+const ROOM: usize = 3_000;
+
+async fn assert_too_large_for_a_frame(handler: &ShamirDbHandler, request: BatchRequest) {
+    match with_reply_room(ROOM, execute(handler, request)).await {
+        DbResponse::Error { fault } => assert_eq!(fault.code, WireFaultCode::ResultTooLarge),
+        other => panic!("expected the refusal of the size, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_whose_reply_has_no_room_in_a_frame_is_not_committed() {
+    let (handler, observer) = fixture(true).await;
+    let request = marker_and_long_reply(&handler, true).await;
+    assert_too_large_for_a_frame(&handler, request).await;
+    assert_eq!(marker_count(&observer).await, 0);
+
+    // The same work with a short reply is committed.
+    let request = materializing_batch(&handler, 1).await;
+    assert_committed_marker(with_reply_room(ROOM, execute(&handler, request)).await);
+    assert_eq!(marker_count(&observer).await, 1);
+}
+
+// Each operation commits by itself: the write stays, and every client reads the
+// code as an unknown outcome.
+#[tokio::test]
+async fn a_plain_batch_whose_reply_has_no_room_in_a_frame_has_run() {
+    let (handler, observer) = fixture(true).await;
+    let request = marker_and_long_reply(&handler, false).await;
+    assert_too_large_for_a_frame(&handler, request).await;
     assert_eq!(marker_count(&observer).await, 1);
 }

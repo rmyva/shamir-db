@@ -464,7 +464,22 @@ after execution and subscription activation. It can therefore follow committed
 writes and discard the transaction metadata: **it is not proof of rollback and
 not a blind-retry guarantee**. Reconcile the outcome before issuing writes
 again. Serialized cursor page rejection is `cursor_page_too_large`, not
-`result_too_large`. Sources:
+`result_too_large`.
+
+The bound is the lowest of the request's `max_result_size`, the server's
+`max_result_size_bytes` and, on a stream connection, one frame (16 MiB). What a
+reply over it leaves behind:
+
+| Request | Effect |
+|---|---|
+| Reads, lists, `changes_since` | none; ask for less |
+| Transactional `Execute` | none when the results alone are over the bound: refused before the commit. It is committed when only the receipt and the envelope pass the bound, or with `enforce_result_size: false`. Administrative operations stay in effect either way |
+| Plain `Execute` | all operations, or only those before the refusal |
+| `TxExecute` | the transaction is rolled back and its handle is gone; administrative operations stay in effect |
+| `CreateCursor`, `FetchNext` | none; no cursor is opened, an open one stays in place |
+
+The first four rows share the code `result_too_large`, so the clients call the
+outcome of an `Execute` with a write unknown. Sources:
 `crates/server/shamir-server/src/engine/db_handler/handler`,
 `crates/server/shamir-server/src/engine/db_handler/cursor_handlers`.
 
