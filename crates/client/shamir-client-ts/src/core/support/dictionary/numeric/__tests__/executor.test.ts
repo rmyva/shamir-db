@@ -2,8 +2,10 @@
 
 import { describe, expect, it } from 'vitest';
 import { createNumericExecutor, decodeReplResponse, encodeReplRequest } from '../../../../../numeric.js';
+import { migrationFloat as float } from '../../../../builders/admin/schema-migration/model/float.js';
 import { filter } from '../../../../builders/read/filter.js';
 import { Query } from '../../../../builders/read/query.js';
+import { insert, upsert } from '../../../../builders/write/write.js';
 import { sliceCodec } from '../../../wire-dict/adapters/slice-codec.js';
 import { StrictReader } from '../../../wire-dict/primitives/reader.js';
 import { WireWriter } from '../../../wire-dict/primitives/writer.js';
@@ -62,6 +64,28 @@ describe('a batch the lowering refuses', () => {
     const batch = { id: 1, queries: { r: Query.from('users').where(where).build() } };
     await expect(executor.execute('app', batch)).rejects.toMatchObject({ code: 'validation' });
     expect(sent).toBe(1);
+  });
+
+  const missing = undefined as never;
+  const copiedFloat = Object.assign(Object.create(Object.getPrototypeOf(float(5)) as object), { value: 5 }) as never;
+
+  it.each<[what: string, write: object, reason: RegExp, dumps: number]>([
+    ['a missing record', insert('users', [{ age: 1 }, missing]), /a required member cannot be undefined/, 0],
+    ['a record that is no plain object', insert('users', new Date(0) as never), /plain objects only/, 0],
+    ['a missing value in a key', upsert('users', { age: missing }, { age: 1 }), /a required member cannot be undefined/, 0],
+    ['a copied float', upsert('users', { age: 1 }, { age: copiedFloat }), /call float after copying/, 1],
+  ])('says why to a client that has no dictionary yet: %s', async (_, write, reason, dumps) => {
+    let sent = 0;
+    const executor = createNumericExecutor({
+      async execute() {
+        sent += 1;
+        return response([{ typedReply: 21, '0': 60, '1': INC, '2': 1n, '3': [[1n, 'age']] }]);
+      },
+    });
+    await expect(executor.execute('app', { id: 1, queries: { w: write } })).rejects.toMatchObject({
+      code: 'validation', detail: expect.stringMatching(reason),
+    });
+    expect(sent).toBe(dumps);
   });
 });
 

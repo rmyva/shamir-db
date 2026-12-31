@@ -624,6 +624,22 @@ function lowerSubscriptionSource(value: unknown, ctx: BridgeContext, lower: Lowe
   return out;
 }
 
+function refuseUndeclared(): never {
+  shapeError('InsertOp values requires a dictionary scope: field names are lowered to FieldIds, never a placeholder');
+}
+
+/**
+ * Stands where no dictionary was given. A client asks for one only when a
+ * request names a field, so a record that is refused before its first name has
+ * to say why it is refused, not that a dictionary is missing.
+ */
+const NO_DICTIONARY: BridgeDictionary = {
+  repo: refuseUndeclared,
+  incarnation: refuseUndeclared,
+  field: refuseUndeclared,
+  touch: refuseUndeclared,
+};
+
 /**
  * `InsertOp` (FK1-D §8, task #2333): the builder's `values` row maps lower
  * to id-keyed msgpack rows — the wire member `records_idmsgpack`
@@ -659,13 +675,11 @@ function lowerInsertOp(value: unknown, ctx: BridgeContext, lower: LowerFn): Reco
     }
     if (key === 'values') {
       if (!Array.isArray(raw)) shapeError('InsertOp values requires an array of rows');
-      const dictionary = rowDictionary;
-      if (dictionary === undefined) {
-        shapeError('InsertOp values requires a dictionary scope: field names are lowered to FieldIds, never a placeholder');
-      }
       // Of a record a field may be missing, not the record.
       if (raw.includes(undefined)) shapeError('InsertOp.values: a required member cannot be undefined');
-      out['records_idmsgpack'] = raw.map((row) => lowerInsertRowWithTouch(row, dictionary as BridgeDictionary, lower, rowCtx));
+      const dictionary = rowDictionary ?? NO_DICTIONARY;
+      out['records_idmsgpack'] = raw.map((row) => lowerInsertRowWithTouch(row, dictionary, lower, rowCtx));
+      if (rowDictionary === undefined) refuseUndeclared();
       continue;
     }
     const field = table.fields.find((candidate) => candidate.wire === key);

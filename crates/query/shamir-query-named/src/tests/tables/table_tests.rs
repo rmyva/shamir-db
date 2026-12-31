@@ -95,12 +95,16 @@ fn text<'v>(value: &'v Value, member: &str) -> &'v str {
 }
 
 fn members(owner: &Value) -> String {
-    let mut out = String::new();
+    let mut numbered = Vec::new();
     for (index, field) in list(owner, "fields").iter().enumerate() {
         let id = ["numeric_id", "id"]
             .iter()
-            .find_map(|name| field[name].as_u64())
-            .unwrap_or(index as u64);
+            .find_map(|name| field[name].as_u64());
+        numbered.push((id.unwrap_or(index as u64), field));
+    }
+    numbered.sort_by_key(|(id, _)| *id);
+    let mut out = String::new();
+    for (id, field) in numbered {
         let name = field["wire"]
             .as_str()
             .unwrap_or_else(|| text(field, "name"));
@@ -301,6 +305,30 @@ fn the_tables_read_and_name_only_known_types() {
         unknown.extend(names.iter().map(|name| format!("{owner}: {name}")));
     }
     assert!(unknown.is_empty(), "{unknown:?}");
+}
+
+/// The codecs write the members of a map ascending by number, and a request is
+/// written in the order of the tables: another one would be other bytes.
+#[test]
+fn members_stand_in_the_order_of_their_numbers() {
+    let mut wrong = Vec::new();
+    for (owner, def) in &tables().unwrap().types {
+        let groups: Vec<&[Field]> = match def {
+            TypeDef::Struct(fields) => vec![fields],
+            TypeDef::Enum(def) => {
+                let variants = def.variants.iter();
+                variants.map(|variant| variant.fields.as_slice()).collect()
+            }
+            TypeDef::Newtype(_) => continue,
+        };
+        for fields in groups {
+            if !fields.windows(2).all(|pair| pair[0].id < pair[1].id) {
+                let names: Vec<_> = fields.iter().map(|field| (field.id, field.name)).collect();
+                wrong.push(format!("{owner}: {names:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// The members of every struct and of every variant that has some, of those a

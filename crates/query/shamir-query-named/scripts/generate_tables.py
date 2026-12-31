@@ -32,15 +32,21 @@ def facts_of(field: dict) -> str:
     return ";".join(out)
 
 
-def member(index: int, field: dict) -> str:
-    number = field.get("numeric_id", field.get("id", index))
+def member(number: int, field: dict) -> str:
     parts = [str(number), field.get("wire", field["name"]), type_text(field["type"])]
     facts = facts_of(field)
     return " ".join(parts + ([facts] if facts else []))
 
 
 def members(owner: dict) -> str:
-    return "".join(f" | {member(i, f)}" for i, f in enumerate(owner.get("fields", [])))
+    """Ascending by number, as every codec writes them. The dictionary lists them
+    as the Rust type declares them, which may be another order."""
+    numbered = [
+        (field.get("numeric_id", field.get("id", index)), field)
+        for index, field in enumerate(owner.get("fields", []))
+    ]
+    numbered.sort(key=lambda entry: entry[0])
+    return "".join(f" | {member(number, field)}" for number, field in numbered)
 
 
 def form(entry: dict) -> str:

@@ -12,7 +12,7 @@ use shamir_query_types::admin::observe::ReadLogReply;
 use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_tx::CancelHandle;
 use tokio::sync::oneshot;
-use tokio::time::{advance, pause, Instant};
+use tokio::time::{timeout, Instant};
 
 use super::{Answer, Deadline};
 use crate::db_handler::ShamirDbHandler;
@@ -85,7 +85,8 @@ async fn a_cancelled_request_is_answered_while_its_read_works() {
 }
 
 /// The client learns in time that it takes too long. The read is told to stop
-/// and gives its place back when it does.
+/// and gives its place back when it does. This runs on the real clock: a paused
+/// one stands still as long as a blocking task runs, here the read itself.
 #[tokio::test]
 async fn a_read_past_its_time_is_refused_and_keeps_its_place() {
     let handler = handler().await;
@@ -93,15 +94,16 @@ async fn a_read_past_its_time_is_refused_and_keeps_its_place() {
     let all = places.available_permits();
     let cancel = Arc::new(CancelHandle::default());
     let (Held { running, end }, read) = held();
-    pause();
-    let deadline = Deadline::of(5);
-    let time = async {
-        running.await.expect("the read works");
-        advance(Duration::from_secs(5)).await;
+    // Its time is over as soon as it has begun.
+    let deadline = Deadline {
+        at: Some(Instant::now()),
+        budget_secs: 5,
     };
     let read = handler.in_turn_off_worker(&places, &cancel, deadline, read);
-    let (answer, ()) = tokio::join!(read, time);
+    let answer = timeout(HANG_GUARD, read).await;
+    let answer = answer.expect("the deadline ends the wait for the read");
     assert_eq!(code(answer), WireFaultCode::Timeout);
+    running.await.expect("the read works");
     assert!(cancel.is_abandoned() && !cancel.is_cancelled());
     assert_eq!(places.available_permits(), all - 1);
 
