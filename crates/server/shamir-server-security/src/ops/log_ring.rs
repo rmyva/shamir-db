@@ -1,5 +1,7 @@
 //! Fixed-capacity lock-free log ring with monotonically increasing sequence ids.
+use std::error::Error;
 use std::fmt::{self, Write};
+use std::iter::successors;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +10,8 @@ use arc_swap::ArcSwapOption;
 use shamir_connect::common::crypto::try_random_bytes;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
-use tracing_subscriber::fmt::format::{DefaultFields, Writer};
+use tracing_subscriber::field::{RecordFields, VisitOutput};
+use tracing_subscriber::fmt::format::{DefaultVisitor, Writer};
 use tracing_subscriber::fmt::FormatFields;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::Layer;
@@ -285,8 +288,73 @@ impl<S: Subscriber> Layer<S> for LogRingLayer {
             LogLevel::from_tracing(metadata.level()),
             origin.as_deref().unwrap_or(metadata.target()),
             // The formatter of the log itself, so that both print the same.
-            |text| DefaultFields::new().format_fields(Writer::new(text), event),
+            |text| LogLineFields.format_fields(Writer::new(text), event),
         );
+    }
+}
+
+/// How the log and the ring print the fields of a line: as `tracing` does, but
+/// with the control characters of every value escaped. A text of a request, which
+/// a value may repeat, can then neither begin a line of its own nor steer the
+/// terminal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LogLineFields;
+
+impl<'writer> FormatFields<'writer> for LogLineFields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'writer>, fields: R) -> fmt::Result {
+        let mut line = LineVisitor(DefaultVisitor::new(writer, true));
+        fields.record(&mut line);
+        line.0.finish()
+    }
+}
+
+struct LineVisitor<'writer>(DefaultVisitor<'writer>);
+
+impl Visit for LineVisitor<'_> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.record_debug(field, &format_args!("{value}"));
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_error(&mut self, field: &Field, value: &(dyn Error + 'static)) {
+        let chain: Vec<String> = successors(Some(value), |&error| error.source())
+            .map(ToString::to_string)
+            .collect();
+        self.record_debug(field, &format_args!("{}", chain.join(": ")));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.0.record_debug(field, &OneLine(value));
+    }
+}
+
+/// Prints a value with its control characters escaped, as it comes: nothing is
+/// built of a value that the line has no room for.
+struct OneLine<'a>(&'a dyn fmt::Debug);
+
+impl fmt::Debug for OneLine<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(ControlEscaper(out), "{:?}", self.0)
+    }
+}
+
+struct ControlEscaper<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+impl fmt::Write for ControlEscaper<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let mut rest = text;
+        while let Some(at) = rest.find(char::is_control) {
+            self.0.write_str(&rest[..at])?;
+            let mut from = rest[at..].chars();
+            if let Some(control) = from.next() {
+                write!(self.0, "{}", control.escape_debug())?;
+            }
+            rest = from.as_str();
+        }
+        self.0.write_str(rest)
     }
 }
 

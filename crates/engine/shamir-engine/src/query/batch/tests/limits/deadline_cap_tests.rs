@@ -54,6 +54,7 @@ fn request_and_policy_clamp_budget_metadata_with_independent_time_enforcement() 
                 ..BatchLimits::CEILING
             },
             enforce_result_size: false,
+            max_reply_bytes: None,
         };
         let auth = Authorized::unchecked(&request, Actor::System, "test")
             .with_policy(policy)

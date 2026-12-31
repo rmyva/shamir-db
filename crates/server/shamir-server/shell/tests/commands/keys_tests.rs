@@ -205,6 +205,30 @@ fn key_source_other_than_file_or_prompt_is_refused() {
     );
 }
 
+/// `--secret-prompt` says where the login secret comes from. The key that is
+/// enrolled is another secret: it is in the file, and nothing asks for it.
+#[test]
+fn an_explicit_prompt_is_about_the_login_and_not_about_the_new_key() {
+    let root = tempfile::tempdir().expect("temp profile root");
+    let seed = [0x11; 32];
+    let expected = shamir_client::CredentialKey::from_seed(seed).fingerprint_hex();
+    let path = write_private(root.path(), "agent.seed", seed);
+    let line = format!("key enroll --user agent --key-file {path} --yes\n");
+    let (_, stderr) = scripted(&["--secret-prompt"], &line, &RefusingTerminal, root.path());
+    assert!(
+        stderr.contains(&format!("fingerprint: {expected}")),
+        "the key must be read from the file: {stderr}"
+    );
+    // The login comes next, and it has no profile here.
+    for refusal in [
+        ShellError::SecretSourceConflict,
+        ShellError::SecretTerminal,
+        ShellError::KeySourceRequired,
+    ] {
+        assert!(!stderr.contains(refusal.code()), "{stderr}");
+    }
+}
+
 /// Command ids, wire ops, confirmation flags and local validation of the
 /// `KeyCommand` shell-side type.
 #[test]

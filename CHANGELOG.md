@@ -58,6 +58,26 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### mcp-jack: guide, specification and live tests
+- The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
+  experimental listener on to the first request of an agent with the least rights, and tells what
+  to look at when it fails. The protocol is in
+  [TRANSPORT_JACK.md](docs/guide-docs/client-server-protocol-spec/TRANSPORT_JACK.md).
+- The server program is tested over real sockets with the Rust client of mcp-jack, on Linux and
+  Windows.
+- The log line `mcp-jack listener bound` names the key that callers pin, as `answer_key` with
+  `answer_key_id`. No stop of the server is needed any more to learn it; `jack-public-key` stays.
+- One address may have as many connections at once as a key requests (`max_requests_per_key`), at
+  least 16. Before, a higher setting had no effect for callers on one host.
+- Shell: `key enroll --key-file` works together with `--secret-prompt`, which asks for the login
+  password only. Before, it was refused with `secret_source_conflict`.
+- Server log: a text of a request that a line about a refusal repeats is one quoted text, and no
+  value of any line can hold a line break or another control character: they are escaped. Before,
+  the name of a database that is not there could write a whole line that looked like one of the
+  server.
+- QUIC: a server that stops while a handshake ends closes the connection with code 1, no longer
+  with the code 0 of an ordinary end.
+
 ### Log, audit log and metrics by request
 - A superuser reads the server log, the audit log and the metrics with ordinary requests:
   `read_log`, `read_audit` and `server_metrics`, in the Rust client under the same names
@@ -153,6 +173,23 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- TypeScript client: `ws` 8.23.4. A hostile server could keep a program in Node busy with crafted
+  WebSocket frames (GHSA-25qv-j4h4-x525). GHSA-8862-65x6-997w does not concern the client, which
+  does not use compression.
+- A reply over 16 MiB no longer closes its connection. Over TCP, WebSocket, QUIC and local
+  sockets a reply is one frame, and a request that raised `max_result_size` over that, or a
+  page of a cursor of large rows, lost the connection with the outcome of every other
+  request on it. Now that request alone is refused: with `result_too_large`, or
+  `cursor_page_too_large` for a page, and the cursor stays where it was. A transactional
+  batch is refused before its commit, an interactive transaction is rolled back; a plain
+  batch has run, and the clients call its outcome unknown, as before (#2851).
+- Subscriptions: a change whose whole journal event exceeds the repository journal page's
+  16 MiB byte budget normally fails before push-frame delivery, ending with `closed` alone
+  (no version or reason); resuming repeats the failure, and a smaller event-count limit does
+  not help. This differs from a record that reaches the push-frame check but is too large:
+  only that subscription ends with a versioned `gap`, `result_too_large`, then `closed`.
+  An oversized reactive result becomes `result_too_large`; a transactional reactive batch
+  may refuse before commit, while non-transactional effects may already have happened.
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

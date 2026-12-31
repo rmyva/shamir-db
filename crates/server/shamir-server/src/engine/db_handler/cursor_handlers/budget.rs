@@ -120,7 +120,8 @@ pub(super) async fn reserve_page_budget_upfront(
 }
 
 /// CR-A5 (+ CR-B2, CR-D4): gate a cursor page against BOTH the per-page
-/// byte-size cap (`query_limits.max_result_size_bytes`) and the RI-15 global
+/// byte-size cap (`query_limits.reply_cap()`: `max_result_size_bytes`, or one
+/// frame of the connection where that is less) and the RI-15 global
 /// in-flight response-byte budget, mirroring `ShamirDbHandler::execute`'s
 /// exact block (`handler.rs`'s `DbRequest::Execute` path) — measure the
 /// serialized `response` (the FULL `DbResponse::CursorPage { cursor_id,
@@ -171,7 +172,8 @@ pub(super) async fn enforce_page_budget(
     // TEST default) must stay a pure no-op, same as `execute()`'s
     // `self.byte_budget.cap().is_some()` short-circuit.
     let budget_active = handler.byte_budget.cap().is_some();
-    let cap_active = handler.query_limits.max_result_size_bytes < usize::MAX;
+    let cap = handler.query_limits.reply_cap();
+    let cap_active = cap < usize::MAX;
     if !budget_active && !cap_active {
         return Ok(None);
     }
@@ -187,13 +189,13 @@ pub(super) async fn enforce_page_budget(
         return Ok(None);
     };
 
-    if cap_active && bytes.len() > handler.query_limits.max_result_size_bytes {
+    if cap_active && bytes.len() > cap {
         // Rejected — no budget is acquired/held for a page that is never
         // going out over the wire. Drop any upfront reservation (releases
         // it back to the budget via `ByteBudgetGuard::Drop`).
         return Err(BatchError::CursorPageTooLarge {
             size: bytes.len(),
-            max: handler.query_limits.max_result_size_bytes,
+            max: cap,
         });
     }
 

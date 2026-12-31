@@ -8,7 +8,8 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/shamir-db/shamir-db"
 
 [features]
-# Exposes QuicListener::stop to dependent crates' regression tests only;
+# Exposes QuicListener::stop and what a client sees of the handshake and of the
+# close to dependent crates' regression tests only;
 # production builds never enable it.
 test-util = []
 

@@ -11,7 +11,8 @@ pub use file_reader::{
     FileChange, FileContinuation, FileLogPage, FileLogRecord, LogFileReader, LogFileSource,
 };
 pub use log_ring::{
-    global_log_ring, LogCursor, LogFilter, LogLevel, LogRecord, LogRing, LogRingLayer, LogRingPage,
+    global_log_ring, LogCursor, LogFilter, LogLevel, LogLineFields, LogRecord, LogRing,
+    LogRingLayer, LogRingPage,
 };
 pub use metrics::{
     install_metrics_recorder, installed_metrics_handle, read_metrics, read_metrics_from_exposition,

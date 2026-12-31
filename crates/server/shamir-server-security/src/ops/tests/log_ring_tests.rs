@@ -1,8 +1,8 @@
 use crate::config::LoggingConfig;
 use crate::logging::LogMask;
 use crate::ops::{
-    LogCursor, LogFileReader, LogFileSource, LogFilter, LogLevel, LogRecord, LogRing, LogRingLayer,
-    LogRingPage,
+    LogCursor, LogFileReader, LogFileSource, LogFilter, LogLevel, LogLineFields, LogRecord,
+    LogRing, LogRingLayer, LogRingPage,
 };
 use std::error::Error;
 use std::fmt;
@@ -255,7 +255,7 @@ impl Error for Outer {
     }
 }
 
-/// The same events through the real `fmt` layer without ANSI. The reader of the
+/// The same events through the `fmt` layer as the server installs it. The reader of the
 /// log file takes the printed lines apart, so ring and file give one text.
 #[test]
 fn ring_lines_equal_the_lines_that_the_log_prints() {
@@ -266,6 +266,7 @@ fn ring_lines_equal_the_lines_that_the_log_prints() {
     let subscriber = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
+                .fmt_fields(LogLineFields)
                 .with_ansi(false)
                 .with_writer(Arc::new(file)),
         )
@@ -278,6 +279,8 @@ fn ring_lines_equal_the_lines_that_the_log_prints() {
         tracing::trace!(target: "ops.test", n = 7u64, delta = -3i64, ratio = 1.5f64, on = true, "numbers");
         tracing::error!(target: "ops.test", error = &outer as &(dyn Error + 'static), "failed");
         tracing::info!(target: "ops.test", answer = 42);
+        let forged = "x\n2026-01-01T00:00:00.000000Z  INFO server: bound\r\x1b[2J\u{9b}";
+        tracing::warn!(target: "ops.test", cause = %forged, "refused: {forged}");
         let span = tracing::info_span!("sub_bridge", sub_id = 7u64, note = "}: \" {");
         span.in_scope(|| tracing::info!(target: "ops.test", key = "v: w", "in a span"));
     });
@@ -288,7 +291,7 @@ fn ring_lines_equal_the_lines_that_the_log_prints() {
         .read_page(None, &LogFilter::default(), 64 * 1024, 16)
         .expect("page");
     assert_eq!(printed.damaged_lines, 0);
-    assert_eq!(from_ring.len(), 7);
+    assert_eq!(from_ring.len(), 8);
     assert_eq!(
         from_ring
             .iter()
@@ -302,7 +305,12 @@ fn ring_lines_equal_the_lines_that_the_log_prints() {
     );
     // The comparison would also hold for two empty texts.
     assert_eq!(from_ring[0].message, r#"in a span key="v: w""#);
-    assert_eq!(from_ring[6].message, r#"plain key_id="kid-1""#);
+    assert_eq!(from_ring[7].message, r#"plain key_id="kid-1""#);
+    assert_eq!(from_ring[3].message, "failed error=outer: inner");
+    // A text of a request stays in the line that repeats it.
+    let shown = r"x\n2026-01-01T00:00:00.000000Z  INFO server: bound\r\u{1b}[2J\u{9b}";
+    let refused = format!("refused: {shown} cause={shown}");
+    assert_eq!(from_ring[1].message, refused);
 }
 
 #[test]

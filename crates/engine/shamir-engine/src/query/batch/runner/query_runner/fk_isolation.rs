@@ -233,7 +233,7 @@ pub(crate) async fn require_footprint_if_fk_child(
             // than silently skipping the requirement.
             log::warn!(
                 "F-40 fail-closed: require_footprint_if_fk_child: reverse-FK scan failed for repo \
-                 '{}' ({}) — widening footprint for table_token={table_token} anyway (cannot prove \
+                 {} ({}) — widening footprint for table_token={table_token} anyway (cannot prove \
                  non-FK-child on cache-build failure)",
                 log_text(&table_ref.repo),
                 log_text(&e)
@@ -334,7 +334,7 @@ pub(crate) async fn implicit_tx_isolation_for_fk_parent(
             // than the old permissive `Snapshot` fallback.
             log::warn!(
                 "F-40 fail-closed: implicit_tx_isolation_for_fk_parent: reverse-FK scan failed for \
-                 repo '{}' — returning Serializable anyway (cannot prove non-FK-parent on \
+                 repo {} — returning Serializable anyway (cannot prove non-FK-parent on \
                  cache-build failure)",
                 log_text(&table_ref.repo)
             );

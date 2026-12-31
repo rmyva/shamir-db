@@ -50,6 +50,7 @@ use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, ScopeTable};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 use shamir_query_types::write::DVal;
+use shamir_sync::connection::with_reply_room;
 
 use shamir_types::types::record_id::RecordId;
 
@@ -843,6 +844,17 @@ async fn get_record_rejects_result_over_max_result_bytes() {
     )
     .await;
     expect_error(resp, "result_too_large", "response over the byte cap");
+}
+
+/// Without a cap of the operator the room of one frame bounds the reply.
+#[tokio::test]
+async fn get_record_without_room_in_a_frame_is_refused() {
+    let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let session = alice_session();
+    let storage_id = insert_row_and_get_storage_id(&handler, "k005").await;
+    let request = get_record_req(&handler, storage_id).await;
+    let resp = with_reply_room(8, send(&handler, &session, request)).await;
+    expect_error(resp, "result_too_large", "reply over the room of a frame");
 }
 
 /// Same cap, but a request that is DENIED earlier (ACL) still returns

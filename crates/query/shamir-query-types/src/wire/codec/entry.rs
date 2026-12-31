@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{self, Cursor, Write};
 
 use serde::{de, de::DeserializeOwned, Serialize};
 
@@ -17,6 +17,29 @@ fn encode_indexed<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, rmp_serde
 
 pub fn wire_encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, rmp_serde::encode::Error> {
     encode_indexed(value)
+}
+
+/// Counts the bytes it is given.
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The length of what [`wire_encode`] makes of `value`, without the bytes.
+pub fn wire_encoded_len<T: Serialize + ?Sized>(
+    value: &T,
+) -> Result<usize, rmp_serde::encode::Error> {
+    let mut serializer = rmp_serde::Serializer::new(ByteCount(0));
+    value.serialize(IndexedKeys(&mut serializer))?;
+    Ok(serializer.into_inner().0)
 }
 
 fn decode_strict<T: DeserializeOwned>(

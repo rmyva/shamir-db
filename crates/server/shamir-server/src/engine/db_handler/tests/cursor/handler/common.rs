@@ -150,20 +150,24 @@ pub(super) async fn build_handler_with_rows(
 
     if n > 0 {
         let (resolver, scope) = repo_scope(&shamir, &["id", "v"]).await;
-        let mut b = Batch::new();
-        b.scopes([scope]);
-        for i in 0..n {
-            let op = insert("items")
-                .row(doc! { "id" => format!("k{i:03}"), "v" => i as i64 })
-                .build(resolver.as_ref())
-                .expect("insert builder");
-            b.insert(format!("i{i}"), op);
+        // BatchLimits caps an execution at 50 queries; seed in bounded batches
+        // so larger fixtures exercise cursor behavior, not batch admission.
+        for start in (0..n).step_by(50) {
+            let mut b = Batch::new();
+            b.scopes([scope.clone()]);
+            for i in start..(start + 50).min(n) {
+                let op = insert("items")
+                    .row(doc! { "id" => format!("k{i:03}"), "v" => i as i64 })
+                    .build(resolver.as_ref())
+                    .expect("insert builder");
+                b.insert(format!("i{i}"), op);
+            }
+            let batch = b.build();
+            shamir
+                .execute_as(owner.clone(), "app", &batch)
+                .await
+                .expect("seed rows");
         }
-        let batch = b.build();
-        shamir
-            .execute_as(owner, "app", &batch)
-            .await
-            .expect("seed rows");
     }
 
     ShamirDbHandler::new(Arc::new(shamir)).with_cursor_limits(cursor_limits)

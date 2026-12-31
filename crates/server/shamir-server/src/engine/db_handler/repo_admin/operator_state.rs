@@ -79,7 +79,7 @@
 //!    upfront RI-15 reservation when the budget AND a finite result cap
 //!    are active, one serialization of the full `DbResponse` envelope,
 //!    rejection (`result_too_large`) when it exceeds
-//!    `query_limits.max_result_size_bytes`, shrink of the reservation to
+//!    `query_limits.reply_cap()`, shrink of the reservation to
 //!    the actual size, and a stash of the exact bytes via
 //!    `byte_budget::stash_serialized_response` so
 //!    `RequestHandler::handle` reuses them instead of re-encoding.
@@ -568,7 +568,8 @@ impl ShamirDbHandler {
         //    replace it past this point, so stashing here is safe; the
         //    CR-D4 concern does not apply).
         let budget_active = self.byte_budget.cap().is_some();
-        let cap_active = self.query_limits.max_result_size_bytes < usize::MAX;
+        let cap = self.query_limits.reply_cap();
+        let cap_active = cap < usize::MAX;
         if budget_active || cap_active {
             let Ok(bytes) = encode_reply(&response) else {
                 // Mirror `execute`/`enforce_page_budget`: a serialization
@@ -585,16 +586,15 @@ impl ShamirDbHandler {
                 );
                 return response;
             };
-            if cap_active && bytes.len() > self.query_limits.max_result_size_bytes {
+            if cap_active && bytes.len() > cap {
                 // Rejected — release the pessimistic reservation; never
                 // stash the rejected payload.
                 drop(budget_guard);
                 return crate::db_handler::db_error_response(
                     "result_too_large".to_string(),
                     format!(
-                        "encoded response is {} bytes; maximum is {}",
-                        bytes.len(),
-                        self.query_limits.max_result_size_bytes
+                        "encoded response is {} bytes; maximum is {cap}",
+                        bytes.len()
                     ),
                 );
             }
@@ -861,15 +861,15 @@ impl ShamirDbHandler {
         // stashing would need a second ownership path through the generic
         // writer — and it never bypasses the cap (the reply measured and
         // the reply sent are the same value).
-        if self.query_limits.max_result_size_bytes < usize::MAX {
+        let cap = self.query_limits.reply_cap();
+        if cap < usize::MAX {
             if let Ok(bytes) = encode_reply(&response) {
-                if bytes.len() > self.query_limits.max_result_size_bytes {
+                if bytes.len() > cap {
                     return crate::db_handler::db_error_response(
                         "result_too_large".to_string(),
                         format!(
-                            "encoded response is {} bytes; maximum is {}",
-                            bytes.len(),
-                            self.query_limits.max_result_size_bytes
+                            "encoded response is {} bytes; maximum is {cap}",
+                            bytes.len()
                         ),
                     );
                 }

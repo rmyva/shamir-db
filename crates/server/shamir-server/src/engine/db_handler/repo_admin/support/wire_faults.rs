@@ -420,7 +420,7 @@ pub fn db_error_response(code: impl Into<String>, message: impl std::fmt::Displa
     // and the server-owned cause here, at warn, so a bare
     // `WireFault { code, .. }` on the client always has a matching line in
     // the server log. The cause may repeat a text of the request, and the code
-    // may be one of a stored function: both are bounded.
+    // may be one of a stored function: both are bounded and quoted.
     tracing::warn!(
         code = %log_text(&legacy_code),
         fault = fault_code.label(),

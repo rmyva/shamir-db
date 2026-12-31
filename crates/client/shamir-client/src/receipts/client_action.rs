@@ -147,7 +147,15 @@ impl Refusal {
             DbRequest::TxExecute { batch, .. } if writes_outside_transaction(batch) => {
                 (batch, true)
             }
-            _ => return Self::default(),
+            DbRequest::TxExecute { .. } => return Self::default(),
+            _ => {
+                let writes = LostOutcome::of(request) == LostOutcome::Unknown;
+                return Self {
+                    writes,
+                    all_or_nothing: writes,
+                    ..Self::default()
+                };
+            }
         };
         Self {
             writes: !repeatable_batch(batch),
