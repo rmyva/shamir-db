@@ -30,7 +30,12 @@ Length-prefixed msgpack:
   `length ≤ MAX_FRAME_SIZE_DATA = 16 MB`
 - Ответ с session grant — первый кадр сервера, который может быть больше 4 KB; до него
   клиенту стоит держать предел 4 KB
-- Frame too large → TCP close без reply
+- Frame too large → TCP close без reply. Это о кадре клиента. Ответ или событие, которое не
+  помещается в кадр, сервер не отправляет, и соединение работает дальше: запрос получает
+  `result_too_large`, страница курсора — `cursor_page_too_large`
+  ([CURSORS.md](CURSORS.md) §6), подписка — см. [SUBSCRIPTIONS.md](SUBSCRIPTIONS.md) §9.
+  Конверт ответа занимает до 12 байт кадра. То же для WebSocket, QUIC, WebTransport и
+  локальных сокетов
 
 ## 3. TLS (tcp+tls)
 

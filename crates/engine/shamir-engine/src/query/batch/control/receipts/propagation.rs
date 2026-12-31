@@ -34,16 +34,21 @@ impl QueryRunner<'_> {
     }
 }
 
+/// Whether the reply of `request` shows the whole result of `alias`; of the
+/// others it shows a receipt at most.
+pub(in crate::query::batch) fn is_selected(request: &BatchRequest, alias: &OpSlot) -> bool {
+    request.return_only.as_ref().map_or_else(
+        || request.return_all || request.queries.get(alias).is_some_and(|e| e.return_result),
+        |only| only.contains(alias),
+    )
+}
+
 pub(in crate::query::batch) fn filter(
     mut results: TMap<OpSlot, QueryResult>,
     request: &BatchRequest,
 ) -> TMap<OpSlot, QueryResult> {
     for (alias, result) in &mut results {
-        let selected = request.return_only.as_ref().map_or_else(
-            || request.return_all || request.queries.get(alias).is_some_and(|e| e.return_result),
-            |only| only.contains(alias),
-        );
-        if !selected && result.receipt.is_some() {
+        if !is_selected(request, alias) && result.receipt.is_some() {
             result.records.clear();
             result.value = None;
             result.stats = None;

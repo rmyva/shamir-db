@@ -154,7 +154,9 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   response enforcement runs after execution and subscription activation, so
   rejection can follow a committed write and omit its transaction metadata.
   Reconcile the outcome; do not blindly retry. Serialized cursor pages instead
-  use `cursor_page_too_large`, not `result_too_large`. Sources:
+  use `cursor_page_too_large`, not `result_too_large`. A transactional batch
+  whose results alone do not fit into one frame of the connection is refused
+  before its commit; a plain batch is not. Sources:
   `crates/server/shamir-server/src/engine/db_handler/handler`,
   `crates/server/shamir-server/src/engine/db_handler/cursor_handlers`.
 - **Nested string_agg inherits the root accumulator cap.** A smaller nested
@@ -507,6 +509,12 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` (bounded retry)
   and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`
   (the end of a subscription).
+- **A change over 16 MiB ends a subscription.** A record that does not fit into
+  one frame is announced by a `gap` with its version and the reason
+  `result_too_large`; go on from the next version, or subscribe with `keys`. A
+  transaction whose whole journal event is over 16 MiB cannot be read from the
+  journal: the subscription ends with `closed` alone, without a version or a
+  reason.
 
 ## 5. Replication
 
@@ -905,6 +913,13 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/server/shamir-server/src/boot/config.rs` (`max_result_size_bytes`
   default) and `:330-366` (`max_active_connections`/
   `max_active_connections_per_ip` defaults).
+- **One reply is one frame.** Over TCP, WebSocket, QUIC and local sockets a
+  reply is at most 16 MiB, whatever `max_result_size` and
+  `max_result_size_bytes` allow; there is no reply in parts. A longer one is
+  refused with `result_too_large`. Read less at once with `limit` or `select`,
+  or use a cursor. A single row over 16 MiB can be read over these connections
+  only without its long fields; over database REST a reply may be as long as the
+  two settings allow. See [`LIMITS_REFERENCE.md`](LIMITS_REFERENCE.md).
 - **`max_inflight_response_bytes` (RI-15's global in-flight response-byte
   budget) — the default is 256 MiB.** The global cap
   on the SUM of in-flight response bytes across every

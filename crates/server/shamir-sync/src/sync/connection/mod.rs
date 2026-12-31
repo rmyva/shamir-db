@@ -35,6 +35,7 @@ pub(crate) use session::auth_ok_hints;
 pub(crate) use session::in_flight_guard;
 pub use session::wire;
 pub use session::{ConnTasks, ConnectionContext, SessionSettings};
+pub use support::reply_room::{reply_room, with_reply_room};
 pub use support::request_budget::{
     AdmittedRequest, RequestBudget, MAX_INFLIGHT_REQUEST_BYTES, UNCHARGED_REQUEST_BYTES,
 };

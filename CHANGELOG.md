@@ -138,6 +138,18 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- A reply over 16 MiB no longer closes its connection. Over TCP, WebSocket, QUIC and local
+  sockets a reply is one frame, and a request that raised `max_result_size` over that, or a
+  page of a cursor of large rows, lost the connection with the outcome of every other
+  request on it. Now that request alone is refused: with `result_too_large`, or
+  `cursor_page_too_large` for a page, and the cursor stays where it was. A transactional
+  batch is refused before its commit, an interactive transaction is rolled back; a plain
+  batch has run, and the clients call its outcome unknown, as before (#2851).
+- Subscriptions: a record that does not fit into one frame ends its subscription with a
+  `gap` that names the version, the reason `result_too_large` and `closed`; the result of a
+  reactive batch or call over the limit is told as the error `result_too_large`, no longer
+  `internal`, and the subscription goes on. Both closed the connection when they were over
+  a frame (#2851).
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

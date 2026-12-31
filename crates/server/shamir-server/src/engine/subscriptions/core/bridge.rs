@@ -41,7 +41,8 @@ use crate::subscriptions::payload::{
     dval_row_to_query_value, make_snapshot_data, make_snapshot_keys_data,
 };
 use crate::subscriptions::push::{
-    encode_outer_frame, push_end, push_required_gated, slow_consumer_frame, try_push_event_gated,
+    data_with_room, encode_outer_frame, event_fits, push_end, push_journal_gap,
+    push_required_gated, slow_consumer_frame, too_large_frame, try_push_event_gated,
 };
 use crate::subscriptions::registry::SubscriptionRegistry;
 use crate::subscriptions::rights::SourceRights;
@@ -258,6 +259,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
     let activated = AtomicBool::new(false);
     let seq = AtomicU64::new(0);
     let slow = AtomicBool::new(false);
+    let too_large = AtomicBool::new(false);
     let mut watch = DictionaryWatch::default();
 
     let run = async {
@@ -452,6 +454,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 let push = &push;
                 let seq = &seq;
                 let slow = &slow;
+                let too_large = &too_large;
                 let rights = &rights;
                 async move {
                     if let Some(liveness) = liveness.as_ref() {
@@ -609,6 +612,13 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         if watch.is_replaced() {
                             return false;
                         }
+                        let Some(data) = data_with_room(push, deliver, data) else {
+                            // The gap names the version to go on behind.
+                            too_large.store(true, Ordering::Relaxed);
+                            let version = event.commit_version;
+                            push_journal_gap(gate, push, sub_id, seq, slow, version).await;
+                            return false;
+                        };
                         if !try_push_event_gated(gate, push, sub_id, seq, slow, &data).await {
                             tracing::warn!(
                                 sub_id,
@@ -638,14 +648,7 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 }
             };
             let emit_gap = |ri: usize, at| {
-                crate::subscriptions::push::push_journal_gap(
-                    &delivery_gates[ri],
-                    &push,
-                    sub_id,
-                    &seq,
-                    &slow,
-                    at,
-                )
+                push_journal_gap(&delivery_gates[ri], &push, sub_id, &seq, &slow, at)
             };
             if from_version.is_some() {
                 if let Err(error) = JournalDrain::run(
@@ -809,6 +812,10 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                         if !rights.delivers(source_ordinal) {
                                             continue;
                                         }
+                                        if !event_fits(&push, data.len()) {
+                                            too_large.store(true, Ordering::Relaxed);
+                                            return;
+                                        }
                                         if !try_push_event_gated(
                                             &delivery_gates[ri],
                                             &push,
@@ -909,6 +916,8 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
         // caches it held.
         let reason = if slow.load(Ordering::Relaxed) {
             slow_consumer_frame(sub_id, &seq)
+        } else if too_large.load(Ordering::Relaxed) {
+            too_large_frame(sub_id, &seq)
         } else {
             watch.reason_frame(&db, &db_name, sub_id, seq.load(Ordering::Relaxed))
         };

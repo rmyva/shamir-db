@@ -6,6 +6,7 @@ use shamir_query_types::subscription_wire::{
     encode_subscription_data, ReactiveError, SubscriptionData, SubscriptionDataOp,
     SubscriptionKeyRecord, SubscriptionRecord, SubscriptionWireError,
 };
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
 use shamir_tx::ChangeOp;
 
@@ -214,9 +215,12 @@ pub fn make_snapshot_keys_data(
 
 /// Reactive Batch/Call failure payload: the tagged `SubscriptionData::ReactiveError`.
 pub fn make_reactive_error_data() -> Result<Vec<u8>, SubscriptionWireError> {
+    make_error_data(WireFaultCode::Internal)
+}
+
+/// The tagged `SubscriptionData::ReactiveError` with `code`.
+pub fn make_error_data(code: WireFaultCode) -> Result<Vec<u8>, SubscriptionWireError> {
     encode_subscription_data(&SubscriptionData::ReactiveError(ReactiveError {
-        error: shamir_query_types::wire::WireFault::code(
-            shamir_query_types::wire::WireFaultCode::Internal,
-        ),
+        error: WireFault::code(code),
     }))
 }
