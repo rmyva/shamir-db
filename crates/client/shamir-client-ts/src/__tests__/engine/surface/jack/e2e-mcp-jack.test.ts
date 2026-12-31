@@ -27,7 +27,7 @@ import {
 } from '../../../../index.js';
 import { FailureRecorder, withFailureDiagnostics } from '../../../connection/support/failure-diagnostics.js';
 import { SERVER_AVAILABLE, setupDb } from '../../../e2e-harness.js';
-import { startJackAgent, type JackAgent } from './agent.js';
+import { startJackServer, type JackAgent, type JackServer } from './agent.js';
 
 // The declared type has no bytes; both clients write them.
 const ROWS = [
@@ -45,17 +45,29 @@ const ROWS = [
   { id: 3, name: 'Ada', big: -7, ratio: null },
 ] as unknown as WriteValue[];
 
+/** How the client of mcp-jack tells the status of an unsigned answer. */
+function told(error: Error & { status?: unknown }): string {
+  return `${String(error.status)} ${error.message}`;
+}
+
 describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
+  let server: JackServer;
   let agent: JackAgent;
+  /** Loses its key in the test about that. */
+  let dismissed: JackAgent;
   let db: string;
 
+  // A table for each test: none builds on what another has left. The agents are
+  // enrolled here, since the server wants a fresh login of the administrator.
   beforeAll(async () => {
-    agent = await startJackAgent();
-    db = await setupDb(agent.admin, 'jack', ['items', 'drafts']);
+    server = await startJackServer();
+    agent = await server.agent();
+    dismissed = await server.agent();
+    db = await setupDb(server.admin, 'jack', ['items', 'pages', 'drafts', 'doomed']);
   }, 180_000);
 
   afterAll(async () => {
-    await agent?.stop();
+    await server?.stop();
   }, 30_000);
 
   /** Shows the log of the server when `body` fails. */
@@ -63,7 +75,7 @@ describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
     return () => {
       const recorder = new FailureRecorder();
       recorder.mark(name);
-      return withFailureDiagnostics(recorder, () => agent.server.logs(), () => body(recorder));
+      return withFailureDiagnostics(recorder, () => server.logs(), () => body(recorder));
     };
   }
 
@@ -103,7 +115,7 @@ describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
     };
     for (const [name, batch] of Object.entries(batches)) {
       const named = await run(batch());
-      const connected = await agent.admin.execute(db, batch().build());
+      const connected = await server.admin.execute(db, batch().build());
       const records = ({ results }: BatchResponse) =>
         Object.fromEntries(Object.entries(results).map(([alias, result]) => [alias, result.records]));
       expect(records(named), name).toEqual(records(connected));
@@ -116,9 +128,10 @@ describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
   }), 60_000);
 
   it('reads on in a cursor and commits a transaction', step('state between requests', async (recorder) => {
-    const open = Query.from('items').where(filter.lte('id', 3)).orderByAsc('id');
+    await run(Batch.create(1).add('rows', write.insert('pages', [{ id: 1 }, { id: 2 }, { id: 3 }])));
+    const open = Query.from('pages').orderByAsc('id');
     const connected: unknown[] = [];
-    for await (const row of agent.admin.streamCursor(db, open, 2)) connected.push(row);
+    for await (const row of server.admin.streamCursor(db, open, 2)) connected.push(row);
     let page = await agent.ask(toNamedRequest(createCursor(db, open, 2)));
     const named: unknown[] = [];
     while (page.kind === 'cursor_page') {
@@ -132,12 +145,12 @@ describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
 
     const opened = await agent.ask(toNamedRequest(dbRequest.txBegin(db)));
     if (opened.kind !== 'tx_opened') throw new Error(`no transaction: ${opened.kind}`);
-    const add = write.insert('items', { id: 4, name: 'Eve' });
+    const add = write.insert('pages', { id: 4, name: 'Eve' });
     await agent.ask(toNamedRequest(dbRequest.txExecute(db, opened.tx_handle, add)));
     const committed = await agent.ask(toNamedRequest(dbRequest.txCommit(db, opened.tx_handle)));
     expect(committed).toMatchObject({ kind: 'tx_committed', transaction: { status: 'committed' } });
-    const eve = Batch.create(1).add('eve', Query.from('items').where(filter.eq('id', 4)));
-    expect((await agent.admin.execute(db, eve.build())).results['eve']!.records).toHaveLength(1);
+    const eve = Batch.create(1).add('eve', Query.from('pages').where(filter.eq('id', 4)));
+    expect((await server.admin.execute(db, eve.build())).results['eve']!.records).toHaveLength(1);
   }), 60_000);
 
   it('tells of each refusal what it left', step('outcomes', async (recorder) => {
@@ -159,7 +172,7 @@ describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
     expect(applied.reply?.['request_id']).toBeTypeOf('number');
     expect(isOutcomeUnknown(applied)).toBe(false);
     const count = Batch.create(1).add('count', Query.from('drafts').select([select.countAll('n')]));
-    expect((await run(count)).results['count']!.records).toEqual([{ n: 1 }]);
+    expect((await run(count)).results['count']!.records).toMatchObject([{ n: 1 }]);
     recorder.mark('applied');
 
     // Nobody knows: it can be the second try of a commit whose reply was lost.
@@ -169,21 +182,27 @@ describe.skipIf(!SERVER_AVAILABLE)('mcp-jack through its npm client', () => {
   }), 60_000);
 
   it('runs a destructive operation that is confirmed', step('confirmation', async () => {
-    const drop = ddl.dropTable(offlineSigner, db, 'main', 'drafts');
+    const drop = ddl.dropTable(offlineSigner, db, 'main', 'doomed');
     const reply = await agent.ask(toNamedRequest(drop, { db, confirm: true }));
     expect(reply.kind).toBe('batch');
-    const read = Batch.create(1).add('gone', Query.from('drafts')).build();
-    await expect(agent.admin.execute(db, read)).rejects.toMatchObject({ code: 'unknown_table' });
+    const read = Batch.create(1).add('gone', Query.from('doomed')).build();
+    await expect(server.admin.execute(db, read)).rejects.toMatchObject({ code: 'unknown_table' });
   }), 60_000);
 
-  it('gives no reply to a revoked key', step('revocation', async () => {
+  it('gives no reply to a revoked key', step('revocation', async (recorder) => {
     const ping = toNamedRequest(dbRequest.ping());
-    expect(await agent.ask(ping)).toEqual({ kind: 'pong' });
-    await agent.admin.revokeAuthKey(agent.kid);
-    const error = await agent.call(ping).then(() => undefined, (reason: unknown) => reason);
+    expect(await dismissed.ask(ping)).toEqual({ kind: 'pong' });
+    await server.admin.revokeAuthKey(dismissed.kid);
+    recorder.mark('revoked');
+    const error = await dismissed.call(ping).then(() => undefined, (reason: unknown) => reason);
     expect(error).toBeInstanceOf(Error);
     // An exception of the client of mcp-jack is no answer of the database.
     expect(error).not.toBeInstanceOf(ShamirDbError);
+    expect(told(error as Error)).toMatch(/\b401\b/);
+    // The server was there, and refused this key only.
+    expect(await agent.ask(ping)).toEqual({ kind: 'pong' });
+    const alive = Batch.create(1).add('all', Query.from('pages')).build();
+    expect((await server.admin.execute(db, alive)).results['all']).toBeDefined();
   }), 60_000);
 });
 

@@ -404,14 +404,11 @@ export interface MultiServerHandle {
   webTransportPort?: number;
   /** REST listener port, with `restAuthority`. */
   restPort?: number;
-  /** mcp-jack listener port, with `jack`. */
-  jackPort?: number;
+  /** mcp-jack listener and the key it signs its answers with, with `jack`. */
+  jack?: { port: number; answerKey: string };
   /** `kind: unix`, `profile: plain` local-IPC endpoint (T9-8c). */
   ipcAddr: string;
   caPem: string;
-  dataDir: string;
-  /** End the process and keep the data directory. */
-  end: () => Promise<void>;
   stop: () => Promise<void>;
   logs: () => string;
 }
@@ -429,8 +426,6 @@ export interface MultiServerOptions {
   webTransport?: boolean;
   /** Enables the mcp-jack listener for this audience. */
   jack?: { audience: string; maxReplyBytes: number };
-  /** The data directory of an ended server, to start over it. */
-  dataDir?: string;
 }
 
 /**
@@ -557,9 +552,8 @@ export async function startMultiListenerServer(
   opts: MultiServerOptions = {},
 ): Promise<MultiServerHandle> {
   assertServerBinaryFresh();
-  const dataDir = opts.dataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'shamir-ts-e2e-multi-'));
-  // A reused directory keeps its certificate: clients pin the server.
-  if (opts.dataDir === undefined && !generateSelfSignedCert(dataDir, opts.webTransport === true ? 'ecdsa' : 'rsa')) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shamir-ts-e2e-multi-'));
+  if (!generateSelfSignedCert(dataDir, opts.webTransport === true ? 'ecdsa' : 'rsa')) {
     fs.rmSync(dataDir, { recursive: true, force: true });
     throw new Error('openssl not available — cannot generate self-signed cert');
   }
@@ -661,17 +655,11 @@ export async function startMultiListenerServer(
   // The REST and mcp-jack lines are logged before the stream listeners bind.
   const plainLog = logBuf.replace(/\x1b\[[0-9;]*m/g, '');
   const rest = /REST endpoint ready.*local_addr=\S*:(\d+)/.exec(plainLog);
-  const jack = /mcp-jack listener bound.*local_addr=\S*:(\d+)/.exec(plainLog);
-  const end = async (): Promise<void> => {
-    if (!child.killed) {
-      child.kill(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM');
-      await new Promise<void>((r) => child.once('exit', r));
-    }
-  };
+  const jack = /mcp-jack listener bound.*local_addr=\S*:(\d+).* answer_key=(\S+)/.exec(plainLog);
 
   return {
     ...(rest !== null ? { restPort: Number(rest[1]) } : {}),
-    ...(jack !== null ? { jackPort: Number(jack[1]) } : {}),
+    ...(jack !== null ? { jack: { port: Number(jack[1]), answerKey: jack[2]! } } : {}),
     tcpPort: ports.tcp,
     wsNativePort: ports.wsNative,
     browserPort: ports.browser,
@@ -679,10 +667,11 @@ export async function startMultiListenerServer(
     ...(ports.webTransport === undefined ? {} : { webTransportPort: ports.webTransport }),
     ipcAddr: unixAddr,
     caPem,
-    dataDir,
-    end,
     stop: async () => {
-      await end();
+      if (!child.killed) {
+        child.kill(process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM');
+        await new Promise<void>((r) => child.once('exit', r));
+      }
       try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* ok */ }
     },
     logs: () => logBuf,
