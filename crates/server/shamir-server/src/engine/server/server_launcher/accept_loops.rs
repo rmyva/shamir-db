@@ -430,24 +430,22 @@ async fn serve_quic(
     let peer_addr = incoming.remote_address();
     // One bound for everything up to the first frame.
     let deadline = Instant::now() + ctx.auth_init_timeout;
-    let handshake = tokio::time::timeout_at(deadline, incoming.handshake());
-    let connection = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        result = handshake => match result {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(e)) => {
-                tracing::debug!(?peer_addr, %e, "quic handshake failed");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!(
-                    ?peer_addr,
-                    timeout = ?ctx.auth_init_timeout,
-                    "quic handshake timed out",
-                );
-                return;
-            }
+    let handshake = incoming.handshake_unless(shutdown.cancelled());
+    let connection = match tokio::time::timeout_at(deadline, handshake).await {
+        Ok(Ok(Some(connection))) => connection,
+        // Closed with the code of the shutdown.
+        Ok(Ok(None)) => return,
+        Ok(Err(e)) => {
+            tracing::debug!(?peer_addr, %e, "quic handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(
+                ?peer_addr,
+                timeout = ?ctx.auth_init_timeout,
+                "quic handshake timed out",
+            );
+            return;
         }
     };
     let mut delivery = None;

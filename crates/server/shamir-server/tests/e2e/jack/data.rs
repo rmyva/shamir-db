@@ -57,8 +57,14 @@ async fn an_administrator_defines_a_database_and_uses_it_by_names() {
             }"#,
         )
         .await;
+    // A row has its record id beside the columns that were asked for.
+    let mut ada = rows(&read, "ada").clone();
+    for row in &mut ada {
+        let id = row.as_object_mut().and_then(|row| row.remove("_id"));
+        assert!(id.is_some_and(|id| id.is_string()), "{read}");
+    }
     assert_eq!(
-        *rows(&read, "ada"),
+        ada,
         [
             json!({"id": 1, "sum": {"$i64": "9007199254740993"}}),
             json!({"id": 3, "sum": 0.5}),

@@ -363,7 +363,7 @@ mcp-jack has not been independently audited. Treat this integration as experimen
 | `security.jack_listener.max_reply_bytes` | 1 MiB | Reply-body ceiling, 1024 bytes to 1 MiB. |
 | `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Per-key session idle limit, 1 to 900 seconds. |
 | `security.jack_listener.max_sessions_per_user` | 8 | Encrypted sessions of one user, 1 to 4096. One more ends the oldest, whose client then opens another; raise it when a user runs more client processes than that. |
-| `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. |
+| `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. One address may have as many connections at once, but at least 16; one more is closed without an answer. |
 
 The upper bounds count for an enabled listener only.
 
@@ -438,7 +438,7 @@ Confirmed:
 
 A refusal names at most 16 operations to confirm and 16 of a migration, and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own. Such a migration is refused also when it would not run, because its `when` does not hold or its loop has no turn.
 
-The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
+The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. The listener names the same key when it starts: the log line `mcp-jack listener bound` has it as `answer_key` (base64url) with `answer_key_id`. The `answer_key` is not the `pin` of the server identity, which is a line of its own. A log is only as trustworthy as the way it is read; the shell command `log --contains "mcp-jack listener bound"` reads it over a connection whose pin was checked. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 
 `security.jack_listener` is strict: misspelled or unknown keys fail parsing. See [`LIMITS_REFERENCE.md`](../LIMITS_REFERENCE.md) for the request/reply and idle defaults.
 
@@ -4223,7 +4223,7 @@ shamir-server shell --profile prod --secret-prompt -- connect
 shamir-server shell --profile prod --secret-prompt -- ping
 ```
 
-Для SCRAM секрет передаётся только одним источником за запуск: интерактивный скрытый prompt (без эха), `--secret-stdin`, Unix-only `--secret-fd N` или `--secret-env SHAMIR_SHELL_PASSWORD` (принимается только это имя переменной). Batch не спрашивает пароль без явного `--secret-prompt`. `--secret-stdin` читает stdin; TTY нельзя использовать как stdin/fd вместо prompt. `--secret-fd` на Windows отвергается, используйте `--secret-stdin`. Значение env может быть видно процессам того же пользователя. `--password` в argv запрещён. Для `--auth key` нужен только `--key-file PATH` или скрытый prompt; `--secret-stdin`, `--secret-fd` и `--secret-env` дают `key_source_required`, а `--key-file` вместе с prompt — конфликт источников. Секреты не печатаются ни в stdout, ни в stderr; источники ограничены общим пределом чтения.
+Для SCRAM секрет передаётся только одним источником за запуск: интерактивный скрытый prompt (без эха), `--secret-stdin`, Unix-only `--secret-fd N` или `--secret-env SHAMIR_SHELL_PASSWORD` (принимается только это имя переменной). Batch не спрашивает пароль без явного `--secret-prompt`. `--secret-stdin` читает stdin; TTY нельзя использовать как stdin/fd вместо prompt. `--secret-fd` на Windows отвергается, используйте `--secret-stdin`. Значение env может быть видно процессам того же пользователя. `--password` в argv запрещён. Для `--auth key` нужен только `--key-file PATH` или скрытый prompt; `--secret-stdin`, `--secret-fd` и `--secret-env` дают `key_source_required`, а `--key-file` вместе с prompt — конфликт источников. У `key enroll` два разных секрета: `--secret-prompt` спрашивает пароль входа, а новый ключ берётся из `--key-file` самой команды. Секреты не печатаются ни в stdout, ни в stderr; источники ограничены общим пределом чтения.
 
 Для `--auth key` укажите в профиле `username` и `kid`, иначе — `invalid_profile`. Файл `--key-file` содержит ключ: ровно 64 шестнадцатеричных знака (пробелы и перевод строки по краям допустимы). На Unix обычный файл должен принадлежать текущему пользователю или root, без прав группы и остальных; на Windows допустимы текущий пользователь, SYSTEM и Administrators. При небезопасных правах оболочка отказывает до чтения (`insecure_key_file`) и подсказывает в stderr, как исправить права и при необходимости владельца.
 
@@ -4553,7 +4553,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | `tx` в пакетном режиме | `interactive_only` | 1 |
 | `tx commit`/`rollback` без открытой транзакции, повторный `begin`, команда другой базы внутри транзакции | `transaction_state` | 1 |
 | Аргумент с секретом до разбора команды или справки: `--key`, `--key-hex`, `--password`, `--old-password`, `--new-password`, `--private-key`, `--seed` (включая форму `=`) | `secret_on_argv_refused` (только stderr) | 6 |
-| Несколько селекторов `--secret-*`; вход SCRAM с `--key-file`; файл ключа вместе с `--secret-prompt` | `secret_source_conflict` | 6 |
+| Несколько селекторов `--secret-*`; вход SCRAM с `--key-file` оболочки; вход по ключу с `--key-file` и `--secret-prompt` сразу | `secret_source_conflict` | 6 |
 | Вход SCRAM: в пакетном режиме не задан источник пароля или выбранный stdin/fd подключён к терминалу | `insecure_secret` | 6 |
 | Windows `--secret-fd` при входе SCRAM (при входе по ключу и `key enroll` раньше срабатывает `key_source_required`) | `secret_fd_windows` | 6 |
 | Unix `--secret-fd` больше `i32::MAX`; переменная окружения, отличная от `SHAMIR_SHELL_PASSWORD` | `usage` | 1 |

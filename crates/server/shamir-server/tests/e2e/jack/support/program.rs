@@ -29,8 +29,11 @@ const PACE: Duration = Duration::from_millis(50);
 /// An unoptimized build needs more stack than the shipped one.
 const STACK_BYTES: &str = "16777216";
 
-/// Bytes of the log of the program that a failure shows.
+/// Bytes that a failure shows of the log of each run.
 const LOG_TAIL: usize = 8 * 1024;
+
+/// How long a killed program may take to give its files back.
+const KILL_WAIT: Duration = Duration::from_secs(10);
 
 /// Look until `look` finds it.
 pub(in crate::jack) async fn until<T, F>(what: &str, mut look: impl FnMut() -> F) -> T
@@ -50,7 +53,8 @@ where
     }
 }
 
-/// What stays between the starts of a server: its files.
+/// What stays between the starts of a server: its files. A failing test shows the
+/// end of the log of every run.
 pub(super) struct Site {
     dir: TempDir,
     config: PathBuf,
@@ -139,8 +143,11 @@ security: {{
     /// Start the server and wait until it says that it is ready.
     pub(super) async fn start(&mut self) -> Program {
         self.starts += 1;
-        let log = self.dir.path().join(format!("server-{}.log", self.starts));
-        Program::start(&self.config, log).await
+        Program::start(&self.config, &self.log(self.starts)).await
+    }
+
+    fn log(&self, start: usize) -> PathBuf {
+        self.dir.path().join(format!("server-{start}.log"))
     }
 
     /// Run a command of the program; what it printed, or why it was refused.
@@ -165,20 +172,84 @@ security: {{
     }
 }
 
-/// One run of the server. A failing test shows the end of its log.
+impl Drop for Site {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for start in 1..=self.starts {
+            let Ok(text) = fs::read(self.log(start)) else {
+                continue;
+            };
+            let end = String::from_utf8_lossy(&text[text.len().saturating_sub(LOG_TAIL)..]);
+            eprintln!("the end of the log of start {start}:\n{end}");
+        }
+    }
+}
+
+/// The process of a server. A failed test leaves none behind, and so no directory
+/// whose files it still holds.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // Refused when it has ended already.
+        let _ = self.0.start_kill();
+        let deadline = std::time::Instant::now() + KILL_WAIT;
+        while matches!(self.0.try_wait(), Ok(None)) {
+            if std::time::Instant::now() > deadline {
+                eprintln!("waited {KILL_WAIT:?} in vain for the end of the killed server");
+                return;
+            }
+            std::thread::sleep(PACE);
+        }
+    }
+}
+
+/// One run of the server.
 pub(super) struct Program {
-    child: Child,
-    log: PathBuf,
+    process: Process,
     pub(super) tcp: SocketAddr,
     /// `None` while the listener is off.
-    pub(super) jack: Option<SocketAddr>,
+    pub(super) jack: Option<JackListener>,
+}
+
+/// What the log says about the listener.
+#[derive(Debug)]
+pub(super) struct JackListener {
+    pub(super) addr: SocketAddr,
+    /// The key of the answers as the callers pin it, and its id.
+    pub(super) answer_key: String,
+    pub(super) answer_key_id: String,
+}
+
+impl JackListener {
+    fn in_log(text: &str) -> Option<Self> {
+        let mark = "mcp-jack listener bound";
+        let field = |name: &str| {
+            let value = field_of_line(text, mark, name);
+            value.unwrap_or_else(|| panic!("the log has no {name} beside `{mark}`"))
+        };
+        text.contains(mark).then(|| Self {
+            addr: field("local_addr").parse().expect("an address"),
+            answer_key: field("answer_key").to_owned(),
+            answer_key_id: field("answer_key_id").to_owned(),
+        })
+    }
+}
+
+/// The value of `name=` in the line of the log that has `mark`.
+fn field_of_line<'t>(text: &'t str, mark: &str, name: &str) -> Option<&'t str> {
+    let line = text.lines().find(|line| line.contains(mark))?;
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
 }
 
 impl Program {
-    async fn start(config: &Path, log: PathBuf) -> Self {
-        let out = File::create(&log).expect("the log of the server");
+    async fn start(config: &Path, log: &Path) -> Self {
+        let out = File::create(log).expect("the log of the server");
         let err = out.try_clone().expect("the log of the server");
-        let mut child = Command::new(SERVER)
+        let child = Command::new(SERVER)
             .arg("--config")
             .arg(config)
             .args(["--bootstrap-user", ADMIN])
@@ -190,35 +261,29 @@ impl Program {
             .kill_on_drop(true)
             .spawn()
             .expect("start the server program");
+        let mut process = Process(child);
         let deadline = Instant::now() + PATIENCE;
         let text = loop {
             // Before the log is read, so that nothing is written behind it.
-            let ended = child.try_wait().expect("look after the server");
-            let text = read(&log);
+            let ended = process.0.try_wait().expect("look after the server");
+            let text = read(log);
             if text.contains("shamir-server ready") {
                 break text;
             }
             if let Some(status) = ended {
-                panic!("the server ended with {status} before it was ready:\n{text}");
+                panic!("the server ended with {status} before it was ready");
             }
             assert!(
                 Instant::now() < deadline,
-                "waited {PATIENCE:?} in vain for the server to be ready:\n{text}"
+                "waited {PATIENCE:?} in vain for the server to be ready"
             );
             sleep(PACE).await;
         };
-        let bound = |mark: &str| {
-            let line = text.lines().find(|line| line.contains(mark))?;
-            let addr = line.split("local_addr=").nth(1)?.split_whitespace().next();
-            addr?.parse().ok()
-        };
-        let jack = bound("mcp-jack listener bound");
-        let tcp = bound("kind=Tcp").unwrap_or_else(|| panic!("no TCP address in:\n{text}"));
+        let tcp = field_of_line(&text, "kind=Tcp", "local_addr").and_then(|addr| addr.parse().ok());
         Self {
-            child,
-            log,
-            tcp,
-            jack,
+            process,
+            tcp: tcp.expect("the log has the address of the TCP listener"),
+            jack: JackListener::in_log(&text),
         }
     }
 
@@ -227,34 +292,21 @@ impl Program {
     /// like one that crashed.
     pub(super) async fn stop(mut self) {
         if cfg!(unix) {
-            let id = self.child.id().expect("the server still runs");
+            let id = self.process.0.id().expect("the server still runs");
             let sent = Command::new("kill")
                 .args(["-TERM", &id.to_string()])
                 .status()
                 .await;
             assert!(sent.expect("run kill").success(), "SIGTERM was not sent");
         } else {
-            self.child.start_kill().expect("end the server");
+            self.process.0.start_kill().expect("end the server");
         }
-        let Ok(status) = timeout(PATIENCE, self.child.wait()).await else {
+        let Ok(status) = timeout(PATIENCE, self.process.0.wait()).await else {
             panic!("waited {PATIENCE:?} in vain for the end of the server");
         };
         let status = status.expect("the end of the server");
         if cfg!(unix) {
             assert!(status.success(), "the server ended with {status}");
-        }
-    }
-}
-
-impl Drop for Program {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let text = read(&self.log);
-            let mut from = text.len().saturating_sub(LOG_TAIL);
-            while !text.is_char_boundary(from) {
-                from += 1;
-            }
-            eprintln!("the end of {}:\n{}", self.log.display(), &text[from..]);
         }
     }
 }

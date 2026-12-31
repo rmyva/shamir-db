@@ -4,9 +4,8 @@
 //! is what goes through the listener, and the builders of Rust do not write it.
 
 use std::error::Error;
-use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 use serde_json::Value;
 use shamir_transport_jack::mcp_jack::client::transport::{
@@ -16,57 +15,58 @@ use shamir_transport_jack::mcp_jack::client::{
     Client, ClientEra, ClientError, InMemorySigner, RpcClientBuilder,
 };
 use shamir_transport_jack::mcp_jack::encryption::Encryption;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use super::program::{AUDIENCE, PATIENCE};
 
 /// One connection for each request, read until the server closes it.
-#[derive(Default)]
 struct Line {
-    /// The connection of the request that waits for its answer. Taken once for a
-    /// request and once by [`Caller::hang_up`], so nobody waits for the lock.
-    open: Mutex<Option<TcpStream>>,
+    /// The SDK asks for an answer on a blocking thread.
+    runtime: Handle,
+    /// Cancelled by [`Caller::hang_up`]. A blocking read could not be ended: on
+    /// Windows it goes on when another thread shuts its socket down.
+    given_up: CancellationToken,
 }
 
 impl Transport for Line {
     fn round_trip(&self, request: HttpRequest) -> Result<HttpResponse, TransportError> {
-        self.exchange(&request)
-            .map_err(|error| TransportError::Transport(error.to_string()))
+        self.runtime
+            .block_on(async {
+                tokio::select! {
+                    answer = timeout(PATIENCE, exchange(&request)) => {
+                        answer.map_err(|_| format!("no answer within {PATIENCE:?}"))?
+                    }
+                    // The connection goes with the request, which closes it.
+                    () = self.given_up.cancelled() => Err("the caller has hung up".into()),
+                }
+            })
+            .map_err(|error: Box<dyn Error>| TransportError::Transport(error.to_string()))
     }
 }
 
-impl Line {
-    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, Box<dyn Error>> {
-        let (host, path) = request
-            .url
-            .strip_prefix("http://")
-            .and_then(|rest| rest.split_once('/'))
-            .ok_or("not a plain HTTP URL with a path")?;
-        let mut stream = TcpStream::connect(host)?;
-        stream.set_read_timeout(Some(PATIENCE))?;
-        stream.set_write_timeout(Some(PATIENCE))?;
-        self.keep(Some(stream.try_clone()?));
-        let mut head = format!("{} /{path} HTTP/1.1\r\nhost: {host}\r\n", request.method);
-        for (name, value) in &request.headers {
-            if !name.eq_ignore_ascii_case("host") {
-                head.push_str(&format!("{name}: {value}\r\n"));
-            }
+async fn exchange(request: &HttpRequest) -> Result<HttpResponse, Box<dyn Error>> {
+    let (host, path) = request
+        .url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or("not a plain HTTP URL with a path")?;
+    let mut stream = TcpStream::connect(host).await?;
+    let mut head = format!("{} /{path} HTTP/1.1\r\nhost: {host}\r\n", request.method);
+    for (name, value) in &request.headers {
+        if !name.eq_ignore_ascii_case("host") {
+            head.push_str(&format!("{name}: {value}\r\n"));
         }
-        head.push_str(&format!("content-length: {}\r\n\r\n", request.body.len()));
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(&request.body)?;
-
-        let mut answer = Vec::new();
-        let read = stream.read_to_end(&mut answer);
-        self.keep(None);
-        read.map_err(|error| format!("no answer within {PATIENCE:?}: {error}"))?;
-        parse(&answer)
     }
-
-    /// Returns the connection that stood here.
-    fn keep(&self, stream: Option<TcpStream>) -> Option<TcpStream> {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::replace(&mut *open, stream)
-    }
+    head.push_str(&format!("content-length: {}\r\n\r\n", request.body.len()));
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&request.body).await?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    parse(&answer)
 }
 
 fn parse(answer: &[u8]) -> Result<HttpResponse, Box<dyn Error>> {
@@ -92,21 +92,25 @@ fn parse(answer: &[u8]) -> Result<HttpResponse, Box<dyn Error>> {
 #[derive(Clone)]
 pub(in crate::jack) struct Caller {
     client: Arc<Client>,
-    line: Arc<Line>,
+    given_up: CancellationToken,
 }
 
 impl Caller {
     /// The holder of the login key `seed`, who trusts the answers of `server_key`
     /// only and encrypts, as the listener demands by default.
     pub(super) fn new(listener: SocketAddr, seed: [u8; 32], server_key: [u8; 32]) -> Self {
-        let line = Arc::new(Line::default());
+        let given_up = CancellationToken::new();
+        let line = Line {
+            runtime: Handle::current(),
+            given_up: given_up.clone(),
+        };
         let signer = InMemorySigner::from_seed(&seed).expect("a login key");
         let client = RpcClientBuilder::new(
             format!("http://{listener}/mcp"),
             AUDIENCE,
             Arc::new(signer),
             server_key,
-            Arc::clone(&line) as Arc<dyn Transport>,
+            Arc::new(line),
         )
         .encryption(Encryption::Required)
         .try_build()
@@ -114,7 +118,7 @@ impl Caller {
         .with_era(ClientEra::Legacy);
         Self {
             client: Arc::new(client),
-            line,
+            given_up,
         }
     }
 
@@ -204,12 +208,10 @@ impl Caller {
     }
 
     /// Close the connection of the request that waits for its answer, as a client
-    /// does that waits no longer. What was sent is sent.
+    /// does that waits no longer. What was sent is sent. This caller asks nothing
+    /// afterwards.
     pub(in crate::jack) fn hang_up(&self) {
-        let waiting = self.line.keep(None).expect("a request waits");
-        waiting
-            .shutdown(Shutdown::Both)
-            .expect("close the connection");
+        self.given_up.cancel();
     }
 }
 

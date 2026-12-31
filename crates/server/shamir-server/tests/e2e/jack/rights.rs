@@ -8,7 +8,7 @@ fn message(reply: &Value) -> &str {
     reply["message"].as_str().expect("a message")
 }
 
-/// An agent with the least rights: it reads one table.
+/// An agent with the least rights, given as the guide says: it reads one table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_has_the_rights_of_its_account_and_no_more() {
     let server = JackServer::start("jack: rights", &["notes", "drafts"]).await;
@@ -19,13 +19,13 @@ async fn an_agent_has_the_rights_of_its_account_and_no_more() {
     }"#;
     root.batch(add).await;
     let (agent, _) = server.agent("agent").await;
+    let (stranger, _) = server.agent("stranger").await;
     let notes = r#"{"all": {"from": "notes"}}"#;
 
     // A new database belongs to whoever made it.
-    let refused = agent.try_batch("app", notes).await;
-    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_refused(&agent.try_batch("app", notes).await, "access_denied");
 
-    operator.open_for_reading("notes").await;
+    operator.open_for_agents("notes", "agent").await;
     server.guard.mark("the agent may read the notes");
     assert_eq!(rows(&agent.batch(notes).await, "all")[0]["text"], "x");
 
@@ -38,11 +38,12 @@ async fn an_agent_has_the_rights_of_its_account_and_no_more() {
     let define = r#"{"new": {"create_db": "mine"}}"#;
     assert_refused(&agent.try_batch("app", define).await, "permission_denied");
     assert_eq!(rows(&root.batch(notes).await, "all").len(), 1);
+    // Who is not in the group still sees nothing.
+    assert_refused(&stranger.try_batch("app", notes).await, "access_denied");
 
     // A right that is taken back is gone with the next request.
     operator.close_table("notes").await;
-    let refused = agent.try_batch("app", notes).await;
-    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_refused(&agent.try_batch("app", notes).await, "unknown_table");
 
     server.stop().await;
 }
@@ -106,6 +107,9 @@ async fn the_server_tells_only_a_superuser_about_itself() {
     let lines = read["records"].as_array().expect("lines");
     assert_eq!(lines.len(), 1, "{read}");
     assert_eq!(lines[0]["level"], "info");
+    // The guide reads the key to pin here.
+    let line = message(&lines[0]);
+    assert!(line.contains(" answer_key="), "{line}");
 
     // Each reading is an audit record itself and brings the earlier ones to disk.
     root.try_batch("app", audit).await;

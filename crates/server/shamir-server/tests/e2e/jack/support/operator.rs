@@ -4,9 +4,9 @@
 use std::net::SocketAddr;
 
 use serde_json::Value;
-use shamir_client::{Client, ConnectOptions, CredentialKey};
+use shamir_client::{Client, ConnectOptions, CredentialKey, Signable};
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::{self, res};
+use shamir_query_builder::ddl::{self, res, GroupRef, ResourceRef};
 use shamir_query_types::admin::activity::{
     ActivityKind, ActivityRequestState, ActivityRow, ActivityScope, ListActivityReq,
 };
@@ -16,6 +16,9 @@ use shamir_query_types::admin::observe::{
 use zeroize::Zeroizing;
 
 use super::program::{ADMIN, PASSWORD, PATIENCE};
+
+/// The group of the guide that the accounts of agents are in.
+const AGENTS: &str = "agents";
 
 pub(in crate::jack) struct Operator {
     client: Client,
@@ -89,6 +92,41 @@ impl Operator {
         assert_eq!(revoked.expect("revoke the key"), kid);
     }
 
+    /// Let `user` read `table` and nothing else, by the recipe of the guide: the
+    /// group of the agents has the way to the table, everybody else has nothing.
+    pub(in crate::jack) async fn open_for_agents(&self, table: &str, user: &str) {
+        self.change(ddl::create_group(AGENTS)).await;
+        let users = self.client.list_users("app").await;
+        let users = users.expect("list the accounts");
+        let user = users.iter().find(|known| known.name == user);
+        let user = user.expect("the account").principal64;
+        let tree = self.client.access_tree("app").await;
+        let groups = tree.expect("list the groups").principals.groups;
+        let group = groups.iter().find(|known| known.name == AGENTS);
+        let group = group.expect("the group").id;
+        self.change(ddl::add_group_member(GroupRef::Id { id: group }, user))
+            .await;
+        for (resource, mode) in [
+            (res::database("app"), 0o750),
+            (res::store("app", "main"), 0o710),
+            (res::table("app", "main", table), 0o750),
+        ] {
+            let changed = self
+                .client
+                .chgrp("app", resource.clone(), Some(group))
+                .await;
+            changed.expect("change the group");
+            self.chmod(resource, mode).await;
+        }
+    }
+
+    async fn change(&self, op: impl Signable) {
+        let op = self.client.sign_op("app", op).expect("sign the change");
+        let mut batch = Batch::new();
+        batch.op("change", op);
+        self.run("app", batch).await;
+    }
+
     /// Let everyone who is not the owner read `table`, and nothing else.
     pub(in crate::jack) async fn open_for_reading(&self, table: &str) {
         for (resource, mode) in [
@@ -111,7 +149,7 @@ impl Operator {
         self.chmod(res::table("app", "main", table), 0o700).await;
     }
 
-    async fn chmod(&self, resource: shamir_query_types::admin::ResourceRef, mode: u16) {
+    async fn chmod(&self, resource: ResourceRef, mode: u16) {
         let changed = self.client.chmod("app", resource, mode).await;
         changed.expect("change the mode");
     }

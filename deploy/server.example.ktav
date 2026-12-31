@@ -145,7 +145,8 @@ security: {
     }
     ## Experimental mcp-jack listener: signed database requests, one login key
     ## per caller. While disabled no port is open and no key is created.
-    ## Pin the answer key with `shamir-server --config <file> jack-public-key`.
+    ## Callers pin the `answer_key` of the log line `mcp-jack listener bound`; with
+    ## the server stopped, `shamir-server --config <file> jack-public-key` prints it.
     ## An IPv6 address needs two colons: `addr:: [::1]:7444`.
     jack_listener: {
         enabled: false
@@ -158,6 +159,7 @@ security: {
         ## One more encrypted session of a user ends the oldest one.
         max_sessions_per_user: 8
         ## Requests of one key that run at once.
+        ## One address has as many connections, at least 16.
         max_requests_per_key: 16
     }
     query_limits: {

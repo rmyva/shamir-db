@@ -1,11 +1,14 @@
-//! A server with the listener on, set up in the order of the guide
-//! (`docs/guide-docs/guide/mcp-jack.md`).
+//! A server with the listener on, set up as an operator does it. The guide
+//! (`docs/guide-docs/guide/mcp-jack.md`) reads the key to pin in the log; here it
+//! comes from the command, and the log has to say the same.
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use shamir_connect::common::crypto::sha256;
+use shamir_server_security::jack_key_id;
 use shamir_test_diag::FlakeGuard;
 
 use super::operator::Operator;
@@ -67,7 +70,7 @@ impl JackServer {
         let guard = FlakeGuard::with_watchdog(test, WATCHDOG);
         let mut site = Site::new();
         let program = site.start().await;
-        assert_eq!(program.jack, None, "nobody switched the listener on");
+        assert!(program.jack.is_none(), "nobody switched the listener on");
         guard.mark("ran without the listener");
         // The command works on a stopped server only. On Windows an open file can
         // refuse it before the lock of the server does.
@@ -90,10 +93,10 @@ impl JackServer {
     }
 
     fn assemble(guard: FlakeGuard, files: Files, program: Program, operator: Operator) -> Self {
-        let listener = program.jack.expect("the listener is bound");
+        let root = Caller::new(address(&program), seed_of(ADMIN), files.answer_key);
         Self {
             operator,
-            root: Caller::new(listener, seed_of(ADMIN), files.answer_key),
+            root,
             guard,
             program,
             files,
@@ -106,8 +109,7 @@ impl JackServer {
     }
 
     pub(in crate::jack) fn caller_who_pins(&self, seed: [u8; 32], server_key: [u8; 32]) -> Caller {
-        let listener = self.program.jack.expect("the listener is bound");
-        Caller::new(listener, seed, server_key)
+        Caller::new(address(&self.program), seed, server_key)
     }
 
     /// An account with one login key, and its `kid`.
@@ -146,10 +148,17 @@ impl Stopped {
         let program = files.site.start().await;
         guard.mark("runs with the listener");
         guard.note("listener", format!("{:?}", program.jack));
+        let told = program.jack.as_ref().expect("the listener is bound");
+        assert_eq!(told.answer_key, URL_SAFE_NO_PAD.encode(files.answer_key));
+        assert_eq!(told.answer_key_id, jack_key_id(&files.answer_key));
         let operator = Operator::log_in(program.tcp).await;
         guard.mark("the administrator is logged in");
         (guard, files, program, operator)
     }
+}
+
+fn address(program: &Program) -> SocketAddr {
+    program.jack.as_ref().expect("the listener is bound").addr
 }
 
 /// The key that signs the answers, as the operator reads it to give it away.

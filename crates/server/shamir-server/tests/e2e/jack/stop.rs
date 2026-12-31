@@ -14,21 +14,16 @@ async fn a_stop_with_requests_at_work_keeps_what_was_committed_and_nothing_else(
     let Parked { waiting, .. } = Parked::start(&server, &agent).await;
 
     let stopped = server.stop().await;
-    let answer = waiting.await.expect("the call");
-    match answer {
+    match waiting.await.expect("the call") {
         // The connection was cut: he does not know, and nobody pretends to.
         Err(ClientError::Client(_)) => {}
-        // Or the write was cancelled in time to say so.
-        Ok(reply) if reply["kind"] == "error" => {}
-        other => panic!("told as done: {other:?}"),
+        other => panic!("not a cut connection: {other:?}"),
     }
 
     let server = stopped.start().await;
-    let root = &server.root;
-    // The transaction went with the server. The caller was told nothing of the
-    // write, so both of its ends are right.
-    let text = Parked::text(root).await;
-    assert!(["before", "waited"].contains(&text.as_str()), "{text}");
+    // The transaction went with the server, and the write as well: a stop cancels
+    // it before it rolls the transaction back, a crash never frees the row.
+    assert_eq!(Parked::text(&server.root).await, "before");
     if cfg!(unix) {
         let mut lost = server.operator.audited("jack_reply_lost").await;
         let record = lost.pop().expect("a record of the write that was cut");
