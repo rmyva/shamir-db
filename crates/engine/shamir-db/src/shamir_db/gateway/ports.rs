@@ -163,7 +163,8 @@ pub trait PrincipalResolver: Send + Sync {
 pub trait UserAdminPort: Send + Sync {
     /// Create a new user. `password` is plaintext — Argon2id derivation
     /// happens INSIDE the port impl (shamir-db never touches SCRAM crypto,
-    /// per design doc §3.1). Returns the new 128-bit `user_id`.
+    /// per design doc §3.1). Returns the new 128-bit `user_id`. An error
+    /// leaves no user behind: `roles` are checked first and stored with it.
     async fn create_user(
         &self,
         name: &str,
@@ -176,12 +177,12 @@ pub trait UserAdminPort: Send + Sync {
     /// was removed, `Ok(false)` if it was already absent (idempotent).
     async fn drop_user(&self, name: &str) -> Result<bool, PortError>;
 
-    /// Grant a role string to a user. The literal `"superuser"` is reserved
-    /// (rejected at the directory write boundary — use `set_superuser` for
-    /// the flag).
+    /// Grant a role string to a user. The literals `"superuser"` and
+    /// `"replicator"` are reserved (rejected at the directory write boundary —
+    /// each is a flag with an operation of its own).
     async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError>;
 
-    /// Revoke a role string from a user.
+    /// Revoke a role string from a user; the reserved names are rejected too.
     async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError>;
 
     /// Grant or revoke the first-class superuser flag. Provided for trait

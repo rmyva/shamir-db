@@ -35,7 +35,7 @@ pub(in crate::shell) enum ReplicationCli {
         #[arg(long, default_value_t = 100, value_name = "N")]
         limit: u32,
     },
-    /// Create a profile from a document of streams.
+    /// Create a profile from a document of streams; it replaces none.
     ProfileCreate {
         name: String,
         #[arg(long, value_name = "PATH")]
@@ -48,6 +48,7 @@ pub(in crate::shell) enum ReplicationCli {
         #[arg(long)]
         yes: bool,
     },
+    /// Create a publication; it replaces none.
     PublicationCreate {
         name: String,
         /// `DB`, `DB/REPO` or `DB/REPO/TABLE`; repeat for several.

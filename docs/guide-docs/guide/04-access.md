@@ -90,6 +90,20 @@ await Batch.create('revoke')
 Rights on resources are not set by roles. They are set by Shomer
 (owner/group/mode, §2–§5).
 
+`superuser` and `replicator` are not roles. They are flags of the account, and
+each has a call of its own: `client.setSuperuser(name, on)` and
+`client.setReplicator(name, on)`. The server refuses these two names in `roles`,
+in `grantRole` and in `revokeRole` with `invalid_request`, and changes nothing.
+An account for a replica is made in two steps:
+
+```ts
+await client.createScramUser('replica', 'replica-password', []);
+await client.setReplicator('replica', true);
+```
+
+A user is stored together with its roles. After a refusal there is no user
+without them.
+
 ### Introspection
 
 ```ts

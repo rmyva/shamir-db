@@ -1001,6 +1001,8 @@ Writer deadline относится к записи frame: 30 секунд плю
   Позиция курсора не меняется: повторите `FetchNext` с меньшим `page_size`.
 
 `CreateCursor` поддерживает только `Latest`, без `with_version` и `explain`.
+Запрос с `limit`, `offset`, `page` или `after` отклоняется с `validation`:
+курсор отдаёт все строки, страницы делает он сам.
 
 ## 3. Observability: `/healthz`, `/readyz`, `/metrics`, `/info`
 
@@ -4406,7 +4408,7 @@ shamir-server shell --profile prod --secret-prompt -- changes main 0 --limit 100
 shamir-server shell --profile prod --secret-prompt -- wait main 42 --timeout-ms 5000
 ```
 
-`--page-size` читает один запрос через серверный курсор, не более 10 000 строк (`rows_truncated`); значение 0 — локальная ошибка использования. `data watch` подписывается на одну таблицу и собирает до `--events` изменений (1–1000) за `--seconds` (1–50) и отписывается; `--initial` сначала отдаёт имеющиеся записи. `--incarnations` добавляет инкарнацию таблицы в hex. Поле `ended` появляется, только если до лимита событий или времени получена причина завершения: `unknown_table` при удалении или переименовании таблицы, хранилища или базы, `dictionary_mismatch` при смене экземпляра хранилища или словаря. Потеря соединения даёт `connection_lost` (код 2). `changes` и `wait` используют хранилище базы профиля.
+`--page-size` читает один запрос через серверный курсор, не более 10 000 строк (`rows_truncated`); значение 0, а также `limit` или `offset` в документе — локальная ошибка использования. `data watch` подписывается на одну таблицу и собирает до `--events` изменений (1–1000) за `--seconds` (1–50) и отписывается; `--initial` сначала отдаёт имеющиеся записи. `--incarnations` добавляет инкарнацию таблицы в hex. Поле `ended` появляется, только если до лимита событий или времени получена причина завершения: `unknown_table` при удалении или переименовании таблицы, хранилища или базы, `dictionary_mismatch` при смене экземпляра хранилища или словаря. Потеря соединения даёт `connection_lost` (код 2). `changes` и `wait` используют хранилище базы профиля.
 
 Целое в документе команды, которое не помещается в 64 бита (больше `u64::MAX` или меньше `i64::MIN`), отклоняется как `invalid_document`, а не округляется; число, записанное как вещественное (`1e30`), допустимо.
 
@@ -4439,7 +4441,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 
 `activity transactions` и `activity cursors` показывают открытые транзакции и курсоры, `activity cancel-tx HANDLE` и `activity cancel-cursor ID` их отменяют. `shapes list REPO` и `shapes reset REPO` — статистика форм запросов. Обе команды `shapes` требуют `Manage` на `ActivityView`. `holds list REPO` и `holds cancel REPO ID` — удержания журнала для первой загрузки реплик (superuser; отмена пишется в аудит, [Этаж 9](./09-seed-recovery.md) §3.2). `ddl status REPO TABLE OP_ID` — состояние DDL-операции по `op_id` из ответа. `log`, `audit` и `metrics` — лог, журнал аудита и метрики узла (superuser), см. [Лог, аудит и метрики запросом](#лог-аудит-и-метрики-запросом).
 
-Репликация: `replication publications`, `status`, `hello --node-id ID`, `pull DB REPO FROM`; `profile-create NAME --file profile.json` (`{"streams": [{"db": "billing", "repo": "main", "direction": …, "mode": …}]}`), `publication-create NAME --scope DB[/REPO[/TABLE]]`, `subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused]`, `subscription-pause`/`resume`/`set-profile`, и соответствующие `drop`.
+Репликация: `replication publications`, `status`, `hello --node-id ID`, `pull DB REPO FROM`; `profile-create NAME --file profile.json` (`{"streams": [{"db": "billing", "repo": "main", "direction": …, "mode": …}]}`), `publication-create NAME --scope DB[/REPO[/TABLE]]` (обе ничего не заменяют: имя, занятое с другим содержимым, — `exists`, с тем же — успех), `subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused]`, `subscription-pause`/`resume`/`set-profile`, и соответствующие `drop`.
 
 ### 19. Миграции схемы приложения из файла
 

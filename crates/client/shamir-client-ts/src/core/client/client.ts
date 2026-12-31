@@ -769,7 +769,9 @@ export class ShamirClient {
    * Open a server-side cursor over `query` on database `db` and return an
    * idiomatic {@link CursorIterator} — usable via
    * `for await (const record of client.streamCursor(...)) { ... }`.
-   * `pageSize` bounds each page; change it with `setPageSize`. `options.signal`
+   * `pageSize` bounds each page; change it with `setPageSize`. The cursor gives
+   * all rows: with a query that has `limit()`, `offset()`, `page()` or `after()`
+   * the first `next()` throws and sends nothing. `options.signal`
    * aborts the page fetches, never the closing `cancel_cursor`.
    */
   streamCursor(

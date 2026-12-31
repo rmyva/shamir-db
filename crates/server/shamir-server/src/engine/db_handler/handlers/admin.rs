@@ -22,7 +22,7 @@ use shamir_server_security::background::JobKind;
 use crate::tables_registry::TablesRegistry;
 use crate::user_directory::FjallUserDirectory;
 use shamir_server_security::user_directory::{
-    derive_scram_record_gated, ScramDerivationError, ScramDerivationGate,
+    derive_scram_record_gated, refuse_reserved_roles, ScramDerivationError, ScramDerivationGate,
 };
 
 use crate::db_handler::handler::{session_actor, DbResponse};
@@ -134,17 +134,10 @@ pub(crate) async fn create_scram_user(
         }
     };
 
-    // Reject the reserved "superuser" role BEFORE persisting anything —
-    // `update_roles` enforces the same check (task #557), but checking it
-    // here too avoids leaving a durably-persisted, roleless orphan account
-    // behind a reported failure (the insert below cannot be rolled back
-    // once committed).
-    if roles.iter().any(|r| r == "superuser") {
-        return crate::db_handler::db_error_response(
-            "query",
-            "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke \
-                      superuser status",
-        );
+    // The directory refuses a reserved name too; asking first spares the
+    // expensive derivation.
+    if let Err(e) = refuse_reserved_roles(&roles) {
+        return crate::db_handler::db_error_response("query", e.to_string());
     }
 
     // Reveal the cleartext only at this last-possible moment — immediately
@@ -171,7 +164,11 @@ pub(crate) async fn create_scram_user(
         }
     };
 
-    let user_id = match admin.user_dir.insert(name.clone(), record) {
+    // The user and its roles are one write: a failure leaves neither.
+    let user_id = match admin
+        .user_dir
+        .insert_with_roles(name.clone(), record, roles, None)
+    {
         Ok(id) => id,
         Err(e) => {
             let msg = e.to_string();
@@ -183,20 +180,6 @@ pub(crate) async fn create_scram_user(
             return crate::db_handler::db_error_response(code, msg);
         }
     };
-    if !roles.is_empty() {
-        // now_ns=0 means "don't bump session validity epoch" — no existing
-        // sessions for a brand-new user. The reserved-role check above means
-        // this can only fail on a genuine internal directory error, not on
-        // caller input — surface it rather than silently discarding it, since
-        // the user record already exists at this point (not rollback-able)
-        // and the caller needs to know its roles didn't actually attach.
-        if let Err(e) = admin.user_dir.update_roles(&name, roles, 0) {
-            return crate::db_handler::db_error_response(
-                "query",
-                format!("user '{name}' was created but role attachment failed: {e}"),
-            );
-        }
-    }
 
     DbResponse::UserCreated {
         name,

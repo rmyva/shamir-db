@@ -117,6 +117,9 @@ pub struct ReplStream {
 /// leader and are themselves replicated, so every cluster node sees the same
 /// definitions (REPLICATION.md §5.5).
 ///
+/// A name that is taken keeps its streams: the same list is a success, another
+/// one is refused with `exists`.
+///
 /// Wire shape:
 /// ```text
 /// {
@@ -149,6 +152,9 @@ pub struct DropReplicationProfileOp {
 /// downstream subscribers may pull. `system/*` (users, roles, settings) is
 /// included by adding its scope explicitly — there is no separate
 /// "replicate accounts" op (§5.5 insight).
+///
+/// A name that is taken keeps its scopes: the same list is a success, another
+/// one is refused with `exists`.
 ///
 /// Also decoded in replication Hello responses; keep unknown fields lenient
 /// for older followers receiving advertisements from newer leaders.

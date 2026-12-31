@@ -82,6 +82,18 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
+- A cursor over a query with `limit`, `offset`, `page` or `after` is refused with
+  `validation`. The server dropped them in silence and gave all rows. The clients refuse
+  such a query before anything is sent, and `data query --page-size` of the shell refuses
+  a document with `limit` or `offset` (#2839). Rust: `cursor::try_create_cursor` and
+  `check_cursor_query` are new, and `QueryBuildError` has a new variant `PageOnCursor`.
+- `create_publication` and `create_replication_profile` no longer replace one of the same
+  name. The same content again is a success; other content is refused with `exists`. To
+  change a publication, drop it and create it again (#2842).
+- The names `superuser` and `replicator` are refused in every list of roles, in
+  `grant_role` and in `revoke_role`. Granting `replicator` and revoking either of them was
+  answered with a success and changed no right. Use `set_superuser` and `set_replicator`
+  (#2840).
 - TypeScript and Node clients: `undefined` in the key of an `upsert`, and as a record of an
   `insert`, is refused before anything is sent. It was sent as `null`, and such a key finds
   the record another program has stored with `null` there. A field of a record left
@@ -138,6 +150,9 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- `create_scram_user` and `create_user` store a user together with its roles, in one write.
+  With the role `replicator`, or after a failed second write, a user without roles stayed
+  behind an answer that said the request had failed (#2840).
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

@@ -330,3 +330,35 @@ fn normalization_migrates_superuser_role_string_and_is_idempotent_in_crate() {
         assert!(store.state_by_user_id(&bob_uid).is_some());
     }
 }
+
+/// A `"replicator"` label that `grant_role` once accepted never gave access:
+/// opening the directory drops it, keeps the other labels and grants nothing.
+/// It could not be revoked any more, because the name is refused there (#2840).
+#[test]
+fn normalization_drops_a_replicator_label_and_grants_nothing() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("users.redb");
+    let uid = {
+        let store = FjallUserDirectory::open(&path).expect("open");
+        store.insert("alice".to_string(), sample_record()).unwrap()
+    };
+    let labels = ["reader", "replicator"].map(str::to_owned).to_vec();
+    let stored = PersistedUser::from_record(uid, &sample_record(), labels, false, None);
+    {
+        let db = fjall::Database::builder(&path).open().expect("fjall open");
+        let users = db
+            .keyspace("users_v1", fjall::KeyspaceCreateOptions::default)
+            .expect("users keyspace");
+        let bytes = rmp_serde::to_vec_named(&stored).expect("encode the record");
+        users
+            .insert("alice".as_bytes(), bytes.as_slice())
+            .expect("store the record");
+        db.persist(fjall::PersistMode::SyncAll).expect("persist");
+    }
+
+    let store = FjallUserDirectory::open(&path).expect("reopen");
+    let alice = store.state_by_user_id(&uid).expect("alice resolves");
+    assert_eq!(alice.roles, ["reader"]);
+    assert!(!alice.replicator, "a label never becomes the right");
+    assert!(!alice.superuser);
+}

@@ -28,10 +28,12 @@ use super::record::{
 use crate::auth_keys::record::{AUTH_KEYS_KEYSPACE, AUTH_KEY_AUDIT_KEYSPACE};
 
 // Admin-mutation methods (`remove`, `set_superuser`, `set_replicator`,
-// `insert_with_scope`, `insert_disabled_import`) live in this child module
-// — a descendant of `directory`, so it sees the type's private fields
-// (same pattern as `table_manager/operations`).
+// `insert_with_roles`, `insert_with_scope`, `insert_disabled_import`) live in
+// this child module — a descendant of `directory`, so it sees the type's
+// private fields (same pattern as `table_manager/operations`).
 mod directory_admin;
+pub use directory_admin::reserved_roles::refuse_reserved_roles;
+use directory_admin::reserved_roles::reserved_role;
 
 // Key-administration methods (enroll/revoke/list, credential flags) live
 // in this child module — another descendant of `directory`, so it sees the
@@ -254,11 +256,12 @@ impl FjallUserDirectory {
             };
 
             // Migrate the legacy "superuser" role string → flag. Idempotent:
-            // an already-migrated record has no "superuser" string, so this
-            // `any` check is false on the second boot.
-            if user.roles.iter().any(|r| r == "superuser") {
-                user.roles.retain(|r| r != "superuser");
-                user.superuser = true;
+            // an already-migrated record has no reserved string, so this
+            // `any` check is false on the second boot. "replicator" is only
+            // removed: a grant of it was once accepted and never gave access.
+            if user.roles.iter().any(|r| reserved_role(r).is_some()) {
+                user.superuser |= user.roles.iter().any(|r| r == "superuser");
+                user.roles.retain(|r| reserved_role(r).is_none());
                 let new_bytes = rmp_serde::to_vec_named(&user).map_err(|e| {
                     fjall::Error::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -575,14 +578,10 @@ impl FjallUserDirectory {
     /// whole read-modify-write runs under `write_lock` so two concurrent
     /// grants to the same user cannot lose an update (the adapter-side
     /// read-then-write alternative would have a TOCTOU gap). Rejects the
-    /// reserved `"superuser"` string (use `set_superuser` for the flag) and
-    /// bumps `tickets_invalid_before_ns` on a real change (spec §12.6).
+    /// reserved names (use `set_superuser` and `set_replicator` for the flags)
+    /// and bumps `tickets_invalid_before_ns` on a real change (spec §12.6).
     pub fn grant_role(&self, username: &str, role: &str, now_ns: u64) -> Result<bool> {
-        if role == "superuser" {
-            return Err(Error::InvalidInput(
-                "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke superuser status",
-            ));
-        }
+        refuse_reserved_roles(&[role])?;
         self.read_modify_write(username, |user| {
             if user.roles.iter().any(|r| r == role) {
                 return false;
@@ -597,8 +596,11 @@ impl FjallUserDirectory {
     }
 
     /// Atomically remove a role string from a user's role list (no-op if
-    /// absent). See [`Self::grant_role`] for the atomicity rationale.
+    /// absent). See [`Self::grant_role`] for the atomicity rationale. A
+    /// reserved name is refused here too: a success would say that the account
+    /// has lost the right, while its flag stays set.
     pub fn revoke_role(&self, username: &str, role: &str, now_ns: u64) -> Result<bool> {
+        refuse_reserved_roles(&[role])?;
         self.read_modify_write(username, |user| {
             let before = user.roles.len();
             user.roles.retain(|r| r != role);
@@ -702,79 +704,11 @@ impl UserDirectory for FjallUserDirectory {
     }
 
     fn insert(&self, username: String, record: UserRecord) -> Result<[u8; 16]> {
-        let _guard = self.write_lock.lock();
-
-        let exists = self
-            .users
-            .contains_key(username.as_bytes())
-            .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))?;
-        if exists {
-            return Err(Error::InvalidInput("username exists"));
-        }
-
-        // Mint a user_id whose 63-bit principal64 projection is non-zero and
-        // not already taken. Under write_lock so the uniqueness probe and the
-        // batch commit below cannot race a concurrent insert.
-        let user_id = self.mint_unique_user_id()?;
-        let projected = principal64(user_id);
-        let pkey = projected.to_be_bytes();
-
-        // Roles are NOT supplied through this trait method (shamir-connect
-        // doesn't model them in `UserRecord`). New entries start with an
-        // empty role set and `superuser = false`; callers that need roles
-        // invoke `update_roles` immediately after `insert`. (Creating a NEW
-        // superuser via the field is task #557's `SetSuperuser`/bootstrap
-        // wiring — NOT this task.) This matches the in-memory reference impl
-        // semantics.
-        let persisted = PersistedUser::from_record(user_id, &record, Vec::new(), false, None);
-        let bytes = rmp_serde::to_vec_named(&persisted)
-            .map_err(|e| Error::Encoding(format!("rmp encode: {e}")))?;
-
-        // Atomic cross-keyspace write via fjall batch: all three indices land
-        // together or not at all.
-        let mut batch = self.db.batch();
-        batch.insert(&self.users, username.as_bytes(), bytes.as_slice());
-        batch.insert(&self.user_id_index, &user_id[..], username.as_bytes());
-        batch.insert(&self.principal64_index, &pkey[..], username.as_bytes());
-        batch
-            .commit()
-            .map_err(|e| Error::Encoding(format!("fjall: batch commit: {e}")))?;
-
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.db
-            .persist(PersistMode::SyncAll)
-            .map_err(|e| Error::Encoding(format!("fjall: persist: {e}")))?;
-
-        // Populate the cache so the hot-path lookup sees this user immediately.
-        // New users start at tickets_invalid_before_ns = 0 (no invalidation).
-        self.update_cache(&user_id, persisted.tickets_invalid_before_ns);
-
-        Ok(user_id)
+        self.insert_with_roles(username, record, Vec::new(), None)
     }
 
     fn update_roles(&self, username: &str, roles: Vec<String>, now_ns: u64) -> Result<bool> {
-        // Task #557: reserve the literal `"superuser"` string at this single
-        // write boundary — every role-writing caller (create_scram_user's
-        // `update_roles`, the future GrantRole port, etc.) goes through
-        // here, so this one check closes the reservation for all of them.
-        // Superuser status is granted/revoked ONLY via `SetSuperuser` /
-        // `set_superuser`, which mutates the dedicated `superuser: bool`
-        // flag in the same critical section as `superuser_count`.
-        if roles.iter().any(|r| r == "superuser") {
-            return Err(Error::InvalidInput(
-                "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke superuser status",
-            ));
-        }
-        // Task #621: reserve "replicator" at the same write boundary,
-        // mirroring the "superuser" reservation above — the replication
-        // capability is granted/revoked ONLY via `SetReplicator` /
-        // `set_replicator`, which mutates the dedicated `replicator: bool`
-        // flag.
-        if roles.iter().any(|r| r == "replicator") {
-            return Err(Error::InvalidInput(
-                "\"replicator\" is a reserved role name — use SetReplicator to grant/revoke replication access",
-            ));
-        }
+        refuse_reserved_roles(&roles)?;
         self.read_modify_write(username, |user| {
             let roles_changed = user.roles != roles;
             // Spec §12.6: changing roles must bump `tickets_invalid_before_ns`

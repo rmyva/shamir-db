@@ -165,6 +165,11 @@ struct DirectedOrder {
 }
 
 impl QueryDoc {
+    /// Whether the document asks for a part of the rows.
+    pub(in crate::shell) fn has_page(&self) -> bool {
+        self.limit.is_some() || self.offset.is_some()
+    }
+
     pub(in crate::shell) fn build(&self, names: &NameScopes) -> Result<Query, NamedBuildError> {
         let scope = names.repo(&self.repo);
         let mut query =

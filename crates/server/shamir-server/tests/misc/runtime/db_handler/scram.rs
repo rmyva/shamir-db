@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 use shamir_connect::common::kdf_params::KdfParams;
+use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_db::ShamirDb;
@@ -272,10 +273,102 @@ async fn create_scram_user_with_reserved_superuser_role_leaves_no_orphan_account
         other => panic!("expected Error, got {:?}", other),
     }
 
-    use shamir_connect::server::admin::UserDirectory;
     assert!(
         user_dir.lookup_by_name("frank").is_none(),
         "frank must NOT be persisted in the directory after create_scram_user \
          is rejected for requesting the reserved 'superuser' role"
     );
+}
+
+/// A handler over an empty user directory.
+async fn handler_with_directory() -> (TempDir, Arc<FjallUserDirectory>, ShamirDbHandler) {
+    let tmp = TempDir::new().unwrap();
+    let user_dir = Arc::new(FjallUserDirectory::open(tmp.path().join("u.redb")).unwrap());
+    let db = ShamirDb::init_memory().await.expect("init shamir");
+    let gate = Arc::new(shamir_server::user_directory::ScramDerivationGate::new(
+        Arc::new(shamir_connect::server::argon2_semaphore::Argon2Semaphore::with_capacity(64)),
+    ));
+    let handler = ShamirDbHandler::with_admin(
+        Arc::new(db),
+        AdminGlue {
+            user_dir: user_dir.clone(),
+            kdf: fast_kdf(),
+            tables_registry: None,
+            derivation_gate: gate,
+        },
+    );
+    (tmp, user_dir, handler)
+}
+
+/// A signed `CreateScramUser` of a superuser session.
+async fn create(handler: &ShamirDbHandler, name: &str, roles: &[&str]) -> DbResponse {
+    let session = root_session();
+    let mut request = DbRequest::CreateScramUser {
+        name: name.into(),
+        password: "correct horse battery staple".into(),
+        roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+        hmac: None,
+    };
+    let tag = canon::compute_tag_hex(
+        &canon::derive_session_hmac_key(&session.session_id),
+        &canon::canonical_db_request(&request).expect("create-scram canonical form"),
+    );
+    if let DbRequest::CreateScramUser { hmac, .. } = &mut request {
+        *hmac = Some(tag);
+    }
+    decode(
+        &handler
+            .handle(
+                &session,
+                &encode(&request),
+                &ConnectionServices::without_push(0),
+            )
+            .await
+            .unwrap(),
+    )
+}
+
+/// Red before (#2840): the user was stored first and stayed, without a role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_role_anywhere_in_the_list_leaves_no_user() {
+    let (_tmp, user_dir, handler) = handler_with_directory().await;
+    for roles in [
+        &["replicator"][..],
+        &["reader", "replicator"],
+        &["reader", "superuser"],
+    ] {
+        let response = create(&handler, "frank", roles).await;
+        let DbResponse::Error { fault } = response else {
+            panic!("{roles:?} must be refused, got {response:?}");
+        };
+        let (code, _) = shamir_server::db_handler::db_fault_parts(&fault);
+        assert_eq!(code, "invalid_request", "{roles:?}");
+        assert_eq!(user_dir.user_id("frank"), None, "{roles:?}");
+    }
+
+    // The name is free: nothing of the refused requests is left.
+    let response = create(&handler, "frank", &["reader"]).await;
+    assert!(
+        matches!(response, DbResponse::UserCreated { .. }),
+        "got {response:?}"
+    );
+    assert_eq!(
+        user_dir.lookup_roles("frank").unwrap(),
+        Some(vec!["reader".to_owned()])
+    );
+}
+
+/// Red before (#2840): the roles were a second write, and its failure left the
+/// user of the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_write_leaves_no_user_without_its_roles() {
+    let (_tmp, user_dir, handler) = handler_with_directory().await;
+    user_dir.inject_commit_fault(true);
+    let response = create(&handler, "frank", &["reader"]).await;
+    user_dir.inject_commit_fault(false);
+    assert!(
+        matches!(response, DbResponse::Error { .. }),
+        "got {response:?}"
+    );
+    assert_eq!(user_dir.user_id("frank"), None);
 }

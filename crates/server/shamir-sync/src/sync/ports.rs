@@ -11,12 +11,11 @@ use std::sync::Arc;
 use shamir_connect::common::error::{EnvironmentError, Error};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
-use shamir_connect::server::admin::UserDirectory as _;
 use shamir_db::{PortError, PrincipalInfo, PrincipalResolver, UserAdminPort};
 use shamir_server_security::background::JobKind;
 
 use shamir_server_security::user_directory::{
-    derive_scram_record_gated, ScramDerivationError, ScramDerivationGate,
+    derive_scram_record_gated, refuse_reserved_roles, ScramDerivationError, ScramDerivationGate,
 };
 
 use crate::user_directory::FjallUserDirectory;
@@ -129,16 +128,9 @@ impl UserAdminPort for DirectoryPorts {
         roles: Vec<String>,
         database: Option<String>,
     ) -> Result<[u8; 16], PortError> {
-        // Reject the reserved "superuser" role BEFORE persisting anything —
-        // `update_roles` enforces the same check (task #557), but checking
-        // it here too avoids leaving a durably-persisted, roleless orphan
-        // account behind a reported failure (the insert below cannot be
-        // rolled back once committed).
-        if roles.iter().any(|r| r == "superuser") {
-            return Err(PortError::other(
-                "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke superuser status",
-            ));
-        }
+        // The directory refuses a reserved name too; asking first spares the
+        // expensive derivation.
+        refuse_reserved_roles(&roles).map_err(|error| PortError::other(error.to_string()))?;
         // Argon2id derivation reuses the shared gated helper factored out
         // of `create_scram_user` (task #559 brief §3: don't duplicate a
         // third time), routed through the boot's derivation gate so the
@@ -151,19 +143,10 @@ impl UserAdminPort for DirectoryPorts {
                     ScramDerivationError::Busy => PortError::server_busy(error.to_string()),
                     ScramDerivationError::Failed(msg) => PortError::other(msg),
                 })?;
-        let user_id = self
-            .dir
-            .insert_with_scope(name.to_string(), record, database)
-            .map_err(|error| PortError::other(error.to_string()))?;
-        if !roles.is_empty() {
-            // now_ns=0: a brand-new user has no live sessions to invalidate.
-            // The reserved-role check above means this can only fail on an
-            // internal directory error, not on caller input.
-            self.dir
-                .update_roles(name, roles, 0)
-                .map_err(|error| PortError::other(error.to_string()))?;
-        }
-        Ok(user_id)
+        // The user and its roles are one write: a failure leaves neither.
+        self.dir
+            .insert_with_roles(name.to_string(), record, roles, database)
+            .map_err(|error| PortError::other(error.to_string()))
     }
 
     async fn drop_user(&self, name: &str) -> Result<bool, PortError> {

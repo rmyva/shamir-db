@@ -736,7 +736,7 @@ Request is encoded on the numeric-only database wire. The variant and fields are
 
 На транспорте current branch still carries the application body inside the request/response envelope. Its precise outer-header contract is an open question. Status: subject to owner decision, see open questions.
 
-HMAC key берётся из текущего session id (`derive_session_hmac_key`); клиент вычисляет tag для канонических байтов запроса. `canonical_db_request` — источник канонического кодирования: для `CreateScramUser` это префикс `shamir-db hmac canonical v2\0`, tag `0x0019` в big-endian, затем `name` и список `roles`; длина `name`, счётчик списка `roles` и длина каждой строки роли кодируются как `u32` big-endian (сам тег — `u16` big-endian). Password и сам `hmac` в канонические байты не входят. Это CONFIRMATION-тег, а не независимая аутентификация запроса: сверх самого session id он аутентификационной силы не добавляет и пароль не покрывает. Тег не шифрует запрос: при передаче по сети используйте TLS. Сервер выбирает свежую соль и `kdf_defaults`, выводит ключи и сохраняет запись. Порядок проверок сервером: superuser permission → HMAC tag (`hmac_required` / `hmac_mismatch`) → normalization → gated derivation (`server_busy`, без мутации) → insert (`user_exists` при коллизии). Старый контракт «клиент шлёт prederived `salt`/`stored_key`/`server_key`» не существует.
+HMAC key берётся из текущего session id (`derive_session_hmac_key`); клиент вычисляет tag для канонических байтов запроса. `canonical_db_request` — источник канонического кодирования: для `CreateScramUser` это префикс `shamir-db hmac canonical v2\0`, tag `0x0019` в big-endian, затем `name` и список `roles`; длина `name`, счётчик списка `roles` и длина каждой строки роли кодируются как `u32` big-endian (сам тег — `u16` big-endian). Password и сам `hmac` в канонические байты не входят. Это CONFIRMATION-тег, а не независимая аутентификация запроса: сверх самого session id он аутентификационной силы не добавляет и пароль не покрывает. Тег не шифрует запрос: при передаче по сети используйте TLS. Сервер выбирает свежую соль и `kdf_defaults`, выводит ключи и сохраняет запись. Порядок проверок сервером: superuser permission → HMAC tag (`hmac_required` / `hmac_mismatch`) → normalization → роли (зарезервированное имя, §12.5.1 и §12.5.2, — `invalid_request`) → gated derivation (`server_busy`, без мутации) → insert (`user_exists` при коллизии). Учётная запись и её роли — одна запись на диск: после отказа не остаётся пользователя без ролей. Старый контракт «клиент шлёт prederived `salt`/`stored_key`/`server_key`» не существует.
 
 ### 12.2. `rotateServerIdentity`
 
@@ -901,8 +901,9 @@ are invalidated via `tickets_invalid_before_ns` so a stale ticket can never
 serve the old privilege state.
 
 **Note (task #557):** the literal `"superuser"` string is RESERVED at the
-directory write boundary — supplying it via `createUser`'s `roles` field
-surfaces a `query`-class error. Use this op (`setSuperuser`) to grant admin
+directory write boundary. In `roles` of `createUser` and `create_user`, in
+`grant_role` and in `revoke_role` it is refused with `invalid_request`, and
+nothing changes. Use this op (`setSuperuser`) to grant and to take away admin
 powers; ordinary role strings are attached via `updateUser` (§12.5) or the
 RBAC `grant_role`/`revoke_role` batch ops ("role" is a plain string label,
 task #549 — there is no "role object" to create/drop/rename/list).
@@ -933,11 +934,10 @@ resting state (unlike zero superusers, which would lock the system out of
 admin), so revoking the last one is never rejected.
 
 **Note (task #621):** the literal `"replicator"` string is RESERVED at the
-same directory write boundary as `"superuser"` — supplying it via
-`createUser`'s `roles` field surfaces a `query`-class error. Use this
-dedicated op (`setReplicator`), not `createUser`'s `roles` array and not the
-RBAC `grant_role`/`revoke_role` batch ops, to grant or revoke replication
-access.
+same directory write boundary as `"superuser"`: `roles`, `grant_role` and
+`revoke_role` refuse it in the same way. To make an account for a replica,
+create the user and then send `setReplicator`; only this op grants and revokes
+replication access.
 
 ### 12.6. Информационные команды
 

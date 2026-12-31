@@ -831,7 +831,10 @@ export declare class ShamirClient {
   ): Promise<VisibilityState>;
 
   // ── cursors ──
-  /** The first page; `query` is a `Query` builder or its `build()`. */
+  /**
+   * The first page; `query` is a `Query` builder or its `build()`. A cursor gives
+   * all rows: a query with `limit()`, `offset()`, `page()` or `after()` is refused.
+   */
   createCursor(db: string, query: object, pageSize: number, options?: CallOptions): Promise<CursorPageReply>;
   /** The next page; `pageSize` overrides the size of `createCursor`. */
   fetchNext(cursorId: U64, pageSize?: number, options?: CallOptions): Promise<CursorPageReply>;

@@ -89,6 +89,20 @@ await Batch.create('revoke')
 
 Права на ресурсы задаются не ролями, а Shomer (owner/group/mode, §2–§5).
 
+`superuser` и `replicator` — не роли. Это флаги учётной записи, и у каждого свой
+вызов: `client.setSuperuser(name, on)` и `client.setReplicator(name, on)`. В
+`roles`, в `grantRole` и в `revokeRole` сервер отклоняет эти два имени кодом
+`invalid_request` и ничего не меняет. Учётная запись для реплики создаётся в два
+шага:
+
+```ts
+await client.createScramUser('replica', 'replica-password', []);
+await client.setReplicator('replica', true);
+```
+
+Пользователь сохраняется вместе с ролями. После отказа не остаётся пользователя
+без ролей.
+
 ### Интроспекция
 
 ```ts

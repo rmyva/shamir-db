@@ -5,7 +5,7 @@ use crate::{validate_seed_hello, AdminExecOptions, SeedRefusal, ShamirDb};
 use shamir_engine::meta::repo_identity::RepoIdentity;
 use shamir_engine::repo::SeedReceipt;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::replication_status;
+use shamir_query_builder::ddl::{replication_profile, replication_status};
 use shamir_query_types::admin::{CreatePublicationOp, ReplScope};
 use shamir_query_types::batch::{BatchError, BatchResponse, ExecPolicy};
 #[cfg(unix)]
@@ -125,9 +125,9 @@ fn resume_metadata_refusals_are_distinct_and_matching_gap_is_not_bypassed() {
     assert_eq!(receipt().source_version.checked_add(1), Some(11));
 }
 
-/// A stored stream list that cannot be read must not pass as "no profile yet".
-/// Red before: the check saw an empty list and allowed the change; the resume
-/// path called it `seed_wrong_scope`.
+/// A stored stream list that cannot be read must not pass as "no profile yet":
+/// its name is taken, and by other content. Red before: the resume path called
+/// it `seed_wrong_scope`.
 #[tokio::test]
 async fn an_unreadable_profile_refuses_with_a_cause_of_its_own() {
     let shamir = ShamirDb::init_memory().await.unwrap();
@@ -160,10 +160,15 @@ async fn an_unreadable_profile_refuses_with_a_cause_of_its_own() {
     )
     .await;
 
-    assert_eq!(
-        shamir.validate_seed_profile_change("p", &[]).await,
-        Err(SeedRefusal::Storage)
-    );
+    shamir.create_db("testdb").await.unwrap();
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.op("p", replication_profile("p"));
+    let error = shamir
+        .execute("testdb", &batch.try_build().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("already_exists"), "{error}");
     assert_eq!(
         shamir.validate_seed_resume(&QueryValue::Map(fields)).await,
         Err(SeedRefusal::Storage)

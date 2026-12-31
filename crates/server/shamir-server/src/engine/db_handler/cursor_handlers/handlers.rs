@@ -161,6 +161,14 @@ impl ShamirDbHandler {
                 "explain is not supported on a cursor",
             ));
         }
+        // The cursor makes the pages itself and would drop these in silence.
+        if !query.pagination.is_none() {
+            return error_response(&BatchError::query_coded(
+                "",
+                "validation",
+                Pagination::REFUSED_ON_A_CURSOR,
+            ));
+        }
 
         // S5c-X PR8b: quarantine is checked after target-dependent request
         // validation, but before opening a snapshot or resolving a manager.

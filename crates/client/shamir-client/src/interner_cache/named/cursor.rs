@@ -10,7 +10,7 @@ use shamir_types::types::record_id::RecordId;
 
 use super::learn::{is_full_history, HISTORY_NAMES};
 use super::scopes::{NameScopes, NamedBuildError};
-use crate::builder::cursor::create_cursor_with_version;
+use crate::builder::cursor::{check_cursor_query, create_cursor_with_version};
 use crate::client::cursor_stream::CursorStream;
 use crate::error::ClientError;
 use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
@@ -21,7 +21,9 @@ impl Client {
     /// keyed by names, like [`Client::execute_named`].
     ///
     /// The scope fence comes from the dictionary cache. A fence the server
-    /// refuses because the repository was re-created is retried once.
+    /// refuses because the repository was re-created is retried once. A query
+    /// with a `limit`, `offset`, `page` or `after` is refused before anything is
+    /// sent: the cursor makes the pages itself.
     pub async fn open_cursor_named<F>(
         &self,
         db: &str,
@@ -32,7 +34,9 @@ impl Client {
         F: Fn(&NameScopes) -> Result<Query, NamedBuildError>,
     {
         let lower = |scopes: &NameScopes| -> Result<ReadQuery, NamedBuildError> {
-            Ok(build(scopes)?.build()?)
+            let query = build(scopes)?.build()?;
+            check_cursor_query(&query)?;
+            Ok(query)
         };
         let mut retried = false;
         loop {

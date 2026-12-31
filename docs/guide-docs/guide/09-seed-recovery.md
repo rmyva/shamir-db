@@ -357,7 +357,7 @@ Refusal codes (they appear in admin errors, terminal
 |---|---|---|
 | `seed_incomplete_install` | the destination image has no durable Complete receipt | rerun the exact install command (§4) |
 | `seed_ordinary_repository` | destination is an existing ordinary (non-seed) repository | seed only into a NEW empty data directory |
-| `seed_wrong_scope` | subscription/profile scope does not match the receipt, or the publication covers a different scope | fix the publication/profile to cover exactly the receipt's `(db, repo)` |
+| `seed_wrong_scope` | subscription/profile scope does not match the receipt, or the publication covers a different scope | drop the publication or profile and create it again so that it covers exactly the receipt's `(db, repo)` |
 | `seed_wrong_publication` | the upstream does not advertise the subscribed publication | create/restore the publication on the leader |
 | `seed_missing_identity` | the upstream did not advertise lineage/epoch (older peer or repo missing) | upgrade/repair the leader; do NOT bypass |
 | `seed_wrong_identity` | the leader repository was RECREATED or regenerated (new lineage) — checked on EVERY subscription, seeded or not (§3.1) | the old replication relationship is dead: re-export and reseed into a new repository |

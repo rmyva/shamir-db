@@ -974,6 +974,9 @@ for await (const row of cursor) {
 }
 ```
 
+The cursor gives all rows of the query. A query with `limit()`, `offset()`, `page()`
+or `after()` is refused before anything is sent; leave the loop to stop earlier.
+
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
 again: the cursor keeps failing with that error, and `close()` releases it.
 

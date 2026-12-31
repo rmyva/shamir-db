@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_query_builder::query::Query;
-use shamir_query_types::read::QueryResult;
+use shamir_query_types::read::{Pagination, QueryResult};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
@@ -102,6 +102,36 @@ async fn a_page_size_set_on_the_stream_is_asked_for() {
         _ = server => {},
         result = &mut next => panic!("unexpected stream result: {result:?}"),
     }
+}
+
+/// Red before (#2839): the request left with the page, and the server dropped it.
+#[tokio::test]
+async fn a_query_with_a_page_of_its_own_is_refused_before_it_is_sent() {
+    let (client_io, mut server_io) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(client_io);
+    let client = Client::for_test(reader, writer, crate::client::LifecycleHooks::default());
+    let mut stream = client.stream_cursor(
+        "db",
+        Query::from("items").limit(3).unwrap_build(),
+        2,
+        vec![shamir_query_types::read::ScopeTable {
+            repo: "db".into(),
+            incarnation: vec![0u8; 16],
+        }],
+    );
+    let refused = tokio::select! {
+        frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT) => {
+            panic!("a request left: {frame:?}")
+        }
+        item = stream.next() => item,
+    };
+    assert!(
+        matches!(&refused, Some(Err(ClientError::Protocol(text)))
+            if text == Pagination::REFUSED_ON_A_CURSOR),
+        "{refused:?}"
+    );
+    assert!(stream.next().await.is_none(), "the stream has ended");
+    stream.close().await.expect("nothing to close");
 }
 
 /// B22: a consumer that stops waiting for `next()` while the opening
