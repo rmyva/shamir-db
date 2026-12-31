@@ -133,9 +133,13 @@ async fn a_later_write_of_the_row_leaves_only_its_own_entry() {
     assert!(report.is_healthy(), "{report:?}");
 }
 
-/// A request that is given up while it waits leaves nothing behind.
+/// A request that is given up while it waits leaves nothing behind. One that
+/// has committed before can no longer be cancelled, only abandoned.
+///
+/// Red while the wait listened to the cancellation alone: with the client gone
+/// or the server stopping, the second one waited for the drain.
 #[tokio::test]
-async fn a_commit_that_waits_for_the_row_can_be_cancelled() {
+async fn a_commit_that_waits_for_the_row_can_be_given_up() {
     let (repo, hook) = fixture("cancelled_after_orphan").await;
     TEST_PRE_MATERIALIZE_REPO
         .set(repo.name().to_owned())
@@ -146,21 +150,32 @@ async fn a_commit_that_waits_for_the_row_can_be_cancelled() {
     let (broken_off, _pin) = update(&repo, &table, id, 2).await;
     let version = within("orphan", panic_post_wal(&repo, &hook, broken_off)).await;
 
-    let (mut later, _pin) = update(&repo, &table, id, 3).await;
-    let cancel = Arc::new(CancelHandle::default());
-    later.set_cancel_handle(Some(Arc::clone(&cancel)));
-    let owner = repo.clone();
-    let commit = tokio::spawn(async move { owner.commit_tx(later).await });
-    within("the commit neither waited nor ended", async {
-        while !commit.is_finished() && cancel.waiting() != WaitState::Lock {
-            tokio::task::yield_now().await;
+    for has_committed in [false, true] {
+        let (mut later, _pin) = update(&repo, &table, id, 3).await;
+        let request = Arc::new(CancelHandle::default());
+        assert!(!has_committed || request.try_commit());
+        later.set_cancel_handle(Some(Arc::clone(&request)));
+        let owner = repo.clone();
+        let commit = tokio::spawn(async move { owner.commit_tx(later).await });
+        within("the commit neither waited nor ended", async {
+            while !commit.is_finished() && request.waiting() != WaitState::Lock {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if has_committed {
+            assert!(request.try_cancel().is_err());
+            request.abandon();
+        } else {
+            request.try_cancel().unwrap();
         }
-    })
-    .await;
-    cancel.try_cancel().unwrap();
-    let refused = within("commit", commit).await.unwrap();
-    assert!(matches!(refused, Err(TxError::Cancelled)));
-    assert_eq!(gate.version_allocation_high_water_mark(), version);
+        let refused = within("commit", commit).await.unwrap();
+        assert!(
+            matches!(refused, Err(TxError::Cancelled)),
+            "{has_committed}"
+        );
+        assert_eq!(gate.version_allocation_high_water_mark(), version);
+    }
 
     within("drain", repo.drainer().drain_all(&repo.core))
         .await

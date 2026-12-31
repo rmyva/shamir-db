@@ -1,4 +1,5 @@
 use super::barriers::UnreplayedRow;
+use super::index_rename_start::HashRename;
 use super::TableManager;
 use futures::StreamExt;
 use shamir_collections::{TFxMap, TFxSet};
@@ -55,11 +56,14 @@ impl TableManager {
     /// Returns `Ok(None)` when changefeed is not wired (online build unavailable).
     /// Returns `Ok(Some(PhaseBAResult))` on success, whose `guard`
     /// must be kept alive through Phase C/D (it pins the version for pin-time reads).
-    pub(crate) async fn phase_b_a_backfill(
+    ///
+    /// A `rename` begins once nothing can refuse the build any more.
+    pub(in crate::table_manager) async fn phase_b_a_backfill_for(
         &self,
         name: &str,
         index_def: shamir_index::base_index::index_definition::IndexDefinition,
         batch_size: usize,
+        rename: Option<&HashRename<'_>>,
         permit: &RepoWritePermit,
     ) -> DbResult<Option<PhaseBAResult>> {
         self.write_domain.debug_check_permit(permit);
@@ -110,6 +114,10 @@ impl TableManager {
 
         // Capture paths before moving index_def.
         let paths = index_def.paths.clone();
+
+        if let Some(rename) = rename {
+            rename.begin().await?;
+        }
 
         // ── Register at Building (same sequence as create_index_from_stream Phase 1) ──
         // F-72 (#899, P0): register first at Building, durably persist, then
@@ -286,6 +294,18 @@ impl TableManager {
             paths,
             caught_up: TFxMap::default(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn phase_b_a_backfill(
+        &self,
+        name: &str,
+        index_def: shamir_index::base_index::index_definition::IndexDefinition,
+        batch_size: usize,
+        permit: &RepoWritePermit,
+    ) -> DbResult<Option<PhaseBAResult>> {
+        self.phase_b_a_backfill_for(name, index_def, batch_size, None, permit)
+            .await
     }
 
     pub(crate) async fn phase_c_d_catchup_and_publish(

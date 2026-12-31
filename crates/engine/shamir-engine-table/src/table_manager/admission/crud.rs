@@ -36,6 +36,7 @@ impl TableManager {
     }
 
     /// Missing records mint no version and require no timer or registration.
+    /// Once started, poll it to its end or drop it, see [`delete`](Self::delete).
     /// cancel-safe: yes, as [`Self::insert_with_receipt`].
     pub async fn delete_with_receipt(
         &self,
@@ -47,6 +48,7 @@ impl TableManager {
     }
 
     /// Returns true for creation, false for replacement, like set.
+    /// Once started, poll it to its end or drop it, see [`delete`](Self::delete).
     /// cancel-safe: yes, as [`Self::insert_with_receipt`].
     pub async fn set_with_receipt(
         &self,

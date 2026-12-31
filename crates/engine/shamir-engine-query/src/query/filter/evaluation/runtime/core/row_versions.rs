@@ -3,9 +3,11 @@
 use bytes::Bytes;
 use shamir_collections::THasher;
 use shamir_storage::error::DbResult;
+use shamir_tx::mvcc_store::ReadSince;
 use shamir_tx::repo_tx_gate::SnapshotGuard;
 use shamir_tx::MvccStore;
 use shamir_types::types::record_id::RecordId;
+use shamir_types::types::value::InnerValue;
 
 /// Tells the version of the bytes a read returned, not the newest one of the
 /// row: a writer that compares with a newer one would overwrite what the reader
@@ -17,7 +19,7 @@ pub struct RowVersions<'a> {
     store: &'a MvccStore,
     since: u64,
     /// `None` in a transaction, whose snapshot keeps the versions.
-    _pin: Option<SnapshotGuard>,
+    pin: Option<SnapshotGuard>,
     written: scc::HashMap<RecordId, Bytes, THasher>,
 }
 
@@ -28,28 +30,45 @@ impl<'a> RowVersions<'a> {
         Self {
             store,
             since: snapshot.unwrap_or_else(|| pin.as_ref().map_or(0, SnapshotGuard::version)),
-            _pin: pin,
+            pin,
             written: scc::HashMap::with_hasher(THasher::default()),
         }
     }
 
-    /// `bytes` were read for the row, which may be returned.
+    fn is_written(&self, id: &RecordId) -> bool {
+        self.store.version_of(id.as_bytes()) > self.since
+    }
+
+    /// `bytes` were read for the row. Only for a row that matches: its bytes are
+    /// kept until the answer.
     pub fn met(&self, id: RecordId, bytes: &Bytes) {
-        if self.store.version_of(id.as_bytes()) > self.since {
+        if self.is_written(&id) {
             self.written.upsert_sync(id, bytes.clone());
+        }
+    }
+
+    /// [`met`](Self::met) for a decoded row, in the form it is stored in.
+    pub fn met_decoded(&self, id: RecordId, row: &InnerValue) {
+        if self.is_written(&id) {
+            if let Ok(bytes) = row.to_bytes() {
+                self.written.upsert_sync(id, bytes);
+            }
         }
     }
 
     /// The versions of the rows returned, in the order of `ids`.
     pub async fn of(&self, ids: &[RecordId]) -> DbResult<Vec<u64>> {
-        let mut versions = Vec::with_capacity(ids.len());
-        for id in ids {
-            let bytes = self.written.read_sync(id, |_, bytes| bytes.clone());
-            let version = self
-                .store
-                .version_of_read(id.as_bytes(), self.since, bytes.as_ref());
-            versions.push(version.await?);
-        }
-        Ok(versions)
+        let read = match self.pin {
+            Some(_) => ReadSince::After(self.since),
+            None => ReadSince::AsOf(self.since),
+        };
+        let rows: Vec<(&[u8], Option<Bytes>)> = ids
+            .iter()
+            .map(|id| {
+                let bytes = self.written.read_sync(id, |_, bytes| bytes.clone());
+                (id.as_bytes().as_slice(), bytes)
+            })
+            .collect();
+        self.store.versions_of_read(read, &rows).await
     }
 }

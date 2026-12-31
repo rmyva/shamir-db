@@ -1,20 +1,22 @@
 //! #2836 — the new field names of a direct write are on disk before its row is:
 //! no WAL entry carries them.
 
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::join_all;
-use futures::Stream;
+use futures::{poll, Stream};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_types::types::common::new_map;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
+use tokio::sync::Notify;
 
 use crate::tests::write::direct_writes::ScoreTable;
 use crate::InternerManager;
@@ -32,9 +34,19 @@ enum Refused {
 
 #[derive(Default)]
 struct NameStore {
-    inner: InMemoryStore,
+    inner: Arc<InMemoryStore>,
     refused: AtomicU8,
     flushes: AtomicUsize,
+    held: Arc<HeldWrite>,
+}
+
+/// A write that waits inside the store.
+#[derive(Default)]
+struct HeldWrite {
+    next: AtomicBool,
+    reached: Notify,
+    go: Notify,
+    landed: Notify,
 }
 
 impl NameStore {
@@ -63,7 +75,19 @@ impl Store for NameStore {
         self.check(Refused::Write)?;
         // Lets the other writers of the name come up to it.
         tokio::task::yield_now().await;
-        self.inner.set(key, value).await
+        if !self.held.next.swap(false, Ordering::AcqRel) {
+            return self.inner.set(key, value).await;
+        }
+        // As on disk: the write goes on when its caller has gone.
+        let (inner, held) = (Arc::clone(&self.inner), Arc::clone(&self.held));
+        let write = tokio::spawn(async move {
+            held.reached.notify_one();
+            held.go.notified().await;
+            let written = inner.set(key, value).await;
+            held.landed.notify_one();
+            written
+        });
+        write.await.unwrap()
     }
     async fn get(&self, key: RecordKey) -> DbResult<Bytes> {
         self.inner.get(key).await
@@ -177,4 +201,55 @@ async fn a_new_name_is_stored_once() {
     assert_eq!(names.flushes(), before + 1);
     scores.insert(2).await;
     assert_eq!(names.flushes(), before + 1);
+}
+
+/// The first insert is given up while its name is on the way to the disk, and a
+/// second one comes with another name. Then the first write lands.
+///
+/// Red while the caller took the lock of the names away with it: the second
+/// name went into the chunk that the first write was about to fill, and was gone
+/// with it, although its row had been acknowledged.
+#[tokio::test]
+async fn a_write_that_is_given_up_takes_no_other_name_away() {
+    let (names, scores) = scores().await;
+    scores.insert(1).await;
+    let value = named(&scores, "given_up").await;
+    names.held.next.store(true, Ordering::Release);
+    {
+        let mut first = pin!(scores.table.insert(&value));
+        tokio::select! {
+            biased;
+            done = first.as_mut() => panic!("the names were not stored: {done:?}"),
+            () = names.held.reached.notified() => {}
+        }
+    }
+
+    let value = named(&scores, "kept").await;
+    let mut second = pin!(scores.table.insert(&value));
+    let mut early = None;
+    for _ in 0..64 {
+        if let Poll::Ready(done) = poll!(second.as_mut()) {
+            early = Some(done);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    names.held.go.notify_one();
+    names.held.landed.notified().await;
+    let id = match early {
+        Some(done) => done.unwrap(),
+        None => second.await.unwrap(),
+    };
+    assert_eq!(scores.table.get(id).await.unwrap(), value);
+    assert_eq!(
+        scores.table.count().await.unwrap(),
+        2,
+        "the first left none"
+    );
+
+    let reopened = InternerManager::new(Arc::clone(&names) as Arc<dyn Store>);
+    let stored = reopened.get().await.unwrap();
+    for name in ["given_up", "kept"] {
+        assert!(stored.get_ind(name).is_some(), "{name}");
+    }
 }

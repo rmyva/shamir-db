@@ -13,7 +13,10 @@ use shamir_types::types::record_id::RecordId;
 
 use crate::mvcc_store::tests::gc::helpers::{count_history_entries, make_mvcc};
 use crate::mvcc_store::tests::gc::test_stores::pausable_store::PausableStore;
-use crate::mvcc_store::{newest_versions_above, ts_key, MvccStore, Retention};
+use crate::mvcc_store::{
+    commit_time_value, is_older_than_those_below, newest_versions_above, ts_key, MvccStore,
+    Retention,
+};
 use crate::repo_tx_gate::RepoTxGate;
 use crate::version_codec::encode_version_key;
 use shamir_storage::storage_membuffer::{MemBufferConfig, MemBufferStore};
@@ -381,4 +384,20 @@ async fn the_newest_versions_are_read_from_the_end_of_a_log() {
     assert_eq!(newest(0, |v| v > 3).await, Some((41, Some(3))));
     assert_eq!(newest(3, |v| v > 3).await, Some((41, None)));
     assert_eq!(newest(u64::MAX, |_| false).await, None);
+}
+
+/// #2836 — an earlier build hid version 8 after a stop and gave 6 and 7 again:
+/// they are newer than 8, which stands above them.
+#[tokio::test]
+async fn a_version_older_than_those_below_it_is_found() {
+    let log = InMemoryStore::new();
+    for (version, millis) in [(5, 500), (6, 900), (7, 910), (8, 510)] {
+        let time = commit_time_value(millis, &[]);
+        log.set(ts_key(version).into(), time).await.unwrap();
+    }
+    let older = |version, below| is_older_than_those_below(&log, version, below);
+    assert!(older(8, 7).await.unwrap());
+    assert!(!older(6, 5).await.unwrap(), "written in this order");
+    assert!(!older(8, 4).await.unwrap(), "nothing below");
+    assert!(!older(9, 7).await.unwrap(), "no such version");
 }

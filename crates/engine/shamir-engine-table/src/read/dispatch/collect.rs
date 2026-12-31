@@ -19,7 +19,7 @@ use shamir_storage::error::DbResult;
 use shamir_types::core::interner::Interner;
 use shamir_types::types::record_id::RecordId;
 
-use crate::read::execution::dispatch::{collect_versions, note_row_version, DynBatchStream};
+use crate::read::execution::dispatch::{collect_versions, DynBatchStream};
 use crate::read::numeric_row::RowContract;
 
 impl TableManager {
@@ -235,7 +235,6 @@ impl TableManager {
             }
             tokio::task::yield_now().await;
             for (id, cow) in batch {
-                note_row_version(ctx, id, &cow);
                 match cow {
                     RecordCow::Borrowed(b) => {
                         let view = match shamir_types::record_view::RecordView::new(&b) {
@@ -254,6 +253,9 @@ impl TableManager {
                             None => true,
                         };
                         if passes {
+                            if let Some(versions) = ctx.row_versions {
+                                versions.met(id, &b);
+                            }
                             if let Some(heap) = topk_heap.as_mut() {
                                 // F-53a (#874): inline bounded heap — project
                                 // and push straight in, never accumulating the
@@ -312,6 +314,9 @@ impl TableManager {
                             None => true,
                         };
                         if passes {
+                            if let Some(versions) = ctx.row_versions {
+                                versions.met_decoded(id, &record);
+                            }
                             if let Some(heap) = topk_heap.as_mut() {
                                 // F-53a (#874): inline bounded heap (Owned arm
                                 // — already-decoded InnerValue, e.g. from MVCC).

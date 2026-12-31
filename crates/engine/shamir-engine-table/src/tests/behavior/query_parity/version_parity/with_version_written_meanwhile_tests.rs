@@ -157,13 +157,6 @@ async fn the_version_is_that_of_the_bytes_on_every_way_to_read() {
             query().order_by(OrderBy::asc(field("plain"))).limit(1),
             false,
         ),
-        (
-            "page after a value",
-            query()
-                .order_by(OrderBy::asc(field("plain")))
-                .pagination(after()),
-            false,
-        ),
         ("equal", query().filter(of_group()), true),
         (
             "equal, sorted",
@@ -223,7 +216,9 @@ async fn the_version_is_that_of_the_bytes_on_every_way_to_read() {
     }
 }
 
-/// A transaction reads at its snapshot, and the row has moved on since.
+/// A transaction reads at its snapshot, and the row has moved on since. A page
+/// after a value goes without an index only here: outside a transaction it is
+/// refused.
 #[tokio::test]
 async fn the_version_in_a_transaction_is_that_of_its_snapshot() {
     let rows = Rows::new().await;
@@ -242,11 +237,18 @@ async fn the_version_in_a_transaction_is_that_of_its_snapshot() {
         .unwrap();
 
     let refs = new_map();
-    let ctx = FilterContext::new(table.interner().get().await.unwrap(), &refs);
+    let interner = table.interner().get().await.unwrap();
+    let ctx = FilterContext::new(interner, &refs);
     let mut query = ReadQuery::new("t");
     query.with_version = true;
-    let inside = table.read_tx(&query, &ctx, Some(&tx)).await.unwrap();
-    assert_eq!(rows.told(&inside, 10, "inside"), before);
+    let page = query
+        .clone()
+        .order_by(OrderBy::asc(field_target(interner, "plain")))
+        .pagination(Pagination::after(vec![DVal::Int(0)], Some(1)));
+    for (what, query) in [("scan", &query), ("page after a value", &page)] {
+        let inside = table.read_tx(query, &ctx, Some(&tx)).await.unwrap();
+        assert_eq!(rows.told(&inside, 10, what), before, "{what}");
+    }
     let outside = table.read(&query, &ctx).await.unwrap();
     let written = rows.mvcc.version_of(rows.first.as_bytes());
     assert_eq!(rows.told(&outside, 11, "outside"), written);

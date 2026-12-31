@@ -10,6 +10,7 @@ use shamir_engine_repo::RepoWritePermit;
 use shamir_query_types::admin::CreateIndexOp;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_tx::repo_tx_gate::VisibleOutcome;
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use tokio::sync::OwnedMutexGuard;
@@ -43,8 +44,7 @@ impl TableManager {
     ///
     /// cancel-safe: yes, as `admit`; nothing is changed yet.
     pub async fn admit_for_build(&self, work: &str) -> DbResult<RepoWritePermit> {
-        self.await_replayed(work, || self.unreplayed_commit())
-            .await?;
+        on_heap(|| self.await_replayed(work, || self.unreplayed_commit())).await?;
         self.admit().await
     }
 

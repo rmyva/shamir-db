@@ -513,7 +513,9 @@ fn check_gate_version(gate: &RepoTxGate, v_star: u64) -> DbResult<()> {
     let allocated = gate.version_allocation_high_water_mark();
     if committed != v_star || allocated != v_star {
         return Err(DbError::Validation(format!(
-            "strict WAL replay: expected version {v_star}, got committed {committed}, allocated {allocated}"
+            "strict WAL replay: expected version {v_star}, got committed {committed}, allocated \
+             {allocated}; a higher one comes from a write after the copy was sealed, or from one \
+             outside a transaction while it was taken"
         )));
     }
     Ok(())

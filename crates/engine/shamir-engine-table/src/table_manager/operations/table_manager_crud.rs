@@ -173,6 +173,7 @@ impl TableManager {
         if values.is_empty() {
             return Ok((Vec::new(), 0));
         }
+        self.store_new_names().await?;
 
         // #534 finding 1: hold the barrier across validate→write→index while an
         // index2 create_index_v2 backfill is in flight (also across the whole
@@ -234,7 +235,6 @@ impl TableManager {
             }
         }
 
-        self.store_new_names().await?;
         let table = self.shared_handle();
         let values = stored.into_owned();
         OwnedWrite::new(async move {
@@ -371,6 +371,10 @@ impl TableManager {
     }
 
     /// Delete returns false without allocating a version if the record is absent.
+    ///
+    /// Once started, poll it to its end or drop it: until then it can hold the
+    /// lock of its row, and another write of the row, or of a row that shares
+    /// the lock, waits for it. The same holds for `set`.
     pub async fn delete(&self, id: RecordId) -> DbResult<bool> {
         let (removed, _version) = self.delete_returning_version(id).await?;
         Ok(removed)

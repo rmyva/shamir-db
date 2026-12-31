@@ -27,6 +27,8 @@ mod admitted_ops;
 pub(crate) mod backfill_record_scan;
 #[path = "table_manager/admission/domain/barrier/identity_migration.rs"]
 mod identity_migration;
+#[path = "table_manager/admission/domain/barrier/index_rename_start.rs"]
+mod index_rename_start;
 #[path = "table_manager/admission/domain/index_admission/open_time_rebuild.rs"]
 mod open_time_rebuild;
 #[path = "table_manager/admission/views/read_only_views.rs"]

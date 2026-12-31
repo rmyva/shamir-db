@@ -216,32 +216,29 @@ impl ShamirAdminExecutor {
         // `op.unique` hint. This matches TableManager::rename_index's pattern.
         // Safe to short-circuit: the guard above already refused if MORE THAN
         // ONE family matched, so at most one of these can be true.
-        let removed = if is_regular {
-            table
-                .drop_index(&op.drop_index, Some(op_id))
-                .await
-                .map_err(|e| err(e.to_string()))?
+        let dropped = if is_regular {
+            table.drop_index(&op.drop_index, Some(op_id)).await
         } else if is_unique {
-            table
-                .drop_unique_index(&op.drop_index, Some(op_id))
-                .await
-                .map_err(|e| err(e.to_string()))?
+            table.drop_unique_index(&op.drop_index, Some(op_id)).await
         } else if is_sorted {
-            table
-                .drop_sorted_index(&op.drop_index, Some(op_id))
-                .await
-                .map_err(|e| err(e.to_string()))?
+            table.drop_sorted_index(&op.drop_index, Some(op_id)).await
         } else if is_index2 {
-            table
-                .drop_index2(&op.drop_index, Some(op_id))
-                .await
-                .map_err(|e| err(e.to_string()))?
+            table.drop_index2(&op.drop_index, Some(op_id)).await
         } else {
             // Unreachable: the `kind` determination block above already
             // returned early when no family matched. If we reach here,
             // it's a programmer bug.
             unreachable!("drop_index dispatch reached else branch despite kind match");
         };
+        // The drop has failed, or somebody else has dropped the index: nothing
+        // of it goes on, and its status must not say so for ever.
+        if !matches!(dropped, Ok(true)) {
+            match repo_instance.write_domain().admit().await {
+                Ok(permit) => table.end_failed_ddl_op_admitted(op_id, kind, &permit).await,
+                Err(e) => error!("DROP INDEX '{}': {op_id:?} stays open: {e}", op.drop_index),
+            }
+        }
+        let removed = dropped.map_err(|e| err(e.to_string()))?;
 
         // #1069 round 2: Terminal status is now written INSIDE IndexManager BEFORE
         // tombstone clear. No redundant write needed here — drop_index/drop_unique_index/
@@ -365,16 +362,9 @@ impl ShamirAdminExecutor {
             );
         }
 
-        // Determine the operation kind BEFORE the mutation.
-        //
-        // #1067: resolve ALL FOUR families the same way `handle_drop_index`
-        // does a few dozen lines above (via the catalog, not just
-        // `is_unique`) — before this fix, `is_regular`/`is_sorted`/
-        // `is_index2` all silently collapsed into the `RenameHashIndex`
-        // fallback, misreporting a sorted or index2 rename as a hash rename.
-        // Mirrors `handle_drop_index`'s cross-family-collision guard
-        // reasoning: at most one of these can be true for a name that isn't
-        // a pre-existing legacy collision (R0-C, #1010/#1025).
+        // Mirrors `handle_drop_index`'s cross-family-collision guard: at most
+        // one of these can be true for a name that isn't a pre-existing legacy
+        // collision (R0-C, #1010/#1025).
         let is_regular = table.index_exists(&op.rename_index).await;
         let is_unique = table.unique_index_exists(&op.rename_index).await;
         let is_sorted = table.sorted_index_exists(&op.rename_index).await;
@@ -396,33 +386,6 @@ impl ShamirAdminExecutor {
                 ),
             ));
         }
-        let kind = if is_unique {
-            DdlOpKind::RenameUniqueHashIndex {
-                old_name: op.rename_index.clone(),
-                new_name: op.to.clone(),
-            }
-        } else if is_sorted {
-            DdlOpKind::RenameSortedIndex {
-                old_name: op.rename_index.clone(),
-                new_name: op.to.clone(),
-            }
-        } else if is_index2 {
-            DdlOpKind::RenameIndex2 {
-                old_name: op.rename_index.clone(),
-                new_name: op.to.clone(),
-            }
-        } else {
-            // Falls back to RenameHashIndex only for the actual hash family
-            // (is_regular) — or when NONE of the four families match, which
-            // means `table.rename_index` below will itself error with "index
-            // not found" (matching the pre-existing behavior: this dispatch
-            // handler doesn't special-case that case, `rename_index` does).
-            DdlOpKind::RenameHashIndex {
-                old_name: op.rename_index.clone(),
-                new_name: op.to.clone(),
-            }
-        };
-
         // As in CREATE INDEX: one admission for the status and the rename.
         let permit = self
             .claim
@@ -437,29 +400,8 @@ impl ShamirAdminExecutor {
             .map_err(|e| err_code("tx_conflict", e.to_string()))?;
         self.claim.claim()?;
 
-        // Defect 1 (#1069): Write InProgress status BEFORE the first mutating step.
-        // This is the crash-safe contract: if the process crashes after this write
-        // and before the mutation completes, recovery will finish the op.
-        let in_progress_status = DdlOpStatus {
-            op_id,
-            kind: kind.clone(),
-            state: DdlOpState::InProgress,
-        };
-        if let Err(e) = table
-            .write_ddl_op_status_admitted(&in_progress_status, &permit)
-            .await
-        {
-            // If we can't write InProgress, we have no choice but to continue:
-            // the mutation will happen, and we'll try to write Succeeded after.
-            // Log the error loudly so operators know the crash-safety contract is weakened.
-            error!(
-                "DDL op #1069: failed to write InProgress status for RENAME INDEX '{} → '{}': {}. \
-                 Crash-safety contract weakened — if this process crashes before Succeeded \
-                 is written, polling will not find the op.",
-                op.rename_index, op.to, e
-            );
-        }
-
+        // The rename writes the status of `op_id` itself, once it has begun: a
+        // refused one leaves none, and the same request can be sent again.
         table
             .rename_index_admitted(&op.rename_index, &op.to, Some(op_id), &permit)
             .await

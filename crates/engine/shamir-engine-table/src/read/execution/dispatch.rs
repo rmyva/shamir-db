@@ -14,6 +14,7 @@ use crate::read::vector::filtered_vector::{
 };
 use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
+use futures::FutureExt;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
 use shamir_engine_query::query::filter::row_versions::RowVersions;
 use shamir_engine_query::query::filter::Filter;
@@ -80,16 +81,12 @@ pub(crate) fn note_versions(ctx: &FilterContext<'_>, rows: &[(RecordId, bytes::B
     }
 }
 
-/// [`note_versions`] of one scanned row. A decoded one is stored in this form.
+/// [`note_versions`] of one row of a scan, once it matches.
 pub(crate) fn note_row_version(ctx: &FilterContext<'_>, id: RecordId, row: &RecordCow) {
     if let Some(versions) = ctx.row_versions {
         match row {
             RecordCow::Borrowed(bytes) => versions.met(id, bytes),
-            RecordCow::Owned(record) => {
-                if let Ok(bytes) = record.to_bytes() {
-                    versions.met(id, &bytes);
-                }
-            }
+            RecordCow::Owned(record) => versions.met_decoded(id, record),
         }
     }
 }
@@ -101,7 +98,7 @@ pub(crate) async fn collect_versions(
     ids: &[RecordId],
 ) -> DbResult<Option<Vec<u64>>> {
     match ctx.row_versions {
-        Some(versions) => versions.of(ids).await.map(Some),
+        Some(versions) => versions.of(ids).boxed().await.map(Some),
         None => Ok(None),
     }
 }
@@ -346,15 +343,16 @@ impl TableManager {
             ));
         }
 
-        // From here on, before the first row is read.
+        // From here on, before the first row is read. On the heap: few reads ask
+        // for versions, and each would carry the state.
         let row_versions = self
             .mvcc_store_ref()
             .filter(|_| query.with_version)
-            .map(|store| RowVersions::begin(store, tx.map(|tx| tx.snapshot_version)));
+            .map(|store| Box::new(RowVersions::begin(store, tx.map(|tx| tx.snapshot_version))));
         let versioned_ctx = row_versions
-            .as_ref()
-            .map(|versions| ctx.with_row_versions(versions));
-        let ctx = versioned_ctx.as_ref().unwrap_or(ctx);
+            .as_deref()
+            .map(|versions| Box::new(ctx.with_row_versions(versions)));
+        let ctx = versioned_ctx.as_deref().unwrap_or(ctx);
 
         // Latest-state counters/indexes cannot answer a snapshot + staged overlay.
         // Snapshot/Serializable reads pay O(N) scans (and sorting when needed);

@@ -180,9 +180,9 @@ impl CancelHandle {
     }
 
     /// Wait until the request is cancelled or nobody waits for it any more.
-    /// Also ends a request that has claimed its commit and has only waited
-    /// since: that claim refuses a cancellation, and a server that stops waits
-    /// for the request.
+    /// Also ends a request that has claimed its commit, or has made one, and
+    /// waits now: that claim refuses a cancellation, and a server that stops
+    /// waits for the request.
     ///
     /// cancel-safe: yes, as [`wait_cancelled`](Self::wait_cancelled).
     pub async fn wait_given_up(&self) {

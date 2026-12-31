@@ -120,8 +120,10 @@ fn map_admission(error: CommitAdmissionError) -> OnlineBackupError {
 /// Owns the drain pause AND the gate close owner from `seal_point` until
 /// drop. `Send + 'static`, so the R2a-3 server adapter can hold it across
 /// the seal re-copy. While alive: the drainer applies nothing (copied
-/// store files provably contain nothing above `V*`, design §2 (iii)) and
-/// the gate stays CLOSED until the hold drops (reopen LAST). Normal
+/// store files provably contain nothing of a commit above `V*`, design §2
+/// (iii)) and the gate stays CLOSED until the hold drops (reopen LAST). A
+/// direct write of an embedding program passes neither: the files can hold it
+/// above `V*`, and then the restore refuses them (`recover_inflight_v2_strict`). Normal
 /// leaders are not refused — they park on the closed gate and complete
 /// once it reopens; follower apply is REFUSED for as long as the hold is
 /// alive. `Drop` order (struct field order): pause released FIRST, gate

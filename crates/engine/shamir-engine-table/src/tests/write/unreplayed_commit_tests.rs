@@ -2,7 +2,7 @@
 //! is not applied, and the drain applies it at a moment nobody can hold off.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,12 +19,11 @@ use crate::tests::write::direct_writes::ScoreTable;
 
 type Rows = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>>;
 
-/// A history log that holds one of its next scans.
+/// A history log that can hold a scan which has given all its rows.
 #[derive(Default)]
 struct HeldScan {
     inner: InMemoryStore,
-    /// Scans still to pass; the one that finds 1 is held. 0: none is.
-    until_held: AtomicUsize,
+    hold_next: AtomicBool,
     reached: Arc<Notify>,
     go: Arc<Notify>,
 }
@@ -49,19 +48,15 @@ impl Store for HeldScan {
     /// Range scans come here, too: the default range is a filtered scan.
     fn iter_stream(&self, batch_size: usize) -> Rows {
         let rows = self.inner.iter_stream(batch_size);
-        let left = self
-            .until_held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-        if left != Ok(1) {
+        if !self.hold_next.swap(false, Ordering::AcqRel) {
             return rows;
         }
         let (reached, go) = (Arc::clone(&self.reached), Arc::clone(&self.go));
-        let held = async move {
+        let held = futures::stream::once(async move {
             reached.notify_one();
             go.notified().await;
-            rows
-        };
-        Box::pin(futures::stream::once(held).flatten())
+        });
+        Box::pin(rows.chain(held.filter_map(|()| futures::future::ready(None))))
     }
     fn scan_prefix_stream(&self, prefix: Bytes, batch_size: usize) -> Rows {
         self.inner.scan_prefix_stream(prefix, batch_size)
@@ -93,8 +88,9 @@ async fn replay(scores: &ScoreTable, version: u64, score: i64) {
     assert_eq!(scores.gate.unreplayed_commit(), None);
 }
 
-/// The scan of a count ends without the row of the commit; then the drain
-/// applies it and takes the number back; then the count is stored.
+/// The scan of a count has read the table without the row of the commit; then
+/// the drain applies it and takes the number back; then the count would be
+/// stored.
 ///
 /// Red while the count kept its number beside such a commit: the table was
 /// counted as one row until the next unclean stop.
@@ -107,25 +103,18 @@ async fn a_count_beside_a_broken_off_commit_is_not_kept() {
     let version = break_off(&scores);
     table.counter().invalidate().await.unwrap();
 
-    // The first scan counts, the second one asks for what a stopped process
-    // left, right before the number is stored.
-    history.until_held.store(2, Ordering::Release);
+    history.hold_next.store(true, Ordering::Release);
     let counting = table.clone();
     let mut count = tokio::spawn(async move { counting.count().await.unwrap() });
-    let early = tokio::select! {
+    tokio::select! {
         biased;
-        done = &mut count => Some(done.unwrap()),
-        () = history.reached.notified() => None,
+        () = history.reached.notified() => {}
+        done = &mut count => panic!("the count did not scan: {done:?}"),
         () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the count hangs"),
-    };
+    }
     replay(&scores, version, 2).await;
     history.go.notify_one();
-    let counted = match early {
-        Some(rows) => rows,
-        None => count.await.unwrap(),
-    };
-    assert_eq!(counted, 1, "the row was not applied yet");
-    history.until_held.store(0, Ordering::Release);
+    assert_eq!(count.await.unwrap(), 1, "the row was not applied yet");
 
     assert_eq!(table.count().await.unwrap(), 2);
     assert!(table.counter().is_exact().await.unwrap());

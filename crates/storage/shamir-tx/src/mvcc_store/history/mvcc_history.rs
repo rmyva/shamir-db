@@ -157,7 +157,8 @@ impl MvccStore {
     ///
     /// Every drained version lives under `encode_version_key(key, version)`
     /// (`<key> || 0xFF || version_be`). The range scan
-    /// `[encode_version_key(key, 0), +∞)` yields all of this key's entries.
+    /// `[encode_version_key(key, 0), encode_version_key(key, u64::MAX)]` yields
+    /// all of this key's entries and no other row.
     /// ts-keys (`[TS_TAG][version_be]`, 9 bytes, `TS_TAG = 0x00`) are out of
     /// this key's range and are additionally rejected by `decode_version_key`
     /// (which returns `None` when the separator byte is not `VERSION_SEP`), so
@@ -182,14 +183,16 @@ impl MvccStore {
 
         // Phase 1: scan this key's version range in `history`.
         // `encode_version_key(key, 0)` is the lexically smallest key in
-        // this key's version namespace; an open upper bound (`None`) walks
-        // every version. ts-keys live in the separate `[TS_TAG]` namespace
-        // and cannot collide (see the module-level comment above).
+        // this key's version namespace, `u64::MAX` the largest: an open upper
+        // bound would read on to the end of the table. ts-keys live in the
+        // separate `[TS_TAG]` namespace and cannot collide (see the
+        // module-level comment above).
         let lo = encode_version_key(key, 0);
+        let hi = encode_version_key(key, u64::MAX);
         let stream = self
             .inner
             .history
-            .iter_range_stream(Some(lo), None, HISTORY_SCAN_BATCH);
+            .iter_range_stream(Some(lo), Some(hi), HISTORY_SCAN_BATCH);
         futures::pin_mut!(stream);
 
         // Collect (version, value) for every archived entry.

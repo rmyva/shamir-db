@@ -14,6 +14,7 @@ use crate::tx::pre_commit::base_index::rederive_base_index_ops_post_stage;
 use crate::tx::pre_commit::claims::{fire_post_prelock_pre_materialize_test_hook, PreLockResult};
 use crate::tx::pre_commit::index2::rederive_index2_ops_post_stage;
 use crate::tx::pre_commit::stale_value::rederive_stale_value_ops_post_stage;
+use shamir_types::core::own_frame::on_heap;
 
 /// Pre-lock phase of the commit pipeline: runs OUTSIDE `commit_lock`,
 /// concurrent with other committers.
@@ -100,7 +101,8 @@ pub(in crate::tx) async fn pre_commit_prelock(
             break locks;
         }
         drop(locks);
-        await_replayed_rows(tx, repo, cancel).await?;
+        // Rare, so not in the state of every commit.
+        on_heap(|| await_replayed_rows(tx, repo, cancel)).await?;
     };
     refuse_changed_rows(tx, repo).await?;
 

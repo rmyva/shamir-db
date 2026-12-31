@@ -93,7 +93,8 @@ pub(super) fn unreplayed_commit_of_staged_rows(tx: &TxContext, repo: &RepoCore) 
 }
 
 /// Wait until there is none. Without the locks of the commit: the drain needs
-/// them.
+/// them. Also ends when nobody waits for the request any more: one that has
+/// committed before refuses a cancellation, and a server that stops waits for it.
 pub(super) async fn await_replayed_rows(
     tx: &TxContext,
     repo: &RepoCore,
@@ -109,7 +110,7 @@ pub(super) async fn await_replayed_rows(
             let _park = cancel.park(WaitState::Lock);
             tokio::select! {
                 biased;
-                _ = cancel.wait_cancelled() => return Err(TxError::Cancelled),
+                _ = cancel.wait_given_up() => return Err(TxError::Cancelled),
                 outcome = replayed => outcome,
             }
         }

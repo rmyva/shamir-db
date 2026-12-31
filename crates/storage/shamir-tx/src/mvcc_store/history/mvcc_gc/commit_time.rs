@@ -99,6 +99,35 @@ pub async fn newest_versions_above(
     Ok(newest)
 }
 
+/// Whether `history` has an older commit time for `version` than for its newest
+/// version up to `below`: a build that gave the numbers above `below` again after
+/// a stop wrote that one later. For a version the marker of a repository does not
+/// cover. Two seeks.
+pub async fn is_older_than_those_below(
+    history: &dyn Store,
+    version: u64,
+    below: u64,
+) -> DbResult<bool> {
+    let Some(before) = newest_time(history, version, version).await? else {
+        return Ok(false);
+    };
+    let below = newest_time(history, 0, below.min(LAST_BEFORE_ROWS)).await?;
+    Ok(below.is_some_and(|below| before < below))
+}
+
+/// The commit time of the newest version from `from` to `to`.
+async fn newest_time(history: &dyn Store, from: u64, to: u64) -> DbResult<Option<u64>> {
+    let mut times = history.iter_range_stream_reverse(Some(ts_key(from)), Some(ts_key(to)), 1);
+    while let Some(batch) = times.next().await {
+        for (key, value) in batch? {
+            if decode_ts_key(&key).is_some() {
+                return Ok(decode_commit_time(&value));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// A version to take out of the history log.
 pub(super) struct Doomed {
     pub(super) phys: Bytes,

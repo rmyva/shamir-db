@@ -10,19 +10,27 @@
 //! it replaces, the counter and the entries follow from it. An insert has a new
 //! id and takes none.
 
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::RecordKey;
 use shamir_tx::{DeferredBatchWrite, DeferredSingleWrite, IndexWriteOp};
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::{timeout_at, Instant};
 
 use crate::support::guards::owned_write::OwnedWrite;
 use crate::support::guards::writer_drain_barrier::WriterDrainGuard;
 use crate::support::test_seams::write_barrier_hooks::fire_post_barrier_pre_write_test_hook;
 use crate::table_manager::TableManager;
+
+/// From when on a wait for a row is in the log, and how often after that.
+const ROW_WAIT_REPORT_AFTER: Duration = Duration::from_secs(5);
+const ROW_WAIT_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 /// Holds DDL off until the write is complete: the drain guard on the fast
 /// path, the write lock under a barrier.
@@ -60,12 +68,10 @@ enum DirectPostings {
 }
 
 impl TableManager {
-    /// Before anything of a direct write is done. Refused after a write whose
-    /// outcome is unknown: each one gets that answer until the reopen.
+    /// Refused after a write whose outcome is unknown: each one gets that answer
+    /// until the reopen.
     pub(super) async fn direct_write_guards(&self) -> DbResult<DirectWriteGuards> {
-        if let Some(mvcc) = &self.mvcc_store {
-            mvcc.refuse_unsettled()?;
-        }
+        self.refuse_unsettled()?;
         // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
         // See `writer_drain_barrier` for the memory-model rationale.
         let drain = self.writer_drain.enter_writer();
@@ -85,14 +91,55 @@ impl TableManager {
         Ok((None, Some(barrier)))
     }
 
+    fn refuse_unsettled(&self) -> DbResult<()> {
+        match &self.mvcc_store {
+            Some(mvcc) => mvcc.refuse_unsettled(),
+            None => Ok(()),
+        }
+    }
+
     /// Put field names nobody has stored yet on disk, before the append of a row
     /// that uses them: no WAL entry carries them for a direct write, and after a
     /// stop the row would come back with ids that have no name, or that of
-    /// another field. Without new names it reads three atomics; of several
-    /// writers with one new name the first stores it, the others wait for it. An
-    /// error refuses the write, of which nothing is there yet.
+    /// another field. An error refuses the write, of which nothing is there yet.
+    ///
+    /// Before the locks of the write, which would wait for the flush. When all
+    /// names are stored it reads three atomics. Otherwise it stores all of them,
+    /// also those that a commit or a DDL has given; of several writers the first
+    /// does it, the others wait for it.
     pub(super) async fn store_new_names(&self) -> DbResult<()> {
+        self.refuse_unsettled()?;
         self.interner.persist().await
+    }
+
+    /// The lock of `row`. The log names a long wait: a write that has started
+    /// and is not polled keeps its lock, and nothing else tells what the others
+    /// wait for.
+    async fn lock_row(&self, row: &RecordId) -> OwnedMutexGuard<()> {
+        let lock = self.row_commit_locks.of_row(row.as_bytes());
+        match Arc::clone(lock).try_lock_owned() {
+            Ok(held) => held,
+            // Rare, so not in the state of every write.
+            Err(_) => on_heap(|| self.wait_for_row(Arc::clone(lock))).await,
+        }
+    }
+
+    async fn wait_for_row(&self, lock: Arc<Mutex<()>>) -> OwnedMutexGuard<()> {
+        let started = Instant::now();
+        let mut report_at = started + ROW_WAIT_REPORT_AFTER;
+        let mut held = pin!(lock.lock_owned());
+        loop {
+            if let Ok(held) = timeout_at(report_at, held.as_mut()).await {
+                return held;
+            }
+            log::warn!(
+                "table '{}': a direct write waits for {} s for another write of its row, or of a \
+                 row with the same lock. A write that has started must be polled to its end",
+                self.name,
+                started.elapsed().as_secs(),
+            );
+            report_at = Instant::now() + ROW_WAIT_REPORT_EVERY;
+        }
     }
 
     /// The guards of a write of `row`, and the row: every other write of it is
@@ -108,14 +155,13 @@ impl TableManager {
         loop {
             let guards = self.direct_write_guards().await?;
             fire_post_barrier_pre_write_test_hook().await;
-            let lock = Arc::clone(self.row_commit_locks.of_row(row.as_bytes()));
-            let held = lock.lock_owned().await;
+            let held = self.lock_row(row).await;
             if self.unreplayed_commit_of(row).is_none() {
                 return Ok((guards, held));
             }
             drop(held);
             drop(guards);
-            self.await_replayed("a direct write", || self.unreplayed_commit_of(row))
+            on_heap(|| self.await_replayed("a direct write", || self.unreplayed_commit_of(row)))
                 .await?;
         }
     }
@@ -256,6 +302,7 @@ impl TableManager {
         value: &InnerValue,
     ) -> DbResult<(RecordId, u64)> {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
+        self.store_new_names().await?;
         let guards = self.direct_write_guards().await?;
         // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
         // write. No-op in every non-test build.
@@ -270,7 +317,6 @@ impl TableManager {
         let bytes = value
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
-        self.store_new_names().await?;
         let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {
@@ -335,6 +381,7 @@ impl TableManager {
         value: &InnerValue,
     ) -> DbResult<(bool, u64)> {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
+        self.store_new_names().await?;
         let (guards, row_guard) = self.hold_row(&id).await?;
         let old = self.get_applied(id).await?;
         self.validate_vector_write(old.as_ref(), std::slice::from_ref(&value))
@@ -353,7 +400,6 @@ impl TableManager {
             .to_bytes()
             .map_err(|e| DbError::Codec(format!("Failed to serialize InnerValue: {e}")))?;
         let created = old.is_none();
-        self.store_new_names().await?;
         let table = self.shared_handle();
         OwnedWrite::new(async move {
             let written = async {
