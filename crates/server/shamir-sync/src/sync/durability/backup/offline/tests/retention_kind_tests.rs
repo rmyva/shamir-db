@@ -72,6 +72,63 @@ fn offline_kind_is_refused_before_the_tree_is_read() {
     );
 }
 
+#[test]
+fn offline_kind_with_online_sections_refuses_before_payload_io() {
+    let dir = TempDir::new().expect("temp dir");
+    for kind in [Some("offline"), None] {
+        for (section, name) in [
+            (
+                "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
+                "consistency",
+            ),
+            ("\"wal\": {\"dirs\": []}", "wal"),
+            (
+                "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}, \"wal\": {\"dirs\": []}",
+                "consistency",
+            ),
+        ] {
+            let kind_field = kind
+                .map(|kind| format!("\"kind\": \"{kind}\",\n  "))
+                .unwrap_or_default();
+            let raw = format!(
+                "{{\n  \"format_version\": 2,\n  {kind_field}\"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
+                "00".repeat(32)
+            );
+
+            let error = verify_retention_candidate(dir.path(), raw.as_bytes())
+                .expect_err("offline manifests must not carry online-only sections");
+            assert!(
+                matches!(&error, BackupError::ManifestInvalid(message)
+                    if message.contains("offline manifest") && message.contains(name)),
+                "the section refusal must precede missing payload I/O, got: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn online_kind_requires_both_online_sections_before_payload_io() {
+    let dir = TempDir::new().expect("temp dir");
+    for (section, expected) in [
+        ("\"wal\": {\"dirs\": []}", "consistency"),
+        (
+            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
+            "wal",
+        ),
+    ] {
+        let raw = format!(
+            "{{\n  \"format_version\": 2,\n  \"kind\": \"online\",\n  \"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
+            "00".repeat(32)
+        );
+        let error = verify_retention_candidate(dir.path(), raw.as_bytes())
+            .expect_err("online manifests require both sections");
+        assert!(
+            matches!(&error, BackupError::MissingOnlineSection(name) if *name == expected),
+            "expected missing {expected} before payload I/O, got: {error}"
+        );
+    }
+}
+
 /// The original v2 format check is retained: v1 (and unknown) formats
 /// refuse typed before any payload I/O, with no v1 fallback. The fixture
 /// first proves it deserializes as a v1 ManifestV2 (kind defaults to

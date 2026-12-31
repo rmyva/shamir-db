@@ -81,12 +81,31 @@ pub(super) fn decode_manifest_v2(raw: &[u8]) -> Result<online_manifest::Manifest
             expected: online_manifest::MANIFEST_FORMAT_VERSION_V2,
         });
     }
-    if matches!(decoded.kind, BackupKind::Online) {
-        if decoded.consistency.is_none() {
-            return Err(BackupError::MissingOnlineSection("consistency"));
+    const KIND_SECTION_RULES: [(&str, bool, bool); 2] =
+        [("online", true, true), ("offline", false, false)];
+    let kind = match &decoded.kind {
+        BackupKind::Online => "online",
+        BackupKind::Offline => "offline",
+    };
+    let (_, consistency_required, wal_required) = KIND_SECTION_RULES
+        .iter()
+        .find(|(rule_kind, _, _)| *rule_kind == kind)
+        .expect("every decoded backup kind has one section rule");
+    for (section, present, required) in [
+        (
+            "consistency",
+            decoded.consistency.is_some(),
+            *consistency_required,
+        ),
+        ("wal", decoded.wal.is_some(), *wal_required),
+    ] {
+        if required && !present {
+            return Err(BackupError::MissingOnlineSection(section));
         }
-        if decoded.wal.is_none() {
-            return Err(BackupError::MissingOnlineSection("wal"));
+        if !required && present {
+            return Err(BackupError::ManifestInvalid(format!(
+                "offline manifest must not contain the {section} section"
+            )));
         }
     }
     Ok(decoded)

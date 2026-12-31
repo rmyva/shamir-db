@@ -836,7 +836,7 @@ fn verify_manifest_raw(
     if let Some(entry) = manifest
         .files
         .iter()
-        .find(|entry| is_cache_manifest_path(&entry.path))
+        .find(|entry| is_v1_cache_manifest_path(&entry.path))
     {
         return Err(BackupError::CacheManifestPath(entry.path.clone()));
     }
@@ -905,6 +905,24 @@ fn verify_manifest_raw(
 fn is_cache_manifest_path(entry_path: &str) -> bool {
     let normalized = entry_path.replace('\\', "/");
     normalized
+        .split('/')
+        .find(|component| !component.is_empty() && *component != ".")
+        == Some("cache")
+}
+
+/// Return whether a v1 manifest path addresses the top-level `cache`
+/// subtree. On Unix a backslash is a literal filename character, so
+/// `cache\\note` is not the `cache/` subtree. Windows retains the existing
+/// platform-separator predicate; its v1 path validator rejects backslashes
+/// before path resolution.
+#[cfg(windows)]
+fn is_v1_cache_manifest_path(entry_path: &str) -> bool {
+    is_cache_manifest_path(entry_path)
+}
+
+#[cfg(not(windows))]
+fn is_v1_cache_manifest_path(entry_path: &str) -> bool {
+    entry_path
         .split('/')
         .find(|component| !component.is_empty() && *component != ".")
         == Some("cache")

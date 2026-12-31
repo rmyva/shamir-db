@@ -164,6 +164,57 @@ fn a_path_without_a_root_is_refused() {
     assert!(list_strict(root.strip_prefix("/").expect("absolute")).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn v1_literal_backslash_cache_names_round_trip_without_real_cache() {
+    let (_temp, root) = scratch();
+    let data = root.join("data");
+    let literal_file = data.join("cache\\note");
+    let literal_folder = data.join("cache\\folder");
+    fs::create_dir_all(&literal_folder).expect("literal-backslash folder");
+    fs::write(&literal_file, b"literal file").expect("literal-backslash file");
+    fs::write(literal_folder.join("nested.bin"), b"literal folder").expect("nested file");
+    fs::create_dir_all(data.join("cache")).expect("real cache folder");
+    fs::write(data.join("cache/private.bin"), b"private cache").expect("real cache file");
+
+    let snapshot = backup(&data, &root.join("snapshots"))
+        .expect("v1 backup should retain Unix backslash names")
+        .dest_dir;
+
+    let manifest = fs::read_to_string(snapshot.join(MANIFEST_FILE_NAME)).expect("manifest");
+    assert!(
+        manifest.contains("cache\\\\note"),
+        "literal filename is listed: {manifest}"
+    );
+    assert!(
+        manifest.contains("cache\\\\folder/nested.bin"),
+        "literal folder is listed: {manifest}"
+    );
+    assert!(
+        !manifest.contains("private.bin"),
+        "real cache is excluded: {manifest}"
+    );
+    assert!(
+        !snapshot.join("cache").exists(),
+        "real cache subtree is excluded"
+    );
+
+    let target = root.join("restored");
+    restore_with_probe(&snapshot, &target, true, |_| Ok(())).expect("restore v1 snapshot");
+    assert_eq!(
+        fs::read(target.join("cache\\note")).expect("literal file"),
+        b"literal file"
+    );
+    assert_eq!(
+        fs::read(target.join("cache\\folder/nested.bin")).expect("literal folder file"),
+        b"literal folder"
+    );
+    assert!(
+        !target.join("cache").exists(),
+        "real cache subtree stays excluded"
+    );
+}
+
 /// A restored data directory keeps the manifest of its snapshot: the next
 /// backup writes its own instead of failing on the name. A file so named
 /// deeper in the tree is data.

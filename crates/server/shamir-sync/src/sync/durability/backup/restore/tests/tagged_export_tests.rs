@@ -469,6 +469,92 @@ fn public_restore_refuses_wrong_type_snapshot_catalogue_before_inventory() {
 }
 
 #[test]
+fn v2_offline_or_default_kind_with_online_sections_refuses_before_target_probe() {
+    for kind in [Some("offline"), None] {
+        for section in [
+            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
+            "\"wal\": {\"dirs\": []}",
+            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}, \"wal\": {\"dirs\": []}",
+        ] {
+            let root = TempDir::new().expect("fixture root");
+            let snapshot = root.path().join("snapshot");
+            fs::create_dir(&snapshot).expect("snapshot dir");
+            let kind_field = kind
+                .map(|kind| format!("\"kind\": \"{kind}\",\n  "))
+                .unwrap_or_default();
+            let raw = format!(
+                "{{\n  \"format_version\": 2,\n  {kind_field}\"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
+                "00".repeat(32)
+            );
+            fs::write(snapshot.join("manifest.json"), raw).expect("write manifest");
+
+            let target = root.path().join("live");
+            fs::create_dir(&target).expect("live target");
+            fs::write(target.join("live.bin"), b"preserve me").expect("live marker");
+            let before = recursive_listing(&target);
+            let mut probe_called = false;
+            let error = restore_with_probe(&snapshot, &target, false, |_| {
+                probe_called = true;
+                Ok(())
+            })
+            .expect_err("offline v2 must not carry online-only sections");
+
+            assert!(
+                matches!(&error, RestoreError::ManifestVerification(
+                    BackupError::ManifestInvalid(message)
+                ) if message.contains("offline manifest") && message.contains("section")),
+                "unexpected section refusal: {error:?}"
+            );
+            assert!(!probe_called, "the target probe must not run");
+            assert_eq!(recursive_listing(&target), before, "target changed on refusal");
+        }
+    }
+
+    for (section, missing) in [
+        ("\"wal\": {\"dirs\": []}", "consistency"),
+        (
+            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
+            "wal",
+        ),
+    ] {
+        let root = TempDir::new().expect("online fixture root");
+        let snapshot = root.path().join("snapshot");
+        fs::create_dir(&snapshot).expect("snapshot dir");
+        let raw = format!(
+            "{{\n  \"format_version\": 2,\n  \"kind\": \"online\",\n  \"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
+            "00".repeat(32)
+        );
+        fs::write(snapshot.join("manifest.json"), raw).expect("write manifest");
+        let target = root.path().join("live");
+        fs::create_dir(&target).expect("live target");
+        fs::write(target.join("live.bin"), b"preserve me").expect("live marker");
+        let before = recursive_listing(&target);
+        let mut probe_called = false;
+
+        let error = restore_with_probe(&snapshot, &target, false, |_| {
+            probe_called = true;
+            Ok(())
+        })
+        .expect_err("online manifests require both online sections");
+
+        assert!(
+            matches!(
+                &error,
+                RestoreError::ManifestVerification(BackupError::MissingOnlineSection(name))
+                    if *name == missing
+            ),
+            "expected missing {missing} refusal, got: {error:?}"
+        );
+        assert!(!probe_called, "the target probe must not run");
+        assert_eq!(
+            recursive_listing(&target),
+            before,
+            "target changed on refusal"
+        );
+    }
+}
+
+#[test]
 fn public_restore_catalogue_presence_matrix_v1_and_v2_offline() {
     // Catches corrupt catalogue fingerprints and malformed rows before publication.
     for version in [1, 2] {
