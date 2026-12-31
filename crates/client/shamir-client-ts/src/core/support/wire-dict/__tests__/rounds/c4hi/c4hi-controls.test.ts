@@ -11,6 +11,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { generateNestedTables, memberTag } from '../../../ids/generate-nested.js';
+import { clientSnapshot } from '../../../ids/pinned-member-facts.js';
 import { SLICE_ADAPTERS, SLICE_STRUCTS } from '../../../ids/generated/nested.gen.js';
 import { ADAPTERS } from '../../../adapters/index.js';
 import { getAdapter } from '../../../adapters/registry.js';
@@ -162,7 +163,7 @@ describe('round C4hi slice additions: closed covered set and generated tables', 
     expect(memberTag(field('Option<Vec<FieldPath>>'), slice)).toEqual({ option: true, vec: true, tag: 'string-array' });
     expect(memberTag(field('FieldPath'), slice)).toEqual({ option: false, vec: false, tag: 'string-array' });
     expect(() => memberTag(field('Vec<FieldRoute>'), slice)).toThrowError();
-    expect(generateNestedTables(JSON.parse(readFileSync(snapshotUrl(), 'utf8')))).toBe(committedNested);
+    expect(generateNestedTables(loadSnapshot())).toBe(committedNested);
   });
 
   it('renaming the GroupBy.fields wire (retaining Vec<FieldPath>) evicts GroupBy: the member-level pair gate', () => {
@@ -173,7 +174,7 @@ describe('round C4hi slice additions: closed covered set and generated tables', 
     // still admit it after the rename — ONLY the exact pair key going
     // unseeded evicts the struct and changes the generated output. This
     // regression fails if the pair gate is removed.
-    const mutated = JSON.parse(readFileSync(snapshotUrl(), 'utf8')) as {
+    const mutated = loadSnapshot() as {
       types: Record<string, { fields?: { wire: string; type: string }[] }>;
     };
     const entry = mutated.types['GroupBy']!;
@@ -202,9 +203,7 @@ describe('round C4hi slice additions: closed covered set and generated tables', 
   });
 
   it('an unseeded adapter-riding struct still stays out (mutated snapshot)', () => {
-    const mutated = JSON.parse(readFileSync(snapshotUrl(), 'utf8')) as {
-      types: Record<string, unknown>;
-    };
+    const mutated = loadSnapshot();
     mutated.types['SyntheticDeleteHolder'] = {
       kind: 'struct', verdict: 'indexed', impl: 'derived',
       serde: [{ name: 'deny_unknown_fields' }],
@@ -376,6 +375,11 @@ describe('round C4hi: wrong-shape tests and oracle-exact rejects', () => {
     }
   });
 });
+
+/** A fresh copy of the dictionary in the client's view. */
+function loadSnapshot(): { types: Record<string, unknown> } {
+  return clientSnapshot(JSON.parse(readFileSync(snapshotUrl(), 'utf8')) as { types: Record<string, unknown> });
+}
 
 /** The snapshot URL, resolved relative to this test file. */
 function snapshotUrl(): URL {

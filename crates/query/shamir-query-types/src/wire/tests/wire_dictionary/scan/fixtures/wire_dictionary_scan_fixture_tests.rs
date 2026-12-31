@@ -1,16 +1,7 @@
 //! Real-graph fixture and traversal unit tests for the wire-dictionary
 //! pinning test (WIRE-DICT-1). Split out of
-//! `wire_dictionary_scan_tests.rs` (file size cap): these tests prove the
-//! truncation/append rule (CHECK 1) and the completeness machinery (CHECK
-//! 2) non-vacuous against an ACTUAL scan of a minimal source fixture
-//! through the REAL `collect_items` + REAL checks, plus unit tests for
-//! `type_graph_edges` and the hand-built-graph traversal.
-//!
-//! TRUNCATION SEMANTICS (design, pinned here): a source SHORTER than the
-//! snapshot is a REMOVAL and fails ("protocol version change required");
-//! the ONLY tolerated length difference is a source with MORE trailing
-//! members (pure APPEND, asserted to PASS); a member missing from the
-//! MIDDLE fails; a REORDER fails.
+//! `wire_dictionary_scan_tests.rs` (file size cap): these tests pin exact
+//! field and variant lengths (CHECK 1) and exercise completeness (CHECK 2).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -141,6 +132,7 @@ pub(super) fn fixture_snap_type(kind: &str, fields: Vec<SnapField>) -> SnapshotT
         serde: Vec::new(),
         fields,
         variants: Vec::new(),
+        reserved: Vec::new(),
     }
 }
 
@@ -156,6 +148,7 @@ fn fixture_snap_field(name: &str, ty: &str) -> SnapField {
 pub(super) fn fixture_snap_variant(name: &str, shape: &str, fields: Vec<SnapField>) -> SnapVariant {
     SnapVariant {
         name: name.to_string(),
+        id: None,
         shape: shape.to_string(),
         wire: name.to_string(),
         serde: Vec::new(),
@@ -610,29 +603,38 @@ fn fixture_hand_written_serde_pair_swapped_order_passes() {
     );
 }
 
-/// APPEND: the source (b, pair) may carry MORE trailing members than the
-/// snapshot pins — the ONLY tolerated length difference, BY DESIGN.
 #[test]
-fn fixture_appended_trailing_field_passes() {
-    // Snapshot pins only the first source field; `pair` is a trailing
-    // source APPEND (a snapshot shorter than the source at the TAIL).
+fn fixture_appended_trailing_field_fails_exact_length_check() {
     let mism = check_fixture_a(vec![fixture_snap_field("b", "Vec<B1>")]);
     assert!(
-        mism.is_empty(),
-        "a trailing source APPEND must be tolerated, got: {mism:?}"
+        mism.iter().any(|m| m.contains("field list length")),
+        "an unrecorded trailing source field must fail: {mism:?}"
     );
 }
 
-/// REMOVAL: the source is SHORTER than the snapshot — the snapshot expects
-/// a member the source no longer declares at that position. That is a
-/// REMOVAL and must fail ("protocol version change required"); a snapshot
-/// shorter than the source at the tail is the APPEND case above and is
-/// tolerated BY DESIGN.
+#[test]
+fn fixture_appended_trailing_variant_fails_exact_length_check() {
+    let (scan, _, _) = scan_of("pub enum FixtureEnum { First, Second }");
+    let mut snap = fixture_snap_type("enum", vec![]);
+    snap.variants = vec![fixture_snap_variant("First", "unit", vec![])];
+    let mut mismatches = Vec::new();
+    check_one_type(
+        "FixtureEnum",
+        &snap,
+        scan.get("FixtureEnum").expect("fixture enum is scanned"),
+        &mut mismatches,
+    );
+    assert!(
+        mismatches.iter().any(|m| m.contains("variant list length")),
+        "an unrecorded trailing source variant must fail: {mismatches:?}"
+    );
+}
+
+/// Length mismatch: a snapshot entry longer than its source must fail the
+/// exact field-count check and must not silently align later members.
 #[test]
 fn fixture_source_shortened_fails() {
-    // Snapshot pins (b, pair, extra): longer than the source's (b, pair) —
-    // i.e. the source is shorter than the snapshot by one member, which is
-    // a removal, never a tolerated tail difference.
+    // The third pinned snapshot field is absent from the two-field source.
     let fields = vec![
         fixture_snap_field("b", "Vec<B1>"),
         fixture_snap_field("pair", "(B2, u32)"),
@@ -641,7 +643,7 @@ fn fixture_source_shortened_fails() {
     let mism = check_fixture_a(fields);
     assert!(
         !mism.is_empty(),
-        "a source shorter than the snapshot (removal) must fail"
+        "a field removal must fail exact-count comparison"
     );
     assert!(
         mism.iter()
@@ -650,13 +652,12 @@ fn fixture_source_shortened_fails() {
     );
     assert!(
         mism.iter().any(|m| m.contains("field list length")),
-        "failure must be the field-list-length guard, got: {mism:?}"
+        "field removal must report the exact-count mismatch: {mism:?}"
     );
 }
 
-/// MIDDLE REMOVAL: the source no longer declares `b` at position 0, so it
-/// is SHORTER than the snapshot (`Vec<B1>`, `(B2, u32)`) — the removal guard must fire AND
-/// no positional compare may silently re-align `pair` to snapshot #0.
+/// A source member removed from the middle fails exact-count and positional
+/// checks without re-aligning later fields.
 #[test]
 fn fixture_middle_removal_fails() {
     let mism = check_fixture_a_src(
@@ -667,19 +668,14 @@ fn fixture_middle_removal_fails() {
         ],
     );
     assert!(
-        !mism.is_empty(),
-        "a middle removal (source shortened) must fail"
-    );
-    assert!(
-        mism.iter()
-            .any(|m| m.contains("protocol version change required")),
-        "removal failure must demand a protocol version change, got: {mism:?}"
+        mism.iter().any(|m| m.contains("field list length"))
+            && mism.iter().any(|m| m.contains("field #0")),
+        "a middle removal must fail exact-count and positional checks: {mism:?}"
     );
 }
 
-/// REORDER: same members, different order — the positional compare fails
-/// on position 0 and reports ALL positional mismatches (collector, not
-/// early-return).
+/// REORDER: same members, different order — positional checks fail at both
+/// affected slots (collector, not early-return).
 #[test]
 fn fixture_reorder_fails() {
     let mism = check_fixture_a(vec![

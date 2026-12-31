@@ -15,7 +15,7 @@ use mcp_jack::error::{codes, JackError};
 use mcp_jack::server::http::JackLayer;
 use mcp_jack::server::state::StateStore;
 use serde::Deserialize;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{mpsc, Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 use tower::{Layer, ServiceExt};
 
@@ -24,7 +24,7 @@ use super::outcome::mark_outcome;
 use super::sdk_adapters::{unix_seconds, KeyState, WINDOW_SECONDS};
 use crate::admission::{AddressToken, KeyAdmission};
 use crate::config::{JackAuthenticationRefusal, JackLimits, JackServerEvent, JackTimeoutPhase};
-use crate::dispatch::JackDispatcher;
+use crate::dispatch::{JackDispatcher, JackReceipt};
 
 /// How much later than the endpoint the whole verification and dispatch ends. The signed
 /// "outcome unknown" of the endpoint must win even when verifying a large body took long.
@@ -178,6 +178,14 @@ where
     Ok(Bytes::from(collected))
 }
 
+/// What one connection shares with its request.
+pub(super) struct Exchange {
+    /// Whether input of the request may be left.
+    pub(super) unread: Arc<AtomicBool>,
+    pub(super) outcome: Arc<AtomicU8>,
+    pub(super) receipts: mpsc::Sender<Box<dyn JackReceipt>>,
+}
+
 /// The request path that all connections of a listener share, with its global limits.
 pub(crate) struct RequestHandler {
     layer: JackLayer,
@@ -218,13 +226,12 @@ impl RequestHandler {
         &self,
         request: Request<Incoming>,
         peer: &AddressToken,
-        unread: &AtomicBool,
-        outcome: &Arc<AtomicU8>,
+        exchange: &Exchange,
     ) -> Response<Full<Bytes>> {
-        match self.process(request, peer, unread, outcome).await {
+        match self.process(request, peer, exchange).await {
             Ok(response) => response,
             Err(refusal) => {
-                mark_outcome(outcome, refusal.event);
+                mark_outcome(&exchange.outcome, refusal.event);
                 *refusal.response
             }
         }
@@ -234,8 +241,7 @@ impl RequestHandler {
         &self,
         request: Request<Incoming>,
         peer: &AddressToken,
-        unread: &AtomicBool,
-        outcome: &Arc<AtomicU8>,
+        exchange: &Exchange,
     ) -> Result<Response<Full<Bytes>>, Refusal> {
         let (parts, body) = request.into_parts();
         self.admit_head(&parts, body.size_hint().lower())?;
@@ -253,7 +259,7 @@ impl RequestHandler {
         let body = timeout(limits.body_timeout, body)
             .await
             .unwrap_or_else(|_| Err(Refusal::body_timed_out()))?;
-        unread.store(false, Ordering::Release);
+        exchange.unread.store(false, Ordering::Release);
         let _verification = self.verifications.try_acquire().map_err(|_| {
             Refusal::new(
                 JackServerEvent::RequestLimit,
@@ -263,15 +269,17 @@ impl RequestHandler {
         })?;
         let service = self.layer.layer(EndpointService {
             dispatcher: Arc::clone(&self.dispatcher),
+            peer: peer.address(),
+            receipts: exchange.receipts.clone(),
             active_keys: Arc::clone(&self.active_keys),
             dispatch_timeout: limits.dispatch_timeout,
             max_response_bytes: limits.max_response_bytes,
-            outcome: Arc::clone(outcome),
+            outcome: Arc::clone(&exchange.outcome),
         });
         let deadline = limits.dispatch_timeout.saturating_add(SIGNING_MARGIN);
         let request = Request::from_parts(parts, Full::new(body));
         match timeout(deadline, service.oneshot(request)).await {
-            Ok(Ok(response)) => Ok(classify_sdk_response(response, outcome).await),
+            Ok(Ok(response)) => Ok(classify_sdk_response(response, &exchange.outcome).await),
             Ok(Err(never)) => match never {},
             Err(_) => Err(Refusal::new(
                 JackServerEvent::Timeout(JackTimeoutPhase::Dispatch),

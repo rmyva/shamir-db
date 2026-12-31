@@ -288,6 +288,9 @@ pub(in crate::shell::parser) fn dispatch(
             };
             return activity_outcome(shell, mode, session, runtime, ctx, action);
         }
+        Command::Log(action) => action.plan(),
+        Command::Audit(action) => action.plan(),
+        Command::Metrics(action) => action.plan(),
         Command::Shapes { action } => action.plan(),
         Command::Holds { action } => action.plan(),
         Command::Ddl { action } => action.plan(),

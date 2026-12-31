@@ -903,6 +903,9 @@ write.update('items')
 write.upsert('items', { id: 'A1' }, { id: 'A1', name: 'widget-v2', qty: 99 })
 ```
 
+The key looks for the record. A value left `undefined` in it is refused before
+anything is sent; `null` looks for a record with `null` there.
+
 ### del
 
 ```ts
@@ -999,6 +1002,9 @@ await client.cancelTx('my_app', txHandle);
 await client.cancelCursorAdmin('my_app', cursorId);
 await client.listShapeStats('my_app', { repo: 'main' });
 await client.resetShapeStats('my_app', 'main');
+await client.readLog('my_app');                       // superuser, see below
+await client.readAudit('my_app');
+await client.serverMetrics('my_app');
 
 await client.startBackup('my_app', '/backups');       // path on the server
 await client.backupStatus('my_app');
@@ -1165,6 +1171,74 @@ are `bigint`; counts are `number`. Optional fields can be absent (for example,
 bearer tokens or prefixes, credentials, request filter values or literals,
 database row contents, or message bodies.
 
+### The server's log, audit log and metrics
+
+Superuser only, read-only, and about the node the client is connected to; the
+database only carries the request.
+
+```ts
+import type { LogRecord, ReadAuditRequest } from '@shamir/client';
+
+// The newest warnings and errors in memory, newest first.
+const page = await client.readLog('my_app', { min_level: 'warn', limit: 50 });
+
+// What was written since, oldest first. The filters go along each time.
+const later = await client.readLog('my_app', { min_level: 'warn', continuation: page.continuation });
+if (later.restarted || later.lost > 0) console.warn('lines are missing in between');
+
+// Every restore of the last day, through all pages.
+const request: ReadAuditRequest = {
+  event: 'restore',
+  from_time_ns: BigInt(Date.now() - 86_400_000) * 1_000_000n,
+};
+do {
+  const audit = await client.readAudit('my_app', request);
+  for (const record of audit.records) console.log(record.seq, record.user, record.result, record.details);
+  request.continuation = audit.continuation;
+} while (request.continuation !== undefined);
+
+const { samples, truncated } = await client.serverMetrics('my_app', { name_prefix: 'shamir_' });
+const show = (line: LogRecord) => `${line.level} ${line.target}: ${line.message}`;
+console.log(page.records.map(show), samples.length, truncated);
+```
+
+- A filter left out lets everything pass. Text filters hold at most 1024 bytes.
+  Times are nanoseconds since the Unix epoch, so a time of today has to be a
+  `bigint`. `limit: 0` is refused, a larger number than the maximum counts as it.
+
+  | Call | Default | Maximum |
+  |---|---|---|
+  | `readLog` | 100 | 1024 |
+  | `readAudit` | 100 | 1000 |
+  | `serverMetrics` | 1000 | 10000 |
+
+- A `continuation` is opaque: send it back unchanged with the same filters (and
+  the same `source`). Only a missing one ends the walk: a page can be empty and
+  still have one. The error `cursor_expired` means that the server can no longer
+  go on from there, because the file was rotated or replaced: begin again without
+  it. `serverMetrics` has none; its `truncated` asks for a longer prefix or a
+  larger limit.
+- `readLog` reads the newest lines, which the server keeps in memory. There the
+  continuation leads to the lines written since, so there always is one: ask again
+  later instead of waiting for the end. `truncated` means that older matching lines
+  were left out and only a larger limit or narrower filters show them. A line can
+  come twice, `seq` tells. `restarted` means that the server started anew.
+- `source: 'file'` reads the log file of the settings from its end to its
+  beginning. `file_change: 'rotated'` means that another file took the name
+  meanwhile: begin again.
+- `readAudit` writes an audit record itself. It returns no authentication codes
+  and does not verify their chain. `damaged_files` and `unreadable_files` name
+  what could not be read. `details` is a value of its own, typed `unknown`. When
+  they are too large, `{ details_left_out_bytes }` says how many bytes were left
+  out.
+- `seq`, `offset`, `time_ns` and `ring_id` are `bigint`; counters are `number`,
+  or `bigint` above 2^53. A `gauge` can be `Infinity` or `NaN`.
+- All three may be repeated after a lost reply. Each has its own kind of reply,
+  so use these methods, not `execute`. The builders `readLog`, `readAudit` and
+  `serverMetrics` make the operation, which has to be the only one of a plain
+  batch: `Batch.build()` and the client refuse it beside another operation, in a
+  transaction, in a nested batch or loop, and in what a subscription delivers.
+
 ### Authentication keys
 
 Manage a principal's Ed25519 authentication keys on `ShamirClient`:
@@ -1317,6 +1391,186 @@ replication pull frames. In the `events` bytes of a pull reply, an event carries
 `dictionary`, the incarnation of the dictionary its record values are keyed by
 (name them with no other one), and a change carries `incarnation`, which table of
 that name was written. An older server sends neither.
+
+---
+
+## Without a connection: the named form for mcp-jack
+
+A program that signs each request with [mcp-jack](https://www.npmjs.com/package/mcp-jack)
+has no session and no dictionaries. It builds requests with the same builders;
+`toNamedRequest` turns them into plain JSON with names, `fromNamedReply` turns
+the answer into the values `ShamirClient` gives. Both are pure functions, for
+Node and for the browser, and a bundler leaves them out where they are not used.
+The form itself is described in
+[`NAMED_FORM.md`](../../../query/shamir-query-named/NAMED_FORM.md).
+
+mcp-jack has not been audited independently, and its listener is experimental
+and off by default. This package does not depend on `mcp-jack`: install it
+beside this one.
+
+```ts
+import { readFileSync } from 'node:fs';
+import { ClientUserKey, client as jack } from 'mcp-jack';
+import {
+  Batch, Query, ShamirDbError, filter, fromNamedReply, toNamedRequest, write,
+  type NamedReply, type NamedRequest,
+} from '@shamir/client';
+
+const caller = jack.clientFromProfile(
+  {
+    url: 'http://db.example.com:7444/mcp', // `addr` of the listener
+    aud: 'db.example.com',                 // its `audience`
+    serverPublicKey,                       // printed by `shamir-server ... jack-public-key`
+  },
+  new ClientUserKey(readFileSync('login-key.seed')), // 32 bytes: a login key of a database user
+  { encryption: 'required' },
+);
+
+/** The server has one tool, `request`. */
+async function ask(request: NamedRequest): Promise<NamedReply> {
+  return fromNamedReply(await caller.callTool('request', request), request);
+}
+
+// A query, a batch or one operation, with the database it runs on.
+const reply = await ask(toNamedRequest(
+  Query.from('users').where(filter.gte('age', 18)),
+  { db: 'my_app' },
+));
+if (reply.kind === 'batch') {
+  console.log(reply.response.results._.records); // a single operation has the alias `_`
+}
+
+const transfer = toNamedRequest(
+  Batch.create()
+    .add('from', write.update('accounts').where(filter.eq('id', 'a')).set({ balance: 60 }))
+    .add('to', write.update('accounts').where(filter.eq('id', 'b')).set({ balance: 140 }))
+    .transactional(),
+  { db: 'my_app' },
+);
+for (let attempt = 1; ; attempt += 1) {
+  try {
+    await ask(transfer);
+    break;
+  } catch (error) {
+    if (!(error instanceof ShamirDbError)) throw error; // no answer: the outcome is unknown, see below
+    if (error.outcome === 'applied') break;
+    if (error.outcome === 'unknown') {
+      await compareBothAccounts(); // read them, then send only what is missing
+      break;
+    }
+    if (!error.retryable || attempt === 5) throw error; // correct what `error.code` names
+    await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
+  }
+}
+```
+
+The second argument of `fromNamedReply` is the request that was sent. An answer
+does not say which `value` holds the results of a nested batch or of a loop and
+which one a function returned. Without the request the receipts in such results
+keep plain numbers: `commit_version` is `42` there and `42n` everywhere else.
+
+### What to do after a refusal
+
+`fromNamedReply` throws a refusal as `ShamirDbError`. Its `outcome` and
+`retryable` are those of the answer, not derived from the code: the server knows
+what the request was.
+
+| `error.outcome` | What it left | What the program does next |
+|---|---|---|
+| `not_applied` | nothing | If `retryable` is `true`, send the same request again after a pause. Otherwise correct what `code` and `faults` name first. |
+| `applied` | all of it; only a later step failed, such as showing the answer | Go on as after a success. Never send it again. |
+| `unknown` | nothing, a part or all of it | Read what the request was to change, and send only what is missing. |
+
+- `error.faults` has the refused fields by name (`fields`), `error.reply` the
+  whole answer: `fault`, `details`, and `request_id`, the number to look for in
+  the audit log. A commit that did not happen has `error.transaction`.
+- An exception of `callTool` is no answer. After a `DestinationRefusedError`
+  nothing was sent. After any other one a write may have run: treat it as
+  `unknown`.
+- A `NamedFormError` of `fromNamedReply` means that the answer cannot be read;
+  the request has run. `isOutcomeUnknown(error)` is `true` for it, as for a
+  refusal with the outcome `unknown`.
+
+### Other requests
+
+A batch needs `{ db }`; every other request names its database itself. Cursors,
+point reads and login keys have their builders (`createCursor`, `fetchNext`,
+`getRecord`, `listAuthKeys`), and `dbRequest` has the rest:
+
+```ts
+await ask(toNamedRequest(createCursor('my_app', Query.from('users'), 100)));
+
+const opened = await ask(toNamedRequest(dbRequest.txBegin('my_app', 'main', 'serializable')));
+if (opened.kind === 'tx_opened') {
+  await ask(toNamedRequest(dbRequest.txExecute('my_app', opened.tx_handle, batch)));
+  await ask(toNamedRequest(dbRequest.txCommit('my_app', opened.tx_handle)));
+}
+```
+
+An open transaction lives 30 seconds without a call and a cursor 60. An agent
+that thinks longer uses one transactional batch, and pages by key
+(`Query.after`).
+
+The listener does not carry subscriptions, exports, replication, a password
+change and REST sessions. `ApplicationMigrationClient` needs a connection, too.
+
+### Destructive operations
+
+`dropTable`, `chmod`, `grantRole` and their like run only when they are
+confirmed. Their builders ask for a signer: without a connection it is
+`offlineSigner`, and it confirms nothing. The option `confirm` does, for every
+such operation of the request; without it the server answers `hmac_required`.
+`offlineSigner` is for the named form only: with a connection the client itself is
+the signer, and an operation built with `offlineSigner` is refused with
+`hmac_mismatch`.
+
+```ts
+const drop = ddl.dropTable(offlineSigner, 'my_app', 'main', 'old_table');
+await ask(toNamedRequest(drop, { db: 'my_app', confirm: true }));
+```
+
+### Values
+
+| In JavaScript | In the named form | Back |
+|---|---|---|
+| a safe integer, a fraction, a text, `null`, a boolean | itself | the same |
+| `bigint` | a number up to 2^53, else `{"$i64": "..."}` or `{"$u64": "..."}` | `number` up to 2^53, else `bigint` |
+| `Uint8Array` | `{"$bin": "..."}` | `Uint8Array` |
+| `5.0`, `-0` | the integers `5` and `0`, as a client with a connection sends them: JavaScript has one kind of number | `5`, `0` |
+| `float(5)`, `float(-0)`, `float(1e300)` | the float: `{"$f64": "5"}`, `{"$f64": "-0"}`, `{"$f64": "1e+300"}` | the number `5`, `-0`, `1e300` |
+| a decimal | its text, `'0.10'` | the text |
+| a field of a record left `undefined` | `null` | `null` |
+| a map with one key such as `{ $i64: 'x' }` | `{"$map": {"$i64": "x"}}`, so it stays data | the map |
+| a map such as `{ $fn: 'x' }` that no builder made, stored by `update` or `upsert` | `{"$map": {"$fn": "x"}}` | the map |
+
+`float` works with a connection, too. A row that is read and written back has its
+whole floats as integers: give them as `float(row.score)` where the column has to
+stay a float. `float` takes a finite number and throws a `TypeError` for anything
+else, so leave a `null` as it is. Call it last: a float that went through
+`structuredClone`, `JSON` or a spread is an ordinary object `{ value: 5 }` and is
+stored as one.
+
+What the form cannot carry exactly throws a `NamedFormError`, and nothing is
+sent:
+
+- `NaN` and infinity, a `number` beyond 2^53 (pass a `bigint` for an integer,
+  `float(n)` for a float), a stored integer beyond 64 bits;
+- a `Date` or a `Set`, an object to compare with that no `filter.*` made;
+- `undefined` where a value has to stand: to compare with, to bind, in the
+  arguments of a call, in the key of a page or of an `upsert`, as a whole record;
+- a new record (`insert`) with a field named `$ref`, `$fn`, `$query`, `$expr`,
+  `$cond`, `$param` or `$event`, at any depth;
+- a text or a name that was cut in the middle of a character, such as half of an
+  emoji.
+
+`error.place` is the path to it, written as the server writes one:
+`$.batch.queries._.values[0].age`. References between operations, limits and
+names are checked by the server.
+
+In Node, `@shamir/client-node` exports both functions too, as `async` ones:
+`await toNamedRequest(...)`, `await fromNamedReply(...)`. They take and refuse the
+same values and throw the `ShamirDbError` of that package; the builders and
+`float` come from `@shamir/client`.
 
 ---
 

@@ -30,6 +30,7 @@ import { baseAlias } from './lower-batch.js';
 import { isPlainRecord, requirePlainObject, type BridgeContext, type LowerFn, type TypeLowerer } from './lower-schema.js';
 import { lowerFieldTargetValue } from '../field-path.js';
 import { isExpression } from '../../../../../../builders/read/expression.js';
+import { isMigrationFloat } from '../../../../../../builders/admin/schema-migration/model/float.js';
 
 /** The `$`-sentinel keys of an untagged `FilterValue` object. */
 const SENTINELS = ['$ref', '$query', '$fn', '$expr', '$cond', '$param', '$event'] as const;
@@ -74,6 +75,7 @@ function lowerFilterValue(raw: unknown, ctx: BridgeContext, lower: LowerFn): unk
   }
   if (typeof raw === 'string') return { variant: 'String', value: raw };
   if (raw instanceof Uint8Array) return { variant: 'Binary', value: raw };
+  if (isMigrationFloat(raw)) return { variant: 'Float', value: raw.value };
   if (Array.isArray(raw)) {
     return { variant: 'Array', value: raw.map((item) => lowerFilterValue(item, ctx, lower)) };
   }

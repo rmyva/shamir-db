@@ -22,7 +22,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
-import { MigrationFloat } from '../model/float.js';
+import { isMigrationFloat } from '../model/float.js';
 import { CanonicalEncodeError, Encoder, compareUtf8 } from './encoder.js';
 
 const MAX_DEPTH = 64;
@@ -77,7 +77,7 @@ export function encodeQueryValue(e: Encoder, value: unknown, depth = 0): void {
     e.i64(value);
     return;
   }
-  if (value instanceof MigrationFloat) {
+  if (isMigrationFloat(value)) {
     e.u8(3);
     e.f64Bits(finiteFloat(value.value, 'query float'));
     return;
@@ -138,7 +138,7 @@ export function encodeDefaultValue(
     e.i64(value);
     return;
   }
-  if (value instanceof MigrationFloat) {
+  if (isMigrationFloat(value)) {
     e.u8(3);
     e.f64Bits(finiteFloat(value.value, 'schema default'));
     return;

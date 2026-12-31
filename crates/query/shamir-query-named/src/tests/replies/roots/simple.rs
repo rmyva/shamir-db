@@ -1,4 +1,5 @@
-//! Roots of a few members: receipts, sessions, refusals.
+//! Roots of a few members: receipts, sessions, refusals; and what the server
+//! says of itself.
 
 use shamir_query_types::admin::{CancelOutcome, ShapeStatsPage, ShapeStatsRow, ShapeStatsTotals};
 use shamir_query_types::wire::DbResponse;
@@ -273,6 +274,160 @@ pub(super) fn sessions() -> Vec<Answer> {
                 "expires_at_ns": {"$i64": "1152921504606846976"},
                 "query_version_min": null,
                 "query_version_max": null
+            }"#,
+        ),
+    ]
+}
+
+/// The log, the audit log and the metrics. A member without a value is left out.
+pub(super) fn observed() -> Vec<Answer> {
+    vec![
+        shared(
+            "dbresponse-read-log-ring",
+            r#"{
+                "kind": "read_log",
+                "records": [
+                    {
+                        "seq": 4097,
+                        "time_ns": {"$i64": "1700000000000000001"},
+                        "level": "warn",
+                        "target": "shamir_server::boot",
+                        "message": "listener refused port=8443",
+                        "truncated": false
+                    },
+                    {
+                        "seq": 4098,
+                        "time_ns": {"$i64": "1700000000000000002"},
+                        "level": "error",
+                        "target": "shamir_server",
+                        "message": "x...[truncated]",
+                        "truncated": true
+                    }
+                ],
+                "continuation": "AQID",
+                "ring_id": {"$u64": "18446744073709551615"},
+                "lost": 3,
+                "restarted": true,
+                "damaged_lines": 0,
+                "too_long_lines": 0,
+                "bytes_read": 0,
+                "truncated": false
+            }"#,
+        ),
+        shared(
+            "dbresponse-read-log-file",
+            r#"{
+                "kind": "read_log",
+                "records": [
+                    {
+                        "offset": 5000000000,
+                        "time_ns": {"$i64": "1700000000000000003"},
+                        "level": "info",
+                        "target": "shamir_tx",
+                        "message": "opened",
+                        "truncated": false
+                    }
+                ],
+                "lost": 0,
+                "restarted": false,
+                "damaged_lines": 1,
+                "too_long_lines": 2,
+                "bytes_read": 65537,
+                "truncated": false
+            }"#,
+        ),
+        shared(
+            "dbresponse-read-log-rotated",
+            r#"{
+                "kind": "read_log",
+                "records": [],
+                "lost": 0,
+                "restarted": false,
+                "file_change": "rotated",
+                "damaged_lines": 0,
+                "too_long_lines": 0,
+                "bytes_read": 0,
+                "truncated": false
+            }"#,
+        ),
+        shared(
+            "dbresponse-read-audit",
+            r#"{
+                "kind": "read_audit",
+                "records": [
+                    {
+                        "seq": 7,
+                        "time_ns": {"$i64": "1700000000000000004"},
+                        "event": "alter_repo",
+                        "transport": "tcp",
+                        "user": "alice",
+                        "ip_subnet": "192.0.2.0/24",
+                        "session_id_prefix": {"$bin": "AQIDBAUGBwg"},
+                        "result": "ok",
+                        "details": {"db": "app", "repo": "main"}
+                    },
+                    {
+                        "seq": 6,
+                        "time_ns": {"$i64": "1700000000000000000"},
+                        "event": "restore",
+                        "transport": "offline",
+                        "user": "",
+                        "ip_subnet": "",
+                        "session_id_prefix": {"$bin": ""},
+                        "result": "ok",
+                        "details": null
+                    }
+                ],
+                "continuation": "AQID",
+                "damaged_lines": 1,
+                "too_long_lines": 2,
+                "damaged_files": ["audit.log"],
+                "unreadable_files": ["audit.log.00000000000000000001"],
+                "bytes_read": 4096
+            }"#,
+        ),
+        shared(
+            "dbresponse-server-metrics",
+            r#"{
+                "kind": "server_metrics",
+                "samples": [
+                    {
+                        "name": "shamir_requests_total",
+                        "labels": [
+                            {"name": "op", "value": "read"},
+                            {"name": "result", "value": "ok"}
+                        ],
+                        "kind": "counter",
+                        "value": {"counter": 1099511627776}
+                    },
+                    {
+                        "name": "shamir_wait_ms",
+                        "labels": [],
+                        "kind": "histogram",
+                        "buckets": [{"upper_bound": 0.5, "count": 1}, {"count": 2}],
+                        "sum": 1.25,
+                        "count": 2
+                    },
+                    {
+                        "name": "shamir_wait_summary",
+                        "labels": [],
+                        "kind": "summary",
+                        "sum": 1.25,
+                        "count": 2,
+                        "quantiles": [
+                            {"quantile": 0.5, "value": 0.25},
+                            {"quantile": 0.99, "value": {"$f64": "1"}}
+                        ]
+                    },
+                    {
+                        "name": "shamir_wal_lag",
+                        "labels": [],
+                        "kind": "gauge",
+                        "value": {"gauge": -0.5}
+                    }
+                ],
+                "total": 9,
+                "truncated": true
             }"#,
         ),
     ]

@@ -61,6 +61,7 @@ use crate::config::{
 use crate::conn_limiter::ConnLimiter;
 use crate::connection::{ConnTasks, ConnectionContext};
 use crate::server::boot_error::BootError;
+use crate::server::jack::{bind_jack_listener, JackServices};
 use crate::server_meta::ServerMetaStore;
 use crate::tls::{load_or_generate, subject_alts_from_addrs, LoadedTls};
 use crate::user_directory::FjallUserDirectory;
@@ -109,10 +110,26 @@ pub(super) struct SpawnedListeners {
     pub(super) bound_ipc_paths: Vec<Option<String>>,
     /// Address of the REST listener, when one is enabled.
     pub(super) rest_addr: Option<SocketAddr>,
+    /// Address of the mcp-jack listener, when it is enabled.
+    pub(super) jack_addr: Option<SocketAddr>,
     pub(super) listener_tasks: Vec<JoinHandle<HttpListenerOutcome>>,
 }
 
 impl ListenerEnv<'_> {
+    /// What the mcp-jack listener shares with the others.
+    fn jack_services(&self) -> JackServices {
+        JackServices {
+            handler: Arc::clone(self.handler_concrete),
+            user_dir: Arc::clone(self.user_dir),
+            families: Arc::clone(self.family_store),
+            sessions: Arc::clone(self.session_store),
+            audit: Arc::clone(self.audit_writer),
+            tasks: self.conn_tasks.clone(),
+            #[cfg(test)]
+            seams: Default::default(),
+        }
+    }
+
     /// Per-connection context for one listener bound at `bound` (`None` for
     /// local IPC).
     fn context(
@@ -228,6 +245,7 @@ pub(super) async fn spawn_listeners(
     let per_ip_limiter =
         conn_limiter.per_ip(config.security.connection.max_active_connections_per_ip);
     let mut rest_addr: Option<SocketAddr> = None;
+    let mut jack_addr: Option<SocketAddr> = None;
     let result = async {
         // Before the stream listeners: a control connection must find the
         // REST side already attached.
@@ -240,6 +258,19 @@ pub(super) async fn spawn_listeners(
             let (addr, task) =
                 spawn_rest_listener(env, rest, tls, limits, shutdown_token.clone()).await?;
             rest_addr = Some(addr);
+            listener_tasks.push(task);
+        }
+        if config.security.jack_listener.enabled {
+            let (addr, task) = bind_jack_listener(
+                config,
+                env.jack_services(),
+                env.meta,
+                (conn_limiter.clone(), per_ip_limiter.clone()),
+                Arc::clone(&listener_health),
+                shutdown_token.clone(),
+            )
+            .await?;
+            jack_addr = Some(addr);
             listener_tasks.push(task);
         }
         for l in &config.listeners {
@@ -497,6 +528,7 @@ pub(super) async fn spawn_listeners(
             bound_addrs,
             bound_ipc_paths,
             rest_addr,
+            jack_addr,
             listener_tasks,
         }),
     }

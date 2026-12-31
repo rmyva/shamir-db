@@ -1,7 +1,7 @@
 //! Connection admission, refusals before the body, body budget, restart rule, deadlines and the
 //! end of a connection, with the event that each of them reports.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -489,11 +489,13 @@ async fn write_deadline_ends_a_connection_whose_peer_does_not_read() {
     let mut limits = required_limits();
     limits.write_timeout = Duration::from_millis(100);
     let calls = Arc::new(AtomicUsize::new(0));
+    let receipts = Receipts::default();
     let server = PipeServer::new(
         limits,
         Dispatch {
             reply: Some(format!("{{\"data\":\"{}\"}}", "z".repeat(64 * 1024)).into_bytes()),
             calls: Arc::clone(&calls),
+            receipts: receipts.clone(),
             ..Dispatch::default()
         },
     );
@@ -506,6 +508,7 @@ async fn write_deadline_ends_a_connection_whose_peer_does_not_read() {
         [JackServerEvent::Timeout(JackTimeoutPhase::Write)]
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(receipts.counts(), (0, 1));
 }
 
 /// hyper drops a request when its input ends, unless it is told that peers may close one side.
@@ -550,6 +553,143 @@ async fn a_dispatch_runs_to_its_end_when_the_peer_goes_away() {
     release.notify_one();
     assert_status(&connection.reply().await, 200);
     assert_eq!(connection.end().await, [JackServerEvent::Served]);
+}
+
+/// Runs one call whose peer does `during` while the dispatch waits, and reads the reply when the
+/// peer is still there. Returns what the receipt of the reply was told.
+async fn delivery(during: Peer) -> (usize, usize) {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let receipts = Receipts::default();
+    let server = PipeServer::new(
+        required_limits(),
+        Dispatch {
+            entered: Some(Arc::clone(&entered)),
+            release: Some(Arc::clone(&release)),
+            receipts: receipts.clone(),
+            ..Dispatch::default()
+        },
+    );
+    let mut connection = server.connect(1, 1024);
+    connection
+        .send(signed_request(&*server.signer, TOOL_CALL))
+        .await;
+    wait_for_notify(&entered).await;
+    match during {
+        Peer::Waits => {}
+        Peer::SendsMore => connection.send(" ".repeat(512)).await,
+        Peer::EndsSending => connection.peer.shutdown().await.unwrap(),
+        Peer::Closes => {
+            let PipeConnection { peer, task, .. } = connection;
+            drop(peer);
+            release.notify_one();
+            task.await.unwrap();
+            return receipts.counts();
+        }
+    }
+    release.notify_one();
+    assert_status(&connection.reply().await, 200);
+    connection.ended_by_server().await;
+    receipts.counts()
+}
+
+enum Peer {
+    Waits,
+    SendsMore,
+    EndsSending,
+    Closes,
+}
+
+/// (delivered, lost). A peer that has ended its side cannot be told from one that is gone.
+#[tokio::test]
+async fn a_receipt_tells_whether_the_peer_was_there_for_its_reply() {
+    assert_eq!(delivery(Peer::Waits).await, (1, 0));
+    assert_eq!(delivery(Peer::SendsMore).await, (1, 0));
+    assert_eq!(delivery(Peer::EndsSending).await, (0, 1));
+    assert_eq!(delivery(Peer::Closes).await, (0, 1));
+}
+
+/// The system would take the reply for a socket whose client has closed it.
+#[tokio::test]
+async fn a_receipt_over_tcp_tells_that_the_client_gave_up() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let server = start_server_options(
+        [59; 32],
+        required_limits(),
+        JackEncryption::Optional,
+        None,
+        Control {
+            entered: Some(Arc::clone(&entered)),
+            release: Some(Arc::clone(&release)),
+            ..Control::default()
+        },
+    )
+    .await;
+    let mut client = TcpStream::connect(server.addr).await.unwrap();
+    client
+        .write_all(signed_request(&*server.signer, TOOL_CALL).as_bytes())
+        .await
+        .unwrap();
+    wait_for_notify(&entered).await;
+    drop(client);
+    // A later exchange: when it is over, the listener has seen the earlier close as well.
+    assert_status(
+        &raw_exchange(server.addr, request_head("GET", "")).await,
+        405,
+    );
+    release.notify_one();
+    // The receipt is settled before the end of its connection is reported.
+    server.wait_for_ends(2).await;
+    assert_eq!(server.receipts.counts(), (0, 1));
+    server.stop().await;
+}
+
+/// The caller gets an error in place of the reply, or nothing.
+#[tokio::test]
+async fn a_reply_that_is_not_sent_is_told_as_lost() {
+    let answers = [
+        b"[]".to_vec(),
+        format!("{{\"data\":\"{}\"}}", "z".repeat(4096)).into_bytes(),
+    ];
+    for reply in answers {
+        let receipts = Receipts::default();
+        let mut limits = required_limits();
+        limits.max_response_bytes = 1024;
+        let server = PipeServer::new(
+            limits,
+            Dispatch {
+                reply: Some(reply),
+                receipts: receipts.clone(),
+                ..Dispatch::default()
+            },
+        );
+        let mut connection = server.connect(1, 1024);
+        connection
+            .send(signed_request(&*server.signer, TOOL_CALL))
+            .await;
+        assert_status(&connection.reply().await, 200);
+        connection.ended_by_server().await;
+        assert_eq!(receipts.counts(), (0, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_is_told_the_address_of_the_peer() {
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let server = PipeServer::new(
+        required_limits(),
+        Dispatch {
+            peers: Arc::clone(&peers),
+            ..Dispatch::default()
+        },
+    );
+    let mut connection = server.connect(7, 1024);
+    connection
+        .send(signed_request(&*server.signer, TOOL_CALL))
+        .await;
+    assert_status(&connection.reply().await, 200);
+    assert_eq!(*peers.lock().unwrap(), [IpAddr::from([192, 0, 2, 7])]);
 }
 
 #[tokio::test]

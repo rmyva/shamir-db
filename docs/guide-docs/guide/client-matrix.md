@@ -127,6 +127,7 @@
 | Ключи входа, смена пароля, завершение сессий | `key`, `password change`, `logout`, `kick` | да (тест: crates/server/shamir-server/tests/admin/shell/secure/logout.rs) |
 | Активность и отмена запроса | `activity sessions`/`requests`/`cancel` | да (тест: crates/server/shamir-server/tests/admin/shell/access_activity/activity.rs) |
 | Транзакции и курсоры узла, их отмена | `activity transactions`/`cursors`/`cancel-tx`/`cancel-cursor` | да (тест: crates/server/shamir-server/tests/admin/shell/secure/operator/operate.rs); отмена — без e2e |
+| Лог, журнал аудита и метрики сервера (superuser) | `log`, `audit`, `metrics` | да (тест: crates/server/shamir-server/tests/admin/shell/secure/operator/observe.rs) |
 | Статистика форм запросов, статус DDL-операции | `shapes list`/`reset`, `ddl status` | да (тест: crates/server/shamir-server/tests/admin/shell/secure/operator/operate.rs) |
 | Миграции схемы приложения из файла | `schema-migration status`/`plan`/`apply --file` | да (тест: crates/server/shamir-server/tests/admin/shell/secure/operator/operate.rs) |
 | Репликация: профили, публикации, статус | `replication publications`/`status`/`publication-*`/`profile-*` | да (тест: crates/server/shamir-server/tests/admin/shell/secure/operator/operate.rs) |
@@ -156,6 +157,7 @@
 | Статус оператора | да: `operator_status` | да: `operatorStatus` | да: `operatorStatus` |
 | Статус DDL-операции | да (тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/operator_calls.rs) | да: `getDdlOpStatus` (тест: tests/e2e/tests/26-node-parity.test.js) | да (тест: `__tests__/engine/surface/e2e-operator.test.ts`) |
 | Активность | да: `list_activity` | да: `listActivity` | да |
+| Лог, журнал аудита и метрики сервера (superuser) | да: `read_log`, `read_audit`, `server_metrics` (тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/observe.rs) | да: `readLog`, `readAudit`, `serverMetrics` (без e2e) | да: `readLog`, `readAudit`, `serverMetrics` (без e2e) |
 | Отмена запроса, транзакции, курсора; статистика форм запросов | да (курсор и статистика — тест: crates/devtools/shamir-e2e/tests/matrix/ops/admin/operator_calls.rs) | да: `cancelRequest`, `cancelTx`, `cancelCursorAdmin`, `listShapeStats`, `resetShapeStats` | да |
 | Пользователи: создать, superuser, replicator | да | да | да |
 | Метка HMAC разрушающих операций | `sign_op`, `hmac_tag_hex` | `signOp`, `hmacTagHex` (билдеры берут клиента как подписанта) | `signOp`, `hmacTagHex` |

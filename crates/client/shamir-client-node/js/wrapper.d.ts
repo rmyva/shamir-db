@@ -38,10 +38,16 @@ import type {
   CursorPageReply,
   CursorReply,
   DdlOpStatus,
+  LogLevel,
+  NamedReply,
+  NamedRequest,
   OperatorStatus,
   PushData,
   QueryResult,
+  ReadAuditReply,
+  ReadLogReply,
   Row,
+  ServerMetricsReply,
   SettledTransaction,
   SettledVisibility,
   ShapeStatsPage,
@@ -87,6 +93,8 @@ export interface FieldFault {
   readonly code: string;
   readonly repo?: number | bigint;
   readonly path?: readonly (number | bigint)[];
+  /** The names of `path`; absent when one of the ids has none. */
+  readonly fields?: readonly string[];
 }
 
 /** What the application should do about a fault. */
@@ -124,8 +132,15 @@ export declare class ShamirDbError extends Error {
   readonly faults: readonly FieldFault[];
   /** `true` where the refused batch may have left writes behind; then not `retryable`. */
   readonly unknownOutcome?: boolean;
-  /** The outcome of a `txCommit` that was not committed. */
-  readonly transaction?: TransactionInfo;
+  /** The outcome of a `txCommit` that was not committed; a named reply does not tell its `materialized`. */
+  readonly transaction?: Omit<TransactionInfo, 'materialized'> & { materialized?: boolean };
+  /**
+   * What the refused request left on the server: nothing, all of it, or nobody
+   * knows. Only a named reply tells it (`fromNamedReply`).
+   */
+  readonly outcome?: 'not_applied' | 'applied' | 'unknown';
+  /** The members of that reply: `details` and `fault` with names, `request_id`. */
+  readonly reply?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -384,6 +399,26 @@ export declare function reconcileReceipts(
 ): Promise<RepoObservation[]>;
 
 /**
+ * `toNamedRequest` of `@shamir/client`: a request as plain JSON with names, for
+ * a mcp-jack client. `request` is what a builder makes: a batch, a query or an
+ * operation with `options.db`, or a request of its own, such as `createCursor`.
+ * `confirm` confirms its destructive operations. What the form cannot carry is
+ * an error with `code` `named_form` and its `place`.
+ */
+export declare function toNamedRequest(
+  request: object,
+  options?: { db?: string; confirm?: boolean },
+): Promise<NamedRequest>;
+
+/**
+ * `fromNamedReply` of `@shamir/client`: the values of the reply, given as its
+ * text or as the parsed object. A refusal is a `ShamirDbError` with `outcome`.
+ * Without `request`, what `toNamedRequest` gave, the versions in the receipts of
+ * a nested batch or loop are plain numbers.
+ */
+export declare function fromNamedReply(reply: unknown, request?: NamedRequest): Promise<NamedReply>;
+
+/**
  * A subscription of `runLive`, as `SubscriptionHandle` of `@shamir/client`:
  * `data` is the raw push, `nameData` gives it with field names.
  */
@@ -531,6 +566,46 @@ export interface ExportStatusReceipt {
   /** Set once `phase` is `done`: a name inside the server's export root. */
   artifact_name?: string | null;
   failure?: 'timed_out' | 'unsupported_content' | 'io' | 'verification' | 'internal' | null;
+}
+
+/** One page of the log. A filter left out lets every line pass; a text holds at most 1024 bytes. */
+export interface ReadLogRequest {
+  /** The newest lines in memory (the default), or the log file of the settings. */
+  source?: 'ring' | 'file';
+  /** This level and the more severe ones. */
+  min_level?: LogLevel;
+  /** How the target of a line begins. */
+  target_prefix?: string;
+  /** Text that the message contains. */
+  substring?: string;
+  /** Earliest time, inclusive, in nanoseconds since the Unix epoch. */
+  from_time_ns?: U64;
+  /** Latest time, inclusive. */
+  through_time_ns?: U64;
+  /** 100 when left out, 1024 at most. */
+  limit?: number;
+  /** The one of an earlier reply from the same source, unchanged. */
+  continuation?: string;
+}
+
+/** One page of the audit log. A text filter has to be equal and holds at most 1024 bytes. */
+export interface ReadAuditRequest {
+  from_time_ns?: U64;
+  through_time_ns?: U64;
+  user?: string;
+  event?: string;
+  result?: string;
+  /** 100 when left out, 1000 at most. */
+  limit?: number;
+  /** The one of an earlier reply, unchanged. */
+  continuation?: string;
+}
+
+export interface ServerMetricsRequest {
+  /** How the name of a metric begins, at most 1024 bytes. */
+  name_prefix?: string;
+  /** 1000 when left out, 10000 at most. */
+  limit?: number;
 }
 
 /** The name/id mirrors of a client: the `DictionaryCache` of `@shamir/client`. */
@@ -832,6 +907,19 @@ export declare class ShamirClient {
     options?: CallOptions,
   ): Promise<ShapeStatsPage>;
   resetShapeStats(db: string, request: { repo: string }, options?: CallOptions): Promise<void>;
+  /**
+   * Lines of the server's log (superuser). To follow the log send the
+   * `continuation` of each reply with the next request; after `cursor_expired`
+   * begin again without it.
+   */
+  readLog(db: string, request?: ReadLogRequest, options?: CallOptions): Promise<ReadLogReply>;
+  /**
+   * Records of the audit log, newest first (superuser). Only a missing
+   * `continuation` ends the walk; after `cursor_expired` begin again without it.
+   */
+  readAudit(db: string, request?: ReadAuditRequest, options?: CallOptions): Promise<ReadAuditReply>;
+  /** The current metrics of the server as typed samples (superuser). */
+  serverMetrics(db: string, request?: ServerMetricsRequest, options?: CallOptions): Promise<ServerMetricsReply>;
   /** The journal holds of a repository (superuser). */
   listJournalHolds(db: string, request: { repo: string }, options?: CallOptions): Promise<Array<{
     id: string;

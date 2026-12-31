@@ -80,7 +80,7 @@ impl<'j> Lowering<'_, 'j> {
     ) -> Result<Wire<'j>, NamedError> {
         match name {
             "TableRef" => self.table_ref(json, at),
-            "FieldPath" => self.field_target(json, at, scope),
+            "FieldTarget" => self.field_target(json, at, scope),
             "IdPath" => self.id_path(json, false, at, scope),
             "FieldName" => self.field_name(json, at, scope),
             "ReturningField" => self.returning_field(json, at, scope),

@@ -45,14 +45,20 @@ fn encode_secret(value: &PersistedJackAnswer) -> Result<Zeroizing<Vec<u8>>, Meta
 pub(crate) fn answer_key(
     store: &ServerMetaStore,
 ) -> Result<shamir_connect::common::crypto::Ed25519Keypair, MetaError> {
+    let seed = answer_seed(store)?;
+    Ok(shamir_connect::common::crypto::Ed25519Keypair::from_seed(
+        &seed,
+    ))
+}
+
+/// The seed of the answer key, made durable first when there is none.
+pub(crate) fn answer_seed(store: &ServerMetaStore) -> Result<Zeroizing<[u8; 32]>, MetaError> {
     let _guard = store.write_lock.lock();
     if let Some(persisted) = store.get::<PersistedJackAnswer>(KEY_JACK_ANSWER)? {
         // A prior write can be visible after its fsync failed. Retry durability
         // before exposing the key to any caller.
         store.persist()?;
-        return Ok(shamir_connect::common::crypto::Ed25519Keypair::from_seed(
-            &persisted.seed,
-        ));
+        return Ok(persisted.seed);
     }
     let persisted = PersistedJackAnswer {
         seed: fresh_seed()?,
@@ -62,9 +68,7 @@ pub(crate) fn answer_key(
         .meta
         .insert(KEY_JACK_ANSWER.as_bytes(), bytes.as_slice())?;
     store.persist()?;
-    Ok(shamir_connect::common::crypto::Ed25519Keypair::from_seed(
-        &persisted.seed,
-    ))
+    Ok(persisted.seed)
 }
 
 #[cfg(test)]

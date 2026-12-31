@@ -89,6 +89,9 @@ DbResponse	31	AuthKeyRevoked	live
 DbResponse	32	SessionsEnded	live
 DbResponse	33	RestSessionOpened	live
 DbResponse	34	RestNoncesIssued	live
+DbResponse	35	ReadLog	live
+DbResponse	36	ReadAudit	live
+DbResponse	37	ServerMetrics	live
 GrantResult	0	ExportStartReceipt	reserved
 GrantResult	1	ExportStatusReceipt	reserved
 GrantResult	2	ExportCancelReceipt	reserved

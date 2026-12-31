@@ -1,7 +1,8 @@
 import { ShamirDbError, dbFaultDetail, faultDetail, fieldFaults } from '../support/errors.js';
 import { position } from './positions.js';
 
-const codes = new Set(['as_of_visibility_timeout', 'as_of_future_version',
+/** Codes whose refusal is a {@link VisibilityError}. */
+export const VISIBILITY_CODES: ReadonlySet<string> = new Set(['as_of_visibility_timeout', 'as_of_future_version',
 'as_of_below_history_floor',
   'as_of_reopen_required', 'resync_required', 'visibility_future_version', 'visibility_wait_invalid',
   'write_committed_visibility_pending']);
@@ -46,7 +47,7 @@ export class VisibilityError extends ShamirDbError {
 export function responseError(response: Record<string, unknown>): Error {
   try {
     const code = String(responseFaultCode(response) ?? 'unknown');
-    if (codes.has(code)) return new VisibilityError(response);
+    if (VISIBILITY_CODES.has(code)) return new VisibilityError(response);
     const faults = fieldFaults(response);
     const trace = response.op_trace;
     const ops = Array.isArray(trace) ? ` ops=[${trace.join(',')}]` : '';

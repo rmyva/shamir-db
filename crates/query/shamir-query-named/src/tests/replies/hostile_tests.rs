@@ -2,12 +2,17 @@
 //! are refused with a place, none panics, and nothing is allocated because the
 //! bytes only declare it.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde_json::Value;
+use shamir_query_types::admin::observe::{AuditRecord, ReadAuditReply};
 use shamir_query_types::read::{QueryRecord, QueryResult};
+use shamir_query_types::wire::DbResponse;
 use shamir_query_types::write::DVal;
 
 use super::support::{
-    batch_with, batch_with_record, by_plan, ids_for, plan_of, rendered, unhex, Answer,
+    batch_with, batch_with_record, by_plan, encoded, ids_for, named, object, plan_of, rendered,
+    unhex, Answer,
 };
 use super::typed::Typed;
 use super::{roots, typed};
@@ -202,6 +207,73 @@ fn values_nested_too_deeply() {
     record.extend([0, 7]);
     let text = by_plan(&plan, &batch_with_record(&record)).unwrap();
     assert!(text.contains(r#""records":[7]"#), "{text}");
+}
+
+/// The details of an audit record with these bytes, as the caller gets them.
+fn details(bytes: Vec<u8>) -> Value {
+    let record = AuditRecord {
+        seq: 1,
+        time_ns: 2,
+        event: "alter_repo".to_owned(),
+        transport: "tcp".to_owned(),
+        user: "alice".to_owned(),
+        ip_subnet: String::new(),
+        session_id_prefix: Vec::new(),
+        result: "ok".to_owned(),
+        details: bytes,
+    };
+    let reply = DbResponse::ReadAudit(ReadAuditReply {
+        records: vec![record],
+        ..ReadAuditReply::default()
+    });
+    let mut reply = named(&one(r#"{"read_audit": true}"#), &encoded(&reply)).unwrap();
+    reply["records"][0]["details"].take()
+}
+
+#[test]
+fn details_that_are_one_value_are_unpacked() {
+    for (bytes, expected) in [
+        ("c0", "null"),
+        ("a27573", r#""us""#),
+        // {"repo": "main", "age": 7}: names, whatever a dictionary has.
+        (
+            "82a47265706fa46d61696ea361676507",
+            r#"{"repo": "main", "age": 7}"#,
+        ),
+        // {"a": [1.5, -1, h'01']}
+        (
+            "81a16193cb3ff8000000000000ffc40101",
+            r#"{"a": [1.5, -1, {"$bin": "AQ"}]}"#,
+        ),
+        ("cfffffffffffffffff", r#"{"$u64": "18446744073709551615"}"#),
+        // {"$fn": 1} would read as an expression.
+        ("81a324666e01", r#"{"$map": {"$fn": 1}}"#),
+    ] {
+        assert_eq!(details(unhex(bytes)), object(expected), "{bytes}");
+    }
+}
+
+#[test]
+fn details_that_are_no_single_value_stay_bytes() {
+    let mut all: Vec<Vec<u8>> = [
+        // Nothing, a byte without a meaning, two values, a map that is cut off.
+        "",
+        "c1",
+        "0102",
+        "81a161",
+        // A number for a key, a key twice, an extension.
+        "810102",
+        "82a16101a16102",
+        "d40100",
+    ]
+    .map(unhex)
+    .into();
+    all.push(nested(300));
+    all.push(nested(100_000));
+    for bytes in all {
+        let text = URL_SAFE_NO_PAD.encode(&bytes);
+        assert_eq!(details(bytes), object(&format!(r#"{{"$bin": "{text}"}}"#)));
+    }
 }
 
 /// The nodes of a tree hold nodes: the depth ends that, not the stack.

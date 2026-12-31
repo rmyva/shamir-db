@@ -28,7 +28,7 @@
 
 import { describe, it, expect } from 'vitest';
 
-import { migrationDdl, schemaMigration } from '../model/index.js';
+import { isMigrationFloat, migrationDdl, migrationFloat, schemaMigration } from '../model/index.js';
 import { schemaMigrationSubmission } from '../wire.js';
 import { ApplicationMigrationSet, MigrationError } from '../index.js';
 import { MigrationDictionaries, PinnedFieldDictionary } from '../canonical/dictionary.js';
@@ -626,5 +626,31 @@ describe('numeric wire lowering — set_table_schema / add_schema_rule rule path
     expect(createIndex).toBeDefined();
     const fields = createIndex!.payload['fields'] as readonly (readonly (number | bigint)[])[];
     expect(fields[0]).toEqual([ddlFid('col')]);
+  });
+});
+
+describe('the mark of a float', () => {
+  it('is known to every copy of the package and cannot be set by JSON', () => {
+    const float = migrationFloat(-0);
+    expect(isMigrationFloat(float)).toBe(true);
+    const ofAnotherCopy = Object.defineProperty({ value: 2 }, Symbol.for('@shamir/client.float'), { value: true });
+    expect(isMigrationFloat(ofAnotherCopy)).toBe(true);
+    for (const other of [{ value: 2 }, JSON.parse(JSON.stringify(float)), { ...float }, 2, null]) {
+      expect(isMigrationFloat(other)).toBe(false);
+    }
+  });
+
+  it('is refused for what is no finite number, null included', () => {
+    for (const value of [NaN, Infinity, null, '5', 5n]) {
+      expect(() => migrationFloat(value as number)).toThrow('float takes a finite number');
+    }
+  });
+
+  it('stands on a value that does not change', () => {
+    const float = migrationFloat(2);
+    expect(() => {
+      (float as { value: number }).value = 3;
+    }).toThrow(TypeError);
+    expect(float.value).toBe(2);
   });
 });

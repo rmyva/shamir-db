@@ -201,9 +201,11 @@ export const ADAPTER_MEMBER_STRUCT_SEEDS: ReadonlySet<string> = new Set([
  * the same fail-closed rule as `ADAPTER_MEMBER_STRUCT_SEEDS`. Round C4c-2
  * item 2 seeds `get_record`; item 4 adds `tx_committed` (the oracle sample
  * `DbResponse::TxCommitted { transaction: TransactionInfo::committed(1, 41,
- * 42, true) }`, response_tests.rs lines 283-289).
+ * 42, true) }`, response_tests.rs lines 283-289). `as_of_visibility_timeout`
+ * and `error` carry the adapter-owned `WireFault` (the vectors
+ * `dbresponse-as-of-visibility-timeout` and `dbresponse-error`).
  */
-export const ROOT_ADAPTER_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch', 'execute', 'tx_execute']); // round C4k remainder: +`record` (the `DbResponse::Record` root is now pinned byte for byte by the exact literals of `converted/roots_side/cursor_roots_tests.rs` `record_root_has_exact_numeric_and_named_bytes`: NUMERIC `81 1b 81 00 07` / NAMED, and `create_cursor`/`cursor_page` close WITHOUT a seed — their payloads are slice STRUCTS, not adapter-owned members); round C4l: +`batch`/+`tx_batch` (the `DbResponse::Batch`/`TxBatch` payloads ride the adapter-owned `BatchResponse`; `batch_response_tests.rs` BATCH_RESPONSE_NUMERIC/NAMED and `execute_oracle_tests.rs` pin the bytes); round C4m: +`execute`/+`tx_execute` (the two request roots' payloads ride the adapter-owned `BatchRequest`; `execute_oracle_tests.rs` FRAME A/B/C and `request_tests.rs` 620-748 pin the bytes)
+export const ROOT_ADAPTER_PAYLOAD_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch', 'execute', 'tx_execute', 'as_of_visibility_timeout', 'error']); // round C4k remainder: +`record` (the `DbResponse::Record` root is now pinned byte for byte by the exact literals of `converted/roots_side/cursor_roots_tests.rs` `record_root_has_exact_numeric_and_named_bytes`: NUMERIC `81 1b 81 00 07` / NAMED, and `create_cursor`/`cursor_page` close WITHOUT a seed — their payloads are slice STRUCTS, not adapter-owned members); round C4l: +`batch`/+`tx_batch` (the `DbResponse::Batch`/`TxBatch` payloads ride the adapter-owned `BatchResponse`; `batch_response_tests.rs` BATCH_RESPONSE_NUMERIC/NAMED and `execute_oracle_tests.rs` pin the bytes); round C4m: +`execute`/+`tx_execute` (the two request roots' payloads ride the adapter-owned `BatchRequest`; `execute_oracle_tests.rs` FRAME A/B/C and `request_tests.rs` 620-748 pin the bytes)
 
 /**
  * Round C4c-2: the CLOSED adapter module-name mapping, one entry per
@@ -442,6 +444,9 @@ export const STRUCT_ORACLE_SEEDS: ReadonlySet<string> = new Set([
   // Round C4l: `ReplRepoInfo` rides the exact `Option<[u8; 16]>` lineage-id member
   // (`repl_response_tests.rs` Hello goldens pin the byte-array form).
   'ReplRepoInfo', 'ReplTableInfo', 'InsertConflict', // Round numeric-fktsgen: InsertConflict.target is the Vec<IdPath> widening (insert_conflict.rs).
+  // `server_metrics` (#2831): `f64` members, `MetricSample` also closes over the seeded
+  // `MetricValue`; the vector `dbresponse-server-metrics` pins the bytes of all three.
+  'MetricSample', 'MetricBucket', 'MetricQuantile',
 ]);
 
 /**
@@ -792,10 +797,12 @@ export const PLAIN_SERDE_EXT_ENUMS: ReadonlySet<string> = new Set([
  * `generate-nested.ts` instead of silently riding declaration order.
  * Pinned by `query/shamir-query-types/src/wire/scalars/wire_fault.rs`
  * (explicit `WireFaultCode` discriminants) and by
- * `primitives/__tests__/fault-codes.test.ts`.
+ * `primitives/__tests__/fault-codes.test.ts`. The codes 1..19 of
+ * `SchemaMigrationOperationKind` have no holes, but do not count from 0.
  */
 export const SPARSE_ENUM_IDS: ReadonlySet<string> = new Set([
   'WireFaultCode',
+  'SchemaMigrationOperationKind',
 ]);
 
 /**

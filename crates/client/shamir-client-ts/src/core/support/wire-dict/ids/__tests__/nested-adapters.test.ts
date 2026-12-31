@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { generateNestedTables, memberTag } from '../generate-nested.js';
+import { CLIENT_MEMBERS, CLIENT_UNTABLED, clientSnapshot } from '../pinned-member-facts.js';
 import { C4K_ADAPTER_MODULE_NAMES, C4K_ADAPTER_ORACLE_SEEDS } from '../../c4k-seeds.js';
 import { C4L_SLICE_ADDITIONS } from '../../c4l-seeds.js';
 import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_SPARSE_ENUMS, SLICE_STRUCTS } from '../generated/nested.gen.js';
@@ -294,7 +295,7 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     // Round C4m (task #2030): the batch request graph adapter family —
     // members = the snapshot field count (an ENUM entry has no `fields`, so
     // the count is 0), and NONE of the seven joins the slice tables.
-    expect(SLICE_ADAPTERS['BatchRequest']).toEqual({ adapter: 'batch-request', members: 13 });
+    expect(SLICE_ADAPTERS['BatchRequest']).toEqual({ adapter: 'batch-request', members: 11 });
     expect(SLICE_ADAPTERS['QueryEntry']).toEqual({ adapter: 'query-entry', members: 5 });
     expect(SLICE_ADAPTERS['SubBatchOp']).toEqual({ adapter: 'sub-batch-op', members: 2 });
     expect(SLICE_ADAPTERS['ForEachOp']).toEqual({ adapter: 'for-each-op', members: 3 });
@@ -317,6 +318,47 @@ describe('adapter-owned family drift (round C4c-2)', () => {
     const demoted: Snapshot = JSON.parse(JSON.stringify(snapshot)) as Snapshot;
     demoted.types['TableRef'] = { ...demoted.types['TableRef']!, impl: 'derived' };
     expect(() => generateNestedTables(demoted)).toThrowError(/TableRef/);
+  });
+});
+
+describe("the client's view of the dictionary", () => {
+  const raw = JSON.parse(readFileSync(new URL(
+    '../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json',
+    import.meta.url,
+  ), 'utf8')) as Snapshot;
+
+  /** Every type and every member of a snapshot, under the keys of the view's lists. */
+  function facts(input: Snapshot): ReadonlyMap<string, string> {
+    const out = new Map<string, string>();
+    for (const [name, entry] of Object.entries(input.types)) {
+      out.set(name, '');
+      for (const field of entry.fields ?? []) out.set(`${name}.${field.wire}`, JSON.stringify([field.type, field.serde]));
+      for (const variant of entry.variants ?? []) {
+        for (const field of variant.fields ?? []) {
+          out.set(`${name}::${variant.wire}.${field.wire}`, JSON.stringify([field.type, field.serde]));
+        }
+      }
+    }
+    return out;
+  }
+
+  it('differs from the dictionary in exactly the listed names and leaves its input alone', () => {
+    const before = JSON.stringify(raw);
+    const view = facts(clientSnapshot(raw));
+    expect(JSON.stringify(raw)).toBe(before);
+    const dictionary = facts(raw);
+    const changed = [...dictionary].filter(([key, text]) => view.get(key) !== text).map(([key]) => key);
+    expect(changed.sort()).toEqual([...Object.keys(CLIENT_MEMBERS), ...CLIENT_UNTABLED].sort());
+    expect([...view.keys()].filter((key) => !dictionary.has(key))).toEqual([]);
+  });
+
+  it('refuses a listed member of another type and a listed name that is gone', () => {
+    const retyped = JSON.parse(JSON.stringify(raw)) as Snapshot;
+    (retyped.types['GroupBy']!.fields![0] as { type: string }).type = 'Vec<FieldTarget>';
+    expect(() => clientSnapshot(retyped)).toThrowError(/GroupBy\.fields is Vec<FieldTarget>/);
+    const gone = JSON.parse(JSON.stringify(raw)) as Snapshot;
+    delete gone.types['RepoWalCommit'];
+    expect(() => clientSnapshot(gone)).toThrowError(/RepoWalCommit/);
   });
 });
 

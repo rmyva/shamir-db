@@ -4,6 +4,7 @@
 //! (never hand-assembled wire bytes); [`variant_name`] derives the enum
 //! variant name from the value's `Debug` output.
 
+use shamir_query_types::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationAdminOp, SchemaMigrationStatusRequest, SchemaMigrationTarget,
 };
@@ -544,5 +545,8 @@ pub fn all_variants() -> Vec<BatchOp> {
             cancel_journal_hold: "h".into(),
             repo: "m".into(),
         }),
+        BatchOp::ReadLog(ReadLogReq::default()),
+        BatchOp::ReadAudit(ReadAuditReq::default()),
+        BatchOp::ServerMetrics(ServerMetricsReq::default()),
     ]
 }

@@ -1,7 +1,10 @@
 //! Offline Jack answer public-key command.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use shamir_sync::format_stamp::{inspect_gate, EpochPolicy, StampError};
 
 use crate::server_meta::{open_existing, MetaError};
@@ -13,6 +16,20 @@ pub struct JackPublicKeyReport {
     pub public_key: [u8; 32],
     /// Stable Jack key identifier.
     pub key_id: String,
+}
+
+/// What the operator pins: the key in both forms clients take, and its id.
+impl fmt::Display for JackPublicKeyReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "public key: {}", hex::encode(self.public_key))?;
+        writeln!(f, "public key (base64url): {}", base64url(&self.public_key))?;
+        write!(f, "key id: {}", self.key_id)
+    }
+}
+
+/// The form in which the clients of mcp-jack write a public key.
+pub(super) fn base64url(public_key: &[u8; 32]) -> String {
+    URL_SAFE_NO_PAD.encode(public_key)
 }
 
 /// Why the offline public-key command could not complete.

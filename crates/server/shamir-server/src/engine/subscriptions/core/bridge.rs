@@ -22,6 +22,7 @@ use shamir_query_types::read::{QueryRecord, ScopeTable};
 use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscribe::event_mask::EventMask;
 use shamir_query_types::subscribe::source::SubscriptionSource;
+use shamir_types::core::bounded_text::log_text;
 use tracing::Instrument;
 
 use crate::subscriptions::core::dictionary_watch::{Admission, DictionaryWatch};
@@ -827,7 +828,8 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                                 tracing::warn!(
                                     sub_id,
                                     table = %target_table,
-                                    "initial snapshot failed: {e}",
+                                    "initial snapshot failed: {}",
+                                    log_text(&e),
                                 );
                                 return;
                             }

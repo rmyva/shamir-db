@@ -17,13 +17,21 @@ use shamir_query_builder::doc;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::val::lit;
 use shamir_query_builder::write::insert;
-use shamir_query_types::admin::DropTableOp;
+use shamir_query_builder::{
+    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, list_shape_stats,
+    reset_shape_stats,
+};
+use shamir_query_types::admin::{
+    ActivityKind, ActivityScope, DropTableOp, ListActivityReq, ListShapeStatsReq, RequestExecId,
+    ResetShapeStatsReq,
+};
 use shamir_query_types::batch::{BatchOp, BatchRequest};
 use shamir_query_types::hmac::{canonical_batch_op, compute_tag_hex};
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::FieldId;
 use shamir_query_types::read::OpSlot;
 use shamir_query_types::read::ScopeTable;
+use shamir_query_types::wire::CursorId;
 
 use crate::db_handler::config::NodeMode;
 use crate::db_handler::declare_live_scopes;
@@ -396,6 +404,67 @@ async fn readonly_nested_write_reports_leaf_alias_body() {
         }
         other => panic!("expected unchanged table after rejection, got {other:?}"),
     }
+}
+
+/// Each of these stands alone in its batch. In a body it ran instead of the
+/// whole batch, and what stood beside it was dropped without a word.
+async fn nested_control_operation_is_refused_body() {
+    let (_, handler) = fixture(NodeMode::ReadWrite).await;
+    let session = session(true);
+    let controls = [
+        list_activity(ListActivityReq {
+            scope: ActivityScope::Own,
+            kind: ActivityKind::Requests,
+            limit: None,
+            continuation: None,
+        }),
+        cancel_request(RequestExecId(7)),
+        cancel_tx(7),
+        cancel_cursor_admin(CursorId(7)),
+        list_shape_stats(ListShapeStatsReq {
+            repo: "main".into(),
+            limit: None,
+        }),
+        reset_shape_stats(ResetShapeStatsReq {
+            repo: "main".into(),
+        }),
+    ];
+    for control in controls {
+        let mut inner = Batch::new();
+        inner
+            .try_insert("write", insert("items").row(doc! { "id" => "k1" }), &dict())
+            .expect("insert registers");
+        inner.op("control", control);
+        let inner = inner.build();
+        let mut in_batch = Batch::new();
+        in_batch.sub_batch_no_bind("body", inner.clone());
+        // In a loop, in a batch, and in a loop within a batch.
+        for batch in [
+            nested(inner.clone(), 1),
+            in_batch.build(),
+            nested(inner.clone(), 2),
+        ] {
+            error(
+                execute(&handler, &session, batch).await,
+                "invalid_request",
+                "control",
+            );
+        }
+    }
+    let mut read = Batch::new();
+    read.try_query("read", Query::from("items"))
+        .expect("query registers");
+    match execute(&handler, &session, read.build()).await {
+        DbResponse::Batch { response } => {
+            assert!(response.results[&OpSlot(0)].records.is_empty())
+        }
+        other => panic!("expected an unchanged table, got {other:?}"),
+    }
+}
+
+#[test]
+fn nested_control_operation_is_refused() {
+    on_big_stack(nested_control_operation_is_refused_body);
 }
 
 #[test]

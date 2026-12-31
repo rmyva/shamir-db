@@ -12,5 +12,5 @@ pub(crate) use repos::{repo_of_table, repository_of, MAIN};
 pub(crate) use resolver::{Collector, Lookup, Resolver};
 pub(crate) use wire::{Key, Wire};
 
-pub use named_request::{parse, NamedRequest};
+pub use named_request::{parse, parse_with_draft, requests_with_hmac, NamedRequest};
 pub use names::{NameUse, Names, RepoNames, Wanted};

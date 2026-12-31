@@ -18,6 +18,7 @@ use super::replication::ReplWork;
 use super::users::UserWork;
 use crate::shell::commands::data::document::{parse, read_file};
 use crate::shell::commands::data::{DataWork, OpenTx, TxWork, WatchWork};
+use crate::shell::commands::observe::ObserveWork;
 use crate::shell::connect::{request_error, SessionClient};
 use crate::shell::output::{self, ShellError};
 
@@ -110,6 +111,7 @@ pub(in crate::shell) enum Work {
     Data(Box<DataWork>),
     Tx(TxWork),
     Watch(Box<WatchWork>),
+    Observe(Box<ObserveWork>),
 }
 
 impl Work {
@@ -179,6 +181,7 @@ impl Work {
             Self::Data(work) => work.run(client, tx).await,
             Self::Tx(work) => work.run(client, tx).await,
             Self::Watch(work) => work.run(client).await,
+            Self::Observe(work) => work.run(client, routing(db)?).await,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
@@ -14,12 +15,13 @@ use http_body_util::{BodyExt, Full};
 use mcp_jack::server::identity::VerifiedIdentity;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::sync::mpsc;
 use tower::Service;
 
 use super::outcome::mark_outcome;
 use crate::admission::KeyAdmission;
 use crate::config::{JackServerEvent, JackTimeoutPhase};
-use crate::dispatch::{JackDispatchError, JackDispatcher, JackReply};
+use crate::dispatch::{JackDispatchError, JackDispatcher, JackReceipt, JackReply};
 
 /// The protocol versions this endpoint speaks, newest first. Older ones have no
 /// `structuredContent`, which carries every reply.
@@ -42,6 +44,9 @@ pub(super) type EndpointFuture =
 #[derive(Clone)]
 pub(super) struct EndpointService {
     pub(super) dispatcher: Arc<dyn JackDispatcher>,
+    pub(super) peer: IpAddr,
+    /// Takes the receipt of the reply to the end of the connection.
+    pub(super) receipts: mpsc::Sender<Box<dyn JackReceipt>>,
     pub(super) active_keys: Arc<KeyAdmission>,
     pub(super) dispatch_timeout: Duration,
     pub(super) max_response_bytes: usize,
@@ -152,7 +157,7 @@ impl EndpointService {
         mark_outcome(&self.outcome, JackServerEvent::DispatchCut);
         let dispatch = self
             .dispatcher
-            .dispatch(identity.kid(), arguments.as_bytes());
+            .dispatch(identity.kid(), self.peer, arguments.as_bytes());
         match tokio::time::timeout(self.dispatch_timeout, dispatch).await {
             Ok(Ok(reply)) => self.wrap(id, reply),
             Ok(Err(JackDispatchError::Forbidden)) => {
@@ -172,10 +177,12 @@ impl EndpointService {
         }
     }
 
-    /// Wraps the reply of an executed request; one that cannot be returned says so.
+    /// Wraps the reply of an executed request; one that cannot be returned says so, and its
+    /// receipt is dropped.
     fn wrap(&self, id: &str, reply: JackReply) -> Response<Full<Bytes>> {
+        let JackReply { json, receipt } = reply;
         // `structuredContent` must be an object.
-        let reply = String::from_utf8(reply.json)
+        let reply = String::from_utf8(json)
             .ok()
             .and_then(|json| RawValue::from_string(json).ok())
             .filter(|json| is_object(json.get()));
@@ -194,6 +201,10 @@ impl EndpointService {
                 JackServerEvent::ReplyLimit,
                 "Reply limit exceeded; request was executed",
             );
+        }
+        if let Some(receipt) = receipt {
+            // There is room: a connection has one request.
+            let _ = self.receipts.try_send(receipt);
         }
         json_response(body)
     }

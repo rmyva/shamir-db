@@ -26,7 +26,7 @@ import type {
   SchemaMigrationFunctionDependencies,
   SchemaMigrationOp,
 } from '../../../../types/schema/migration-body.js';
-import { MigrationFloat } from './float.js';
+import { isMigrationFloat, MigrationFloat } from './float.js';
 import { MigrationError } from '../client/error.js';
 import {
   assertNoOwnProtoKeys,
@@ -135,7 +135,7 @@ export function cloneMigrationBody(body: SchemaMigrationBody): SchemaMigrationBo
     if (seen.has(obj)) {
       failInvalidSet('migration body contains a reference cycle');
     }
-    if (obj instanceof MigrationFloat) {
+    if (isMigrationFloat(obj)) {
       return new MigrationFloat(obj.value) as unknown as T;
     }
     if (obj instanceof Uint8Array) {

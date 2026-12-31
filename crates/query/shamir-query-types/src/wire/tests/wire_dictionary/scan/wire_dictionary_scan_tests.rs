@@ -7,9 +7,9 @@
 //! - CHECK 1 (order pin): every derived snapshot type must retain its kind,
 //!   member names/order, effective wire names, source member types, and
 //!   wire-shape serde attributes. Reorders, renames, retags, and adapter
-//!   swaps require a protocol version change. Only trailing source members
-//!   are tolerated; a shorter source is a removal, including middle
-//!   truncation. All mismatches are reported together.
+//!   swaps require a protocol version change. The numbers of members, the
+//!   explicit variant ids and the retired ids are exact. All mismatches are
+//!   reported together.
 //! - CHECK 2 (completeness): starting from fixed roots [`DbRequest`,
 //!   `DbResponse`], traversal follows member types, snapshot `requires`
 //!   edges, and serde conversion targets. Every snapshot entry, including
@@ -17,11 +17,12 @@
 //!   reachable crate types missing from the snapshot fail regardless of
 //!   impl kind. The snapshot roots list cannot shrink this traversal.
 //! - CHECK 3 (hand-written impls): skips positional comparison, requires
-//!   scan-visible types to exist, and still applies CHECK 2. Decode tests
-//!   and WIRE-DICT-2 adapter tests cover manual-impl field-order drift.
+//!   scan-visible types to exist, and still applies CHECK 2. Their members
+//!   are accounted for by name (`fixtures/hand_written_members_tests.rs`).
 //!
-//! External entries are listed but their internal shape is not machine-
-//! verified. They must be reached or explain their exclusion.
+//! What the scan cannot see, the numbers and bytes of handwritten codecs and
+//! of external types, is proven on the bytes (`vectors/truth`). External
+//! entries must be reached or explain their exclusion.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -94,6 +95,9 @@ pub(in super::super) struct SnapshotType {
     pub(in super::super) fields: Vec<SnapField>,
     #[serde(default)]
     pub(in super::super) variants: Vec<SnapVariant>,
+    /// Retired numbers, refused by the codec.
+    #[serde(default)]
+    pub(in super::super) reserved: Vec<u64>,
 }
 
 /// One structured serde attribute from the snapshot (`{"name","value"}`).
@@ -127,6 +131,9 @@ pub(in super::super) struct SnapField {
 #[derive(Deserialize, Debug)]
 pub(in super::super) struct SnapVariant {
     pub(in super::super) name: String,
+    /// The number of the variant, where it is not its position.
+    #[serde(default)]
+    pub(in super::super) id: Option<u64>,
     pub(in super::super) shape: String,
     /// effective wire name pinned by the scanner's rename/rename_all rules
     #[serde(default)]

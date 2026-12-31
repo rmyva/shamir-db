@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use shamir_query_types::wire::WireFaultCode;
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::types::value::QueryValue;
 use shamir_wasm_host::{FnBatch, FnCtx, FunctionError, Params, ShamirFunction};
 
@@ -82,7 +83,7 @@ impl RecordValidator for WasmRecordValidator {
             Err(e) => {
                 // Invocation failure — surface as a stop-rejection with a
                 // numeric code so `run_validators_loop` can detect it.
-                log::warn!("validator guest invocation failed: {e}");
+                log::warn!("validator guest invocation failed: {}", log_text(&e));
                 return wasm_invocation_error(WireFaultCode::Validation);
             }
         };
@@ -103,7 +104,7 @@ impl RecordValidator for WasmRecordValidator {
                 wasm_invocation_error(shamir_query_types::wire::WireFaultCode::UnknownFieldId)
             }
             Err(e) => {
-                log::warn!("validator guest return undecodable: {e}");
+                log::warn!("validator guest return undecodable: {}", log_text(&e));
                 wasm_invocation_error(shamir_query_types::wire::WireFaultCode::Validation)
             }
         }

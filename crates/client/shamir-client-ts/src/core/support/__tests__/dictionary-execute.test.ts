@@ -19,7 +19,9 @@ import { WireStrictError } from '../wire-dict/primitives/errors.js';
 import { StrictReader } from '../wire-dict/primitives/reader.js';
 import { WireWriter } from '../wire-dict/primitives/writer.js';
 import { readSliceValue, writeSliceValue, sliceDepthBudget } from '../wire-dict/root/nested.js';
-import { wireDictionaryTransport } from '../dictionary/dictionary-execute.js';
+import { migrationFloat as float } from '../../builders/admin/schema-migration/model/float.js';
+import { insert } from '../../builders/write/write.js';
+import { collectFieldNames, wireDictionaryTransport } from '../dictionary/dictionary-execute.js';
 import { lowerDbRequest } from '../wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 
 /** The all-zero 16-byte incarnation fence of the goldens. */
@@ -218,5 +220,14 @@ describe('the dial bridge lowers the op-61 touch with its Inc fence', () => {
     expect(() => lowerDbRequest(request(INC))).not.toThrow();
     expect(() => lowerDbRequest(request(new Uint8Array(15)))).toThrow(/bin16/);
     expect(() => lowerDbRequest(request(new Uint8Array(17)))).toThrow(/bin16/);
+  });
+});
+
+describe('the field names of a record', () => {
+  it('are those of its maps, not of its floats and bytes', () => {
+    const names = new Map<string, string[]>();
+    const row = { score: float(5), body: new Uint8Array([1, 2]) as never, address: { zip: 1 } };
+    collectFieldNames({ ...insert('users', row) }, names);
+    expect(names).toEqual(new Map([['main', ['score', 'body', 'address', 'zip']]]));
   });
 });

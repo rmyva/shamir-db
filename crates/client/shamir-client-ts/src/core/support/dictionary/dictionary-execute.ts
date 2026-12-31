@@ -26,6 +26,7 @@ import type { DictionarySnapshot } from './dictionary-cache.js';
 import { deinternRecords } from './dictionary-records.js';
 import type { BatchResponse, QueryResult } from '../../types/write/batch.js';
 import type { WireValue } from '../../types/write/write.js';
+import { isMigrationFloat } from '../../builders/admin/schema-migration/model/float.js';
 import { lowerDbRequest } from '../wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import type { BridgeContext, BridgeDictionary } from '../wire-dict/adapters/impl/c4d/bridge/lower-schema.js';
 
@@ -222,7 +223,7 @@ export function collectFieldNames(
 
 /** Recursively collect map keys from a value (and its nested maps). */
 function collectMapKeys(v: WireValue, out: string[]): void {
-  if (v === null || v === undefined) return;
+  if (v === null || v === undefined || v instanceof Uint8Array || isMigrationFloat(v)) return;
   if (Array.isArray(v)) {
     for (const item of v) collectMapKeys(item, out);
     return;

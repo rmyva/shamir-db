@@ -176,7 +176,6 @@ fn apply(tables: &mut Tables, owner: &str, change: &Change) -> Option<()> {
     }
     let fields = fields_of(tables, owner)?;
     match change {
-        Change::Add(member) => fields.push(parse_member(member)?),
         Change::Set(member) => {
             let member = parse_member(member)?;
             let place = fields.iter_mut().find(|field| field.id == member.id)?;
@@ -188,7 +187,6 @@ fn apply(tables: &mut Tables, owner: &str, change: &Change) -> Option<()> {
         }
         Change::Tag(_) | Change::Flatten { .. } => return None,
     }
-    fields.sort_by_key(|field| field.id);
     Some(())
 }
 

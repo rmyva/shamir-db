@@ -65,6 +65,10 @@ const columns = (values: readonly WireValue[], id?: string): WireValue => row(23
 const records = (...rows: WireValue[]): WireValue => map([[1, rows]]);
 const valued = (value: WireValue): WireValue => map([[1, []], [4, value]]);
 
+/** The result of a write that was committed as `version`. */
+const written = (version: number): WireValue =>
+  map([[0, map([[0, 1], [1, 0], [5, version - 1], [6, version], [7, true], [8, 0]])], [1, []]]);
+
 const batch = (...results: WireValue[]): Uint8Array => encoded(map([[
   DB_RESPONSE_IDS.batch.id,
   map([[0, map([
@@ -122,6 +126,9 @@ const REQUEST_OF: Readonly<Record<string, string>> = {
   sessions_ended: 'logout',
   rest_session_opened: 'open_rest_session',
   rest_nonces_issued: 'issue_rest_nonces',
+  read_log: 'read_log',
+  read_audit: 'read_audit',
+  server_metrics: 'server_metrics',
 };
 
 const SCHEMA_OPERATIONS: Readonly<Record<string, string>> = {
@@ -191,6 +198,16 @@ function sharedVectors(): ReplyCase[] {
   return (JSON.parse(readFileSync(VECTORS, 'utf8')) as Vector[])
     .filter(({ kind, type }) => kind === 'accept' && types.includes(type))
     .flatMap(fromVector);
+}
+
+/** The shared status, whose repository gets limits of its own: `effective` is member 2, `stored` member 3. */
+function statusWithLimits(): Uint8Array {
+  const vectors = JSON.parse(readFileSync(VECTORS, 'utf8')) as Vector[];
+  const parts = vectors.find(({ name }) => name === 'dbresponse-status-sample')?.hex.split('028003c004');
+  if (parts?.length !== 2) throw new Error('the shared status has no repository without limits');
+  // A limit travels as a text.
+  const limits = hexOf(encoded(map([[1, '4096'], [4, '60'], [5, String((1n << 64n) - 1n)]])));
+  return new Uint8Array(Buffer.from(parts.join(`02${limits}03${limits}04`), 'hex'));
 }
 
 // ── Results of administration, which come without names ─────────────
@@ -291,6 +308,30 @@ const own: readonly ReplyCase[] = [
     reply: batch(valued(fields([[2n, 'Ada'], [300n, ['Z', { f64: 1.5 }]]]))),
   },
   {
+    name: 'reply with a receipt',
+    answers: 'insert',
+    covers: ['DbResponse:batch'],
+    reply: batch(written(42)),
+  },
+  {
+    name: 'reply with a receipt in a nested batch',
+    answers: 'batch in a batch',
+    covers: ['Row:projection'],
+    reply: batch(records(columns([37])), valued(map([[0, written(42)]]))),
+  },
+  {
+    name: 'reply with the receipts of a loop',
+    answers: 'loop in another repository',
+    covers: ['DbResponse:batch'],
+    reply: batch(valued([map([[0, written(42)]]), map([[0, written(43)]])])),
+  },
+  {
+    name: 'reply with the limits of a repository',
+    answers: 'status',
+    covers: ['DbResponse:status'],
+    reply: statusWithLimits(),
+  },
+  {
     name: 'reply to an id of text',
     answers: 'batch with a name and an id of text',
     covers: ['DbResponse:batch'],
@@ -328,7 +369,8 @@ export const replyCases = (): readonly ReplyCase[] => [...sharedVectors(), ...ad
 
 // ── What the caller gets ────────────────────────────────────────────
 
-function refusalOf(kind: string, error: ShamirDbError): Members {
+/** The members of a refusal, as a row has them. */
+export function refusalOf(kind: string, error: ShamirDbError): Members {
   return {
     kind,
     code: error.code,

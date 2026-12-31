@@ -6,6 +6,7 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import type { MigrationFloat } from '../admin/schema-migration/model/float.js';
 import type {
   FieldPath,
   FilterValue,
@@ -170,7 +171,7 @@ export const selectExpr = {
   mul: (left: SelectExpr, right: SelectExpr): SelectExpr => ({ op: 'mul', left, right }),
   div: (left: SelectExpr, right: SelectExpr): SelectExpr => ({ op: 'div', left, right }),
   field: (spec: string | string[]): SelectExpr => ({ op: 'field', path: fp(spec) }),
-  literal: (value: null | boolean | number | string): SelectExpr => ({
+  literal: (value: null | boolean | number | string | MigrationFloat): SelectExpr => ({
     op: 'literal',
     value,
   }),

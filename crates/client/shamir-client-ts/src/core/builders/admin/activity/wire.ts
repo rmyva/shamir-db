@@ -3,6 +3,14 @@ import type { BatchRequest } from '../../../types/write/batch.js';
 import { Batch } from '../../write/batch.js';
 import type { ListActivityOp, ListActivityRequest } from './model.js';
 import type {
+  ReadAuditOp,
+  ReadAuditRequest,
+  ReadLogOp,
+  ReadLogRequest,
+  ServerMetricsOp,
+  ServerMetricsRequest,
+} from '../../../types/access/observe.js';
+import type {
   CancelCursorAdminOp,
   CancelRequestOp,
   CancelTxOp,
@@ -77,4 +85,102 @@ export function listShapeStats(request: ShapeStatsRequest): ListShapeStatsOp {
 /** Wipe the shape statistics of one repository. */
 export function resetShapeStats(repo: string): ResetShapeStatsOp {
   return { reset_shape_stats: true, repo };
+}
+
+// ── the server's own log, audit log and metrics (superuser) ─────────
+
+type Check = (value: unknown, name: string) => void;
+
+/** The server refuses a longer text filter. */
+const MAX_FILTER_BYTES = 1024;
+const U64_MAX = 0xffff_ffff_ffff_ffffn;
+
+const text: Check = (value, name) => {
+  if (typeof value !== 'string') throw new TypeError(`${name} must be a string`);
+};
+
+const filterText: Check = (value, name) => {
+  text(value, name);
+  if (new TextEncoder().encode(value as string).length > MAX_FILTER_BYTES) {
+    throw new RangeError(`${name} must hold at most ${MAX_FILTER_BYTES} bytes`);
+  }
+};
+
+const oneOf = (names: readonly string[]): Check => (value, name) => {
+  if (!names.includes(value as string)) throw new TypeError(`${name} must be one of ${names.join(', ')}`);
+};
+
+const timeNs: Check = (value, name) => {
+  if (typeof value !== 'number' && typeof value !== 'bigint') {
+    throw new TypeError(`${name} must be a number or a bigint`);
+  }
+  const exact = typeof value === 'bigint' || Number.isSafeInteger(value);
+  if (!exact || value < 0 || value > U64_MAX) {
+    throw new RangeError(`${name} must be nanoseconds since the Unix epoch, a bigint beyond 2^53`);
+  }
+};
+
+/** The server refuses 0 and takes a number above its maximum for that one. */
+const pageLimit: Check = (value, name) => {
+  if (typeof value !== 'number') throw new TypeError(`${name} must be a number`);
+  if (!Number.isInteger(value) || value < 1 || value > 0xffffffff) {
+    throw new RangeError(`${name} must be an integer from 1 to 4294967295`);
+  }
+};
+
+const TIMES = { from_time_ns: timeNs, through_time_ns: timeNs };
+
+const READ_LOG = {
+  source: oneOf(['ring', 'file']),
+  min_level: oneOf(['trace', 'debug', 'info', 'warn', 'error']),
+  target_prefix: filterText,
+  substring: filterText,
+  ...TIMES,
+  limit: pageLimit,
+  continuation: text,
+} satisfies Record<keyof ReadLogRequest, Check>;
+
+const READ_AUDIT = {
+  ...TIMES,
+  user: filterText,
+  event: filterText,
+  result: filterText,
+  limit: pageLimit,
+  continuation: text,
+} satisfies Record<keyof ReadAuditRequest, Check>;
+
+const SERVER_METRICS = {
+  name_prefix: filterText,
+  limit: pageLimit,
+} satisfies Record<keyof ServerMetricsRequest, Check>;
+
+/** The members `request` gives, each checked. An unknown one is refused: a filter would be lost. */
+function checked<T extends object>(op: string, request: T, checks: Readonly<Record<string, Check>>): T {
+  if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+    throw new TypeError(`expected a ${op} request object`);
+  }
+  const given: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(request)) {
+    const check = Object.hasOwn(checks, name) ? checks[name] : undefined;
+    if (check === undefined) throw new TypeError(`${op} has no member ${name}`);
+    if (value === undefined) continue;
+    check(value, `${op} ${name}`);
+    given[name] = value;
+  }
+  return given as unknown as T;
+}
+
+/** One page of the server log, from memory or from the log file. */
+export function readLog(request: ReadLogRequest = {}): ReadLogOp {
+  return { read_log: true, ...checked('read_log', request, READ_LOG) };
+}
+
+/** One page of the audit log, newest first. The server writes a record about it. */
+export function readAudit(request: ReadAuditRequest = {}): ReadAuditOp {
+  return { read_audit: true, ...checked('read_audit', request, READ_AUDIT) };
+}
+
+/** The current metrics of the server. */
+export function serverMetrics(request: ServerMetricsRequest = {}): ServerMetricsOp {
+  return { server_metrics: true, ...checked('server_metrics', request, SERVER_METRICS) };
 }

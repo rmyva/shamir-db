@@ -104,6 +104,7 @@ impl<'w> Walk<'w> {
             "QueryRecord" => self.query_record(reader, at, scope),
             "RecordKey" => self.record_key(reader, at),
             "PackedRecord" => self.packed_record(reader, at, scope),
+            "PackedValue" => self.packed_value(reader, at),
             "ResultValue" => self.result_value(reader, at, scope),
             "Retired" => Err(at.refuse("this member is retired and no reply has it")),
             "OpTable" => self.op_table(reader, at, scope),
@@ -112,7 +113,7 @@ impl<'w> Walk<'w> {
             "Leaf" => self.leaf(reader, at),
             "DVal" => self.data(reader, at, scope),
             "FilterValue" => self.filter_value(reader, at, scope),
-            "FieldPath" => self.field_target(reader, at, scope),
+            "FieldTarget" => self.field_target(reader, at, scope),
             "FieldName" => self.field_name(reader, at, scope),
             "IdPath" => self.id_path(reader, at, scope),
             _ => match self.tables.types.get(name) {

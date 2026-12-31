@@ -164,6 +164,10 @@ pub fn classify(op: &BatchOp) -> Classification {
         // Journal holds.
         BatchOp::ListJournalHolds(_) => Classification::NotExposedGatewayAccepts(JOURNAL_HOLDS),
         BatchOp::CancelJournalHold(_) => Classification::NotExposedGatewayAccepts(JOURNAL_HOLDS),
+        // The log, the audit log and the metrics of the server.
+        BatchOp::ReadLog(_) => Classification::NotExposed(OBSERVE),
+        BatchOp::ReadAudit(_) => Classification::NotExposed(OBSERVE),
+        BatchOp::ServerMetrics(_) => Classification::NotExposed(OBSERVE),
         // `BatchOp` is `#[non_exhaustive]`: an unknown variant is refused as
         // not exposed until the ledger gains an explicit arm.
         _ => Classification::NotExposed(
@@ -210,6 +214,9 @@ const BACKUP: &str =
 
 const ACTIVITY: &str =
     "operator activity-view listing; the gateway accepts it under the actor's rights, shamir has no builtin to build it";
+
+const OBSERVE: &str =
+    "log, audit log and metrics of the server; the guest gateway refuses them and shamir has no builtin to build them";
 
 const EXPORT: &str =
     "logical-export admin; the gateway accepts it under the actor's rights, shamir has no builtin to build it";

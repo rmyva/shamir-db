@@ -14,7 +14,7 @@ Use `ALTER REPO` to patch a repository's durability override. When the audit obs
 структурированные логи, rate-limit, audit trail. Этот этаж — о том, как
 ShamirDB живёт в проде.
 
-Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. The experimental mcp-jack settings are `security.jack_listener.*`; this build has no such listener yet, so `enabled: true` fails startup explicitly. While disabled, it opens no port and creates no key file. `encryption: optional` is restricted to loopback. The `jack-public-key` offline command creates the signing key if absent; share its printed pin over a trusted channel. `key enroll --key-file` accepts the existing 64-hex format or exactly 32 raw seed bytes. See [PR1c migration](./PR1C-MIGRATION.md).
+Server configuration is strict: an unknown key at any level is rejected and the error names the key and its section; `logging.level` and `observability.addr` are validated. A non-loopback observability address requires `allow_public_metrics: true`; `/metrics` exposes authentication-attempt results, so protect a public scrape endpoint with reverse-proxy authentication. KDF parameters above what clients accept (`memory_kb` 262144, `time` 8, `parallelism` 8) are refused. `shamir-server --config <file> check` runs these checks and prints the effective values without starting; it can run beside a working server. The experimental mcp-jack settings are `security.jack_listener.*`; `enabled: true` starts the listener and needs `addr` and `audience`. While disabled, it opens no port and creates no key. `encryption: optional` is restricted to loopback. The `jack-public-key` offline command creates the signing key if absent; share its printed pin over a trusted channel. `key enroll --key-file` accepts the existing 64-hex format or exactly 32 raw seed bytes. See [PR1c migration](./PR1C-MIGRATION.md).
 
 ## Границы первого релиза
 
@@ -351,19 +351,94 @@ listeners: [
 
 ### Experimental mcp-jack configuration
 
-mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default, and this build has only its settings, no listener yet. `enabled: true` is refused clearly at startup and by `shamir-server --config <file> check`. A disabled setting opens no port and creates no signing-key file.
+mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default. Disabled, it opens no port and creates no signing key. Enabled, the server takes signed database requests at `addr`: the login key of a request names the account, and each key has one session. A listener that cannot bind fails the start.
 
 | Setting | Default | Meaning / validation |
 |---|---:|---|
-| `security.jack_listener.enabled` | `false` | Must stay false in this build; true is a startup refusal. |
-| `security.jack_listener.addr` | empty | Socket address (`host:port`); when set, a non-empty audience is required. Invalid non-empty addresses are refused. |
+| `security.jack_listener.enabled` | `false` | Whether the listener runs; `true` needs `addr` and `audience`. |
+| `security.jack_listener.addr` | empty | Socket address (`host:port`); when set, a non-empty audience is required. Invalid non-empty addresses are refused. IPv6 is written with two colons, see below. |
 | `security.jack_listener.audience` | empty | Explicit audience, never derived from `Host`; control characters are refused. |
 | `security.jack_listener.encryption` | `required` | `required` or `optional`; optional is accepted only for loopback addresses. |
-| `security.jack_listener.max_request_bytes` | 1 MiB | Positive request-body ceiling. |
-| `security.jack_listener.max_reply_bytes` | 1 MiB | Positive reply-body ceiling. |
-| `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Positive per-key session idle limit. |
+| `security.jack_listener.max_request_bytes` | 1 MiB | Request-body ceiling, 1 byte to 16 MiB. |
+| `security.jack_listener.max_reply_bytes` | 1 MiB | Reply-body ceiling, 1024 bytes to 1 MiB. |
+| `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Per-key session idle limit, 1 to 900 seconds. |
+| `security.jack_listener.max_sessions_per_user` | 8 | Encrypted sessions of one user, 1 to 4096. One more ends the oldest, whose client then opens another; raise it when a user runs more client processes than that. |
+| `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. |
 
-The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
+The upper bounds count for an enabled listener only.
+
+An IPv6 address with a port starts with `[`, which ktav reads as an array. The raw marker `::` after the member name makes it text:
+
+```ktav
+security: {
+    jack_listener: {
+        enabled: true
+        addr:: [::1]:7444
+        audience: db.example.com
+    }
+}
+```
+
+The same login key must not be active at two accounts: the listener then serves none of them, counts it in `shamir_jack_ambiguous_keys_total` and names both accounts in the server log, at most once a minute. Revoke the key at all but one.
+
+**A caller that does not wait.** The client of the mcp-jack SDK gives up after 15 seconds by default, while a request may run for `security.query_limits.max_execution_time_secs` and 30 seconds more. The request goes on without its caller. What the caller has to do then:
+
+1. Give the client a longer timeout than the longest request, or ask for less at once.
+2. After a write, read the data before the write is repeated: it may have happened. The audit log has it as `jack_reply_lost`, with `outcome`: `applied`, `not_applied` or `unknown`.
+3. After a step of a transaction, send `tx_rollback` with the handle, then begin the transaction again. The server also rolls it back by itself, but only when the abandoned step ends, which is as late as a request may run: 90 seconds after its start by default. Until then a `tx_begin` of the same key gets `tx_already_open` with `retryable: false`. `tx_rollback` frees the key at once; when it gets `tx_not_found`, the transaction is over already. The audit log calls a step `unknown` whose transaction another request has ended. Administrative operations of the step, such as `create_table`, have taken effect all the same. After a `tx_begin` nobody knows the handle: begin again. After a commit, read the data first.
+4. After a page of a cursor, open the cursor again: the server has closed it.
+
+The server learns of a caller that has gone from its closed connection. When the caller vanishes without closing it, or in the moment the reply is sent, the transaction ends by itself after 30 seconds without a request and the cursor after 60.
+
+**Destructive operations** need a confirmation, the `hmac` of [Destructive operations and the HMAC gate](./02-durability.md#4-destructive-operations-and-the-hmac-gate). A caller over mcp-jack cannot compute the tag, because it does not know the session. It writes the word `confirm` instead, and the server makes the tag. A request without the word is refused before anything of it runs, and the refusal names every operation that needs it, with its place. The examples are the JSON text a mcp-jack caller sends and gets, not a query built in code.
+
+Refused:
+
+```json
+{
+  "op": "execute",
+  "query_version": 5,
+  "db": "app",
+  "batch": {
+    "id": 1,
+    "queries": {
+      "gone": {"drop_table": "drafts", "repo": "main"}
+    }
+  }
+}
+```
+
+```json
+{
+  "kind": "error",
+  "code": "hmac_required",
+  "message": "not confirmed: add \"hmac\": \"confirm\" to drop_table at $.batch.queries.gone",
+  "outcome": "not_applied",
+  "retryable": false,
+  "request_id": 42,
+  "fault": {"code": "hmac_required"}
+}
+```
+
+Confirmed:
+
+```json
+{
+  "op": "execute",
+  "query_version": 5,
+  "db": "app",
+  "batch": {
+    "id": 1,
+    "queries": {
+      "gone": {"drop_table": "drafts", "repo": "main", "hmac": "confirm"}
+    }
+  }
+}
+```
+
+A refusal names at most 16 operations to confirm and 16 of a migration, and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own. Such a migration is refused also when it would not run, because its `when` does not hold or its loop has no turn.
+
+The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 
 `security.jack_listener` is strict: misspelled or unknown keys fail parsing. See [`LIMITS_REFERENCE.md`](../LIMITS_REFERENCE.md) for the request/reply and idle defaults.
 
@@ -1116,7 +1191,11 @@ curl http://127.0.0.1:9090/info       # → msgpack: uptime_seconds, bound_addrs
 | `shamir_connections_limit` | gauge | нет | Глобальный лимит соединений; 0 без ограничения | конфигурация | Проверить лимит |
 | `shamir_connections_rejected_total` | counter | нет | Отказы на глобальном лимите | прирост 0 | Проверить активность и limit |
 | `shamir_connections_rejected_per_ip_total` | counter | нет | Отказы на лимите одного адреса | прирост 0 | Клиенты за прокси, балансировщиком, NAT или мостом Docker приходят с одного адреса: поднять `max_active_connections_per_ip` или поставить 0 |
-| `shamir_listener_failures_total` | counter | `transport` | Остановки QUIC-слушателя и ошибки повторной привязки | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач подряд `/readyz` отвечает 503 |
+| `shamir_listener_failures_total` | counter | `transport=quic\|jack` | Остановки QUIC-слушателя и ошибки повторной привязки; остановка слушателя mcp-jack | прирост 0 | Проверить UDP-порт и лог сервера; после трёх неудач QUIC подряд и после остановки mcp-jack `/readyz` отвечает 503 |
+| `shamir_jack_requests_total` | counter | `outcome=answered\|refused\|not_run\|not_shown\|lost` | Запросы к базе через mcp-jack: отвечено; отказал сервер; отказано до выполнения; выполнен, но ответ не показан; передан на выполнение, но ответ до вызвавшего не дошёл | в основном `answered` | `not_shown` и `lost` у записи: в журнале аудита событие `jack_reply_lost` с номером запроса |
+| `shamir_jack_connections_total` | counter | `result` | Соединения слушателя mcp-jack: `served` или причина отказа (`auth_*`, `*_limit`, `timeout_*`); `dispatch_cut` — связь оборвалась, когда запрос уже выполнялся | в основном `served` | Рост `auth_*` — чужие или отозванные ключи, часы клиента; `address_*_limit` — нагрузка одного адреса, `key_request_limit` — слишком много одновременных запросов одного ключа (`max_requests_per_key`), `buffer_limit` — слишком много больших тел сразу; `dispatch_cut` — клиент ждёт меньше, чем длится запрос |
+| `shamir_jack_ambiguous_keys_total` | counter | нет | Отказы ключу, который активен у двух учётных записей | 0 | Лог сервера называет обе; отозвать ключ у одной |
+| `shamir_jack_sessions` | gauge | нет | Открытые сессии mcp-jack, по одной на ключ | число работающих ключей | Сверить со списком активности (`transport: jack`) |
 | `shamir_inflight_response_bytes_used` | gauge | нет | Зарезервированные байты бюджета ответов, не RSS | обычно до cap, возможны превышения | Проверить ожидания и резервы batch |
 | `shamir_inflight_response_bytes_cap` | gauge | нет | Предел бюджета; −1 без ограничения | конфигурация | Проверить конфигурацию |
 | `shamir_response_budget_waiters` | gauge | нет | Ожидающие резервирование байтов | 0 | Проверить used/cap и result caps |
@@ -1441,7 +1520,7 @@ Loopback-only по умолчанию. Для non-loopback — нужно явн
 `allow_public_metrics: true` в блоке `observability` (не рекомендуется).
 Не рассчитывайте на отдельное событие аудита при открытии публичного порта.
 
-Пустой `addr: ""` отключает observability-сервер полностью.
+Пустой `addr: ""` отключает observability-сервер полностью. Метрики при этом продолжают собираться: их отдаёт [запрос `server_metrics`](#лог-аудит-и-метрики-запросом).
 
 ## 4. Логирование
 
@@ -1492,6 +1571,10 @@ fjall, rustls, hyper и другие) пишут от `warn`.
 На Unix `kill -HUP <pid>` перечитывает конфиг. При успехе меняется `logging.level`, а файловый приёмник заново открывает **прежний путь** (для `logrotate` отправляйте `HUP` в `postrotate`). Смена пути `logging.file`, другие настройки и обновление TLS-сертификата требуют перезапуска. На Windows перезапустите сервер.
 
 В файл и не в терминал журнал пишется без цветовых кодов.
+
+В строке уровня WARN об отклонённом или медленном запросе причина отказа, имя базы и ошибка хранимой функции занимают не больше 2 КиБ каждая. Более длинный текст обрезан и кончается знаком `...[cut, N bytes]` с полной длиной.
+
+Последние строки лога и сам файл суперпользователь читает и [запросом `read_log`](#лог-аудит-и-метрики-запросом).
 
 ## 5. Rate limiting
 
@@ -1598,7 +1681,9 @@ Audit-лог в audit-line-формате с HMAC-chain (каждая запис
 Захват `.shamir.lock` не ждёт освобождения файла. Не все offline-команды берут эту блокировку: например, `check` проверяет конфигурацию, а первый логический импорт использует отдельный файл блокировки цели (его повтор против готовой цели берёт и `.shamir.lock`).
 
 Покрытие (состояние реализации): durable-записи пишут события аутентификации рукопожатия и возобновления `shamir-sync`; отказы операций отмены `cancel_request`, `cancel_tx` и `cancel_cursor_admin` (исходы `AlreadyCommitting` и `NotCancellable`) и каждая успешная отмена чужой работы (`cancel_tx` и `cancel_cursor_admin`) аудируются по принципу
-«лучшее из возможного»: в деталях только цель и исход. Отказы `GetRecord`, открытия курсора и получения страницы — события Security: операция, база, репозиторий, таблица и код, без ключей и значений. Эти события отказа не охватывают чтение внутри `Execute`. Успешные типизированные чтения могут давать события Observability с `ok`. Для них действуют дополнительные пределы: 192 задачи всего и 24 на имя. Успешное изменение долговечности репозитория даёт `alter_repo` с `ok`.
+«лучшее из возможного»: в деталях только цель и исход. Отказы `GetRecord`, открытия курсора и получения страницы — события Security: операция, база, репозиторий, таблица и код, без ключей и значений. Эти события отказа не охватывают чтение внутри `Execute`. Успешные типизированные чтения могут давать события Observability с `ok`. Для них действуют дополнительные пределы: 192 задачи всего и 24 на имя. Успешное изменение долговечности репозитория даёт `alter_repo` с `ok`. Имя базы, репозитория или таблицы длиннее 255 байт событие отказа хранит обрезанным: его начало и в конце `...[cut, N bytes]` с полной длиной.
+
+Событие и его место на диске — разные моменты. Сервер пишет журнал пачками, не реже чем раз в 5 секунд, поэтому вход, отмена или `alter_repo` могут завершиться раньше, чем их событие окажется в файле. Сбой питания или ошибка записи в этом окне теряет последние события, а после ошибки записи журнал закрыт для новых событий до перезапуска сервера. Исключение — чтение самого журнала: событие `read_audit` сбрасывается на диск до выдачи записей.
 
 Отказы чтения объединяются на 3 секунды по имени пользователя и ключу (операция, база, репозиторий, таблица, исход). Повторы подавляются; после окна следующая принятая задача передаёт их ненулевое число в `repeated`. Отказ очереди не обновляет окно ключа, но может уже изменить список пользователей. Хранится до 64 ключей на имя и 256 имён; вытеснение по давности допускает досрочную повторную запись. При неудаче `try_lock` событие отбрасывается, а не отправляется в обход объединения.
 
@@ -1708,6 +1793,37 @@ offline CLI и вынесите активный `audit.log` и все архи�
 При аварии события, ещё не сохранённые на диске, могут быть потеряны.
 Удаление записей после последнего надёжно сохранённого якоря само по себе
 может остаться незамеченным.
+
+### Лог, аудит и метрики запросом
+
+Суперпользователь читает лог сервера, журнал аудита и метрики обычным запросом, без доступа к диску и к HTTP-порту узла. Это операции `read_log`, `read_audit` и `server_metrics`; в Rust-клиенте — методы с теми же именами, в оболочке — команды `log`, `audit` и `metrics`.
+
+Каждая операция только читает и должна быть единственной в нетранзакционном пакете. Она отвечает о том узле, который её получил, поэтому реплика не отправляет на лидера. Обычный пользователь и владелец базы получают `permission_denied` раньше, чем проверяются аргументы: ни ошибка в них, ни наличие файлов им не сообщаются.
+
+```sh
+shamir-server shell --profile prod --secret-prompt -- log --level warn --limit 50
+shamir-server shell --profile prod --secret-prompt -- log --follow --seconds 30
+shamir-server shell --profile prod --secret-prompt -- log --file --contains "slow query"
+shamir-server shell --profile prod --secret-prompt -- audit --user alice --limit 20
+shamir-server shell --profile prod --secret-prompt -- metrics shamir_active_
+```
+
+**Лог (`read_log`).** Источников два.
+
+* По умолчанию — кольцо в памяти: последние 1024 строки не длиннее 4096 байт, с запуска сервера. Туда попадает то же, что в вывод лога, при том же `logging.level`. Без `continuation` приходят новейшие строки, новейшая первой; `truncated: true` значит, что подходящих строк в кольце больше, чем вошло в ответ, и продолжение к ним не ведёт: увеличьте `limit` или сузьте отбор. С `continuation` — строки, записанные после, в порядке записи; так за логом следят. `lost` — сколько строк кольцо уже не хранит. `restarted: true` — сервер перезапускался, и страница начинается с самой старой строки нового кольца; потерянное в прежнем не посчитано. Строка, которая ещё записывалась во время чтения, задерживает место продолжения, и более поздние строки могут прийти второй раз: повтор узнаётся по `seq` вместе с `ring_id`. **Кольцо может вытеснить любой пользователь:** каждый отклонённый запрос пишет одну строку уровня WARN, и при 500 запросах в секунду от прежних строк за две секунды не остаётся ничего. Первая страница этого не показывает. Для разбора инцидентов держите включённым `logging.file` или следите за логом с продолжением: тогда потерянное видно в `lost`.
+* `source: file` — файл `logging.file`, от конца к началу. Путь берётся только из настроек и определяется один раз при запуске. Строка появляется в файле не позже чем через `flush_interval_ms`. Без `logging.file` ответ — `not_found`; он же, когда при запуске файл не открылся и сервер пишет лог в stdout, и когда это имя у каталога или канала, а не у обычного файла. `file_change: unavailable` — в этот момент файла с таким именем нет, между двумя шагами ротации; `rotated` — файл сменился во время самого чтения. Разбираются строки в формате самого сервера; остальные считаются в `damaged_lines`.
+
+**Аудит (`read_audit`).** Записи активного файла и его архивов, новейшая первой, с отбором по времени, пользователю, событию и результату (точное совпадение). Коды HMAC не возвращаются. Чтение **не проверяет цепочку**: это делает сервер при запуске. Новые записи попадают в файл не позже чем через пять секунд. Файл, который не открылся, назван в `unreadable_files`, и чтение продолжается дальше. Строка длиннее 1 МиБ — такую мог оставить сервер прежней версии — приходит без подробностей: вместо них `details` содержит `{"details_left_out_bytes": N}`.
+
+Каждый запрос `read_audit` сам записывается в аудит, и это событие на диске **до** выдачи записей: `read_audit`, кто, с каким отбором и сколько записей получил. Если записать его нельзя, чтение отклоняется с `internal_error`. Событие одно на запрос, а не на запись, и в уже начатый обход оно не попадает: обход идёт к более старым записям. Чтение лога и метрик в аудит не пишется.
+
+**Метрики (`server_metrics`).** Те же значения, что на `/metrics`, но с типами: счётчики — целые `u64`, у гистограмм и сводок их части собраны вместе. Отбор по началу имени. Работает и при выключенном HTTP (`observability.addr: ""`). `total` — сколько серий подошло, `truncated` — ответ урезан; продолжения нет, уточните начало имени. Пока сервер запускается или останавливается, ответ — `server_busy`.
+
+**Размер ответа.** Ответ не превышает лимит размера (`limits.max_result_size` пакета и `max_result_size_bytes` сервера): в нём просто меньше записей, а `continuation` ведёт к остальным. Запись аудита, которая не помещается в ответ даже одна, приходит без подробностей, с тем же `details_left_out_bytes`; если места нет и для такой, она пропускается и считается в `too_long_lines`, а её файл назван в `damaged_files`. Строка файла лога в этом случае пропускается и считается, строка кольца приходит обрезанной, с `truncated` у самой записи. За один запрос читается не больше 1 МиБ файла — кроме слишком длинной строки аудита, которую сервер проходит за один запрос целиком, до 22 МиБ, — поэтому страница с отбором бывает пустой и всё же имеет `continuation`. **Обход закончен только тогда, когда `continuation` нет.**
+
+**Продолжение.** `continuation` — непрозрачный текст сервера; отбор в него не входит, его передают заново. Текст, который сервер не писал, и продолжение другого источника отклоняются с `invalid_request`. `cursor_expired` значит, что место, к которому вело продолжение, исчезло — лог или активный `audit.log` ротировали между страницами: начните без `continuation`.
+
+**Нагрузка.** На весь сервер одновременно выполняются четыре чтения файлов (`read_audit` и `read_log` с `source: file`) и отдельно от них четыре чтения памяти (кольцо и метрики): зависший диск занимает места только первых. Остальные ждут, но не дольше 30 секунд, потом ответ — `server_busy`. Ожидание и само чтение вместе ограничены `limits.max_execution_time_secs` пакета и таким же пределом сервера: клиент вовремя получает `timeout`, а чтение, которое не удаётся прервать, занимает своё место, пока не закончится само. Бюджет, общий для всех ответов сервера (`max_inflight_response_bytes`), эти чтения не ждут: страница берёт то, что свободно, и бывает короче; `server_busy` приходит, только если нет места и для одной записи. Ожидающий запрос виден в `activity requests` как `admin:read_log`, `admin:read_audit` или `admin:server_metrics` и отменяется обычным образом. Числа собраны в [справочнике лимитов](../LIMITS_REFERENCE.md).
 
 ## 8. Backup
 
@@ -4323,7 +4439,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 
 ### 18. Эксплуатация и репликация
 
-`activity transactions` и `activity cursors` показывают открытые транзакции и курсоры, `activity cancel-tx HANDLE` и `activity cancel-cursor ID` их отменяют. `shapes list REPO` и `shapes reset REPO` — статистика форм запросов. Обе команды `shapes` требуют `Manage` на `ActivityView`. `holds list REPO` и `holds cancel REPO ID` — удержания журнала для первой загрузки реплик (superuser; отмена пишется в аудит, [Этаж 9](./09-seed-recovery.md) §3.2). `ddl status REPO TABLE OP_ID` — состояние DDL-операции по `op_id` из ответа.
+`activity transactions` и `activity cursors` показывают открытые транзакции и курсоры, `activity cancel-tx HANDLE` и `activity cancel-cursor ID` их отменяют. `shapes list REPO` и `shapes reset REPO` — статистика форм запросов. Обе команды `shapes` требуют `Manage` на `ActivityView`. `holds list REPO` и `holds cancel REPO ID` — удержания журнала для первой загрузки реплик (superuser; отмена пишется в аудит, [Этаж 9](./09-seed-recovery.md) §3.2). `ddl status REPO TABLE OP_ID` — состояние DDL-операции по `op_id` из ответа. `log`, `audit` и `metrics` — лог, журнал аудита и метрики узла (superuser), см. [Лог, аудит и метрики запросом](#лог-аудит-и-метрики-запросом).
 
 Репликация: `replication publications`, `status`, `hello --node-id ID`, `pull DB REPO FROM`; `profile-create NAME --file profile.json` (`{"streams": [{"db": "billing", "repo": "main", "direction": …, "mode": …}]}`), `publication-create NAME --scope DB[/REPO[/TABLE]]`, `subscription-create NAME UPSTREAM PUBLICATION PROFILE [--paused]`, `subscription-pause`/`resume`/`set-profile`, и соответствующие `drop`.
 
@@ -4393,6 +4509,22 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 
 Для всех команд `activity` нужна база маршрутизации. Даже с `--all` запросы, транзакции и курсоры видны только в ней. Оболочка проверяет поля по отдельным правилам (`user` — каноническое имя логина: проходит PRECIS `UsernameCaseMapped` и совпадает со своей нормальной формой (имя `Alice` нормализуется в `alice` и поэтому заменяется), до 255 байт, без управляющих символов; `db` — `[A-Za-z0-9_-]` до 255 байт; `transport` — закрытый набор `tcp`/`ws`/`ipc`/`quic`; `op_kind` — `[a-z0-9_:]` до 64 байт), значение вне списка заменяется фиксированной строкой `<invalid>` — это правило показа, а не правило движка. В интерактивном REPL листинг печатается по строке на запись (`rows[0]`, `rows[1]`, …) с обрезкой значения до 200 символов плюс `...` (метка — до 32); пакетный вывод — прежние JSON Lines. `activity cancel` принимает только ASCII-десятичный ID: без знака, пробелов и префикса, не больше 20 цифр, в пределах u64 (`usage`, 1). Отменяемая работа может уже иметь частичные эффекты; timeout после отправки не доказывает, что операция не выполняется. Интерактивно отклонённое подтверждение (`confirmation_required`) запоминается на время сессии: обычное завершение (`exit`/`quit`/EOF) даст код 6. Прерывание (Ctrl+C, код 130) и ошибка чтения терминала возвращают свой код и запомненное 6 не отменяют, но и не обязаны воспроизводить.
 
+
+### Лог, аудит и метрики
+
+Все три команды требуют суперпользователя и базы маршрутизации профиля, хотя отвечают обо всём узле. Подтверждение не нужно. `--limit 0` — `usage` (1). `--from-ns` и `--through-ns` — наносекунды эпохи Unix, как в поле `time_ns`.
+
+| Команда | Что читает | Поля результата |
+|---|---|---|
+| `log [--level LEVEL] [--target PREFIX] [--contains TEXT] [--from-ns NS] [--through-ns NS] [--limit N] [--after CONTINUATION]` | Одна страница кольца: новейшие строки первыми, с `--after` — более поздние в порядке записи. По умолчанию 100 строк, максимум 1024. | `records[]`: `seq`, `time_ns` (десятичные строки), `level`, `target`, `message`, `truncated`; `records_returned`, `lines_lost`, `restarted`, `truncated` (более старые подходящие строки не вошли), `damaged_lines`, `too_long_lines`, `continuation`. |
+| `log --file …` | Файл лога от конца. Несовместимо с `--follow`. | Те же, но вместо `seq` — `offset`; `file_change`, если файл сменился. |
+| `log --follow [--seconds S] …` | Последние строки и то, что появится за S секунд (по умолчанию 10, максимум 50), но не больше 10 000 строк (последняя страница помещается целиком); запрос повторяется раз в секунду. | Строки в порядке записи, без повторов; `lines_lost` — сколько строк сервер не успел сохранить между запросами. `ended` — почему сбор закончился: `seconds`, `lines` (набралось 10 000), `interrupted` (Ctrl+C) или код ошибки, например `connection_failed`. `busy_replies` — сколько раз сервер ответил `server_busy`: после первого ответа такой запрос повторяется через секунду, сбор продолжается. После первого ответа ошибка или Ctrl+C не отменяют собранное: оно выводится с кодом завершения 0, поэтому сценарий должен проверять `ended`. С `--after` и полученным `continuation` следующий вызов продолжает с того же места. |
+| `audit [--user USER] [--event EVENT] [--result RESULT] [--from-ns NS] [--through-ns NS] [--limit N] [--after CONTINUATION]` | Журнал аудита, новейшие записи первыми. По умолчанию 100, максимум 1000. | `records[]`: `seq`, `time_ns`, `event`, `transport`, `user`, `ip_subnet`, `session_id_prefix` (hex), `result`, `details`; `records_returned`, `damaged_lines`, `too_long_lines`, `damaged_files`, `unreadable_files`, `continuation`. |
+| `metrics [PREFIX] [--limit N]` | Текущие метрики. По умолчанию 1000 серий, максимум 10000. | `samples[]`: `name`, `kind`, `labels`, `value`, у гистограмм `buckets`, у сводок `quantiles`, у обеих `sum` и `count`; `samples_returned`, `total`, `truncated`. Бесконечность и NaN — `{"$nonfinite": …}`. |
+
+`log --file` и `audit` делают до десяти запросов, пока не наберут нужное число записей. Если `continuation` не `null`, чтение не дошло до конца: передайте его в `--after`. Каждый запрос команды `audit` — отдельная запись в аудите сервера.
+
+В интерактивном режиме строка лога выводится текстом: время в UTC, уровень, источник и сообщение. От сообщения остаётся около тысячи знаков, полное — в пакетном режиме. Ctrl+C во время `log --follow` заканчивает сбор, а не оболочку. Если сбор закончился потерей соединения, следующей командой должна быть `connect`.
 
 ### Коды завершения
 
@@ -4848,6 +4980,55 @@ async fn clear_shapes(control: &Client, db: &str, repo: &str) -> Result<(), Clie
 **Страница и лимиты.** Размер сериализованной страницы форм ограничен меньшим из двух чисел: `max_result_size` запроса и `max_result_size_bytes` сервера. Если предел превышен, страница целиком отклоняется с `result_too_large`, без частичного ответа. Обе операции занимают место среди одновременных запросов сессии и при его нехватке получают `server_busy`.
 
 Листинг и сброс — единственная операция отдельного нетранзакционного пакета. Вложение в `Batch` или `ForEach` запрещено. Сброс и все три операции отмены также не допускают `when` и `after`. Нарушение этих правил — `invalid_request`.
+
+## Лог, аудит и метрики из программы
+
+Пакеты `@shamir/client` и `@shamir/client-node` читают лог сервера, журнал аудита и метрики методами `readLog`, `readAudit` и `serverMetrics`. Нужен суперпользователь. База только проводит запрос: ответ — о том узле, к которому подключён клиент.
+
+```ts
+import { LogRecord, ReadAuditRequest } from '@shamir/client';
+
+const show = (lines: LogRecord[]) => {
+  for (const line of lines) console.log(line.time_ns, line.level, line.target, line.message);
+};
+
+// Новейшие предупреждения и ошибки из памяти сервера, новейшие первыми.
+const page = await client.readLog('app', { min_level: 'warn', limit: 50 });
+show(page.records);
+if (page.truncated) console.warn('более старые строки не вошли');
+
+// Позже: то, что записано с тех пор, в порядке записи.
+const newer = await client.readLog('app', { min_level: 'warn', continuation: page.continuation });
+if (newer.restarted || newer.lost > 0) console.warn('между страницами есть пропуск');
+show(newer.records);
+
+// Все восстановления за сутки. Обход кончается только без continuation.
+const request: ReadAuditRequest = {
+  event: 'restore',
+  from_time_ns: BigInt(Date.now() - 86_400_000) * 1_000_000n,
+};
+do {
+  const audit = await client.readAudit('app', request);
+  for (const record of audit.records) console.log(record.seq, record.user, record.result, record.details);
+  request.continuation = audit.continuation;
+} while (request.continuation !== undefined);
+
+const metrics = await client.serverMetrics('app', { name_prefix: 'shamir_query_' });
+for (const sample of metrics.samples) console.log(sample.name, sample.labels, sample.value ?? sample.count);
+```
+
+| Метод | `limit` без указания | Наибольший `limit` | Фильтры |
+|---|---|---|---|
+| `readLog` | 100 | 1024 | `source`, `min_level`, `target_prefix`, `substring`, `from_time_ns`, `through_time_ns` |
+| `readAudit` | 100 | 1000 | `user`, `event`, `result`, `from_time_ns`, `through_time_ns` |
+| `serverMetrics` | 1000 | 10000 | `name_prefix` |
+
+* **Продолжение.** `continuation` — непрозрачный текст: его возвращают без изменений, с теми же фильтрами и тем же `source`. Пустая страница ещё может его иметь. У `readLog` из памяти он есть всегда и ведёт к новым строкам: для слежения запрос повторяют через паузу, а не до конца. У `serverMetrics` его нет: при `truncated: true` уточните начало имени или увеличьте `limit`.
+* **`cursor_expired`.** Место, к которому вело продолжение, исчезло: файл ротировали или заменили. Начните обход заново без `continuation`. После перезапуска сервера `readLog` из памяти отвечает не ошибкой, а `restarted: true`.
+* **Повтор строки.** Строка из памяти может прийти второй раз, если во время чтения ещё записывалась более ранняя. Её узнают по `seq` при том же `ring_id`.
+* **Числа.** `seq`, `offset`, `time_ns` и `ring_id` — всегда `bigint`. Счётчики — `number`, а выше 2^53 `bigint`. Нынешнее время в наносекундах не помещается в `number`: задавайте его как `bigint`.
+* **Проверка до отправки.** Текстовый фильтр длиннее 1024 байт, `limit: 0` и неизвестное поле отклоняет сам клиент. Каждая операция должна быть единственной в обычном пакете: рядом с другой операцией, в транзакции, во вложенном пакете, в цикле и в доставке подписки её не отправляют.
+* **Обрыв связи.** Все три запроса можно повторять. Повторный `readAudit` оставит в журнале аудита ещё одну запись о чтении.
 
 ## Куда дальше
 

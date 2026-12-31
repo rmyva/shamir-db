@@ -187,7 +187,7 @@ fn sorted_prefix_bytes(index_id: u64) -> [u8; SORTED_PREFIX_LEN] {
 ///
 /// Comparison is plain lexicographic on byte slices — exactly the
 /// order under which the sort_codec was designed (see
-/// shamir-types/src/core/sort_codec.rs doc block, lines 14-32).
+/// shamir-types/src/core/sorted/sort_codec.rs doc block, lines 14-32).
 ///
 /// `Bound` semantics:
 ///   - `Unbounded`    — no constraint on that side.

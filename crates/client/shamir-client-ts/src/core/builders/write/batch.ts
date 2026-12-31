@@ -30,9 +30,10 @@ import type {
 } from '../../types/read/cursor.js';
 import type { ExecCtx } from '../../support/exec-ctx.js';
 import { BatchAliasError } from './batch-alias-error.js';
+import { soleOpMisuse } from './sole-op.js';
 import type { SubscribeSource, SubscribeOpts, SubId } from '../stream/subscribe.js';
 import { subscribe, unsubscribeOp } from '../stream/subscribe.js';
-import { Handle } from '../handle.js';
+import { Handle } from './handle.js';
 import {
   createCursor as buildCreateCursor,
   fetchNext as buildFetchNext,
@@ -365,7 +366,9 @@ export class Batch {
    *  (b) an `after` entry that names an undeclared alias (after normalizing
    *      the leading `@` and rejecting a value-path tail — same rule the
    *      server/Rust builder enforce, see `extractBaseAlias`/
-   *      `splitPathTail` below).
+   *      `splitPathTail` below);
+   *  (c) `read_log`, `read_audit` or `server_metrics` beside another operation,
+   *      in a transaction or in a nested body.
    *
    * Throws a descriptive `Error` on the first violation. The project has not
    * shipped yet, so this validation lives directly in `build()` — no
@@ -559,9 +562,13 @@ function findPathTailIndex(s: string): number {
 /**
  * Validate every entry's `$query` refs and `after` dependencies against the
  * batch's declared aliases. Throws a descriptive `Error` on the first
- * violation (unknown alias in either, or a garbage path tail in `after`).
+ * violation (unknown alias in either, a garbage path tail in `after`, or an
+ * operation that has to stand alone and does not).
  */
 function validateBatchRequest(req: BatchRequest): void {
+  const misuse = soleOpMisuse(req);
+  if (misuse !== undefined) throw new Error(`Batch.build: ${misuse}`);
+
   const declared = new Set(Object.keys(req.queries));
 
   for (const [alias, entry] of Object.entries(req.queries)) {

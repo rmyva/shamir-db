@@ -3,8 +3,11 @@
 use shamir_query_builder::ddl;
 use shamir_query_builder::{
     application_schema_plan, application_schema_status, apply_application_schema_migration,
-    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, list_shape_stats,
-    reset_shape_stats, SchemaMigration,
+    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, list_shape_stats, read_audit,
+    read_log, reset_shape_stats, server_metrics, SchemaMigration,
+};
+use shamir_query_types::admin::observe::{
+    LogLevel, LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq,
 };
 use shamir_query_types::admin::types::{
     SchemaMigrationApplyRequest, SchemaMigrationFunctionDependencies, SchemaMigrationPlanRequest,
@@ -487,6 +490,31 @@ fn node() -> Vec<Case> {
     let reset = ResetShapeStatsReq {
         repo: "main".to_owned(),
     };
+    let text = |text: &str| Some(text.to_owned());
+    // Its texts are no field names: no repository is declared for them.
+    let log = ReadLogReq {
+        source: Some(LogSource::File),
+        min_level: Some(LogLevel::Warn),
+        target_prefix: text("shamir_server"),
+        substring: text("name"),
+        from_time_ns: Some(1_700_000_000_000_000_000),
+        through_time_ns: Some(u64::MAX),
+        limit: Some(50),
+        continuation: text("AQID"),
+    };
+    let audit = ReadAuditReq {
+        from_time_ns: Some(5),
+        through_time_ns: Some(1_700_000_000_000_000_000),
+        user: text("alice"),
+        event: text("alter_repo"),
+        result: text("ok"),
+        limit: Some(20),
+        continuation: text("AQID"),
+    };
+    let metrics = ServerMetricsReq {
+        name_prefix: text("shamir_wal"),
+        limit: Some(5),
+    };
     vec![
         Case::operation(
             "start_backup",
@@ -600,6 +628,55 @@ fn node() -> Vec<Case> {
             }"#,
             MAIN,
             reset_shape_stats(reset),
+        ),
+        Case::operation(
+            "read_log",
+            r#"{
+                "read_log": true,
+                "source": "file",
+                "min_level": "warn",
+                "target_prefix": "shamir_server",
+                "substring": "name",
+                "from_time_ns": {"$i64": "1700000000000000000"},
+                "through_time_ns": {"$u64": "18446744073709551615"},
+                "limit": 50,
+                "continuation": "AQID"
+            }"#,
+            NONE,
+            read_log(log),
+        ),
+        Case::operation(
+            "read_log of the newest lines",
+            r#"{
+                "read_log": true
+            }"#,
+            NONE,
+            read_log(ReadLogReq::default()),
+        ),
+        Case::operation(
+            "read_audit",
+            r#"{
+                "read_audit": true,
+                "from_time_ns": 5,
+                "through_time_ns": {"$u64": "1700000000000000000"},
+                "user": "alice",
+                "event": "alter_repo",
+                "result": "ok",
+                "limit": 20,
+                "continuation": "AQID"
+            }"#,
+            NONE,
+            read_audit(audit),
+        ),
+        Case::operation(
+            "server_metrics",
+            r#"{
+                "server_metrics": true,
+                "name_prefix": "shamir_wal",
+                "limit": 5
+            }"#,
+            NONE,
+            server_metrics(metrics),
         ),
     ]
 }

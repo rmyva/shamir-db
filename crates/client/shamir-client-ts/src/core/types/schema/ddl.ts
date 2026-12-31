@@ -16,7 +16,8 @@
  * PLATFORM-AGNOSTIC.
  */
 
-import type { WireValue, WriteValue } from '../write/write.js';
+import type { MigrationFloat } from '../../builders/admin/schema-migration/model/float.js';
+import type { DataValue, WriteValue } from '../write/write.js';
 
 export type WalCommit = 'buffered' | 'synced';
 export type WalRetentionExceeded = 'refuse_writes' | 'declare_gap';
@@ -68,9 +69,10 @@ export interface DescribeRepoResponse {
 
 /**
  * Numeric bound for `min` / `max` constraints on the wire.
- * Mirrors `NumDto` in `schema_ops.rs` — `#[serde(untagged)]`.
+ * Mirrors `NumDto` in `schema_ops.rs` — `#[serde(untagged)]`. A whole number
+ * is an integer; `float(5)` is the float.
  */
-export type NumDto = number;
+export type NumDto = number | MigrationFloat;
 
 /**
  * Cross-field comparison descriptor (wire form).
@@ -125,7 +127,7 @@ export interface ConstraintsDto {
   len?: number;
   max_len?: number;
   min_len?: number;
-  one_of?: WireValue[];
+  one_of?: DataValue[];
   /**
    * ③.2c — default value (literal or expression) stamped on INSERT for an
    * absent field (extends Phase ②.4b literal-only to expression).
@@ -333,7 +335,7 @@ export interface CreateIndexOp {
   fts_tokenizer?: string;
   fts_language?: string;
   functional_op?: string;
-  functional_args?: WireValue[];
+  functional_args?: DataValue[];
   vector_dim?: number;
   vector_metric?: string;
   /**

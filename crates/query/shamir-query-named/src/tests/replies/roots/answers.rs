@@ -6,7 +6,7 @@ use shamir_types::types::record_id::RecordId;
 
 use super::batches::{batches, grants, rows, transactions};
 use super::replication::replication;
-use super::simple::{sessions, shared_roots};
+use super::simple::{observed, sessions, shared_roots};
 use super::states::{activity, states};
 use crate::tests::replies::support::{encoded, object, vector, Answer};
 
@@ -41,6 +41,7 @@ pub(in crate::tests) fn roots() -> Vec<Answer> {
     [
         shared_roots(),
         sessions(),
+        observed(),
         batches(),
         grants(),
         rows(),

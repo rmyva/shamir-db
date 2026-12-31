@@ -1,5 +1,7 @@
 //! Key identifiers and indexed lookup results for Jack-key authentication.
 
+use std::sync::Arc;
+
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -29,6 +31,26 @@ pub enum JackKeyLookup {
     Ambiguous {
         /// Stable identifiers of every matching account, in byte order.
         user_ids: Vec<[u8; 16]>,
+    },
+}
+
+/// What the index remembers of a key identifier. It follows each write at once,
+/// but it is no proof: ask [`JackKeyLookup`] before anything is done for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JackKeyRecall {
+    /// No account has an active key with this identifier.
+    Absent,
+    /// Exactly one account has.
+    One {
+        /// Ed25519 public key.
+        public_key: [u8; 32],
+        /// Name of the account.
+        user_name: Arc<str>,
+    },
+    /// More than one account has.
+    Ambiguous {
+        /// Names of these accounts.
+        user_names: Vec<Arc<str>>,
     },
 }
 

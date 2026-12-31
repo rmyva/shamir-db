@@ -236,6 +236,22 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
       requireText(repo, 'repo');
       await abortable(options, () => reply(this, call(this, 'resetShapeStats', db, repo)));
     },
+    /** One page of the server's log; to follow it send back the `continuation`. */
+    async readLog(db, request, options) {
+      const copy = snapshot(request);
+      return operator(this, options, (numeric, sdk, dispatch) => numeric.readLog(dispatch, db, sdk.readLog(copy)));
+    },
+    /** One page of the audit log, newest first. */
+    async readAudit(db, request, options) {
+      const copy = snapshot(request);
+      return operator(this, options, (numeric, sdk, dispatch) => numeric.readAudit(dispatch, db, sdk.readAudit(copy)));
+    },
+    /** The current metrics of the server. */
+    async serverMetrics(db, request, options) {
+      const copy = snapshot(request);
+      return operator(this, options, (numeric, sdk, dispatch) =>
+        numeric.serverMetrics(dispatch, db, sdk.serverMetrics(copy)));
+    },
     /** The journal holds of `repo`, kept for replicas' first loads. */
     async listJournalHolds(db, { repo } = {}, options) {
       requireText(repo, 'repo');
