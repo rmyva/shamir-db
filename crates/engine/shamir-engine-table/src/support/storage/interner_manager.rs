@@ -509,8 +509,8 @@ impl InternerManager {
     /// the ops that actually intern a new key pay the I/O cost — and
     /// that cost is O(delta), not O(total dictionary size).
     ///
-    /// cancel-safe: yes — a caller that goes away leaves the chunk to a task,
-    /// see `persist_delta`.
+    /// cancel-safe: yes — cancellation after the write begins hands the chunk
+    /// to a task on the current runtime, see `persist_delta`.
     pub async fn persist(&self) -> DbResult<()> {
         let interner = self.get().await?;
         // Compare with the persisted publication generation, not the ID
@@ -526,15 +526,16 @@ impl InternerManager {
         // every other call).
         let guard = Arc::clone(&self.persist_lock).lock_owned().await;
         let manager = self.clone();
-        tokio::spawn(async move { manager.persist_delta(guard).await })
-            .await
-            .map_err(|e| DbError::Internal(format!("interner persist worker: {e}")))?
+        crate::support::guards::owned_write::OwnedWrite::new(async move {
+            manager.persist_delta(guard).await
+        })
+        .await
     }
 
-    /// The part of [`persist`](Self::persist) under its lock, in a task that
-    /// keeps the lock. The store finishes a write whose caller has gone, so
-    /// without the lock it could land on the next chunk of the same number and
-    /// take away names that count as stored.
+    /// The part of [`persist`](Self::persist) under its lock. The caller owns
+    /// this future until cancellation; then its current-runtime task keeps the
+    /// lock so an old write cannot land on the next chunk and take away names
+    /// that count as stored.
     async fn persist_delta(&self, guard: OwnedMutexGuard<()>) -> DbResult<()> {
         let interner = self.get().await?;
         // Re-check under the lock — another persist may have raced us

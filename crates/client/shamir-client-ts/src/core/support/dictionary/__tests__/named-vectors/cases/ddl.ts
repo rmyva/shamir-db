@@ -126,6 +126,10 @@ const schemas: readonly NamedCase[] = [
     .autoNow()
     .foreignKey('days', 'id')
     .build()), { name: 'add_schema_rule with a computed default', covers: ['FkAction:restrict'] }),
+  operation('add_schema_rule', () => addSchemaRule('users', field(['score']).any().nullable().default(null).build()), {
+    name: 'add_schema_rule with the default null',
+    covers: ['FilterValue:Null'],
+  }),
   operation('add_schema_rule', () => addSchemaRule('users', field(['total'])
     .any()
     .foreignKey('totals', 'id', { onDelete: 'no_action' })

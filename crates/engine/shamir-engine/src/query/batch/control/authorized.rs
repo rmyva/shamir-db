@@ -360,6 +360,7 @@ impl<'a> Authorized<'a> {
                 .clamped_to(&BatchLimits::CEILING),
             self.policy.enforce_result_size,
         )
+        .with_max_reply_bytes(self.policy.max_reply_bytes)
         .with_read_visibility_timeout(self.policy.read_visibility_timeout_ms)
         .with_root_metadata(self.metadata.clone())
         .with_unreadable_sets(self.unreadable_sets.clone())

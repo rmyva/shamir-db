@@ -49,6 +49,21 @@ async fn maximum_cursor_never_wraps_to_zero() {
 /// backpressure. Every attempt must carry the same required frame.
 struct RetryGap(AtomicUsize);
 
+/// Rejects every gap offer, for the closed-gate and backpressure outcomes.
+struct RejectGap(AtomicUsize);
+
+impl PushSink for RejectGap {
+    fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
+        let gap = decode_push(&frame).unwrap();
+        assert_eq!(gap.kind, PushKind::Gap);
+        let attempts = &self.0;
+        Ok(Box::new(move || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err(PushRejected)
+        }))
+    }
+}
+
 impl PushSink for RetryGap {
     fn prepare_push(&self, frame: Vec<u8>) -> Result<PreparedPush<'_>, PushRejected> {
         let gap = decode_push(&frame).unwrap();
@@ -70,6 +85,67 @@ impl PushSink for RetryGap {
 // rejected gap, advances the sequence once on acceptance, and the sequence
 // is NOT advanced for the rejected attempt.
 #[tokio::test]
+async fn closed_gate_does_not_accept_gap() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    db.create_db("test_db").await.unwrap();
+    db.add_repo(
+        "test_db",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users")),
+    )
+    .await
+    .unwrap();
+    let rx = db
+        .subscribe_changelog("test_db", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    let gate = rx.delivery_gate();
+    drop(rx);
+
+    let sink = Arc::new(RejectGap(AtomicUsize::new(0)));
+    let push: Arc<dyn PushSink> = sink.clone();
+    let seq = AtomicU64::new(0);
+    let slow = AtomicBool::new(false);
+    assert!(!crate::subscriptions::push::push_journal_gap(&gate, &push, 1, &seq, &slow, 10,).await);
+    assert_eq!(sink.0.load(Ordering::Relaxed), 0);
+    assert_eq!(seq.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_gap_is_not_reported_as_accepted() {
+    let db = ShamirDb::init_memory().await.unwrap();
+    db.create_db("test_db").await.unwrap();
+    db.add_repo(
+        "test_db",
+        RepoConfig::new("main", BoxRepoFactory::in_memory()).add_table(TableConfig::new("users")),
+    )
+    .await
+    .unwrap();
+    let rx = db
+        .subscribe_changelog("test_db", "main")
+        .await
+        .unwrap()
+        .unwrap();
+    let sink = Arc::new(RejectGap(AtomicUsize::new(0)));
+    let push: Arc<dyn PushSink> = sink.clone();
+    let seq = AtomicU64::new(0);
+    let slow = AtomicBool::new(false);
+    assert!(
+        !crate::subscriptions::push::push_journal_gap(
+            &rx.delivery_gate(),
+            &push,
+            1,
+            &seq,
+            &slow,
+            10,
+        )
+        .await
+    );
+    assert!(slow.load(Ordering::Relaxed));
+    assert_eq!(seq.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn journal_gap_retries_once_and_advances_sequence() {
     let db = ShamirDb::init_memory().await.unwrap();
     db.create_db("test_db").await.unwrap();
@@ -88,8 +164,17 @@ async fn journal_gap_retries_once_and_advances_sequence() {
     let push: Arc<dyn PushSink> = sink.clone();
     let seq = AtomicU64::new(0);
     let slow = AtomicBool::new(false);
-    crate::subscriptions::push::push_journal_gap(&rx.delivery_gate(), &push, 1, &seq, &slow, 10)
-        .await;
+    assert!(
+        crate::subscriptions::push::push_journal_gap(
+            &rx.delivery_gate(),
+            &push,
+            1,
+            &seq,
+            &slow,
+            10,
+        )
+        .await
+    );
     assert_eq!(seq.load(Ordering::Relaxed), 1);
     assert_eq!(sink.0.load(Ordering::Relaxed), 2);
 }

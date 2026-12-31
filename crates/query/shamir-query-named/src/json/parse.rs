@@ -9,7 +9,7 @@ use super::place::{push_index, push_key};
 use super::Json;
 use crate::{NamedError, NamedErrorKind};
 
-/// Largest named request, in bytes.
+/// Largest named text, in bytes.
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Objects up to this size are checked for a repeated member without a set.
@@ -22,7 +22,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Json, NamedError> {
             NamedErrorKind::Limit,
             "$",
             format!(
-                "a request takes at most {MAX_BYTES} bytes, not {}",
+                "a named request or reply takes at most {MAX_BYTES} bytes, not {}",
                 bytes.len()
             ),
         ));
@@ -243,7 +243,7 @@ impl Parser<'_> {
         if self.values > MAX_REQUEST_VALUES {
             return Err(self.fail(
                 NamedErrorKind::Limit,
-                format!("a request holds at most {MAX_REQUEST_VALUES} values"),
+                format!("a named request or reply holds at most {MAX_REQUEST_VALUES} values"),
             ));
         }
         Ok(())

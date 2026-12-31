@@ -57,6 +57,11 @@ the response the server shuts down its write side and lingers at most
 | `write_timeout` | 30 s | — |
 | `connection_drain_timeout` | 5 s | — |
 
+A reply is not cut into frames and is not bounded by the 16 MiB of the stream
+transports. Its bounds are `max_result_size` of the request and
+`security.query_limits.max_result_size_bytes` of the server, 64 MiB by default,
+which is also the most the Rust and TypeScript clients read.
+
 Every accepted socket first passes the server's connection caps
 (`security.connection.max_active_connections` and
 `max_active_connections_per_ip`), which REST shares with the stream listeners.

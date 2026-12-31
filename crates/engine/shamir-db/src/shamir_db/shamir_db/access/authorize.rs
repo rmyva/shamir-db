@@ -1,11 +1,12 @@
 use shamir_collections::TFxMap;
 use shamir_engine::function::{FunctionMeta, Security};
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::types::common::new_map;
 use shamir_types::types::value::QueryValue;
 
 use crate::access::{
-    escape_resource_diagnostic, permits, trace_access, AccessError, Action, Actor, Mode,
-    ResourceMeta, ResourcePath, ResourcePathRef, OWNER_SYSTEM,
+    permits, trace_access, AccessError, Action, Actor, Mode, ResourceMeta, ResourcePath,
+    ResourcePathRef, OWNER_SYSTEM,
 };
 use crate::DbResult;
 
@@ -102,11 +103,11 @@ impl ShamirDb {
                     // ancestor must deny unconditionally — never fall
                     // through to a default-open `permits` check.
                     log::warn!(
-                        "authorize_access: resource_meta failed for ancestor '{}' \
+                        "authorize_access: resource_meta failed for ancestor {} \
                          (actor={actor}, action={}): {}",
-                        escape_resource_diagnostic(&anc.to_string()),
+                        log_text(&anc),
                         Action::Execute,
-                        escape_resource_diagnostic(&e.to_string())
+                        log_text(&e)
                     );
                     return Err(AccessError {
                         actor: actor.clone(),
@@ -120,12 +121,12 @@ impl ShamirDb {
                 .await
                 .map_err(|e| {
                     log::warn!(
-                        "authorize_access: group lookup failed for ancestor '{}' \
+                        "authorize_access: group lookup failed for ancestor {} \
                          (actor={actor}, action={}, group={:?}): {}",
-                        escape_resource_diagnostic(&anc.to_string()),
+                        log_text(&anc),
                         Action::Execute,
                         anc_meta.group,
-                        escape_resource_diagnostic(&e.to_string())
+                        log_text(&e)
                     );
                     AccessError {
                         actor: actor.clone(),
@@ -150,10 +151,10 @@ impl ShamirDb {
                 // must deny unconditionally — never fall through to a
                 // default-open `permits` check.
                 log::warn!(
-                    "authorize_access: resource_meta failed for target '{}' \
+                    "authorize_access: resource_meta failed for target {} \
                      (actor={actor}, action={action}): {}",
-                    escape_resource_diagnostic(&path.to_string()),
-                    escape_resource_diagnostic(&e.to_string())
+                    log_text(&path),
+                    log_text(&e)
                 );
                 return Err(AccessError {
                     actor: actor.clone(),
@@ -197,11 +198,11 @@ impl ShamirDb {
             .await
             .map_err(|e| {
                 log::warn!(
-                    "authorize_access: group lookup failed for target '{}' \
+                    "authorize_access: group lookup failed for target {} \
                      (actor={actor}, action={action}, group={:?}): {}",
-                    escape_resource_diagnostic(&path.to_string()),
+                    log_text(&path),
                     meta.group,
-                    escape_resource_diagnostic(&e.to_string())
+                    log_text(&e)
                 );
                 AccessError {
                     actor: actor.clone(),
@@ -285,9 +286,9 @@ impl ShamirDb {
             .await
             .map_err(|error| {
                 log::warn!(
-                    "authorize_invocation: function lookup failed for '{}' (actor={caller}): {}",
-                    escape_resource_diagnostic(&path.to_string()),
-                    escape_resource_diagnostic(&error.to_string())
+                    "authorize_invocation: function lookup failed for {} (actor={caller}): {}",
+                    log_text(&path),
+                    log_text(&error)
                 );
                 denied()
             })?;
@@ -341,9 +342,9 @@ impl ShamirDb {
             Some(Ok((root, namespace))) => (root, namespace),
             Some(Err(error)) => {
                 log::warn!(
-                    "authorize_invocation: settings lookup failed for '{}' (actor={caller}): {}",
-                    escape_resource_diagnostic(&path.to_string()),
-                    escape_resource_diagnostic(&error.to_string())
+                    "authorize_invocation: settings lookup failed for {} (actor={caller}): {}",
+                    log_text(&path),
+                    log_text(&error)
                 );
                 return Err(denied());
             }

@@ -216,6 +216,36 @@ async fn the_version_is_that_of_the_bytes_on_every_way_to_read() {
     }
 }
 
+/// Snapshot transactions use AsOf; Pessimistic reads use After(snapshot) to
+/// attribute the newest committed version matching the locked bytes.
+#[tokio::test]
+async fn pessimistic_read_reports_the_latest_committed_matching_version() {
+    let rows = Rows::new().await;
+    let table = &rows.table;
+    let snapshot = rows.mvcc.version_of(rows.first.as_bytes());
+    let tx = TxContext::new(TxId::new(2), 0, snapshot, IsolationLevel::Pessimistic);
+
+    table
+        .set(rows.first, &row(table, 20, 1).await)
+        .await
+        .unwrap();
+    let b_version = rows.mvcc.version_of(rows.first.as_bytes());
+    table
+        .set(rows.first, &row(table, 10, 1).await)
+        .await
+        .unwrap();
+    let a_version = rows.mvcc.version_of(rows.first.as_bytes());
+    assert!(snapshot < b_version && b_version < a_version);
+
+    let refs = new_map();
+    let interner = table.interner().get().await.unwrap();
+    let ctx = FilterContext::new(interner, &refs);
+    let mut query = ReadQuery::new("t");
+    query.with_version = true;
+    let result = table.read_tx(&query, &ctx, Some(&tx)).await.unwrap();
+    assert_eq!(rows.told(&result, 10, "pessimistic"), a_version);
+}
+
 /// A transaction reads at its snapshot, and the row has moved on since. A page
 /// after a value goes without an index only here: outside a transaction it is
 /// refused.

@@ -611,6 +611,23 @@ class LiveClientGateSelectionTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(self.live(path))
 
+    def test_the_mcp_jack_listener_runs_its_live_tests_in_both_languages(self):
+        # The program is tested by shamir-server, the npm client by the live lane.
+        self.packages.append(pkg("shamir-transport-jack", directory="crates/net/shamir-transport-jack"))
+        server = next(p for p in self.packages if p["name"] == "shamir-server")
+        for name in ("shamir-transport-jack", "shamir-query-named"):
+            server["dependencies"].append({"name": name, "kind": None})
+        for path in (
+            "crates/server/shamir-server/src/engine/server/jack/request/flow.rs",
+            "crates/net/shamir-transport-jack/src/server/serve.rs",
+            "crates/query/shamir-query-named/src/request/named_request.rs",
+        ):
+            with self.subTest(path=path):
+                result = select([path], self.packages, self.config)
+                self.assertTrue(result["flags"]["live"])
+                self.assertEqual(crate(result, "shamir-server")["integration"], "all")
+        self.assertTrue(self.live("crates/client/shamir-client-ts/src/core/builders/named/request/to-named.ts"))
+
     def test_dictionary_edge_alone_carries_its_live_flag(self):
         trimmed = without_edges(self.config, "wire-dictionary.json")
         result = select(["docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"],

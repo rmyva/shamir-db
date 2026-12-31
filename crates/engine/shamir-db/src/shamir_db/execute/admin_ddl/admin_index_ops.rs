@@ -194,6 +194,19 @@ impl ShamirAdminExecutor {
             .admit()
             .await
             .map_err(|e| err(e.to_string()))?;
+        if let Ok(Some(existing_status)) = table.info_store_read_view().read_op_status(&op_id).await
+        {
+            drop(permit);
+            return admin_result_with_op_id(
+                mpack!({
+                    "dropped_index": @(QueryValue::Str(op.drop_index.clone())),
+                    "existed": @(QueryValue::Bool(matches!(existing_status.state,
+                        DdlOpState::Succeeded { .. } |
+                        DdlOpState::SucceededViaCrashRecovery { .. }))),
+                }),
+                op_id,
+            );
+        }
         if let Err(e) = table
             .write_ddl_op_status_admitted(&in_progress_status, &permit)
             .await
@@ -202,7 +215,7 @@ impl ShamirAdminExecutor {
             // the mutation will happen, and we'll try to write Succeeded after.
             // Log the error loudly so operators know the crash-safety contract is weakened.
             error!(
-                "DDL op #1069: failed to write InProgress status for DROP INDEX '{}': {}. \
+                "DDL op #1069: failed to write InProgress status for DROP INDEX {}: {}. \
                  Crash-safety contract weakened — if this process crashes before Succeeded \
                  is written, polling will not find the op.",
                 log_text(&op.drop_index),
@@ -394,6 +407,21 @@ impl ShamirAdminExecutor {
             .unless_given_up(table.admit_for_build("the renaming of an index"))
             .await?
             .map_err(|e| err(e.to_string()))?;
+        if let Ok(Some(existing_status)) = table.info_store_read_view().read_op_status(&op_id).await
+        {
+            return admin_result_with_op_id(
+                mpack!({
+                    "renamed_index": @(QueryValue::Str(op.rename_index.clone())),
+                    "to": @(QueryValue::Str(op.to.clone())),
+                    "table": @(QueryValue::Str(op.table.clone())),
+                    "repo": @(QueryValue::Str(op.repo.clone())),
+                    "existed": @(QueryValue::Bool(matches!(existing_status.state,
+                        DdlOpState::Succeeded { .. } |
+                        DdlOpState::SucceededViaCrashRecovery { .. }))),
+                }),
+                op_id,
+            );
+        }
 
         // A rename rewrites the index: refused while a backup runs, as CREATE.
         let _change = self

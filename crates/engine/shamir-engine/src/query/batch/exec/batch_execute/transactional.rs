@@ -12,8 +12,9 @@ use crate::query::batch::query_runner::{
 use crate::query::batch::result_size::ResultSize;
 use crate::query::batch::{BatchError, BatchOp, BatchPlan, BatchRequest, QueryEntry};
 use crate::query::read::QueryResult;
-use shamir_query_types::batch::{IndexVisibility, IsolationLevel as WireIsolationLevel};
+use shamir_query_types::batch::{IndexVisibility, IsolationLevel as WireIsolationLevel, LimitKind};
 use shamir_query_types::read::OpSlot;
+use shamir_query_types::wire::codec::wire_encoded_len;
 use shamir_tx::CommitVisibility;
 use shamir_types::access::Actor;
 use shamir_types::core::own_frame::on_heap;
@@ -148,6 +149,33 @@ pub(in crate::query::batch) async fn execute_plan_tx_impl(
     Ok(all_results)
 }
 
+/// Refuse a transaction whose results cannot be sent back, while nothing of it
+/// is in effect. The room of the receipt is not known yet, so a reply that is
+/// too long by that much only is still refused after the commit.
+fn check_reply_size(
+    request: &BatchRequest,
+    results: &TMap<OpSlot, QueryResult>,
+    scope: &ExecScope,
+) -> Result<(), BatchError> {
+    let Some(max) = scope.reply_bound_in_doubt() else {
+        return Ok(());
+    };
+    let actual = results
+        .iter()
+        .filter(|(alias, _)| crate::query::batch::receipts::is_selected(request, alias))
+        // What does not encode is told where the reply is written.
+        .filter_map(|(_, result)| wire_encoded_len(result).ok())
+        .fold(0u64, |sum, len| sum.saturating_add(len as u64));
+    if actual <= max as u64 {
+        return Ok(());
+    }
+    Err(BatchError::LimitExceeded {
+        kind: LimitKind::ResultBytes,
+        actual,
+        max: max as u64,
+    })
+}
+
 /// Open a tx, execute the plan inside it, commit (or propagate abort).
 ///
 /// Returns the per-query results AND the populated TransactionInfo
@@ -263,6 +291,10 @@ pub(in crate::query::batch) async fn execute_transactional_impl(
         scope.check()?;
         scope.check_work(0)?;
         crate::query::batch::receipts::reserve(&results, &request.queries, depth, scope)?;
+        // A nested body is not the reply of the request.
+        if depth == 0 {
+            check_reply_size(request, &results, scope)?;
+        }
         Ok(results)
     });
 

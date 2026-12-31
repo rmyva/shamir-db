@@ -460,6 +460,25 @@ fn selections() -> Vec<Case> {
                 ])
                 .unwrap_build(),
         ),
+        // An aggregate of null is another one than that of every record.
+        read(
+            "select aggregates of the value null",
+            r#"{
+                "from": "users",
+                "select": {
+                    "items": [
+                        {"type": "aggregate", "func": "count", "field": null, "input": null},
+                        {"type": "aggregate_fn", "name": "median", "field": null, "input": null}
+                    ]
+                }
+            }"#,
+            users()
+                .select([
+                    select::count_of(val::null(), 0),
+                    select::agg_fn_of("median", val::null(), 1),
+                ])
+                .unwrap_build(),
+        ),
         read(
             "select other aggregates",
             r#"{

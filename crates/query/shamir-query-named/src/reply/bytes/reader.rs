@@ -8,7 +8,7 @@ use crate::NamedError;
 
 /// One value, or the head of a container whose elements follow.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(in crate::reply) enum Token<'b> {
+pub(crate) enum Token<'b> {
     Nil,
     Bool(bool),
     /// An integer with an unsigned marker, the only form of a number of the wire.
@@ -25,7 +25,7 @@ pub(in crate::reply) enum Token<'b> {
 
 impl Token<'_> {
     /// What a refusal calls this value.
-    pub(in crate::reply) fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Token::Nil => "nil",
             Token::Bool(_) => "a boolean",
@@ -44,17 +44,17 @@ const NIL: u8 = 0xc0;
 
 /// A position in the bytes. A copy reads the same values again.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::reply) struct Reader<'b> {
+pub(crate) struct Reader<'b> {
     bytes: &'b [u8],
     at: usize,
 }
 
 impl<'b> Reader<'b> {
-    pub(in crate::reply) fn new(bytes: &'b [u8]) -> Self {
+    pub(crate) fn new(bytes: &'b [u8]) -> Self {
         Self { bytes, at: 0 }
     }
 
-    pub(in crate::reply) fn token(&mut self, at: &Place<'_>) -> Result<Token<'b>, NamedError> {
+    pub(crate) fn token(&mut self, at: &Place<'_>) -> Result<Token<'b>, NamedError> {
         let marker = self.peek().ok_or_else(|| cut_off(at))?;
         self.at += 1;
         // The last bits of a marker give the width of what follows: 1, 2, 4, 8.
@@ -153,7 +153,7 @@ impl<'b> Reader<'b> {
     }
 
     /// Pass over one value with everything in it.
-    pub(in crate::reply) fn skip(&mut self, at: &Place<'_>) -> Result<(), NamedError> {
+    pub(crate) fn skip(&mut self, at: &Place<'_>) -> Result<(), NamedError> {
         // Each step takes a byte at least, and no container declares more
         // elements than there are bytes: the sum stays far from the bound.
         let mut left = 1_usize;
@@ -171,31 +171,38 @@ impl<'b> Reader<'b> {
         Ok(())
     }
 
+    /// The bytes of the next value, which stays where it is.
+    pub(crate) fn raw(&self, at: &Place<'_>) -> Result<&'b [u8], NamedError> {
+        let mut end = *self;
+        end.skip(at)?;
+        Ok(&self.bytes[self.at..end.at])
+    }
+
     /// The end of the bytes.
-    pub(in crate::reply) fn finish(&self, at: &Place<'_>) -> Result<(), NamedError> {
+    pub(crate) fn finish(&self, at: &Place<'_>) -> Result<(), NamedError> {
         match self.peek() {
             None => Ok(()),
             Some(_) => Err(at.refuse("bytes follow the end of the value")),
         }
     }
 
-    pub(in crate::reply) fn at_nil(&self) -> bool {
+    pub(crate) fn at_nil(&self) -> bool {
         self.peek() == Some(NIL)
     }
 
     /// Whether the next value is this one byte, such as `false` or an empty list.
-    pub(in crate::reply) fn at_byte(&self, byte: u8) -> bool {
+    pub(crate) fn at_byte(&self, byte: u8) -> bool {
         self.peek() == Some(byte)
     }
 
-    pub(in crate::reply) fn nil(&mut self, at: &Place<'_>) -> Result<(), NamedError> {
+    pub(crate) fn nil(&mut self, at: &Place<'_>) -> Result<(), NamedError> {
         match self.token(at)? {
             Token::Nil => Ok(()),
             other => Err(unexpected("nil", &other, at)),
         }
     }
 
-    pub(in crate::reply) fn boolean(&mut self, at: &Place<'_>) -> Result<bool, NamedError> {
+    pub(crate) fn boolean(&mut self, at: &Place<'_>) -> Result<bool, NamedError> {
         match self.token(at)? {
             Token::Bool(value) => Ok(value),
             other => Err(unexpected("a boolean", &other, at)),
@@ -203,7 +210,7 @@ impl<'b> Reader<'b> {
     }
 
     /// A number of the wire: a member, a variant, a slot or a field.
-    pub(in crate::reply) fn number(&mut self, at: &Place<'_>) -> Result<u64, NamedError> {
+    pub(crate) fn number(&mut self, at: &Place<'_>) -> Result<u64, NamedError> {
         match self.token(at)? {
             Token::Uint(value) => Ok(value),
             other => Err(unexpected("an unsigned number", &other, at)),
@@ -211,7 +218,7 @@ impl<'b> Reader<'b> {
     }
 
     /// An unsigned integer as a value, whatever its marker.
-    pub(in crate::reply) fn unsigned(&mut self, at: &Place<'_>) -> Result<u64, NamedError> {
+    pub(crate) fn unsigned(&mut self, at: &Place<'_>) -> Result<u64, NamedError> {
         let token = self.token(at)?;
         match token {
             Token::Uint(value) => Some(value),
@@ -221,7 +228,7 @@ impl<'b> Reader<'b> {
         .ok_or_else(|| unexpected("an unsigned integer", &token, at))
     }
 
-    pub(in crate::reply) fn signed(&mut self, at: &Place<'_>) -> Result<i64, NamedError> {
+    pub(crate) fn signed(&mut self, at: &Place<'_>) -> Result<i64, NamedError> {
         let token = self.token(at)?;
         match token {
             Token::Int(value) => Some(value),
@@ -231,29 +238,50 @@ impl<'b> Reader<'b> {
         .ok_or_else(|| unexpected("an integer of 64 bits", &token, at))
     }
 
-    pub(in crate::reply) fn float(&mut self, at: &Place<'_>) -> Result<f64, NamedError> {
+    pub(crate) fn float(&mut self, at: &Place<'_>) -> Result<f64, NamedError> {
         match self.token(at)? {
             Token::Float(value) => Ok(value),
             other => Err(unexpected("a float", &other, at)),
         }
     }
 
-    pub(in crate::reply) fn text(&mut self, at: &Place<'_>) -> Result<&'b str, NamedError> {
+    pub(crate) fn text(&mut self, at: &Place<'_>) -> Result<&'b str, NamedError> {
         match self.token(at)? {
             Token::Str(value) => Ok(value),
             other => Err(unexpected("a text", &other, at)),
         }
     }
 
-    pub(in crate::reply) fn bin(&mut self, at: &Place<'_>) -> Result<&'b [u8], NamedError> {
+    pub(crate) fn bin(&mut self, at: &Place<'_>) -> Result<&'b [u8], NamedError> {
         match self.token(at)? {
             Token::Bin(value) => Ok(value),
             other => Err(unexpected("bytes", &other, at)),
         }
     }
 
+    /// The storage key of a field: the fewest of 1, 2, 4 or 8 bytes,
+    /// little-endian.
+    pub(crate) fn field_key(&mut self, at: &Place<'_>) -> Result<u64, NamedError> {
+        let key = self.bin(at)?;
+        let id = key
+            .iter()
+            .rev()
+            .fold(0, |id: u64, byte| id << 8 | u64::from(*byte));
+        let width = match id {
+            0..=0xff => 1,
+            0x100..=0xffff => 2,
+            0x1_0000..=0xffff_ffff => 4,
+            _ => 8,
+        };
+        if key.len() == width {
+            Ok(id)
+        } else {
+            Err(at.refuse("the reply has bytes that are no key of a field"))
+        }
+    }
+
     /// Bytes where the codec writes BIN or an array of numbers.
-    pub(in crate::reply) fn bytes(&mut self, at: &Place<'_>) -> Result<Cow<'b, [u8]>, NamedError> {
+    pub(crate) fn bytes(&mut self, at: &Place<'_>) -> Result<Cow<'b, [u8]>, NamedError> {
         let count = match self.token(at)? {
             Token::Bin(bytes) => return Ok(Cow::Borrowed(bytes)),
             Token::Array(count) => count,
@@ -267,14 +295,14 @@ impl<'b> Reader<'b> {
         Ok(Cow::Owned(bytes))
     }
 
-    pub(in crate::reply) fn array_len(&mut self, at: &Place<'_>) -> Result<usize, NamedError> {
+    pub(crate) fn array_len(&mut self, at: &Place<'_>) -> Result<usize, NamedError> {
         match self.token(at)? {
             Token::Array(len) => Ok(len),
             other => Err(unexpected("an array", &other, at)),
         }
     }
 
-    pub(in crate::reply) fn map_len(&mut self, at: &Place<'_>) -> Result<usize, NamedError> {
+    pub(crate) fn map_len(&mut self, at: &Place<'_>) -> Result<usize, NamedError> {
         match self.token(at)? {
             Token::Map(len) => Ok(len),
             other => Err(unexpected("a map", &other, at)),

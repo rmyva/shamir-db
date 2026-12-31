@@ -70,7 +70,8 @@ impl Serialize for DValRef<'_> {
             DVal::Map(values) => {
                 let mut output = serializer.serialize_map(Some(values.len()))?;
                 for (key, value) in values {
-                    let key = field_key(*key);
+                    let key = key.on_the_wire().map_err(serde::ser::Error::custom)?;
+                    let key = field_key(key);
                     output.serialize_entry(&serde_bytes::Bytes::new(&key), &DValRef(value))?;
                 }
                 output.end()
@@ -139,7 +140,7 @@ fn decode_field_key(key: &[u8]) -> Result<FieldId, String> {
     if field_key(field) != key {
         return Err("document field key is not canonically encoded".to_owned());
     }
-    Ok(field)
+    field.on_the_wire().map_err(str::to_owned)
 }
 
 const DVAL_MAX_DECODE_DEPTH: usize = 64;

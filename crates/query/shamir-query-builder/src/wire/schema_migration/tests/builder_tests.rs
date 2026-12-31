@@ -1,6 +1,7 @@
 use shamir_query_types::admin::types::schema_migration::{SchemaMigrationError, SchemaMigrationOp};
 use shamir_query_types::admin::types::MigrationDictionaries;
 use shamir_query_types::batch::BatchOp;
+use shamir_query_types::filter::FilterValue;
 use shamir_query_types::read::{FieldId, IdPath};
 use shamir_query_types::write::DVal;
 
@@ -77,6 +78,22 @@ fn builder_rejects_unknown_body_version() {
         .version(2)
         .build()
         .is_err());
+}
+
+/// A rule with the default null is a rule elsewhere; a migration takes a constant.
+#[test]
+fn a_step_takes_no_null_as_default() {
+    let step = |default: FilterValue| {
+        let rule = crate::ddl::field(["age"]).int().nullable();
+        let add = crate::ddl::add_schema_rule("users").rule(rule.default(default));
+        SchemaMigration::new("m1", 1, "first").op(add.build(sc()).unwrap())
+    };
+    step(7.into()).unwrap().build().unwrap();
+    let error = step(FilterValue::Null).err().unwrap();
+    assert!(
+        matches!(error, SchemaMigrationError::UnsafeOperation(reason) if reason.contains("null")),
+        "{error}"
+    );
 }
 
 /// One typed `create_index` batch op produced by the no-args functional

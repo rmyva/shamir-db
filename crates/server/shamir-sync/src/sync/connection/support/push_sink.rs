@@ -5,6 +5,9 @@ use tokio::sync::mpsc;
 use crate::byte_budget::ByteBudget;
 use crate::connection::request_loop::{prereserve_frame, WriterMsg};
 
+/// Bytes of a push frame around its payload: the head of the array and the role.
+const WRAPPER_BYTES: usize = 2;
+
 /// Adapts the writer's mpsc channel into a [`PushSink`] for subscription bridges.
 ///
 /// Every push reserves its exact framed bytes (4-byte length prefix
@@ -21,14 +24,22 @@ pub(crate) struct MpscPushSink {
     tx: mpsc::Sender<WriterMsg>,
     budget: ByteBudget,
     session: [u8; 32],
+    /// Longest frame payload the writer sends.
+    max_frame: usize,
 }
 
 impl MpscPushSink {
-    pub fn new(tx: mpsc::Sender<WriterMsg>, budget: ByteBudget, session: [u8; 32]) -> Self {
+    pub fn new(
+        tx: mpsc::Sender<WriterMsg>,
+        budget: ByteBudget,
+        session: [u8; 32],
+        max_frame: usize,
+    ) -> Self {
         Self {
             tx,
             budget,
             session,
+            max_frame,
         }
     }
 }
@@ -40,6 +51,11 @@ impl PushSink for MpscPushSink {
         let value: rmpv::Value = rmp_serde::from_slice(&frame).map_err(|_| PushRejected)?;
         drop(frame);
         let wrapped = rmp_serde::to_vec(&(ROLE_PUSH, value)).map_err(|_| PushRejected)?;
+        // The writer would end the connection for it.
+        if wrapped.len() > self.max_frame {
+            tracing::warn!(len = wrapped.len(), "a push does not fit into one frame");
+            return Err(PushRejected);
+        }
         // Strict, nonwaiting reservation of the exact framed size, taken
         // BEFORE the length-prefixed allocation so a refusal leaves no
         // buffer behind.
@@ -70,5 +86,9 @@ impl PushSink for MpscPushSink {
                 None => Err(PushRejected),
             }
         }))
+    }
+
+    fn max_push_bytes(&self) -> Option<usize> {
+        Some(self.max_frame.saturating_sub(WRAPPER_BYTES))
     }
 }

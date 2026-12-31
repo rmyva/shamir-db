@@ -13,9 +13,11 @@ pub use clause::group_by;
 pub use clause::limit;
 pub use clause::order_by;
 pub use clause::temporal;
+#[doc(hidden)]
+pub use core::field_path::with_local_field_ids;
 pub use core::field_path::{
     BindingSlot, FieldId, FieldTarget, IdPath, LabelSlot, OpSlot, OutputSlot, ScopeTable,
-    RESERVED_ABSENT_FIELD_ID_FLOOR,
+    LOCAL_FIELD_ID_END, LOCAL_FIELD_ID_FLOOR, RESERVED_ABSENT_FIELD_ID_FLOOR,
 };
 pub use core::query_record;
 pub use core::query_ref::{NavStep, RefStep};

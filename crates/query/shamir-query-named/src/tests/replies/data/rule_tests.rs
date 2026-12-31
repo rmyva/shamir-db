@@ -45,6 +45,8 @@ fn a_rule_that_is_read_and_set_again() {
     let adult = filter::eq(&MAIN_NAMES, "age", 18).unwrap();
     let choice = Cond::new(adult, string("a"), FilterValue::Null);
     for (default, expected) in [
+        // The rule stores null; a rule without a default has no such member.
+        (FilterValue::Null, "null"),
         (FilterValue::Bool(true), "true"),
         (
             FilterValue::Int(i64::MIN),

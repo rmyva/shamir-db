@@ -5,6 +5,7 @@ use crate::NamedError;
 /// Whether this request was carried out. An earlier one whose reply was lost is
 /// not part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// Nothing of it is left on the server: its code or the status of its
     /// transaction proves it.
@@ -24,6 +25,11 @@ impl Outcome {
             Self::Applied => "applied",
             Self::Unknown => "unknown",
         }
+    }
+
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        let all = [Self::NotApplied, Self::Applied, Self::Unknown];
+        all.into_iter().find(|outcome| outcome.as_str() == word)
     }
 }
 

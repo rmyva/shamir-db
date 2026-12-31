@@ -20,6 +20,7 @@ const LOOKUPS_AT_ONCE: usize = 16;
 
 /// Entries asked per trip when walking back from the newest version of a row.
 const WALK_BACK_BATCH: usize = 4;
+const WALK_BACK_MAX_BATCH: usize = 64;
 
 /// When a read was made whose versions are asked for.
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +46,9 @@ impl MvccStore {
     /// of `read` by then. Bytes that no version has are not stored yet: they
     /// count as the row of that version.
     ///
-    /// A row not written since costs nothing, another one a short lookup or two.
+    /// Rows with no supplied bytes and a cached version at or before `read`
+    /// cost nothing. A missing cell needs one history seek; supplied bytes may
+    /// require a backward walk through that row's later versions.
     /// Not [`history_of_many`](Self::history_of_many), which reads all rows
     /// between the first and the last one.
     pub async fn versions_of_read(
@@ -125,19 +128,48 @@ impl MvccStore {
             .find(|(_, value)| value == bytes)
             .map(|(version, _)| version);
         let above = undrained.unwrap_or(since).saturating_add(1);
-        let newer = self.inner.history.iter_range_stream_reverse(
-            Some(encode_version_key(key, above)),
-            Some(encode_version_key(key, u64::MAX)),
-            WALK_BACK_BATCH,
-        );
-        futures::pin_mut!(newer);
-        while let Some(batch) = newer.next().await {
-            for (physical, value) in batch? {
-                if let Some((original, version)) = decode_version_key(&physical) {
-                    if original == key && value == bytes {
-                        return Ok(Some(version));
+        if since == u64::MAX && undrained.is_none() {
+            return Ok(None);
+        }
+        let mut upper = u64::MAX;
+        let mut batch_size = WALK_BACK_BATCH;
+        loop {
+            let mut newer = self.inner.history.iter_range_stream_reverse(
+                Some(encode_version_key(key, above)),
+                Some(encode_version_key(key, upper)),
+                batch_size,
+            );
+            let mut oldest = None;
+            while let Some(batch) = newer.next().await {
+                for (physical, value) in batch? {
+                    if let Some((original, version)) = decode_version_key(&physical) {
+                        if original != key {
+                            continue;
+                        }
+                        oldest = Some(oldest.map_or(version, |old: u64| old.min(version)));
+                        if value.as_ref() == bytes.as_ref() {
+                            return Ok(Some(version));
+                        }
                     }
                 }
+                if oldest.is_some() && batch_size < WALK_BACK_MAX_BATCH {
+                    break;
+                }
+            }
+            if batch_size == WALK_BACK_MAX_BATCH {
+                break;
+            }
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if oldest <= above {
+                break;
+            }
+            // The range bounds are inclusive; continue strictly below the
+            // oldest version returned to avoid rereading that page boundary.
+            upper = oldest.saturating_sub(1);
+            if batch_size < WALK_BACK_MAX_BATCH {
+                batch_size = (batch_size * 2).min(WALK_BACK_MAX_BATCH);
             }
         }
         Ok(undrained)

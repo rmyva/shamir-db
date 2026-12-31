@@ -161,6 +161,18 @@ fn the_transport_gets_the_settings() {
     assert!(limits.dispatch_timeout > Duration::from_secs(60));
 }
 
+/// One host can use all requests of its key; it has at least 16 connections.
+#[test]
+fn an_address_may_have_as_many_connections_as_a_key_requests() {
+    for (requests, connections) in [(1, 16), (16, 16), (17, 17), (64, 64)] {
+        let cfg = enabled_with(&format!("max_requests_per_key: {requests}"));
+        let transport = cfg.security.jack_listener.transport(60);
+        let limits = *transport.expect("valid settings").limits();
+        assert_eq!(limits.requests_per_key(), requests);
+        assert_eq!(limits.max_per_address, connections);
+    }
+}
+
 #[test]
 fn disabled_jack_rejects_bad_address_audience_encryption_and_sizes() {
     for (body, needle) in [

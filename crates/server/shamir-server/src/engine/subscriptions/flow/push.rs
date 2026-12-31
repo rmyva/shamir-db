@@ -14,10 +14,15 @@ use shamir_query_types::subscribe::deliver_mode::DeliverMode;
 use shamir_query_types::subscription_wire::{
     encode_push, PushKind as WirePushKind, SubscriptionPush, SubscriptionWireError,
 };
+use shamir_query_types::wire::WireFaultCode;
 use shamir_tunables::instance_defaults::SLOW_CONSUMER_THRESHOLD;
 
 use super::reactive::{execute_reactive_batch, execute_reactive_call};
-use crate::subscriptions::payload::{make_event_data, make_keys_data};
+use crate::subscriptions::payload::{make_error_data, make_event_data, make_keys_data};
+
+/// Most bytes of an event frame around its data: the map head, the kind, both
+/// numbers at their longest and the head of the data.
+pub(crate) const EVENT_ENVELOPE_BYTES: usize = 29;
 
 /// Serialize ONE outer push frame (all five kinds) as the numeric
 /// `SubscriptionPush` struct root. The retry path re-pushes the SAME returned
@@ -140,6 +145,40 @@ pub(crate) async fn push_end(
 pub(crate) fn slow_consumer_frame(sub_id: u64, seq: &AtomicU64) -> Option<Vec<u8>> {
     let seq_now = seq.load(Ordering::Relaxed);
     encode_outer_frame(PushKind::SlowConsumer, sub_id, seq_now, None, None).ok()
+}
+
+/// The frame that names an event without room in a frame as the reason of the end.
+pub(crate) fn too_large_frame(sub_id: u64, seq: &AtomicU64) -> Option<Vec<u8>> {
+    let data = make_error_data(WireFaultCode::ResultTooLarge).ok()?;
+    let seq_now = seq.load(Ordering::Relaxed);
+    encode_outer_frame(PushKind::Event, sub_id, seq_now, Some(&data), None).ok()
+}
+
+/// Whether the connection can carry an event with `len` bytes of data at all.
+pub(crate) fn event_fits(push: &Arc<dyn PushSink>, len: usize) -> bool {
+    push.max_push_bytes()
+        .is_none_or(|max| len.saturating_add(EVENT_ENVELOPE_BYTES) <= max)
+}
+
+/// `data` of a change as the connection can carry it. The result of a reactive
+/// batch or call without room becomes the error `result_too_large`, and the
+/// stream goes on. `None` for a record without room: the stream has to end.
+pub(crate) fn data_with_room(
+    push: &Arc<dyn PushSink>,
+    deliver: &DeliverMode,
+    data: Arc<Vec<u8>>,
+) -> Option<Arc<Vec<u8>>> {
+    if event_fits(push, data.len()) {
+        return Some(data);
+    }
+    match deliver {
+        DeliverMode::Batch(_) | DeliverMode::Call(_) => {
+            make_error_data(WireFaultCode::ResultTooLarge)
+                .ok()
+                .map(Arc::new)
+        }
+        DeliverMode::Records | DeliverMode::Keys => None,
+    }
 }
 
 async fn push_terminal(push: &Arc<dyn PushSink>, seq: &AtomicU64, frame: Vec<u8>) {
@@ -339,8 +378,9 @@ pub(crate) async fn try_push_event(
 /// The journal gap of one repo is a REQUIRED frame: encoded here, retried
 /// through the repo's own delivery gate (`push_required_gated`) — a sink that
 /// rejects it is retried, the sequence advances once on acceptance — and a
-/// closed gate abandons it at once. The journal drain terminates right after
-/// the callback returns either way.
+/// closed gate abandons it at once. Returns `true` only if the gap was accepted;
+/// a closed gate, rejected preparation, or retry exhaustion returns `false`.
+/// The journal drain terminates right after the callback returns either way.
 pub(crate) async fn push_journal_gap(
     gate: &ChangelogDeliveryGate,
     push: &Arc<dyn PushSink>,
@@ -348,7 +388,7 @@ pub(crate) async fn push_journal_gap(
     seq: &AtomicU64,
     slow: &AtomicBool,
     at: u64,
-) {
+) -> bool {
     let frame = encode_outer_frame(
         PushKind::Gap,
         sub_id,
@@ -356,7 +396,8 @@ pub(crate) async fn push_journal_gap(
         None,
         Some(at),
     );
-    if let Ok(frame) = frame {
-        let _ = push_required_gated(gate, push, sub_id, seq, slow, frame).await;
+    match frame {
+        Ok(frame) => push_required_gated(gate, push, sub_id, seq, slow, frame).await,
+        Err(_) => false,
     }
 }

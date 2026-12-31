@@ -644,7 +644,7 @@ A read does not silently skip parts of a query: an unsupported combination is a 
 * `vector_similarity` without a ready index, inside `or`/`not`, and also in `delete`, `update`, `when` and a subscription is refused (see [06-search.md](./06-search.md)).
 * Outside `having` a filter cannot refer to a `select` result; `_id` is not available in a filter. `computed` takes `cmp` from `eq`, `ne`, `gt`, `gte`, `lt`, `lte` without `expr_args`.
 * A keyset key is only indexable scalars (not a list, not an object, not `NaN`). A cursor with `explain` is not created.
-* Keyset pagination `after` requires `ORDER BY` with one element for each key value and does not combine with `group_by`, aggregates or `distinct`.
+* For keyset page requirements and cursor behavior, see [Pages](../reference/OQL.md#pages).
 * The `ORDER BY` of a grouped query names a grouping field (or a path inside it), a selected field or a selected result (`count`, `sum_price`, a client alias). A group has no `_id`.
 
 ### MIN / MAX

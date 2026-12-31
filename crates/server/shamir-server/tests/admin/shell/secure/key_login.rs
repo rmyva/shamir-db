@@ -25,6 +25,9 @@ use super::harness::{
 /// The private-key seed as the shell takes it: 64 hex digits.
 const KEY_HEX: &str = "5151515151515151515151515151515151515151515151515151515151515151";
 
+/// The seed of a key that is enrolled from a file.
+const FILE_KEY_HEX: &str = "5252525252525252525252525252525252525252525252525252525252525252";
+
 /// A terminal answering each hidden prompt with the next prepared line.
 struct QueuedTerminal {
     lines: Mutex<VecDeque<Zeroizing<Vec<u8>>>>,
@@ -126,6 +129,17 @@ fn shell_key_login_after_enrollment_serves_requests() {
         client.close().await;
         keys.into_iter().next().expect("the enrolled key").kid
     });
+
+    // The explicit prompt is about the login: it is asked once, for the password.
+    let new_key = private_key_file(&fixture, FILE_KEY_HEX);
+    scripted(
+        &fixture,
+        &path,
+        &["--secret-prompt"],
+        &[fixture.canary.as_str()],
+        &format!("key enroll --label file --key-file {new_key} --yes\n"),
+    );
+
     // A leading newline: the edited profile may end without one.
     let kid_line = format!("\nkid: {kid}\n");
 
@@ -146,6 +160,23 @@ fn shell_key_login_after_enrollment_serves_requests() {
         )
     };
     assert_eq!(ping().exit_code, 0, "key login over IPC and a ping");
+
+    // Two sources of the one key of a login.
+    let both = [
+        "--auth",
+        "key",
+        "--secret-prompt",
+        "--key-file",
+        &key_file,
+        "--",
+        "ping",
+    ];
+    let refused = run_secret_process(&fixture, None, None, &[], &both);
+    assert_eq!(refused.exit_code, 6, "a file and a prompt for one key");
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("secret_source_conflict"),
+        "the refusal is typed"
+    );
 
     fixture.guard.mark("shell: key file readable by others");
     let repair = expose_to_others(&key_file);

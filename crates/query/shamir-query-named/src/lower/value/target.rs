@@ -23,7 +23,7 @@ thread_local! {
 
 /// What a path has reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Level {
+pub(crate) enum Level {
     /// The results of a nested body, by alias.
     Results,
     /// One such set of results per turn of a loop.

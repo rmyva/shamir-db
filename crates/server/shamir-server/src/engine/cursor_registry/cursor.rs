@@ -37,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use shamir_db::engine::table::TableRegistration;
-use shamir_query_named::ReplyPlan;
+use shamir_query_named::server::ReplyPlan;
 use shamir_query_types::read::ReadQuery;
 use shamir_tx::SnapshotGuard;
 use shamir_types::types::record_id::RecordId;

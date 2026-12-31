@@ -4,7 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use shamir_connect::common::crypto::Ed25519Keypair;
 use shamir_connect::common::time::ns;
+use shamir_server_security::jack_key_id;
 use shamir_transport_jack::{serve, JackServeDeps, JackServeError, JackServerConfig};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -63,10 +67,14 @@ pub(in crate::engine::server) async fn bind_jack_listener(
     let local_addr = listener
         .local_addr()
         .map_err(|error| BootError::Bind(format!("local_addr: {error}")))?;
+    // Public: what the callers pin, in the form of the command `jack-public-key`.
+    let answer_key = Ed25519Keypair::from_seed(&answer_seed).public_bytes();
     tracing::info!(
         local_addr = %local_addr,
         audience = %settings.audience,
         encryption = ?settings.encryption,
+        answer_key = %URL_SAFE_NO_PAD.encode(answer_key),
+        answer_key_id = %jack_key_id(&answer_key),
         "mcp-jack listener bound (experimental)"
     );
 

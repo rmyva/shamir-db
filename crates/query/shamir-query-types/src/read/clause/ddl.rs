@@ -129,9 +129,9 @@ pub enum DdlOpState {
     ///
     /// Written at the existing enriched-error sites (replaces the free-text
     /// `DbError::Internal` workaround from #967). The client may need to
-    /// call `TableManager::verify()`/`repair()` to recover. When the operation
-    /// had begun, the next open can still finish it, and the state changes to
-    /// [`SucceededViaCrashRecovery`](Self::SucceededViaCrashRecovery).
+    /// call `TableManager::verify()`/`repair()` to recover. Open-time recovery
+    /// may finish a begun operation, but sorted DROP/RENAME recovery does not
+    /// reconcile this status record.
     Failed {
         /// Typed failure only; prose is intentionally not sent on the wire.
         fault: crate::wire::WireFault,

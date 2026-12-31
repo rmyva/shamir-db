@@ -270,6 +270,7 @@ impl TableManager {
         self.ensure_attached()?;
         let old_id = self.intern_string(old_name).await?;
         let new_id = self.intern_string(new_name).await?;
+        self.interner.persist().await?;
         let kind = self.rename_kind(old_id, old_name, new_name).await;
 
         if old_id == new_id {
@@ -678,19 +679,6 @@ impl TableManager {
                 )
                 .await;
             self.write_domain.sync_wal().await?;
-
-            // #1066: `new_id` (interned above via `self.intern_string(new_name)`
-            // at the top of this function) MUST be durable BEFORE anything
-            // below references it — otherwise a crash before the interner's
-            // next incidental persist leaves `new_name`'s interned id
-            // unrecoverable, and a FRESH interner minted on restart can
-            // assign that SAME numeric id to a completely different string
-            // (the interner's id counter resumes from the last persisted
-            // entry). `recover_index2_renames` would then silently compare
-            // against the wrong string. Mirrors `create_index`/
-            // `create_unique_index_body`'s own `self.interner.persist()`
-            // call before publishing a newly-interned name.
-            self.interner.persist().await?;
 
             // Re-resolve the backend to get its u32 descriptor id — reuse
             // the SAME lookup `is_index2` was computed from above (by

@@ -17,7 +17,7 @@ pub(crate) const EXPRESSIONS: [&str; 7] = [
 
 /// Members of the event of a subscription, in the order of their numbers
 /// (`ReactiveEventField` in `filter_value.rs`).
-const EVENT_MEMBERS: [&str; 4] = ["table", "op", "key", "commit_version"];
+pub(crate) const EVENT_MEMBERS: [&str; 4] = ["table", "op", "key", "commit_version"];
 
 /// Variants of `FilterValue` (`filter_value.rs`).
 mod id {
