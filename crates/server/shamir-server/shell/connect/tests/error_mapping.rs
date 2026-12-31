@@ -452,7 +452,8 @@ fn unrecognized_server_code_does_not_escape_the_bounded_outcome() {
         fault: None,
         outcome: LostOutcome::Unknown,
     });
-    assert_eq!(mapped, ShellError::OutcomeUnknown);
+    // The server has answered, so it is not the error of a lost reply.
+    assert_eq!(mapped, ShellError::OutcomeUnknownWithCode(None));
     assert_eq!(mapped.server_code(), None);
     assert_eq!(mapped.code(), "outcome_unknown");
 }
