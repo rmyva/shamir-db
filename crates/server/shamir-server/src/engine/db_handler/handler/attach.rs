@@ -188,12 +188,12 @@ impl SlowExecute<'_> {
         tracing::warn!(
             elapsed_us = elapsed_us,
             threshold_us = threshold_us,
-            db = log_text(self.db).as_str(),
+            db = %log_text(self.db),
             user = self.user,
             queries = self.queries,
             request_exec_id = self.request_exec_id,
             client_rid = ?self.client_rid,
-            outcome = log_text(outcome).as_str(),
+            outcome = %log_text(outcome),
             "slow query",
         );
     }
@@ -242,7 +242,7 @@ impl ShamirDbHandler {
             elapsed_us = elapsed_us,
             threshold_us = self.slow_query.threshold_us,
             request = slow.request,
-            db = log_text(slow.db).as_str(),
+            db = %log_text(slow.db),
             user = slow.user,
             queries = slow.queries,
             client_rid = ?slow.client_rid,

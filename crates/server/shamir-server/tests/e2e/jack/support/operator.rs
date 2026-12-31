@@ -17,9 +17,6 @@ use zeroize::Zeroizing;
 
 use super::program::{ADMIN, PASSWORD, PATIENCE};
 
-/// The group of the guide that the accounts of agents are in.
-const AGENTS: &str = "agents";
-
 pub(in crate::jack) struct Operator {
     client: Client,
 }
@@ -92,32 +89,55 @@ impl Operator {
         assert_eq!(revoked.expect("revoke the key"), kid);
     }
 
-    /// Let `user` read `table` and nothing else, by the recipe of the guide: the
-    /// group of the agents has the way to the table, everybody else has nothing.
-    pub(in crate::jack) async fn open_for_agents(&self, table: &str, user: &str) {
-        self.change(ddl::create_group(AGENTS)).await;
+    /// The recipe of the guide for a database that only its owner uses: a new
+    /// `group` with `user` in it may read `table`, and everybody else has nothing.
+    pub(in crate::jack) async fn open_for_group(&self, table: &str, group: &str, user: &str) {
+        let group = self.group_of(group, user).await;
+        for (resource, mode) in [
+            (res::database("app"), 0o750),
+            (res::store("app", "main"), 0o710),
+            (res::table("app", "main", table), 0o750),
+        ] {
+            self.chgrp(resource.clone(), group).await;
+            self.chmod(resource, mode).await;
+        }
+    }
+
+    /// The recipe of the guide for a database that others use through a group of
+    /// theirs: the same for `table`, and theirs keeps what it has.
+    pub(in crate::jack) async fn open_shared_for_group(
+        &self,
+        table: &str,
+        group: &str,
+        user: &str,
+    ) {
+        let group = self.group_of(group, user).await;
+        self.chmod(res::database("app"), 0o755).await;
+        self.chmod(res::store("app", "main"), 0o711).await;
+        let table = res::table("app", "main", table);
+        self.chgrp(table.clone(), group).await;
+        self.chmod(table, 0o750).await;
+    }
+
+    /// The id of a new group with `user` in it.
+    async fn group_of(&self, name: &str, user: &str) -> u64 {
+        self.change(ddl::create_group(name)).await;
         let users = self.client.list_users("app").await;
         let users = users.expect("list the accounts");
         let user = users.iter().find(|known| known.name == user);
         let user = user.expect("the account").principal64;
         let tree = self.client.access_tree("app").await;
         let groups = tree.expect("list the groups").principals.groups;
-        let group = groups.iter().find(|known| known.name == AGENTS);
+        let group = groups.iter().find(|known| known.name == name);
         let group = group.expect("the group").id;
-        self.change(ddl::add_group_member(GroupRef::Id { id: group }, user))
-            .await;
-        for (resource, mode) in [
-            (res::database("app"), 0o750),
-            (res::store("app", "main"), 0o710),
-            (res::table("app", "main", table), 0o750),
-        ] {
-            let changed = self
-                .client
-                .chgrp("app", resource.clone(), Some(group))
-                .await;
-            changed.expect("change the group");
-            self.chmod(resource, mode).await;
-        }
+        let member = ddl::add_group_member(GroupRef::Id { id: group }, user);
+        self.change(member).await;
+        group
+    }
+
+    async fn chgrp(&self, resource: ResourceRef, group: u64) {
+        let changed = self.client.chgrp("app", resource, Some(group)).await;
+        changed.expect("change the group");
     }
 
     async fn change(&self, op: impl Signable) {

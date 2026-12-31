@@ -64,13 +64,17 @@ What changed for those who built from source before is in
   to look at when it fails. The protocol is in
   [TRANSPORT_JACK.md](docs/guide-docs/client-server-protocol-spec/TRANSPORT_JACK.md).
 - The server program is tested over real sockets with the Rust client of mcp-jack, on Linux and
-  Windows, and with its npm client through `toNamedRequest` and `fromNamedReply`.
+  Windows.
 - The log line `mcp-jack listener bound` names the key that callers pin, as `answer_key` with
   `answer_key_id`. No stop of the server is needed any more to learn it; `jack-public-key` stays.
 - One address may have as many connections at once as a key requests (`max_requests_per_key`), at
   least 16. Before, a higher setting had no effect for callers on one host.
 - Shell: `key enroll --key-file` works together with `--secret-prompt`, which asks for the login
   password only. Before, it was refused with `secret_source_conflict`.
+- Server log: a text of a request that a line about a refusal repeats is one quoted text, and no
+  value of any line can hold a line break or another control character: they are escaped. Before,
+  the name of a database that is not there could write a whole line that looked like one of the
+  server.
 - QUIC: a server that stops while a handshake ends closes the connection with code 1, no longer
   with the code 0 of an ordinary end.
 

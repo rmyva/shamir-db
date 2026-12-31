@@ -124,7 +124,9 @@ encrypted by mcp-jack. What the server answers to a verified request is signed w
 separate key that the caller has pinned; refusals before that check are unsigned, and
 the caller must not believe more of them than their status. Whoever holds the key file
 acts as the account and can enroll further login keys for it, so revoking the known key
-does not lock out a thief: revoke every active key of the account, or drop the account.
+does not lock out a thief. Dropping the account does. Revoking its keys one by one works
+only after the thief is cut off from the server: he can enroll another key between two
+revocations.
 A request cannot be replayed, also not after a restart; the exception is an unencrypted
 request of `encryption: optional`, when the clock of the server was ahead and was set
 back before a restart. Details and the limits of these promises:

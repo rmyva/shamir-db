@@ -1,3 +1,5 @@
+use crate::core::bounded_text::log_text;
+
 use super::{AccessError, Action, Actor, Mode, Perm, PermClass, ResourceMeta, ResourcePath};
 
 /// Map an [`Action`] to the [`Perm`] bit it checks in the mode word.
@@ -75,9 +77,6 @@ pub fn permits(actor: &Actor, meta: &ResourceMeta, action: Action, in_group: boo
 /// This function was named `authorize` until the #546 hardening pass;
 /// it was renamed to make this no-op trace role unmistakable at call sites.
 pub fn trace_access(actor: &Actor, path: &ResourcePath, action: Action) -> Result<(), AccessError> {
-    log::trace!(
-        "shomer: {actor} {action} on {}",
-        super::escape_resource_diagnostic(&path.to_string())
-    );
+    log::trace!("shomer: {actor} {action} on {}", log_text(path));
     Ok(())
 }

@@ -4,6 +4,7 @@ use shamir_query_types::batch::{ResultEncoding, TransactionStatus};
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::{OpSlot, RefStep};
 use shamir_types::access::{trace_access, Action};
+use shamir_types::core::bounded_text::log_text;
 use shamir_types::core::own_frame::on_heap;
 
 use super::super::runner::{DataArm, QueryRunner};
@@ -552,7 +553,11 @@ impl<'a> QueryRunner<'a> {
                     if crate::query::batch::exec_scope::is_request_cancelled(&e) {
                         return self.scope.check().and(Err(BatchError::Cancelled));
                     }
-                    log::warn!("temporal read: drain_all {}: {e}", table_ref.repo);
+                    log::warn!(
+                        "temporal read: drain_all {}: {}",
+                        log_text(&table_ref.repo),
+                        log_text(&e)
+                    );
                 }
             }
         }
