@@ -4,8 +4,12 @@ use shamir_query_types::read::QueryRecord;
 use shamir_query_types::write::DVal;
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::server::{BootstrapMode, ServerLauncher};
+use shamir_test_diag::{try_install_global_tracing_ring, FlakeGuard};
+use std::time::Duration;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
+
+const GROUP_GRANT_WATCHDOG: Duration = Duration::from_secs(150);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permission_deny_allow_by_mode() {
@@ -186,10 +190,21 @@ async fn permission_deny_allow_by_mode() {
 /// §8.6 warmup rate (/4 = 250/sec) does not throttle multi-login.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn permission_group_grant() {
+    let tracing_ring = try_install_global_tracing_ring();
+    let guard = FlakeGuard::with_watchdog("permission_group_grant", GROUP_GRANT_WATCHDOG);
+    guard.note(
+        "tracing ring",
+        if tracing_ring {
+            "installed"
+        } else {
+            "not installed (a global subscriber was already set)"
+        },
+    );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let temp = TempDir::new().expect("tempdir");
     let config = make_test_config(&temp);
+    let data_dir = config.data_dir.clone();
 
     let admin_pw = b"admin-password".to_vec();
     let bootstrap = BootstrapMode::Password {
@@ -207,8 +222,10 @@ async fn permission_group_grant() {
         Err(e) => panic!("launcher boot failed: {e}"),
     };
     let server_addr = handle.first_tls_exporter_addr().expect("bound address");
+    guard.mark("server up");
     let (admin_sid, mut admin_r, mut admin_w, mut admin_rid) =
         scram_login(server_addr, "admin", &admin_pw).await;
+    guard.mark("admin logged in");
 
     let db_name = "gtest";
     let table_name = "shared";
@@ -226,6 +243,7 @@ async fn permission_group_grant() {
         "create_db: {:?}",
         resp
     );
+    guard.mark("database created");
 
     let resp = roundtrip(
         &create_repo_table_req(db_name, table_name),
@@ -240,6 +258,7 @@ async fn permission_group_grant() {
         "setup: {:?}",
         resp
     );
+    guard.mark("repository and table created");
     let scope = main_scope(
         db_name,
         admin_sid,
@@ -248,6 +267,7 @@ async fn permission_group_grant() {
         &mut admin_r,
     )
     .await;
+    guard.mark("dictionary read");
 
     // G.4c: new objects default to enforced (0o700, owner=System since admin
     // is superuser). The group-grant test must let a group member traverse the
@@ -266,6 +286,7 @@ async fn permission_group_grant() {
         "chmod_db: {:?}",
         resp
     );
+    guard.mark("database mode set");
     let resp = roundtrip(
         &chmod_store_batch(admin_sid, db_name, "main", 0o755),
         admin_sid,
@@ -279,6 +300,7 @@ async fn permission_group_grant() {
         "chmod_store: {:?}",
         resp
     );
+    guard.mark("store mode set");
 
     // Create two non-admin users: bob (member) and carol (non-member).
     // Capture bob's directory-minted user_id bytes from the UserCreated
@@ -318,6 +340,9 @@ async fn permission_group_grant() {
             DbResponse::UserCreated { name: _, user_id } => {
                 if name == "bob" {
                     bob_user_id = Some(user_id);
+                    guard.mark("bob created");
+                } else {
+                    guard.mark("carol created");
                 }
             }
             other => panic!("create {name}: unexpected response {other:?}"),
@@ -360,6 +385,7 @@ async fn permission_group_grant() {
         }
         _ => panic!("unexpected"),
     };
+    guard.mark("group created");
 
     // Add bob to the group using bob's REAL principal64 id — projected from
     // the directory-minted user_id bytes returned by CreateScramUser, NOT a
@@ -382,6 +408,7 @@ async fn permission_group_grant() {
         "add_member: {:?}",
         resp
     );
+    guard.mark("bob added to group");
 
     // chgrp the table to the group
     let resp = roundtrip(
@@ -397,6 +424,7 @@ async fn permission_group_grant() {
         "chgrp: {:?}",
         resp
     );
+    guard.mark("table group set");
 
     // chmod: owner rwx + group r-x + other --- (0o750)
     let resp = roundtrip(
@@ -412,19 +440,24 @@ async fn permission_group_grant() {
         "chmod: {:?}",
         resp
     );
+    guard.mark("table mode set");
 
     // --- Bob (group member) reads → ALLOWED ---
     let (bob_sid, mut bob_r, mut bob_w, mut bob_rid) =
         scram_login(server_addr, "bob", &bob_pw).await;
+    guard.mark("bob logged in");
 
-    let resp = roundtrip(
+    let resp = roundtrip_with_read_diagnostics(
         &declared(read_req(db_name, table_name), &scope),
         bob_sid,
         &mut bob_rid,
         &mut bob_w,
         &mut bob_r,
+        &guard,
+        data_dir,
     )
     .await;
+    guard.mark("Bob read answered");
     assert!(
         matches!(resp, DbResponse::Batch { .. }),
         "bob (group member) should be allowed: {:?}",

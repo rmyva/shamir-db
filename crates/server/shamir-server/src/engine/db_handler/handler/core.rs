@@ -718,16 +718,16 @@ impl ShamirDbHandler {
                 roles,
                 hmac,
             } => {
-                let _maintenance = on_heap(|| self.maintenance_admission()).await;
+                let maintenance = on_heap(|| self.maintenance_admission()).await;
                 on_heap(|| {
                     create_scram_user(
                         self.admin.as_ref(),
                         session,
+                        maintenance,
                         name,
                         password,
                         roles,
-                        hmac,
-                        top_level_canonical,
+                        (hmac, top_level_canonical),
                     )
                 })
                 .await

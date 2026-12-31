@@ -32,7 +32,7 @@ async fn replace_main(db: &ShamirDb, control: &ReplicationControlGuard<'_>) {
         .remove_repo_locked("testdb", "main", control)
         .await
         .expect("drop repo"));
-    db.add_repo_as_with_durability_locked(
+    db.add_repo_as_with_durability_locked::<false>(
         "testdb",
         main_repo(),
         crate::access::Actor::System,

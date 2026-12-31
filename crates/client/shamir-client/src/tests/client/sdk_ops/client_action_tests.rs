@@ -411,7 +411,7 @@ fn refused(request: &DbRequest, code: &str) -> ClientError {
 }
 
 #[test]
-fn unlisted_write_requests_are_unknown_on_lost_reply_and_keep_atomic_refusals_known() {
+fn requests_without_a_reply_are_unknown_and_refusals_follow_the_common_rule() {
     let commit = DbRequest::TxCommit {
         query_version: 1,
         visibility_wait: None,
@@ -430,12 +430,14 @@ fn unlisted_write_requests_are_unknown_on_lost_reply_and_keep_atomic_refusals_kn
         let lost = ClientError::RequestTimeout(Duration::from_secs(1), LostOutcome::Unknown)
             .of_request(request);
         assert!(lost.is_outcome_unknown());
-
-        let refused = db("unknown_table").of_request(request);
-        assert!(!refused.is_outcome_unknown());
-        let after_ops = db("result_too_large").of_request(request);
-        assert!(after_ops.is_outcome_unknown());
     }
+    // A refused commit may follow one whose reply was lost; a transaction that
+    // did not open leaves nothing.
+    for code in ["unknown_table", "result_too_large"] {
+        assert!(refused(&commit, code).is_outcome_unknown(), "{code}");
+        assert!(!refused(&begin, code).is_outcome_unknown(), "{code}");
+    }
+    assert!(!refused(&commit, "tx_rollback_only").is_outcome_unknown());
 }
 
 #[test]

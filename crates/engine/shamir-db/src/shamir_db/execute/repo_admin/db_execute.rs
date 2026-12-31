@@ -132,7 +132,9 @@ impl ShamirDb {
         let observe = |path: &ResourcePath, action: Action| names.capture(path, action);
         let auth = self
             .authorize_batch_observed(request, actor, db_name, &observe)
-            .await?
+            .await?;
+        log::debug!("batch rights checked after authorization");
+        let auth = auth
             .with_policy(options.policy)
             .with_cancel_handle(options.cancel);
         // S5c-X PR8b: ordinary READS of a quarantined (`resync_required`)

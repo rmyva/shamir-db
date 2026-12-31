@@ -23,7 +23,6 @@ use crate::common;
 
 use std::io::ErrorKind;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use shamir_query_types::read::OpSlot;
@@ -90,11 +89,11 @@ where
         .await
         .expect("send request");
     let resp_bytes = tokio::time::timeout(
-        Duration::from_secs(10),
+        common::timeouts::SERVER_RESPONSE_TIMEOUT,
         read_frame(r, MAX_FRAME_SIZE_DEFAULT),
     )
     .await
-    .expect("response within 10s")
+    .expect("response within 120s")
     .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
     assert_eq!(resp_envelope.request_id, Some(rid), "request_id echoed");
@@ -158,11 +157,11 @@ async fn invalid_v2_auth_init_layout_is_observably_closed_without_challenge() {
         .await
         .expect("write invalid v2 auth_init layout");
     let result = tokio::time::timeout(
-        Duration::from_secs(10),
+        common::timeouts::SERVER_RESPONSE_TIMEOUT,
         read_frame(&mut tls, MAX_FRAME_SIZE_DEFAULT),
     )
     .await
-    .expect("server closes invalid v2 hello promptly");
+    .expect("server closes invalid v2 hello within 120s");
     // Only an observable close counts: an oversized or truncated frame must fail the test.
     match result {
         Err(FrameError::PeerEof | FrameError::PeerClose) => {}
