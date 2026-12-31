@@ -340,7 +340,10 @@ fn interactive_loop(
         // 130 instead of falling back into the input loop; only `log --follow`
         // takes it as its end, shows its lines and falls back.
         let interrupted = matches!(result, Err(ShellError::Interrupted));
-        if matches!(result, Err(ShellError::ConfirmationRequired)) {
+        if matches!(
+            result,
+            Err(ShellError::ConfirmationRequired | ShellError::StoredNameMismatch)
+        ) {
             declined = Some(ShellError::ConfirmationRequired.exit());
         }
         let exit = output::emit_human(&mut *ctx.stderr, id, result);

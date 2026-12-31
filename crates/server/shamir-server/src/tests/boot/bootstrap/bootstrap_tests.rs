@@ -483,6 +483,103 @@ fn a_first_superuser_whose_flush_fails_keeps_usable_token_and_record() {
     assert_eq!(fs::read(&token_path).unwrap(), token_password);
 }
 
+/// A stale token row is replaced only after proving its tracked file still
+/// matches the record. Unrelated contents and a live token owner remain intact.
+#[test]
+fn orphan_token_restart_replaces_only_its_matching_file_and_record() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let meta = ServerMetaStore::open_or_init(dir.path().join("server_meta")).unwrap();
+    let token_path = dir.path().join(BOOTSTRAP_TOKEN_FILE);
+
+    // Seed an orphaned record from an account removed after a previous boot.
+    let old_token = "A".repeat(43);
+    fs::write(&token_path, old_token.as_bytes()).expect("seed token file");
+    meta.set_bootstrap_token(
+        "removed-user",
+        sha256(old_token.as_bytes()),
+        u64::MAX,
+        token_path.clone(),
+    )
+    .expect("seed orphan token record");
+
+    // A mismatching file is not ours to delete, and the record remains intact.
+    fs::write(&token_path, b"operator-owned replacement").expect("replace with unrelated file");
+    let refused = crate::bootstrap::ensure_superuser_with_token_record(
+        &user_dir,
+        dir.path(),
+        "replacement-admin",
+        BootstrapPolicy::RandomToken(None),
+        &fast_kdf(),
+        &meta,
+        100,
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::bootstrap::BootstrapError::TokenOutstanding(_))
+    ));
+    assert_eq!(
+        fs::read(&token_path).unwrap(),
+        b"operator-owned replacement"
+    );
+    assert_eq!(meta.bootstrap_username().as_deref(), Some("removed-user"));
+    assert!(user_dir.user_id("replacement-admin").is_none());
+    assert!(meta.bootstrap_token_active());
+
+    // Restoring the exact file proves it belongs to the orphan record. A new
+    // token may then replace that file and its lifecycle record as one restart.
+    fs::write(&token_path, old_token.as_bytes()).expect("restore matching token file");
+    let created = crate::bootstrap::ensure_superuser_with_token_record(
+        &user_dir,
+        dir.path(),
+        "replacement-admin",
+        BootstrapPolicy::RandomToken(None),
+        &fast_kdf(),
+        &meta,
+        200,
+    )
+    .expect("replace the orphaned token");
+    let BootstrapOutcome::Created {
+        token: Some(new_token),
+        token_path: Some(new_path),
+    } = created
+    else {
+        panic!("expected replacement account, got {created:?}");
+    };
+    assert_eq!(new_path, token_path);
+    assert_ne!(new_token.as_bytes(), old_token.as_bytes());
+    assert_eq!(fs::read(&token_path).unwrap(), new_token.as_bytes());
+    assert_eq!(
+        meta.bootstrap_username().as_deref(),
+        Some("replacement-admin")
+    );
+    assert!(meta.bootstrap_token_active());
+    assert!(user_dir.user_id("replacement-admin").is_some());
+
+    // After the restart replaces a dead owner, this matching live owner must
+    // not have its new token file or record touched by another bootstrap.
+    let record_before = fs::read(&token_path).unwrap();
+    let live_refused = crate::bootstrap::ensure_superuser_with_token_record(
+        &user_dir,
+        dir.path(),
+        "second-admin",
+        BootstrapPolicy::RandomToken(None),
+        &fast_kdf(),
+        &meta,
+        300,
+    );
+    assert!(matches!(
+        live_refused,
+        Err(crate::bootstrap::BootstrapError::TokenOutstanding(_))
+    ));
+    assert_eq!(fs::read(&token_path).unwrap(), record_before);
+    assert_eq!(
+        meta.bootstrap_username().as_deref(),
+        Some("replacement-admin")
+    );
+    assert!(user_dir.user_id("second-admin").is_none());
+}
+
 /// A pre-existing token path and an outstanding token belonging to another
 /// account are never replaced by bootstrap.
 #[test]

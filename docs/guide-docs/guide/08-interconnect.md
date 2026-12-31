@@ -384,7 +384,11 @@ writes**.
   the subscription does not start: it stays `active` and receives nothing.
   `status_message` then begins with `start failed:` and names the reason, and the
   server tries again every 10 seconds. A profile with the old Pull destinations
-  repairs it, and the message goes away.
+  repairs it, and the message goes away. When a start is deferred (for example,
+  by a valid lease or a catalogue flush failure), `status_message` records the
+  current `start deferred:` reason and clears it once the subscription starts.
+  A note from an older binding generation cannot overwrite or clear the current
+  binding's status.
 * **Field names travel with the events.** Record values are keyed by the
   leader's interner ids; each event carries the name of every id its records
   use, and the follower rewrites them into its own dictionary. An event that

@@ -134,18 +134,6 @@ fn principal_if_name_matches(
     (state.username == stored).then(|| principal((principal64(user_id), state)))
 }
 
-impl DirectoryPorts {
-    #[cfg(test)]
-    fn state_by_id_checked_name(
-        &self,
-        user_id: &[u8; 16],
-        expected: &str,
-    ) -> Option<PrincipalInfo> {
-        let state = self.dir.state_by_user_id(user_id)?;
-        (state.username == expected).then(|| principal((principal64(*user_id), state)))
-    }
-}
-
 impl PrincipalResolver for DirectoryPorts {
     fn resolve(&self, principal64_key: u64) -> Option<PrincipalInfo> {
         let state = self.dir.resolve_by_principal64(principal64_key)?;
@@ -169,7 +157,7 @@ impl PrincipalResolver for DirectoryPorts {
 }
 
 #[cfg(test)]
-#[path = "ports_tests.rs"]
+#[path = "replication/tests/ports_tests.rs"]
 mod tests;
 
 #[async_trait::async_trait]

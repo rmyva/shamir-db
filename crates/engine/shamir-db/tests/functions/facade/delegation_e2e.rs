@@ -595,7 +595,7 @@ async fn revoke_role_other_error_maps_to_query_code() {
 
 /// A `UserAdminPort` whose `create_user` fails with the caller-supplied
 /// message. `drop_user`/`grant_role`/`revoke_role`/`set_superuser` are
-/// unused by these tests and just succeed trivially.
+/// unused by these tests; unexpected role calls fail explicitly.
 struct FailingCreateUserPort {
     message: String,
     kind: PortErrorKind,
@@ -615,19 +615,11 @@ impl UserAdminPort for FailingCreateUserPort {
     async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
         Ok(false)
     }
-    async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
-        self.role_calls
-            .lock()
-            .unwrap()
-            .push((user.to_owned(), role.to_owned(), true));
-        Ok(())
+    async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+        Err(PortError::other("unexpected grant_role call"))
     }
-    async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
-        self.role_calls
-            .lock()
-            .unwrap()
-            .push((user.to_owned(), role.to_owned(), false));
-        Ok(())
+    async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+        Err(PortError::other("unexpected revoke_role call"))
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
         Ok(())

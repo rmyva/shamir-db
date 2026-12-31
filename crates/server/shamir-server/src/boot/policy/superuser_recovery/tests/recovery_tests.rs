@@ -317,6 +317,17 @@ fn only_an_existing_enabled_superuser_is_recovered() {
 #[test]
 fn a_superuser_is_recovered_under_its_stored_name() {
     let temp = data_dir();
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let old_token = "B".repeat(43);
+    std::fs::write(&token_file, old_token.as_bytes()).expect("token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            "root",
+            shamir_connect::common::crypto::sha256(old_token.as_bytes()),
+            u64::MAX,
+            token_file.clone(),
+        )
+        .expect("token record");
 
     let report = run(temp.path(), &args("ROOT"), &kdf_config(), || true).expect("recovery");
 
@@ -325,8 +336,68 @@ fn a_superuser_is_recovered_under_its_stored_name() {
         meta(temp.path()).bootstrap_username().as_deref(),
         Some("root")
     );
+    assert!(
+        !token_file.exists(),
+        "the replaced matching file is removed"
+    );
     let entries = FjallAuditAppender::read_log_for_verify(temp.path()).expect("audit log");
     assert!(entries.iter().all(|entry| entry.user == "root"));
+}
+
+#[test]
+fn recovery_replaces_an_orphaned_token_record_and_only_its_matching_file() {
+    let temp = data_dir();
+    let removed_user = "removed-user";
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let orphan_token = "A".repeat(43);
+    std::fs::write(&token_file, orphan_token.as_bytes()).expect("orphan token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            removed_user,
+            shamir_connect::common::crypto::sha256(orphan_token.as_bytes()),
+            1,
+            token_file.clone(),
+        )
+        .expect("orphan record");
+
+    let report = run(temp.path(), &args("root"), &kdf_config(), || true)
+        .expect("recovery replaces orphan token record");
+    assert_eq!(report.user, "root");
+    assert_ne!(report.token.as_bytes(), orphan_token.as_bytes());
+    assert!(!token_file.exists(), "the matched orphan file is retired");
+    assert_eq!(
+        meta(temp.path()).bootstrap_username().as_deref(),
+        Some("root")
+    );
+}
+
+#[test]
+fn recovery_does_not_delete_unrelated_orphan_token_file() {
+    let temp = data_dir();
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let orphan_token = "A".repeat(43);
+    std::fs::write(&token_file, b"operator-owned file").expect("unrelated token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            "removed-user",
+            shamir_connect::common::crypto::sha256(orphan_token.as_bytes()),
+            1,
+            token_file.clone(),
+        )
+        .expect("orphan record");
+    let root_before = record(temp.path(), "root");
+
+    let refused = run(temp.path(), &args("root"), &kdf_config(), || true);
+    assert!(matches!(refused, Err(RecoveryError::TokenFileMismatch(_))));
+    assert_eq!(std::fs::read(&token_file).unwrap(), b"operator-owned file");
+    assert_eq!(
+        record(temp.path(), "root").stored_key.0,
+        root_before.stored_key.0
+    );
+    assert_eq!(
+        meta(temp.path()).bootstrap_username().as_deref(),
+        Some("removed-user")
+    );
 }
 
 #[test]

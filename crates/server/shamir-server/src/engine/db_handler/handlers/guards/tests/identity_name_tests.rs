@@ -123,20 +123,29 @@ fn exact_legacy_name_wins_before_common_form() {
         directory.stored_name("Alice").unwrap().as_deref(),
         Some("Alice")
     );
-    assert_eq!(directory.resolve_by_name("Alice").unwrap().name, "Alice");
+    let stored = directory.stored_name("Alice").unwrap().unwrap();
+    assert_eq!(stored, "Alice");
+    let user_id = directory.user_id(&stored).expect("legacy account ID");
+    assert_eq!(
+        directory.state_by_user_id(&user_id).unwrap().username,
+        "Alice"
+    );
 }
 
 #[test]
 fn common_form_name_lookup_chooses_stored_common_account() {
-    let (_temp, directory, _admin, _) = fixture();
-    let common = directory
-        .insert("alice".to_owned(), test_record())
-        .expect("insert common account");
-    let resolved = directory
-        .resolve_by_name("ALICE")
+    let (_temp, directory, _admin, common) = fixture();
+    let stored = directory
+        .stored_name("ALICE")
+        .expect("common-form lookup succeeds")
         .expect("common account resolves");
-    assert_eq!(resolved.name, "alice");
-    assert_eq!(resolved.user_id, common);
+    assert_eq!(stored, "alice");
+    let user_id = directory.user_id(&stored).expect("common account ID");
+    let state = directory
+        .state_by_user_id(&user_id)
+        .expect("common account state");
+    assert_eq!(state.username, stored);
+    assert_eq!(user_id, common);
 }
 
 fn test_record() -> shamir_connect::server::user_record::UserRecord {

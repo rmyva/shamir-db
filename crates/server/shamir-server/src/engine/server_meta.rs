@@ -617,6 +617,21 @@ impl ServerMetaStore {
             .and_then(|p| p.bootstrap_token_path)
     }
 
+    pub(crate) fn bootstrap_token_file_record(
+        &self,
+    ) -> Result<Option<(PathBuf, [u8; 32])>, MetaError> {
+        let Some((path, hash)) = self
+            .read_blob::<PersistedBootstrap>(KEY_BOOTSTRAP)?
+            .and_then(|p| Some((p.bootstrap_token_path?, p.bootstrap_token_hash?)))
+        else {
+            return Ok(None);
+        };
+        let hash = hash.as_slice().try_into().map_err(|_| {
+            MetaError::Encoding("bootstrap token hash must contain exactly 32 bytes".into())
+        })?;
+        Ok(Some((path, hash)))
+    }
+
     /// True iff a bootstrap-token hash is present AND its expiry has
     /// passed (`bootstrap_token_expires_at_ns <= now_ns`). Deliberately
     /// narrower than [`Self::bootstrap_token_active`], which only checks
@@ -945,10 +960,7 @@ impl ServerMetaStore {
         self.persist()
     }
 
-    /// TEST-ONLY: overwrite the raw bytes under `KEY_BOOTSTRAP` with garbage,
-    /// bypassing the `put` encode path, so the next
-    /// `read_blob::<PersistedBootstrap>` hits a REAL `rmp_serde` decode error.
-    /// Used by the F-38 fail-closed TTL-gate test.
+    /// Test-only bootstrap-row corruption helper.
     #[cfg(test)]
     pub(crate) fn corrupt_bootstrap_blob_for_test(&self) {
         self.meta

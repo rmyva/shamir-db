@@ -39,15 +39,32 @@ fn name_resolution_checks_the_lookup_state_username() {
     let dir = Arc::new(FjallUserDirectory::open(temp.path().join("users")).expect("directory"));
     dir.insert("Alice".to_owned(), record())
         .expect("insert legacy");
-    let ports = make_ports(dir.clone());
+    let ports = make_ports(dir);
     let resolved = ports
         .resolve_by_name("Alice")
         .expect("resolved exact legacy account");
     assert_eq!(resolved.name, "Alice");
 }
 
+#[test]
+fn name_resolution_rejects_a_damaged_index_name_mismatch() {
+    let temp = TempDir::new().expect("tempdir");
+    let dir = FjallUserDirectory::open(temp.path().join("users")).expect("directory");
+    let alice = dir
+        .insert("Alice".to_owned(), record())
+        .expect("insert Alice");
+    dir.insert("Bob".to_owned(), record()).expect("insert Bob");
+
+    // A damaged reverse index could pair Alice's stored name and ID with
+    // another user's state. Exercise the same guard used by resolve_by_name.
+    let mismatched_state = dir
+        .state_by_user_id(&dir.user_id("Bob").expect("Bob user ID"))
+        .expect("Bob state");
+    assert!(super::principal_if_name_matches("Alice", alice, mismatched_state).is_none());
+}
+
 #[tokio::test]
-async fn drop_port_removes_only_the_resolved_stored_name() {
+async fn drop_port_removes_only_the_exact_resolved_stored_name() {
     let temp = TempDir::new().expect("tempdir");
     let dir = Arc::new(FjallUserDirectory::open(temp.path().join("users")).expect("directory"));
     let old = dir

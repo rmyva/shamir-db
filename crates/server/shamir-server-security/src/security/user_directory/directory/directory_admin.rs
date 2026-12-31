@@ -15,6 +15,7 @@ use shamir_connect::common::error::{Error, Result};
 use shamir_connect::server::user_record::UserRecord;
 
 use super::super::record::{strict_decode_user, PersistedUser};
+use super::is_login_form_name;
 use super::FjallUserDirectory;
 use shamir_types::access::principal64;
 

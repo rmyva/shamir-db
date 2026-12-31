@@ -1,4 +1,3 @@
-mod deferred_start_tests;
 mod lease_gate_tests;
 mod loop_tests;
 mod multi_target_exit_tests;

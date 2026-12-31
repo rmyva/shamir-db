@@ -39,6 +39,10 @@ impl BootstrapMeta for ServerMetaStore {
         ServerMetaStore::bootstrap_token_path(self)
     }
 
+    fn bootstrap_token_file_record(&self) -> Result<Option<(PathBuf, [u8; 32])>, MetaError> {
+        ServerMetaStore::bootstrap_token_file_record(self)
+    }
+
     fn set_bootstrap_token(
         &self,
         username: &str,

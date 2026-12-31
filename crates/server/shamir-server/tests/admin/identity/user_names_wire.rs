@@ -248,9 +248,6 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
     let old = user_dir
         .insert("Bob".to_owned(), fixture_record())
         .expect("insert");
-    let common = user_dir
-        .insert("bob".to_owned(), fixture_record())
-        .expect("insert common-form account");
 
     done(&handler, grant("analyst", "Bob")).await;
     assert_eq!(
@@ -291,7 +288,7 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
     )
     .await;
     assert!(
-        matches!(repeated, DbResponse::Error { fault } if fault.code == WireFaultCode::NotFound),
+        matches!(&repeated, DbResponse::Error { fault } if fault.code == WireFaultCode::NotFound),
         "a repeated drop of the removed legacy name must not remove `bob`: {repeated:?}"
     );
     assert!(user_dir.state_by_user_id(&common_id).is_some());

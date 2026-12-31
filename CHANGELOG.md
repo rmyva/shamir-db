@@ -162,25 +162,12 @@ What changed for those who built from source before is in
 - A user operation whose write fails in the storage is answered with `internal`, because
   the user may be stored all the same. Before, it was `invalid_request`, which says that
   nothing was changed (#2840).
-- The first superuser and its flag are one write. Before, a start that stopped between the
-  two left a server without any superuser and said nothing. A start that finds such a server
-  now warns and names the way out: one start with another `--bootstrap-user` (#2840).
-- User administration checks the exact stored name first, then the normalized login form;
-  replies use the stored spelling. `drop_user` is exact-only: another spelling returns
-  `not_found`, or `existed: false` with `if_exists`. Use the spelling in `user list` or
-  the startup warning for a legacy account.
-- A legacy `Admin` stored with uppercase letters cannot log in and cannot be renamed.
-  `recover-superuser` refuses non-login-form accounts and does not promote ordinary ones.
-  A free bootstrap name can create a separate superuser only when none exists; it does
-  not repair an old account. Keep a verified offline backup and do not reinitialize data.
-  Before promoting a bootstrap account that may still use its one-time token as password,
-  set a known password in the token-authenticated session or drop and recreate it.
+- Random-token bootstrap commits the token's path and digest record before account insertion. If an account flush is uncertain, the file and record are kept because the account may already exist with that token as its password. A later boot can replace an orphan record only when its tracked path is the default path and the file is absent or still matches the recorded digest; changed or unrelated token material is refused and left untouched.
+- User administration resolves accounts by exact stored spelling first, then by the normalized login form; replies use the stored spelling. `DROP USER` is the exception: it requires the exact stored spelling. Another spelling returns `not_found`, or `existed: false` with `if_exists`. In the interactive shell without `--yes`, `user drop` first resolves and displays the actual stored name and requires that exact name as confirmation; scripted `user drop ... --yes` sends only the supplied spelling and does not resolve an alias locally. Use the spelling from `user list` or the startup warning for a legacy account.
+- A legacy `Admin` stored with uppercase letters cannot log in and cannot be renamed. `recover-superuser` refuses non-login-form accounts and does not promote ordinary ones. It refuses a changed or mismatching tracked token file; if its file record is missing or the tracked file is already absent, no old file is deleted. An orphan token record whose account no longer exists can be retired during recovery, and a present file is removed only when its digest matches. A free bootstrap name can create a separate superuser only when none exists; it does not repair an old account. Keep a verified offline backup and do not reinitialize data. Before promoting a bootstrap account that may still use its one-time token as password, set a known password in the token-authenticated session or drop and recreate it.
 
-- A subscription that does not start says why in `status_message` (`start failed: ...`), until
-  it starts. Before, only the log of the follower did (#2842).
-- The page information of a cursor page: `page_size` was one too high, `has_next` could be
-  false before the last page, and with `count_total` a later page could count only the rows
-  behind the previous one (#2854).
+- A subscription start failure or deferral is persisted in `status_message` with its reason; a stale binding generation cannot replace or clear the current subscription's note. A successful start clears the current note.
+- Cursor page metadata now reports the requested `page_size`, accurate `has_next`, and the total number of rows in the entire query on every page when `count_total` is set (#2854).
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

@@ -48,8 +48,19 @@ fn fresh_store_returns_false_none_not_panic() {
     assert!(!store.bootstrap_token_active());
     assert_eq!(store.bootstrap_username(), None);
     assert_eq!(store.bootstrap_token_path(), None);
+    assert_eq!(store.bootstrap_token_file_record().unwrap(), None);
     assert!(!store.bootstrap_token_expired(u64::MAX));
     assert!(!store.superuser_ever_existed());
+}
+
+#[test]
+fn corrupt_bootstrap_token_row_is_not_a_missing_file_record() {
+    let (_dir, store) = tmp_store();
+    store.set_raw_row_for_test("bootstrap", b"broken");
+    assert!(matches!(
+        store.bootstrap_token_file_record(),
+        Err(MetaError::Encoding(_))
+    ));
 }
 
 #[test]
@@ -59,7 +70,6 @@ fn set_bootstrap_token_round_trips_username_and_path() {
     let hash = [0x42u8; 32];
     let expires_at_ns = 5_000_000_000_000_000_000u64;
     let token_path = PathBuf::from("/run/shamir/bootstrap_token.txt");
-
     store
         .set_bootstrap_token("admin", hash, expires_at_ns, token_path.clone())
         .expect("set_bootstrap_token");
@@ -67,6 +77,12 @@ fn set_bootstrap_token_round_trips_username_and_path() {
     assert!(store.bootstrap_token_active());
     assert_eq!(store.bootstrap_username(), Some("admin".to_string()));
     assert_eq!(store.bootstrap_token_path(), Some(token_path));
+    assert_eq!(
+        store
+            .bootstrap_token_file_record()
+            .expect("token file record"),
+        Some((PathBuf::from("/run/shamir/bootstrap_token.txt"), hash))
+    );
 }
 
 #[test]
@@ -87,6 +103,7 @@ fn consume_bootstrap_token_clears_all_three_fields_and_sets_sticky_flag() {
     assert!(!store.bootstrap_token_active());
     assert_eq!(store.bootstrap_username(), None);
     assert_eq!(store.bootstrap_token_path(), None);
+    assert_eq!(store.bootstrap_token_file_record().unwrap(), None);
     assert!(store.superuser_ever_existed());
 }
 

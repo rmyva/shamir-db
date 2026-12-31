@@ -18,11 +18,11 @@ use async_trait::async_trait;
 use shamir_db::access::{principal64_from_username, Actor};
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
 use shamir_db::engine::table::TableConfig;
-use shamir_db::shamir_db::shamir_db::FinalWriteBarrierForTest;
+use shamir_db::shamir_db::shamir_db::{FinalWriteBarrierForTest, SeedCatalogueFlushFaultForTest};
 use shamir_db::types::value::QueryValue;
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
-use shamir_query_builder::ddl::drop_subscription;
+use shamir_query_builder::ddl::{drop_subscription, repl_scope, replication_profile, subscription};
 use shamir_query_builder::doc;
 use shamir_query_builder::write::insert;
 use shamir_query_types::admin::{ReplDirection, ReplMode};
@@ -40,6 +40,7 @@ use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
 use crate::replication::supervisor::{Subscription, SubscriptionSupervisor};
+use crate::replication::ReplSourceFactory;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -330,7 +331,7 @@ async fn create_then_reconcile_starts_fresh_subscription() {
 }
 
 // ---------------------------------------------------------------------------
-// T2 — start-barrier failure regressions moved to deferred_start_tests.rs
+// T2 — deferred-start reason regressions moved to startup_lease_tests.rs
 // ---------------------------------------------------------------------------
 
 // T3 — a REAL flush fault fails the PAUSE of a LIVE follower

@@ -38,11 +38,12 @@
 //! only mechanism.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use shamir_connect::common::crypto::{constant_time_eq, try_random_array};
+use shamir_connect::common::crypto::{constant_time_eq, sha256, try_random_array};
 use shamir_connect::common::error::{Error as ConnectError, Result as ConnectResult};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
@@ -256,29 +257,36 @@ fn ensure_superuser_inner(
     if let Some((meta, now_ns)) = token_record {
         let prior = meta.read_bootstrap_token_state(now_ns)?;
         if prior.active {
-            let owner_exists = prior
-                .username
-                .as_deref()
-                .and_then(|owner| dir.user_id(owner))
-                .is_some();
-            if owner_exists {
-                return Err(BootstrapError::TokenOutstanding(
-                    prior.username.unwrap_or_else(|| "unknown owner".to_owned()),
-                ));
+            let Some(owner) = prior.username.as_deref() else {
+                return Err(BootstrapError::TokenOutstanding("unknown owner".to_owned()));
+            };
+            if dir.user_id(owner).is_some() {
+                return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
             }
-            // A token row may outlive the account if a previous recovery or
-            // offline removal deleted its owner. Its tracked file is eligible
-            // for replacement; unrelated or untracked paths remain exclusive.
-            if let Some(path) = meta.bootstrap_token_path() {
-                let default_path = data_dir.join(BOOTSTRAP_TOKEN_FILE);
-                if path != default_path {
-                    return Err(BootstrapError::TokenOutstanding(
-                        prior.username.unwrap_or_else(|| "unknown owner".to_owned()),
-                    ));
+            match meta.bootstrap_token_file_record()? {
+                Some((path, recorded_hash)) => {
+                    if path != data_dir.join(BOOTSTRAP_TOKEN_FILE) {
+                        return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
+                    }
+                    match matching_bootstrap_token_file(&path, &recorded_hash)? {
+                        Some(false) => {
+                            return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
+                        }
+                        Some(true)
+                            if !remove_matching_bootstrap_token_file(&path, &recorded_hash)?
+                                && matching_bootstrap_token_file(&path, &recorded_hash)?
+                                    .is_some() =>
+                        {
+                            return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
+                        }
+                        Some(true) => {}
+                        None => {}
+                    }
                 }
-                if path.exists() {
-                    fs::remove_file(&path)?;
+                None if data_dir.join(BOOTSTRAP_TOKEN_FILE).exists() => {
+                    return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
                 }
+                None => {}
             }
             meta.consume_bootstrap_token()?;
         }
@@ -307,6 +315,7 @@ fn ensure_superuser_inner(
     // The token file comes first (only in RandomToken mode): an account whose
     // password was never written anywhere cannot be used, and the next start
     // would find it and create no other.
+    let mut new_token_record = false;
     let token_path = if let Some(tok) = &token_str {
         let path = token_path_override.unwrap_or_else(|| data_dir.join(BOOTSTRAP_TOKEN_FILE));
         if let Some(parent) = path.parent() {
@@ -320,20 +329,21 @@ fn ensure_superuser_inner(
         if let Some((meta, now_ns)) = token_record {
             if let Err(error) = meta.set_bootstrap_token(
                 &name,
-                shamir_connect::common::crypto::sha256(tok.as_bytes()),
+                sha256(tok.as_bytes()),
                 now_ns.saturating_add(BOOTSTRAP_TOKEN_TTL_NS),
                 path.clone(),
             ) {
-                let _ = fs::remove_file(&path);
-                let _ = meta.consume_bootstrap_token();
+                let _ = remove_matching_bootstrap_token_file(&path, &sha256(tok.as_bytes()));
                 return Err(error.into());
             }
+            new_token_record = true;
         }
         Some(path)
     } else {
         None
     };
 
+    let account_exists = dir.user_id(&name).is_some();
     if let Err(error) = dir.insert_superuser(name.clone(), record) {
         // If the account write committed but its fsync failed, this verifier
         // remains paired with the already-durable file and metadata. Otherwise
@@ -346,11 +356,15 @@ fn ensure_superuser_inner(
             })
         });
         if !token_still_works {
-            if let Some(path) = token_path {
-                let _ = fs::remove_file(path);
+            if let (Some(path), Some(token)) = (token_path.as_ref(), token_str.as_ref()) {
+                let _ = remove_matching_bootstrap_token_file(path, &sha256(token.as_bytes()));
             }
-            if let Some((meta, _)) = token_record {
-                let _ = meta.consume_bootstrap_token();
+            if new_token_record {
+                if let Some((meta, _)) = token_record {
+                    if !account_exists {
+                        let _ = meta.consume_bootstrap_token();
+                    }
+                }
             }
         }
         return Err(error.into());
@@ -360,6 +374,43 @@ fn ensure_superuser_inner(
         token: token_str,
         token_path,
     })
+}
+
+/// Verify that a tracked bootstrap-token path is an ordinary file of the
+/// exact token size and still contains the recorded token. `None` means the
+/// file is absent; a mismatching or non-regular file is never eligible for
+/// deletion. The read is capped even if an unrelated path changes after its
+/// metadata check.
+pub(crate) fn matching_bootstrap_token_file(
+    path: &Path,
+    expected_hash: &[u8; 32],
+) -> Result<Option<bool>, std::io::Error> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_file() || metadata.len() != 43 {
+        return Ok(Some(false));
+    }
+    let mut contents = Vec::with_capacity(43);
+    fs::File::open(path)?.take(44).read_to_end(&mut contents)?;
+    if contents.len() != 43 {
+        return Ok(Some(false));
+    }
+    Ok(Some(constant_time_eq(&sha256(&contents), expected_hash)))
+}
+
+/// Remove a tracked token file only if it still matches its recorded digest.
+pub(crate) fn remove_matching_bootstrap_token_file(
+    path: &Path,
+    expected_hash: &[u8; 32],
+) -> Result<bool, std::io::Error> {
+    if matching_bootstrap_token_file(path, expected_hash)? != Some(true) {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    Ok(true)
 }
 
 /// SCRAM verifier of `password` under a fresh salt. Runs Argon2id on the

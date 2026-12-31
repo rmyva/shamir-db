@@ -687,8 +687,7 @@ const qr = await db.query('users')
 const total = qr.pagination?.total_count; // needed for UI pagination
 ```
 
-`countTotal()` — return the total number of records in the reply (needed for UI
-pagination). The result is in `qr.pagination.total_count`.
+`countTotal()` returns the total number of records matching the query, not just the records remaining after the current page (needed for UI pagination). The result is in `qr.pagination.total_count`. For cursor queries with `count_total`, each page repeats this whole-query total.
 
 ## What is worth knowing already (a small dose)
 

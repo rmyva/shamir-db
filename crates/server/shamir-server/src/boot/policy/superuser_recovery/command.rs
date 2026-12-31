@@ -22,7 +22,10 @@ use shamir_connect::server::admin::UserDirectory;
 use shamir_sync::format_stamp::{inspect_gate, EpochPolicy, StampError};
 use zeroize::Zeroizing;
 
-use crate::bootstrap::{password_verifier, BOOTSTRAP_TOKEN_FILE, BOOTSTRAP_TOKEN_TTL_NS};
+use crate::bootstrap::{
+    matching_bootstrap_token_file, password_verifier, remove_matching_bootstrap_token_file,
+    BOOTSTRAP_TOKEN_FILE, BOOTSTRAP_TOKEN_TTL_NS,
+};
 use crate::config::KdfConfig;
 use crate::offline_access::{enter, AccessError, AuditRecordError, DataUse, OfflineAudit};
 use crate::server_meta::{open_existing, MetaError, ServerMetaStore};
@@ -111,6 +114,9 @@ pub enum RecoveryError {
     /// No such account.
     #[error("no user named {0}")]
     UnknownUser(String),
+    /// The account exists but does not have the superuser flag.
+    #[error("user {0} is not a superuser")]
+    NotSuperuser(String),
     /// Non-login-form superuser names are refused before touching data.
     #[error(
         "user {0} is a superuser, but its stored name is not in login form; \
@@ -120,6 +126,9 @@ pub enum RecoveryError {
     /// An imported identity that can never log in.
     #[error("user {0} is a disabled imported identity")]
     Disabled(String),
+    /// The tracked bootstrap-token file does not match the token record.
+    #[error("bootstrap token file does not match its record: {0}")]
+    TokenFileMismatch(PathBuf),
     /// The single token record belongs to another account that still needs it.
     #[error(
         "an unused bootstrap token of user {0} is still valid: log in with it, or wait until it \
@@ -220,17 +229,40 @@ fn reset_access(
     let meta = open_existing(data_dir.join("server_meta"))?;
     // Verified before any record changes: a broken history refuses.
     let audit = OfflineAudit::open(data_dir, meta)?;
+    let token_record = audit.meta().read_bootstrap_token_state(now_ns)?;
     let expired = expired_token_owner(&directory, audit.meta(), user, now_ns)?;
+    let file_record = if token_record.active
+        && (token_record.username.as_deref() == Some(user) || expired.is_some())
+    {
+        let record = audit.meta().bootstrap_token_file_record()?;
+        if let Some((path, recorded_hash)) = record.as_ref() {
+            if path != &data_dir.join(BOOTSTRAP_TOKEN_FILE)
+                || matching_bootstrap_token_file(path, recorded_hash)? == Some(false)
+            {
+                return Err(RecoveryError::TokenFileMismatch(path.clone()));
+            }
+        }
+        record
+    } else {
+        None
+    };
+    if let Some((path, recorded_hash)) = file_record.as_ref() {
+        if matching_bootstrap_token_file(path, recorded_hash)? == Some(false) {
+            return Err(RecoveryError::TokenFileMismatch(path.clone()));
+        }
+    }
     let begun = RecoveryDetails {
         actor: &args.actor,
         revoked_keys: None,
     };
     audit.intend("recover_superuser", user, &begun, now_ns)?;
     if let Some(other) = expired {
-        // Its login is refused already; the next boot would end it the same
-        // way.
-        let discarded = new_token()?;
-        directory.replace_verifier(&other, &password_verifier(discarded.as_bytes(), kdf)?)?;
+        // This account is already unusable because its one-time token expired.
+        // A removed owner needs no record rewrite.
+        if directory.user_id(&other).is_some() {
+            let discarded = new_token()?;
+            directory.replace_verifier(&other, &password_verifier(discarded.as_bytes(), kdf)?)?;
+        }
     }
 
     let token = new_token()?;
@@ -248,19 +280,17 @@ fn reset_access(
         now_ns,
     )?;
     let token_file = data_dir.join(BOOTSTRAP_TOKEN_FILE);
-    audit.meta().set_bootstrap_token(
+    if let Err(error) = audit.meta().set_bootstrap_token(
         user,
         sha256(token.as_bytes()),
         now_ns.saturating_add(BOOTSTRAP_TOKEN_TTL_NS),
         token_file.clone(),
-    )?;
-    // A file left from the first boot holds a dead token.
-    if let Err(e) = std::fs::remove_file(&token_file) {
-        if e.kind() != ErrorKind::NotFound {
-            tracing::warn!(
-                ?e,
-                "recovery: failed to delete the old bootstrap token file"
-            );
+    ) {
+        return Err(error.into());
+    }
+    if let Some((path, recorded_hash)) = file_record {
+        if matching_bootstrap_token_file(&path, &recorded_hash)? == Some(true) {
+            let _ = remove_matching_bootstrap_token_file(&path, &recorded_hash);
         }
     }
     Ok(SuperuserRecoveryReport {
@@ -287,7 +317,12 @@ fn expired_token_owner(
     let Some(other) = token.username.filter(|name| token.active && name != user) else {
         return Ok(None);
     };
-    // A chosen password or a removed account: the record is left over.
+    // A missing account is an orphan record, not a valid token owner: a
+    // matching tracked file can be retired safely when issuing the new token.
+    if directory.user_id(&other).is_none() {
+        return Ok(Some(other));
+    }
+    // A chosen password leaves stale bookkeeping that cannot authenticate.
     if !matches!(directory.password_chosen(&other), Ok(false)) {
         return Ok(None);
     }

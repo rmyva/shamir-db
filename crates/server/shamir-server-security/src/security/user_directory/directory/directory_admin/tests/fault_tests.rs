@@ -25,9 +25,7 @@ fn directory() -> (TempDir, FjallUserDirectory) {
     (temp, dir)
 }
 
-fn seed_write_targets(
-    dir: &FjallUserDirectory,
-) -> ([u8; 16], [u8; 16], [u8; 16], [u8; 16], [u8; 16]) {
+fn seed_write_targets(dir: &FjallUserDirectory) -> [[u8; 16]; 5] {
     let removed = dir
         .insert_superuser("remove".into(), record())
         .expect("insert remove");
@@ -39,10 +37,10 @@ fn seed_write_targets(
     let revoke = dir
         .insert_with_roles("revoke".into(), record(), vec!["writer".into()], None)
         .expect("insert revoke");
-    (removed, superuser, replicator, grant, revoke)
+    [removed, superuser, replicator, grant, revoke]
 }
 
-fn encoding_error<T>(result: Result<T, Error>, label: &str) {
+fn encoding_error<T: std::fmt::Debug>(result: Result<T, Error>, label: &str) {
     assert!(
         matches!(result, Err(Error::Encoding(_))),
         "{label}: {result:?}"
@@ -54,7 +52,7 @@ fn encoding_error<T>(result: Result<T, Error>, label: &str) {
 #[test]
 fn admin_commit_faults_do_not_apply_mutations() {
     let (_temp, dir) = directory();
-    let (removed_id, _, _, _, _) = seed_write_targets(&dir);
+    let [removed_id, ..] = seed_write_targets(&dir);
 
     dir.inject_commit_fault(true);
     encoding_error(dir.remove("remove"), "remove commit fault");
@@ -93,7 +91,7 @@ fn admin_commit_faults_do_not_apply_mutations() {
 #[test]
 fn admin_persist_faults_keep_committed_state_and_metadata_consistent() {
     let (_temp, dir) = directory();
-    let (removed_id, superuser_id, replicator_id, grant_id, revoke_id) = seed_write_targets(&dir);
+    let [removed_id, superuser_id, replicator_id, grant_id, revoke_id] = seed_write_targets(&dir);
 
     dir.inject_persist_fault(true);
     encoding_error(dir.remove("remove"), "remove persist fault");

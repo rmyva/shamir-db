@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::GroupRef;
+use shamir_query_types::read::receipts::UserDirectoryEntry;
 use shamir_server::bootstrap::account_name;
 use zeroize::Zeroizing;
 
@@ -12,6 +13,10 @@ use crate::shell::output::{self, ShellError};
 
 /// Longest accepted account, role or group name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
+
+#[cfg(test)]
+#[path = "../../tests/commands/access/manage_user_drop_tests.rs"]
+mod user_drop_tests;
 
 /// The state of an account flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -140,8 +145,24 @@ pub(in crate::shell) enum UserWork {
     },
 }
 
-fn drop_loss(name: &str) -> String {
-    format!("the account {name}: its password, login keys and role grants; it can no longer log in")
+/// Resolve the exact or login-form spelling to the account directory entry.
+fn stored_user_name(users: &[UserDirectoryEntry], requested: &str) -> Option<String> {
+    let exact = users.iter().find(|user| user.name == requested);
+    let login_form = account_name(requested)
+        .ok()
+        .and_then(|normalized| users.iter().find(|user| user.name == normalized));
+    exact.or(login_form).map(|user| user.name.clone())
+}
+
+/// Reads stored spelling before the interactive confirmation. `None` is an
+/// ordinary absent target, retained for `--if-exists` handling.
+pub(in crate::shell) async fn resolve_drop(
+    client: &SessionClient,
+    db: &str,
+    requested: &str,
+) -> Result<Option<String>, ShellError> {
+    let users = client.sdk().list_users(db).await.map_err(request_error)?;
+    Ok(stored_user_name(&users, requested))
 }
 
 fn valid(names: &[&str]) -> Result<(), ShellError> {
@@ -217,9 +238,10 @@ impl UserCli {
                 Plan::admin(
                     id,
                     "DropUser",
-                    Guard::Destroy {
+                    Guard::UserDrop {
                         yes,
-                        loss: drop_loss(&name),
+                        requested: name,
+                        if_exists,
                     },
                     op.build().map_err(|_| ShellError::Usage)?,
                     Reply::Fields("drop_user"),
