@@ -248,6 +248,7 @@ fn schemas<W: Way>(app: &App<W>) -> Rows<W> {
     let created = ddl::field(["created_at"]).int().auto_now();
     let created = created.default(builder::val::func_simple("NOW"));
     let total = ddl::field(["total"]).any();
+    let score = ddl::field(["score"]).any().nullable();
     let add = |rule: ddl::FieldBuilder| {
         app.with(|batch| {
             let add = ddl::add_schema_rule("users").rule(rule);
@@ -265,6 +266,10 @@ fn schemas<W: Way>(app: &App<W>) -> Rows<W> {
         (
             "add_schema_rule with a computed default",
             add(created.foreign_key("days", "id")),
+        ),
+        (
+            "add_schema_rule with the default null",
+            add(score.default(builder::val::null())),
         ),
         (
             "add_schema_rule without an action",
@@ -403,17 +408,4 @@ fn history<W: Way>(app: &App<W>) -> Rows<W> {
             app.op(ddl::changes_since(u64::MAX).build()),
         ),
     ]
-}
-
-/// A rule that stores null, which no row of the corpus has.
-pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
-    let rule = ddl::field(["score"]).any().nullable();
-    let rule = rule.default(builder::val::null());
-    vec![(
-        "add_schema_rule with the default null",
-        app.with(|batch| {
-            let add = ddl::add_schema_rule("users").rule(rule);
-            batch.try_add_schema_rule("a", add, &app.main).unwrap();
-        }),
-    )]
 }

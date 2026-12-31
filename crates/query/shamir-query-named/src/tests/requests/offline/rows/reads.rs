@@ -394,6 +394,10 @@ fn aggregates<W: Way>(app: &App<W>) -> Rows<W> {
         distinct: false,
     };
     let next = val::add(val::col(main, "age").unwrap(), 1);
+    let nothing = [
+        select::unnamed(select::count_of(val::null(), 0)),
+        select::unnamed(select::agg_fn_of("median", val::null(), 1)),
+    ];
     let ninth = [val::lit(0.9)];
     let percentile = select::agg_fn_with_args(main, "percentile", "age", 0, ninth);
     vec![
@@ -431,6 +435,10 @@ fn aggregates<W: Way>(app: &App<W>) -> Rows<W> {
         (
             "read select an aggregate of a value",
             select(app, [select::unnamed(select::max_of(next, 0))]),
+        ),
+        (
+            "read select an aggregate of the value null",
+            select(app, nothing),
         ),
         (
             "read select aggregate_fn",
@@ -634,10 +642,6 @@ pub(super) fn unknown_names(app: &App) -> Rows {
 /// Reads no row of the corpus has.
 pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
-    let nothing = [
-        select::unnamed(select::count_of(val::null(), 0)),
-        select::unnamed(select::agg_fn_of("median", val::null(), 1)),
-    ];
     let numbers = [-0.0, 0.0, 2.0];
     // Whole records have the keys as fields, and no column of their name.
     let by_city = app.users().group_by(["address", "city"]);
@@ -648,10 +652,6 @@ pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
         .unwrap();
     everything.try_query("all", app.users()).unwrap();
     vec![
-        (
-            "read select an aggregate of the value null",
-            select(app, nothing),
-        ),
         (
             "read whole and negative floats",
             when(app, filter::in_(main, "score", numbers).unwrap()),

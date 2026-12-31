@@ -133,13 +133,20 @@ describe('NumericSession', () => {
       g: {
         records: [{
           typedReply: 18, schemaTag: 55, table: 't', repo: 'main', schema_version: 2n,
-          schema: [{ path: [1], type: 'int', min: { variant: 'Int', 0: 0n }, max: null, keyset_safe: false }],
+          schema: [
+            { path: [1], type: 'int', min: { variant: 'Int', 0: 0n }, max: null, keyset_safe: false, default: null },
+            { path: [1], type: 'int', default: { variant: 'Null' } },
+          ],
         }],
       },
     });
     expect(response.results['u'].records).toEqual([{ users: [{ name: 'a', principal64: 5 }] }]);
     expect(response.results['g'].records).toEqual([
-      { get_table_schema: 't', repo: 'main', schema_version: 2, schema: [{ path: ['age'], type: 'int', min: 0 }] },
+      {
+        get_table_schema: 't', repo: 'main', schema_version: 2,
+        // No default, and the default null: set again, each is what it was.
+        schema: [{ path: ['age'], type: 'int', min: 0 }, { path: ['age'], type: 'int', default: null }],
+      },
     ]);
   });
 

@@ -51,11 +51,8 @@ fn every_row_comes_back() {
 fn the_builders_write_every_row() {
     let corpus = &corpus();
     let app = &App::new();
-    let is_row = |name: &str| rows(corpus, "request").any(|(known, _)| known == name);
     let mut built = built(corpus, app);
     built.extend(offline_only(app));
-    // Those the corpus has by now.
-    built.extend(more(app).into_iter().filter(|(name, _)| is_row(name)));
     let check = |name: &str, row: &Json| -> Result<(), String> {
         let mut requests = built.iter().filter(|(known, _)| *known == name);
         let (request, more) = (requests.next(), requests.next());
@@ -78,6 +75,7 @@ fn the_builders_write_every_row() {
     });
     assert_none(wrong.collect());
 
+    let is_row = |name: &str| rows(corpus, "request").any(|(known, _)| known == name);
     let names = built.iter().map(|(name, _)| *name);
     let names = names.chain(CANNOT.iter().map(|(name, _)| *name));
     let unknown = names.filter(|name| !is_row(name)).map(str::to_owned);

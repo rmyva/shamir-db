@@ -183,10 +183,9 @@ pub(in crate::tests::requests::offline) fn offline_only(app: &App) -> Rows {
     rows
 }
 
-/// Requests the corpus does not have yet.
+/// Requests the corpus does not have.
 pub(in crate::tests::requests::offline) fn more<W: Way>(app: &App<W>) -> Rows<W> {
-    let mut rows = catalogue::more(app);
-    rows.extend(admin::more(app));
+    let mut rows = admin::more(app);
     rows.extend(reads::more(app));
     rows.extend(writes::more(app));
     rows

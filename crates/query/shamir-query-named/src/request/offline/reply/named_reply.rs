@@ -13,8 +13,9 @@ use crate::{NamedError, NamedErrorKind};
 ///
 /// Values are exact: an integer above `i64` is [`QueryValue::Big`], bytes are
 /// [`QueryValue::Bin`], a float is one also when it is whole. A record becomes a
-/// type of the program with [`from_query_value`](crate::from_query_value), which
-/// gives an integer above `i64` as its text.
+/// type of the program with [`from_query_value`](crate::from_query_value). It gives
+/// an integer above `i64` as a text and any other as a number, so a column with both
+/// needs `get`, or an untagged enum of `i64` and `String`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamedReply(QueryValue);
 
@@ -134,13 +135,14 @@ fn require_receipts(results: &QueryValue, at: &str) -> Result<(), NamedError> {
 }
 
 /// Whether a `value` holds results. The reply does not say so, a function can
-/// return any value; every result has its records.
+/// return any value; every result has its records, and a receipt its transaction.
 fn is_body(value: &QueryValue) -> bool {
-    let has_records = |result: &QueryValue| {
-        let records = result.get("records");
-        records.and_then(QueryValue::as_array).is_some()
+    let is_result = |result: &QueryValue| {
+        let records = result.get("records").and_then(QueryValue::as_array);
+        let receipt = result.get("receipt");
+        records.is_some() && receipt.is_none_or(|receipt| receipt.get("tx_id").is_some())
     };
     value
         .as_object()
-        .is_some_and(|results| results.values().all(has_records))
+        .is_some_and(|results| results.values().all(is_result))
 }

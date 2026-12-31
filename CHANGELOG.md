@@ -90,6 +90,10 @@ What changed for those who built from source before is in
   `insert`, is refused before anything is sent. It was sent as `null`, and such a key finds
   the record another program has stored with `null` there. A field of a record left
   `undefined` is still stored as `null` (#2807).
+- TypeScript and Node clients: `default(null)` of a schema rule stores `null`. The client
+  dropped it, so the rule had no default and an insert without a required field failed. A
+  rule object that has no default leaves the member out instead of `default: null`; the
+  rules `getTableSchema` gives do so (#2811).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no

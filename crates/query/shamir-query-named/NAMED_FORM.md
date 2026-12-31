@@ -45,10 +45,16 @@ server that writes the one and reads the other.
    2. `query_version` has to be written, and only the version the server takes is accepted: 5.
    3. `direction` in `order_by` may be left out and is `asc` then; the wire always has it.
 
-   `null` is a value only for a member that is an option, where it says what leaving the member out says. In two
-   places it is a value like any other instead, and only a member that is not there is none: with
-   `"default": null` a schema rule stores null, and with `"input": null` an aggregate reads null in every row, so
-   that `count` gives 0.
+   `null` is a value only for a member that is an option, where it says what leaving the member out says. In three
+   places it says something of its own:
+
+   | Member | `null` | Left out |
+   |---|---|---|
+   | `default` of a schema rule | null is stored | there is no default |
+   | `input` of an aggregate | null is read in every row, so that `count` gives 0 | the records or the `field` are read |
+   | `ttl_ms` of `alter_buffer_config` | the time limit is taken away | the time limit stays |
+
+   In a step of a migration the server refuses a rule with the default null.
 
    An option without a default has to be written, `null` included, where leaving it out would do more:
 

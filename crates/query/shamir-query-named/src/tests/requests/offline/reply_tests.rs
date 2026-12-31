@@ -361,7 +361,9 @@ fn a_reply_that_cannot_be_read() {
             "results": {
                 "a": {
                     "records": [],
-                    "value": {"b": {"records": [], "receipt": {"status": "aborted"}}}
+                    "value": {
+                        "b": {"records": [], "receipt": {"tx_id": 7, "status": "aborted"}}
+                    }
                 }
             }
         }
@@ -374,7 +376,12 @@ fn a_reply_that_cannot_be_read() {
                     "records": [],
                     "value": [
                         {"b": {"records": []}},
-                        {"b": {"records": [], "receipt": {"status": "indeterminate"}}}
+                        {
+                            "b": {
+                                "records": [],
+                                "receipt": {"tx_id": 7, "status": "indeterminate"}
+                            }
+                        }
                     ]
                 }
             }
@@ -415,18 +422,24 @@ fn a_reply_that_cannot_be_read() {
 /// What a function returns may look like a receipt; only results are judged.
 #[test]
 fn a_returned_value_is_no_receipt() {
-    let reply = read(
-        r#"{
-            "kind": "batch",
-            "response": {
-                "results": {
-                    "a": {"records": [], "value": {"order": {"receipt": {"status": "draft"}}}}
-                }
-            }
-        }"#,
-    );
-    let order = reply.result("a").unwrap().value().unwrap().get("order");
-    assert!(order.unwrap().get("receipt").is_some());
+    for order in [
+        r#"{"receipt": {"status": "draft"}}"#,
+        r#"{"records": [], "receipt": {"status": "draft"}}"#,
+        r#"{"receipt": {"tx_id": 7, "status": "draft"}}"#,
+    ] {
+        let reply = read(&format!(
+            r#"{{
+                "kind": "batch",
+                "response": {{
+                    "results": {{
+                        "a": {{"records": [], "value": {{"order": {order}}}}}
+                    }}
+                }}
+            }}"#
+        ));
+        let order = reply.result("a").unwrap().value().unwrap().get("order");
+        assert!(order.unwrap().get("receipt").is_some());
+    }
 }
 
 /// The expression of a schema rule is no tag: it stays what it is.

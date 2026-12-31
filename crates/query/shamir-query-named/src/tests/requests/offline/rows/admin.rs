@@ -5,7 +5,7 @@ use shamir_query_builder::dict::Detached;
 use shamir_query_builder::{
     application_schema_plan, application_schema_status, apply_application_schema_migration,
     cancel_cursor_admin, cancel_request, cancel_tx, ddl, list_activity, list_shape_stats,
-    read_audit, read_log, reset_shape_stats, server_metrics, val, SchemaMigration,
+    read_audit, read_log, reset_shape_stats, server_metrics, SchemaMigration,
 };
 use shamir_query_types::admin::observe::{
     LogLevel, LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq,
@@ -412,7 +412,8 @@ pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
     let (main, second) = (Detached(&app.main), Detached(&app.second));
     let by_city = ddl::create_index("by_city", "users").fields([path(&["address", "city"])]);
     let by_age = ddl::create_index("by_age", "users").repo("second");
-    let age = ddl::field(["age"]).int().default(val::null());
+    // A migration takes no null here.
+    let age = ddl::field(["age"]).int().default(7);
     let add = ddl::add_schema_rule("users");
     let remove = ddl::remove_schema_rule("users", ["address", "zip"]);
     let steps = [
