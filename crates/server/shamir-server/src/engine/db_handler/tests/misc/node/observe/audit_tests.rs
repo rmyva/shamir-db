@@ -51,9 +51,13 @@ fn writer_of(appender: &Arc<FjallAuditAppender>) -> Arc<AuditChainWriter> {
 }
 
 fn append(writer: &AuditChainWriter, user: &str, details: Vec<u8>) {
+    append_event(writer, "login", user, details);
+}
+
+fn append_event(writer: &AuditChainWriter, event: &str, user: &str, details: Vec<u8>) {
     writer
         .append(
-            "login",
+            event,
             "tcp",
             user,
             "127.0.0.0/24",
@@ -317,17 +321,19 @@ async fn a_record_over_one_mib_comes_without_its_details() {
 async fn a_reply_without_room_has_fewer_records_and_loses_none() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (appender, writer) = open(dir.path(), None);
-    // Texts of 1000 bytes, one of 6000 and a name as long in the middle.
+    // Texts of 1000 bytes, one of 6000 and an event as long in the middle: the
+    // log takes no more than 255 bytes of any other member.
     let text = |bytes: u16| {
         let mut details = vec![0xda];
         details.extend(bytes.to_be_bytes());
         details.extend(vec![b'x'; usize::from(bytes)]);
         details
     };
-    let long = "u".repeat(6000);
+    let long = "e".repeat(6000);
     for number in 1..=12 {
-        let user = if number == 3 { long.as_str() } else { "alice" };
-        append(&writer, user, text(if number == 6 { 6000 } else { 1000 }));
+        let event = if number == 3 { long.as_str() } else { "login" };
+        let details = text(if number == 6 { 6000 } else { 1000 });
+        append_event(&writer, event, "alice", details);
     }
     let handler = over(&appender, writer).await;
     let mut seen = Vec::new();
