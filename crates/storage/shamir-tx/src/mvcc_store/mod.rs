@@ -24,7 +24,8 @@ mod tests;
 pub mod write_receipt;
 
 pub use history::mvcc_gc::{
-    commit_time_value, is_older_than_those_below, newest_versions_above, NewestVersions,
+    commit_time_value, decode_commit_time, is_older_than_those_below, newest_versions_above,
+    NewestVersions,
 };
 pub use history::{mvcc_gc, mvcc_history, retention, version_entry, ReadSince};
 pub use key_lock::{KeyLock, LockMode};

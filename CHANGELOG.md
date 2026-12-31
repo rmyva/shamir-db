@@ -166,6 +166,8 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- A replica could not be seeded from a repository in which one commit had written two or more
+  rows of a table: the leader refused with `corrupt history timestamp` (#2861).
 - TypeScript client: `ws` 8.23.4. A hostile server could keep a program in Node busy with crafted
   WebSocket frames (GHSA-25qv-j4h4-x525). GHSA-8862-65x6-997w does not concern the client, which
   does not use compression.
