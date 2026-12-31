@@ -35,7 +35,8 @@ pub fn commit_time_value(ts_ms: u64, ops: &[KvOp]) -> Bytes {
     value.freeze()
 }
 
-pub(in crate::mvcc_store) fn decode_commit_time(value: &[u8]) -> Option<u64> {
+/// The millis of a stored commit time, `None` for bytes that are none.
+pub fn decode_commit_time(value: &[u8]) -> Option<u64> {
     matches!(value.len(), 8 | 12)
         .then(|| value.first_chunk::<8>().copied().map(u64::from_le_bytes))
         .flatten()
