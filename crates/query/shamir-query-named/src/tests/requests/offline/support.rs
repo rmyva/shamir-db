@@ -3,13 +3,17 @@
 use std::rc::Rc;
 
 use shamir_query_builder::batch::offline::{BodyNames, EntryNames};
+use shamir_query_types::read::ScopeTable;
+use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::decode_db_request;
+use shamir_query_types::wire::DbRequest;
 
 use crate::json::{self, Json};
 use crate::request::{Raising, Spelling};
 use crate::tables::tables;
-use crate::tests::cases::Dictionary;
+use crate::tests::cases::{hex, Dictionary};
 use crate::tests::vectors_tests::{list, render, text};
-use crate::{parse, Confirm, NamedError, Names, Wanted};
+use crate::{parse, to_named_request, Confirm, NamedError, Names, OfflineRequest, Wanted};
 
 fn string(text: impl Into<String>) -> Json {
     Json::Str(text.into())
@@ -131,11 +135,12 @@ pub(super) type NamesFor<'n> = &'n dyn Fn(&Wanted) -> Names;
 /// Named -> numeric -> named: what the way back writes for the settled `named`.
 pub(super) fn raised(
     named: &Json,
+    confirm: Confirm,
     names: NamesFor<'_>,
     spelling: &dyn Spelling,
 ) -> Result<Vec<u8>, String> {
     let bytes = encoded(render(named).as_bytes(), names)?;
-    let raising = Raising::new(tables().unwrap(), spelling, confirmation(named));
+    let raising = Raising::new(tables().unwrap(), spelling, confirm);
     let written = raising.request(&bytes, &names_in(named));
     written.map_err(|error| format!("the way back: {error}"))
 }
@@ -168,6 +173,38 @@ pub(super) fn means(named: &Json, written: &[u8], names: NamesFor<'_>) -> Result
     }
     let written = String::from_utf8_lossy(written);
     Err(format!("other bytes for {written}"))
+}
+
+/// Whether the text of `request` becomes the bytes of `numeric`, which has the ids
+/// of `names`. The text declares the repository of every operation, a numeric
+/// batch those of its scopes only.
+pub(super) fn is_same(
+    request: OfflineRequest,
+    mut numeric: DbRequest,
+    confirm: Confirm,
+    names: &Names,
+) -> Result<(), String> {
+    let text = to_named_request(request, confirm).map_err(|error| error.to_string())?;
+    let bytes = encoded(text.as_bytes(), &|_| names.clone())?;
+    let mut sent = decode_db_request(&bytes).map_err(|error| format!("{error}\n{text}"))?;
+    let declared = std::mem::take(scopes_of(&mut sent));
+    let own = std::mem::replace(scopes_of(&mut numeric), declared.clone());
+    if let Some(table) = own.iter().find(|table| !declared.contains(table)) {
+        return Err(format!("{table:?} is not declared by {text}"));
+    }
+    let expected = hex(&wire_encode(&numeric).map_err(|error| error.to_string())?);
+    let bytes = hex(&bytes);
+    (bytes == expected)
+        .then_some(())
+        .ok_or_else(|| format!("{bytes} is not {expected}, from {text}"))
+}
+
+fn scopes_of(request: &mut DbRequest) -> &mut Vec<ScopeTable> {
+    match request {
+        DbRequest::Execute { batch, .. } | DbRequest::TxExecute { batch, .. } => &mut batch.scopes,
+        DbRequest::CreateCursor { scopes, .. } => scopes,
+        other => panic!("{other:?} declares nothing"),
+    }
 }
 
 /// `there` with the repository it leaves out: a Rust builder writes `main`.

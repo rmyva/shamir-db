@@ -15,12 +15,11 @@ use shamir_query_types::filter::{Filter, FilterValue};
 use shamir_query_types::write::DVal;
 use shamir_query_types::{CallOp, TableRef};
 
-use super::app::{exact, App, Rows};
+use super::app::{exact, App, Rows, Way};
 use super::reads::bind;
 use crate::json::Json;
-use crate::{Offline, OfflineRequest};
 
-pub(super) fn rows(app: &App) -> Rows {
+pub(super) fn rows<W: Way>(app: &App<W>) -> Rows<W> {
     [
         inserts(app),
         updates(app),
@@ -52,20 +51,20 @@ fn adults(scope: &Rc<dyn FieldResolver>) -> Filter {
     filter::gte(scope, "age", 18).unwrap()
 }
 
-fn inserted(app: &App, insert: Insert) -> OfflineRequest {
+fn inserted<W: Way>(app: &App<W>, insert: Insert) -> W::Request {
     app.with(|batch| {
         batch.try_insert("a", insert, &app.main).unwrap();
     })
 }
 
-fn updated(app: &App, update: Update) -> OfflineRequest {
+fn updated<W: Way>(app: &App<W>, update: Update) -> W::Request {
     app.with(|batch| {
         batch.try_update("a", update).unwrap();
     })
 }
 
 /// Rows that differ in one stored value only.
-pub(super) fn of_value(app: &App, entry: &Json) -> Option<OfflineRequest> {
+pub(super) fn of_value<W: Way>(app: &App<W>, entry: &Json) -> Option<W::Request> {
     if let Some(values) = entry.get("values") {
         let body = values.as_array()?.first()?.get("body")?;
         let row = doc().set_literal("body", exact(body));
@@ -76,7 +75,7 @@ pub(super) fn of_value(app: &App, entry: &Json) -> Option<OfflineRequest> {
     Some(updated(app, update))
 }
 
-fn inserts(app: &App) -> Rows {
+fn inserts<W: Way>(app: &App<W>) -> Rows<W> {
     let bob = doc().set("name", "Bob").unwrap();
     let or_select = of_ada().on_conflict_select(&app.main, ["name", "age"]);
     vec![
@@ -95,7 +94,7 @@ fn inserts(app: &App) -> Rows {
     ]
 }
 
-fn updates(app: &App) -> Rows {
+fn updates<W: Way>(app: &App<W>) -> Rows<W> {
     let name = || doc().set("name", "Ada").unwrap();
     let users = || update("users").scoped(app.main.clone()).set(name());
     let all = Update::with_repo("second", "users").scoped(app.second.clone());
@@ -116,7 +115,7 @@ fn updates(app: &App) -> Rows {
     ]
 }
 
-fn upserts(app: &App) -> Rows {
+fn upserts<W: Way>(app: &App<W>) -> Rows<W> {
     let one = || doc().set("id", 1).unwrap();
     let record = one().set("name", "Ada").unwrap().set("age", 37).unwrap();
     let by_id = upsert("users").scoped(app.main.clone());
@@ -134,7 +133,7 @@ fn upserts(app: &App) -> Rows {
     ]
 }
 
-fn deletes(app: &App) -> Rows {
+fn deletes<W: Way>(app: &App<W>) -> Rows<W> {
     let of_main = || delete("users").scoped(app.main.clone());
     let of_main = || of_main().where_(adults(&app.main));
     let names = of_main().returning_fields(&app.main, ["name"]).unwrap();
@@ -155,7 +154,7 @@ fn deletes(app: &App) -> Rows {
     ]
 }
 
-fn calls(app: &App) -> Rows {
+fn calls<W: Way>(app: &App<W>) -> Rows<W> {
     let params = [
         val::lit(37),
         val::lit("Ada"),
@@ -188,9 +187,9 @@ fn calls(app: &App) -> Rows {
     ]
 }
 
-fn options(app: &App) -> Rows {
+fn options<W: Way>(app: &App<W>) -> Rows<W> {
     // The operation of each of these rows is the same insert.
-    let with = |option: fn(&mut Batch<Offline>)| {
+    let with = |option: fn(&mut Batch<W>)| {
         app.with(|batch| {
             batch.try_insert("a", of_ada(), &app.main).unwrap();
             option(batch);
@@ -277,7 +276,7 @@ fn options(app: &App) -> Rows {
     ]
 }
 
-fn conditions(app: &App) -> Rows {
+fn conditions<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let is = |age: i64| filter::gte(main, "age", age).unwrap();
     let body = |text: &str| insert("users").row(doc().set("body", text).unwrap());
@@ -314,7 +313,7 @@ fn conditions(app: &App) -> Rows {
 }
 
 /// `users` with their ages only.
-fn ages(app: &App) -> Query {
+fn ages<W: Way>(app: &App<W>) -> Query {
     app.users().select(["age"])
 }
 
@@ -323,7 +322,7 @@ fn age_and_name(slots: [u64; 2]) -> Insert {
     insert("users").row(row.set("name", val::param(slots[1])).unwrap())
 }
 
-fn nested(app: &App) -> Rows {
+fn nested<W: Way>(app: &App<W>) -> Rows<W> {
     let mut add = app.batch();
     add.try_insert("add", age_and_name([0, 1]), &app.main)
         .unwrap();
@@ -339,20 +338,20 @@ fn nested(app: &App) -> Rows {
                 let source = batch.try_query("source", ages(app)).unwrap();
                 let years = source.first().field(&app.main, [NavStepInput::Output(0)]);
                 let bound = bind([years.unwrap(), val::lit("Ada")]);
-                let nested = batch.sub_batch("nested", add, bound);
+                let nested = batch.sub_batch("nested", W::body(add), bound);
                 batch.after(&nested, &source);
             }),
         ),
         (
             "batch with a binding named like a tag",
             app.with(|batch| {
-                batch.sub_batch("$fn", tagged, bind([val::lit(5)]));
+                batch.sub_batch("$fn", W::body(tagged), bind([val::lit(5)]));
             }),
         ),
     ]
 }
 
-fn loops(app: &App) -> Rows {
+fn loops<W: Way>(app: &App<W>) -> Rows<W> {
     let years = || doc().set("age", val::param(0)).unwrap();
     // `try_upsert` has no silent form either.
     let save = upsert("users").scoped(Rc::new(Detached(app.main.clone())));
@@ -368,20 +367,20 @@ fn loops(app: &App) -> Rows {
             app.with(|batch| {
                 let source = batch.try_query("source", ages(app)).unwrap();
                 let over = source.column(&app.main, [NavStepInput::Output(0)]);
-                let turns = batch.for_each("loop", over.unwrap(), 0, saving);
+                let turns = batch.for_each("loop", over.unwrap(), 0, W::body(saving));
                 batch.after(&turns, &source);
             }),
         ),
         (
             "loop in another repository",
             app.with(|batch| {
-                batch.for_each("loop", vec![18_i64, 65], 0, adding);
+                batch.for_each("loop", vec![18_i64, 65], 0, W::body(adding));
             }),
         ),
     ]
 }
 
-fn streams(app: &App) -> Rows {
+fn streams<W: Way>(app: &App<W>) -> Rows<W> {
     let of_users = || SourceBuilder::table("users");
     let of_second = || SourceBuilder::table(TableRef::with_repo("second", "users"));
     let users = || Subscribe::source(of_users().build());
@@ -423,7 +422,7 @@ fn streams(app: &App) -> Rows {
 }
 
 /// The same expressions at every depth of a new record and of a change.
-fn computed(app: &App) -> Rows {
+fn computed<W: Way>(app: &App<W>) -> Rows<W> {
     let id = |name: &str| app.main.field(name).unwrap();
     let column = |path: &[&str]| val::col(&app.main, path).unwrap();
     let joined = [
@@ -457,6 +456,23 @@ fn computed(app: &App) -> Rows {
         (
             "update to computed values",
             updated(app, change.set(doc().set_dval("body", body))),
+        ),
+    ]
+}
+
+/// Writes no row of the corpus has.
+pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
+    let floats = |value: f64| doc().set("score", value).unwrap().set("total", -value);
+    let row = floats(0.0).unwrap();
+    let change = update("users").scoped(app.main.clone());
+    vec![
+        (
+            "insert whole and negative floats",
+            inserted(app, insert("users").row(row)),
+        ),
+        (
+            "update to whole and negative floats",
+            updated(app, change.set(floats(2.0).unwrap())),
         ),
     ]
 }

@@ -46,6 +46,7 @@ from typing import Any, Callable
 PUBLIC_API_CRATES = (
     "shamir-client",  # client SDK
     "shamir-query-builder",  # shamir_client::builder and shamir_sdk::builder
+    "shamir-query-named",  # requests of a program without a connection, by name
     "shamir-query-types",  # wire types re-exported by the client SDK and builder
     "shamir-types",  # QueryValue and the value types inside those wire types
     "shamir-collections",  # TMap/TSet/THasher re-exported by shamir-types

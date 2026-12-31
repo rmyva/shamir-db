@@ -5,6 +5,7 @@ use crate::NamedError;
 /// Whether this request was carried out. An earlier one whose reply was lost is
 /// not part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// Nothing of it is left on the server: its code or the status of its
     /// transaction proves it.

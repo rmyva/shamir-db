@@ -5,6 +5,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shamir_collections::TFxMap;
+#[cfg(feature = "crypto")]
+use shamir_query_types::admin::types::schema_migration::{
+    MigrationDictionaries, PinnedFieldDictionary, SchemaMigrationCanonicalError,
+};
 use shamir_query_types::read::{FieldId, ScopeTable, LOCAL_FIELD_ID_FLOOR};
 
 use super::Offline;
@@ -55,6 +59,23 @@ impl OfflineNames {
     /// batches of this kind, too.
     pub fn batch(&self) -> Batch<Offline> {
         Batch::of(Offline::new(Rc::clone(&self.fields)))
+    }
+
+    /// What the checksum of a migration is made from: the names of the fields in
+    /// its steps, for
+    /// [`SchemaMigrationSet::checksums`](crate::SchemaMigrationSet::checksums).
+    /// Build the steps first.
+    #[cfg(feature = "crypto")]
+    pub fn migration_dictionaries(
+        &self,
+    ) -> Result<MigrationDictionaries, SchemaMigrationCanonicalError> {
+        let known = self.fields.0.borrow();
+        let mut dictionaries = MigrationDictionaries::new();
+        for (repo, ids) in &known.ids {
+            let names = ids.iter().map(|(name, id)| (*id, &**name));
+            dictionaries.pin(&**repo, PinnedFieldDictionary::from_pairs(names)?);
+        }
+        Ok(dictionaries)
     }
 
     pub(super) fn fields(&self) -> &Rc<Fields> {

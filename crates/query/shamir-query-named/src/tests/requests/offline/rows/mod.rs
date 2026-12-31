@@ -8,4 +8,4 @@ mod reads;
 mod roots;
 mod writes;
 
-pub(super) use app::{built, App, CANNOT};
+pub(super) use app::{built, more, offline_only, App, CANNOT};

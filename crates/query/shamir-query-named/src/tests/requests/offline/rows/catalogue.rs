@@ -15,10 +15,10 @@ use shamir_query_types::{
     DurabilityOverride, ReplicationServe, RetentionOverflow, WalCommitTier, WriteOp,
 };
 
-use super::app::{App, Rows};
-use crate::{builder, QueryValue, RecordId, UNSIGNED};
+use super::app::{App, Rows, Way};
+use crate::{builder, QueryValue, RecordId};
 
-pub(super) fn rows(app: &App) -> Rows {
+pub(super) fn rows<W: Way>(app: &App<W>) -> Rows<W> {
     [
         databases(app),
         tables(app),
@@ -39,11 +39,11 @@ pub(super) fn sixteen() -> [u8; 16] {
     std::array::from_fn(|index| index as u8 + 1)
 }
 
-fn path(names: &[&str]) -> Vec<String> {
+pub(super) fn path(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
-fn databases(app: &App) -> Rows {
+fn databases<W: Way>(app: &App<W>) -> Rows<W> {
     let durability = DurabilityOverride {
         wal_commit: Some(WalCommitTier::Buffered),
         on_wal_retention_exceeded: Some(RetentionOverflow::RefuseWrites),
@@ -52,8 +52,8 @@ fn databases(app: &App) -> Rows {
         changelog_retention_max_bytes: NonZeroU64::new(1 << 63),
         ..DurabilityOverride::default()
     };
-    let drop_db = ddl::drop_db("archive").hmac(UNSIGNED);
-    let drop_repo = ddl::drop_repo("staging").hmac(UNSIGNED);
+    let drop_db = ddl::drop_db("archive").hmac(W::TAG);
+    let drop_repo = ddl::drop_repo("staging").hmac(W::TAG);
     vec![
         (
             "create_db",
@@ -84,7 +84,7 @@ fn databases(app: &App) -> Rows {
     ]
 }
 
-fn tables(app: &App) -> Rows {
+fn tables<W: Way>(app: &App<W>) -> Rows<W> {
     let config = BufferConfigDto {
         max_bytes: 4096,
         max_entries: 32,
@@ -110,7 +110,7 @@ fn tables(app: &App) -> Rows {
     let email = email.build(&app.main).unwrap();
     let create = ddl::create_table("users").if_not_exists();
     let create = create.retention(retention).schema([email]);
-    let drop = ddl::drop_table("users").repo("second").hmac(UNSIGNED);
+    let drop = ddl::drop_table("users").repo("second").hmac(W::TAG);
     let rename = || app.op(ddl::rename_table("users", "people").build());
     let alter = |patch| app.op(ddl::alter_buffer_config("users", patch).build());
     vec![
@@ -144,7 +144,7 @@ fn tables(app: &App) -> Rows {
     ]
 }
 
-fn lists(app: &App) -> Rows {
+fn lists<W: Way>(app: &App<W>) -> Rows<W> {
     let folders = ddl::list_function_folders().parent("reports");
     vec![
         ("list_databases", app.op(ddl::list_databases())),
@@ -171,7 +171,7 @@ fn lists(app: &App) -> Rows {
     ]
 }
 
-fn indexes(app: &App) -> Rows {
+fn indexes<W: Way>(app: &App<W>) -> Rows<W> {
     let request: RecordId = "8DfbjXLth7APvt3qQPgtf".parse().unwrap();
     let args = vec![
         DVal::Int(7),
@@ -197,7 +197,7 @@ fn indexes(app: &App) -> Rows {
             batch.try_create_index("a", index, scope).unwrap();
         })
     };
-    let drop = ddl::drop_index("by_city", "users").hmac(UNSIGNED);
+    let drop = ddl::drop_index("by_city", "users").hmac(W::TAG);
     let rename = ddl::rename_index("users", "by_city", "city");
     vec![
         ("create_index", index(by_city.unique(), &app.main)),
@@ -228,7 +228,7 @@ fn indexes(app: &App) -> Rows {
     ]
 }
 
-fn schemas(app: &App) -> Rows {
+fn schemas<W: Way>(app: &App<W>) -> Rows<W> {
     let email = ddl::field(["email"]).string().required().min_len(3);
     let tags = ddl::field(["tags"]).list().array_of("string").len(3);
     let rules = [email, tags.scalar("text/known")];
@@ -287,13 +287,13 @@ fn schemas(app: &App) -> Rows {
     ]
 }
 
-fn functions(app: &App) -> Rows {
-    let create = ddl::create_function("text/slug").replace().hmac(UNSIGNED);
+fn functions<W: Way>(app: &App<W>) -> Rows<W> {
+    let create = ddl::create_function("text/slug").replace().hmac(W::TAG);
     let create = create.source("shamir", "return 1").optimize("now");
     let create = create.visibility("public").security("definer");
     let create = create.secret_grants(["key"]).net_grants(["example.com"]);
     let module = ddl::create_function("text/slug").wasm("AGFzbQ==");
-    let drop = ddl::drop_function("text/slug").hmac(UNSIGNED);
+    let drop = ddl::drop_function("text/slug").hmac(W::TAG);
     let check = ddl::check_function().source("shamir", "return 1");
     let (daily, old) = (["reports", "daily"], ["reports", "old"]);
     vec![
@@ -331,10 +331,10 @@ fn functions(app: &App) -> Rows {
     ]
 }
 
-fn validators(app: &App) -> Rows {
-    let create = ddl::create_validator("check").replace().hmac(UNSIGNED);
+fn validators<W: Way>(app: &App<W>) -> Rows<W> {
+    let create = ddl::create_validator("check").replace().hmac(W::TAG);
     let create = create.source("shamir", "return true");
-    let drop = ddl::drop_validator("check").hmac(UNSIGNED);
+    let drop = ddl::drop_validator("check").hmac(W::TAG);
     let bind = ddl::bind_validator("check", "users").db("app").ops([
         WriteOp::Insert,
         WriteOp::Update,
@@ -358,15 +358,15 @@ fn validators(app: &App) -> Rows {
     ]
 }
 
-fn history(app: &App) -> Rows {
+fn history<W: Way>(app: &App<W>) -> Rows<W> {
     let dump = ddl::interner_dump().since(2).incarnation(sixteen());
     let touch = ddl::interner_touch(["age"]).incarnation(sixteen());
     let purge = |scope| {
-        let purge = ddl::purge_history("users", scope).hmac(UNSIGNED);
+        let purge = ddl::purge_history("users", scope).hmac(W::TAG);
         app.op(purge.build().unwrap())
     };
     let retain = |retention| {
-        let retain = ddl::set_retention("users", retention).hmac(UNSIGNED);
+        let retain = ddl::set_retention("users", retention).hmac(W::TAG);
         app.op(retain.build().unwrap())
     };
     let at_least_one = Retention {
@@ -403,4 +403,17 @@ fn history(app: &App) -> Rows {
             app.op(ddl::changes_since(u64::MAX).build()),
         ),
     ]
+}
+
+/// A rule that stores null, which no row of the corpus has.
+pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
+    let rule = ddl::field(["score"]).any().nullable();
+    let rule = rule.default(builder::val::null());
+    vec![(
+        "add_schema_rule with the default null",
+        app.with(|batch| {
+            let add = ddl::add_schema_rule("users").rule(rule);
+            batch.try_add_schema_rule("a", add, &app.main).unwrap();
+        }),
+    )]
 }

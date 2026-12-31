@@ -1,9 +1,14 @@
-//! Users, rights, replication, backups, activity and migrations.
+//! Users, rights, replication, backups, activity, what the server says of itself,
+//! and migrations.
 
+use shamir_query_builder::dict::Detached;
 use shamir_query_builder::{
     application_schema_plan, application_schema_status, apply_application_schema_migration,
     cancel_cursor_admin, cancel_request, cancel_tx, ddl, list_activity, list_shape_stats,
-    reset_shape_stats, SchemaMigration,
+    read_audit, read_log, reset_shape_stats, server_metrics, val, SchemaMigration,
+};
+use shamir_query_types::admin::observe::{
+    LogLevel, LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq,
 };
 use shamir_query_types::admin::types::{
     SchemaMigrationApplyRequest, SchemaMigrationFunctionDependencies, SchemaMigrationPlanRequest,
@@ -18,10 +23,10 @@ use shamir_query_types::batch::BatchOp;
 use shamir_query_types::wire::CursorId;
 use shamir_query_types::WriteOp;
 
-use super::app::{App, Rows};
-use crate::UNSIGNED;
+use super::app::{App, Rows, Way};
+use super::catalogue::path;
 
-pub(super) fn rows(app: &App) -> Rows {
+pub(super) fn rows<W: Way>(app: &App<W>) -> Rows<W> {
     [
         users(app),
         rights(app),
@@ -29,6 +34,7 @@ pub(super) fn rows(app: &App) -> Rows {
         replication(app),
         node(app),
         activity(app),
+        server(app),
         migrations(app),
     ]
     .into_iter()
@@ -36,13 +42,13 @@ pub(super) fn rows(app: &App) -> Rows {
     .collect()
 }
 
-fn users(app: &App) -> Rows {
-    let alice = ddl::create_user("alice", "not-a-secret").hmac(UNSIGNED);
+fn users<W: Way>(app: &App<W>) -> Rows<W> {
+    let alice = ddl::create_user("alice", "not-a-secret").hmac(W::TAG);
     let alice = alice.roles(["reader"]).database("app");
-    let bob = ddl::create_user("bob", "not-a-secret").hmac(UNSIGNED);
-    let drop = ddl::drop_user("alice").hmac(UNSIGNED).if_exists();
-    let grant = ddl::grant_role("writer", "alice").hmac(UNSIGNED);
-    let revoke = ddl::revoke_role("writer", "alice").hmac(UNSIGNED);
+    let bob = ddl::create_user("bob", "not-a-secret").hmac(W::TAG);
+    let drop = ddl::drop_user("alice").hmac(W::TAG).if_exists();
+    let grant = ddl::grant_role("writer", "alice").hmac(W::TAG);
+    let revoke = ddl::revoke_role("writer", "alice").hmac(W::TAG);
     vec![
         ("create_user", app.op(alice.build().unwrap())),
         ("create_user without roles", app.op(bob.build().unwrap())),
@@ -52,16 +58,16 @@ fn users(app: &App) -> Rows {
     ]
 }
 
-fn rights(app: &App) -> Rows {
+fn rights<W: Way>(app: &App<W>) -> Rows<W> {
     let chmod = |resource: ResourceRef, mode| {
-        let chmod = ddl::chmod(resource, mode).hmac(UNSIGNED);
+        let chmod = ddl::chmod(resource, mode).hmac(W::TAG);
         app.op(chmod.build().unwrap())
     };
     let chgrp = |group| {
-        let chgrp = ddl::chgrp(ddl::res::store("app", "main"), group).hmac(UNSIGNED);
+        let chgrp = ddl::chgrp(ddl::res::store("app", "main"), group).hmac(W::TAG);
         app.op(chgrp.build().unwrap())
     };
-    let chown = ddl::chown(ddl::res::database("app"), u64::MAX).hmac(UNSIGNED);
+    let chown = ddl::chown(ddl::res::database("app"), u64::MAX).hmac(W::TAG);
     let daily = ddl::res::function_folder(["reports", "daily"]);
     let tree = ddl::access_tree();
     vec![
@@ -98,16 +104,16 @@ fn rights(app: &App) -> Rows {
     ]
 }
 
-fn groups(app: &App) -> Rows {
+fn groups<W: Way>(app: &App<W>) -> Rows<W> {
     let operators = || GroupRef::Name {
         name: "operators".to_owned(),
     };
     let fourth = || GroupRef::Id { id: 4 };
-    let create = ddl::create_group("operators").hmac(UNSIGNED);
-    let drop = ddl::drop_group(operators()).hmac(UNSIGNED).if_exists();
-    let rename = ddl::rename_group(fourth(), "operators").hmac(UNSIGNED);
-    let add = ddl::add_group_member(operators(), 17).hmac(UNSIGNED);
-    let remove = ddl::remove_group_member(fourth(), (1 << 53) + 1).hmac(UNSIGNED);
+    let create = ddl::create_group("operators").hmac(W::TAG);
+    let drop = ddl::drop_group(operators()).hmac(W::TAG).if_exists();
+    let rename = ddl::rename_group(fourth(), "operators").hmac(W::TAG);
+    let add = ddl::add_group_member(operators(), 17).hmac(W::TAG);
+    let remove = ddl::remove_group_member(fourth(), (1 << 53) + 1).hmac(W::TAG);
     vec![
         ("create_group", app.op(create.build().unwrap())),
         ("drop_group", app.op(drop.build().unwrap())),
@@ -117,7 +123,7 @@ fn groups(app: &App) -> Rows {
     ]
 }
 
-fn replication(app: &App) -> Rows {
+fn replication<W: Way>(app: &App<W>) -> Rows<W> {
     let main = || ddl::repl_scope("app").repo("main");
     let profile = ddl::replication_profile("edge")
         .stream(main().build(), ReplDirection::Pull, ReplMode::ReadOnly)
@@ -131,12 +137,12 @@ fn replication(app: &App) -> Rows {
             ReplDirection::Both,
             ReplMode::ReadWrite,
         );
-    let drop_profile = ddl::drop_replication_profile("edge").hmac(UNSIGNED);
+    let drop_profile = ddl::drop_replication_profile("edge").hmac(W::TAG);
     let publication = ddl::publication("app_main").scope(main().build());
-    let drop_publication = ddl::drop_publication("app_main").hmac(UNSIGNED);
+    let drop_publication = ddl::drop_publication("app_main").hmac(W::TAG);
     let upstream = "leader.example.com:8443";
     let subscription = ddl::paused_subscription("edge_1", upstream, "app_main", "edge");
-    let drop_subscription = ddl::drop_subscription("edge_1").hmac(UNSIGNED);
+    let drop_subscription = ddl::drop_subscription("edge_1").hmac(W::TAG);
     let drop_subscription = drop_subscription.confirm_quarantine();
     let alter = || ddl::alter_subscription("edge_1");
     vec![
@@ -181,7 +187,7 @@ fn replication(app: &App) -> Rows {
     ]
 }
 
-fn node(app: &App) -> Rows {
+fn node<W: Way>(app: &App<W>) -> Rows<W> {
     let export = ddl::start_export("app").repo("main").table("users");
     let export = export.schema_only(true).include_artifacts(true);
     vec![
@@ -198,7 +204,7 @@ fn node(app: &App) -> Rows {
     ]
 }
 
-fn activity(app: &App) -> Rows {
+fn activity<W: Way>(app: &App<W>) -> Rows<W> {
     let of = |kind| {
         app.op(list_activity(ListActivityReq {
             scope: ActivityScope::All,
@@ -240,24 +246,83 @@ fn activity(app: &App) -> Rows {
     ]
 }
 
+/// What the server is asked about itself.
+fn server<W: Way>(app: &App<W>) -> Rows<W> {
+    let text = |text: &str| Some(text.to_owned());
+    // Beyond 2^53, as every time of today in nanoseconds.
+    let from_time_ns = Some(1_700_000_000_000_000_000);
+    let through_time_ns = Some(1_700_000_060_000_000_000);
+    let log = ReadLogReq {
+        source: Some(LogSource::File),
+        min_level: Some(LogLevel::Warn),
+        target_prefix: text("shamir_server"),
+        substring: text("refused"),
+        from_time_ns,
+        through_time_ns,
+        limit: Some(50),
+        continuation: text("page-2"),
+    };
+    let ring = |level| {
+        app.op(read_log(ReadLogReq {
+            source: Some(LogSource::Ring),
+            min_level: Some(level),
+            ..ReadLogReq::default()
+        }))
+    };
+    let audit = ReadAuditReq {
+        from_time_ns,
+        through_time_ns,
+        user: text("alice"),
+        event: text("restore"),
+        result: text("ok"),
+        limit: Some(50),
+        continuation: text("page-2"),
+    };
+    let metrics = ServerMetricsReq {
+        name_prefix: text("shamir_"),
+        limit: Some(50),
+    };
+    vec![
+        ("read_log", app.op(read_log(log))),
+        (
+            "read_log of the newest lines",
+            app.op(read_log(ReadLogReq::default())),
+        ),
+        ("read_log from trace", ring(LogLevel::Trace)),
+        ("read_log from debug", ring(LogLevel::Debug)),
+        ("read_log from info", ring(LogLevel::Info)),
+        ("read_log from error", ring(LogLevel::Error)),
+        ("read_audit", app.op(read_audit(audit))),
+        (
+            "read_audit of the newest records",
+            app.op(read_audit(ReadAuditReq::default())),
+        ),
+        ("server_metrics", app.op(server_metrics(metrics))),
+        (
+            "server_metrics without a filter",
+            app.op(server_metrics(ServerMetricsReq::default())),
+        ),
+    ]
+}
+
 /// Every step a plan of the corpus has. A builder that wants a tag gets one, and
-/// a migration has no place for it.
-fn steps() -> Vec<BatchOp> {
+/// a migration has no place for it ([`Way::step`]).
+fn steps<W: Way>() -> Vec<BatchOp> {
     let retention = Retention {
         max_age_secs: None,
         max_count: Some(10),
         min_count: None,
     };
     let create = ddl::create_table("users").if_not_exists();
-    let drop = ddl::drop_table("old").hmac(UNSIGNED).if_exists();
-    let drop_index = ddl::drop_index("by_city", "users").hmac(UNSIGNED);
+    let drop = ddl::drop_table("old").hmac(W::TAG).if_exists();
+    let drop_index = ddl::drop_index("by_city", "users").hmac(W::TAG);
     let slug = ddl::create_function("text/slug").source("shamir", "return 1");
-    let trim = ddl::drop_function("text/trim").hmac(UNSIGNED);
+    let trim = ddl::drop_function("text/trim").hmac(W::TAG);
     let check = ddl::check_function().source("shamir", "return 1");
     let validator = ddl::create_validator("check").source("shamir", "return true");
-    let old_check = ddl::drop_validator("old_check").hmac(UNSIGNED);
+    let old_check = ddl::drop_validator("old_check").hmac(W::TAG);
     let bind = ddl::bind_validator("check", "users").db("app");
-    vec![
+    let steps = vec![
         create.retention(retention).build(),
         drop.cascade().build().unwrap(),
         ddl::rename_table("people", "persons")
@@ -276,49 +341,55 @@ fn steps() -> Vec<BatchOp> {
         ddl::rename_validator("a", "b"),
         bind.ops([WriteOp::Insert]).priority(10).build(),
         ddl::unbind_validator("check", "users").db("app").build(),
-    ]
+    ];
+    steps.into_iter().map(W::step).collect()
 }
 
-fn migrations(app: &App) -> Rows {
-    let target = SchemaMigrationTarget {
+fn target() -> SchemaMigrationTarget {
+    SchemaMigrationTarget {
         database_identity: "8DfbjXLth7APvt3qQPgtf".parse().unwrap(),
-    };
-    let dependencies = SchemaMigrationFunctionDependencies {
-        function: "text/slug".to_owned(),
-        depends_on: vec!["text/trim".to_owned()],
-    };
-    let first = SchemaMigration::new("m1", 1, "first").dependencies(vec![dependencies]);
-    let first = steps()
-        .into_iter()
-        .fold(first, |migration, step| migration.op(step).unwrap());
-    let first = SchemaMigrationSubmission::new(&first.build().unwrap(), [5; 32]);
-    let second = SchemaMigration::new("m2", 2, "second").build().unwrap();
+    }
+}
+
+/// The migration after `m1`.
+fn applied(migration: SchemaMigration) -> BatchOp {
     let checksum = std::array::from_fn(|index| index as u8 + 1);
-    let second = SchemaMigrationSubmission::new(&second, checksum);
-    let status = SchemaMigrationStatusRequest {
+    apply_application_schema_migration(SchemaMigrationApplyRequest {
         protocol_version: 1,
-        target,
-    };
-    let plan = SchemaMigrationPlanRequest {
-        protocol_version: 1,
-        target,
-        expected_predecessor: SchemaMigrationPredecessor {
-            migration_id: None,
-            ordinal: 0,
-            checksum: [0; 32],
-        },
-        migrations: vec![first],
-    };
-    let apply = SchemaMigrationApplyRequest {
-        protocol_version: 1,
-        target,
+        target: target(),
         expected_predecessor: SchemaMigrationPredecessor {
             migration_id: Some("m1".to_owned()),
             ordinal: 1,
             checksum: [5; 32],
         },
         expected_fence_generation: 4,
-        migration: second,
+        migration: SchemaMigrationSubmission::new(&migration.build().unwrap(), checksum),
+    })
+}
+
+fn migrations<W: Way>(app: &App<W>) -> Rows<W> {
+    let dependencies = SchemaMigrationFunctionDependencies {
+        function: "text/slug".to_owned(),
+        depends_on: vec!["text/trim".to_owned()],
+    };
+    let first = SchemaMigration::new("m1", 1, "first").dependencies(vec![dependencies]);
+    let first = steps::<W>()
+        .into_iter()
+        .fold(first, |migration, step| migration.op(step).unwrap());
+    let first = SchemaMigrationSubmission::new(&first.build().unwrap(), [5; 32]);
+    let status = SchemaMigrationStatusRequest {
+        protocol_version: 1,
+        target: target(),
+    };
+    let plan = SchemaMigrationPlanRequest {
+        protocol_version: 1,
+        target: target(),
+        expected_predecessor: SchemaMigrationPredecessor {
+            migration_id: None,
+            ordinal: 0,
+            checksum: [0; 32],
+        },
+        migrations: vec![first],
     };
     vec![
         (
@@ -331,7 +402,31 @@ fn migrations(app: &App) -> Rows {
         ),
         (
             "application_schema_apply",
-            app.op(apply_application_schema_migration(apply)),
+            app.op(applied(SchemaMigration::new("m2", 2, "second"))),
         ),
     ]
+}
+
+/// A migration with field names, which no row of the corpus has.
+pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
+    let (main, second) = (Detached(&app.main), Detached(&app.second));
+    let by_city = ddl::create_index("by_city", "users").fields([path(&["address", "city"])]);
+    let by_age = ddl::create_index("by_age", "users").repo("second");
+    let age = ddl::field(["age"]).int().default(val::null());
+    let add = ddl::add_schema_rule("users");
+    let remove = ddl::remove_schema_rule("users", ["address", "zip"]);
+    let steps = [
+        by_city.include([path(&["name"])]).build(&main).unwrap(),
+        by_age.field("age").build(&second).unwrap(),
+        add.rule(age).build(&main).unwrap(),
+        remove.build(&main).unwrap(),
+    ];
+    let migration = SchemaMigration::new("m2", 2, "second");
+    let migration = steps
+        .into_iter()
+        .fold(migration, |migration, step| migration.op(step).unwrap());
+    vec![(
+        "application_schema_apply with field names",
+        app.op(applied(migration)),
+    )]
 }

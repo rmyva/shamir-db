@@ -5,7 +5,7 @@ A named request is the JSON text of one `DbRequest`: the object the TypeScript b
 numeric MessagePack every client sends, which the server checks with `decode_db_request` like any other request.
 
 ```
-parse(bytes)                 the form is checked, by `decode_db_request` too; nothing is resolved yet
+server::parse(bytes)         the form is checked, by `decode_db_request` too; nothing is resolved yet
 NamedRequest::wanted()       the field names per repository, each to read or to register
 NamedRequest::encode(names)  numeric MessagePack, the scope table included
 ```
@@ -45,8 +45,12 @@ server that writes the one and reads the other.
    2. `query_version` has to be written, and only the version the server takes is accepted: 5.
    3. `direction` in `order_by` may be left out and is `asc` then; the wire always has it.
 
-   `null` is a value only for a member that is an option. An option without a default has to be written,
-   `null` included, where leaving it out would do more:
+   `null` is a value only for a member that is an option, where it says what leaving the member out says. In two
+   places it is a value like any other instead, and only a member that is not there is none: with
+   `"default": null` a schema rule stores null, and with `"input": null` an aggregate reads null in every row, so
+   that `count` gives 0.
+
+   An option without a default has to be written, `null` included, where leaving it out would do more:
 
    | Member | `null` |
    |---|---|
@@ -547,16 +551,23 @@ What cannot be written, or would be read as something else, is an error with its
 | a field in `order_by` or `having` that is also the label of a computed or renamed column | another label; the column itself is named by its slot, `FieldTarget::Output` |
 | a step of a reference that reads as a column, as `_id`, `count`, `records` or as an operation of a nested batch | another label or alias |
 | an empty name, or one with `.`, `[` or `]`, in the path of a reference | a column with an ordinary label |
-| a step counted from the end, or `count` of a row | |
+| `count` of a row | — |
 | a literal key, a path or a document as an argument (`get_path`, `has_key`), a field name as a value | see section 8 |
 | a field of a new record, at any depth, that is named `$ref`, `$query`, `$fn`, `$expr`, `$cond`, `$param` or `$event` | an update or an upsert stores it; the server refuses it in an insert |
 | a body whose aliases are lost: a `BatchRequest`, a raw `SubBatchOp`, the batch of a subscription | `OfflineNames::batch`, `sub_batch` and `for_each` |
 | a projection built elsewhere and added with `op` | `Batch::try_query`, which keeps the labels |
 
+What the codec refuses in any request, such as a reference that counts rows from the end or an output column in
+`where`, is refused with the words of the codec and the place `$`.
+
+**Migrations.** The checksum of a migration is made of the names of its fields. `OfflineNames::migration_dictionaries`
+has them for `SchemaMigrationSet::checksums`, with the feature `crypto` of this crate.
+
 **Exact values.** An `f64` keeps its type: 5.0 is `{"$f64": "5"}`. A 32-bit float, such as a number of a vector,
 is written with the digits it needs. Everything else is the reverse of section 3.
 
-**The reply.** `NamedReply::parse` gives results by alias with the values of section 12, or `NamedReplyError`:
-the refusal of the server with its `outcome` and `retryable`, or `Unreadable` for a text that is no reply. The
-request has run by then, so its outcome is `Unknown`. A word of a newer server that this version does not know, in
-`outcome` or in the status of a transaction, is `Unknown`, too, and only what is `NotApplied` may be retried.
+**The reply.** `NamedReply::parse` gives results by alias with the values of section 12, the rows of `read_log`
+and `read_audit` in `records()`, any other member in `get`; or `NamedReplyError`: the refusal of the server with
+its `outcome` and `retryable`, or `Unreadable` for a text that is no reply. The request has run by then, so its
+outcome is `Unknown`. A word of a newer server that this version does not know, in `outcome` or in the status of a
+transaction, is `Unknown`, too, and only what is `NotApplied` may be retried.

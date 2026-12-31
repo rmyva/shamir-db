@@ -74,7 +74,7 @@ fn a_long_message_never_breaks_the_limit() {
 
 #[test]
 fn a_refused_text_is_told_with_its_place() {
-    let error = shamir_query_named::parse(br#"{"op": "nope"}"#).err();
+    let error = shamir_query_named::server::parse(br#"{"op": "nope"}"#).err();
     let error = error.expect("no such request");
     let reply = read(Refusal::of_text(&error));
     assert_eq!(reply["code"], "invalid_request");

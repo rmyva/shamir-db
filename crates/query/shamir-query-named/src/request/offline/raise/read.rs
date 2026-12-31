@@ -32,6 +32,11 @@ struct Column {
 pub(super) struct Columns(Vec<Option<Column>>);
 
 impl Columns {
+    /// Whether the read gives whole records.
+    pub(super) fn is_all(&self) -> bool {
+        self.0.iter().any(Option::is_none)
+    }
+
     fn get(&self, slot: u64) -> Option<&Column> {
         self.0.get(usize::try_from(slot).ok()?)?.as_ref()
     }

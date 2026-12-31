@@ -7,6 +7,7 @@ use shamir_query_types::wire::WireFaultCode;
 
 use super::support::rows;
 use crate::json::{self, tagged, Json, Members, Place, Tagged};
+use crate::tests::replies::{rendered, roots};
 use crate::tests::reply_vectors::text_of;
 use crate::tests::vectors_tests::{corpus, text};
 use crate::{
@@ -218,6 +219,51 @@ fn replies_that_are_no_batch() {
     assert_eq!(page.result("a"), None);
 }
 
+/// The requests about the server itself answer with replies of their own kinds.
+/// These are the shared vectors.
+#[test]
+fn the_log_the_audit_log_and_the_metrics() {
+    let answers = roots();
+    let reply = |name: &str| {
+        let answer = answers.iter().find(|answer| answer.name == name);
+        let answer = answer.unwrap_or_else(|| panic!("no answer {name}"));
+        read(&rendered(&answer.request, &answer.reply).unwrap())
+    };
+    let text = |value: &str| Some(QueryValue::from(value));
+
+    let log = reply("dbresponse-read-log-ring");
+    assert_eq!(log.kind(), "read_log");
+    assert_eq!(log.number("ring_id"), Some(u64::MAX));
+    assert_eq!(log.number("lost"), Some(3));
+    let line = &log.records()[0];
+    let time = QueryValue::Int(1_700_000_000_000_000_001);
+    assert_eq!(line.get("time_ns"), Some(&time));
+    assert_eq!(line.get("seq"), Some(&QueryValue::Int(4097)));
+    assert_eq!(line.get("level").cloned(), text("warn"));
+
+    let audit = reply("dbresponse-read-audit");
+    let [changed, restored] = audit.records() else {
+        panic!("{audit:?}");
+    };
+    let time = QueryValue::Int(1_700_000_000_000_000_004);
+    assert_eq!(changed.get("time_ns"), Some(&time));
+    let session = QueryValue::Bin((1..=8).collect());
+    assert_eq!(changed.get("session_id_prefix"), Some(&session));
+    let details = changed.get("details").unwrap();
+    assert_eq!(details.get("repo").cloned(), text("main"));
+    assert_eq!(restored.get("details"), Some(&QueryValue::Null));
+
+    let metrics = reply("dbresponse-server-metrics");
+    assert!(metrics.records().is_empty());
+    let samples = metrics.get("samples").and_then(QueryValue::as_array);
+    let samples = samples.unwrap();
+    let count = samples[0].get("value").unwrap().get("counter");
+    assert_eq!(count, Some(&QueryValue::Int(1 << 40)));
+    let quantiles = samples[2].get("quantiles").and_then(QueryValue::as_array);
+    let last = quantiles.unwrap()[1].get("value");
+    assert_eq!(last, Some(&QueryValue::F64(1.0)));
+}
+
 /// A refusal with these members beside its code.
 fn refusal(members: &str) -> NamedRefusal {
     refused(&format!(
@@ -279,6 +325,10 @@ fn nothing_is_repeated_without_a_proof() {
         "",
         r#", "outcome": "not_applied", "retryable": true, "transaction": {"status": "parted"}"#,
         r#", "outcome": "not_applied", "retryable": true, "transaction": {}"#,
+        // The state of the transaction says something else.
+        r#", "outcome": "not_applied", "retryable": true, "transaction": {"status": "committed"}"#,
+        r#", "outcome": "not_applied", "retryable": true, "transaction": {"status": "indeterminate"}"#,
+        r#", "outcome": "applied", "transaction": {"status": "aborted"}"#,
     ];
     for members in unknown {
         let refusal = refusal(members);
@@ -305,6 +355,31 @@ fn a_reply_that_cannot_be_read() {
         "kind": "batch",
         "response": {"results": {"a": {"records": [], "receipt": {"status": "aborted"}}}}
     }"#;
+    let nested = r#"{
+        "kind": "batch",
+        "response": {
+            "results": {
+                "a": {
+                    "records": [],
+                    "value": {"b": {"records": [], "receipt": {"status": "aborted"}}}
+                }
+            }
+        }
+    }"#;
+    let turn = r#"{
+        "kind": "batch",
+        "response": {
+            "results": {
+                "a": {
+                    "records": [],
+                    "value": [
+                        {"b": {"records": []}},
+                        {"b": {"records": [], "receipt": {"status": "indeterminate"}}}
+                    ]
+                }
+            }
+        }
+    }"#;
     let cases = [
         ("", "$"),
         ("Bad gateway", "$"),
@@ -316,6 +391,14 @@ fn a_reply_that_cannot_be_read() {
         (r#"{"kind": "tx_committed"}"#, "$.transaction.status"),
         (uncommitted, "$.response.transaction.status"),
         (receipt, "$.response.results[\"a\"].receipt.status"),
+        (
+            nested,
+            "$.response.results[\"a\"].value[\"b\"].receipt.status",
+        ),
+        (
+            turn,
+            "$.response.results[\"a\"].value[1][\"b\"].receipt.status",
+        ),
     ];
     for (text, path) in cases {
         let error = NamedReply::parse(text).unwrap_err();
@@ -327,6 +410,23 @@ fn a_reply_that_cannot_be_read() {
         assert!(error.path.starts_with(path), "{error}\n{text}");
         assert_ne!(error.kind, NamedErrorKind::Internal, "{error}");
     }
+}
+
+/// What a function returns may look like a receipt; only results are judged.
+#[test]
+fn a_returned_value_is_no_receipt() {
+    let reply = read(
+        r#"{
+            "kind": "batch",
+            "response": {
+                "results": {
+                    "a": {"records": [], "value": {"order": {"receipt": {"status": "draft"}}}}
+                }
+            }
+        }"#,
+    );
+    let order = reply.result("a").unwrap().value().unwrap().get("order");
+    assert!(order.unwrap().get("receipt").is_some());
 }
 
 /// The expression of a schema rule is no tag: it stays what it is.

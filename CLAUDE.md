@@ -602,7 +602,7 @@ and `#[ignore]` changes are never declarable**.
   `tests/e2e/packaging/consumer.ts` against the published `.d.ts`.
 * `semver` (full tier, ubuntu) — `cargo-semver-checks` 0.51.0 on the public Rust
   crates the matrix selected (`shamir-client`, `shamir-query-builder`,
-  `shamir-query-types`, `shamir-types`, `shamir-collections`,
+  `shamir-query-named`, `shamir-query-types`, `shamir-types`, `shamir-collections`,
   `shamir-sdk`),
   against the newest ancestor `v*` tag, else the merge base. Pre-release
   versions: breaking changes go to the job summary and the job passes; without a

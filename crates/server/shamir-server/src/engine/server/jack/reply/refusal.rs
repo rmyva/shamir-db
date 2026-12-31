@@ -6,7 +6,8 @@ use std::borrow::Cow;
 
 use serde::Serialize;
 use serde_json::Value;
-use shamir_query_named::{passes_later, NamedError, NamedErrorKind, Outcome};
+use shamir_query_named::server::passes_later;
+use shamir_query_named::{NamedError, NamedErrorKind, Outcome};
 use shamir_query_types::wire::WireFaultCode;
 
 use super::super::identity::SessionRefusal;

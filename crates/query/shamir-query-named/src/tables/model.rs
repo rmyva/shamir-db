@@ -5,6 +5,15 @@ use shamir_collections::TMap;
 use super::Ty;
 use crate::request::Wire;
 
+/// The member that confirms an operation, or a request without operations.
+pub(crate) const HMAC: &str = "hmac";
+
+/// Whether what has these `fields` can be confirmed. The way back writes the word
+/// for these, and the listener knows them by the same answer.
+pub(crate) fn is_confirmed(fields: &[Field]) -> bool {
+    fields.iter().any(|field| field.name == HMAC)
+}
+
 /// Every type a request or a reply can reach, by its name.
 #[derive(Debug, Default)]
 pub(crate) struct Tables {

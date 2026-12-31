@@ -13,8 +13,8 @@ use crate::{NamedError, NamedErrorKind};
 ///
 /// Values are exact: an integer above `i64` is [`QueryValue::Big`], bytes are
 /// [`QueryValue::Bin`], a float is one also when it is whole. A record becomes a
-/// type of the program with
-/// [`from_query_value`](crate::from_query_value).
+/// type of the program with [`from_query_value`](crate::from_query_value), which
+/// gives an integer above `i64` as its text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamedReply(QueryValue);
 
@@ -66,6 +66,13 @@ impl NamedReply {
         NamedResult::among(self.get("response")?.get("results")?, alias)
     }
 
+    /// The lines of `read_log` or the records of `read_audit`, in the order of the
+    /// server. The `details` of an audit record are a value like any other.
+    pub fn records(&self) -> &[QueryValue] {
+        let records = self.get("records").and_then(QueryValue::as_array);
+        records.map_or(&[], Vec::as_slice)
+    }
+
     /// The rows of a cursor.
     pub fn page(&self) -> Option<NamedResult<'_>> {
         self.get("page").map(NamedResult::of)
@@ -75,35 +82,65 @@ impl NamedReply {
 /// The server tells of a success only when its transaction was committed. Another
 /// status proves no commit, so the reply is not taken for one.
 fn require_commits(kind: &str, reply: &QueryValue) -> Result<(), NamedError> {
-    let require = |transaction: &QueryValue, path: String| {
-        let status = transaction.get("status").and_then(QueryValue::as_str);
-        if status == Some("committed") {
-            return Ok(());
-        }
-        Err(NamedError::new(
-            NamedErrorKind::Shape,
-            path,
-            "a reply of success tells of a committed transaction only",
-        ))
-    };
     if kind == "tx_committed" {
         let transaction = reply.get("transaction").unwrap_or(&QueryValue::Null);
-        return require(transaction, "$.transaction.status".to_owned());
+        return require_commit(transaction, "$.transaction");
     }
     let Some(response) = reply.get("response") else {
         return Ok(());
     };
     if let Some(transaction) = response.get("transaction") {
-        require(transaction, "$.response.transaction.status".to_owned())?;
+        require_commit(transaction, "$.response.transaction")?;
     }
-    let results = response.get("results").and_then(QueryValue::as_object);
-    for (alias, result) in results.into_iter().flatten() {
+    match response.get("results") {
+        Some(results) => require_receipts(results, "$.response.results"),
+        None => Ok(()),
+    }
+}
+
+fn require_commit(transaction: &QueryValue, at: &str) -> Result<(), NamedError> {
+    let status = transaction.get("status").and_then(QueryValue::as_str);
+    if status == Some("committed") {
+        return Ok(());
+    }
+    Err(NamedError::new(
+        NamedErrorKind::Shape,
+        format!("{at}.status"),
+        "a reply of success tells of a committed transaction only",
+    ))
+}
+
+/// The receipts of the operations of one body, and of the bodies they ran.
+fn require_receipts(results: &QueryValue, at: &str) -> Result<(), NamedError> {
+    for (alias, result) in results.as_object().into_iter().flatten() {
+        let at = format!("{at}[{alias:?}]");
         if let Some(receipt) = result.get("receipt") {
-            require(
-                receipt,
-                format!("$.response.results[{alias:?}].receipt.status"),
-            )?;
+            require_commit(receipt, &format!("{at}.receipt"))?;
+        }
+        let at = format!("{at}.value");
+        match result.get("value") {
+            Some(QueryValue::List(turns)) => {
+                for (turn, results) in turns.iter().enumerate() {
+                    if is_body(results) {
+                        require_receipts(results, &format!("{at}[{turn}]"))?;
+                    }
+                }
+            }
+            Some(results) if is_body(results) => require_receipts(results, &at)?,
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// Whether a `value` holds results. The reply does not say so, a function can
+/// return any value; every result has its records.
+fn is_body(value: &QueryValue) -> bool {
+    let has_records = |result: &QueryValue| {
+        let records = result.get("records");
+        records.and_then(QueryValue::as_array).is_some()
+    };
+    value
+        .as_object()
+        .is_some_and(|results| results.values().all(has_records))
 }

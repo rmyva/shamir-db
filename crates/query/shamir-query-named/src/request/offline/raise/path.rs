@@ -97,11 +97,7 @@ impl Raising<'_> {
                 }
                 (Token::Map(1), _) => match (reader.number(at)?, level) {
                     (nav_step::INDEX, _) => {
-                        // One that counts from the end is negative.
-                        let Token::Uint(index) = reader.token(at)? else {
-                            return Err(at.refuse(MISPLACED));
-                        };
-                        path.push_str(&format!("[{index}]"));
+                        path.push_str(&format!("[{}]", reader.number(at)?));
                         level = element(level);
                         continue;
                     }
@@ -171,6 +167,8 @@ impl Raising<'_> {
             "from" => Some(self.columns(op, names.labels.as_deref(), repo, at)?),
             _ => None,
         };
+        // A whole record has fields only, the keys it is grouped by among them.
+        let columns = columns.filter(|columns| !columns.is_all());
         let body = match batch {
             Some(batch) => Some(self.body(names.body.as_ref(), batch, at)?),
             None => None,

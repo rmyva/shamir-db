@@ -3,7 +3,7 @@
 use shamir_query_types::wire::DbRequest;
 
 use crate::batch::offline::{BodyNames, OfflineNames, OfflineRequest};
-use crate::batch::BuildError;
+use crate::batch::{Batch, BuildError};
 use crate::write::{doc, insert};
 use crate::{select, val, Query};
 
@@ -110,4 +110,21 @@ fn other_requests_convert() {
     let draft = OfflineRequest::from(DbRequest::Ping).into_draft().unwrap();
     assert_eq!(draft.wire(), [0]);
     assert!(draft.names().body.is_none());
+}
+
+/// The kind of a batch is known from the batch: a call names no kind.
+#[test]
+fn a_method_with_a_body_is_called_by_its_path() {
+    let body = || Batch::new().build();
+    let mut batch = Batch::new();
+    Batch::for_each(&mut batch, "loop", vec![1_i64], 0, body());
+    Batch::sub_batch_no_bind(&mut batch, "nested", body());
+    assert_eq!(batch.build().queries.len(), 2);
+
+    let names = OfflineNames::new();
+    let mut batch = names.batch();
+    Batch::for_each(&mut batch, "loop", vec![1_i64], 0, names.batch());
+    Batch::sub_batch_no_bind(&mut batch, "nested", names.batch());
+    let body = names_of(OfflineRequest::execute("shop", batch).unwrap());
+    assert!(body.entries.iter().all(|entry| entry.body.is_some()));
 }

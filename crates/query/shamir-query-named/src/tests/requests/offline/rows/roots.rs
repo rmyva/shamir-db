@@ -1,4 +1,4 @@
-//! The request roots beside `execute`.
+//! The request roots.
 
 use shamir_query_builder::batch::Isolation;
 use shamir_query_builder::wire::admin::{
@@ -11,14 +11,33 @@ use shamir_query_types::wire::{
     ActiveKeysChoice, AuthKeyAlgorithm, ChangePasswordSecrets, CursorId, DbRequest, ReplRequest,
 };
 
-use super::app::{App, Rows};
+use super::app::{App, Rows, Way};
 use super::catalogue::sixteen;
 use crate::{OfflineRequest, RecordId, UNSIGNED};
 
-pub(super) fn rows(app: &App) -> Rows {
+/// The requests that can hold field names.
+pub(super) fn rows<W: Way>(app: &App<W>) -> Rows<W> {
+    let mut batch = app.batch();
+    let row = doc().set("age", 37).unwrap();
+    batch
+        .try_insert("a", insert("users").row(row), &app.main)
+        .unwrap();
+    let open = |query: Query| W::cursor(&app.names, query);
+    let of_age = filter::eq(&app.main, "age", 37).unwrap();
+    let second = Query::with_repo("second", "users").with_scope(app.second.clone());
+    vec![
+        ("execute", app.read(app.users())),
+        ("tx_execute", W::tx_execute(batch)),
+        ("create_cursor", open(app.users().where_(of_age))),
+        ("create_cursor in another repository", open(second)),
+    ]
+}
+
+/// The other ones are the same value for a program with a server.
+pub(super) fn without_names() -> Rows {
     [
-        transactions(app),
-        cursors(app),
+        transactions(),
+        cursors(),
         sessions(),
         replication(),
         accounts(),
@@ -29,7 +48,7 @@ pub(super) fn rows(app: &App) -> Rows {
     .collect()
 }
 
-fn transactions(app: &App) -> Rows {
+fn transactions() -> Rows {
     let begin = |isolation| OfflineRequest::tx_begin("app", "main", isolation);
     let commit = |wait| OfflineRequest::tx_commit("app", 41, wait);
     let bounded = VisibilityWait::Bounded { timeout_ms: 250 };
@@ -40,11 +59,6 @@ fn transactions(app: &App) -> Rows {
         version: (1 << 53) + 1,
         visibility_wait: bounded,
     };
-    let mut batch = app.batch();
-    let row = doc().set("age", 37).unwrap();
-    batch
-        .try_insert("a", insert("users").row(row), &app.main)
-        .unwrap();
     vec![
         ("tx_begin", begin(None)),
         ("tx_begin snapshot", begin(Some(Isolation::Snapshot))),
@@ -53,32 +67,17 @@ fn transactions(app: &App) -> Rows {
             begin(Some(Isolation::Serializable)),
         ),
         ("tx_begin pessimistic", begin(Some(Isolation::Pessimistic))),
-        (
-            "tx_execute",
-            OfflineRequest::tx_execute("app", u64::MAX, batch).unwrap(),
-        ),
         ("tx_commit", commit(None)),
         ("tx_commit strict", commit(Some(VisibilityWait::Strict))),
         ("tx_commit bounded", commit(Some(bounded))),
         ("tx_rollback", OfflineRequest::tx_rollback("app", 41)),
         ("wait_for_visibility", wait.into()),
-        ("execute", app.read(app.users())),
     ]
 }
 
-fn cursors(app: &App) -> Rows {
-    let open = |query: Query| OfflineRequest::create_cursor("app", &app.names, query, 25).unwrap();
-    let of_age = filter::eq(&app.main, "age", 37).unwrap();
-    let never = filter::eq(&app.main, "never", 7).unwrap();
-    let second = Query::with_repo("second", "users").with_scope(app.second.clone());
+fn cursors() -> Rows {
     let key = RecordId(sixteen());
     vec![
-        ("create_cursor", open(app.users().where_(of_age))),
-        ("create_cursor in another repository", open(second)),
-        (
-            "create_cursor with an unknown name",
-            open(app.users().where_(never)),
-        ),
         (
             "fetch_next",
             cursor::fetch_next(CursorId(17), Some(25)).into(),

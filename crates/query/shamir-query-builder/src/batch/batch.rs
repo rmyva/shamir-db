@@ -30,8 +30,8 @@ mod ddl_entries;
 #[path = "batch_refs.rs"]
 mod batch_refs;
 
-#[path = "runtime/offline/entries.rs"]
-mod offline_entries;
+#[path = "runtime/offline/parts.rs"]
+mod offline_parts;
 
 /// Fluent batch assembler.
 ///
@@ -578,10 +578,11 @@ impl<K: BatchKind> Batch<K> {
     }
 }
 
-impl Batch {
+impl<K: BatchKind> Batch<K> {
     // ── nested sub-batch ──────────────────────────────────────────────
 
-    /// Embed a nested [`BatchRequest`] with explicit parameter bindings.
+    /// Embed a nested body with explicit parameter bindings: a
+    /// [`BatchRequest`] or a batch of the same kind.
     ///
     /// Registers a `BatchOp::Batch(SubBatchOp { batch, bind })` entry under
     /// `alias` and returns a [`Handle`] so outer queries can reference the
@@ -596,19 +597,15 @@ impl Batch {
     pub fn sub_batch(
         &mut self,
         alias: impl Into<String>,
-        inner: impl Into<BatchRequest>,
+        inner: impl Into<K::Body>,
         bind: TMap<BindingSlot, FilterValue>,
     ) -> Handle {
-        let mut inner = inner.into();
-        // Nested batches must not re-declare scopes (§B.6): lift the inner
-        // body's repo tables into this outer root and clear them on the wire.
-        let lifted = std::mem::take(&mut inner.scopes);
-        self.attach_scope_tables(lifted);
-        let op = SubBatchOp { batch: inner, bind };
-        self.add_entry(alias, BatchOp::Batch(op), true)
+        self.add_body(alias, inner.into(), |batch| {
+            BatchOp::Batch(SubBatchOp { batch, bind })
+        })
     }
 
-    /// Embed a nested [`BatchRequest`] with no parameter bindings.
+    /// Embed a nested body with no parameter bindings.
     ///
     /// Convenience wrapper over [`sub_batch`][Self::sub_batch] for the common
     /// case where the inner batch is self-contained and requires no
@@ -616,7 +613,7 @@ impl Batch {
     pub fn sub_batch_no_bind(
         &mut self,
         alias: impl Into<String>,
-        inner: impl Into<BatchRequest>,
+        inner: impl Into<K::Body>,
     ) -> Handle {
         self.sub_batch(alias, inner, new_map())
     }
@@ -640,23 +637,39 @@ impl Batch {
         alias: impl Into<String>,
         over: impl Into<FilterValue>,
         bind_row: u64,
-        inner: impl Into<BatchRequest>,
+        inner: impl Into<K::Body>,
     ) -> Handle {
-        let mut inner = inner.into();
-        // Nested bodies must not re-declare scopes (§B.6): lift the loop
-        // body's repo tables into this outer root and clear them on the wire.
-        let lifted = std::mem::take(&mut inner.scopes);
-        self.attach_scope_tables(lifted);
-        let op = ForEachOp {
-            over: over.into(),
-            bind_row: BindingSlot(bind_row),
-            batch: inner,
-        };
-        self.add_entry(alias, BatchOp::ForEach(op), true)
+        let (over, bind_row) = (over.into(), BindingSlot(bind_row));
+        self.add_body(alias, inner.into(), |batch| {
+            BatchOp::ForEach(ForEachOp {
+                over,
+                bind_row,
+                batch,
+            })
+        })
     }
-}
 
-impl<K: BatchKind> Batch<K> {
+    fn add_body(
+        &mut self,
+        alias: impl Into<String>,
+        inner: K::Body,
+        op: impl FnOnce(BatchRequest) -> BatchOp,
+    ) -> Handle {
+        let (mut batch, names) = K::open(inner).unwrap_or_else(|error| {
+            self.deferred_errors.push(error);
+            Default::default()
+        });
+        // Nested bodies must not re-declare scopes (§B.6): lift the inner
+        // body's repo tables into this outer root and clear them on the wire.
+        let lifted = std::mem::take(&mut batch.scopes);
+        self.attach_scope_tables(lifted);
+        let handle = self.add_entry(alias, op(batch), true);
+        if let Some(names) = names {
+            self.kind.keep_body(handle.slot(), names);
+        }
+        handle
+    }
+
     // ── subscriptions ─────────────────────────────────────────────
 
     /// Subscribe to table change events.

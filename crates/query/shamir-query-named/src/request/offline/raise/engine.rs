@@ -6,15 +6,16 @@ use crate::json::Place;
 use crate::reply::{member, Entries, Reader, Token};
 use crate::request::offline::Confirm;
 use crate::request::{encode, MAIN};
-use crate::tables::{EnumDef, EnumForm, Fallback, Field, Shape, Ty, TypeDef, Variant};
+use crate::tables::{
+    is_confirmed, EnumDef, EnumForm, Fallback, Field, Shape, Ty, TypeDef, Variant, HMAC,
+};
 use crate::NamedError;
 
 const TABLE: Ty = Ty::Named("TableRef");
 
 const REPO: &str = "repo";
 
-/// The member that confirms an operation, and what it holds over mcp-jack.
-const HMAC: &str = "hmac";
+/// What the member `hmac` holds over mcp-jack.
 const CONFIRMED: &str = "confirm";
 
 impl Raising<'_> {
@@ -131,7 +132,7 @@ impl Raising<'_> {
     ) -> Result<(), NamedError> {
         match name {
             "TableRef" => self.table_ref(reader, at),
-            "FieldPath" => self.field_target(reader, at, scope),
+            "FieldTarget" => self.field_target(reader, at, scope),
             "IdPath" => self.id_path(reader, at, scope),
             "FieldName" | "ReturningField" => self.field_name(reader, at, scope),
             "AggregateField" => self.aggregate_field(reader, at, scope),
@@ -283,8 +284,7 @@ impl Raising<'_> {
             walk.member(field, reader, at, scope)
         })?;
         // It is written also where the builder was given no tag.
-        let is_gated = fields.iter().any(|field| field.name == HMAC);
-        if is_gated && scope.confirms && self.confirm == Confirm::Yes {
+        if is_confirmed(fields) && scope.confirms && self.confirm == Confirm::Yes {
             self.out.key(HMAC, at)?;
             self.out.text(CONFIRMED, at)?;
         }

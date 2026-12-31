@@ -512,7 +512,7 @@ if let Some(adults) = reply.result("adults") {
 
 ```rust
 use shamir_query_named::builder::write::Update;
-use shamir_query_named::{NamedReplyError, Outcome};
+use shamir_query_named::Outcome;
 
 let names = OfflineNames::new();
 let main = names.repo("main");
@@ -529,22 +529,24 @@ transfer.try_update("to", balance("b", 140)?)?;
 let transfer = to_named_request(OfflineRequest::execute("shop", transfer)?, Confirm::No)?;
 
 for attempt in 1.. {
-    // Ошибка самого вызова — не ответ: запись могла пройти, исход неизвестен.
-    let Err(error) = NamedReply::parse(&ask(&transfer)?) else {
-        break; // записано всё
+    let outcome = match ask(&transfer) {
+        // Ответа нет, а запись могла пройти: исход неизвестен.
+        Err(_) => Outcome::Unknown,
+        Ok(reply) => match NamedReply::parse(&reply) {
+            Ok(_) => Outcome::Applied,
+            Err(error) if error.is_retryable() && attempt < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(100 << attempt));
+                continue;
+            }
+            // Сначала исправить то, что называет `code` отказа.
+            Err(error) if error.outcome() == Outcome::NotApplied => return Err(error.into()),
+            Err(error) => error.outcome(),
+        },
     };
-    match error.outcome() {
-        Outcome::Applied => break,
-        Outcome::Unknown => {
-            compare_both_accounts()?; // прочитать оба счёта и дослать только недостающее
-            break;
-        }
-        Outcome::NotApplied if error.is_retryable() && attempt < 5 => {
-            std::thread::sleep(std::time::Duration::from_millis(100 << attempt));
-        }
-        // Сначала исправить то, что называет `code` отказа.
-        Outcome::NotApplied => return Err(error.into()),
+    if outcome != Outcome::Applied {
+        compare_both_accounts()?; // прочитать оба счёта и дослать только недостающее
     }
+    break;
 }
 ```
 
@@ -556,7 +558,7 @@ for attempt in 1.. {
 
 - `NamedReplyError::Refused` — отказ сервера: `code`, `message`, `outcome`, `retryable`, а в `reply` весь ответ, с отклонёнными полями по именам в `details` и номером `request_id` для журнала аудита. `outcome` и `retryable` — слова сервера, а не вывод из кода: он знает, каким был запрос.
 - `NamedReplyError::Unreadable` — это не ответ базы. К этому времени запрос уже выполнен, поэтому исход у него `Unknown`. Так же относитесь к ошибке самого вызова.
-- Значения точные: целое сверх `i64` — `QueryValue::Big`, байты — `Bin`, дробное остаётся дробным и без дробной части. Результат вложенного батча даёт `nested`, одного прохода цикла — `nested_in_turn`.
+- Значения точные: целое сверх `i64` — `QueryValue::Big` (в структуре программы это поле `String`), байты — `Bin`, дробное остаётся дробным и без дробной части. Результат вложенного батча даёт `nested`, одного прохода цикла — `nested_in_turn`.
 
 Операции, которые требуют [подтверждения](#подтверждение-опасных-операций), подписать нечем: ключа сессии у программы нет. На место метки встаёт `UNSIGNED`, а подтверждает их `Confirm::Yes` — все такие операции запроса, на любой глубине. Без него сервер ответит `hmac_required`. Готовая метка в текст не попадает никогда.
 
@@ -581,10 +583,31 @@ let undo = to_named_request(OfflineRequest::tx_rollback("shop", handle), Confirm
 NamedReply::parse(&ask(&undo)?)?;
 ```
 
+Журнал, аудит и метрики самого сервера — операции `builder::read_log`, `read_audit` и `server_metrics`, по одной в батче и только для суперпользователя. Строки журнала и записи аудита даёт `records()`, метрики — `get("samples")`.
+
+```rust
+use shamir_query_named::admin::observe::{LogLevel, ReadLogReq};
+
+let names = OfflineNames::new();
+let mut batch = names.batch();
+let warnings = ReadLogReq {
+    min_level: Some(LogLevel::Warn),
+    ..ReadLogReq::default()
+};
+batch.op("log", builder::read_log(warnings));
+let request = to_named_request(OfflineRequest::execute("shop", batch)?, Confirm::No)?;
+let log = NamedReply::parse(&ask(&request)?)?;
+for line in log.records() {
+    println!("{:?} {:?}", line.get("time_ns"), line.get("message"));
+}
+```
+
 Открытая транзакция живёт без вызовов 30 секунд, курсор — 60. Программе, которая думает дольше, подходит один транзакционный батч, а для страниц — `Query::after`.
 
 - Скоуп одного репозитория в операции над другим, поле, которое прочлось бы как столбец вывода, шаг ссылки без имени — ошибка `to_named_request` с местом в запросе, до отправки. Полный список — в разделе 17 [`NAMED_FORM.md`](../../../crates/query/shamir-query-named/NAMED_FORM.md).
 - Номера полей `OfflineNames` существуют только внутри программы. Батч из `names.batch()` не превращается в обычный запрос, а обычный батч не принимает этот словарь.
+- `OfflineNames`, батч и `OfflineRequest` не `Send` (внутри `Rc`). В async-программе сначала получите текст, а `.await` и `spawn_blocking` — после.
+- Контрольные суммы миграции схемы считаются по именам полей: `SchemaMigrationSet::checksums(&names.migration_dictionaries()?)`, с feature `crypto` крейта `shamir-query-named`.
 - Подписки, экспорт, репликация, смена пароля и REST-сессии через mcp-jack не ходят.
 
 ## Вход по ключу в браузерном профиле

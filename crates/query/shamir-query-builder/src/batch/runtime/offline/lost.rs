@@ -4,10 +4,12 @@
 use std::rc::Rc;
 
 use shamir_collections::TFxMap;
+use shamir_query_types::batch::BatchRequest;
 use shamir_query_types::read::with_local_field_ids;
 
 use super::kind::{BatchKind, Sealed};
 use super::Fields;
+use crate::batch::{Batch, BuildError};
 
 /// The names of one batch body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,10 +48,6 @@ impl Offline {
         }
     }
 
-    pub(in crate::batch) fn keep_body(&mut self, slot: u64, body: BodyNames) {
-        self.kept.entry(slot).or_default().body = Some(body);
-    }
-
     /// The names of the whole batch, and the dictionary of its fields.
     pub(in crate::batch) fn into_names(
         mut self,
@@ -69,6 +67,17 @@ impl Sealed for Offline {}
 
 impl BatchKind for Offline {
     const OFFLINE: bool = true;
+
+    type Body = Batch<Offline>;
+
+    fn open(body: Batch<Offline>) -> Result<(BatchRequest, Option<BodyNames>), BuildError> {
+        let (batch, names, _) = body.into_parts()?;
+        Ok((batch, Some(names)))
+    }
+
+    fn keep_body(&mut self, slot: u64, names: BodyNames) {
+        self.kept.entry(slot).or_default().body = Some(names);
+    }
 
     fn keep_labels(&mut self, slot: u64, labels: Vec<Option<String>>) {
         self.kept.entry(slot).or_default().labels = Some(labels);

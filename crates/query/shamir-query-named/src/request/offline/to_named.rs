@@ -14,6 +14,7 @@ use crate::{NamedError, NamedErrorKind};
 /// Whether the operations of a request run that the server runs only when they
 /// are confirmed: `drop_*`, `chmod`, `grant_role` and their like.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Confirm {
     /// The server refuses them with `hmac_required`.
     #[default]

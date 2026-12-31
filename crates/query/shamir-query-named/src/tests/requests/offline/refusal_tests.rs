@@ -233,9 +233,6 @@ fn a_step_that_would_be_read_as_another() {
 fn a_step_the_form_does_not_have() {
     const NONE: &str = "has no such step here";
     assert_path_refused(everything, NONE, |app| {
-        val::qref(0, &app.main, [NavStepInput::IndexFromEnd(-1)]).unwrap()
-    });
-    assert_path_refused(everything, NONE, |app| {
         val::qref(0, &app.main, [NavStepInput::Index(0), NavStepInput::Count]).unwrap()
     });
     assert_path_refused(everything, NONE, |_| {
@@ -253,9 +250,9 @@ fn a_value_without_a_named_form() {
     let words = "has no named form";
     let path = val::navigation(&app.main, [key("city")]).unwrap();
     let id = app.main.field("city").unwrap();
-    let whole = val::literal_key(id.get()).unwrap();
-    for argument in [path, whole] {
-        let called = val::func("get_path", [argument]);
+    let literal = val::literal_key(id.get()).unwrap();
+    for (name, argument) in [("get_path", path), ("has_key", literal)] {
+        let called = val::func(name, [argument]);
         let of_age = filter::eq(&app.main, "age", called).unwrap();
         let place = ".where.value.$fn.args[0]";
         assert_read_refused(app, app.users().where_(of_age), place, words);
@@ -341,6 +338,16 @@ fn what_the_codec_would_refuse() {
     refused(grouped, "output slot is not visible in this clause");
     let filtered = ages().where_(column(0));
     refused(filtered, "WHERE cannot reference output slots");
+    // A reference counts from the front only.
+    let last = val::qref(0, &app.main, [NavStepInput::IndexFromEnd(-1)]);
+    let of_last = filter::eq(&app.main, "age", last.unwrap()).unwrap();
+    let request = app.with(|batch| {
+        batch.try_query("source", app.users()).unwrap();
+        batch
+            .try_query("reader", app.users().where_(of_last))
+            .unwrap();
+    });
+    assert_refused(request, "$", "must be unsigned");
 }
 
 /// A tag the caller made is one of a session this request does not belong to.

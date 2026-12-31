@@ -17,11 +17,11 @@ use shamir_query_types::read::{
 };
 use shamir_query_types::write::DVal;
 
-use super::app::{exact, App, Rows};
+use super::app::{exact, App, Rows, Way};
 use crate::json::Json;
-use crate::{OfflineRequest, QueryValue};
+use crate::{Offline, QueryValue};
 
-pub(super) fn rows(app: &App) -> Rows {
+pub(super) fn rows<W: Way>(app: &App<W>) -> Rows<W> {
     [
         comparisons(app),
         other_filters(app),
@@ -43,47 +43,23 @@ pub(super) fn rows(app: &App) -> Rows {
 }
 
 /// A read of `users` under one condition.
-fn when(app: &App, condition: Filter) -> OfflineRequest {
+fn when<W: Way>(app: &App<W>, condition: Filter) -> W::Request {
     app.read(app.users().where_(condition))
 }
 
 /// Rows that differ in one compared value only.
-pub(super) fn of_value(app: &App, entry: &Json) -> Option<OfflineRequest> {
+pub(super) fn of_value<W: Way>(app: &App<W>, entry: &Json) -> Option<W::Request> {
     let condition = entry.get("where")?;
-    let member = |name: &str| condition.get(name).map(exact);
-    match condition.get("op")?.as_str()? {
-        "eq" if condition.get("field").map(exact) == Some(exact_path("score")) => {
-            let value = FilterValue::from(member("value")?);
-            Some(when(app, filter::eq(&app.main, "score", value).unwrap()))
-        }
-        "vector_similarity" => {
-            let number = |value: &QueryValue| match value {
-                QueryValue::Int(value) => *value as f32,
-                QueryValue::F64(value) => *value as f32,
-                other => panic!("{other:?} is no number of a vector"),
-            };
-            let query = member("query")?;
-            let query = query.as_array()?.iter().map(number).collect();
-            let count = |name: &str| Some(member(name)?.as_i64()? as u32);
-            let near = filter::vector_similarity_opts(
-                &app.main,
-                "embedding",
-                query,
-                count("k")?,
-                count("ef_search"),
-                member("oversample").as_ref().map(number),
-            );
-            Some(when(app, near.unwrap()))
-        }
-        _ => None,
+    let score = QueryValue::List(vec!["score".into()]);
+    if condition.get("op")?.as_str()? != "eq" || condition.get("field").map(exact)? != score {
+        return None;
     }
+    let value = FilterValue::from(exact(condition.get("value")?));
+    let equal = filter::eq(&app.main, "score", value);
+    Some(when(app, equal.unwrap()))
 }
 
-fn exact_path(name: &str) -> QueryValue {
-    QueryValue::List(vec![name.into()])
-}
-
-fn comparisons(app: &App) -> Rows {
+fn comparisons<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let when = |condition: Result<Filter, _>| when(app, condition.unwrap());
     let city = ["address", "city"];
@@ -120,7 +96,7 @@ fn comparisons(app: &App) -> Rows {
     ]
 }
 
-fn other_filters(app: &App) -> Rows {
+fn other_filters<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let of_age = |age: i64| filter::eq(main, "age", age).unwrap();
     let combined = filter::and([
@@ -135,6 +111,8 @@ fn other_filters(app: &App) -> Rows {
         Some(64),
         Some(2.0),
     );
+    let whole = vec![1.0, 1_152_921_504_606_846_976.0, -0.0];
+    let whole = filter::vector_similarity(main, "embedding", whole, 5);
     let email = val::col(main, "email").unwrap();
     let odd = filter::computed_with_args(main, "mod", "age", [2], "eq", 1);
     let words = filter::fts(main, "body", "red fox", "or");
@@ -146,6 +124,10 @@ fn other_filters(app: &App) -> Rows {
         ("read the record id", when(app, identity)),
         ("read fts", when(app, words.unwrap())),
         ("read vector_similarity", when(app, near.unwrap())),
+        (
+            "read vector_similarity of floats that look like integers",
+            when(app, whole.unwrap()),
+        ),
         ("read computed", when(app, odd.unwrap())),
         (
             "read field",
@@ -161,7 +143,7 @@ fn other_filters(app: &App) -> Rows {
     ]
 }
 
-fn expressions(app: &App) -> Rows {
+fn expressions<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let zip = val::col(main, ["address", "zip"]).unwrap();
     let email = val::col(main, "email").unwrap();
@@ -185,7 +167,7 @@ fn expressions(app: &App) -> Rows {
     ]
 }
 
-fn operators(app: &App) -> Rows {
+fn operators<W: Way>(app: &App<W>) -> Rows<W> {
     let unary = [
         ("read $expr neg", FilterExprOp::Neg),
         ("read $expr lower", FilterExprOp::Lower),
@@ -223,11 +205,11 @@ fn operators(app: &App) -> Rows {
 }
 
 /// `source`, and `reader` with an age that `value` takes from it.
-fn read_from(
-    app: &App,
+fn read_from<W: Way>(
+    app: &App<W>,
     source: Query,
     value: impl FnOnce(&Handle) -> FilterValue,
-) -> OfflineRequest {
+) -> W::Request {
     app.with(|batch| {
         let source = batch.try_query("source", source).unwrap();
         let of_age = filter::eq(&app.main, "age", value(&source)).unwrap();
@@ -241,20 +223,10 @@ fn key(name: &str) -> [NavStepInput; 1] {
     [NavStepInput::Key(name.to_owned())]
 }
 
-fn references(app: &App) -> Rows {
+fn references<W: Way>(app: &App<W>) -> Rows<W> {
     let (main, second) = (&app.main, &app.second);
     let renamed = || app.users().select([select::named("years", "age")]);
     let elsewhere = || Query::with_repo("second", "users").with_scope(second.clone());
-    let never = |app: &App| {
-        app.with(|batch| {
-            let source = batch.try_query("source", elsewhere()).unwrap();
-            let there = source.first().field(second, key("there")).unwrap();
-            let deeper = filter::eq(main, ["never", "deeper"], there).unwrap();
-            batch
-                .try_query("reader", app.users().where_(deeper))
-                .unwrap();
-        })
-    };
     vec![
         (
             "read $query of a field of a row",
@@ -296,7 +268,6 @@ fn references(app: &App) -> Rows {
                 source.first().field(second, key("age")).unwrap()
             }),
         ),
-        ("read unknown names in two repositories", never(app)),
     ]
 }
 
@@ -311,14 +282,14 @@ pub(super) fn bind(
     bind
 }
 
-fn nested_references(app: &App) -> Rows {
+fn nested_references<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     // The body `{found: users WHERE age >= $param}`.
     let found = || {
         let mut body = app.batch();
         let least = filter::gte(main, "age", val::param(0)).unwrap();
         body.try_query("found", app.users().where_(least)).unwrap();
-        body
+        W::body(body)
     };
     let reader = |value: FilterValue| app.users().where_(filter::eq(main, "age", value).unwrap());
     let ages = || app.users().select(["age"]);
@@ -370,11 +341,11 @@ fn nested_references(app: &App) -> Rows {
 }
 
 /// A read of `users` with these columns.
-fn select<const N: usize>(app: &App, items: [PendingSelectItem; N]) -> OfflineRequest {
+fn select<W: Way, const N: usize>(app: &App<W>, items: [PendingSelectItem; N]) -> W::Request {
     app.read(app.users().select(items))
 }
 
-fn columns(app: &App) -> Rows {
+fn columns<W: Way>(app: &App<W>) -> Rows<W> {
     let city = select::field(&app.main, ["address", "city"]).unwrap();
     let identity = select::field_target_item(FieldTarget::RecordIdentity, 2);
     let years = || select::named("years", "age");
@@ -410,7 +381,7 @@ fn columns(app: &App) -> Rows {
     ]
 }
 
-fn aggregates(app: &App) -> Rows {
+fn aggregates<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let one = |label: &str, item: Result<SelectItem, _>| {
         select(app, [select::named(label, item.unwrap())])
@@ -468,7 +439,7 @@ fn aggregates(app: &App) -> Rows {
     ]
 }
 
-fn computed_columns(app: &App) -> Rows {
+fn computed_columns<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let field = |name: &str| SelectExpr::Field {
         path: field_target(main, name).unwrap(),
@@ -522,7 +493,7 @@ fn computed_columns(app: &App) -> Rows {
     ]
 }
 
-fn groups(app: &App) -> Rows {
+fn groups<W: Way>(app: &App<W>) -> Rows<W> {
     let main = &app.main;
     let city = ["address", "city"];
     let items = [
@@ -562,7 +533,7 @@ fn groups(app: &App) -> Rows {
     ]
 }
 
-fn pages(app: &App) -> Rows {
+fn pages<W: Way>(app: &App<W>) -> Rows<W> {
     let key = vec![
         DVal::Int(30),
         DVal::String("Ada".to_owned()),
@@ -591,7 +562,7 @@ fn pages(app: &App) -> Rows {
     ]
 }
 
-fn versions(app: &App) -> Rows {
+fn versions<W: Way>(app: &App<W>) -> Rows<W> {
     let time = 1_700_000_000_000;
     let (from, to) = (At::Version(10), At::Timestamp(time));
     let descending = OrderDirection::Desc;
@@ -614,12 +585,11 @@ fn versions(app: &App) -> Rows {
     ]
 }
 
-fn repositories(app: &App) -> Rows {
+fn repositories<W: Way>(app: &App<W>) -> Rows<W> {
     let of_one = |scope: &Rc<dyn FieldResolver>| filter::eq(scope, "age", 1).unwrap();
     let there = Query::with_repo("second", "users").with_scope(app.second.clone());
     let there = there.where_(of_one(&app.second));
     let here = app.users().where_(of_one(&app.main));
-    let never = filter::eq(&app.main, "never", 7).unwrap();
     vec![
         (
             // Its id is a text, which is 0 on the wire.
@@ -630,10 +600,68 @@ fn repositories(app: &App) -> Rows {
                 batch.try_query("there", there).unwrap();
             }),
         ),
-        ("read unknown names", when(app, never)),
         (
             "operation as it is written by hand",
             when(app, of_one(&app.main)),
         ),
+    ]
+}
+
+/// Reads with names nobody has written. A program with a server cannot build
+/// them: its dictionary has no such name.
+pub(super) fn unknown_names(app: &App) -> Rows {
+    let (main, second) = (&app.main, &app.second);
+    let of_never = || app.users().where_(filter::eq(main, "never", 7).unwrap());
+    let elsewhere = Query::with_repo("second", "users").with_scope(second.clone());
+    let two = app.with(|batch| {
+        let source = batch.try_query("source", elsewhere).unwrap();
+        let there = source.first().field(second, key("there")).unwrap();
+        let deeper = filter::eq(main, ["never", "deeper"], there).unwrap();
+        batch
+            .try_query("reader", app.users().where_(deeper))
+            .unwrap();
+    });
+    vec![
+        ("read unknown names", app.read(of_never())),
+        ("read unknown names in two repositories", two),
+        (
+            "create_cursor with an unknown name",
+            Offline::cursor(&app.names, of_never()),
+        ),
+    ]
+}
+
+/// Reads no row of the corpus has.
+pub(super) fn more<W: Way>(app: &App<W>) -> Rows<W> {
+    let main = &app.main;
+    let nothing = [
+        select::unnamed(select::count_of(val::null(), 0)),
+        select::unnamed(select::agg_fn_of("median", val::null(), 1)),
+    ];
+    let numbers = [-0.0, 0.0, 2.0];
+    // Whole records have the keys as fields, and no column of their name.
+    let by_city = app.users().group_by(["address", "city"]);
+    let mut everything = app.batch();
+    everything.return_all();
+    everything
+        .try_query_silent("silent", app.users().select(["name"]))
+        .unwrap();
+    everything.try_query("all", app.users()).unwrap();
+    vec![
+        (
+            "read select an aggregate of the value null",
+            select(app, nothing),
+        ),
+        (
+            "read whole and negative floats",
+            when(app, filter::in_(main, "score", numbers).unwrap()),
+        ),
+        (
+            "read a key of whole records in groups",
+            read_from(app, by_city, |source| {
+                source.first().field(main, key("city")).unwrap()
+            }),
+        ),
+        ("batch that returns everything", W::execute(everything)),
     ]
 }
