@@ -177,11 +177,47 @@ pub(crate) mod row_order {
     use crate::admission::split_admissible;
     use crate::vector_backend::maintenance::ve;
     use crate::VectorBackend;
-    use shamir_index_core::backend::IndexError;
+    use shamir_index_core::backend::{IndexError, VectorPins};
+    use smallvec::SmallVec;
     use std::sync::Arc;
 
-    type Rows = scc::HashMap<RecordId, u64, THasher>;
-    pub(crate) struct RowOrderMap(Arc<Rows>);
+    #[derive(Default)]
+    struct Watermark {
+        version: u64,
+        pending: usize,
+    }
+
+    type Rows = scc::HashMap<RecordId, Watermark, THasher>;
+    pub(crate) struct RowOrderMap {
+        rows: Arc<Rows>,
+    }
+
+    pub(crate) struct RowPins {
+        rows: Arc<Rows>,
+        ids: SmallVec<[RecordId; 1]>,
+    }
+
+    fn authorized(rows: &Arc<Rows>, rid: RecordId) -> bool {
+        VectorPins::permits::<RowPins>(|pins| {
+            Arc::ptr_eq(rows, &pins.rows) && pins.ids.binary_search(&rid).is_ok()
+        })
+    }
+
+    impl Drop for RowPins {
+        fn drop(&mut self) {
+            for id in &self.ids {
+                if let Some(mut entry) = self.rows.get_sync(id) {
+                    let state = entry.get_mut();
+                    state.pending -= 1;
+                    // Registration and final removal serialize on this same
+                    // entry. No scan, expiry, or gap between check and erase.
+                    if state.pending == 0 {
+                        let _ = entry.remove_entry();
+                    }
+                }
+            }
+        }
+    }
 
     struct Mutation {
         rows: Arc<Rows>,
@@ -222,11 +258,18 @@ pub(crate) mod row_order {
         let mut apply = Some(apply);
         CURRENT
             .try_with(|m| {
-                let mut entry = m.rows.entry_sync(rid).or_default();
-                if *entry.get() > m.version {
+                // A graph-only caller cannot borrow a later reservation for this RID.
+                if !authorized(&m.rows, rid) {
                     return false;
                 }
-                *entry.get_mut() = m.version;
+                let Some(mut entry) = m.rows.get_sync(&rid) else {
+                    return false;
+                };
+                let state = entry.get_mut();
+                if state.pending == 0 || state.version > m.version {
+                    return false;
+                }
+                state.version = m.version;
                 if let Some(claims) = &m.mirror {
                     if !claims.ids.contains_sync(&rid) {
                         if claims.target.claim(rid) {
@@ -253,12 +296,34 @@ pub(crate) mod row_order {
 
     impl RowOrderMap {
         pub(crate) fn new() -> Self {
-            Self(Arc::new(Rows::with_hasher(THasher::default())))
+            Self {
+                rows: Arc::new(Rows::with_hasher(THasher::default())),
+            }
+        }
+
+        // Called under engine row ownership, not at first graph poll. Count
+        // occurrences symmetrically, including delete + reinsert in one batch.
+        pub(crate) fn pin(&self, vecs: &[(RecordId, Vec<f32>)], deleted: &[RecordId]) -> RowPins {
+            let mut pins = RowPins {
+                rows: self.rows.clone(),
+                ids: SmallVec::with_capacity(vecs.len() + deleted.len()),
+            };
+            for id in vecs.iter().map(|v| v.0).chain(deleted.iter().copied()) {
+                self.rows.entry_sync(id).or_default().get_mut().pending += 1;
+                pins.ids.push(id);
+            }
+            pins.ids.sort_unstable();
+            pins
+        }
+
+        #[cfg(test)]
+        pub(crate) fn tracked(&self, rid: RecordId) -> bool {
+            self.rows.contains_sync(&rid)
         }
 
         fn mutation(&self, version: u64, target: Option<&Arc<CompactionTarget>>) -> Mutation {
             Mutation {
-                rows: self.0.clone(),
+                rows: self.rows.clone(),
                 version,
                 mirror: target.map(|target| {
                     Arc::new(Claims {
@@ -276,6 +341,9 @@ pub(crate) mod row_order {
             vector: Option<Vec<f32>>,
             version: u64,
         ) -> Result<(), IndexError> {
+            if !authorized(&self.rows, rid) {
+                return Ok(());
+            }
             let mut lease = backend.enter_write().await;
             let mutation = self.mutation(version, lease.target());
             let mirror = mutation.mirror.clone();
@@ -310,6 +378,20 @@ pub(crate) mod row_order {
             deleted: &[RecordId],
             version: u64,
         ) -> Result<(), IndexError> {
+            if !VectorPins::permits::<RowPins>(|_| true) {
+                return Ok(());
+            }
+            // Reject mixed batches before even the first authorized mutation.
+            if vecs
+                .iter()
+                .map(|v| v.0)
+                .chain(deleted.iter().copied())
+                .any(|id| !authorized(&self.rows, id))
+            {
+                return Err(IndexError::Backend(
+                    "batch outside vector reservation".into(),
+                ));
+            }
             let mut lease = backend.enter_write().await;
             let mutation = self.mutation(version, lease.target());
             let mirror = mutation.mirror.clone();

@@ -214,9 +214,10 @@ pub(crate) async fn apply_data_phase(tx: &mut TxContext, repo: &RepoCore, commit
 }
 
 #[cfg(any(test, feature = "test-util"))]
-pub static TEST_PRE_VECTOR_DELTA: std::sync::OnceLock<
-    (&'static str, super::materialize::PreVisibilityPublishHook),
-> = std::sync::OnceLock::new();
+pub static TEST_PRE_VECTOR_DELTA: std::sync::OnceLock<(
+    &'static str,
+    super::materialize::PreVisibilityPublishHook,
+)> = std::sync::OnceLock::new();
 
 /// VR-4 (#426) Phase 5d durability — variant A: append the durable
 /// delta-log chunk(s) for this tx's staged vectors + deletes BEFORE
@@ -328,6 +329,20 @@ pub(crate) async fn apply_vector_delta_phase(
                     .insert_sync(token, promote_tickets);
             }
             Err(e) => {
+                // The graph half still runs on Deferred. Pin under the row
+                // locks so a newer direct write cannot retire its watermark
+                // before this failed append reaches post-publish promotion.
+                if let Ok(Some(tbl)) = repo.table_by_token(token).await {
+                    let vecs = tx.staged_vectors_for(token).unwrap_or(&[]);
+                    let tickets = tbl
+                        .index2_registry()
+                        .all_backends()
+                        .await
+                        .into_iter()
+                        .filter_map(|b| shamir_index::backend::fallback_ticket(b, vecs, &deleted))
+                        .collect();
+                    let _ = tx.vector_promote_tickets.insert_sync(token, tickets);
+                }
                 log::warn!(
                     "commit_tx Phase 5d (delta-append, pre-publish) failed for tx {tx_id} \
                  commit_version {commit_version} table {token}: {e}; tx will be reported \

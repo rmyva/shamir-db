@@ -72,25 +72,25 @@ impl TableManager {
         let vector = after.and_then(|row| backend.vector_of(row));
         // A missing row at a caller-supplied RID can follow a delete. Keep
         // its tombstone even if the replacement has no embedding.
-        if (fresh && vector.is_none())
-            || before.is_some_and(|old| backend.vector_of(old) == vector)
+        if (fresh && vector.is_none()) || before.is_some_and(|old| backend.vector_of(old) == vector)
         {
             return Ok(None);
         }
-        let chunk = match vector {
+        match vector {
             Some(vector) => {
-                backend
-                    .append_vector_delta(&self.info_store, &[(rid, vector)], &[])
-                    .await
+                shamir_index::append_ticket(
+                    backend.clone(),
+                    &self.info_store,
+                    &[(rid, vector)],
+                    &[],
+                )
+                .await
             }
             None => {
-                backend
-                    .append_vector_delta(&self.info_store, &[], &[rid])
-                    .await
+                shamir_index::append_ticket(backend.clone(), &self.info_store, &[], &[rid]).await
             }
         }
-        .map_err(Self::io_err)?;
-        Ok(chunk.map(|idx| (idx, shamir_index::promote_ticket(Arc::clone(backend), idx))))
+        .map_err(Self::io_err)
     }
 
     #[cfg(test)]
@@ -123,10 +123,15 @@ impl TableManager {
             let delta = self
                 .direct_delta(backend, *rid, None, Some(rec), fresh, version)
                 .await?;
-            let ops = backend
-                .plan_insert_versioned(*rid, rec, version)
-                .await
-                .map_err(Self::io_err)?;
+            // The planner needs its own scope even without a logged projection.
+            let pin = backend.pin_vector_rows(&[], &[*rid]);
+            let plan = backend.plan_insert_versioned(*rid, rec, version);
+            let ops = if let Some(pin) = &pin {
+                pin.scope(plan).await
+            } else {
+                plan.await
+            }
+            .map_err(Self::io_err)?;
             shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
                 .await
                 .map_err(Self::io_err)?;
@@ -149,10 +154,15 @@ impl TableManager {
             let delta = self
                 .direct_delta(&backend, *rid, Some(old), Some(new), false, version)
                 .await?;
-            let ops = backend
-                .plan_update_versioned(*rid, old, new, version)
-                .await
-                .map_err(Self::io_err)?;
+            // The planner needs its own scope even without a logged projection.
+            let pin = backend.pin_vector_rows(&[], &[*rid]);
+            let plan = backend.plan_update_versioned(*rid, old, new, version);
+            let ops = if let Some(pin) = &pin {
+                pin.scope(plan).await
+            } else {
+                plan.await
+            }
+            .map_err(Self::io_err)?;
             shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
                 .await
                 .map_err(Self::io_err)?;
@@ -174,10 +184,15 @@ impl TableManager {
             let delta = self
                 .direct_delta(&backend, *rid, Some(rec), None, false, version)
                 .await?;
-            let ops = backend
-                .plan_delete_versioned(*rid, rec, version)
-                .await
-                .map_err(Self::io_err)?;
+            // The planner needs its own scope even without a logged projection.
+            let pin = backend.pin_vector_rows(&[], &[*rid]);
+            let plan = backend.plan_delete_versioned(*rid, rec, version);
+            let ops = if let Some(pin) = &pin {
+                pin.scope(plan).await
+            } else {
+                plan.await
+            }
+            .map_err(Self::io_err)?;
             shamir_index::apply_index_ops(&ops, &self.info_store, backend.as_ref())
                 .await
                 .map_err(Self::io_err)?;
@@ -428,8 +443,14 @@ impl TableManager {
             // walking it once and reusing the list (O(backends)).
             let index2_backends = self.index2_registry.all_backends().await;
             for (id, value) in pairs_iter() {
-                self.index2_on_insert_with_backends(&index2_backends, id, value, batch_version, true)
-                    .await?;
+                self.index2_on_insert_with_backends(
+                    &index2_backends,
+                    id,
+                    value,
+                    batch_version,
+                    true,
+                )
+                .await?;
             }
 
             // 5. Bump the watchdog. Every AUTO_VERIFY_EVERY_N_WRITES

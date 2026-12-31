@@ -2,7 +2,7 @@ use crate::adapter::VectorAdapter;
 use crate::brute_force::BruteForceAdapter;
 use crate::hnsw_adapter::{HnswAdapter, HnswConfig};
 use crate::vector_backend::VectorBackend;
-use shamir_index_core::backend::{IndexBackend, IndexQuery, IndexResult};
+use shamir_index_core::backend::{append_ticket, IndexBackend, IndexQuery, IndexResult};
 use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::kind::{IndexKind, VectorBackendRef, VectorConfig, VectorMetric};
 use shamir_storage::storage_in_memory::InMemoryStore;
@@ -119,15 +119,15 @@ async fn hnsw_overlap_stale_slots_and_vectorless_reinsert() {
     let (backend, graph) = hnsw_backend(&i);
     let rid = RecordId::new();
     let other = RecordId::new();
+    let pins = backend.pin_vector_rows(&[], &[rid, other]).unwrap();
     let rec = make_rec(&i, &[1.0, 0.0, 0.0]);
     let absent = InnerValue::Map(new_map_wc(0));
     let (tx, rx) = oneshot::channel();
     backend.park_writer_after_primary_for_test(tx);
-    let first = backend.plan_insert_versioned(rid, &rec, 1);
+    let first = pins.scope(backend.plan_insert_versioned(rid, &rec, 1));
     let overlap = async {
         let release = rx.await.unwrap();
-        backend
-            .apply_staged_vector_batch(&[(rid, vec![0.0, 1.0, 0.0])], &[], 5)
+        pins.scope(backend.apply_staged_vector_batch(&[(rid, vec![0.0, 1.0, 0.0])], &[], 5))
             .await
             .unwrap();
         release.send(()).unwrap();
@@ -138,16 +138,19 @@ async fn hnsw_overlap_stale_slots_and_vectorless_reinsert() {
     })
     .await
     .expect("newer slot must not wait for an older writer");
-    backend.plan_delete_versioned(rid, &rec, 4).await.unwrap();
-    backend.plan_insert_versioned(rid, &rec, 3).await.unwrap();
-    backend
-        .apply_staged_vector_batch(
-            &[(rid, vec![1.0, 0.0, 0.0]), (other, vec![0.0, 0.0, 1.0])],
-            &[rid],
-            2,
-        )
+    pins.scope(backend.plan_delete_versioned(rid, &rec, 4))
         .await
         .unwrap();
+    pins.scope(backend.plan_insert_versioned(rid, &rec, 3))
+        .await
+        .unwrap();
+    pins.scope(backend.apply_staged_vector_batch(
+        &[(rid, vec![1.0, 0.0, 0.0]), (other, vec![0.0, 0.0, 1.0])],
+        &[rid],
+        2,
+    ))
+    .await
+    .unwrap();
     assert_eq!(
         (graph.next_id_value(), graph.deleted_count(), graph.len()),
         (3, 1, 2)
@@ -164,19 +167,19 @@ async fn hnsw_overlap_stale_slots_and_vectorless_reinsert() {
     let (release, parked) = oneshot::channel();
     let delayed = async {
         parked.await.unwrap();
-        backend.plan_delete_versioned(rid, &rec, 6).await.unwrap();
+        pins.scope(backend.plan_delete_versioned(rid, &rec, 6))
+            .await
+            .unwrap();
     };
     let reinsert = async {
-        backend
-            .plan_insert_versioned(rid, &absent, 7)
+        pins.scope(backend.plan_insert_versioned(rid, &absent, 7))
             .await
             .unwrap();
         assert_eq!(graph.live_ids().unwrap(), vec![other]);
         release.send(()).unwrap();
     };
     tokio::join!(biased; delayed, reinsert);
-    backend
-        .apply_staged_vector_batch(&[(rid, vec![1.0, 0.0, 0.0])], &[], 6)
+    pins.scope(backend.apply_staged_vector_batch(&[(rid, vec![1.0, 0.0, 0.0])], &[], 6))
         .await
         .unwrap();
     assert_eq!(graph.live_ids().unwrap(), vec![other]);
@@ -188,18 +191,21 @@ async fn versioned_writes_reject_stale_delete_and_update_in_search() {
     let interner = Interner::new();
     let (backend, _) = hnsw_backend(&interner);
     let rid = RecordId::new();
+    let pins = backend.pin_vector_rows(&[], &[rid]).unwrap();
     let old = make_rec(&interner, &[0.0, 1.0, 0.0]);
     let current = make_rec(&interner, &[1.0, 0.0, 0.0]);
     let stale = make_rec(&interner, &[0.0, 0.0, 1.0]);
 
-    backend.plan_insert_versioned(rid, &old, 4).await.unwrap();
-    backend
-        .plan_update_versioned(rid, &old, &current, 8)
+    pins.scope(backend.plan_insert_versioned(rid, &old, 4))
         .await
         .unwrap();
-    backend.plan_delete_versioned(rid, &old, 7).await.unwrap();
-    backend
-        .plan_update_versioned(rid, &current, &stale, 6)
+    pins.scope(backend.plan_update_versioned(rid, &old, &current, 8))
+        .await
+        .unwrap();
+    pins.scope(backend.plan_delete_versioned(rid, &old, 7))
+        .await
+        .unwrap();
+    pins.scope(backend.plan_update_versioned(rid, &current, &stale, 6))
         .await
         .unwrap();
 
@@ -220,12 +226,10 @@ async fn versioned_writes_reject_stale_delete_and_update_in_search() {
         _ => panic!("expected Ranked"),
     }
 
-    backend
-        .plan_delete_versioned(rid, &current, 10)
+    pins.scope(backend.plan_delete_versioned(rid, &current, 10))
         .await
         .unwrap();
-    backend
-        .plan_update_versioned(rid, &current, &stale, 9)
+    pins.scope(backend.plan_update_versioned(rid, &current, &stale, 9))
         .await
         .unwrap();
     let result = backend
@@ -247,10 +251,12 @@ async fn same_version_delete_then_insert_keeps_replacement_searchable() {
     let interner = Interner::new();
     let (backend, _) = hnsw_backend(&interner);
     let rid = RecordId::new();
+    let pins = backend.pin_vector_rows(&[], &[rid]).unwrap();
     let old = make_rec(&interner, &[1.0, 0.0, 0.0]);
-    backend.plan_insert_versioned(rid, &old, 3).await.unwrap();
-    backend
-        .apply_staged_vector_batch(&[(rid, vec![0.0, 1.0, 0.0])], &[rid], 12)
+    pins.scope(backend.plan_insert_versioned(rid, &old, 3))
+        .await
+        .unwrap();
+    pins.scope(backend.apply_staged_vector_batch(&[(rid, vec![0.0, 1.0, 0.0])], &[rid], 12))
         .await
         .unwrap();
 
@@ -713,5 +719,155 @@ async fn apply_staged_vector_deletes_double_writes_to_compaction_target() {
         "gap#1+#408: apply_staged_vector_deletes must double-write the \
          tombstone to the compaction target; target returned {:?}",
         target_hits
+    );
+}
+
+#[tokio::test]
+async fn delayed_ticket_keeps_only_its_own_watermark_under_churn() {
+    let i = Interner::new();
+    let (backend, graph) = hnsw_backend(&i);
+    let backend = Arc::new(backend);
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let rid = RecordId::new();
+    let rec = make_rec(&i, &[1.0, 0.0, 0.0]);
+    let old = [(rid, vec![1.0, 0.0, 0.0])];
+    let (_, delayed) = append_ticket(backend.clone(), &store, &old, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    for id in std::iter::once(rid).chain((0..512).map(|_| RecordId::new())) {
+        let (_, direct) = append_ticket(backend.clone(), &store, &[], &[id])
+            .await
+            .unwrap()
+            .unwrap();
+        let pins = backend.pin_vector_rows(&[], &[id]).unwrap();
+        pins.scope(backend.plan_delete_versioned(id, &rec, 8))
+            .await
+            .unwrap();
+        drop(pins);
+        drop(direct);
+        assert_eq!(backend.row_order.tracked(id), id == rid);
+    }
+    delayed.promote(&old, &[], 7).await.unwrap();
+    assert_eq!(graph.len(), 0);
+    delayed.release_turn();
+    assert!(!backend.row_order.tracked(rid));
+}
+
+#[tokio::test]
+async fn failed_delta_fallback_pins_version_across_newer_delete() {
+    let i = Interner::new();
+    let (backend, graph) = hnsw_backend(&i);
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let rid = RecordId::new();
+    let old = [(rid, vec![1.0, 0.0, 0.0])];
+    let backend = Arc::new(backend);
+    let fallback =
+        shamir_index_core::backend::fallback_ticket(backend.clone(), &old, &[rid]).unwrap();
+    let (_, later) = append_ticket(backend.clone(), &store, &[], &[rid])
+        .await
+        .unwrap()
+        .unwrap();
+    later.promote(&[], &[rid], 4).await.unwrap();
+    later.release_turn();
+    fallback.promote(&old, &[rid], 3).await.unwrap();
+    assert_eq!(graph.len(), 0);
+    drop(fallback);
+    assert!(!backend.row_order.tracked(rid));
+}
+
+#[tokio::test]
+async fn final_release_rejects_stale_graph_work_even_during_a_fresh_turn() {
+    let i = Interner::new();
+    let (backend, graph) = hnsw_backend(&i);
+    let backend = Arc::new(backend);
+    let store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let rid = RecordId::new();
+    let rows = [(rid, vec![1.0, 0.0, 0.0])];
+    let rec = make_rec(&i, &[1.0, 0.0, 0.0]);
+    let (_, turn) = append_ticket(backend.clone(), &store, &rows, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    turn.promote(&rows, &[], 8).await.unwrap();
+    turn.release_turn();
+    assert!(!backend.row_order.tracked(rid));
+    backend
+        .apply_staged_vector_batch(&[], &[rid], 7)
+        .await
+        .unwrap();
+    assert!(!backend.row_order.tracked(rid));
+    let hits = graph
+        .search(&rows[0].1, 1, crate::SearchOpts::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(hits[0].0, rid);
+
+    let fresh = backend.pin_vector_rows(&[], &[rid]).unwrap();
+    backend
+        .apply_staged_vector_batch(&[], &[rid], 7)
+        .await
+        .unwrap();
+    backend.plan_delete_versioned(rid, &rec, 7).await.unwrap();
+    assert_eq!(graph.live_ids().unwrap(), vec![rid]);
+    let other = RecordId::new();
+    let wrong = backend.pin_vector_rows(&[], &[other]).unwrap();
+    wrong
+        .scope(backend.plan_delete_versioned(rid, &rec, 7))
+        .await
+        .unwrap();
+    let (second, _) = hnsw_backend(&i);
+    let foreign = second.pin_vector_rows(&[], &[rid]).unwrap();
+    foreign
+        .scope(backend.plan_delete_versioned(rid, &rec, 7))
+        .await
+        .unwrap();
+    let (_, unrelated) = append_ticket(backend.clone(), &store, &[], &[other])
+        .await
+        .unwrap()
+        .unwrap();
+    let fallback =
+        shamir_index_core::backend::fallback_ticket(backend.clone(), &[], &[other]).unwrap();
+    assert!(fallback.promote(&rows, &[], 7).await.is_err());
+    assert!(unrelated.promote(&[], &[other, rid], 7).await.is_err());
+    assert_eq!(graph.live_ids().unwrap(), vec![rid]);
+    fresh
+        .scope(backend.plan_delete_versioned(rid, &rec, 9))
+        .await
+        .unwrap();
+    drop(fresh);
+    assert!(!backend.row_order.tracked(rid));
+    backend
+        .apply_staged_vector_batch(&rows, &[], 8)
+        .await
+        .unwrap();
+    assert!(!backend.row_order.tracked(rid));
+    assert_eq!(graph.len(), 0);
+    assert_eq!(graph.next_id_value(), 1);
+}
+
+#[tokio::test]
+async fn unreserved_new_rows_leave_no_slots_or_watermarks() {
+    let i = Interner::new();
+    let (backend, graph) = hnsw_backend(&i);
+    let rec = make_rec(&i, &[1.0, 0.0, 0.0]);
+    for _ in 0..512 {
+        let rid = RecordId::new();
+        let rows = [(rid, vec![1.0, 0.0, 0.0])];
+        backend.plan_insert_versioned(rid, &rec, 1).await.unwrap();
+        backend
+            .apply_staged_vector_batch(&rows, &[], 2)
+            .await
+            .unwrap();
+        let wrong = backend.pin_vector_rows(&[], &[RecordId::new()]).unwrap();
+        assert!(wrong
+            .scope(backend.apply_staged_vector_batch(&rows, &[], 3))
+            .await
+            .is_err());
+        assert!(!backend.row_order.tracked(rid));
+    }
+    assert_eq!(
+        (graph.next_id_value(), graph.deleted_count(), graph.len()),
+        (0, 0, 0)
     );
 }

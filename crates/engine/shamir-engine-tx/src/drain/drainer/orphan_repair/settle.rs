@@ -29,11 +29,16 @@ impl Promotion {
     pub(in crate::tx::drain::drainer) async fn apply(self) -> DbResult<()> {
         if let Some(ticket) = &self.turn {
             ticket.wait_turn().await;
+            ticket
+                .promote(&self.vecs, &self.deleted, self.version)
+                .await
+                .map_err(DbError::Internal)?;
+        } else {
+            self.backend
+                .apply_staged_vector_batch(&self.vecs, &self.deleted, self.version)
+                .await
+                .map_err(DbError::from)?;
         }
-        self.backend
-            .apply_staged_vector_batch(&self.vecs, &self.deleted, self.version)
-            .await
-            .map_err(DbError::from)?;
         if let Some(idx) = self.chunk {
             self.backend.mark_delta_applied(idx);
         }
@@ -107,11 +112,17 @@ pub(in crate::tx::drain::drainer) async fn prepare_vectors(
                 None => deleted.push(id),
             }
         }
-        let chunk = backend
-            .append_vector_delta(store, &vecs, &deleted)
-            .await
-            .map_err(DbError::from)?;
-        let turn = chunk.map(|idx| shamir_index::promote_ticket(backend.clone(), idx));
+        let (chunk, turn) =
+            match shamir_index::append_ticket(backend.clone(), store, &vecs, &deleted)
+                .await
+                .map_err(DbError::from)?
+            {
+                Some((idx, ticket)) => (Some(idx), Some(ticket)),
+                None => (
+                    None,
+                    shamir_index::backend::fallback_ticket(backend.clone(), &vecs, &deleted),
+                ),
+            };
         pending.push(Promotion {
             backend,
             chunk,

@@ -6,6 +6,7 @@ use shamir_storage::error::DbError;
 use shamir_tunables::instance_defaults::INTERNER_CHECKPOINT_INTERVAL;
 use shamir_tx::{RepoTxGate, TxContext, VectorDeltaAck};
 
+use crate::index2::kind::IndexKind;
 use crate::repo::index_undo::record_vector_rows;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::maybe_crash;
@@ -667,6 +668,15 @@ pub(crate) async fn apply_vector_graph_batch(
 
     if let Some(tbl) = repo.table_by_token(token).await? {
         for backend in tbl.index2_registry().all_backends().await {
+            // A table/backend first found after publication was not pinned.
+            // A newer write may already have retired its fence. Never replay
+            // an unreserved batch against that graph; keep legacy no-log
+            // dispatch for backends without row-order support.
+            if matches!(backend.descriptor().kind, IndexKind::Vector(_)) {
+                return Err(DbError::Internal(format!(
+                    "vector graph has no pre-publish reservation for table {token}"
+                )));
+            }
             backend
                 .apply_staged_vector_batch(vecs, deleted, commit_version)
                 .await
@@ -756,21 +766,21 @@ pub(crate) async fn apply_vector_delta_batch(
             // PRE-publish. The graph-side `apply_staged_vector_deletes` +
             // `apply_staged_vectors` stayed post-lock in
             // `apply_vector_graph_batch`.
-            let reserved = backend
-                .append_vector_delta(&info_store, vecs, deleted)
+            let reserved = shamir_index::append_ticket(backend.clone(), &info_store, vecs, deleted)
                 .await
                 .map_err(|e| DbError::Internal(format!("delta append at commit: {e}")))?;
             backend.trigger_snapshot_check(&info_store);
-            if let Some(idx) = reserved {
+            if let Some((idx, ticket)) = reserved {
                 // P0 delta-prune: hand the caller an acknowledgement closure.
                 // It is called ONLY after this table's graph promote succeeded,
                 // which is what makes the chunk prunable.
                 let b = Arc::clone(&backend);
                 acks.push(Arc::new(move || b.mark_delta_applied(idx)));
-                // P0 index promote order: the Drop-guard turnstile ticket.
-                // Minted synchronously after the await — no cancellation
-                // window can drop a reserved chunk without its ticket.
-                tickets.push(shamir_index::promote_ticket(Arc::clone(&backend), idx));
+                tickets.push(ticket);
+            } else if let Some(ticket) =
+                shamir_index::backend::fallback_ticket(backend, vecs, deleted)
+            {
+                tickets.push(ticket);
             }
         }
     }

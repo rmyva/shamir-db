@@ -11,7 +11,7 @@ use crate::vector_backend::slot::AdapterSlot;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use futures::StreamExt;
-use shamir_index_core::backend::{IndexBackend, IndexError, IndexQuery, IndexResult};
+use shamir_index_core::backend::{IndexBackend, IndexError, IndexQuery, IndexResult, VectorPins};
 use shamir_index_core::descriptor::IndexDescriptor;
 use shamir_index_core::write_ops::IndexWriteOp;
 use shamir_storage::types::Store;
@@ -38,7 +38,7 @@ pub(super) const SNAPSHOT_KEYSPACE_PREFIX: &str = "__vec_snap__";
 pub struct VectorBackend {
     descriptor: IndexDescriptor,
     field_path: Vec<u64>,
-    row_order: RowOrderMap,
+    pub(crate) row_order: RowOrderMap,
     /// Published atomically on snapshot restore and compaction cutover.
     pub(crate) adapter: Arc<ArcSwap<AdapterSlot>>,
     // Weak on purpose (P1 reopen fix): a strong Arc here would keep the
@@ -887,6 +887,15 @@ impl IndexBackend for VectorBackend {
             _ => None,
         }
     }
+
+    fn pin_vector_rows(
+        &self,
+        vecs: &[(RecordId, Vec<f32>)],
+        deleted: &[RecordId],
+    ) -> Option<VectorPins> {
+        Some(VectorPins::new(self.row_order.pin(vecs, deleted)))
+    }
+
     async fn append_vector_delta(
         &self,
         info_store: &Arc<dyn Store>,
@@ -931,9 +940,6 @@ impl IndexBackend for VectorBackend {
         } // P0 index promote order: the engine's Drop-guard ticket (minted right
           // below, no await between) owns the turn from here on.
         reservation.disarm();
-        // Bump the mutation counter by the number of ops in this chunk. The
-        // background snapshot trigger reads this counter to decide when to
-        // flip the generation.
         self.delta_count
             .fetch_add(ops.len() as u64, Ordering::AcqRel);
         Ok(Some(idx))

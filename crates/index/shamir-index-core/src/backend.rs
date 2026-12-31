@@ -6,6 +6,7 @@
 
 use crate::descriptor::IndexDescriptor;
 use crate::write_ops::IndexWriteOp;
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use shamir_storage::error::DbError;
 use shamir_storage::types::Store;
@@ -18,24 +19,77 @@ use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::Arc;
 
-/// P0 index promote order: mint a ticket binding `backend` to chunk `idx`.
-/// A free generic fn so the trait default stays object-safe (no `Self:
-/// Sized` bound that would exclude it from the `dyn` vtable).
-pub fn promote_ticket(backend: Arc<dyn IndexBackend>, idx: u64) -> shamir_tx::VectorPromoteTicket {
-    shamir_tx::VectorPromoteTicket::new(BackendPromoteTurn { backend, idx })
+/// Backend-private proof. Only the issuing backend knows its concrete type.
+pub struct VectorPins(Arc<dyn Any + Send + Sync>);
+
+tokio::task_local! { static ACTIVE_PINS: Arc<dyn Any + Send + Sync>; }
+
+impl VectorPins {
+    pub fn new<T: Any + Send + Sync>(proof: T) -> Self {
+        Self(Arc::new(proof))
+    }
+
+    pub async fn scope<F: std::future::Future>(&self, apply: F) -> F::Output {
+        ACTIVE_PINS.scope(self.0.clone(), apply).await
+    }
+
+    pub fn permits<T: Any>(check: impl FnOnce(&T) -> bool) -> bool {
+        ACTIVE_PINS
+            .try_with(|proof| proof.downcast_ref::<T>().is_some_and(check))
+            .unwrap_or(false)
+    }
+}
+
+/// Pin before append, under row ownership. A chunk number alone cannot mint
+/// a ticket. Cancellation drops the pins along with the append future.
+pub async fn append_ticket(
+    backend: Arc<dyn IndexBackend>,
+    store: &Arc<dyn Store>,
+    vecs: &[(RecordId, Vec<f32>)],
+    deleted: &[RecordId],
+) -> Result<Option<(u64, shamir_tx::VectorPromoteTicket)>, IndexError> {
+    let pins = backend.pin_vector_rows(vecs, deleted);
+    let Some(idx) = backend.append_vector_delta(store, vecs, deleted).await? else {
+        return Ok(None);
+    };
+    let ticket = shamir_tx::VectorPromoteTicket::new(BackendPromoteTurn {
+        backend,
+        idx: Some(idx),
+        pins: ArcSwapOption::from(pins.map(Arc::new)),
+    });
+    Ok(Some((idx, ticket)))
+}
+
+/// A failed delta still has a post-publish graph half. Bind it to the
+/// pre-publish backend and pin its rows, but never wait for or ack a chunk.
+pub fn fallback_ticket(
+    backend: Arc<dyn IndexBackend>,
+    vecs: &[(RecordId, Vec<f32>)],
+    deleted: &[RecordId],
+) -> Option<shamir_tx::VectorPromoteTicket> {
+    let pins = backend.pin_vector_rows(vecs, deleted)?;
+    Some(shamir_tx::VectorPromoteTicket::new(BackendPromoteTurn {
+        backend,
+        idx: None,
+        pins: ArcSwapOption::from(Some(Arc::new(pins))),
+    }))
 }
 
 /// P0 index promote order: type-erased adapter binding a backend to one
 /// chunk index; the engine holds it via `shamir_tx::VectorPromoteTicket`.
 struct BackendPromoteTurn {
     backend: Arc<dyn IndexBackend>,
-    idx: u64,
+    idx: Option<u64>,
+    pins: ArcSwapOption<VectorPins>,
 }
 
 #[async_trait]
 impl shamir_tx::VectorPromoteTurn for BackendPromoteTurn {
     fn wait_turn<'a>(&'a self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.backend.wait_promote_turn(self.idx))
+        match self.idx {
+            Some(idx) => Box::pin(self.backend.wait_promote_turn(idx)),
+            None => Box::pin(std::future::ready(())),
+        }
     }
 
     fn promote<'a>(
@@ -45,15 +99,21 @@ impl shamir_tx::VectorPromoteTurn for BackendPromoteTurn {
         commit_version: u64,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            self.backend
-                .apply_staged_vector_batch(vecs, deleted, commit_version)
-                .await
-                .map_err(|e| e.to_string())
+            let pins = self.pins.load_full().ok_or("missing vector reservation")?;
+            pins.scope(
+                self.backend
+                    .apply_staged_vector_batch(vecs, deleted, commit_version),
+            )
+            .await
+            .map_err(|e| e.to_string())
         })
     }
 
     fn release_turn(&self) {
-        self.backend.release_promote_turn(self.idx);
+        self.pins.store(None);
+        if let Some(idx) = self.idx {
+            self.backend.release_promote_turn(idx);
+        }
     }
 }
 
@@ -516,6 +576,16 @@ pub trait IndexBackend: Send + Sync {
         _deleted: &[RecordId],
     ) -> Result<Option<u64>, IndexError> {
         Ok(None)
+    }
+
+    /// Hold row ordering through graph apply when no durable chunk owns it.
+    /// Acquire before releasing the rows; dropping the guard cancels the pins.
+    fn pin_vector_rows(
+        &self,
+        _vecs: &[(RecordId, Vec<f32>)],
+        _deleted: &[RecordId],
+    ) -> Option<VectorPins> {
+        None
     }
 
     /// P0 index promote order (stage L3b): wait until delta chunk `idx` is

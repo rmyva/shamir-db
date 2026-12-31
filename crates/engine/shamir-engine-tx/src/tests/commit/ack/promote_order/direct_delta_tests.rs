@@ -19,16 +19,25 @@ use crate::table::TableConfig;
 use crate::tx::commit_phases::TEST_PRE_VECTOR_DELTA;
 use crate::tx::tx_outcome::MaterializationState;
 
+#[derive(Clone, Copy)]
+enum Staging {
+    Update,
+    VectorOnly,
+    DeleteOnly,
+}
+
 #[tokio::test]
 async fn direct_set_and_delete_queue_before_delta_reservation() {
     for async_index in [false, true] {
         for delete in [false, true] {
-            within(race(async_index, delete)).await;
+            for staging in [Staging::Update, Staging::VectorOnly, Staging::DeleteOnly] {
+                within(race(async_index, delete, staging)).await;
+            }
         }
     }
 }
 
-async fn race(async_index: bool, delete: bool) {
+async fn race(async_index: bool, delete: bool, staging: Staging) {
     let repo = RepoInstance::new(
         "direct_delta_window".into(),
         BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
@@ -55,9 +64,21 @@ async fn race(async_index: bool, delete: bool) {
     if async_index {
         tx.set_visibility(CommitVisibility::AsyncIndex);
     }
-    tbl.update_tx(rid, &vec_record(emb, &stale), Some(&mut tx))
-        .await
-        .unwrap();
+    match staging {
+        Staging::Update => {
+            tbl.update_tx(rid, &vec_record(emb, &stale), Some(&mut tx))
+                .await
+                .unwrap();
+        }
+        Staging::VectorOnly => {
+            tx.stage_vector(tbl.table_token(), rid, stale.map(|v| v as f32).to_vec());
+        }
+        Staging::DeleteOnly => tx.stage_vector_delete(tbl.table_token(), rid),
+    }
+    if !matches!(staging, Staging::Update) {
+        assert!(tx.write_set.is_empty());
+        assert!(!tx.is_empty());
+    }
     let (_, hook) =
         TEST_PRE_VECTOR_DELTA.get_or_init(|| ("direct_delta_window", Default::default()));
     hook.armed.store(true, Ordering::Release);

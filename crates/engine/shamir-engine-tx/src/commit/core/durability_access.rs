@@ -65,14 +65,17 @@ async fn rewrite_row_vectors(table: &TableManager, ids: TFxSet<RecordId>) -> DbR
                     None => deleted.push(*id),
                 }
             }
-            let reserved = backend
-                .append_vector_delta(table.info_store(), &vecs, &deleted)
-                .await
-                .map_err(DbError::from)?;
-            let Some(chunk) = reserved else {
+            let reserved = shamir_index::append_ticket(
+                Arc::clone(backend),
+                table.info_store(),
+                &vecs,
+                &deleted,
+            )
+            .await
+            .map_err(DbError::from)?;
+            let Some((chunk, turn)) = reserved else {
                 continue;
             };
-            let turn = shamir_index::promote_ticket(Arc::clone(backend), chunk);
             backend.wait_promote_turn(chunk).await;
             backend
                 .promote_graph_batch(&vecs, &deleted)

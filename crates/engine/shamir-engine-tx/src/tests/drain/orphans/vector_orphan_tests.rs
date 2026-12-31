@@ -117,12 +117,10 @@ async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen()
     let backends = table.index2_registry().all_backends().await;
     let backend = &backends[0];
     let vector = backend.as_any().downcast_ref::<VectorBackend>().unwrap();
-    let idx = backend
-        .append_vector_delta(table.info_store(), &[], &[kept])
+    let (idx, predecessor) = shamir_index::append_ticket(backend.clone(), table.info_store(), &[], &[kept])
         .await
         .unwrap()
         .unwrap();
-    let predecessor = shamir_index::promote_ticket(backend.clone(), idx);
     let (signal, parked) = tokio::sync::oneshot::channel();
     vector.arm_promote_turn_wait_hook_for_test(signal);
     let owned = repo.clone();
@@ -152,8 +150,8 @@ async fn parked_orphan_allows_direct_delete_and_unrelated_replay_before_reopen()
     drop(other);
     drop(gate);
     assert_eq!(vector.applied_prefix(), idx);
-    backend
-        .apply_staged_vector_batch(&[], &[kept], version - 1)
+    predecessor
+        .promote(&[], &[kept], version - 1)
         .await
         .unwrap();
     backend.mark_delta_applied(idx);
