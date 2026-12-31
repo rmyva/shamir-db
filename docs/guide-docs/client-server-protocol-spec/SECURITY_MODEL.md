@@ -118,6 +118,13 @@ address is validated (Retry) before it takes a connection slot. Before login a
 peer can have at most 64 KiB wait unread. Connection slots are counted per host
 (IPv6: `/64`).
 
+**mcp-jack** (experimental, off by default, never audited independently). There is
+no TLS and no login: every request is signed with a login key of the account and
+encrypted by mcp-jack, every answer is signed with a separate key of the server that
+the caller has pinned. Whoever holds the key file acts as the account until the key is
+revoked. A request cannot be replayed, also not after a restart. Details and the
+limits of these promises: [TRANSPORT_JACK.md](TRANSPORT_JACK.md).
+
 ## 3. Compromise Recovery (overview)
 
 Detailed runbooks — IMPLEMENTATION_GUIDE.md §5.

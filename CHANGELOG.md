@@ -58,6 +58,14 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### mcp-jack: guide, specification and live tests
+- The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
+  experimental listener on to the first request of an agent with the least rights, and tells what
+  to look at when it fails. The protocol is in
+  [TRANSPORT_JACK.md](docs/guide-docs/client-server-protocol-spec/TRANSPORT_JACK.md).
+- The server program is tested over real sockets with the Rust client of mcp-jack, on Linux and
+  Windows, and with its npm client through `toNamedRequest` and `fromNamedReply`.
+
 ### Log, audit log and metrics by request
 - A superuser reads the server log, the audit log and the metrics with ordinary requests:
   `read_log`, `read_audit` and `server_metrics`, in the Rust client under the same names

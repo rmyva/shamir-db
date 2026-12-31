@@ -349,6 +349,8 @@ listeners: [
 
 ### Experimental mcp-jack configuration
 
+Step by step, from switching it on to the first request of an agent: [mcp-jack.md](./mcp-jack.md). The protocol: [TRANSPORT_JACK.md](../client-server-protocol-spec/TRANSPORT_JACK.md).
+
 mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default. Disabled, it opens no port and creates no signing key. Enabled, the server takes signed database requests at `addr`: the login key of a request names the account, and each key has one session. A listener that cannot bind fails the start.
 
 | Setting | Default | Meaning / validation |
@@ -508,7 +510,7 @@ shamir-server --config db.ktav replace-server-key --actor <кто заменил
 
 | Команда | С чьими правами | Что нужно учётной записи службы |
 |---|---|---|
-| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key`, `replication-seed-holds` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
+| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key`, `jack-public-key`, `replication-seed-holds` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
 | `format-migrate` (и `--plan`) | то же | читать снимок `--from-backup` |
 | `logical-export`, `replication-seed-export` | то же | создать `--output` / `--out` |
 | `replication-seed-install` | то же; для ещё не созданного `data_dir` — тот, кто управляет родительским каталогом | читать `--artifact` |
