@@ -1420,7 +1420,7 @@ const caller = jack.clientFromProfile(
   {
     url: 'http://db.example.com:7444/mcp', // `addr` of the listener
     aud: 'db.example.com',                 // its `audience`
-    serverPublicKey,                       // `answer_key` in the log of the server
+    serverPublicKey,                       // printed by `shamir-server ... jack-public-key`
   },
   new ClientUserKey(readFileSync('login-key.seed')), // 32 bytes: a login key of a database user
   { encryption: 'required' },
