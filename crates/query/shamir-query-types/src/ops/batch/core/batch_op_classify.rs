@@ -128,7 +128,10 @@ impl BatchOp {
             | BatchOp::ListShapeStats(_)
             | BatchOp::ResetShapeStats(_)
             | BatchOp::ListJournalHolds(_)
-            | BatchOp::CancelJournalHold(_) => return None,
+            | BatchOp::CancelJournalHold(_)
+            | BatchOp::ReadLog(_)
+            | BatchOp::ReadAudit(_)
+            | BatchOp::ServerMetrics(_) => return None,
         };
         let tref = self.table_ref()?;
         Some((
@@ -276,6 +279,9 @@ impl BatchOp {
                 | BatchOp::ResetShapeStats(_)
                 | BatchOp::ListJournalHolds(_)
                 | BatchOp::CancelJournalHold(_)
+                | BatchOp::ReadLog(_)
+                | BatchOp::ReadAudit(_)
+                | BatchOp::ServerMetrics(_)
         )
     }
 
@@ -340,6 +346,8 @@ impl BatchOp {
             // Journal holds are node-local operator state: a follower serving
             // its own followers cancels their holds itself.
             BatchOp::ListJournalHolds(_) | BatchOp::CancelJournalHold(_) => false,
+            // The log, the audit log and the metrics of this node.
+            BatchOp::ReadLog(_) | BatchOp::ReadAudit(_) | BatchOp::ServerMetrics(_) => false,
             BatchOp::StartBackup(_) => true,
             BatchOp::CancelBackup(_) => true,
             // Application-schema migrations: the read-only status and plan

@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { generateNestedTables } from '../generate-nested.js';
+import { clientSnapshot } from '../pinned-member-facts.js';
 import { DB_REQUEST_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_ENUMS } from '../generated/ids.gen.js';
 import { SLICE_ADAPTERS, SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES, SLICE_STRUCTS } from '../generated/nested.gen.js';
 import { WireStrictError, type WireStrictErrorKind } from '../../primitives/errors.js';
@@ -47,7 +48,7 @@ const snapshotUrl = new URL(
 );
 const committedNestedUrl = new URL('../generated/nested.gen.ts', import.meta.url);
 
-const snapshot = JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot;
+const snapshot = clientSnapshot(JSON.parse(readFileSync(snapshotUrl, 'utf8')) as Snapshot);
 const committedNested = readFileSync(committedNestedUrl, 'utf8');
 
 /** Row shape of a generated member table entry. */
@@ -617,13 +618,14 @@ describe('round C4gh slice additions: mutated-snapshot drift controls', () => {
         if (field.type === 'Vec<Vec<String>>') riders.push(`${name}.${field.wire}`);
       }
     }
-    expect(riders.sort()).toEqual(['BatchResponse.execution_plan']);
+    // `BatchResponse.execution_plan` is a list of op-slot lists, not of names.
+    expect(riders).toEqual([]);
     // The closed pair set is exactly the two historical keys (never the
     // unseeded BatchResponse).
     expect([...VEC_VEC_STRING_PAIR_SEEDS]).toEqual(['CreateIndexOp.fields', 'CreateIndexOp.include']);
     // `BatchResponse` stays OUT of the struct tables (adapter-owned), but the
     // committed module carries its `SLICE_ADAPTERS` row — the `.freeze({`
-    // text therefore IS present (round C4l; `members: 7`).
+    // text therefore IS present (round C4l; `members: 6`).
     expect(Object.hasOwn(SLICE_STRUCTS, 'BatchResponse')).toBe(false);
     expect(committedNested.includes(`'BatchResponse': Object.freeze({`)).toBe(true);
     // The retyped members carry the exact generated rows: the numeric
@@ -850,8 +852,8 @@ describe('round 373: the InsertOp.on_conflict additions', () => {
     expect(SLICE_ENUMS['ConflictAction']).toEqual(['select']);
     // The append-only key-4 member of the already-slice `InsertOp` is exactly
     // the seeded struct, with its pinned default/skip facts.
-    const onConflict = snapshot.types['InsertOp']!.fields![4]!;
-    expect(onConflict.wire).toBe('on_conflict');
+    const onConflict = snapshot.types['InsertOp']!.fields!.find((field) => field.wire === 'on_conflict')!;
+    expect(onConflict).toMatchObject({ numeric_id: 4 });
     expect(onConflict.type).toBe('Option<InsertConflict>');
     // InsertOp is not generated yet (owner admission into the generator is
     // pending): read the member from the wire-dictionary.json snapshot.

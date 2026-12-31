@@ -8,7 +8,7 @@ use shamir_query_types::wire::DbRequest;
 use shamir_types::core::interner::Interner;
 
 use crate::tests::cases::{names_for, request_of, SECOND};
-use crate::{parse, NamedErrorKind, NamedRequest, Names, RepoNames};
+use crate::{parse, parse_with_draft, NamedErrorKind, NamedRequest, Names, RepoNames};
 
 fn request(queries: &str) -> NamedRequest {
     parse(request_of(queries).as_bytes()).unwrap_or_else(|error| panic!("{error}"))
@@ -386,4 +386,33 @@ fn other_roots_ask_for_nothing() {
     let ping = parse(br#"{"op": "ping"}"#).unwrap();
     assert!(ping.wanted().repos.is_empty());
     assert_eq!((ping.op(), ping.db()), ("ping", None));
+}
+
+/// The draft has the operations of the request that is sent, before any name
+/// has an id.
+#[test]
+fn a_draft_shows_the_operations_before_the_names_are_known() {
+    let json = request_of(
+        r#"{
+            "gone": {"drop_table": "old", "repo": "main", "hmac": "confirm"},
+            "new": {"insert_into": "t", "values": [{"never_seen": 1}]}
+        }"#,
+    );
+    let (request, draft) = parse_with_draft(json.as_bytes()).unwrap();
+    let DbRequest::Execute { batch: draft, .. } = draft else {
+        panic!("not a batch: {draft:?}");
+    };
+    assert!(request.encode(&empty(&["main"])).is_err());
+
+    let mut names = Names::new();
+    let ids = [("never_seen".to_owned(), 77)];
+    names.insert("main", RepoNames::new([3; 16], ids));
+    let sent = batch_of(&request.encode(&names).unwrap());
+    let operations = |batch: &BatchRequest| -> Vec<&'static str> {
+        let entries = batch.queries.values();
+        entries.map(|entry| entry.op.activity_name()).collect()
+    };
+    assert_eq!(operations(&draft), operations(&sent));
+    let dropped = |batch: BatchRequest| batch.queries.into_values().next().unwrap().op;
+    assert_eq!(dropped(draft), dropped(sent));
 }

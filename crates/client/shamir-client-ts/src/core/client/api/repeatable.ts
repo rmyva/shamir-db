@@ -24,6 +24,7 @@ const OPS: ReadonlySet<string> = new Set([
   'changes_since', 'list_activity', 'list_shape_stats', 'backup_status',
   'export_status', 'list_publications', 'list_subscriptions', 'replication_status', 'list_journal_holds',
   'interner_dump', 'interner_touch', 'cancel_request', 'cancel_tx', 'cancel_cursor_admin',
+  'read_log', 'read_audit', 'server_metrics',
 ]);
 
 const OP_KEYS: ReadonlySet<string> = new Set(BATCH_OP_VARIANTS.map(([wire]) => wire));

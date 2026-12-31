@@ -1,0 +1,422 @@
+/** `fromNamedReply`: the values, the refusals and what is no reply at all. The JSON is the subject. */
+
+import { describe, expect, it } from 'vitest';
+import { isOutcomeUnknown, ShamirDbError } from '../../../support/errors.js';
+import { VisibilityError } from '../../../visibility/errors.js';
+import { isExpression } from '../../read/expression.js';
+import { filter } from '../../read/filter.js';
+import { Batch } from '../../write/batch.js';
+import { call } from '../../write/call.js';
+import { insert, update } from '../../write/write.js';
+import { fromNamedReply, NamedFormError, toNamedRequest } from '../index.js';
+
+/** What `reply` throws. */
+function thrownBy(reply: unknown): unknown {
+  try {
+    fromNamedReply(reply);
+  } catch (error) {
+    return error;
+  }
+  throw new Error('nothing was thrown');
+}
+
+function refusalOf(reply: object): ShamirDbError {
+  const error = thrownBy(reply);
+  expect(error).toBeInstanceOf(ShamirDbError);
+  return error as ShamirDbError;
+}
+
+/** A batch reply with the records of the operation `all`. */
+const batchOf = (...records: unknown[]): object => ({
+  kind: 'batch',
+  response: {
+    id: 1,
+    results: { all: { records } },
+    execution_plan: [['all']],
+    execution_time_us: 80,
+  },
+});
+
+function recordsOf(reply: unknown): unknown[] {
+  const typed = fromNamedReply(reply);
+  if (typed.kind !== 'batch') throw new Error(`a batch was expected, not ${typed.kind}`);
+  return typed.response.results['all']!.records;
+}
+
+/** A committed transaction as the server writes it, and with the types of the client. */
+const transaction = {
+  tx_id: 1,
+  status: 'committed',
+  snapshot_version: 41,
+  commit_version: 42,
+  materialized: true,
+  visibility: { state: 'pending', visible_through: 41, blocking_version: 42, reason: 'timeout' },
+};
+const settled = {
+  tx_id: 1n,
+  status: 'committed',
+  snapshot_version: 41n,
+  commit_version: 42n,
+  materialized: true,
+  visibility: { state: 'pending', visible_through: 41n, blocking_version: 42n, reason: 'timeout' },
+};
+
+describe('a reply', () => {
+  const json = {
+    _id: '8C2kCzsB2fJy9MiZos1mS',
+    age: 37,
+    created_at: { $i64: '1700000000000000001' },
+    total: { $u64: '18446744073709551615' },
+    score: { $f64: '5' },
+    ratio: { $f64: '-0' },
+    share: 0.25,
+    body: { $bin: '-_8' },
+    tags: ['a', null, [{ $i64: '-9007199254740993' }]],
+    address: { $map: { $i64: 1 } },
+    note: { $map: { $query: 'adults', path: '[0].name' } },
+    plain: { $i64: 'x', id: 1 },
+  };
+  const values = {
+    _id: '8C2kCzsB2fJy9MiZos1mS',
+    age: 37,
+    created_at: 1700000000000000001n,
+    total: 18446744073709551615n,
+    score: 5,
+    ratio: -0,
+    share: 0.25,
+    body: new Uint8Array([251, 255]),
+    tags: ['a', null, [-9007199254740993n]],
+    address: { $i64: 1 },
+    note: { $query: 'adults', path: '[0].name' },
+    plain: { $i64: 'x', id: 1 },
+  };
+
+  it('has the values of the client, from the text and from the parsed object', () => {
+    expect(recordsOf(batchOf(json))).toEqual([values]);
+    expect(recordsOf(JSON.stringify(batchOf(json)))).toEqual([values]);
+  });
+
+  it('cannot smuggle an expression or a prototype into data', () => {
+    const [record] = recordsOf('{"kind":"batch","response":{"id":1,"results":{"all":{"records":'
+      + '[{"note":{"$map":{"$fn":"NOW"}},"__proto__":{"admin":true}}]}},"execution_plan":[],"execution_time_us":1}}',
+    ) as Record<string, unknown>[];
+    expect(isExpression(record!['note'] as object)).toBe(false);
+    expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
+    expect('admin' in record!).toBe(false);
+    expect(Object.keys(record!)).toEqual(['note', '__proto__']);
+  });
+
+  it('gives a row that can be written back', () => {
+    const [row] = recordsOf(batchOf(json)) as Record<string, never>[];
+    const { _id, ...fields } = row!;
+    expect(_id).toBe(json._id);
+    const { _id: _, score: __, ratio: ___, ...unchanged } = json;
+    // A whole float is an integer in JavaScript: the documented loss.
+    expect(toNamedRequest(update('users').set(fields), { db: 'app' }))
+      .toMatchObject({ batch: { queries: { _: { set: { ...unchanged, score: 5, ratio: 0 } } } } });
+  });
+
+  it('has one type for every position, small ones too', () => {
+    expect(fromNamedReply({ kind: 'tx_committed', transaction })).toEqual({
+      kind: 'tx_committed', transaction: settled,
+    });
+    expect(fromNamedReply({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10, isolation: 'snapshot' }))
+      .toEqual({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10n, isolation: 'snapshot' });
+    expect(fromNamedReply({ kind: 'visibility_observed', version: 7, visibility: { state: 'visible' } }))
+      .toEqual({ kind: 'visibility_observed', version: 7n, visibility: { state: 'visible' } });
+    const reply = batchOf() as { response: { results: Record<string, unknown> } };
+    reply.response.results['all'] = { records: [], receipt: transaction };
+    expect(fromNamedReply({ ...reply, response: { ...reply.response, transaction } })).toMatchObject({
+      response: { results: { all: { receipt: settled } }, transaction: settled },
+    });
+  });
+
+  it('has it in nested bodies, too, when the request is given', () => {
+    const add = () => Batch.create().add('add', insert('users', { age: filter.param('age') }));
+    const request = toNamedRequest(Batch.create()
+      .subBatch('inner', Batch.create().subBatch('again', add(), { bind: { age: 1 } }))
+      .forEach('loop', [1, 2], 'age', add())
+      .add('called', call('f')), { db: 'app' });
+    const written = (receipt: object) => ({ add: { records: [], receipt } });
+    // A function may return what looks like a result.
+    const returned = { add: { receipt: { commit_version: 42 } } };
+    const reply = {
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: {
+          inner: { records: [], value: { again: { records: [], value: written(transaction) } } },
+          loop: { records: [], value: [written(transaction), written(transaction)] },
+          called: { records: [], value: returned },
+        },
+        execution_plan: [['inner', 'loop', 'called']],
+        execution_time_us: 80,
+      },
+    };
+    expect(fromNamedReply(reply, request)).toEqual({
+      kind: 'batch',
+      response: {
+        ...reply.response,
+        results: {
+          inner: { records: [], value: { again: { records: [], value: written(settled) } } },
+          loop: { records: [], value: [written(settled), written(settled)] },
+          called: { records: [], value: returned },
+        },
+      },
+    });
+    // Without it nobody can tell a nested body from a value.
+    expect(fromNamedReply(reply)).toEqual(reply);
+  });
+
+  it('finds a nested body whose alias has a leading "@"', () => {
+    const inner = Batch.create().add('add', insert('users', { age: 1 }));
+    const request = toNamedRequest(Batch.create().subBatch('@inner', inner), { db: 'app' });
+    const reply = batchOf() as { response: object };
+    const results = (receipt: object) => ({ inner: { records: [], value: { add: { records: [], receipt } } } });
+    expect(fromNamedReply({ ...reply, response: { ...reply.response, results: results(transaction) } }, request))
+      .toMatchObject({ response: { results: results(settled) } });
+  });
+
+  it('of login keys and activity has the types of the client', () => {
+    const key = {
+      kid: 'k-1',
+      algorithm: 'ed25519',
+      public_key: { $bin: 'AQI' },
+      fingerprint: 'fp',
+      label: 'laptop',
+      created_at_ns: 1000,
+      revoked_at_ns: null,
+      credential_version: 4,
+    };
+    const view = { ...key, public_key: new Uint8Array([1, 2]), created_at_ns: 1000n, credential_version: 4n };
+    expect(fromNamedReply({ kind: 'auth_keys_listed', keys: [key] })).toEqual({ kind: 'auth_keys_listed', keys: [view] });
+    expect(fromNamedReply({ kind: 'auth_key_added', key })).toEqual({ kind: 'auth_key_added', key: view });
+    expect(fromNamedReply({
+      kind: 'activity_page',
+      page: {
+        rows: [{ kind: 'transaction', tx_handle: 1, session_handle: 2, user: 'ada', state: 'active', idle_ns: 3 }],
+      },
+    })).toEqual({
+      kind: 'activity_page',
+      page: {
+        rows: [{ kind: 'transaction', tx_handle: 1n, session_handle: 2n, user: 'ada', state: 'active', idle_ns: 3n }],
+      },
+    });
+  });
+
+  it('of the log and the audit log has the types of the client', () => {
+    const line = { level: 'warn', target: 'shamir_server', message: 'refused', truncated: false };
+    const log = { kind: 'read_log', lost: 0, restarted: false, damaged_lines: 0, too_long_lines: 0, bytes_read: 0, truncated: true };
+    expect(fromNamedReply({ ...log, records: [{ seq: 5, time_ns: { $i64: '1700000000000000001' }, ...line }], ring_id: 7 }))
+      .toEqual({ ...log, records: [{ seq: 5n, time_ns: 1700000000000000001n, ...line }], ring_id: 7n });
+    expect(fromNamedReply({ ...log, records: [{ offset: 9, ...line }] }))
+      .toEqual({ ...log, records: [{ offset: 9n, ...line }] });
+
+    const record = (details: unknown): object => ({
+      seq: 1,
+      time_ns: 2,
+      event: 'alter_repo',
+      session_id_prefix: { $bin: 'AQI' },
+      details,
+    });
+    const reply = fromNamedReply({
+      kind: 'read_audit',
+      records: [record({ repo: 'main' }), record({ $map: { $fn: 1 } }), record({ $bin: '_w' })],
+    });
+    expect(reply).toMatchObject({
+      records: [
+        { seq: 1n, time_ns: 2n, session_id_prefix: new Uint8Array([1, 2]), details: { repo: 'main' } },
+        { details: { $fn: 1 } },
+        // No single value: the bytes as they are.
+        { details: new Uint8Array([255]) },
+      ],
+    });
+  });
+
+  it('of a status has the limits of a repository as the client gives them', () => {
+    const limits = {
+      wal_retention_max_bytes: 4096, changelog_retention_max_age_secs: 60,
+      changelog_retention_max_bytes: { $u64: '18446744073709551615' },
+    };
+    const reply = (effective: object, stored: object | null) => ({
+      kind: 'status', status: { role: 'unknown', repositories: [{ db: 'app', repo: 'main', effective, stored }] },
+    });
+    expect(fromNamedReply(reply({ wal_commit: 'synced', ...limits }, limits))).toEqual(reply(
+      {
+        wal_commit: 'synced', wal_retention_max_bytes: 4096n, changelog_retention_max_age_secs: 60n,
+        changelog_retention_max_bytes: 18446744073709551615n,
+      },
+      {
+        wal_retention_max_bytes: 4096n, changelog_retention_max_age_secs: 60n,
+        changelog_retention_max_bytes: 18446744073709551615n,
+      },
+    ));
+    expect(fromNamedReply(reply({}, null))).toEqual(reply({}, null));
+  });
+
+  it('of a schema has the default as an expression that can be set again', () => {
+    const [record] = recordsOf(batchOf({
+      get_table_schema: 'users',
+      schema: [{ path: ['created_at'], type: 'int', default: { $fn: { name: 'math/abs', args: [{ $ref: ['age'] }] } } }],
+    })) as { schema: { default: { $fn: { args: object[] } } }[] }[];
+    const { default: value } = record!.schema[0]!;
+    expect(value).toEqual({ $fn: { name: 'math/abs', args: [{ $ref: ['age'] }] } });
+    expect(isExpression(value)).toBe(true);
+    expect(isExpression(value.$fn.args[0]!)).toBe(true);
+  });
+});
+
+describe('a refusal', () => {
+  const refusal = {
+    kind: 'error',
+    code: 'validation',
+    message: 'Validation failed',
+    outcome: 'not_applied',
+    retryable: false,
+    details: [
+      { code: 'type_mismatch', repo: 'main', path: ['address', 'zip'] },
+      { code: 'too_long', repo: 'main', path: ['address', null], path_ids: [5, 300] },
+    ],
+    fault: { code: 'validation' },
+  };
+
+  it('is an error with the names of the refused fields', () => {
+    const error = refusalOf(refusal);
+    expect(error).toMatchObject({
+      name: 'ShamirDbError',
+      code: 'validation',
+      outcome: 'not_applied',
+      retryable: false,
+      unknownOutcome: false,
+      detail: 'Validation failed: type_mismatch path=[address,zip]; too_long path=[address,]',
+      faults: [
+        { code: 'type_mismatch', fields: ['address', 'zip'] },
+        { code: 'too_long', path: [5, 300] },
+      ],
+      reply: refusal,
+    });
+    expect(error.faults[1]).not.toHaveProperty('fields');
+    expect(isOutcomeUnknown(error)).toBe(false);
+  });
+
+  it.each([
+    // The code alone would say `false` for the first and `true` for the others.
+    ['timeout', 'not_applied', true, false],
+    ['server_busy', 'unknown', false, true],
+    ['read_only_replica', 'not_applied', false, false],
+    ['wal_retention_exceeded', 'applied', false, false],
+  ])('%s, %s: is repeated only as the reply says', (code, outcome, retryable, isUnknown) => {
+    const error = refusalOf({ kind: 'error', code, message: 'words', outcome, retryable, fault: { code } });
+    expect(error).toMatchObject({ code, detail: 'words', outcome, retryable });
+    expect(isOutcomeUnknown(error)).toBe(isUnknown);
+    if (!retryable) expect(error.clientAction).not.toBe('retry_with_backoff');
+  });
+
+  it.each<[what: string, members: object]>([
+    ['an outcome', { outcome: 'half_applied' }],
+    ['a status of the transaction', { transaction: { tx_id: 3, status: 'half_aborted' } }],
+    ['no status of the transaction', { transaction: { tx_id: 3 } }],
+  ])('with %s of a newer server is unknown and not repeated', (_, members) => {
+    const error = refusalOf({ ...refusal, code: 'server_busy', retryable: true, ...members });
+    expect(error).toMatchObject({ outcome: 'unknown', unknownOutcome: true, retryable: false });
+    expect(error.clientAction).toBeUndefined();
+    expect(isOutcomeUnknown(error)).toBe(true);
+  });
+
+  it('that was applied is not repeated, whatever it says', () => {
+    expect(refusalOf({ ...refusal, outcome: 'applied', retryable: true })).toMatchObject({
+      outcome: 'applied', unknownOutcome: false, retryable: false,
+    });
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])('with the code %s has no action of JavaScript', (code) => {
+    expect(refusalOf({ ...refusal, code }).clientAction).toBeUndefined();
+  });
+
+  it('of a commit has the transaction', () => {
+    const error = refusalOf({
+      kind: 'error',
+      code: 'tx_conflict',
+      message: 'Transaction conflict',
+      outcome: 'not_applied',
+      retryable: false,
+      fault: { code: 'tx_conflict' },
+      transaction: { tx_id: 3, status: 'aborted', reason: 'tx_conflict', abort_code: 15 },
+    });
+    expect(error.transaction).toEqual({ tx_id: 3n, status: 'aborted', reason: 'tx_conflict', abort_code: 15 });
+  });
+
+  it('of a read about the past has its positions', () => {
+    const error = refusalOf({
+      kind: 'as_of_visibility_timeout',
+      code: 'as_of_visibility_timeout',
+      message: 'The version is not visible yet',
+      outcome: 'not_applied',
+      retryable: true,
+      requested: 9,
+      visible_through: 7,
+      blocking_version: 8,
+      fault: { code: 'as_of_visibility_timeout' },
+    });
+    expect(error).toBeInstanceOf(VisibilityError);
+    expect(error).toMatchObject({
+      requested: 9n, visible_through: 7n, blocking_version: 8n, retryable: true, outcome: 'not_applied',
+    });
+  });
+
+  it('of the listener keeps the number of the request', () => {
+    const error = refusalOf({
+      kind: 'error',
+      code: 'result_too_large',
+      message: 'the request has run',
+      outcome: 'applied',
+      retryable: false,
+      request_id: 12,
+      fault: { code: 'result_too_large' },
+    });
+    expect(error.outcome).toBe('applied');
+    expect(error.reply?.['request_id']).toBe(12);
+  });
+});
+
+describe('what is no reply', () => {
+  it.each<[what: string, reply: unknown, place: string]>([
+    ['a text that is not JSON', '{"kind":', '$'],
+    ['nothing', undefined, '$.kind'],
+    ['a list', [], '$.kind'],
+    ['an object without a kind', {}, '$.kind'],
+    ['an unknown tag', batchOf({ n: { $i128: '5' } }), '$.response.results.all.records[0].n'],
+    ['a tag with a number', batchOf({ n: { $i64: 5 } }), '$.response.results.all.records[0].n'],
+    ['an integer beyond its tag', batchOf({ n: { $i64: '9223372036854775808' } }), '$.response.results.all.records[0].n'],
+    ['bytes with padding', batchOf({ n: { $bin: 'AQ==' } }), '$.response.results.all.records[0].n'],
+    ['a refusal without its reason', { kind: 'error', outcome: 'not_applied', retryable: false }, '$.code'],
+    ['a refusal whose reason is a number', { kind: 'error', code: 6, outcome: 'not_applied' }, '$.code'],
+    [
+      'a commit that was none',
+      { kind: 'tx_committed', transaction: { ...transaction, status: 'aborted' } },
+      '$.transaction.status',
+    ],
+    [
+      'a commit with a status of a newer server',
+      { kind: 'tx_committed', transaction: { ...transaction, status: 'half_committed' } },
+      '$.transaction.status',
+    ],
+    ['a commit without its transaction', { kind: 'tx_committed' }, '$.transaction.status'],
+    [
+      'a batch that was rolled back',
+      { kind: 'batch', response: { id: 1, results: {}, transaction: { ...transaction, status: 'aborted' } } },
+      '$.response.transaction.status',
+    ],
+    [
+      'a receipt of no commit',
+      { kind: 'batch', response: { id: 1, results: { all: { records: [], receipt: { tx_id: 1 } } } } },
+      '$.response.results.all.receipt.status',
+    ],
+    ['a version that is no number', { kind: 'tx_opened', tx_handle: 1, snapshot_version: 'x', isolation: 's' }, '$'],
+  ])('%s: the outcome of the request stays open', (_, reply, place) => {
+    const error = thrownBy(reply);
+    expect(error).toBeInstanceOf(NamedFormError);
+    expect(error).toMatchObject({ code: 'named_form', place, retryable: false });
+    expect(isOutcomeUnknown(error)).toBe(true);
+  });
+});

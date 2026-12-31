@@ -58,6 +58,8 @@ mod accounts;
 mod catalogue_ops;
 #[path = "state_data/data_ops.rs"]
 mod data_ops;
+#[path = "secure/operator/observe.rs"]
+mod observe;
 #[path = "secure/operator/operate.rs"]
 mod operate;
 #[path = "state_data/parity.rs"]

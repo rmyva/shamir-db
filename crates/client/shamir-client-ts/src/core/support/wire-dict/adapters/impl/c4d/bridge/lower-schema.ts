@@ -34,6 +34,7 @@ import {
   SLICE_NEWTYPES,
   SLICE_STRUCTS,
 } from '../../../../ids/generated/nested.gen.js';
+import { isCopiedFloat, isMigrationFloat } from '../../../../../../builders/admin/schema-migration/model/float.js';
 import type { RootStructField } from '../../../../root/common.js';
 import type { RefTarget } from '../query-path.js';
 
@@ -167,7 +168,7 @@ export const EXT_ENUM_NAMED: Readonly<Record<string, NamedRule>> = Object.freeze
 
 /**
  * The generated ext enums whose named form is plain external tagging
- * (`At`, `SubAction`, `DdlOpKind`, `DdlOpState`, `PurgeScope`, `Actor`, and
+ * (`At`, `SubAction`, `DdlOpKind`, `DdlOpState`, `PurgeScope`, `Actor`, `MetricValue`, and
  * the two replication roots — those two are adapter-owned and
  * ADAPTER_PASSTHROUGH).
  */
@@ -181,6 +182,7 @@ export const EXTERNAL_NAMED: ReadonlySet<string> = new Set([
   // (System / Admin(42) / User(73)).
   'Actor',
   'ReplRequest', 'ReplResponse',
+  'MetricValue',
 ]);
 
 /**
@@ -232,7 +234,7 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
  * Refuses an object in a value position that would be sent as something else:
  * a `Date`, `Map`, `Set` or other built-in (as a map of its own keys, usually
  * none), an object with `toJSON` (without it), a class instance without own
- * members (as an empty map).
+ * members (as an empty map), a copied float (as a map with its number).
  */
 export function requirePlainObject(value: unknown, label: string): void {
   const tag = Object.prototype.toString.call(value);
@@ -241,6 +243,8 @@ export function requirePlainObject(value: unknown, label: string): void {
     problem = `a ${tag.slice(8, -1)}`;
   } else if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
     problem = 'an object with toJSON (pass its result)';
+  } else if (isCopiedFloat(value as object)) {
+    problem = 'a copy of a float (call float after copying)';
   } else {
     const prototype = Object.getPrototypeOf(value) as object | null;
     // Any realm's `Object.prototype` has no prototype of its own.
@@ -438,10 +442,12 @@ function lowerExternal(
 function lowerUntaggedScalar(
   type: string,
   table: ExtEnumTable,
-  value: unknown,
+  given: unknown,
   ctx: BridgeContext,
   lower: LowerFn,
 ): unknown {
+  const isFloat = isMigrationFloat(given);
+  const value = isFloat ? given.value : given;
   const pick = (wire: string): ExtEnumVariantRow => {
     const row = table.variants.find((candidate) => candidate.wire === wire);
     if (row === undefined) shapeError(`${type} cannot represent a ${wire} value`);
@@ -459,7 +465,7 @@ function lowerUntaggedScalar(
   else if (typeof value === 'number') {
     // `NumDto` spells its float variant `F64`.
     const float = table.variants.some((row) => row.wire === 'Float') ? 'Float' : 'F64';
-    wire = Number.isInteger(value) ? 'Int' : float;
+    wire = Number.isInteger(value) && !isFloat ? 'Int' : float;
   }
   else return shapeError(`${type}: an untagged scalar value cannot be a ${typeof value}`);
   const row = pick(wire);

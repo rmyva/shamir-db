@@ -259,7 +259,8 @@ Exactly **one** `DeliverMode` per `SubscribeOp` — it applies to every source.
 A `batch` delivery runs as the subscriber, outside the request. Admin ops in it
 require a superuser, and the audited operator actions `alter_repo` and
 `cancel_journal_hold` are refused for everyone (`unsupported_operation`), since
-a delivery writes no audit entry.
+a delivery writes no audit entry. So are `read_log`, `read_audit` and
+`server_metrics`: each of them is the only operation of a request of its own.
 
 A `batch` or `call` delivery reads the change that caused it through the event
 value, `FilterValue` member `16`: `{16: {0: member}}`.

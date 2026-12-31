@@ -612,6 +612,45 @@ async fn create_cursor_refusal_emits_security_event() {
     );
 }
 
+/// The names of a refused request are its raw text, up to a whole frame of it:
+/// the event keeps a bounded beginning, which says that it was cut.
+#[tokio::test]
+async fn a_refusal_event_keeps_only_the_beginning_of_a_long_name() {
+    let handler = build_handler(QueryLimitsCap::UNLIMITED).await;
+    let id = insert_row_and_get_storage_id(&handler, "k001").await;
+    let incarnation = repo_inc(&handler, "main").await;
+    let (captured, writer) = audit_writer();
+    let handler = handler.with_audit_writer(writer);
+    let long = "\u{439}".repeat(9000);
+    let query = Query::with_repo("main", "items").build().expect("query");
+    for request in [
+        get_record(&long, "main", "items", id, incarnation),
+        // One byte before the two of each letter: the cut is inside of one.
+        get_record(format!("x{long}"), "main", "items", id, incarnation),
+        create_cursor(&long, query, 10, "main", incarnation),
+    ] {
+        let response = send(&handler, &alice_session(), request).await;
+        assert!(matches!(response, DbResponse::Error { .. }));
+    }
+    assert!(
+        handler.cancel_refusal_audit().drain().await,
+        "audit queue did not drain"
+    );
+    let mut names: Vec<String> = captured_entries(&captured)
+        .iter()
+        .map(|entry| {
+            let details: serde_json::Value =
+                rmp_serde::from_slice(&entry.details_canonical_msgpack).expect("details");
+            details["db"].as_str().expect("a name").to_owned()
+        })
+        .collect();
+    names.sort_unstable();
+    let cut = format!("{}...[cut, 18000 bytes]", "\u{439}".repeat(117));
+    assert_eq!(cut.len(), 255);
+    let inside = format!("x{}...[cut, 18001 bytes]", "\u{439}".repeat(116));
+    assert_eq!(names, [inside, cut.clone(), cut]);
+}
+
 /// Discriminates FetchNext registry lookup refusal from read-success handling; metadata uses safe names only when no cursor exists.
 #[tokio::test]
 async fn fetch_next_registry_refusal_emits_security_event() {

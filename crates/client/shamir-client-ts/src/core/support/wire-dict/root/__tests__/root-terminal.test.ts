@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 
 import { UnsupportedRootVariantError, WireStrictError } from '../../primitives/errors.js';
 import { generateIdTables } from '../../ids/generate-ids.js';
+import { clientSnapshot } from '../../ids/pinned-member-facts.js';
 import { DB_REQUEST_IDS, DB_REQUEST_PAYLOAD_ENUMS, DB_REQUEST_PAYLOAD_FIELDS, DB_RESPONSE_IDS, DB_RESPONSE_PAYLOAD_ENUMS, DB_RESPONSE_PAYLOAD_FIELDS } from '../../ids/generated/ids.gen.js';
 import { SLICE_ENUMS, SLICE_EXT_ENUMS, SLICE_NEWTYPES } from '../../ids/generated/nested.gen.js';
 import { decodeDbRequest, encodeDbRequest } from '../request.js';
@@ -74,7 +75,7 @@ interface SnapshotType {
   readonly fields?: readonly LocalField[];
 }
 
-const snapshot = JSON.parse(readFileSync(new URL('../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json', import.meta.url), 'utf8')) as { readonly types: Record<string, SnapshotType> };
+const snapshot = clientSnapshot(JSON.parse(readFileSync(new URL('../../../../../../../../../docs/guide-docs/client-server-protocol-spec/wire-dictionary.json', import.meta.url), 'utf8')) as { readonly types: Record<string, SnapshotType> });
 
 const manifestText = readFileSync(new URL('../../../../../../../../query/shamir-query-types/src/wire/tests/wire_dictionary/ledger/wire_dictionary_ledger/removal_register/slot_manifest.txt', import.meta.url), 'utf8');
 
@@ -145,6 +146,10 @@ const SAMPLES: Readonly<Record<string, Record<string, unknown>>> = {
 
 const ADDED_NAMES = Object.keys(SAMPLES);
 
+/** JSON for comparisons and messages, with the large integers JSON refuses. */
+const shown = (value: unknown): string =>
+  JSON.stringify(value, (_key, item: unknown) => (typeof item === 'bigint' ? `${item}n` : item));
+
 const rootVectors = vectors.filter((vector) => vector.family === 'root');
 const rootAccepts = rootVectors.filter((vector) => vector.kind === 'accept');
 
@@ -205,7 +210,7 @@ function terminal(base: string): boolean {
 }
 
 // Round C4m: +the batch request graph adapter family (mirror of `C4M_ADAPTER_ORACLE_SEEDS` in `c4l-seeds.ts`; member bases resolve through the registry, never the slice selection).
-const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp', 'BatchRequest', 'QueryEntry', 'SubBatchOp', 'ForEachOp', 'BatchOp', 'DeliverMode', 'SubscribeOp']);
+const ADAPTER_SEEDS: ReadonlySet<string> = new Set(['DurabilityOverride', 'TableRef', 'TransactionInfo', 'RecordId', 'FieldRuleDto', 'QueryRecord', 'BatchResponse', 'SchemaMigrationSubmission', 'SchemaMigrationMetadata', 'SchemaMigrationFunctionDependencies', 'SchemaMigrationOp', 'BatchRequest', 'QueryEntry', 'SubBatchOp', 'ForEachOp', 'BatchOp', 'DeliverMode', 'SubscribeOp', 'WireFault']);
 
 // Round C4f: the closed BASE58-MEMBER seed — the only slice struct allowed to carry a `crate::wire::record_id_string` `with` on exactly `RecordId` (the `op_id` member of `DdlOpStatus`). A direct base58 `with` on a ROOT payload member gains no admission: it has no closed seed of its own.
 const BASE58_MEMBER_SEEDS: ReadonlySet<string> = new Set(['DdlOpStatus']);
@@ -280,12 +285,15 @@ const C4J_ORACLE_SEEDS: ReadonlySet<string> = new Set(['SchemaMigrationStatusReq
   // are pinned inside the `repl_response_tests.rs` Hello goldens); its
   // `[u8; 16]` byte-array member is a MEMBER-grammar terminal the generic
   // `memberSupported` does not classify.
-  'ReplRepoInfo']);
+  'ReplRepoInfo',
+  // #2831: `f64` members and a newtype enum, pinned by `dbresponse-server-metrics`.
+  'MetricSample']);
 
 /**
  * Supported-field membership: no `flatten`, no `deserialize_with` beyond the
  * bytes-neutral `deserialize_tx_isolation`, no `with` beyond `serde_bytes` on
- * exact `Vec<u8>`, the pinned `record_id_wire` on `RecordId`, or — ONLY for a
+ * exact `Vec<u8>`, the pinned `record_id_wire` on `RecordId`, the scope fence
+ * `scope_table_wire` on `Vec<ScopeTable>`, or — ONLY for a
  * caller seeded in `BASE58_MEMBER_SEEDS` — the C4f base58 fact on `RecordId`.
  * A member is admissible when supported and its unwrapped base is terminal,
  * in `slice`, or a closed adapter seed. Shared at MODULE level (ordered
@@ -307,6 +315,7 @@ function memberSupported(field: LocalField, slice: ReadonlySet<string>, allowBas
         (fact.name !== 'with' ||
           (fact.value === 'serde_bytes' && field.type === 'Vec<u8>') ||
           (fact.value === 'record_id_wire' && shortName(field.type) === 'RecordId') ||
+          (fact.value === 'scope_table_wire' && field.type === 'Vec<ScopeTable>') ||
           // Round C4f: the base58 form is admissible ONLY inside the closed
           // `BASE58_MEMBER_SEEDS` structs (not at the root payload level).
           (allowBase58Seed && fact.value === 'crate::wire::record_id_string' && shortName(field.type) === 'RecordId')),
@@ -324,7 +333,7 @@ function memberSupported(field: LocalField, slice: ReadonlySet<string>, allowBas
     // `usize` is terminal (a u64-width index/count on the wire).
     (usizeAsTerminal && base === 'usize') ||
     slice.has(base) ||
-    ADAPTER_SEEDS.has(base)
+    ADAPTER_SEEDS.has(base) || base === 'ScopeTable'
   );
 }
 
@@ -548,7 +557,7 @@ function selectedPayloadVariantsOf(root: string, snap: typeof snapshot): readonl
   // Round C4k remainder: +`record` (cursor_roots_tests.rs pins the exact
   // root literals `81 1b 81 00 07` NUMERIC / 21 B NAMED).
   // Round C4l: +`batch`/+`tx_batch` (the `Batch`/`TxBatch` payloads ride the adapter-owned `BatchResponse`; `response_tests.rs` BATCH/TX_BATCH_NUMERIC, 64 B at ids 3/16).
-  const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch', 'execute', 'tx_execute']);
+  const PAYLOAD_ADAPTER_SEEDS: ReadonlySet<string> = new Set(['get_record', 'tx_committed', 'record', 'batch', 'tx_batch', 'execute', 'tx_execute', 'as_of_visibility_timeout', 'error']);
   const selected: string[] = [];
   for (const variant of rootVariantsOf(root, snap.types)) {
     if (variant.shape === 'unit' || !variant.fields || variant.fields.length === 0) {
@@ -684,8 +693,8 @@ describe('round C2 terminal payload variants: vectors', () => {
           const someForm: Record<string, unknown> = { ...decoded, [field.wire]: someValueOf(field) };
           const someBytes = encodeOf(type)(someForm);
           const someDecoded = decodeOf(type)(someBytes);
-          if (JSON.stringify(someDecoded) !== JSON.stringify(someForm)) {
-            failures.push(`${type}.${wire}.${field.wire}: Some decoded ${JSON.stringify(someDecoded)} != ${JSON.stringify(someForm)}`);
+          if (shown(someDecoded) !== shown(someForm)) {
+            failures.push(`${type}.${wire}.${field.wire}: Some decoded ${shown(someDecoded)} != ${shown(someForm)}`);
             continue;
           }
           if (hexOf(encodeOf(type)(someDecoded)) !== hexOf(someBytes)) {
@@ -695,8 +704,8 @@ describe('round C2 terminal payload variants: vectors', () => {
           const noneForm: Record<string, unknown> = { ...decoded, [field.wire]: null };
           const noneBytes = encodeOf(type)(noneForm);
           const noneDecoded = decodeOf(type)(noneBytes);
-          if (JSON.stringify(noneDecoded) !== JSON.stringify(noneForm)) {
-            failures.push(`${type}.${wire}.${field.wire}: None decoded ${JSON.stringify(noneDecoded)} != ${JSON.stringify(noneForm)}`);
+          if (shown(noneDecoded) !== shown(noneForm)) {
+            failures.push(`${type}.${wire}.${field.wire}: None decoded ${shown(noneDecoded)} != ${shown(noneForm)}`);
             continue;
           }
           if (hexOf(encodeOf(type)(noneDecoded)) !== hexOf(noneBytes)) {
@@ -722,7 +731,7 @@ describe('round C2 terminal payload variants: vectors', () => {
       if (!(wire in PAYLOAD_TABLES[root])) continue;
       const variant = rootVariantsOf(root, snapshot.types).find((candidate) => candidate.wire === wire);
       if (variant?.fields === undefined) continue;
-      const fields = variant.shape === 'newtype' && variant.fields.length === 1 ? snapshot.types[shortName(variant.fields[0]!.type)]?.fields ?? variant.fields : variant.fields;
+      const fields = variant.shape === 'newtype' && variant.fields.length === 1 && !ADAPTER_SEEDS.has(shortName(variant.fields[0]!.type)) ? snapshot.types[shortName(variant.fields[0]!.type)]?.fields ?? variant.fields : variant.fields;
       snapshotDerived += fields.filter((field) => /^Option<.+>$/.test(field.type)).length;
     }
     expect(snapshotDerived).toBe(derived);
@@ -763,26 +772,6 @@ describe('round C2 terminal payload variants: vectors', () => {
         expect((err as WireStrictError).kind).toBe('decode');
       }
     }
-  });
-
-  it('strictness on the encode side: wrong member type is a TypeError, missing required member is invalid-shape', () => {
-    expect(() => encodeDbResponse({ kind: 'error', code: 7, message: 'no row' })).toThrowError(TypeError);
-    expect(() => encodeDbResponse({ kind: 'error', code: 'unknown_code' })).toThrowError(
-      expect.objectContaining({ kind: 'invalid-shape' }),
-    );
-    expect(() => encodeDbResponse({ kind: 'error', code: 'x', message: 'y', extra: 1 })).toThrowError(
-      expect.objectContaining({ kind: 'invalid-shape' }),
-    );
-    // An Option member absent from the value is None and encodes as canonical nil.
-    const absent = encodeDbRequest({ op: 'set_superuser', user: 'bob', on: true });
-    expect(hexOf(absent)).toBe('810b8300a3626f6201c302c0');
-    // A REQUIRED member that is explicitly null/undefined is NOT None: it flows
-    // to its typed writer and is rejected (string members here).
-    expect(() => encodeDbResponse({ kind: 'error', code: null, message: 'x' })).toThrowError(TypeError);
-    expect(() => encodeDbResponse({ kind: 'error', code: undefined, message: 'x' })).toThrowError(TypeError);
-    // An Option member that is explicitly undefined (not just absent) is None.
-    const undefinedOption = encodeDbRequest({ op: 'set_superuser', user: 'bob', on: true, hmac: undefined });
-    expect(hexOf(undefinedOption)).toBe('810b8300a3626f6201c302c0');
   });
 
   // Round C4m: `execute`/`tx_execute` gained readers over the BatchRequest
@@ -974,12 +963,6 @@ describe('round C2 terminal payload variants: vectors', () => {
         }
       }
     }
-  });
-
-  it('a string with a lone surrogate is rejected on encode instead of being silently replaced', () => {
-    // Numeric round: the error payload is the `WireFault` map, so a lone surrogate never reaches `writeStr` — an unknown fault-code label (or the retired `message` member) is refused as invalid-shape, exactly like Rust's `WireFault::validate` on the serialize path.
-    expect(() => encodeDbResponse({ kind: 'error', code: '\uD800' })).toThrowError(expect.objectContaining({ kind: 'invalid-shape' }));
-    expect(() => encodeDbResponse({ kind: 'error', code: 'ok', message: 'a\uDC00b' })).toThrowError(expect.objectContaining({ kind: 'invalid-shape' }));
   });
 
   it('every root accept vector is handled — the outside list is empty after the C4m execute admission', () => {

@@ -197,10 +197,14 @@ fn replacement_rotates_existing_answer_key_and_reports_its_public_key() {
     let after = keys(&temp).jack.expect("answer remains present");
     assert_ne!(before, after);
     assert_eq!(report.jack_public_key, Some(after));
-    assert!(report.to_string().contains(&hex::encode(after)));
-    assert!(report
-        .to_string()
-        .contains(&shamir_server_security::jack_key_id(&after)));
+    let shown = report.to_string();
+    for form in [
+        hex::encode(after),
+        super::super::jack_public_key::base64url(&after),
+        shamir_server_security::jack_key_id(&after),
+    ] {
+        assert!(shown.contains(&form), "{form} is missing in {shown}");
+    }
 }
 
 #[test]

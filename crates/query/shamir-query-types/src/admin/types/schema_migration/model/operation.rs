@@ -543,6 +543,11 @@ impl TryFrom<crate::batch::BatchOp> for SchemaMigrationOp {
                     "journal hold cancellation",
                 ))
             }
+            BatchOp::ReadLog(_) | BatchOp::ReadAudit(_) | BatchOp::ServerMetrics(_) => {
+                return Err(SchemaMigrationError::UnsupportedOperation(
+                    "reading of the server's log or metrics",
+                ))
+            }
         };
         admitted.validate()?;
         Ok(admitted)

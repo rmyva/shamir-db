@@ -250,21 +250,13 @@ fn check_fields(
     mism: &mut Vec<String>,
 ) {
     let snapshot_len = snap_fields.len();
-    if snapshot_len > src_fields.len() {
-        // The snapshot expects more members: source removal/truncation is a
-        // wire change; only source-side trailing appends are allowed.
+    if snapshot_len != src_fields.len() {
         fail(
             mism,
             type_name,
             &format!("{position} field list length"),
-            &format!(
-                "exactly {snapshot_len} fields (append-only: source may only ADD trailing \
-                 members; a truncation or field removal — protocol version change required)"
-            ),
-            &format!(
-                "only {} fields (source shortened or truncated)",
-                src_fields.len()
-            ),
+            &format!("exactly {snapshot_len} fields"),
+            &format!("{} fields", src_fields.len()),
         );
     }
     for i in 0..snap_fields.len().min(src_fields.len()) {
@@ -316,31 +308,41 @@ fn check_fields(
             );
         }
     }
-    // source entries after the snapshot's last field: append-only, allowed
 }
 
 fn check_variants(type_name: &str, snap: &SnapshotType, rec: &ScanEntry, mism: &mut Vec<String>) {
     let snapshot_len = snap.variants.len();
-    if snapshot_len > rec.variants.len() {
-        // Snapshot-longer is a source removal/truncation, not an append.
+    if snapshot_len != rec.variants.len() {
         fail(
             mism,
             type_name,
             "variant list length",
-            &format!(
-                "exactly {snapshot_len} variants (append-only: source may only ADD trailing \
-                 variants; a truncation or variant removal — protocol version change required)"
-            ),
-            &format!(
-                "only {} variants (source shortened or truncated)",
-                rec.variants.len()
-            ),
+            &format!("exactly {snapshot_len} variants"),
+            &format!("{} variants", rec.variants.len()),
+        );
+    }
+    if snap.reserved != rec.reserved_ids {
+        fail(
+            mism,
+            type_name,
+            "retired variant ids",
+            &format!("{:?}", snap.reserved),
+            &format!("{:?}", rec.reserved_ids),
         );
     }
     for i in 0..snap.variants.len().min(rec.variants.len()) {
         let snap_variant = &snap.variants[i];
         let src = &rec.variants[i];
         let position = &format!("variant #{i}");
+        if src.id != snap_variant.id {
+            fail(
+                mism,
+                type_name,
+                &format!("{position} (`{}`) id", snap_variant.name),
+                &format!("{:?}", snap_variant.id),
+                &format!("{:?}", src.id),
+            );
+        }
         if !name_matches(&src.name, &snap_variant.name, &src.flags) {
             fail(
                 mism,

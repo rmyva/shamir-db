@@ -7,11 +7,15 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::wire::admin::{
-    cancel_cursor_admin, cancel_request, cancel_tx, list_activity,
+    cancel_cursor_admin, cancel_request, cancel_tx, list_activity, read_audit, read_log,
+    server_metrics,
 };
 use shamir_query_types::admin::activity::{
     ActivityKind, ActivityPage, ActivityRequestState, ActivityRow, ActivityScope, ListActivityReq,
     RequestExecId,
+};
+use shamir_query_types::admin::observe::{
+    LogLevel, LogSource, ReadAuditReq, ReadLogReq, ServerMetricsReq,
 };
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
@@ -199,4 +203,41 @@ fn cancel_cursor_admin_builds_one_typed_nontransactional_operation() {
     assert_eq!(decoded.queries.len(), 1);
     let entry = decoded.queries.values().next().expect("sole operation");
     assert_eq!(entry.op, BatchOp::CancelCursorAdmin(CursorId(9)));
+}
+
+#[test]
+fn the_reads_of_the_server_build_one_typed_nontransactional_operation() {
+    let log = ReadLogReq {
+        source: Some(LogSource::File),
+        min_level: Some(LogLevel::Warn),
+        continuation: Some("tok".to_string()),
+        ..Default::default()
+    };
+    let audit = ReadAuditReq {
+        user: Some("alice".to_string()),
+        limit: Some(50),
+        ..Default::default()
+    };
+    let metrics = ServerMetricsReq {
+        name_prefix: Some("shamir_".to_string()),
+        limit: None,
+    };
+    for (built, expected) in [
+        (read_log(log.clone()), BatchOp::ReadLog(log)),
+        (read_audit(audit.clone()), BatchOp::ReadAudit(audit)),
+        (
+            server_metrics(metrics.clone()),
+            BatchOp::ServerMetrics(metrics),
+        ),
+    ] {
+        let mut builder = Batch::new();
+        builder.op("read", built);
+        // `try_build` sends the batch through the numeric codec.
+        let decoded = builder.try_build().expect("batch round trip");
+        assert_eq!(builder.build(), decoded);
+        assert!(!decoded.transactional);
+        assert_eq!(decoded.queries.len(), 1);
+        let entry = decoded.queries.values().next().expect("sole operation");
+        assert_eq!(entry.op, expected);
+    }
 }

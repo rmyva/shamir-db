@@ -11,7 +11,7 @@ import { createDb, functionalIndex } from '../../../../../builders/ddl/index.js'
 import { filter } from '../../../../../builders/read/filter.js';
 import { Query } from '../../../../../builders/read/query.js';
 import { Batch } from '../../../../../builders/write/batch.js';
-import { insert } from '../../../../../builders/write/write.js';
+import { insert, update } from '../../../../../builders/write/write.js';
 import type { WriteValue } from '../../../../../types/write/write.js';
 import { untag } from '../tags.js';
 import { alone, executing, RECORD_ID } from './requests.js';
@@ -26,26 +26,28 @@ export interface Unsendable {
 }
 
 const stored = (value: unknown): object => alone(insert('users', { body: value as WriteValue }));
+// The server stores the name of an expression by an update only.
+const updated = (value: unknown): object => alone(update('users').set({ body: value as WriteValue }).build());
 
 const LOOKS_LIKE_AN_EXPRESSION = 'a map with a key such as $fn is taken for an expression that came from outside';
 const NAMES_STAY_TEXTS = 'the lowering does not translate the keys of maps here, and the wire takes ids only';
 
 export const UNSENDABLE: readonly Unsendable[] = [
   {
-    what: 'a float with an integral value, {"$f64": "5"}',
-    reason: 'JavaScript has one kind of number: 5.0 is 5, and the client writes the integer',
+    what: 'a float as the number 5.0',
+    reason: 'JavaScript has one kind of number: 5.0 is 5, and the client writes the integer; float(5) is the float',
     attempt: () => stored(5.0),
     becomes: () => stored(5n),
   },
   {
-    what: 'the negative zero, {"$f64": "-0"}',
-    reason: '-0 passes for an integer and is written as the integer 0',
+    what: 'the negative zero as the number -0',
+    reason: '-0 passes for an integer and is written as the integer 0; float(-0) keeps it',
     attempt: () => stored(-0),
     becomes: () => stored(0),
   },
   {
-    what: 'a float with an integral value beyond 2^53, {"$f64": "1e300"}',
-    reason: 'the client takes it for an integer that has lost digits',
+    what: 'a float as the number 1e300',
+    reason: 'the client takes it for an integer that has lost digits; float(1e300) is the float',
     attempt: () => stored(1e300),
   },
   {
@@ -57,12 +59,12 @@ export const UNSENDABLE: readonly Unsendable[] = [
   {
     what: 'stored data with one key of an expression, {"$map": {"$fn": "NOW"}}',
     reason: LOOKS_LIKE_AN_EXPRESSION,
-    attempt: () => stored({ $fn: 'NOW' }),
+    attempt: () => updated({ $fn: 'NOW' }),
   },
   {
     what: 'stored data with such a key beside others, {"$map": {"$query": "adults", "path": "[0].name"}}',
     reason: LOOKS_LIKE_AN_EXPRESSION,
-    attempt: () => stored({ $query: 'adults', path: '[0].name' }),
+    attempt: () => updated({ $query: 'adults', path: '[0].name' }),
   },
   {
     what: 'an integer below i64 to compare with, {"$big": "-9223372036854775809"}',

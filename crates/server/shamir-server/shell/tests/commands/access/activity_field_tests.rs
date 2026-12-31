@@ -60,7 +60,7 @@ fn documented_values_pass_through() {
     let session = project_session(&session_row("admin", "tcp")).expect("session projects");
     assert_eq!(session["user"], "admin");
     assert_eq!(session["transport"], "tcp");
-    for transport in ["ws", "ipc"] {
+    for transport in ["ws", "ipc", "quic", "jack"] {
         let row = project_session(&session_row("u-1_2", transport)).expect("projects");
         assert_eq!(row["transport"], transport, "documented transport");
         assert_eq!(row["user"], "u-1_2", "the principal rule passes");
@@ -130,7 +130,7 @@ fn hostile_text_does_not_drop_the_row() {
 /// (`crates/server/shamir-server/src/engine/db_handler/repo_admin/tx_handlers.rs`).
 /// The list is pinned here on purpose: the labels are `&'static str` literals
 /// in that match, not exported constants.
-const OP_LABELS: [&str; 77] = [
+const OP_LABELS: [&str; 80] = [
     "admin:access_tree",
     "admin:add_group_member",
     "admin:add_schema_rule",
@@ -188,6 +188,8 @@ const OP_LABELS: [&str; 77] = [
     "admin:list_subscriptions",
     "admin:list_validators",
     "admin:purge_history",
+    "admin:read_audit",
+    "admin:read_log",
     "admin:remove_group_member",
     "admin:remove_schema_rule",
     "admin:rename_db",
@@ -200,6 +202,7 @@ const OP_LABELS: [&str; 77] = [
     "admin:rename_validator",
     "admin:replication_status",
     "admin:revoke_role",
+    "admin:server_metrics",
     "admin:set_buffer_config",
     "admin:set_retention",
     "admin:set_table_schema",

@@ -54,6 +54,7 @@ export type {
 
 export type {
   WireValue,
+  DataValue,
   WriteValue,
   UpdateReturnMode,
   UpdateSelect,
@@ -214,6 +215,7 @@ export type {
   VisibilityState,
   VisibilityPendingReason,
   TransactionInfo,
+  UncommittedTransaction,
   BatchResponse,
   EdgeKind,
 } from './write/batch.js';
@@ -257,6 +259,30 @@ export type {
   OperatorStatusRequest,
   GetRecordRequest,
 } from './access/operator.js';
+
+export type {
+  LogLevel,
+  LogSource,
+  LogFileChange,
+  ReadLogRequest,
+  ReadLogOp,
+  LogRecord,
+  ReadLogReply,
+  ReadAuditRequest,
+  ReadAuditOp,
+  AuditRecord,
+  ReadAuditReply,
+  ServerMetricsRequest,
+  ServerMetricsOp,
+  MetricKind,
+  MetricValue,
+  MetricLabel,
+  MetricBucket,
+  MetricQuantile,
+  MetricSample,
+  ServerMetricsReply,
+  ObserveOp,
+} from './access/observe.js';
 
 export type {
   CursorId,

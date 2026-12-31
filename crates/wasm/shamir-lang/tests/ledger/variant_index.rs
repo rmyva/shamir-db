@@ -9,7 +9,7 @@ use shamir_query_types::batch::BatchOp;
 
 /// Number of `BatchOp` variants: the last arm index below plus one. Bump it
 /// together with a new arm; the ledger test pins it against `all_variants()`.
-pub const VARIANT_COUNT: usize = 91;
+pub const VARIANT_COUNT: usize = 94;
 /// Sentinel index for a `BatchOp` variant the ledger does not know yet
 /// (`BatchOp` is `#[non_exhaustive]`); never equal to a known index.
 pub const UNKNOWN_VARIANT_INDEX: usize = usize::MAX;
@@ -108,6 +108,9 @@ pub fn variant_index(op: &BatchOp) -> usize {
         BatchOp::ResetShapeStats(_) => 88,
         BatchOp::ListJournalHolds(_) => 89,
         BatchOp::CancelJournalHold(_) => 90,
+        BatchOp::ReadLog(_) => 91,
+        BatchOp::ReadAudit(_) => 92,
+        BatchOp::ServerMetrics(_) => 93,
         // `BatchOp` is `#[non_exhaustive]`: unknown variants get the sentinel
         // instead of silently reusing a known index.
         _ => UNKNOWN_VARIANT_INDEX,

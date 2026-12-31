@@ -9,10 +9,12 @@
 //! themselves, the anchor write and the latched fail-closed behaviour are
 //! unchanged.
 
-use super::{Durab, FjallAuditAppender};
+use super::{AppenderError, Durab, FjallAuditAppender};
+use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::Arc;
+use std::thread;
 
 mod flusher_join_failure;
 pub use flusher_join_failure::FlusherJoinFailure;
@@ -61,6 +63,18 @@ impl AuditFinalFlush {
     }
 }
 
+/// Closes the log when a flush panics after it has taken the buffer: its
+/// entries are lost, and the next flush would find nothing to complain about.
+pub(super) struct LatchOnPanic<'a>(pub(super) &'a Mutex<Option<String>>);
+
+impl Drop for LatchOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            *self.0.lock() = Some("audit flush panicked".to_owned());
+        }
+    }
+}
+
 impl FjallAuditAppender {
     /// Ask the background flusher to stop and wake it.
     ///
@@ -97,6 +111,17 @@ impl FjallAuditAppender {
             Ok(Err(message)) => Err(FlusherJoinFailure::InnerBlockingJobFailed(message)),
             Err(error) => Err(FlusherJoinFailure::TaskLost(error.to_string())),
         }
+    }
+
+    /// Drain the buffer and sync the log, without stopping anything. It waits
+    /// for the persistence gate and fsyncs: call it on a blocking thread.
+    /// Strict mode has nothing to do. A failure latches fail-closed.
+    pub fn flush_blocking(&self) -> Result<(), AppenderError> {
+        if let Durab::Strict = &self.mode {
+            return Ok(());
+        }
+        let _guard = self.acquire_persistence_gate();
+        self.flush_buffer_locked()
     }
 
     /// Final batched drain, anchor persistence and server-meta hook,

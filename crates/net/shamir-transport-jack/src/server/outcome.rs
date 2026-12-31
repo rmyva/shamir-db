@@ -78,6 +78,11 @@ pub(super) fn mark_outcome(outcome: &AtomicU8, event: JackServerEvent) {
     });
 }
 
+/// Whether the connection carried its reply to the end, and not an error in its place.
+pub(super) fn is_served(outcome: &AtomicU8) -> bool {
+    outcome.load(Ordering::Acquire) == outcome_code(JackServerEvent::Served)
+}
+
 /// Reports the marked outcome of one connection when it is dropped.
 pub(crate) struct OutcomeGuard {
     pub(crate) outcome: Arc<AtomicU8>,

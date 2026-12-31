@@ -473,6 +473,121 @@ describe('members the server skips stay absent', () => {
   });
 });
 
+describe('the log, the audit log and the metrics of the server', () => {
+  const T = 1_700_000_000_000_000_000n;
+
+  it('a page of the ring has identities and times as bigint and lacks what is absent', () => {
+    const reply = decodeDbReply(sharedRow('dbresponse-read-log-ring'));
+    expect(reply['records']).toStrictEqual([
+      {
+        seq: 4097n, time_ns: T + 1n, level: 'warn', target: 'shamir_server::boot',
+        message: 'listener refused port=8443', truncated: false,
+      },
+      { seq: 4098n, time_ns: T + 2n, level: 'error', target: 'shamir_server', message: 'x...[truncated]', truncated: true },
+    ]);
+    expect(reply).toMatchObject({
+      kind: 'read_log', continuation: 'AQID', ring_id: (1n << 64n) - 1n, lost: 3, restarted: true, bytes_read: 0,
+      truncated: false,
+    });
+    expect(reply).not.toHaveProperty('file_change');
+    // Only the later line fits: no continuation leads to the earlier one.
+    expect(decodeDbReply(sharedRow('dbresponse-read-log-truncated'))).toMatchObject({
+      records: [{ seq: 4098n }], continuation: 'AQID', truncated: true,
+    });
+  });
+
+  it('a page of the file has offsets and neither a continuation nor a ring at its beginning', () => {
+    const reply = decodeDbReply(sharedRow('dbresponse-read-log-file'));
+    expect(reply['records']).toStrictEqual([
+      { offset: 5_000_000_000n, time_ns: T + 3n, level: 'info', target: 'shamir_tx', message: 'opened', truncated: false },
+    ]);
+    expect(reply).toMatchObject({ damaged_lines: 1, too_long_lines: 2, bytes_read: 65_537 });
+    expect(reply).not.toHaveProperty('continuation');
+    expect(reply).not.toHaveProperty('ring_id');
+    expect(decodeDbReply(sharedRow('dbresponse-read-log-rotated'))).toMatchObject({ records: [], file_change: 'rotated' });
+  });
+
+  it('an audit record has its details as the value they hold', () => {
+    expect(decodeDbReply(sharedRow('dbresponse-read-audit'))).toStrictEqual({
+      kind: 'read_audit',
+      records: [
+        {
+          seq: 7n, time_ns: T + 4n, event: 'alter_repo', transport: 'tcp', user: 'alice', ip_subnet: '192.0.2.0/24',
+          session_id_prefix: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8), result: 'ok', details: { db: 'app', repo: 'main' },
+        },
+        {
+          seq: 6n, time_ns: T, event: 'restore', transport: 'offline', user: '', ip_subnet: '',
+          session_id_prefix: new Uint8Array(), result: 'ok', details: null,
+        },
+      ],
+      continuation: 'AQID',
+      damaged_lines: 1,
+      too_long_lines: 2,
+      damaged_files: ['audit.log'],
+      unreadable_files: ['audit.log.00000000000000000001'],
+      bytes_read: 4096,
+    });
+  });
+
+  it('samples have a tagged value and only the lists that hold something', () => {
+    expect(decodeDbReply(sharedRow('dbresponse-server-metrics'))).toStrictEqual({
+      kind: 'server_metrics',
+      samples: [
+        {
+          name: 'shamir_requests_total', labels: [{ name: 'op', value: 'read' }, { name: 'result', value: 'ok' }],
+          kind: 'counter', value: { counter: 1_099_511_627_776 },
+        },
+        {
+          name: 'shamir_wait_ms', labels: [], kind: 'histogram',
+          buckets: [{ upper_bound: 0.5, count: 1 }, { count: 2 }], sum: 1.25, count: 2,
+        },
+        {
+          name: 'shamir_wait_summary', labels: [], kind: 'summary', sum: 1.25, count: 2,
+          quantiles: [{ quantile: 0.5, value: 0.25 }, { quantile: 0.99, value: 1 }],
+        },
+        { name: 'shamir_wal_lag', labels: [], kind: 'gauge', value: { gauge: -0.5 } },
+      ],
+      total: 9,
+      truncated: true,
+    });
+  });
+
+  it.each(['dbresponse-read-log-ring', 'dbresponse-read-audit', 'dbresponse-server-metrics'])(
+    '%s: members of a newer server are passed over at every depth',
+    (name) => {
+      const newer = `${name.replace(/-ring$/, '')}-nested-unknown-member`;
+      expect(decodeDbReply(sharedRow(newer))).toStrictEqual(decodeDbReply(sharedRow(name)));
+    },
+  );
+
+  it('a gauge may be infinite or no number', () => {
+    // By hand, because the writer refuses both: one gauge `g` without labels.
+    const gauge = (...bits: number[]): unknown => decodeDbReply(Uint8Array.of(
+      0x81, 0x25, 0x83, 0x00, 0x91, 0x84, 0x00, 0xa1, 0x67, 0x01, 0x90, 0x02, 0x01, 0x03, 0x81, 0x01, 0xcb,
+      ...bits, 0, 0, 0, 0, 0, 0, 0x01, 0x01, 0x02, 0xc2,
+    ))['samples'];
+    expect(gauge(0x7f, 0xf0)).toStrictEqual([{ name: 'g', labels: [], kind: 'gauge', value: { gauge: Infinity } }]);
+    expect(gauge(0x7f, 0xf8)).toStrictEqual([{ name: 'g', labels: [], kind: 'gauge', value: { gauge: NaN } }]);
+  });
+
+  it('details keep a large integer and refuse what has no plain form', () => {
+    const detailsOf = (details: Uint8Array): unknown => {
+      const reply = projectDbReply({ kind: 'read_audit', records: [{ seq: 1, time_ns: 2, details }] });
+      return (reply['records'] as { details: unknown }[])[0]!.details;
+    };
+    const handle = (1n << 64n) - 1n;
+    expect(detailsOf(bytesOf({
+      entries: [
+        { key: 'target', value: handle },
+        { key: 'ratio', value: { f32: 0.5 } },
+        { key: '__proto__', value: [1, null, { entries: [] }] },
+      ],
+    }))).toStrictEqual(Object.fromEntries([['target', handle], ['ratio', 0.5], ['__proto__', [1, null, {}]]]));
+    expect(() => detailsOf(bytesOf({ entries: [{ key: 1, value: 2 }] }))).toThrow('texts for keys');
+    expect(() => detailsOf(Uint8Array.of(0x01, 0x02))).toThrow('trailing bytes');
+  });
+});
+
 describe('a subscribe or unsubscribe whose result is not returned', () => {
   const queries = { a: { subscribe: [{}] }, u: { unsubscribe: 7 } };
 

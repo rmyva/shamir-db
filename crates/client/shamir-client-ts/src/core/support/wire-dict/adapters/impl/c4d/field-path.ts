@@ -8,6 +8,7 @@
  * named forms the root codecs write.
  */
 
+import { isMigrationFloat } from '../../../../../builders/admin/schema-migration/model/float.js';
 import { DictionaryFieldError } from '../../../../dictionary/dictionary-cache.js';
 import { shapeReadQuery } from '../../../../dictionary/numeric/select-slots.js';
 import { WireStrictError } from '../../../primitives/errors.js';
@@ -303,7 +304,7 @@ const FIELD_RULE_KEYS: ReadonlySet<string> = new Set([
 /** A literal `DVal` (`one_of`): a map in it is keyed by field ids at every depth. */
 function lowerLiteral(value: unknown, ctx: BridgeContext, lower: LowerFn): unknown {
   if (Array.isArray(value)) return value.map((item) => lowerLiteral(item, ctx, lower));
-  if (!isPlainRecord(value)) return lower('DVal', value, ctx);
+  if (!isPlainRecord(value) || isMigrationFloat(value)) return lower('DVal', value, ctx);
   requirePlainObject(value, 'FieldRuleDto.one_of');
   const names = Object.keys(value);
   const dictionary = activeDictionary(ctx);

@@ -62,14 +62,16 @@ pub struct LogFileSource {
 
 impl LogFileSource {
     /// Call once at the start of the server, after the logger has opened the
-    /// file. [`io::ErrorKind::NotFound`] means that there is no log file.
+    /// file. [`io::ErrorKind::NotFound`] means that there is no log file; a pipe
+    /// or a device, from which no line comes back, is refused with
+    /// [`io::ErrorKind::InvalidInput`].
     pub fn resolve(config: &LoggingConfig) -> io::Result<Self> {
         let path = config.file.as_deref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "configured log file is disabled")
         })?;
-        Ok(Self {
-            path: fs::canonicalize(path)?,
-        })
+        let path = fs::canonicalize(path)?;
+        entry_id(&path)?;
+        Ok(Self { path })
     }
 
     /// Opens the file that has the name now; after a rotation that is another

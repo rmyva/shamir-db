@@ -8,6 +8,7 @@ import type {
   ConstraintsDto,
   ForeignKeyDto,
   FkAction,
+  NumDto,
 } from '../../types/schema/ddl.js';
 
 
@@ -48,8 +49,8 @@ export class FieldBuilder {
   required(): this { this._constraints.required = true; return this; }
   nullable(): this { this._constraints.nullable = true; return this; }
   unsigned(): this { this._constraints.unsigned = true; return this; }
-  min(v: number): this { this._constraints.min = v; return this; }
-  max(v: number): this { this._constraints.max = v; return this; }
+  min(v: NumDto): this { this._constraints.min = v; return this; }
+  max(v: NumDto): this { this._constraints.max = v; return this; }
   len(v: number): this { this._constraints.len = v; return this; }
   maxLen(v: number): this { this._constraints.max_len = v; return this; }
   minLen(v: number): this { this._constraints.min_len = v; return this; }
@@ -66,7 +67,7 @@ export class FieldBuilder {
   /**
    * Allowed-value set (enum constraint).
    */
-  oneOf(values: import('../../types/write/write.js').WireValue[]): this {
+  oneOf(values: import('../../types/write/write.js').DataValue[]): this {
     this._constraints.one_of = values;
     return this;
   }

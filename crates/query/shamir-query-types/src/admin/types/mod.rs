@@ -21,6 +21,7 @@ pub use ddl::list_ops;
 pub use ddl::migration_ops;
 pub use ddl::validator_ops;
 pub use repl::journal_hold_ops;
+pub use repl::observe;
 pub use repl::repl_ops;
 
 pub use buffer_config::{

@@ -34,7 +34,7 @@ import type {
   MigrationNumBound,
 } from '../../../../types/schema/migration-body.js';
 import type { FkAction } from '../../../../types/schema/ddl.js';
-import { MigrationFloat } from '../model/float.js';
+import { isMigrationFloat } from '../model/float.js';
 import { CanonicalEncodeError, Encoder } from './encoder.js';
 import { encodePinnedPath, type MigrationDictionaries } from './dictionary.js';
 import { BEFORE_FIELD_IDS_TAGS, encodeDefaultValue, encodeQueryValue } from './values.js';
@@ -172,7 +172,7 @@ function optNum(e: Encoder, value: MigrationNumBound | undefined): void {
     e.u8(0);
     return;
   }
-  if (value instanceof MigrationFloat) {
+  if (isMigrationFloat(value)) {
     if (!Number.isFinite(value.value)) {
       throw new CanonicalEncodeError('non-finite number');
     }

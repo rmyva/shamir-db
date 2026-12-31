@@ -1,6 +1,7 @@
 //! Shell output: the envelope and its rendering, and the typed errors.
 
 mod emit;
+mod log_line;
 mod serde_view;
 mod shell_error;
 

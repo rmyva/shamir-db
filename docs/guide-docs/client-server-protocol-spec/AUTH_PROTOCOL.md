@@ -225,6 +225,7 @@ transport_kind:
   0x02 = ws
   0x03 = unix           (локальный IPC, см. TRANSPORT_UNIX.md)
   0x04 = quic           (оба профиля, см. TRANSPORT_QUIC.md)
+  0x05 — занято сервером для сессий слушателя mcp-jack; в кадрах не бывает, получатель отклоняет
   (другие — резерв для future TRANSPORT_*.md)
 
 binding_mode:

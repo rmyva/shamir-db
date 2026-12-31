@@ -5,6 +5,7 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use crate::admin::observe::{ReadAuditReq, ReadLogReq, ServerMetricsReq};
 use crate::admin::types::schema_migration::SchemaMigrationAdminOp;
 use crate::admin::{
     AccessTreeOp, AddGroupMemberOp, AddSchemaRuleOp, AlterBufferConfigOp, AlterFunctionOp,
@@ -242,6 +243,17 @@ pub enum BatchOp {
     /// Cancel a journal hold (superuser; audited). Node-local operator state,
     /// like the other cancellations: not a data write.
     CancelJournalHold(CancelJournalHoldOp),
+    /// Lines of the server log (read-only, superuser). Like the two below it is
+    /// about the node, not a database, and must be the sole operation of a
+    /// standalone nontransactional batch. The server answers with
+    /// `DbResponse::ReadLog`.
+    ReadLog(ReadLogReq),
+    /// Records of the audit log (read-only, superuser; audited itself). The
+    /// server answers with `DbResponse::ReadAudit`.
+    ReadAudit(ReadAuditReq),
+    /// The current metrics of the server (read-only, superuser). The server
+    /// answers with `DbResponse::ServerMetrics`.
+    ServerMetrics(ServerMetricsReq),
 }
 
 /// Numeric-only payload writer for [`BatchOp`] serialize arms: the default
@@ -589,4 +601,6 @@ batch_op_table!(
     90 => CancelCursorAdmin(CursorId), 91 => ListShapeStats(ListShapeStatsReq),
     92 => ResetShapeStats(ResetShapeStatsReq),
     93 => ListJournalHolds(ListJournalHoldsOp), 94 => CancelJournalHold(CancelJournalHoldOp),
+    95 => ReadLog(ReadLogReq), 96 => ReadAudit(ReadAuditReq),
+    97 => ServerMetrics(ServerMetricsReq),
 );

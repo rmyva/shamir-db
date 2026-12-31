@@ -38,10 +38,11 @@ Sections 1 to 10 describe requests, sections 11 to 16 the replies.
 
 2. The form is strict. An unknown member, a member given twice, a missing member, a value of another
    type and a number where a name belongs are refused with the place: `$.batch.queries.adults.where.field[0]`.
-3. A member the dictionary gives a default may be left out. Two differ from the dictionary:
+3. A member the dictionary gives a default may be left out. Three differ from the dictionary:
    1. `return_all` of a batch is `false` when it is left out, as in the TypeScript client, so that
       `return_result` of each operation decides (itself `true` when left out).
    2. `query_version` has to be written, and only the version the server takes is accepted: 5.
+   3. `direction` in `order_by` may be left out and is `asc` then; the wire always has it.
 
    `null` is a value only for a member that is an option. An option without a default has to be written,
    `null` included, where leaving it out would do more:
@@ -61,6 +62,7 @@ Sections 1 to 10 describe requests, sections 11 to 16 the replies.
    | `repo`, `table` of a replication scope | the whole database, the whole repository |
    | `repo`, `table` of `start_export` | the whole database, the whole repository |
    | `filter` of a subscription source | every change of the table |
+   | `events` of a subscription source | writes and deletions |
 4. A table is `"users"` in the repository `main`, or `["archive", "users"]`.
 5. Variants: `"serializable"` for one without members, `{"older_than_age": {"age_secs": 60}}` for one
    with members, and with a tag among its members where the type has one (`op` of a filter, `type` of a
@@ -71,6 +73,12 @@ Sections 1 to 10 describe requests, sections 11 to 16 the replies.
    `update`. Where the member carries no data of its own it is `true`: `{"list_publications": true}`,
    `{"list_activity": true, "scope": "own", "kind": "all"}`. Beside the operation may stand
    `return_result`, `after`, `when` and `abort_on_skip`.
+
+   `read_log`, `read_audit` and `server_metrics` ask the server about itself, for example
+   `{"read_log": true, "source": "file", "min_level": "warn", "substring": "refused"}`. Their filters are texts and
+   no field names, so no repository is declared for them. Each of them is the only operation of its batch and
+   has a reply of its own kind. A `continuation` that is refused with `cursor_expired` is left out of the next
+   request, which begins again.
 7. Aliases are names. A decimal number is refused as an alias, because it would read as a slot; a leading
    `@` is no part of an alias, neither where it is given nor where it is used. `after`, `return_only`,
    `$query` and `$param` name aliases of the same body only. The order of `queries` is the order of the
@@ -249,11 +257,11 @@ The place is `$` where only the decoder of the server knows the rule: it names m
 ## 10. Tables
 
 `src/tables/text/wire.txt` is generated from `wire-dictionary.json` by `scripts/generate_tables.py`; a test
-compares both. Where the dictionary and the codec differ, `src/tables/overrides.rs` corrects it, each
-correction with its reason; a test fails for a correction the dictionary no longer needs. Requests and
-replies are read by the same tables. `src/tables/text/replies.txt` has the types of the replies the
-dictionary does not describe, or describes otherwise than the codec writes them; a test fails for a type
-the dictionary has by now, and for a member that is missing here.
+compares both. Where a member has a named form of its own, such as an alias for a slot, `src/tables/overrides.rs`
+says so, each time with the reason; a test fails for an entry that says what the dictionary says. Requests and
+replies are read by the same tables. `src/tables/text/replies.txt` has the types of the replies whose named form
+has other words or another shape than the dictionary; a test fails for a type that is the same there, and for
+a member that is missing here.
 
 ## 11. Replies
 
@@ -304,8 +312,8 @@ names an operation was about. The caller reads the names between the two steps f
    repeat the resource in the form of the request. The rules of a table are written as `set_table_schema`
    takes them.
 6. A member without a value is left out or `null`, as in the TypeScript client:
-   1. left out in results, pages, explanations, transactions, activity, rules, settings of durability and
-      receipts of schema changes;
+   1. left out in results, pages, explanations, transactions, activity, the log, the audit log, metrics, rules,
+      settings of durability and receipts of schema changes;
    2. as the server sent it, left out or `null`, in the replies of backups, access rights, directories,
       functions, `describe_repo`, `describe_table`, subscriptions and publications, in stored catalogue rows,
       in the records of `changes_since` and in the answer to a `subscribe`;
@@ -331,6 +339,11 @@ same value.
    `pick`, `omit`, `exists`, `get_path` and `value_nav` (`key`, `path`), and references that mean nothing
    outside of a request (`query`, `param`, `event`). A request with this mark is refused, so such a rule is
    not set again without it.
+
+7. `details` of an audit record is a MessagePack value of its own inside of the reply. It is written unpacked,
+   with the names it has itself and the tags of this section; `null` says that the event tells nothing more.
+   What is not exactly one value of texts, numbers, bytes, lists and maps with texts for keys, or is nested
+   deeper than a reply may be, stays bytes: `{"$bin": "..."}`.
 
 **`_id` is not a field.** It is the record id that stands beside the fields. In a written record the server
 takes `_id` for a name like any other: a row that is sent back with it is stored with a field `_id`, and from
@@ -488,6 +501,7 @@ section 9.
 | a field as a value is its name | a scope and an id | as in the Rust client |
 | no `variant` in the resource of `chmod` | `variant` | the form of the request |
 | `interner_dump` and `interner_touch` have `incarnation` | also the raw members `0` to `3` and `typedReply` | the client keeps them for itself |
+| `details` of an audit record that are no single value are `$bin` | the whole reply cannot be read | the other records are worth reading; `fromNamedReply` gives the bytes, too |
 
 Where `repeatable.ts` and `client_action.rs` differ, the more careful one holds: an error about a time that
 cannot be read (`as_of_future_version`, `resync_required` and their like) in a batch that commits operation by

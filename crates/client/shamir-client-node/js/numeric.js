@@ -24,29 +24,54 @@ function isCopyable(value) {
 }
 
 /**
- * Copy of a request taken before the first `await`, so later changes by the
- * caller are not sent; refuses integers the wire cannot carry.
+ * The mark of what `float(n)` of `@shamir/client` returns, a frozen object. A
+ * copy that kept the class has it as `false`, and the SDK refuses that one.
  */
-function snapshot(value) {
-  if (typeof value === 'bigint' && (value < MIN_I64 || value > MAX_U64)) {
-    throw new RangeError('BigInt outside MessagePack int64/uint64 range');
-  }
-  if (typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)) {
-    throw new RangeError('Unsafe integer Number; use BigInt');
-  }
+const FLOAT = Symbol.for('@shamir/client.float');
+
+/** Levels of nesting a request can have. */
+const MAX_NESTING = 256;
+
+/**
+ * Copy of a request taken before the first `await`, so later changes by the
+ * caller are not sent. `check` sees every number of it. `around` are the
+ * objects `value` lies in.
+ */
+function copied(value, check, around = new Set()) {
+  if (typeof value === 'bigint' || typeof value === 'number') check?.(value);
+  if (value === null || typeof value !== 'object') return value;
   if (value instanceof Uint8Array) return new Uint8Array(value);
-  if (Array.isArray(value)) return value.map(snapshot);
-  if (value !== null && typeof value === 'object') {
-    if (!isCopyable(value)) return value;
-    const copy = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, snapshot(item)]));
+  // A value inside of itself or too deep is passed on: the SDK refuses it with its place.
+  if (around.has(value) || around.size > MAX_NESTING) return value;
+  if (value[FLOAT] !== undefined || (!Array.isArray(value) && !isCopyable(value))) return value;
+  around.add(value);
+  const inner = (item) => copied(item, check, around);
+  let copy;
+  if (Array.isArray(value)) {
+    copy = value.map(inner);
+  } else {
+    copy = Object.fromEntries(Object.entries(value).map(([key, item]) => [key, inner(item)]));
     // The mark of a `filter.*` expression is a symbol; without it the SDK refuses the copy.
     for (const symbol of Object.getOwnPropertySymbols(value)) {
       Object.defineProperty(copy, symbol, Object.getOwnPropertyDescriptor(value, symbol));
     }
-    return copy;
   }
-  return value;
+  around.delete(value);
+  return copy;
 }
+
+/** Refuses an integer the wire cannot carry. */
+function checkInteger(value) {
+  if (typeof value === 'bigint' && (value < MIN_I64 || value > MAX_U64)) {
+    throw new RangeError('BigInt outside MessagePack int64/uint64 range');
+  }
+  if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    throw new RangeError('Unsafe integer Number; use BigInt');
+  }
+}
+
+/** The copy of a request for the numeric wire. */
+const snapshot = (value) => copied(value, checkInteger);
 
 /** `@shamir/client` sets it: the members of an object that stay `bigint`. */
 const BIGINT_MEMBERS = Symbol.for('shamir.bigintMembers');
@@ -164,6 +189,7 @@ function executorCache(transportOf, deliveredOf = () => undefined) {
 }
 
 module.exports = {
+  copied,
   snapshot,
   publicNumbers,
   loadNumeric,

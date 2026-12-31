@@ -19,12 +19,14 @@ use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::query::Query;
 use shamir_query_types::batch::BatchRequest;
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
+use shamir_types::core::bounded_text::LOG_TEXT_BYTES;
 
 use crate::byte_budget::ByteBudget;
 use crate::db_handler::config::{QueryLimitsCap, SlowQueryConfig};
 use crate::db_handler::execute::ExecuteCtx;
 use crate::db_handler::handler::ShamirDbHandler;
+use crate::db_handler::{db_error_response, validator_refusal_response};
 use crate::version::CURRENT_QUERY_LANG_VERSION;
 
 const THRESHOLD_US: u64 = 1_000;
@@ -56,9 +58,12 @@ impl Log {
         )
     }
 
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().expect("log mutex").clone()).expect("utf8 log")
+    }
+
     fn slow_lines(&self) -> Vec<String> {
-        String::from_utf8(self.0.lock().expect("log mutex").clone())
-            .expect("utf8 log")
+        self.text()
             .lines()
             .filter(|line| line.contains("slow query"))
             .map(str::to_owned)
@@ -119,6 +124,10 @@ async fn read_batch(handler: &ShamirDbHandler) -> BatchRequest {
 }
 
 async fn execute(handler: &ShamirDbHandler, log: &Log) -> DbResponse {
+    execute_in("app", handler, log).await
+}
+
+async fn execute_in(db: &str, handler: &ShamirDbHandler, log: &Log) -> DbResponse {
     let session = session();
     let conn = ConnectionServices::without_push(0);
     let batch = read_batch(handler).await;
@@ -126,7 +135,7 @@ async fn execute(handler: &ShamirDbHandler, log: &Log) -> DbResponse {
         .execute_with_rid(
             &ExecuteCtx::new(&session, &conn, Some(7)),
             CURRENT_QUERY_LANG_VERSION,
-            "app",
+            db,
             batch,
         )
         .with_subscriber(log.dispatch())
@@ -276,4 +285,42 @@ async fn a_zero_threshold_writes_nothing() {
     let response = execute(&handler, &log).await;
     assert!(matches!(response, DbResponse::Batch { .. }), "{response:?}");
     assert!(log.slow_lines().is_empty(), "{:?}", log.slow_lines());
+}
+
+/// A request may name a database of any length: what is said about it does not
+/// grow with the name.
+#[tokio::test]
+async fn a_long_name_makes_no_long_lines() {
+    let handler = handler(ByteBudget::unbounded(), usize::MAX, THRESHOLD_US + 1).await;
+    let log = Log::default();
+    let refused = execute_in(&"x".repeat(1_000_000), &handler, &log).await;
+    assert_ne!(label(&refused), "ok");
+    let slow = log.slow_lines();
+    let [slow] = slow.as_slice() else {
+        panic!("one slow line was expected: {slow:?}");
+    };
+    assert!(slow.contains("xxx...[cut, 1000000 bytes]"));
+    let text = log.text();
+    assert!(text.contains("request refused"));
+    let longest = text.lines().map(str::len).max();
+    assert!(longest < Some(2 * LOG_TEXT_BYTES), "{longest:?} bytes");
+}
+
+/// The cause may repeat the request, and a stored function has codes of its own.
+#[test]
+fn the_line_of_a_refusal_is_bounded() {
+    let long = "x".repeat(1_000_000);
+    let log = Log::default();
+    tracing::dispatcher::with_default(&log.dispatch(), || {
+        let _ = db_error_response("access_denied", &long);
+        let _ = db_error_response(long.clone(), "a function said so");
+        let fault = WireFault::code(WireFaultCode::Validation);
+        let _ = validator_refusal_response(&fault, &long);
+    });
+    let text = log.text();
+    assert_eq!(text.lines().count(), 3);
+    for line in text.lines() {
+        assert!(line.contains("xxx...[cut, 1000000 bytes]"));
+        assert!(line.len() < 2 * LOG_TEXT_BYTES, "{} bytes", line.len());
+    }
 }

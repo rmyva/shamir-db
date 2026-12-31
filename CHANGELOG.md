@@ -38,7 +38,9 @@ Windows (x64).
 - **Operation.** Online and offline backup with a checksum manifest, restore, logical
   export and import, `doctor`, metrics and alert rules.
 - **Clients.** TypeScript (Node and browsers), Rust, and a native Node binding for
-  Windows x64.
+  Windows x64. For a program without a connection, `toNamedRequest` and
+  `fromNamedReply` of the TypeScript and Node packages write requests and read replies
+  as plain JSON with names, the form of the experimental mcp-jack listener.
 
 ### Know before you use it
 - One write node: no failover and no sharding. Replication is experimental.
@@ -56,7 +58,34 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### Log, audit log and metrics by request
+- A superuser reads the server log, the audit log and the metrics with ordinary requests:
+  `read_log`, `read_audit` and `server_metrics`, in the Rust client under the same names
+  and in the shell as `log` (with `--follow`), `audit` and `metrics`. No access to the disk
+  or to the HTTP port of the node is needed. Anybody else is refused before anything is read.
+- The log comes from the last 1024 lines in memory or from `logging.file`. A client that
+  follows it learns how many lines it has missed and whether the server was restarted.
+- Every read of the audit log is itself recorded in it (`read_audit`: who, which filter, how
+  many records). That record is on the disk before the others are given out; without it the
+  read is refused.
+- `log --follow` shows what it has collected also when a request fails or Ctrl+C is pressed;
+  `ended` says why it stopped.
+- A refused `GetRecord`, cursor or page keeps at most 255 bytes of each name of the request
+  in its audit event; a longer name is cut and says so. Before, an ordinary user could write
+  lines of 20 MB into the audit log. The reader passes such lines of older servers in one page
+  and shows them without their details.
+- The line of the server log about a refused or slow request keeps at most 2 KiB of each text
+  of the request; a longer one is cut and says so. Before, one request could write megabytes.
+- The metrics are collected also with `observability.addr: ""`. Before, a server without the
+  HTTP endpoint had none.
+- `toNamedRequest` and `fromNamedReply` take the three operations and their replies, too. The
+  details of an audit record are plain JSON there.
+
 ### Breaking
+- TypeScript and Node clients: `undefined` in the key of an `upsert`, and as a record of an
+  `insert`, is refused before anything is sent. It was sent as `null`, and such a key finds
+  the record another program has stored with `null` there. A field of a record left
+  `undefined` is still stored as `null` (#2807).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -109,6 +138,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
+  `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
+  with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran
+  instead of the whole batch: a write beside it was dropped, and the reply was a success.
 - Grouped built-in `AVG` now charges 288 bytes for its bounded exact accumulator, rather than 64; it may reach the byte limit sooner.
 - Function HTTP requests try the next address immediately when a connection fails, or after 250 ms if it is still pending.
 - TypeScript and Node clients: when a `create_cursor` reply is lost, the create outcome is unknown; `next()` does not automatically reopen the cursor.
@@ -537,6 +570,9 @@ What changed for those who built from source before is in
   and the error is reported at the field type instead of the enum name (#2740).
 
 ### Added
+- TypeScript and Node clients: `float(5)` is sent as a float wherever a value stands: in
+  records, conditions, calls, the key of a page, schema rules and constant columns. It
+  keeps `-0` and `1e300`. A plain `5.0` stays the integer 5, as JavaScript has it (#2807).
 - Optional top-level server-config key `backup_allowed_roots`: an allowlist
   of existing absolute root directories that operator-started online backup
   destinations must resolve under (fail closed: an empty list denies every

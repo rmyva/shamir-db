@@ -1,5 +1,6 @@
 /** Stored data with its edges, by both ways the client writes it: rows, and `set` / `value`. */
 
+import { migrationFloat as float } from '../../../../../builders/admin/schema-migration/model/float.js';
 import { filter } from '../../../../../builders/read/filter.js';
 import { insert, update } from '../../../../../builders/write/write.js';
 import type { WriteValue } from '../../../../../types/write/write.js';
@@ -31,6 +32,7 @@ const STORED: readonly Stored[] = [
   { name: 'integers beyond i64', variants: ['Uint'], value: () => [1n << 63n, (1n << 64n) - 1n] },
   { name: 'a small bigint', variants: ['Int'], value: () => 5n },
   { name: 'floats', variants: ['Float'], value: () => [1.25, -0.1, 1e-7, 5e-324, 123_456.789] },
+  { name: 'floats given as such', variants: ['Float'], value: () => [float(5), float(-0), float(1e300)] },
   { name: 'texts', variants: ['String'], value: () => ['', 'Ада "Ada" \\ \n \u0000 \u{1f600}', 'x'.repeat(300)] },
   // TypeScript has no type for a decimal: its exact text is what every client sends.
   { name: 'the text of a decimal', variants: ['String'], value: () => '12345678901234567890.00100' },
@@ -44,10 +46,9 @@ const STORED: readonly Stored[] = [
   {
     name: 'maps that look like tags',
     variants: ['Map'],
-    // A map with a second key needs no `$map`; `$ref` alone is data to the client.
+    // A map with a second key needs no `$map`.
     value: () => [
-      { $i64: 'no tag' } as WriteValue, { $i64: 'no tag', id: 1 } as WriteValue,
-      { $ref: 'no field' } as unknown as WriteValue, { $i64: { $i64: null } } as WriteValue,
+      { $i64: 'no tag' } as WriteValue, { $i64: 'no tag', id: 1 } as WriteValue, { $i64: { $i64: null } } as WriteValue,
     ],
   },
   {
@@ -62,10 +63,22 @@ const STORED: readonly Stored[] = [
   },
 ];
 
-export const values: readonly NamedCase[] = STORED.flatMap(({ name, variants, value }) => {
-  const covers = variants.map((variant) => `DVal:${variant}`);
-  return [
-    operation('insert_into', () => insert('users', { body: value() }), { name: `insert ${name}`, covers }),
-    operation('update', () => update('users').set({ body: value() }).build(), { name: `update to ${name}`, covers }),
-  ];
-});
+const updated = ({ name, variants, value }: Stored): NamedCase =>
+  operation('update', () => update('users').set({ body: value() }).build(), {
+    name: `update to ${name}`, covers: variants.map((variant) => `DVal:${variant}`),
+  });
+
+const inserted = ({ name, variants, value }: Stored): NamedCase =>
+  operation('insert_into', () => insert('users', { body: value() }), {
+    name: `insert ${name}`, covers: variants.map((variant) => `DVal:${variant}`),
+  });
+
+export const values: readonly NamedCase[] = [
+  ...STORED.flatMap((stored) => [inserted(stored), updated(stored)]),
+  // `$ref` alone is data to the client; the server takes the name in no new record.
+  updated({
+    name: 'a map with the key $ref',
+    variants: ['Map'],
+    value: () => ({ $ref: 'no field' }) as unknown as WriteValue,
+  }),
+];

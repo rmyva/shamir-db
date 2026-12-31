@@ -39,7 +39,8 @@ pub(super) const MIGRATION: &str = "application_schema";
 
 /// Before the first operation of a batch: the version, the wait, the node that
 /// only reads and the declared dictionaries (`db_handler/repo_admin/execute.rs`,
-/// `execute_unlogged`; `db_handler/repo_admin/tx_handlers.rs`, `tx_execute_inner`;
+/// `execute_unlogged`; `db_handler/repo_admin/native_handler.rs`, `tx_batch_form`,
+/// `operation_form` and `follower_refusal`;
 /// `execute/core/scope_pin/pinned_repos.rs`, `bind`).
 pub(super) const BEFORE: &[Code] = &[
     Code::UnsupportedQueryVersion,
@@ -50,8 +51,9 @@ pub(super) const BEFORE: &[Code] = &[
 ];
 
 /// The same for rights and tags (`db_handler/handlers/admin.rs`, `refused_admin_op`
-/// and `check_destructive_hmacs`), unless the batch holds a schema migration,
-/// which asks for them itself
+/// and `check_destructive_hmacs`; in a transaction
+/// `db_handler/repo_admin/native_handler.rs`, `tx_batch_form`), unless the batch
+/// holds a schema migration, which asks for them itself
 /// (`execute/admin_db/schema_migration/function_family/admission.rs`).
 pub(super) const BEFORE_WITHOUT_MIGRATION: &[Code] = &[
     Code::PermissionDenied,
@@ -60,7 +62,8 @@ pub(super) const BEFORE_WITHOUT_MIGRATION: &[Code] = &[
 ];
 
 /// Before the first operation of a `tx_execute`: its transaction is another
-/// one, is over or can only be rolled back (`tx_execute_inner`;
+/// one, is over or can only be rolled back
+/// (`db_handler/repo_admin/tx_handlers.rs`, `tx_execute_inner`;
 /// `engine/shamir-engine/src/query/batch/exec/interactive_tx.rs`).
 pub(super) const BEFORE_IN_TRANSACTION: &[Code] = &[
     Code::TxNotFound,
@@ -71,10 +74,11 @@ pub(super) const BEFORE_IN_TRANSACTION: &[Code] = &[
 ];
 
 /// Before the commit, about the transaction that is open
-/// (`db_handler/repo_admin/tx_handlers.rs`, `tx_commit_with_options`). Not here:
-/// `tx_not_found`, because a commit whose reply was lost has ended the
-/// transaction too, and `access_denied` and `tx_wrong_db`, because its number
-/// may be that of another transaction since then: each repository counts its own.
+/// (`db_handler/repo_admin/tx_handlers.rs`, `tx_commit_with_options`; the version
+/// in `db_handler/handler/core.rs`). Not here: `tx_not_found`, because a commit
+/// whose reply was lost has ended the transaction too, and `access_denied` and
+/// `tx_wrong_db`, because its number may be that of another transaction since
+/// then: each repository counts its own.
 pub(super) const BEFORE_COMMIT: &[Code] = &[
     Code::UnsupportedQueryVersion,
     Code::VisibilityWaitInvalid,
@@ -285,9 +289,10 @@ const GUARDS: &[Guard] = &[
     },
     // Before the fence: `execute/admin_db/schema_migration/apply/apply.rs`
     // (`authorize_superuser_operations`, `refuse_hmac_gated` and the checks of the
-    // journal) or the gate of the server (`db_handler/repo_admin/execute.rs`). A
-    // step of the run that is refused gives none of these codes
-    // (`effects/refusal.rs` beside it).
+    // journal) or the gate of the server (`db_handler/repo_admin/execute.rs`;
+    // `db_handler/repo_admin/native_handler.rs`, `follower_refusal`). A step of the
+    // run that is refused gives none of these codes (`effects/refusal.rs` beside
+    // it).
     Guard {
         of: &[MIGRATION],
         codes: &[
@@ -348,6 +353,12 @@ pub(super) const RETRYABLE: &[Code] = &[
     Code::CursorIdConflict,
     Code::TableRenameInProgress,
 ];
+
+/// Whether a request that was refused with `code` before it ran can succeed
+/// later, with nothing else done for it.
+pub fn passes_later(code: Code) -> bool {
+    RETRYABLE.contains(&code)
+}
 
 /// The operations and requests of [`GUARDS`], for the test that looks for them
 /// in the tables.

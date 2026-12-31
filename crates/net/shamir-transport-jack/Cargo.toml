@@ -7,6 +7,10 @@ description = "mcp-jack signed JSON-RPC transport for ShamirDB"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/shamir-db/shamir-db"
 
+[features]
+# TEST-ONLY: the SDK, so that the server's tests call it with a real client.
+testsupport = []
+
 [dependencies]
 mcp-jack = { version = "0.1.0", default-features = false, features = ["http"] }
 shamir-collections = { path = "../../foundation/shamir-collections" }

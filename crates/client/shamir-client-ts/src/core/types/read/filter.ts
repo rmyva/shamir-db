@@ -9,6 +9,8 @@
  * PLATFORM-AGNOSTIC.
  */
 
+import type { MigrationFloat } from '../../builders/admin/schema-migration/model/float.js';
+
 // ── FieldPath ────────────────────────────────────────────────────────
 
 /**
@@ -59,6 +61,8 @@ export type FilterValue =
   | bigint
   | string
   | Uint8Array
+  /** `float(5)` */
+  | MigrationFloat
   | FilterValue[]
   | { $ref: FieldPath }
   | { $query: string; path?: string }

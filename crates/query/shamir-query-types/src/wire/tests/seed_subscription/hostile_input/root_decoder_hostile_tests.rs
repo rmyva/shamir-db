@@ -107,6 +107,9 @@ fn response_variant_name(response: &DbResponse) -> &'static str {
         DbResponse::SessionsEnded(_) => "sessions_ended",
         DbResponse::RestSessionOpened { .. } => "rest_session_opened",
         DbResponse::RestNoncesIssued { .. } => "rest_nonces_issued",
+        DbResponse::ReadLog(_) => "read_log",
+        DbResponse::ReadAudit(_) => "read_audit",
+        DbResponse::ServerMetrics(_) => "server_metrics",
     }
 }
 

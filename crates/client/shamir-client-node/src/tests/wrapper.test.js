@@ -681,3 +681,110 @@ test('a fault code of a newer server keeps its number', async () => {
     error instanceof wrapper.ShamirDbError && error.code === code
     && !error.retryable && wrapper.isOutcomeUnknown(error));
 });
+
+test('a request becomes the named form without a client', async () => {
+  const { Batch, ddl, offlineSigner, Query, write } = await import('@shamir/client');
+  const query = Query.from('items');
+  assert.deepEqual(await wrapper.toNamedRequest(query, { db: 'shop' }), {
+    op: 'execute', query_version: 5, db: 'shop', batch: { id: 1, queries: { _: { from: 'items' } } },
+  });
+  // The caller may go on with its objects: they are copied before the first await.
+  const row = { qty: 1n << 60n, body: Buffer.from([251, 255]) };
+  const pending = wrapper.toNamedRequest(write.insert('items', row), { db: 'shop' });
+  row.qty = 0n;
+  assert.deepEqual((await pending).batch.queries._.values, [
+    { qty: { $i64: '1152921504606846976' }, body: { $bin: '-_8' } },
+  ]);
+  const drop = Batch.create().add('gone', ddl.dropTable(offlineSigner, 'shop', 'main', 'old'));
+  assert.equal((await wrapper.toNamedRequest(drop, { db: 'shop' })).batch.queries.gone.hmac, undefined);
+  assert.equal((await wrapper.toNamedRequest(drop, { db: 'shop', confirm: true })).batch.queries.gone.hmac, 'confirm');
+  // The options are copied, too: nobody confirmed this one.
+  const options = { db: 'shop' };
+  const unconfirmed = wrapper.toNamedRequest(drop, options);
+  Object.assign(options, { db: 'other', confirm: true });
+  const named = await unconfirmed;
+  assert.equal(named.db, 'shop');
+  assert.equal(named.batch.queries.gone.hmac, undefined);
+  await assert.rejects(() => wrapper.toNamedRequest(query), { code: 'named_form', place: '$.db' });
+});
+
+test('the named form takes and refuses the same values as in TypeScript', async () => {
+  const { ddl, filter, float, migrationFloat, Query, write } = await import('@shamir/client');
+  const operation = async body => (await wrapper.toNamedRequest(body, { db: 'shop' })).batch.queries._;
+  await assert.rejects(() => operation(write.insert('items', { qty: 2 ** 53 })), {
+    name: 'NamedFormError', code: 'named_form', place: '$.batch.queries._.values[0].qty',
+  });
+  await assert.rejects(() => operation(write.insert('items', { qty: 1n << 64n })), {
+    name: 'NamedFormError', code: 'named_form', place: '$.batch.queries._.values[0].qty',
+  });
+  assert.deepEqual((await operation(Query.from('items').where(filter.eq('n', 1n << 64n)))).where.value,
+    { $big: '18446744073709551616' });
+  assert.deepEqual((await operation(Query.from('items').where(filter.vectorSimilarity('v', [1, 2 ** 60], 3)))).where.query,
+    [1, { $f64: '1152921504606847000' }]);
+  const rule = { path: ['score'], type: 'f64', min: migrationFloat(2), one_of: [migrationFloat(2)] };
+  assert.deepEqual((await operation(ddl.addSchemaRule('items', rule))).rule,
+    { ...rule, min: { $f64: '2' }, one_of: [{ $f64: '2' }] });
+  assert.deepEqual((await operation(write.insert('items', { qty: [float(5), float(1e300), -0] }))).values,
+    [{ qty: [{ $f64: '5' }, { $f64: '1e+300' }, 0] }]);
+
+  const row = '$.batch.queries._.values[0]';
+  const refused = (body, place, message) => assert.rejects(() => operation(body), error =>
+    error.name === 'NamedFormError' && error.code === 'named_form' && error.place === place && message.test(error.reason));
+  const looped = [];
+  looped.push(looped, looped);
+  await refused(write.insert('items', { qty: looped }), `${row}.qty${'[0]'.repeat(256 - 6)}`, /nested deeper than 256/);
+  let deep = 1;
+  for (let level = 0; level < 5_000; level += 1) deep = [deep];
+  await refused(write.insert('items', { qty: deep }), `${row}.qty${'[0]'.repeat(256 - 6)}`, /nested deeper than 256/);
+  // A deep copy that keeps the class.
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(float(5))), { value: 5 });
+  await refused(write.insert('items', { qty: copy }), `${row}.qty`, /call float after copying/);
+  await refused(write.insert('items', [{ qty: 1 }, undefined]), '$.batch.queries._.values[1]', /cannot be undefined/);
+  await refused(write.upsert('items', { id: undefined }, { qty: 1 }), '$.batch.queries._.key.id', /cannot be undefined/);
+  // The same value twice is no loop.
+  const shared = { n: 1 };
+  assert.deepEqual((await operation(write.insert('items', { a: shared, b: [shared] }))).values, [{ a: { n: 1 }, b: [{ n: 1 }] }]);
+});
+
+test('a named reply has the numbers and the errors of this package', async () => {
+  const committed = {
+    tx_id: 1, status: 'committed', snapshot_version: 41, commit_version: 42, materialized: true, visibility: { state: 'visible' },
+  };
+  const reply = await wrapper.fromNamedReply(JSON.stringify({ kind: 'tx_committed', transaction: committed }));
+  assert.deepEqual(reply.transaction, { ...committed, tx_id: 1n, snapshot_version: 41n, commit_version: 42n });
+  const keys = [{
+    kid: 'k', algorithm: 'ed25519', public_key: { $bin: 'AQI' }, fingerprint: 'fp', label: 'l',
+    created_at_ns: 1000, revoked_at_ns: null, credential_version: 4,
+  }];
+  assert.equal((await wrapper.fromNamedReply({ kind: 'auth_keys_listed', keys })).keys[0].credential_version, 4);
+
+  const { Batch, write } = await import('@shamir/client');
+  const nested = Batch.create().subBatch('inner', Batch.create().add('add', write.insert('items', { qty: 1 })));
+  const batch = {
+    kind: 'batch',
+    response: {
+      id: 1,
+      results: { inner: { records: [], value: { add: { records: [], receipt: committed } } } },
+      execution_plan: [['inner']],
+      execution_time_us: 5,
+    },
+  };
+  const versionIn = answer => answer.response.results.inner.value.add.receipt.commit_version;
+  assert.equal(versionIn(await wrapper.fromNamedReply(batch, await wrapper.toNamedRequest(nested, { db: 'shop' }))), 42n);
+  assert.equal(versionIn(await wrapper.fromNamedReply(batch)), 42);
+
+  const refusal = {
+    kind: 'error',
+    code: 'validation',
+    message: 'Validation failed',
+    outcome: 'unknown',
+    retryable: false,
+    details: [{ code: 'type_mismatch', repo: 'main', path: ['age'] }],
+  };
+  await assert.rejects(() => wrapper.fromNamedReply(refusal), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'validation' && error.outcome === 'unknown'
+    && !error.retryable && wrapper.isOutcomeUnknown(error)
+    && error.faults[0].fields[0] === 'age' && error.reply.details.length === 1);
+  await assert.rejects(() => wrapper.fromNamedReply('{'), error =>
+    error.code === 'named_form' && wrapper.isOutcomeUnknown(error));
+});

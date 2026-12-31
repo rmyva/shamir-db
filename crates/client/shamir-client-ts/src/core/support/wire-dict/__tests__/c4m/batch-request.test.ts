@@ -107,8 +107,9 @@ describe('round C4m: the BatchRequest / QueryEntry / BatchOp components', () => 
     const read = readSlice([0x81, 0x00, ...READ_QUERY_PLAIN], 'BatchOp') as Record<string, unknown>;
     expect(read['variant']).toBe('from');
     expect(writeSlice('BatchOp', read)).toBe(hexOf(bytes([0x81, 0x00, ...READ_QUERY_PLAIN])));
-    // Retired ids 22–25 and the unknown id 95 all fail closed.
-    for (const id of [22, 23, 24, 25, 95]) {
+    // Retired ids 22–25 and an unknown id all fail closed. 127, the largest of
+    // one byte: the next operations take the numbers after the last one.
+    for (const id of [22, 23, 24, 25, 127]) {
       try {
         readSlice([0x81, id, 0xc0], 'BatchOp');
         expect.unreachable();

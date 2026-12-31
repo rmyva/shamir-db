@@ -2,8 +2,8 @@
 //! while every worker of the server runtime is busy.
 
 use super::{
-    render_metrics, start_metrics, AppState, ByteBudget, CancelOnDrop, ObservabilityError,
-    ObservabilityState, OBS_TASK_JOIN_TIMEOUT,
+    sample_metrics, start_metrics, AppState, ByteBudget, CancelOnDrop, ObservabilityError,
+    ObservabilityState, Rendering, OBS_TASK_JOIN_TIMEOUT,
 };
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -36,10 +36,11 @@ impl MetricsHandle {
 }
 
 impl ObservabilityState {
-    /// The body of `/metrics`; `None` while no collection runs.
-    pub(crate) async fn metrics_exposition(&self) -> Option<String> {
+    /// What writes the body of `/metrics`, to be called on the blocking pool;
+    /// `None` while no collection runs. It does not hold the database.
+    pub(crate) async fn metrics_rendering(&self) -> Option<Rendering> {
         let app = self.metrics.load_full()?.upgrade()?;
-        render_metrics(&app, app.prom.as_ref()?).await
+        sample_metrics(&app, app.prom.as_ref()?).await
     }
 
     /// Makes `sources` the running collection, unless another one runs.

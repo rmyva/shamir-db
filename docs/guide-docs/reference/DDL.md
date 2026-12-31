@@ -427,6 +427,7 @@ Every operation a batch can carry, under the name used in errors, logs and the
 | application migrations | `application_schema` | [Changing a live application](#changing-a-live-application) |
 | backup and export | `start_backup`, `backup_status`, `cancel_backup`, `start_export`, `export_status`, `cancel_export` | [Floor 7](../guide/07-operations.md#8-backup) |
 | what is running | `list_activity`, `cancel_request`, `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats` | [Floor 7](../guide/07-operations.md#поиск-и-отмена-зависшего-запроса) |
+| log, audit log and metrics of the server | `read_log`, `read_audit`, `server_metrics` | superuser only; [Floor 7](../guide/07-operations.md#лог-аудит-и-метрики-запросом) |
 | replication | `create_replication_profile`, `drop_replication_profile`, `create_publication`, `drop_publication`, `list_publications`, `create_subscription`, `alter_subscription`, `drop_subscription`, `list_subscriptions`, `replication_status` | [Floor 8](../guide/08-interconnect.md) |
 | journal kept for a replica being seeded | `list_journal_holds`, `cancel_journal_hold` | [Seeding a replica](../guide/09-seed-recovery.md) |
 | field names | `interner_dump`, `interner_touch` | used by the clients themselves |
