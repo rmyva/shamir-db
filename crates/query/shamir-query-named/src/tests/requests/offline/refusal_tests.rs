@@ -261,7 +261,9 @@ fn a_value_without_a_named_form() {
         scope: 0,
         field: id,
     };
-    assert_row_refused(app, doc().set_dval("body", field), ".body", words);
+    // The codec of a record has no place for it, so already the batch is refused.
+    let row = inserted(app, insert("users").row(doc().set_dval("body", field)));
+    assert_refused(row, "$", "malformed messagepack insert record");
 }
 
 /// The server stores such a field with an update, and refuses it in a new
