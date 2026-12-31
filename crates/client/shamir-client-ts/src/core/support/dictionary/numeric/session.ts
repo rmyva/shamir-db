@@ -287,8 +287,16 @@ export class NumericSession {
     try {
       return await op();
     } catch (error) {
-      if (codeOf(error) !== 'permission_denied') throw error;
-      throw new ShamirDbError('access_denied', dbFaultDetail('access_denied'));
+      if (codeOf(error) === 'permission_denied') {
+        throw Object.assign(
+          new ShamirDbError('access_denied', dbFaultDetail('access_denied')),
+          { unknownOutcome: false },
+        );
+      }
+      if (error !== null && typeof error === 'object') {
+        Object.assign(error, { unknownOutcome: false });
+      }
+      throw error;
     }
   }
 

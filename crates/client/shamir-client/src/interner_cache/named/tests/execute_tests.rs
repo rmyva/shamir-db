@@ -411,6 +411,29 @@ fn watch_filtered(batch: &mut Batch, names: &NameScopes) -> Result<Handle, Named
     Ok(batch.subscribe("watch", Subscribe::source(source).build()))
 }
 
+#[tokio::test]
+async fn named_subscription_without_an_active_grant_is_a_reply_result() {
+    let fake = Fake::new(&["name"]).on_batch(|_, _| rows(Vec::new()));
+    let (client, fake) = connect(fake);
+
+    let reply = client
+        .execute_named("db", |batch, _| {
+            Ok(batch.subscribe("watch", Subscribe::table("users").build()))
+        })
+        .await
+        .expect("the server replied with a batch");
+    let error = client
+        .named_subscription(&reply, &reply.handles)
+        .expect_err("the server did not activate this subscription");
+
+    assert!(matches!(
+        error,
+        ClientError::NamedSubscriptionUnavailable { slot: 0 }
+    ));
+    assert!(!error.is_outcome_unknown());
+    assert_eq!(fake.lock().expect("fake state").batches.len(), 1);
+}
+
 fn watch_delivered(batch: &mut Batch, names: &NameScopes) -> Result<Handle, NamedBuildError> {
     let mut body = Batch::new();
     let query = Query::from("users")

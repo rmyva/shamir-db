@@ -104,18 +104,18 @@ async fn an_explicit_rollback_is_not_repeated() {
 }
 
 #[tokio::test]
-async fn a_refused_commit_is_rolled_back() {
-    // A number can name another transaction by now: `access_denied` proves
-    // nothing about a commit, but the rollback is still owed.
+async fn a_refusal_before_commit_is_rolled_back_and_keeps_nothing_applied() {
     for (code, unknown) in [
         (WireFaultCode::TxRollbackOnly, false),
-        (WireFaultCode::AccessDenied, true),
+        (WireFaultCode::TxNotFound, false),
+        (WireFaultCode::TxWrongDb, false),
+        (WireFaultCode::AccessDenied, false),
     ] {
         let (client, mut peer) = Peer::connect();
         let caller = async {
             let tx = Transaction::new(&client, "db", OPENED);
             let error = tx.commit(None).await.expect_err("refused");
-            assert_eq!(error.is_outcome_unknown(), unknown, "{error}");
+            assert_eq!(error.is_outcome_unknown(), unknown, "{code}: {error}");
             client.ping().await.expect("ping");
         };
         let server = async {

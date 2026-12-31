@@ -19,19 +19,28 @@ impl ClientError {
     }
 
     /// `self` as the failure of a step before the caller's request, which
-    /// therefore was not sent.
-    pub(crate) fn before_sending(mut self) -> Self {
-        if let ClientError::ConnectionClosed(_, outcome)
-        | ClientError::RequestTimeout(_, outcome)
-        | ClientError::Server { outcome, .. }
-        | ClientError::Db { outcome, .. } = &mut self
-        {
-            *outcome = LostOutcome::NothingApplied;
-        }
-        if self.is_outcome_unknown() {
-            Self::not_sent(self.to_string())
-        } else {
-            self
+    /// therefore was not sent. Keep the prerequisite error typed and chained:
+    /// it can itself name a request that received an authoritative reply.
+    pub(crate) fn before_sending(self) -> Self {
+        match self {
+            error @ (ClientError::Io(_)
+            | ClientError::Transport { .. }
+            | ClientError::Decode(_)) => ClientError::BeforeSending(Box::new(error)),
+            ClientError::BeforeSending(source) => ClientError::BeforeSending(source),
+            mut error => {
+                if let ClientError::ConnectionClosed(_, outcome)
+                | ClientError::RequestTimeout(_, outcome)
+                | ClientError::Server { outcome, .. }
+                | ClientError::Db { outcome, .. } = &mut error
+                {
+                    *outcome = LostOutcome::NothingApplied;
+                }
+                if error.is_outcome_unknown() {
+                    ClientError::BeforeSending(Box::new(error))
+                } else {
+                    error
+                }
+            }
         }
     }
 

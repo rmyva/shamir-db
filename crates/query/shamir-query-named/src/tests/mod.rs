@@ -6,3 +6,4 @@ mod reply_vectors;
 mod requests;
 mod tables;
 mod vectors_tests;
+mod outcome_vectors;

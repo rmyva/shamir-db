@@ -6,6 +6,7 @@
  * tested in `shamir-query-named` (`outcome_tests.rs`, `admin_tests.rs`).
  */
 
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, afterEach } from 'vitest';
 import type { FakeClientOptions, FakeClientSession } from '../../../../__tests__/connection/session-wire/session-peer.js';
 import { isOutcomeUnknown, RestHttpError, ShamirDbError } from '../../../support/errors.js';
@@ -14,8 +15,24 @@ import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import { createDb, createTable, renameIndex, renameTable } from '../../../builders/ddl/index.js';
 import { subscribe, unsubscribeOp } from '../../../builders/stream/subscribe.js';
 import { Batch } from '../../../builders/write/batch.js';
-import { refusedRequest } from '../../api/repeatable.js';
+import { SPENT_REQUESTS, refusedRequest } from '../../api/repeatable.js';
 import { openSession, reply, request } from './harness.js';
+
+const OUTCOME_RULES = new URL(
+  '../../../../../../../../docs/guide-docs/client-server-protocol-spec/request_outcome_rules.json',
+  import.meta.url,
+);
+
+type OutcomeRule = {
+  readonly name: string;
+  readonly request_kind: string;
+  readonly request: Record<string, unknown>;
+  readonly code: string;
+  readonly names_operation: boolean;
+  readonly outcome: 'not_applied' | 'unknown';
+};
+
+const outcomeRules = (JSON.parse(readFileSync(OUTCOME_RULES, 'utf8')) as { cases: OutcomeRule[] }).cases;
 
 const open: FakeClientSession[] = [];
 afterEach(async () => {
@@ -40,6 +57,30 @@ async function refusal(batch: object, response: Record<string, unknown>): Promis
 }
 
 const refusedWith = (batch: object, code: string) => refusal(batch, { kind: 'error', code });
+
+describe('shared refused-request decisions', () => {
+  it('refuses requests in the spent list without retry', () => {
+    for (const op of SPENT_REQUESTS) {
+      const error = refusedRequest(new ShamirDbError('server_busy', ''), { op }, {}) as ShamirDbError;
+      expect(error.unknownOutcome, op).toBe(false);
+      expect(error.retryable, op).toBe(false);
+    }
+  });
+
+  it('matches each committed request kind, code and outcome', () => {
+    for (const rule of outcomeRules) {
+      expect(rule.request.op, rule.name).toBe(rule.request_kind);
+      const reply = rule.names_operation ? { op_trace: [0] } : {};
+      const error = refusedRequest(
+        new ShamirDbError(rule.code, ''),
+        rule.request,
+        reply,
+      );
+      expect(isOutcomeUnknown(error), rule.name).toBe(rule.outcome === 'unknown');
+      if (SPENT_REQUESTS.has(rule.request_kind)) expect(error.retryable, rule.name).toBe(false);
+    }
+  });
+});
 
 describe('a refused batch', () => {
   it('that applies operation by operation is unknown, not retryable', async () => {
@@ -175,11 +216,20 @@ describe('a refused batch', () => {
     }
   });
 
+  it('a refused commit proves nothing was applied for known pre-commit checks', () => {
+    for (const code of ['tx_not_found', 'tx_wrong_db', 'access_denied']) {
+      const error = refusedRequest(new ShamirDbError(code, ''), { op: 'tx_commit' }, {}) as ShamirDbError;
+      expect(error.unknownOutcome, code).toBe(false);
+      expect(error.retryable, code).toBe(false);
+    }
+  });
+
   it('that is no batch is judged by its name', () => {
     const judged = (op: string, code: string): boolean | undefined =>
       (refusedRequest(new ShamirDbError(code, ''), { op }, {}) as ShamirDbError).unknownOutcome;
-    // A commit before this one may have ended the transaction.
-    expect(judged('tx_commit', 'tx_not_found')).toBe(true);
+    expect(judged('tx_commit', 'tx_not_found')).toBe(false);
+    expect(judged('tx_commit', 'tx_wrong_db')).toBe(false);
+    expect(judged('tx_commit', 'access_denied')).toBe(false);
     expect(judged('tx_commit', 'tx_rollback_only')).toBe(false);
     // The user is there, its roles are not.
     expect(judged('create_scram_user', 'invalid_request')).toBe(true);

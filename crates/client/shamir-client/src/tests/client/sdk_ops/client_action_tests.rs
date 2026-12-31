@@ -324,24 +324,35 @@ fn what_was_never_sent_has_a_known_outcome() {
 }
 
 #[test]
-fn a_step_before_the_request_leaves_nothing_unknown() {
-    let broken = ClientError::Protocol("a reply of the dictionary".into());
-    assert!(broken.is_outcome_unknown());
-    let broken = broken.before_sending();
-    assert!(matches!(broken, ClientError::NotSent(_)), "{broken:?}");
+fn a_step_before_the_request_keeps_prerequisite_reply_types() {
+    let protocol = ClientError::Protocol("a reply of the dictionary".into()).before_sending();
+    assert!(matches!(protocol, ClientError::Protocol(_)), "{protocol:?}");
+    assert!(protocol.is_outcome_unknown());
 
-    // What the caller tells apart keeps its kind.
-    let closed = ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::Unknown);
-    let closed = closed.before_sending();
-    assert!(
-        matches!(closed, ClientError::ConnectionClosed(..)),
-        "{closed:?}"
-    );
-    let refused = db("internal").before_sending();
-    assert!(matches!(refused, ClientError::Db { .. }), "{refused:?}");
-    for error in [closed, refused] {
-        assert!(!error.is_outcome_unknown(), "{error}");
-    }
+    let decode =
+        ClientError::from(rmp_serde::decode::Error::Syntax("bad body".into())).before_sending();
+    assert!(matches!(decode, ClientError::BeforeSending(ref source)
+        if matches!(source.as_ref(), ClientError::Decode(_))));
+    assert!(decode.is_outcome_unknown());
+
+    let io = ClientError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ))
+    .before_sending();
+    assert!(matches!(io, ClientError::BeforeSending(ref source)
+        if matches!(source.as_ref(), ClientError::Io(_))));
+    assert!(io.is_outcome_unknown());
+
+    let db_refusal = db("internal").before_sending();
+    assert!(matches!(
+        db_refusal,
+        ClientError::Db {
+            outcome: LostOutcome::NothingApplied,
+            ..
+        }
+    ));
+    assert!(!db_refusal.is_outcome_unknown());
 }
 
 #[test]
@@ -508,8 +519,7 @@ fn a_commit_is_refused_for_certain_only_by_a_code_that_precedes_it() {
     for code in ["tx_rollback_only", "read_only_replica"] {
         assert!(!refused(&commit, code).is_outcome_unknown(), "{code}");
     }
-    // An earlier commit whose reply was lost has ended the transaction too.
-    for code in ["tx_not_found", "access_denied", "timeout"] {
+    for code in ["tx_not_found", "access_denied", "tx_wrong_db", "timeout"] {
         assert!(refused(&commit, code).is_outcome_unknown(), "{code}");
     }
 }

@@ -81,6 +81,54 @@ async fn a_changed_password_ends_the_session_of_the_key() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn a_guarded_last_superuser_refusal_leaves_the_account_unchanged() {
+    let server = JackServer::start().await;
+    let root = server.caller("root", true).await;
+    let before = server
+        .services
+        .user_dir
+        .list_all()
+        .expect("accounts")
+        .into_iter()
+        .find(|(_, state)| state.username == "root")
+        .expect("root account")
+        .1;
+
+    let refused = root
+        .ask(
+            r#"{
+                "op": "set_superuser",
+                "user": "root",
+                "on": false,
+                "hmac": "confirm"
+            }"#,
+        )
+        .await;
+
+    assert_eq!(refused["kind"], "error", "{refused}");
+    assert_eq!(refused["code"], "invalid_owner", "{refused}");
+    assert_eq!(refused["outcome"], "not_applied", "{refused}");
+    assert_eq!(refused["retryable"], false, "{refused}");
+
+    let after = server
+        .services
+        .user_dir
+        .list_all()
+        .expect("accounts")
+        .into_iter()
+        .find(|(_, state)| state.username == "root")
+        .expect("root account remains")
+        .1;
+    assert!(after.superuser, "the last superuser was demoted");
+    assert_eq!(after.credential_epoch, before.credential_epoch);
+    assert_eq!(
+        after.tickets_invalid_before_ns,
+        before.tickets_invalid_before_ns
+    );
+    server.stop().await;
+}
+
 /// A session has the rights it was opened with, so it ends when they change.
 #[tokio::test]
 async fn changed_rights_end_the_session_and_its_transaction() {

@@ -1144,6 +1144,19 @@ test('a refused batch that applies operation by operation is unknown, not retrya
     wrapper.isOutcomeUnknown(error) && !error.retryable);
 });
 
+test('a numeric dictionary dump refusal leaves every request known not-applied', async () => {
+  const { Batch, ddl, write } = await builders();
+  const twoWrites = Batch.create('w').add('a', write.insert('items', { age: 1 }))
+    .add('b', write.insert('items', { age: 2 })).build();
+  const index = Batch.create('i').add('i', ddl.createIndex('by_age', 'items', [['age']])).build();
+  for (const batch of [twoWrites, index]) {
+    const error = await refused(start(faultReply(0)), client => client.execute('shop', batch));
+    assert.equal(error.code, 'invalid_request');
+    assert.equal(error.unknownOutcome, false);
+    assert.equal(wrapper.isOutcomeUnknown(error), false);
+  }
+});
+
 test('a refusal is judged by the request it answers', async () => {
   const { Batch, Query, subscribe, write } = await builders();
   const insert = () => Batch.create('w').add('w', write.insert('items', {})).build();
@@ -1166,10 +1179,11 @@ test('a refusal is judged by the request it answers', async () => {
   }
   const reading = await refused(start(faultReply(10)), client => client.execute('shop', read));
   assert.equal(wrapper.isOutcomeUnknown(reading), false);
-  // The commit before this one may have ended the transaction, and its reply was lost.
-  const commit = await refused(start(faultReply(72)), client => client.txCommit('shop', 7));
-  assert.equal(commit.code, 'tx_not_found');
-  assert.equal(wrapper.isOutcomeUnknown(commit), true);
+  for (const code of [72, 3, 104]) {
+    const error = await refused(start(faultReply(code)), client => client.txCommit('shop', 7));
+    assert.equal(error.unknownOutcome, false, error.code);
+    assert.equal(wrapper.isOutcomeUnknown(error), false, error.code);
+  }
 });
 
 test('a batch with a stored call is not sent again for a stale dictionary', async () => {

@@ -317,7 +317,8 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The reply of a request the server or the client core refused: a database
-/// refusal travels as its numeric reply, anything else is thrown.
+/// refusal travels as its numeric reply, anything else is thrown. What the
+/// core knows of a refusal is kept in the returned error frame.
 fn error_reply(error: core::ClientError) -> Result<Buffer> {
     match error {
         // JavaScript reads the outcome from the request it sent.
@@ -325,8 +326,8 @@ fn error_reply(error: core::ClientError) -> Result<Buffer> {
             code,
             message,
             fault,
-            ..
-        } => encode_db_error(code, message, fault),
+            outcome,
+        } => encode_db_error(code, message, fault, outcome),
         core::ClientError::AsOfVisibilityTimeout {
             code,
             message,
@@ -495,7 +496,12 @@ fn fault_code(code: &str) -> Option<WireFaultCode> {
 /// wire). A nesting refusal also keeps its bound (member 9).
 /// The JS wrapper renders the code name and the fault detail locally.
 ///
-fn encode_db_error(code: String, message: String, fault: Option<Box<WireFault>>) -> Result<Buffer> {
+fn encode_db_error(
+    code: String,
+    message: String,
+    fault: Option<Box<WireFault>>,
+    outcome: core::LostOutcome,
+) -> Result<Buffer> {
     let Some(fault_code) = fault_code(&code) else {
         // A code of a newer server travels as its number: `{14: {0: N}}`.
         if let Some(number) = unknown_fault_number(&code) {
@@ -508,15 +514,16 @@ fn encode_db_error(code: String, message: String, fault: Option<Box<WireFault>>)
     let numeric_limit = (fault_code == WireFaultCode::NestingTooDeep)
         .then(|| core::rendered_limit(&message))
         .flatten();
-    let err = DbResponse::Error {
-        fault: fault.unwrap_or_else(|| {
-            Box::new(WireFault {
-                numeric_limit,
-                ..WireFault::code(fault_code)
-            })
-        }),
-    };
-    let bytes =
-        wire_encode(&err).map_err(|e| Error::from_reason(format!("encode db error: {e}")))?;
+    let mut wire_fault = fault.unwrap_or_else(|| {
+        Box::new(WireFault {
+            numeric_limit,
+            ..WireFault::code(fault_code)
+        })
+    });
+    if wire_fault.op_trace.is_none() {
+        wire_fault.outcome = Some(outcome.as_str().to_owned());
+    }
+    let err = DbResponse::Error { fault: wire_fault };
+    let bytes = wire_encode(&err).map_err(|e| Error::from_reason(format!("encode db error: {e}")))?;
     Ok(Buffer::from(bytes))
 }

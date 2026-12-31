@@ -123,9 +123,7 @@ What changed for those who built from source before is in
   differs from the url is refused, as are more than 1024 request headers. On Windows
   revoked certificates are no longer detected, and a public root certificate that is
   not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
-- Administrative shell: a write whose connection was lost after it was sent ends
-  with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
-  code 2, which a script could take for a connection that never opened.
+- Administrative shell: an ambiguous refused write is reported as `outcome_unknown` (exit 7), with its allowlisted stable `server_code` shown beside it. A lost reply is described separately from a refusal that replied but may have partial effects; unknown server strings remain redacted (#2838).
 - Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
   them exist only under `cfg(test)` or the `test-util` feature: an index error or a

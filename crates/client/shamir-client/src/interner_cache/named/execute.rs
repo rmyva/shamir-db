@@ -10,7 +10,11 @@ use shamir_query_types::batch::{
     subscription_reserved_field, BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor,
     TransactionAbortReason,
 };
-use shamir_query_types::read::ScopeTable;
+use shamir_query_types::read::query_result::QueryResultValue;
+use shamir_query_types::read::receipts::SchemaReceiptDto;
+use shamir_query_types::read::{
+    FieldIdDictionaryOrigin, QueryRecord, QueryResult, ScopeTable, TypedReplyDto,
+};
 use shamir_query_types::wire::WireFault;
 
 use super::batch::{NamedBatch, NamedReply, ReplyNames};
@@ -30,6 +34,110 @@ struct Built<T> {
     request: BatchRequest,
     declared: Vec<Declared>,
     repos: TFxMap<String, Resolution>,
+}
+
+fn pin_schema_rules(response: &mut BatchResponse, db: &str, pinned: &[(String, [u8; 16])]) {
+    for result in response.results.values_mut() {
+        pin_schema_result(result, db, pinned);
+    }
+}
+
+fn pin_schema_result(result: &mut QueryResult, db: &str, pinned: &[(String, [u8; 16])]) {
+    for record in &mut result.records {
+        let QueryRecord::TypedReply(reply) = record else {
+            continue;
+        };
+        let TypedReplyDto::SchemaReceipt(SchemaReceiptDto::Get(receipt)) = reply.as_mut() else {
+            continue;
+        };
+        let Some((_, incarnation)) = pinned.iter().find(|(repo, _)| repo == &receipt.repo) else {
+            continue;
+        };
+        let origin = FieldIdDictionaryOrigin {
+            database: db.to_owned(),
+            repo: receipt.repo.clone(),
+            incarnation: *incarnation,
+        };
+        for rule in &mut receipt.schema {
+            rule.path.set_dictionary_origin(origin.clone());
+        }
+    }
+    match &mut result.value {
+        Some(QueryResultValue::SubBatch(children)) => {
+            for child in children.values_mut() {
+                pin_schema_result(child, db, pinned);
+            }
+        }
+        Some(QueryResultValue::Loop(iterations)) => {
+            for iteration in iterations {
+                for child in iteration.values_mut() {
+                    pin_schema_result(child, db, pinned);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_typed_rules(
+    request: &BatchRequest,
+    db: &str,
+    repos: Option<&TFxMap<String, Resolution>>,
+) -> Result<(), ClientError> {
+    let check = |repo: &str, rule: &shamir_query_types::admin::FieldRuleDto| {
+        let Some(origin) = rule.path.dictionary_origin() else {
+            return Ok(());
+        };
+        let same_scope = origin.database == db && origin.repo == repo;
+        let same_incarnation = repos.map_or(true, |repos| {
+            repos
+                .get(repo)
+                .and_then(|resolution| resolution.incarnation)
+                == Some(origin.incarnation)
+        });
+        if same_scope && same_incarnation {
+            return Ok(());
+        }
+        Err(ClientError::not_sent(format!(
+            "typed schema rule belongs to repo {:?} in db {:?} at dictionary {:?}, not repo {:?} in db {:?}; use that scope or read the schema again",
+            origin.repo, origin.database, origin.incarnation, repo, db
+        )))
+    };
+    for visit in BatchTreeVisitor::new(&request.queries) {
+        match &visit.entry.op {
+            BatchOp::SetTableSchema(op) => {
+                for rule in &op.schema {
+                    check(&op.repo, rule)?;
+                }
+            }
+            BatchOp::CreateTable(op) => {
+                if let Some(rules) = &op.schema {
+                    for rule in rules {
+                        check(&op.repo, rule)?;
+                    }
+                }
+            }
+            BatchOp::AddSchemaRule(op) => check(&op.repo, &op.rule)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn has_typed_rules(request: &BatchRequest) -> bool {
+    BatchTreeVisitor::new(&request.queries).any(|visit| match &visit.entry.op {
+        BatchOp::SetTableSchema(op) => op
+            .schema
+            .iter()
+            .any(|rule| rule.path.dictionary_origin().is_some()),
+        BatchOp::CreateTable(op) => op.schema.as_ref().is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule.path.dictionary_origin().is_some())
+        }),
+        BatchOp::AddSchemaRule(op) => op.rule.path.dictionary_origin().is_some(),
+        _ => false,
+    })
 }
 
 /// A subscription is compiled once and lives on: a name no record has yet,
@@ -69,8 +177,10 @@ impl Client {
     ///
     /// `build` runs once when the cache knows every name; otherwise it runs a
     /// second time after the names are learned. A `dictionary_mismatch` is
-    /// retried once, unless a stored call of the batch can have given it. It must
-    /// build the same batch every time.
+    /// retried once only when every field id was lowered in this pass (and no
+    /// stored call can have given it). Typed schema rules carried forward from
+    /// a schema receipt are pinned to that receipt's dictionary and are never
+    /// retried. It must build the same batch every time.
     ///
     /// The message of a refused write also names its field paths
     /// (`fields=[..]`), by the dictionaries the batch declared.
@@ -108,6 +218,8 @@ impl Client {
                 mut names,
                 handles,
             } = self.prepare_named(db, &build).await?;
+            let has_receipt_rules = has_typed_rules(&request);
+            validate_typed_rules(&request, db, None)?;
             // Asked for only when the transaction was rolled back.
             let administers = request.transactional
                 && Effects::of_batch(&Body::of(&request), false).administers();
@@ -121,7 +233,7 @@ impl Client {
                     if mismatch || code == "unknown_field_id" {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried || error.is_outcome_unknown() {
+                    if !mismatch || retried || error.is_outcome_unknown() || has_receipt_rules {
                         return Err(self.with_field_names(&names, error).await);
                     }
                 }
@@ -135,7 +247,7 @@ impl Client {
                     if mismatch {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried || administers {
+                    if !mismatch || retried || administers || has_receipt_rules {
                         let response = self.name_reply(&names, response).await?;
                         return Ok(NamedReply {
                             response,
@@ -206,6 +318,8 @@ impl Client {
                 }
             }
         };
+
+        validate_typed_rules(&request, db, Some(&repos))?;
 
         let absent: Absent = repos
             .values()
@@ -405,6 +519,7 @@ impl Client {
             )
             .await?;
         response.results = results;
+        pin_schema_rules(&mut response, &names.db, &names.pinned);
         Ok(response)
     }
 

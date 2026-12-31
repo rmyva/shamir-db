@@ -30,18 +30,18 @@ import type { WireWriter } from '../primitives/writer.js';
 // `WireFault` (wire/scalars/wire_fault.rs) is a keyed map with numeric member
 // slots — 0 code (a fault code), 1 FORBIDDEN, 2 repo, 3 path, 4 op_trace,
 // 5 row_index, 6 column, 7 iteration_index, 8 grammar_member, 9 numeric_limit,
-// 10 faults (leaf faults, top level only). Every malformed frame is the
+// 10 faults (leaf faults, top level only), 11 outcome (client-known refusal outcome). Every malformed frame is the
 // `decode` class (signed markers included); duplicate/unknown/forbidden
 // members and the one-level nesting bound are refused.
 // ---------------------------------------------------------------------------
 
 const MAX_LEAF_FAULTS = 32;
-const FAULT_MEMBERS = ['code', 'repo', 'path', 'op_trace', 'row_index', 'column', 'iteration_index', 'grammar_member', 'numeric_limit', 'faults'] as const;
+const FAULT_MEMBERS = ['code', 'repo', 'path', 'op_trace', 'row_index', 'column', 'iteration_index', 'grammar_member', 'numeric_limit', 'faults', 'outcome'] as const;
 /** Wire member slot -> named-form key (member 1 is forbidden on the wire). */
 const FAULT_MEMBER_SLOTS: Readonly<Record<number, string>> = Object.freeze({
   0: 'code', 2: 'repo', 3: 'path', 4: 'op_trace', 5: 'row_index',
   6: 'column', 7: 'iteration_index', 8: 'grammar_member', 9: 'numeric_limit',
-  10: 'faults',
+  10: 'faults', 11: 'outcome',
 });
 
 function decodeFail(message: string): never {
@@ -137,6 +137,8 @@ function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): 
       // A leaf of an unregistered code is left out.
       const known = leaves.filter((item) => !(item['code'] as string).startsWith('unknown_fault('));
       if (known.length > 0) members.set(10, known);
+    } else if (slot === 'outcome') {
+      members.set(index, reader.readString('WireFault outcome'));
     } else {
       members.set(index, readFaultUnsigned(reader, `WireFault ${slot}`));
     }
@@ -144,7 +146,7 @@ function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): 
   const code = members.get(0);
   if (code === undefined) decodeFail('WireFault requires member 0 (code)');
   const out: FaultValue = { code: code as string };
-  for (const index of [2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+  for (const index of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
     const value = members.get(index);
     if (value !== undefined) out[FAULT_MEMBER_SLOTS[index]!] = value;
   }
@@ -188,7 +190,7 @@ function faultUnsignedOf(value: FaultValue, wire: string): number | bigint {
 }
 
 function faultSlotOf(wire: string): number {
-  const index = wire === 'code' ? 0 : wire === 'repo' ? 2 : wire === 'path' ? 3 : wire === 'op_trace' ? 4 : wire === 'row_index' ? 5 : wire === 'column' ? 6 : wire === 'iteration_index' ? 7 : wire === 'grammar_member' ? 8 : wire === 'numeric_limit' ? 9 : 10;
+  const index = wire === 'code' ? 0 : wire === 'repo' ? 2 : wire === 'path' ? 3 : wire === 'op_trace' ? 4 : wire === 'row_index' ? 5 : wire === 'column' ? 6 : wire === 'iteration_index' ? 7 : wire === 'grammar_member' ? 8 : wire === 'numeric_limit' ? 9 : wire === 'faults' ? 10 : 11;
   return index;
 }
 
@@ -223,6 +225,7 @@ function writeLeafFault(writer: WireWriter, value: unknown): void {
   for (const wire of present) {
     writer.writeUnsigned(faultSlotOf(wire));
     if (wire === 'code') writer.writeUnsigned(code);
+    else if (wire === 'outcome') writer.writeString(String(fault[wire]));
     else writeFaultUnsigneds(writer, fault, wire);
   }
 }
@@ -257,7 +260,8 @@ function writeWireFault(writer: WireWriter, value: unknown): void {
     else if (wire === 'faults') {
       writer.writeArrayHeader((faults as FaultValue[]).length);
       for (const leaf of faults as FaultValue[]) writeLeafFault(writer, leaf);
-    } else writeFaultUnsigneds(writer, fault, wire);
+    } else if (wire === 'outcome') writer.writeString(String(fault[wire]));
+    else writeFaultUnsigneds(writer, fault, wire);
   }
 }
 

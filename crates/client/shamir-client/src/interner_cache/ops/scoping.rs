@@ -128,6 +128,9 @@ impl Client {
         }
     }
 
+    /// Refetching declarations precedes the caller's request. Preserve typed
+    /// failures from that prerequisite request rather than describing its reply
+    /// as lost; a decoded dictionary response can also fail validation.
     /// Fetch the declared dictionaries anew and declare them. `false`: there
     /// is nothing to declare and the refusal stands.
     pub(crate) async fn redeclare(

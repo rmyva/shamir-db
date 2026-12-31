@@ -169,6 +169,7 @@ const serverRefusals = new WeakMap();
 async function refused(error, request) {
   if (!serverRefusals.has(error)) return error;
   const numeric = await loadNumeric().catch(() => undefined);
+  if (typeof error.unknownOutcome === 'boolean') return error;
   return numeric === undefined ? error
     : numeric.refusedRequest(error, request, { op_trace: serverRefusals.get(error) });
 }

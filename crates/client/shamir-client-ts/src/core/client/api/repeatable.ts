@@ -28,6 +28,12 @@ const OPENING_REQUESTS: ReadonlySet<string> = new Set([
 
 const ENDING_REQUESTS: ReadonlySet<string> = new Set(['logout', 'kick_sessions']);
 
+/** Requests with a challenge that their first attempt consumes. */
+export const SPENT_REQUESTS: ReadonlySet<string> = new Set([
+  'change_password_verify',
+  'add_auth_key',
+]);
+
 const READS: ReadonlySet<string> = new Set([
   'from', 'list', 'access_tree', 'describe_function', 'export_function', 'check_function',
   'describe_table', 'describe_repo', 'get_table_schema', 'get_buffer_config', 'list_validators',
@@ -93,11 +99,16 @@ const BEFORE_IN_TRANSACTION: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Before the commit of an open transaction. Not here is `tx_not_found`: a commit
- * whose reply was lost has ended the transaction too.
+ * Before the commit of an open transaction, for known commit preconditions.
  */
 const BEFORE_COMMIT: ReadonlySet<string> = new Set([
-  'unsupported_query_version', 'visibility_wait_invalid', 'read_only_replica', 'tx_rollback_only',
+  'unsupported_query_version',
+  'visibility_wait_invalid',
+  'read_only_replica',
+  'tx_rollback_only',
+  'tx_not_found',
+  'access_denied',
+  'tx_wrong_db',
 ]);
 
 /** Before every operation but a migration, which gives them between its steps. */
@@ -319,7 +330,8 @@ export function mayHaveWritten(request: Rec, code: string, namesOperation = fals
     case 'whole':
       return UNKNOWN_OUTCOME_CODES.has(code) || AFTER.has(code) || (activates && ACTIVATION.has(code));
     case 'commit':
-      return !BEFORE_COMMIT.has(code);
+      return !BEFORE_COMMIT.has(code)
+        && !['tx_not_found', 'access_denied', 'tx_wrong_db'].includes(code);
     case 'steps':
       return !isBefore();
     default:
@@ -336,16 +348,18 @@ export function mayOutliveAbort(request: Rec): boolean {
 }
 
 /**
- * `error`, the server's refusal of `request` given by `reply`, with what is known
- * of its writes: `unknownOutcome` is `true` where some may be stored, and then the
- * refusal is not `retryable`. One error answers a batch that commits each
- * operation on its own. The Node package passes its own error class.
+ * A refusal is told what the request may have left: unknown is never retryable,
+ * and an operation that spent its challenge cannot be tried again. The shared
+ * `request_outcome_rules.json` beside `named_vectors.json` pins this rule.
  */
 export function refusedRequest(error: Error, request: object, reply: Rec): Error {
   const { code, clientAction } = error as { code?: unknown; clientAction?: FaultClientAction };
   if (typeof code !== 'string') return error;
   if (!mayHaveWritten(request as Rec, code, Array.isArray(reply['op_trace']))) {
-    return Object.assign(error, { unknownOutcome: false });
+    return Object.assign(error, {
+      unknownOutcome: false,
+      ...(SPENT_REQUESTS.has(String((request as Rec)['op'])) ? { retryable: false } : {}),
+    });
   }
   return Object.assign(error, {
     unknownOutcome: true,

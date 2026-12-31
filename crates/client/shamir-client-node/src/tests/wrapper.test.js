@@ -56,6 +56,7 @@ class NativeClient {
   async changePassword(...args) { nativeCalls.push(['changePassword', args]); return response; }
 }
 
+const OUTCOME_RULES = path.join(__dirname, '../../../../../docs/guide-docs/client-server-protocol-spec/request_outcome_rules.json');
 const load = Module._load;
 let wrapper;
 try {
@@ -74,6 +75,12 @@ try {
   Module._load = load;
 }
 
+test('shared request outcome lists match the committed corpus', () => {
+  const rules = JSON.parse(fs.readFileSync(OUTCOME_RULES, 'utf8'));
+  assert.deepEqual([...wrapper.UNKNOWN_OUTCOME_CODES].sort(), [...rules.unknown_outcome_codes].sort());
+  assert.deepEqual([...wrapper.SPENT_REQUESTS].sort(), [...rules.spent_requests].sort());
+  assert.equal(wrapper.SPENT_REQUESTS.has('change_password_verify'), true);
+});
 test('raw user ID colliding with a kind-only error is returned unchanged', async () => {
   response = Buffer.from([0x82, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa5, 0x65,
     0x72, 0x72, 0x6f, 0x72, 0xa1, 0x78, 0xa1, 0x79]);
@@ -116,10 +123,23 @@ const KEY = { username: 'u', kid: 'k', privateKey: SEED, trustedPin: PIN };
 const errorBuf = (code, extra = {}) => {
   const members = { 0: code, ...extra };
   const faultKeys = Object.keys(members).sort((a, b) => a - b);
-  const fault = Buffer.concat(faultKeys.map(k =>
-    Buffer.from([Number(k), members[k]])));
+  const fault = Buffer.concat(faultKeys.flatMap(k => {
+    const value = members[k];
+    const key = Number(k) < 16 ? Buffer.from([Number(k)]) : Buffer.from([0xcc, Number(k)]);
+    const payload = typeof value === 'string'
+      ? Buffer.from([0xa0 + value.length, ...Buffer.from(value)])
+      : Buffer.from([value]);
+    return [key, payload];
+  }));
   return Buffer.concat([Buffer.from([0x81, 0x0e, 0x80 + faultKeys.length]), fault]);
 };
+test('raw createScramUser keeps the core outcome without the peer', async () => {
+  response = errorBuf(0, { 11: 'not_applied' });
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['clerk']), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'invalid_request'
+      && error.unknownOutcome === false && !wrapper.isOutcomeUnknown(error));
+});
+
 test('a nesting refusal keeps its limit and is not retryable', async () => {
   response = errorBuf(85, { 9: 64 });
   const batch = { id: 'n', queries: {} };

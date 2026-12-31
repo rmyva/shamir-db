@@ -74,10 +74,21 @@ pub enum ClientError {
     #[error("protocol: {0}")]
     Protocol(String),
 
-    /// The client did not send the request: it cannot be built, or a step before
-    /// it failed. The server has seen nothing of it.
+    /// The client did not send the caller's request: it cannot be built, or a
+    /// local validation step refused it. A prerequisite request may already
+    /// have been sent.
     #[error("not sent: {0}")]
     NotSent(String),
+
+    /// The caller's request was not sent because a prerequisite failed. The
+    /// server may have replied to the prerequisite, and the source keeps that
+    /// typed error and error chain intact.
+    #[error("not sent: {0}")]
+    BeforeSending(#[source] Box<ClientError>),
+
+    /// The server refused or omitted the named subscription in its reply; no live stream exists.
+    #[error("named subscription unavailable for op slot {slot}")]
+    NamedSubscriptionUnavailable { slot: u64 },
 
     /// Server replied with an envelope-level error. The envelope carries a
     /// single string which IS the spec §14 code (e.g. `session_expired`,

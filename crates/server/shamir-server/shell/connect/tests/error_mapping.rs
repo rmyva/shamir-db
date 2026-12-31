@@ -425,7 +425,50 @@ fn refusals_that_are_not_about_the_password_say_so() {
     assert!(server_code("rate_limited").retryable());
 }
 
-/// A connection lost behind a sent write is never offered for a repeat.
+#[test]
+fn a_reply_with_partial_effects_keeps_only_its_bounded_server_code() {
+    let mapped = request_error(ClientError::Db {
+        code: "server_busy".to_owned(),
+        message: "discard this server-authored message".to_owned(),
+        fault: None,
+        outcome: LostOutcome::Unknown,
+    });
+    assert_eq!(mapped, ShellError::OutcomeUnknownWithCode(Some(WireFaultCode::ServerBusy)));
+    assert_eq!(mapped.code(), "outcome_unknown");
+    assert_eq!(mapped.server_code(), Some("server_busy"));
+    assert_eq!(mapped.exit(), 7);
+    assert!(!mapped.retryable());
+    assert!(!mapped.message().contains("discard"));
+}
+
+#[test]
+#[test]
+fn unrecognized_server_code_does_not_escape_the_bounded_outcome() {
+    let mapped = request_error(ClientError::Db {
+        code: "future_peer_code".to_owned(),
+        message: "discard this server-authored message".to_owned(),
+        fault: None,
+        outcome: LostOutcome::Unknown,
+    });
+    assert_eq!(mapped, ShellError::OutcomeUnknown);
+    assert_eq!(mapped.server_code(), None);
+    assert_eq!(mapped.code(), "outcome_unknown");
+}
+
+#[test]
+#[test]
+fn cancelled_reply_keeps_its_typed_code_even_when_effects_are_partial() {
+    let mapped = request_error(ClientError::Db {
+        code: "cancelled".to_owned(),
+        message: "discard this server-authored message".to_owned(),
+        fault: None,
+        outcome: LostOutcome::Unknown,
+    });
+    assert_eq!(mapped, ShellError::Cancelled);
+    assert_eq!(mapped.code(), "cancelled");
+    assert_eq!(mapped.exit(), 5);
+}
+
 #[test]
 fn a_write_lost_with_its_connection_is_not_retryable() {
     let lost = |outcome| request_error(ClientError::ConnectionClosed(CloseCause::PeerEof, outcome));

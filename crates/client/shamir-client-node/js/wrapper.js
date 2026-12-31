@@ -209,6 +209,7 @@ function renderFault(fault) {
   if (fault[7] !== undefined) detail += ` iteration=${fault[7]}`;
   if (fault[8] !== undefined) detail += ` member=${fault[8]}`;
   if (fault[9] !== undefined) detail += ` limit=${fault[9]}`;
+  if (fault[11] !== undefined) detail += ` outcome=${fault[11]}`;
   if (fault[10] !== undefined) {
     const leaves = fault[10].map((leaf) => FAULT_CODE_NAMES[leaf[0]]
       + (leaf[3] === undefined ? '' : ` path=[${leaf[3].join(',')}]`));
@@ -279,6 +280,12 @@ class ShamirDbError extends Error {
   }
 }
 
+/** Requests with a challenge consumed by their first attempt. */
+const SPENT_REQUESTS = new Set([
+  'change_password_verify',
+  'add_auth_key',
+]);
+
 /** Codes that leave a write in doubt although it is one transaction (as in the TS SDK). */
 const UNKNOWN_OUTCOME_CODES = new Set([
   'wal_outcome_unknown',
@@ -302,6 +309,7 @@ function isOutcomeUnknown(error) {
   return error instanceof ShamirDbError
     && (UNKNOWN_OUTCOME_CODES.has(error.code) || error.code.startsWith('unknown_fault('));
 }
+
 
 /**
  * `true` for an optimistic-concurrency refusal: read the record again, then
@@ -375,10 +383,15 @@ function isDbErrorMarker(decoded) {
 function decodeOrThrow(buf) {
   const decoded = publicNumbers(decode(buf, { useBigInt64: true }));
   if (isDbErrorMarker(decoded)) {
+    const fault = decoded[14];
     // A code of a newer server keeps its number.
-    const code = FAULT_CODE_NAMES[decoded[14][0]] ?? `unknown_fault(${decoded[14][0]})`;
-    const error = dbError(code, renderFault(decoded[14]), fieldFaults(decoded[14]));
-    serverRefusals.set(error, decoded[14][4]);
+    const code = FAULT_CODE_NAMES[fault[0]] ?? `unknown_fault(${fault[0]})`;
+    const error = dbError(code, renderFault(fault), fieldFaults(fault));
+    if (typeof fault[11] === 'string') {
+      error.unknownOutcome = fault[11] === 'unknown';
+      if (error.unknownOutcome) error.retryable = false;
+    }
+    serverRefusals.set(error, fault[4]);
     throw error;
   }
   return decoded;
@@ -973,6 +986,8 @@ module.exports = {
   isOutcomeUnknown,
   isVersionConflict,
   isCursorHandleLost,
+  UNKNOWN_OUTCOME_CODES,
+  SPENT_REQUESTS,
   RETRYABLE_ERROR_CODES,
   faultCodeClientAction,
   executeWithReceipts,

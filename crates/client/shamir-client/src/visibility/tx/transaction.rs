@@ -65,19 +65,34 @@ impl<'c> Transaction<'c> {
     ) -> Result<CommitResult, ClientError> {
         // Set before the send: a rollback must never race a commit in flight.
         self.finished = true;
-        let result = self
+        let mut result = self
             .client
             .tx_commit(&self.db, self.opened.tx_handle, visibility_wait)
             .await;
-        // A refusal can leave the transaction open on the server, unless its
-        // commit was reached and only the end of it is not known.
-        match &result {
-            Err(ClientError::Db { code, .. }) => {
-                let code = WireFaultCode::from_label(code);
-                self.finished = LostOutcome::of_code(code) == LostOutcome::Unknown;
+        // A transaction-scoped attempt knows its handle; these checks mean
+        // this commit did not apply the staged write set. Preserve the handle
+        // for the same best-effort rollback path as the rollback-only refusal.
+        let precommit_refusal = matches!(
+            &result,
+            Err(ClientError::Db { code, .. })
+                if matches!(
+                    WireFaultCode::from_label(code),
+                    Some(WireFaultCode::TxNotFound | WireFaultCode::AccessDenied | WireFaultCode::TxWrongDb)
+                )
+        );
+        if precommit_refusal {
+            self.finished = false;
+            if let Err(ClientError::Db { outcome, .. }) = &mut result {
+                *outcome = LostOutcome::NothingApplied;
             }
-            Err(ClientError::NotSent(_)) => self.finished = false,
-            _ => {}
+        } else {
+            match &result {
+                Err(ClientError::Db { outcome, .. }) => {
+                    self.finished = *outcome == LostOutcome::Unknown;
+                }
+                Err(ClientError::NotSent(_)) => self.finished = false,
+                _ => {}
+            }
         }
         result
     }

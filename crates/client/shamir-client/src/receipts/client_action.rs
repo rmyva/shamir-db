@@ -448,6 +448,8 @@ impl ClientError {
             | Self::ConnectionClosed(CloseCause::PasswordChanged, _)
             | Self::RestNotSent { .. }
             | Self::NotSent(_)
+            | Self::BeforeSending(_)
+            | Self::NamedSubscriptionUnavailable { .. }
             | Self::Encode(_)
             | Self::IdEncodingWithRefs { .. }
             | Self::AsOfFutureVersion { .. }

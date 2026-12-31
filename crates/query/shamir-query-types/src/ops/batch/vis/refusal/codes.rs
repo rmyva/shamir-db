@@ -74,17 +74,18 @@ pub const BEFORE_IN_TRANSACTION: &[Code] = &[
     Code::TxRollbackOnly,
 ];
 
-/// Before the commit, about the transaction that is open
-/// (`db_handler/repo_admin/tx_handlers.rs`, `tx_commit_with_options`; the version
-/// in `db_handler/handler/core.rs`). Not here: `tx_not_found`, because a commit
-/// whose reply was lost has ended the transaction too, and `access_denied` and
-/// `tx_wrong_db`, because its number may be that of another transaction since
-/// then: each repository counts its own.
+/// Before the commit, by checks of the request and the transaction handle.
+/// `tx_not_found`, `access_denied` and `tx_wrong_db` are only before commit
+/// when this handle has not already committed; the refusal rule has no request
+/// history, so it treats them as pre-commit checks.
 pub const BEFORE_COMMIT: &[Code] = &[
     Code::UnsupportedQueryVersion,
     Code::VisibilityWaitInvalid,
     Code::ReadOnlyReplica,
     Code::TxRollbackOnly,
+    Code::TxNotFound,
+    Code::AccessDenied,
+    Code::TxWrongDb,
 ];
 
 /// Codes that stand before the first change of the operations and requests `of`.
