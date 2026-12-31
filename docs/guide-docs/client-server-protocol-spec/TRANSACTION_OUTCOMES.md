@@ -474,7 +474,7 @@ reply over it leaves behind:
 |---|---|
 | Reads, lists, `changes_since` | none; ask for less |
 | Transactional `Execute` | none when the results alone are over the bound: refused before the commit. It is committed when only the receipt and the envelope pass the bound, or with `enforce_result_size: false`. Administrative operations stay in effect either way |
-| Plain `Execute` | every operation has run |
+| Plain `Execute` | all operations, or only those before the refusal |
 | `TxExecute` | the transaction is rolled back and its handle is gone; administrative operations stay in effect |
 | `CreateCursor`, `FetchNext` | none; no cursor is opened, an open one stays in place |
 

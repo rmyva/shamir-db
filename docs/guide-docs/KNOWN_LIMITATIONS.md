@@ -509,12 +509,17 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` (bounded retry)
   and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`
   (the end of a subscription).
-- **A change over 16 MiB ends a subscription.** A record that does not fit into
-  one frame is announced by a `gap` with its version and the reason
-  `result_too_large`; go on from the next version, or subscribe with `keys`. A
-  transaction whose whole journal event is over 16 MiB cannot be read from the
-  journal: the subscription ends with `closed` alone, without a version or a
-  reason.
+- **A large journal event can end a subscription before frame delivery.** A whole
+  event larger than the repository journal page's 16 MiB byte budget normally fails
+  before delivery: the subscription ends with `closed` alone, without version or
+  reason. This repository-wide read failure affects other subscribed tables and both
+  `records` and `keys`; resuming repeats it, and lowering the event-count/page limit
+  does not help. `changes_since` hits the same uncoded read failure (#2855); asking
+  for fewer events does not help. This differs from a record that reaches the push
+  frame check but is too large: only that subscription ends with a versioned `gap`,
+  `result_too_large`, then `closed`. An oversized initial-snapshot row has no version.
+  A transactional reactive batch may refuse before commit; non-transactional reactive
+  effects may already have happened. These outcomes do not close the connection.
 
 ## 5. Replication
 

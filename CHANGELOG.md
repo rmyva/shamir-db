@@ -145,11 +145,13 @@ What changed for those who built from source before is in
   `cursor_page_too_large` for a page, and the cursor stays where it was. A transactional
   batch is refused before its commit, an interactive transaction is rolled back; a plain
   batch has run, and the clients call its outcome unknown, as before (#2851).
-- Subscriptions: a record that does not fit into one frame ends its subscription with a
-  `gap` that names the version, the reason `result_too_large` and `closed`; the result of a
-  reactive batch or call over the limit is told as the error `result_too_large`, no longer
-  `internal`, and the subscription goes on. Both closed the connection when they were over
-  a frame (#2851).
+- Subscriptions: a change whose whole journal event exceeds the repository journal page's
+  16 MiB byte budget normally fails before push-frame delivery, ending with `closed` alone
+  (no version or reason); resuming repeats the failure, and a smaller event-count limit does
+  not help. This differs from a record that reaches the push-frame check but is too large:
+  only that subscription ends with a versioned `gap`, `result_too_large`, then `closed`.
+  An oversized reactive result becomes `result_too_large`; a transactional reactive batch
+  may refuse before commit, while non-transactional effects may already have happened.
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

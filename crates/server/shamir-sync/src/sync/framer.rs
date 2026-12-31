@@ -195,9 +195,7 @@ pub trait FrameReader: Send {
 pub trait FrameWriter: Send {
     /// Longest payload of a frame this writer sends. A longer one is an error,
     /// and the connection ends with it: whoever builds a frame asks before.
-    fn max_frame(&self) -> usize {
-        MAX_FRAME_SIZE_DEFAULT
-    }
+    fn max_frame(&self) -> usize;
 
     /// Write one frame. Identical semantics to [`Framer::write_frame_into`].
     fn write_frame_into<'a>(
@@ -415,6 +413,10 @@ impl<S> FrameWriter for TcpFrameWriter<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    fn max_frame(&self) -> usize {
+        MAX_FRAME_SIZE_DEFAULT
+    }
+
     async fn write_frame_into(
         &mut self,
         payload: &[u8],

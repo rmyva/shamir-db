@@ -999,7 +999,7 @@ Writer deadline относится к записи frame: 30 секунд плю
   конфигурации отклоняется при старте. При явном `page_size` вне диапазона
   `1..=max_cursor_page_size` возвращается `validation`; такой
   `FetchNext` не закрывает курсор. Если размер закодированной страницы
-  превышает `max_result_size_bytes`, клиент получает `cursor_page_too_large`.
+  превышает `max_result_size_bytes` или не помещается в один кадр с учётом обёртки, клиент получает `cursor_page_too_large`.
   Позиция курсора не меняется: повторите `FetchNext` с меньшим `page_size`.
 
 `CreateCursor` поддерживает только `Latest`, без `with_version` и `explain`.

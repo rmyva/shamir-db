@@ -614,9 +614,10 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                         }
                         let Some(data) = data_with_room(push, deliver, data) else {
                             // The gap names the version to go on behind.
-                            too_large.store(true, Ordering::Relaxed);
                             let version = event.commit_version;
-                            push_journal_gap(gate, push, sub_id, seq, slow, version).await;
+                            if push_journal_gap(gate, push, sub_id, seq, slow, version).await {
+                                too_large.store(true, Ordering::Relaxed);
+                            }
                             return false;
                         };
                         if !try_push_event_gated(gate, push, sub_id, seq, slow, &data).await {
@@ -648,7 +649,10 @@ async fn bridge_task_inner(task: BridgeTask, activation_gate: Option<Arc<Request
                 }
             };
             let emit_gap = |ri: usize, at| {
-                push_journal_gap(&delivery_gates[ri], &push, sub_id, &seq, &slow, at)
+                let gap = push_journal_gap(&delivery_gates[ri], &push, sub_id, &seq, &slow, at);
+                async move {
+                    let _ = gap.await;
+                }
             };
             if from_version.is_some() {
                 if let Err(error) = JournalDrain::run(

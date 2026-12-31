@@ -112,7 +112,9 @@ function singleOperation(batch: unknown, inTx: boolean): boolean {
 /** Whether a write may be behind the refusal `code` of `request`. */
 function mayHaveWritten(request: Rec, code: string, reply: Rec): boolean {
   const inTx = request['op'] === 'tx_execute';
-  if ((!inTx && request['op'] !== 'execute') || isRepeatable(request)) return false;
+  const isBatch = inTx || request['op'] === 'execute';
+  if (!isBatch) return !isRepeatable(request) && AFTER_OPS.has(code);
+  if (isRepeatable(request)) return false;
   const batch = request['batch'];
   // The data operations of a transaction only stage, its commit is a request of
   // its own; administrative writes commit at once.
@@ -129,10 +131,10 @@ function mayHaveWritten(request: Rec, code: string, reply: Rec): boolean {
 }
 
 /**
- * `error`, the server's refusal of `request` given by `reply`, marked unknown
- * where writes may be behind it: a batch that is not transactional commits
- * each operation on its own, yet one error answers it all. The Node package
- * passes its own error class.
+ * `error`, the server's refusal of `request`, marked unknown where writes may
+ * be behind it: a batch that is not transactional commits each operation on
+ * its own, while a top-level non-repeatable write is unknown only for an
+ * after-operations refusal. The Node package passes its own error class.
  */
 export function refusedRequest(error: Error, request: object, reply: Rec): Error {
   const { code, clientAction } = error as { code?: unknown; clientAction?: FaultClientAction };

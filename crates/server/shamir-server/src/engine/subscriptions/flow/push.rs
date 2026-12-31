@@ -378,8 +378,9 @@ pub(crate) async fn try_push_event(
 /// The journal gap of one repo is a REQUIRED frame: encoded here, retried
 /// through the repo's own delivery gate (`push_required_gated`) — a sink that
 /// rejects it is retried, the sequence advances once on acceptance — and a
-/// closed gate abandons it at once. The journal drain terminates right after
-/// the callback returns either way.
+/// closed gate abandons it at once. Returns `true` only if the gap was accepted;
+/// a closed gate, rejected preparation, or retry exhaustion returns `false`.
+/// The journal drain terminates right after the callback returns either way.
 pub(crate) async fn push_journal_gap(
     gate: &ChangelogDeliveryGate,
     push: &Arc<dyn PushSink>,
@@ -387,7 +388,7 @@ pub(crate) async fn push_journal_gap(
     seq: &AtomicU64,
     slow: &AtomicBool,
     at: u64,
-) {
+) -> bool {
     let frame = encode_outer_frame(
         PushKind::Gap,
         sub_id,
@@ -395,7 +396,8 @@ pub(crate) async fn push_journal_gap(
         None,
         Some(at),
     );
-    if let Ok(frame) = frame {
-        let _ = push_required_gated(gate, push, sub_id, seq, slow, frame).await;
+    match frame {
+        Ok(frame) => push_required_gated(gate, push, sub_id, seq, slow, frame).await,
+        Err(_) => false,
     }
 }

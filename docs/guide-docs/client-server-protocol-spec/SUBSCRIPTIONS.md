@@ -46,11 +46,15 @@ written afterwards. The reasons are:
 | A repository (a source, or the target of a reactive batch or call) or its database was dropped or renamed | `unknown_table` |
 | Another repository instance took the name in place, or the repository's dictionary was replaced | `dictionary_mismatch` |
 
-A record that does not fit into one frame (16 MiB) ends the subscription the
-same way with the reason `result_too_large`; a `gap` before it names the version
-(§9). The result of a reactive batch or call that does not fit, or is over the
-limits of the subscription, is replaced by a `ReactiveError` with that code, and
-the subscription goes on: what the batch or call wrote stays.
+A live journal change larger than the repository journal page's 16 MiB byte
+budget normally fails before push delivery: its subscription ends with `closed`
+alone, without a version or reason. Resuming repeats it; a smaller event-count
+limit does not help, and the repository-wide read limit can affect other tables
+and both `records` and `keys`. If the read succeeds but a record is too large
+for a push frame, only that subscription gets versioned `gap`, `result_too_large`,
+then `closed`. A reactive batch/call result over its limit is replaced with
+`ReactiveError(result_too_large)` and the subscription continues; writes may stay,
+though transactional reactive work may refuse before commit.
 
 A repository that is dropped and created again under the name is a drop: the
 reason is `unknown_table`. A renamed table or repository is not followed under
@@ -426,6 +430,11 @@ as `{push, sub, seq, data?, gap_at?}`.
    version changed, then resume from `gap_at + 1`; from `gap_at` or earlier the
    stream ends the same way, except with `keys`. A row of the initial snapshot
    that is too long has no version: the event and `closed` come without a `gap`.
+
+   A record read from the journal page but too large for one push frame is this
+   third gap case. The page-read failure described in §2 is not a fourth gap case;
+   it ends with `closed` alone. `changes_since` gets the same uncoded error (#2855),
+   and fewer requested events do not help.
 
 The `gap` frame is required, delivered with the same push retry/backoff
 guarantees as event frames; retry exhaustion ends with `slow_consumer`.

@@ -369,12 +369,12 @@ impl ExecScope {
         self
     }
 
-    /// The bound of an encoded reply that this execution has already passed by
-    /// its own estimate. `None` when there is no bound, when the estimate is
-    /// below it and when nothing is estimated: then nobody has to measure.
+    /// The bound of an encoded reply whose estimate is close enough that it
+    /// may be understated. `None` when there is no bound or the estimate is
+    /// below seven eighths of it; then nobody has to measure.
     pub(in crate::query::batch) fn reply_bound_in_doubt(&self) -> Option<usize> {
         self.max_reply_bytes
-            .filter(|max| self.bytes() > *max as u64)
+            .filter(|max| u128::from(self.bytes()) * 8 >= (*max as u128) * 7)
     }
 
     /// Whether insertion should run the estimator (OFF never traverses values).

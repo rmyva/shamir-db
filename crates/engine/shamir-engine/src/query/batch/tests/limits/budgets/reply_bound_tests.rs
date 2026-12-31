@@ -7,14 +7,16 @@ use shamir_query_builder::batch::Batch;
 use shamir_query_builder::dict::{FieldResolver, LocalFieldDictionary};
 use shamir_query_builder::write::{doc, insert};
 use shamir_query_builder::Query;
-use shamir_query_types::batch::{BatchRequest, BatchResponse, ExecPolicy, LimitKind};
+use shamir_query_types::batch::{BatchLimits, BatchRequest, BatchResponse, ExecPolicy, LimitKind};
 use shamir_query_types::read::FieldId;
 use shamir_query_types::wire::codec::{wire_encode, wire_encoded_len};
 use shamir_storage::error::DbResult;
 use shamir_types::access::Actor;
 
 use crate::query::batch::tests::executor::common::test_repo_scope;
-use crate::query::batch::{execute_batch, Authorized, BatchError, BatchResolver, TableResolver};
+use crate::query::batch::{
+    execute_batch, Authorized, BatchError, BatchResolver, ExecScope, TableResolver,
+};
 use crate::query::TableRef;
 use crate::repo::repo_types::BoxRepoFactory;
 use crate::repo::RepoInstance;
@@ -110,6 +112,25 @@ async fn run(
     };
     let auth = Authorized::unchecked(request, Actor::System, "test").with_policy(policy);
     execute_batch(auth, resolver, None, None).await
+}
+
+#[test]
+fn reply_bound_in_doubt_starts_at_seven_eighths_and_uses_wide_arithmetic() {
+    let limits = BatchLimits {
+        max_result_size: usize::MAX,
+        ..BatchLimits::default()
+    };
+    let scope = ExecScope::root_with_result_size(&limits, true).with_max_reply_bytes(Some(800));
+
+    scope.charge_bytes(699).unwrap();
+    assert_eq!(scope.reply_bound_in_doubt(), None);
+    scope.charge_bytes(1).unwrap();
+    assert_eq!(scope.reply_bound_in_doubt(), Some(800));
+
+    let huge =
+        ExecScope::root_with_result_size(&limits, true).with_max_reply_bytes(Some(usize::MAX));
+    huge.charge_bytes(usize::MAX as u64).unwrap();
+    assert_eq!(huge.reply_bound_in_doubt(), Some(usize::MAX));
 }
 
 #[tokio::test]
