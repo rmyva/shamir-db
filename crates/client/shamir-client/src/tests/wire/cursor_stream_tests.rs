@@ -12,8 +12,8 @@ use shamir_query_types::read::{QueryRecord, QueryResult};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
 use shamir_query_types::wire::{CursorId, DbRequest, DbResponse, WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
-use shamir_types::types::value::QueryValue;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
+use shamir_types::types::value::QueryValue;
 
 use crate::client::TestRequestFrame;
 use crate::{Client, ClientError};
