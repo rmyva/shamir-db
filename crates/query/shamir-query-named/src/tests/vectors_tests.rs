@@ -144,18 +144,14 @@ fn every_row_of_the_typescript_client_is_read_and_written_as_there() {
 }
 
 /// Rows of the builder matrix that are refused, and where. They hold what the
-/// Rust types used to write by name, or miss a member the client now writes.
-const REFUSED: [(&str, &str); 4] = [
+/// Rust types used to write by name.
+const REFUSED: [(&str, &str); 3] = [
     ("batch_rust", "$.batch.result_encoding"),
     (
         "for_each_rust",
         "$.batch.queries.a.for_each.result_encoding",
     ),
     ("sub_batch_rust", "$.batch.queries.a.batch.result_encoding"),
-    (
-        "subscribe_default_ts",
-        "$.batch.queries.a.subscribe[0].events",
-    ),
 ];
 
 /// Ids for whatever names a request asks for.
