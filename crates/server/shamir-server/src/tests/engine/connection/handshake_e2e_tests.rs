@@ -302,6 +302,10 @@ async fn rv_transport_ws_a3b8161a_tcp_does_not_send_heartbeat() {
 
 struct DeadWriter;
 impl FrameWriter for DeadWriter {
+    fn max_frame(&self) -> usize {
+        usize::MAX
+    }
+
     fn write_frame_into<'a>(
         &'a mut self,
         _payload: &'a [u8],
@@ -588,6 +592,10 @@ struct StalledShutdownWriter {
 }
 
 impl FrameWriter for StalledShutdownWriter {
+    fn max_frame(&self) -> usize {
+        usize::MAX
+    }
+
     async fn write_frame_into(
         &mut self,
         _payload: &[u8],

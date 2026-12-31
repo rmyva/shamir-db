@@ -250,7 +250,8 @@ pub enum BatchError {
     },
 
     /// CR-A5: a `CreateCursor`/`FetchNext` page's serialized size exceeded
-    /// `security.query_limits.max_result_size_bytes`.
+    /// `security.query_limits.max_result_size_bytes` or the room of one frame
+    /// of the connection.
     ///
     /// The page is rejected outright, never truncated — truncating would
     /// silently corrupt the `has_more`/bookmark contract (a truncated page
@@ -264,7 +265,7 @@ pub enum BatchError {
     CursorPageTooLarge {
         /// The rejected page's serialized size, in bytes.
         size: usize,
-        /// The configured `max_result_size_bytes` cap.
+        /// The lower of the two bounds.
         max: usize,
     },
 
@@ -453,7 +454,7 @@ impl std::fmt::Display for BatchError {
             BatchError::CursorPageTooLarge { size, max } => {
                 write!(
                     f,
-                    "cursor page too large: {} bytes exceeds max_result_size_bytes ({})",
+                    "cursor page too large: {} bytes, the maximum is {}",
                     size, max
                 )
             }
