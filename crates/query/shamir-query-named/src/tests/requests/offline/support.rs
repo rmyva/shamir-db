@@ -298,7 +298,7 @@ fn number(json: &Json) -> Option<String> {
             ("$f64", value) => value.as_str()?.parse().ok().map(float),
             ("$i64" | "$u64" | "$big", _) => tag(json).map(|text| match text.parse::<i64>() {
                 // The same as a plain number, where JSON can hold it.
-                Ok(value) if value.abs() < 1 << 53 => float(value as f64),
+                Ok(value) if value.unsigned_abs() < 1 << 53 => float(value as f64),
                 _ => text.to_owned(),
             }),
             _ => None,
