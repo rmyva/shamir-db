@@ -843,6 +843,9 @@ Query.from('items').orderBy([
 ])
 ```
 
+For keyset page requirements and cursor behavior, see
+[Pages](https://github.com/shamir-db/shamir-db/blob/master/docs/guide-docs/reference/OQL.md#pages).
+
 ### limit / offset / page
 
 ```ts
