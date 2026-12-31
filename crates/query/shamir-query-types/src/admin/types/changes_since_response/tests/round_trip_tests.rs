@@ -1,7 +1,6 @@
-//! Wire round-trips for the typed `changes_since` response (VIS-4c field
-//! on top of the T4 payload). Encoded side uses serde mirror structs (the
-//! real shape the server emits) and `rmp_serde` named msgpack — the same
-//! codec as the wire. No `serde_json`.
+//! Wire round-trips for the typed `changes_since` response, including the
+//! optional `visible_through` settlement sample and repository identity. The
+//! encoded side uses serde mirror structs and `rmp_serde` named MessagePack.
 
 use serde::Serialize;
 
@@ -30,8 +29,7 @@ fn sample_event(commit_version: u64) -> ChangesSinceEvent {
     }
 }
 
-/// Server-side payload shape from BEFORE VIS-4c: no `visible_through`
-/// field at all. Proves `#[serde(default)]` keeps old payloads decoding.
+/// Legacy payload shape omits all optional additions.
 #[derive(Serialize)]
 struct PreVis4cMirror {
     changes_since: u64,
@@ -44,7 +42,7 @@ fn decode(bytes: &[u8]) -> ChangesSinceResponse {
 }
 
 #[test]
-fn visible_through_round_trips_and_defaults_when_absent() {
+fn optional_identity_and_visibility_default_when_absent() {
     let fresh = ChangesSinceResponse {
         changes_since: 41,
         events: vec![sample_event(BIG)],
@@ -174,14 +172,17 @@ fn from_query_value_accepts_decimal_string_positions_above_i64_max() {
     );
     payload.insert("lineage_id".to_string(), QueryValue::Null);
     payload.insert("history_epoch".to_string(), QueryValue::Null);
-    let decoded = ChangesSinceResponse::from_query_value(&QueryValue::Map(payload)).unwrap();
+    let decoded = ChangesSinceResponse::from_query_value(&QueryValue::Map(payload.clone())).unwrap();
     assert_eq!(decoded.changes_since, high);
     assert_eq!(decoded.visible_through, Some(high));
     assert_eq!(decoded.gap_at, None);
     assert_eq!(decoded.lineage_id, None);
     assert_eq!(decoded.history_epoch, None);
-    assert_eq!(decoded.lineage_id, None);
-    assert_eq!(decoded.history_epoch, None);
+    payload.insert(
+        "lineage_id".to_string(),
+        QueryValue::Str("not-a-16-byte-lineage".to_string()),
+    );
+    assert!(ChangesSinceResponse::from_query_value(&QueryValue::Map(payload)).is_err());
 }
 
 #[test]

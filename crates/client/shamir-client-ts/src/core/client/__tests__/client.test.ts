@@ -369,6 +369,20 @@ describe('ShamirClient — typed DbResponse::Error surface (Finding 2.1)', () =>
     expect(err.message).not.toContain('unknown alias');
   });
 
+  it('keeps an unknown numeric fault readable, non-retryable and unknown', async () => {
+    const { client, socket } = await resumeV2Client();
+    socket.pushFrame(numericResponseEnvelope(1, Uint8Array.of(0x81, 0x0e, 0x81, 0x00, 0x72)));
+
+    const error: unknown = await client.execute('mydb', { id: 1, queries: {} })
+      .then(() => null, (e: unknown) => e);
+    expect(error).toMatchObject({
+      code: 'unknown_fault(114)',
+      retryable: false,
+      unknownOutcome: true,
+    });
+    expect(isOutcomeUnknown(error)).toBe(true);
+  });
+
   it('renders invalid_request prose locally from the numeric fault code', async () => {
     const { client, socket } = await resumeV2Client();
     // Message-less WireFault: the SDK renders the detail locally; no server

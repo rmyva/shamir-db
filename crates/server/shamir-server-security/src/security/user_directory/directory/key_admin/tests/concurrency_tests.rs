@@ -16,7 +16,8 @@ use crate::auth_keys::{
 use crate::user_directory::FjallUserDirectory;
 
 use super::support::{
-    audit_len, enroll, keypair, new_directory, new_password, seed_user, user_record,
+    audit_len, enroll, keypair, new_directory, new_password, seed_revocation_audit_records,
+    seed_revoked_legacy_records, seed_user, user_record,
 };
 
 fn enroll_outcome(
@@ -131,6 +132,7 @@ fn concurrent_revocations_keep_the_newest_32_by_revocation_time_atomically() {
     let user_id = seed_user(&directory, "u");
     let legacy =
         seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 8);
+    seed_revocation_audit_records(&directory, user_id, "u", &legacy);
     let first_legacy_kid = legacy[0].kid.clone();
     let active: Vec<_> = (80..88u8)
         .map(|seed| enroll(&directory, "u", seed, "active", 10_000))
@@ -158,6 +160,11 @@ fn concurrent_revocations_keep_the_newest_32_by_revocation_time_atomically() {
 
     let listed = dir.list_auth_keys("u").expect("bounded list");
     assert_eq!(
+        listed.iter().filter(|key| key.is_active()).count(),
+        0,
+        "all active slots have transitioned to revoked history"
+    );
+    assert_eq!(
         listed.iter().filter(|key| !key.is_active()).count(),
         MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER
     );
@@ -170,8 +177,8 @@ fn concurrent_revocations_keep_the_newest_32_by_revocation_time_atomically() {
         .is_none());
     assert_eq!(
         audit_len(&dir),
-        active.len() * 2,
-        "all enrollment and revoke audit records remain"
+        active.len() * 2 + legacy.len(),
+        "all enrollment/revoke events survive record trimming"
     );
 }
 

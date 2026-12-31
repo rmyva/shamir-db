@@ -547,7 +547,7 @@ export interface ChangesSinceResult {
   }>;
   gap_at: bigint | null;
   visible_through: bigint | null;
-  /** Durable repository lineage as lowercase hex, when sent by the server. */
+  /** Durable repository lineage as 32 lowercase hexadecimal characters, when sent by the server. */
   lineage_id?: string | null;
   /** Durable repository history epoch, when sent by the server. */
   history_epoch?: bigint | null;

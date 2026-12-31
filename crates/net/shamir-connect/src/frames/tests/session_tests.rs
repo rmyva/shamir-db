@@ -138,8 +138,6 @@ fn grant_round_trip_with_dictionaries() {
         repo: "main".to_owned(),
         incarnation: [0xab; 16],
         watermark: 1,
-        lineage_id: None,
-        history_epoch: None,
         complete: true,
         entries: vec![(1, "id".to_owned())],
     }];

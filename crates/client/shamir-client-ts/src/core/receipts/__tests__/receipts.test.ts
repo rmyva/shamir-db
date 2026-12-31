@@ -607,12 +607,9 @@ describe('typed changes_since reply record (ID 4)', () => {
       lineage_id: '00112233445566778899aabbccddeeff',
       history_epoch: 7n,
     });
-    expect(decodeChangesSince({ changes_since: 3, events: [] })).toEqual({
-      changes_since: 3n,
-      events: [],
-      gap_at: null,
-      visible_through: null,
-    });
+    expect(() => decodeChangesSince({ changes_since: 3, events: [], lineage_id: 'lineage' })).toThrow(
+      'malformed changes_since lineage_id',
+    );
   });
 
   it('a WRONG reply kind and a Direct numeric-slot substitute fail malformed', () => {

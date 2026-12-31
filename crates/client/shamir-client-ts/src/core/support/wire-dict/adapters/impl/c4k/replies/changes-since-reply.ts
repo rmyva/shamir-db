@@ -7,11 +7,12 @@
  * golden of `read/tests/core/query_record_unit_tests.rs`
  * `typed_export_records_use_numeric_golden_envelopes_and_roundtrip`:
  * `81 04 84 00 07 01 90 02 c0 03 08` — the no-skip `events` vec writes the
- * empty array, the plain `gap_at` `Option` writes present-nil `c0`, and
- * the skipped `visible_through` leaves a hole when `None`):
+ * empty array, the plain `gap_at` `Option` writes present-nil `c0`, and the
+ * skipped options leave holes when `None`):
  * - `ChangesSinceResponse`: `{0: changes_since, 1: events, 2: gap_at,
- *   3: visible_through?}`; positions ride `u64_wire` (uint, non-negative
- *   int or the decimal string of a value above `i64::MAX`);
+ *   3: visible_through?, 4: lineage_id?, 5: history_epoch?}`; positions ride
+ *   `u64_wire` (uint, non-negative int or the decimal string of a value above
+ *   `i64::MAX`); lineage is exactly 32 lowercase hexadecimal characters;
  * - `ChangesSinceEvent`: `{0: repo, 1: commit_version, 2: tx_id,
  *   3: actor, 4: timestamp_ns, 5: changes}`;
  * - `ChangesSinceRecordChange`: `{0: table, 1: key, 2: op, 3: value}` —
@@ -26,6 +27,7 @@
 
 import type { StrictReader } from '../../../../primitives/reader.js';
 import type { WireWriter } from '../../../../primitives/writer.js';
+import { CHANGES_SINCE_IDENTITY_FIELDS as DICTIONARY_CHANGES_SINCE_IDENTITY_FIELDS } from '../../../../ids/generated/ids.gen.js';
 import {
   writeFieldMap, readFieldMap,
   type ReplyField,
@@ -52,6 +54,13 @@ const EVENT_FIELDS: readonly ReplyField[] = [
   { index: 5, wire: 'changes', kind: { vec: RECORD_CHANGE_FIELDS }, req: true },
 ];
 
+const CHANGES_SINCE_IDENTITY_FIELDS: readonly ReplyField[] = DICTIONARY_CHANGES_SINCE_IDENTITY_FIELDS.map((field): ReplyField => ({
+  index: field.index,
+  wire: field.wire,
+  kind: field.type === 'string' ? 'optStrSkip' : 'optU64Big',
+  req: false,
+}));
+
 const CHANGES_SINCE_FIELDS: readonly ReplyField[] = [
   { index: 0, wire: 'changes_since', kind: 'u64Wire', req: true },
   { index: 1, wire: 'events', kind: { vec: EVENT_FIELDS }, req: true },
@@ -59,6 +68,7 @@ const CHANGES_SINCE_FIELDS: readonly ReplyField[] = [
   { index: 2, wire: 'gap_at', kind: 'optU64', req: false, nilWhenAbsent: true },
   // `skip_serializing_if = Option::is_none`: absent hole, decoded `null`.
   { index: 3, wire: 'visible_through', kind: 'optU64', req: false },
+  ...CHANGES_SINCE_IDENTITY_FIELDS,
 ];
 
 /** Read the changes-since payload (reply id 4) after the envelope id was

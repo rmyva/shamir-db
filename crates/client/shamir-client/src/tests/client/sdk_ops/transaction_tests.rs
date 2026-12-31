@@ -81,7 +81,10 @@ async fn tx_begin_preserves_advertised_timing_for_opened_and_scoped_transactions
         let opened = client.tx_begin("db", "main", None).await.expect("open");
         assert_eq!(opened.idle_timeout_secs, Some(30));
         assert_eq!(opened.lifetime_secs, Some(300));
-        client.tx_rollback("db", opened.tx_handle).await.expect("rollback");
+        client
+            .tx_rollback("db", opened.tx_handle)
+            .await
+            .expect("rollback");
 
         let tx = client
             .transaction("db", "main", None)
@@ -134,7 +137,10 @@ async fn legacy_tx_opened_keeps_optional_timing_absent_for_opened_and_scoped_tra
         let opened = client.tx_begin("db", "main", None).await.expect("open");
         assert_eq!(opened.idle_timeout_secs, None);
         assert_eq!(opened.lifetime_secs, None);
-        client.tx_rollback("db", opened.tx_handle).await.expect("rollback");
+        client
+            .tx_rollback("db", opened.tx_handle)
+            .await
+            .expect("rollback");
 
         let tx = client
             .transaction("db", "main", None)

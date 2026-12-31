@@ -230,8 +230,44 @@ fn codes_and_members_of_a_newer_server() {
         let [name, hex, code] = row.split('\t').collect::<Vec<_>>()[..] else {
             panic!("another shape: {row}");
         };
-        // A later member can stand behind the known ones, so the root is
-        // `error` in each of them.
+        if let Some(kind) = code.strip_prefix("success:") {
+            let request = match kind {
+                "tx_opened" => r#"{"op":"tx_begin","query_version":5,"db":"app","repo":"main"}"#,
+                "changes_since" => {
+                    r#"{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"return_all":true,"queries":{"a":{"changes_since":7,"repo":"main"}}}}"#
+                }
+                unexpected => panic!("{name}: unexpected success kind {unexpected}"),
+            };
+            let decoded =
+                named(request, &unhex(hex)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            match kind {
+                "tx_opened" => {
+                    assert_eq!(decoded["kind"], "tx_opened", "{name}");
+                    assert_eq!(decoded["tx_handle"], 5, "{name}");
+                    assert_eq!(decoded["snapshot_version"], 9, "{name}");
+                    assert_eq!(decoded["isolation"], "snapshot", "{name}");
+                    assert_eq!(decoded["idle_timeout_secs"], 30, "{name}");
+                    assert_eq!(decoded["lifetime_secs"], 300, "{name}");
+                    assert!(decoded.get("future").is_none(), "{name}: {decoded:#}");
+                }
+                "changes_since" => {
+                    let changes = &decoded["response"]["results"]["a"]["records"][0];
+                    assert_eq!(changes["typedReply"], 4, "{name}");
+                    assert_eq!(changes["changes_since"], 7, "{name}");
+                    assert_eq!(changes["events"], object("[]"), "{name}");
+                    assert_eq!(changes["gap_at"], serde_json::Value::Null, "{name}");
+                    assert_eq!(changes["visible_through"], 8, "{name}");
+                    assert_eq!(
+                        changes["lineage_id"], "00112233445566778899aabbccddeeff",
+                        "{name}"
+                    );
+                    assert_eq!(changes["history_epoch"], 9, "{name}");
+                    assert!(changes.get("future").is_none(), "{name}: {changes:#}");
+                }
+                _ => unreachable!(),
+            }
+            continue;
+        }
         let named = named(r#"{"op": "ping"}"#, &unhex(hex)).unwrap();
         assert_eq!(named["kind"], "error", "{name}: {named:#}");
         assert_eq!(named["code"], code, "{name}: {named:#}");
@@ -248,7 +284,10 @@ fn members_of_an_unknown_code() {
     let ping = r#"{"op": "ping"}"#;
     let error = named(ping, &unhex("810e82007203a178")).unwrap();
     assert_eq!(error["fault"], object(r#"{"code": "unknown_fault(114)"}"#));
-    assert_eq!(error["message"], "Unknown server fault; request outcome is unknown");
+    assert_eq!(
+        error["message"],
+        "Unknown server fault; request outcome is unknown"
+    );
     assert_eq!(error["retryable"], false);
     assert_eq!(error["outcome"], "unknown");
     let leaf = named(ping, &unhex("810e8200060a918203a1780072")).unwrap();
@@ -272,7 +311,11 @@ fn every_code_has_the_words_of_the_typescript_client() {
         let named = named(r#"{"op": "ping"}"#, &reply).unwrap();
         assert_eq!(named["code"], code.label());
         let words = named["message"].as_str().unwrap();
-        assert!(!words.starts_with("Unknown server fault"), "{}", code.label());
+        assert!(
+            !words.starts_with("Unknown server fault"),
+            "{}",
+            code.label()
+        );
         let line = format!("{}: '{words}'", code.label());
         assert!(table.contains(&line), "{line:?} is not in errors.ts");
         checked += 1;

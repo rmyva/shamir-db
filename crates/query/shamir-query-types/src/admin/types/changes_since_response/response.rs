@@ -55,7 +55,7 @@ pub struct ChangesSinceResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub visible_through: Option<u64>,
-    /// Durable repository lineage as lowercase hexadecimal; absent on old servers.
+    /// Durable repository lineage as 32 lowercase hexadecimal characters; absent on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_id: Option<String>,
     /// Durable repository history epoch; absent on old servers.
@@ -199,7 +199,10 @@ impl<'de> Deserialize<'de> for ChangesSinceResponse {
                             if lineage_id.is_some() {
                                 return Err(de::Error::duplicate_field("lineage_id"));
                             }
-                            lineage_id = Some(map.next_value::<Option<String>>()?);
+                            lineage_id = Some(
+                                validate_lineage_id(map.next_value::<Option<String>>()?)
+                                    .map_err(de::Error::custom)?,
+                            );
                         }
                         ResponseKey::HistoryEpoch => {
                             if history_epoch.is_some() {
@@ -274,7 +277,7 @@ impl ChangesSinceResponse {
             .collect::<Result<Vec<_>, String>>()?;
         let gap_at = parse_optional_u64(map.get("gap_at"))?;
         let visible_through = parse_optional_u64(map.get("visible_through"))?;
-        let lineage_id = parse_optional_string(map.get("lineage_id"), "lineage_id")?;
+        let lineage_id = parse_optional_lineage_id(map.get("lineage_id"))?;
         let history_epoch = parse_optional_u64(map.get("history_epoch"))?;
         Ok(Self {
             changes_since,
@@ -317,11 +320,26 @@ fn parse_u64(value: &QueryValue) -> Result<u64, String> {
     }
 }
 
-fn parse_optional_string(value: Option<&QueryValue>, what: &str) -> Result<Option<String>, String> {
+fn parse_optional_lineage_id(value: Option<&QueryValue>) -> Result<Option<String>, String> {
     match value {
         None | Some(QueryValue::Null) => Ok(None),
-        Some(QueryValue::Str(value)) => Ok(Some(value.clone())),
-        Some(other) => Err(format!("{what} must be a string, got {other:?}")),
+        Some(QueryValue::Str(value)) => validate_lineage_id(Some(value.clone())),
+        Some(other) => Err(format!("lineage_id must be a string, got {other:?}")),
+    }
+}
+
+fn validate_lineage_id(value: Option<String>) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(value)
+            if value.len() == 32
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+        {
+            Ok(Some(value))
+        }
+        Some(_) => Err("lineage_id must be 32 lowercase hexadecimal characters".into()),
     }
 }
 

@@ -113,12 +113,16 @@ export function decodeChangesSince(
   } else if (marker !== CHANGES_SINCE_REPLY_KIND) {
     throw new Error('malformed changes_since payload');
   }
+  const lineage = p.lineage_id;
+  if (lineage != null && (typeof lineage !== 'string' || !/^[0-9a-f]{32}$/.test(lineage))) {
+    throw new Error('malformed changes_since lineage_id');
+  }
   return {
     changes_since: positionOnWire(p.changes_since),
     events: Array.isArray(p.events) ? p.events.map(decodeEvent) : [],
     gap_at: p.gap_at == null ? null : positionOnWire(p.gap_at),
     visible_through: p.visible_through == null ? null : positionOnWire(p.visible_through),
-    ...(p.lineage_id == null ? {} : { lineage_id: String(p.lineage_id) }),
+    ...(lineage == null ? {} : { lineage_id: lineage }),
     ...(p.history_epoch == null ? {} : { history_epoch: positionOnWire(p.history_epoch) }),
   };
 }

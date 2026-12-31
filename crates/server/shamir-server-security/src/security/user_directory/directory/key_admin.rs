@@ -47,6 +47,11 @@ impl FjallUserDirectory {
 
     /// List the active keys and up to 32 most recently revoked keys for
     /// `user_id`, in fjall key order.
+    ///
+    /// The active-key admission guard is 8 and this selector retains 32
+    /// revoked records, so the reply has at most 40 views. The full transport
+    /// response (with maximum-size fields and request id) is 13,273 bytes;
+    /// the test asserts actual codec output and compile-time checks the frame.
     pub fn list_auth_keys_by_user_id(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
         let _guard = self.write_lock.lock();
         self.list_auth_key_records(user_id)
@@ -641,8 +646,9 @@ impl FjallUserDirectory {
         entry.map(|v| decode_auth_key(kid, v.as_ref())).transpose()
     }
 
-    /// All stored key records (active + revoked) for `user_id`, in fjall
-    /// key order. Any undecodable record fails closed.
+    /// Return all active keys and at most the 32 newest revoked records, in
+    /// key-id order. Fail closed on undecodable data without deleting legacy
+    /// records during the read.
     fn list_auth_key_records(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
         let mut active = Vec::new();
         let mut retained: BTreeMap<(u64, String), AuthKeyRecord> = BTreeMap::new();
@@ -650,10 +656,19 @@ impl FjallUserDirectory {
             let (key, value) = guard
                 .into_inner()
                 .map_err(|e| Error::Encoding(format!("auth keys: iteration: {e}")))?;
-            let kid = std::str::from_utf8(&key.as_ref()[16..])
-                .map_err(|_| Error::Encoding("auth keys: malformed key".to_string()))?;
+            let kid = std::str::from_utf8(
+                key.as_ref()
+                    .get(user_id.len()..)
+                    .ok_or_else(|| Error::Encoding("auth keys: malformed key".to_string()))?,
+            )
+            .map_err(|_| Error::Encoding("auth keys: malformed key".to_string()))?;
             let record = decode_auth_key(kid, value.as_ref())?;
             let Some(revoked_at) = record.revoked_at_ns else {
+                if active.len() == MAX_ACTIVE_AUTH_KEYS_PER_USER {
+                    return Err(Error::Encoding(
+                        "auth keys: stored active-key count exceeds admission limit".to_string(),
+                    ));
+                }
                 active.push(record);
                 continue;
             };
@@ -668,14 +683,16 @@ impl FjallUserDirectory {
         Ok(records)
     }
 
-    /// Choose the 32 newest persisted revoked keys plus the current operation's
-    /// revocations, then stage each omitted valid record for atomic removal.
+    /// Run after every active write-ref update. Newly revoked records are
+    /// supplied because their updated values are still only in `batch`.
     pub(super) fn stage_revoked_history_trim(
         &self,
         batch: &mut fjall::OwnedWriteBatch,
         user_id: &[u8; 16],
         newly_revoked: &[(&str, u64)],
     ) -> Result<()> {
+        // The directory lock serializes all production credential mutations,
+        // so both passes observe one stable set while drops share the write batch.
         let revoked_at_by_kid: BTreeMap<&str, u64> = newly_revoked.iter().copied().collect();
         let mut retained: BTreeSet<(u64, String)> = BTreeSet::new();
         for guard in self.auth_keys.prefix(&user_id[..]) {
@@ -717,17 +734,14 @@ impl FjallUserDirectory {
                 continue;
             };
             if !retained.contains(&(revoked_at, record.kid)) {
-                batch.remove(
-                    &self.auth_keys,
-                    encode_auth_key_key(user_id, kid).as_slice(),
-                );
+                batch.remove(&self.auth_keys, key.as_ref());
             }
         }
         Ok(())
     }
 
-    /// Mint a `kid` that collides with no existing stored record. History
-    /// trimming can remove revoked records, so this probes after any trim.
+    /// Mint a `kid` that collides with no persisted record, including revoked
+    /// records that a later lifecycle batch may trim.
     fn generate_unique_kid(&self, user_id: &[u8; 16]) -> Result<String> {
         for _ in 0..KID_MINT_ATTEMPTS {
             let bytes: [u8; 16] = try_random_array::<16>()?;

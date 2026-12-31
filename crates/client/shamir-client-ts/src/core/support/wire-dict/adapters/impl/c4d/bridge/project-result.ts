@@ -368,11 +368,18 @@ export function projectDbReply(response: Record<string, unknown>): Record<string
       return { ...response, page: projectQueryResult(response['page']) };
     case 'record':
       return { ...response, record: projectRecord(response['record']) };
-    case 'tx_opened':
-      return keepBigInt(
-        { ...response, snapshot_version: position(response['snapshot_version']) },
-        ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs'],
-      );
+    case 'tx_opened': {
+      const opened: Record<string, unknown> = {
+        ...response,
+        snapshot_version: position(response['snapshot_version']),
+      };
+      for (const key of ['idle_timeout_secs', 'lifetime_secs'] as const) {
+        const value = response[key];
+        if (value == null) delete opened[key];
+        else opened[key] = position(value);
+      }
+      return keepBigInt(opened, ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs']);
+    }
     case 'tx_committed':
       return { ...response, transaction: projectTransactionInfo(response['transaction']) };
     case 'visibility_observed':

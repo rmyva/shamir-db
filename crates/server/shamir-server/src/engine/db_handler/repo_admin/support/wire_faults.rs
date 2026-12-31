@@ -346,8 +346,6 @@ pub fn db_fault_label(fault: &WireFault) -> String {
         WireFaultCode::CursorIdConflict => "cursor_id_conflict".to_string(),
         WireFaultCode::TransactionAborted => "transaction_aborted".to_string(),
         WireFaultCode::TxRollbackOnly => "tx_rollback_only".to_string(),
-        WireFaultCode::AsOfBelowHistoryFloor => "as_of_below_history_floor".to_string(),
-        WireFaultCode::TableRenameInProgress => "table_rename_in_progress".to_string(),
         _ => format!("unknown_fault({})", fault.code.label()),
     }
 }

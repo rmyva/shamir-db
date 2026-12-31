@@ -35,13 +35,13 @@ use shamir_query_builder::write::insert;
 use shamir_query_types::read::{FieldId, OpSlot, ScopeTable};
 use shamir_query_types::wire::codec::wire_decode;
 use shamir_query_types::wire::repl::{
-    ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER, REPL_CAP_FOLLOWER_PREFIX,
+    ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER, REPL_CAP_FOLLOWER_PREFIX,
 };
 use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
 use shamir_server_security::observability::StreamState;
 
 use crate::db_handler::handler::ShamirDbHandler;
-use crate::db_handler::handlers::repl_handler::{hello_response_budget, FAIL_PULL_HEAD_READ};
+use crate::db_handler::handlers::repl_handler::FAIL_PULL_HEAD_READ;
 
 /// Resolver + wire scope fence for one repo of `db`, built the public way
 /// (see `cursor/get_record_tests.rs::repo_scope_named`): touch the fields
@@ -306,32 +306,6 @@ async fn hello_with_role_lists_accessible_repos() {
     assert!(
         repos.iter().all(|r| r.repo != "secret"),
         "secret repo must NOT be advertised to alice: {repos:?}",
-    );
-}
-
-/// The Hello budget includes the full encoded response and outer envelope:
-/// its exact frame-body size fits, while one byte less does not.
-#[test]
-fn hello_frame_budget_accounts_for_encoded_wrappers() {
-    let repos = [ReplRepoInfo {
-        db: "app".into(),
-        repo: "main".into(),
-        current_version: 0,
-        journal_floor: 0,
-        repo_lineage_id: None,
-        history_epoch: None,
-        gap_first: None,
-        gap_through: None,
-        schema_digest: Some("digest".into()),
-        settled_version: Some(0),
-        publications: Vec::new(),
-        tables: Vec::new(),
-    }];
-    let size = hello_response_frame_size(1, &repos).expect("Hello response encodes");
-    assert_eq!(hello_response_budget(1, &repos, size), Ok(()));
-    assert_eq!(
-        hello_response_budget(1, &repos, size - 1),
-        Err(shamir_query_types::wire::WireFaultCode::ResultTooLarge)
     );
 }
 

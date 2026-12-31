@@ -182,15 +182,18 @@ export function createNumericExecutor(
         }), 'tx_opened');
         const optionalPosition = (key: 'idle_timeout_secs' | 'lifetime_secs'): Partial<TxOpened> => {
           const value = reply[key];
-          return value === undefined ? {} : { [key]: position(value) };
+          return value == null ? {} : { [key]: position(value) };
         };
-        return keepBigInt({
+        const opened: TxOpened = {
           tx_handle: reply['tx_handle'] as number,
           snapshot_version: reply['snapshot_version'] as bigint,
           isolation: reply['isolation'] as string,
           ...optionalPosition('idle_timeout_secs'),
           ...optionalPosition('lifetime_secs'),
-        }, ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs']);
+        };
+        if (reply['idle_timeout_secs'] == null) delete opened.idle_timeout_secs;
+        if (reply['lifetime_secs'] == null) delete opened.lifetime_secs;
+        return keepBigInt(opened, ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs']);
       },
       async txExecute(db, txHandle, batch) {
         const req = { op: 'tx_execute', query_version: CURRENT_QUERY_LANG_VERSION, db, tx_handle: txHandle, batch };

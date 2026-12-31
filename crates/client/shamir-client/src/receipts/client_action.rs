@@ -564,7 +564,10 @@ impl ClientError {
             // client does not know may follow it.
             Self::Server { code, outcome } => {
                 *outcome == LostOutcome::Unknown
-                    || WireFaultCode::from_label(code).is_none()
+                    && !matches!(
+                        code.as_str(),
+                        "session_expired" | "session_invalidated" | "rate_limited"
+                    )
             }
             Self::Tls { .. }
             | Self::Handshake { .. }

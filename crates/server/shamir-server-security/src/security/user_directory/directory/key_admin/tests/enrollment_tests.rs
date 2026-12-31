@@ -5,17 +5,23 @@
 use shamir_connect::common::error::Error;
 use shamir_connect::server::admin::UserDirectory;
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
+use shamir_query_types::wire::{codec::wire_encode, AuthKeyView, DbResponse};
 
 use crate::auth_keys::record::{auth_key_fingerprint, is_valid_kid, AUTH_KEY_RECORD_VERSION};
 use crate::auth_keys::{
-    AuthKeyAuditAction, AuthKeyEnrollError, AuthKeyEnrollment,
-    MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER,
+    AuthKeyAuditAction, AuthKeyEnrollError, AuthKeyEnrollment, AUTH_KEY_FINGERPRINT_HEX_BYTES,
+    MAX_ACTIVE_AUTH_KEYS_PER_USER, MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES, MAX_AUTH_KEY_KID_BYTES,
+    MAX_AUTH_KEY_LABEL_BYTES, MAX_AUTH_KEY_LIST_ENCODED_BYTES, MAX_AUTH_KEY_LIST_ENTRIES_PER_USER,
+    MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES, MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER,
+    MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES,
 };
 use crate::user_directory::FjallUserDirectory;
 
 use super::support::{
-    audit_len, enroll, keypair, new_directory, seed_revoked_legacy_records, seed_user,
+    audit_len, enroll, keypair, new_directory, seed_revocation_audit_records,
+    seed_revoked_legacy_records, seed_user,
 };
+
 #[test]
 fn enroll_persists_key_shape_and_audit() {
     let (_tmp, directory) = new_directory();
@@ -138,6 +144,100 @@ fn enroll_is_idempotent_under_retry() {
 }
 
 #[test]
+fn key_list_actual_numeric_encoding_matches_maximum_and_stays_under_frame_limit() {
+    assert_eq!(MAX_ACTIVE_AUTH_KEYS_PER_USER, 8);
+    assert_eq!(MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER, 32);
+    assert_eq!(MAX_AUTH_KEY_LIST_ENTRIES_PER_USER, 40);
+
+    let (_tmp, directory) = new_directory();
+    seed_user(&directory, "u");
+    for seed in 80..88u8 {
+        enroll(&directory, "u", seed, "active", 10_000);
+    }
+    let legacy =
+        seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 8);
+    seed_revocation_audit_records(
+        &directory,
+        directory.user_id("u").expect("user id"),
+        "u",
+        &legacy,
+    );
+    let listed = directory.list_auth_keys("u").expect("bounded key list");
+    assert_eq!(listed.len(), MAX_AUTH_KEY_LIST_ENTRIES_PER_USER);
+    assert_eq!(
+        audit_len(&directory),
+        8 + MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 8
+    );
+    assert_eq!(
+        listed.iter().filter(|key| key.is_active()).count(),
+        MAX_ACTIVE_AUTH_KEYS_PER_USER
+    );
+    assert_eq!(
+        listed.iter().filter(|key| !key.is_active()).count(),
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER
+    );
+
+    let max_active = AuthKeyView {
+        kid: "k".repeat(MAX_AUTH_KEY_KID_BYTES),
+        algorithm: AuthKeyAlgorithm::Ed25519,
+        public_key: vec![0xA5; 32],
+        fingerprint: "f".repeat(AUTH_KEY_FINGERPRINT_HEX_BYTES),
+        label: "l".repeat(MAX_AUTH_KEY_LABEL_BYTES),
+        created_at_ns: u64::MAX,
+        revoked_at_ns: None,
+        credential_version: u64::MAX,
+    };
+    let max_revoked = AuthKeyView {
+        revoked_at_ns: Some(u64::MAX),
+        ..max_active.clone()
+    };
+    assert_eq!(MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES, 325);
+    assert_eq!(MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES, 333);
+    assert_eq!(
+        wire_encode(&max_active)
+            .expect("encode max active view")
+            .len(),
+        MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES
+    );
+    assert_eq!(
+        wire_encode(&max_revoked)
+            .expect("encode max revoked view")
+            .len(),
+        MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES
+    );
+
+    let mut keys = vec![max_active; MAX_ACTIVE_AUTH_KEYS_PER_USER];
+    keys.extend(vec![max_revoked; MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER]);
+    let response = DbResponse::AuthKeysListed { keys };
+    let encoded = wire_encode(&response).expect("encode maximum key-list response");
+    assert_eq!(encoded.len(), MAX_AUTH_KEY_LIST_ENCODED_BYTES);
+    let request_id = Some(u32::MAX);
+    let frame = shamir_connect::common::envelope::ResponseEnvelope::ok(request_id, encoded.clone())
+        .to_msgpack()
+        .expect("encode maximum transport response");
+    assert_eq!(
+        frame.len(),
+        MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES,
+        "actual response envelope size is part of the frame budget"
+    );
+    assert_eq!(
+        frame.len(),
+        13_273,
+        "encoded maximum transport frame body is an explicit contract"
+    );
+    assert!(
+        frame.len() <= shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT,
+        "maximum key-list frame body is {} bytes, frame limit is {}",
+        frame.len(),
+        shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT
+    );
+    assert_eq!(
+        MAX_AUTH_KEY_LIST_ENCODED_BYTES, 13_263,
+        "encoded maximum auth-list body is an explicit contract"
+    );
+}
+
+#[test]
 fn enroll_enforces_cap_of_eight_active_keys() {
     let (_tmp, directory) = new_directory();
     seed_user(&directory, "u");
@@ -198,6 +298,7 @@ fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
     let active = enroll(&directory, "u", 250, "active", 10_000);
     let legacy =
         seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 3);
+    seed_revocation_audit_records(&directory, user_id, "u", &legacy);
 
     let listed = directory.list_auth_keys("u").expect("bounded legacy list");
     assert_eq!(listed.len(), MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 1);
@@ -213,6 +314,11 @@ fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
         .lookup_auth_key(&user_id, &legacy[0].kid)
         .expect("oldest record is still stored before cleanup")
         .is_some());
+    assert_eq!(
+        audit_len(&directory),
+        legacy.len() + 1,
+        "legacy revocation audit is separate from active enrollment"
+    );
     assert!(directory
         .list_auth_key_audit_records()
         .expect("audit survives history eviction")
@@ -251,7 +357,13 @@ fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
         .lookup_auth_key(&user_id, &legacy[3].kid)
         .expect("lookup retained")
         .is_some());
-    assert_eq!(audit_len(&directory), 2, "both enrollments are audited");
+    assert_eq!(
+        directory
+            .list_auth_key_audit_records()
+            .expect("legacy and new audit events remain")
+            .len(),
+        legacy.len() + 2
+    );
 }
 
 /// A lifecycle write trims persisted records outside the newest revoked-key
@@ -262,6 +374,7 @@ fn revoke_order_uses_revocation_time_not_enrollment_time() {
     let user_id = seed_user(&directory, "u");
     let legacy =
         seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 1);
+    seed_revocation_audit_records(&directory, user_id, "u", &legacy);
     let newest_legacy_kid = legacy[legacy.len() - 1].kid.clone();
     let oldest_legacy_kid = legacy[0].kid.clone();
 
@@ -288,9 +401,14 @@ fn revoke_order_uses_revocation_time_not_enrollment_time() {
         .is_none());
     assert_eq!(
         audit_len(&directory),
-        1,
-        "the lifecycle enrollment is audited"
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 2,
+        "legacy revocation audit survives trimming and the new enrollment"
     );
+    assert!(directory
+        .list_auth_key_audit_records()
+        .expect("oldest revocation audit survives trimming")
+        .iter()
+        .any(|entry| entry.kid.as_deref() == Some(oldest_legacy_kid.as_str())));
 }
 
 #[test]

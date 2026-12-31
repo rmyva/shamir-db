@@ -132,6 +132,25 @@ test('unknown numeric fault codes are not swallowed and keep unknown outcome', a
     return true;
   });
 });
+test('an unknown named fault keeps unknown outcome and is not retryable', async () => {
+  await assert.rejects(() => wrapper.fromNamedReply({
+    kind: 'error',
+    code: 'unknown_fault(114)',
+    message: 'unknown server fault',
+    outcome: 'not_applied',
+    retryable: true,
+    fault: { code: 'unknown_fault(114)' },
+  }), error => {
+    assert.ok(error instanceof wrapper.ShamirDbError);
+    assert.equal(error.code, 'unknown_fault(114)');
+    assert.equal(error.retryable, false);
+    assert.equal(error.outcome, 'unknown');
+    assert.equal(error.unknownOutcome, true);
+    assert.equal(wrapper.isOutcomeUnknown(error), true);
+    return true;
+  });
+});
+
 test('a nesting refusal keeps its limit and is not retryable', async () => {
   response = errorBuf(85, { 9: 64 });
   const batch = { id: 'n', queries: {} };
@@ -692,6 +711,32 @@ test('a fault code of a newer server keeps its number', async () => {
   await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), (error) =>
     error instanceof wrapper.ShamirDbError && error.code === code
     && !error.retryable && wrapper.isOutcomeUnknown(error));
+});
+
+// The native side sends newer success replies with added optional fields.
+test('future tx_opened reply skips trailing fields and keeps known values', async () => {
+  const { decodeDbReply } = await import('@shamir/client/numeric');
+  const [, hex] = fs.readFileSync(path.join(__dirname,
+    '../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt'), 'utf8')
+    .split(/\r?\n/).find((line) => line.startsWith('future_tx_opened\t')).split('\t');
+  const body = Buffer.from(hex, 'hex');
+  assert.deepEqual(decodeDbReply(body), {
+    kind: 'tx_opened', tx_handle: 5, snapshot_version: 9n, isolation: 'snapshot',
+    idle_timeout_secs: 30n, lifetime_secs: 300n,
+  });
+});
+
+test('future changes_since reply skips trailing fields and keeps known values', async () => {
+  const { decodeDbReply } = await import('@shamir/client/numeric');
+  const [, hex] = fs.readFileSync(path.join(__dirname,
+    '../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt'), 'utf8')
+    .split(/\r?\n/).find((line) => line.startsWith('future_changes_since\t')).split('\t');
+  const decoded = decodeDbReply(Buffer.from(hex, 'hex'));
+  const record = decoded.response.results['0'].records[0];
+  assert.deepEqual(record, {
+    typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8,
+    lineage_id: '00112233445566778899aabbccddeeff', history_epoch: 9n,
+  });
 });
 
 test('the named bridge preserves optional tx_opened timing as bigint', async () => {

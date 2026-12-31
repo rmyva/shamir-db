@@ -526,13 +526,27 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     const expected = { typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8 };
     const atBound = typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
     // `gap_at` is a plain `Option` (present-nil `c0`), so the canonical
-    // re-encode writes it even though the input omitted it.
+    // re-encode writes it even though the input omitted it. Optional identity
+    // fields remain omitted on this legacy-shaped reply.
     const canonical = typedFrame(4, [
       [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],
       [2, (writer) => writer.writeNil()], [3, unsigned(8)],
     ]);
     expect(adapterRead(atBound)).toEqual(expected);
     expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
+
+    const identityFrame = typedFrame(4, [
+      [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],
+      [2, (writer) => writer.writeNil()], [3, unsigned(8)],
+      [4, (writer) => writer.writeStr('00112233445566778899aabbccddeeff')],
+      [5, unsigned(0xffff_ffff_ffff_ffffn)],
+    ]);
+    expect(adapterRead(identityFrame)).toEqual({
+      typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8,
+      lineage_id: '00112233445566778899aabbccddeeff', history_epoch: 0xffff_ffff_ffff_ffffn,
+    });
+    expect(adapterRoundTrip(identityFrame)).toBe(hexOf(identityFrame));
+
     const duplicated = typedFrame(4, [...known, [9, unsigned(0)], [9, unsigned(0)]]);
     expect(() => adapterRead(duplicated)).toThrowError(
       expect.objectContaining({ name: 'WireStrictError', kind: 'decode' }),

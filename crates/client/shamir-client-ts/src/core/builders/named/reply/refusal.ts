@@ -67,7 +67,9 @@ export function refusalOf(reply: Members): ShamirDbError {
   const error = VISIBILITY_CODES.has(code)
     ? new VisibilityError({ ...reply, message })
     : new ShamirDbError(code, message, details.map(fieldFault));
-  const outcome = outcomeOf(reply);
+  const outcome = typeof code === 'string' && code.startsWith('unknown_fault(')
+    ? 'unknown'
+    : outcomeOf(reply);
   // What may have changed something is not repeated, whatever the reply says.
   const retryable = reply['retryable'] === true && outcome === 'not_applied';
   return Object.assign(error, {

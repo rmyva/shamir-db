@@ -114,7 +114,9 @@ pub(super) fn changes() -> Vec<Typed> {
                     }
                 ],
                 "gap_at": null,
-                "visible_through": 15
+                "visible_through": 15,
+                "lineage_id": "00112233445566778899aabbccddeeff",
+                "history_epoch": 9
             }"#,
         ),
         written(
@@ -145,8 +147,8 @@ pub(super) fn changes() -> Vec<Typed> {
                 }],
                 gap_at: None,
                 visible_through: Some(2),
-                lineage_id: None,
-                history_epoch: None,
+                lineage_id: Some("00112233445566778899aabbccddeeff".to_string()),
+                history_epoch: Some(9),
             }),
             r#"{
                 "typedReply": 4,
@@ -199,7 +201,9 @@ pub(super) fn changes() -> Vec<Typed> {
                     }
                 ],
                 "gap_at": null,
-                "visible_through": 2
+                "visible_through": 2,
+                "lineage_id": "00112233445566778899aabbccddeeff",
+                "history_epoch": 9
             }"#,
         ),
         written(
@@ -223,8 +227,8 @@ pub(super) fn changes() -> Vec<Typed> {
                 }],
                 gap_at: Some(2),
                 visible_through: None,
-                lineage_id: None,
-                history_epoch: None,
+                lineage_id: Some("00112233445566778899aabbccddeeff".to_string()),
+                history_epoch: Some(9),
             }),
             r#"{
                 "typedReply": 4,
@@ -248,7 +252,9 @@ pub(super) fn changes() -> Vec<Typed> {
                     }
                 ],
                 "gap_at": 2,
-                "visible_through": null
+                "visible_through": null,
+                "lineage_id": "00112233445566778899aabbccddeeff",
+                "history_epoch": 9
             }"#,
         ),
     ]

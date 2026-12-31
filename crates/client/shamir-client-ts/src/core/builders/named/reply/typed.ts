@@ -45,6 +45,25 @@ function exactRecords(reply: Members, members: readonly string[]): unknown {
     : records;
 }
 
+function changesSinceRecord(raw: unknown): unknown {
+  if (!isMembers(raw) || raw['typedReply'] !== 4) return raw;
+  const record: Members = { ...raw };
+  if (raw['lineage_id'] != null) {
+    if (typeof raw['lineage_id'] !== 'string' || !/^[0-9a-f]{32}$/.test(raw['lineage_id'])) {
+      throw new NamedFormError('lineage_id', 'a repository lineage is 32 lowercase hexadecimal characters', true);
+    }
+    record['lineage_id'] = raw['lineage_id'];
+  } else {
+    delete record['lineage_id'];
+  }
+  if (raw['history_epoch'] != null) {
+    record['history_epoch'] = position(raw['history_epoch']);
+  } else {
+    delete record['history_epoch'];
+  }
+  return keepBigInt(record, ['history_epoch']);
+}
+
 /** What a reply tells of a transaction, committed or not. */
 export function transactionInfo(raw: Members): Members {
   const transaction = exact(raw, TRANSACTION_POSITIONS);
@@ -79,6 +98,9 @@ function operationsOf(batch: unknown): ReadonlyMap<string, unknown> {
 function queryResult(raw: unknown, operation: unknown, path: readonly Step[]): unknown {
   if (!isMembers(raw)) return raw;
   const result: Members = { ...raw };
+  if (Array.isArray(raw['records'])) {
+    result['records'] = raw['records'].map(changesSinceRecord);
+  }
   if (raw['receipt'] != null) result['receipt'] = committed(raw['receipt'], [...path, 'receipt']);
   if (!isMembers(operation)) return result;
   const { value } = raw;
@@ -131,21 +153,23 @@ export function typedReply(reply: Members, batch: unknown): NamedReply {
   const withMembers = (members: Members): Members => ({ ...reply, ...members });
   const typed = (): Members => {
     switch (reply['kind']) {
-      case 'batch':
-      case 'tx_batch':
-        return withMembers({ response: batchResponse(reply['response'], batch) });
       case 'tx_opened': {
         const widened = withMembers({
           snapshot_version: position(reply['snapshot_version']),
-          ...(reply['idle_timeout_secs'] === undefined
+          ...(reply['idle_timeout_secs'] == null
             ? {}
             : { idle_timeout_secs: position(reply['idle_timeout_secs']) }),
-          ...(reply['lifetime_secs'] === undefined
+          ...(reply['lifetime_secs'] == null
             ? {}
             : { lifetime_secs: position(reply['lifetime_secs']) }),
         });
+        if (reply['idle_timeout_secs'] == null) delete widened['idle_timeout_secs'];
+        if (reply['lifetime_secs'] == null) delete widened['lifetime_secs'];
         return keepBigInt(widened, ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs']);
       }
+      case 'batch':
+      case 'tx_batch':
+        return withMembers({ response: batchResponse(reply['response'], batch) });
       case 'tx_committed':
         return withMembers({ transaction: committed(reply['transaction'], ['transaction']) });
       case 'visibility_observed':

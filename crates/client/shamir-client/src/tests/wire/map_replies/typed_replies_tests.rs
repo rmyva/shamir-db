@@ -189,6 +189,8 @@ async fn repo_receipt_projects_describe_15() {
         path: None,
         durability: durability(),
         durability_override: Some(None),
+        lineage_id: None,
+        history_epoch: None,
     };
     let response = typed_batch_response(
         OpSlot(0),

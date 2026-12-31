@@ -475,15 +475,18 @@ export class ShamirClient {
     }
     const timing = (key: 'idle_timeout_secs' | 'lifetime_secs'): Partial<TxOpened> => {
       const value = r[key];
-      return value === undefined ? {} : { [key]: position(value) };
+      return value == null ? {} : { [key]: position(value) };
     };
-    return {
+    const opened: TxOpened = {
       tx_handle: r.tx_handle as number | bigint,
       snapshot_version: r.snapshot_version as bigint,
       isolation: r.isolation as string,
       ...timing('idle_timeout_secs'),
       ...timing('lifetime_secs'),
     };
+    if (r.idle_timeout_secs == null) delete opened.idle_timeout_secs;
+    if (r.lifetime_secs == null) delete opened.lifetime_secs;
+    return opened;
   }
 
   /**

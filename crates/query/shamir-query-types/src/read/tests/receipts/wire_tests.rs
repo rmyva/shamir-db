@@ -290,7 +290,8 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
         history_epoch: None,
     })
     .expect("named encode");
-    // The named form has 6 members; grow fixmap(6) to 0x87 for the extra key.
+    // The named form has four members in this fixture; grow fixmap(4) to
+    // fixmap(5) for the appended unknown entry.
     named[0] += 1;
     named.extend_from_slice(&[
         0xa5, b'e', b'x', b't', b'r', b'a', // unknown key "extra"
@@ -303,7 +304,7 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
     assert_eq!(decoded.gap_at, None);
     assert_eq!(decoded.visible_through, Some(9));
     // A duplicated UNKNOWN key is refused too (symmetry with the numeric
-    // wire): the fixmap 0x86 grows to 0x88 and "extra" appears twice.
+    // wire): the fixmap 0x84 grows to 0x86 and "extra" appears twice.
     let mut duplicate = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse {
         changes_since: 7,
         events: vec![],
@@ -313,7 +314,7 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
         history_epoch: None,
     })
     .expect("named encode");
-    duplicate[0] += 4;
+    duplicate[0] += 2;
     duplicate.extend_from_slice(&[
         0xa5, b'e', b'x', b't', b'r', b'a', 0xc0, // "extra" -> nil
         0xa5, b'e', b'x', b't', b'r', b'a', 0xc3, // "extra" -> true

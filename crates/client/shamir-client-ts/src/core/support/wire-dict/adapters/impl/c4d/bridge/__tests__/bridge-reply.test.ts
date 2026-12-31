@@ -390,6 +390,10 @@ describe('numeric dial bridge: reply projection', () => {
     expect(projectDbReply({
       kind: 'tx_opened', tx_handle: 5, snapshot_version: 1, isolation: 'snapshot',
     })).toEqual({ kind: 'tx_opened', tx_handle: 5, snapshot_version: 1n, isolation: 'snapshot' });
+    expect(projectDbReply({
+      kind: 'tx_opened', tx_handle: 5, snapshot_version: 1, isolation: 'snapshot',
+      idle_timeout_secs: null, lifetime_secs: null,
+    })).toEqual({ kind: 'tx_opened', tx_handle: 5, snapshot_version: 1n, isolation: 'snapshot' });
   });
 
   it('a_transaction_info_folds_numeric_wire_fault_reason_and_error', () => {
@@ -637,14 +641,47 @@ describe('a subscribe or unsubscribe whose result is not returned', () => {
   });
 });
 
-describe('error replies of a newer server', () => {
+describe('future replies', () => {
   const vectors = readFileSync(
     new URL('../../../../../../../../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt', import.meta.url),
     'utf8',
   ).split('\n').filter((line) => line !== '' && !line.startsWith('#'));
 
-  it.each(vectors.map((line) => line.trim().split('\t')))('%s keeps its code', (_name, hex, code) => {
+  it('keeps the code of every future error reply', () => {
+    for (const line of vectors.filter((row) => !row.split('\t')[2]?.startsWith('success:'))) {
+      const [name, hex, code] = line.trim().split('\t');
+      const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+      expect(decodeDbReply(body)).toMatchObject({ kind: 'error', code });
+      expect(name).toBeTruthy();
+    }
+  });
+
+  it('a_tx_opened_skips_unknown_trailing_reply_fields', () => {
+    const [, hex] = vectors.find((line) => line.startsWith('future_tx_opened\t'))!.trim().split('\t');
     const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
-    expect(decodeDbReply(body)).toMatchObject({ kind: 'error', code });
+    expect(decodeDbReply(body)).toEqual({
+      kind: 'tx_opened',
+      tx_handle: 5,
+      snapshot_version: 9n,
+      isolation: 'snapshot',
+      idle_timeout_secs: 30n,
+      lifetime_secs: 300n,
+    });
+  });
+
+  it('a_changes_since_skips_unknown_trailing_reply_fields', () => {
+    const [, hex] = vectors.find((line) => line.startsWith('future_changes_since\t'))!.trim().split('\t');
+    const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    const decoded = decodeDbReply(body);
+    const results = (decoded['response'] as { results: Record<string, { records: unknown[] }> }).results;
+    expect(results['0']?.records[0]).toEqual({
+      typedReply: 4,
+      changes_since: 7,
+      events: [],
+      gap_at: null,
+      visible_through: 8,
+      lineage_id: '00112233445566778899aabbccddeeff',
+      history_epoch: 9n,
+    });
   });
 });

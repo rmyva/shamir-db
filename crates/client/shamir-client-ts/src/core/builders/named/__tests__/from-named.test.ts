@@ -116,6 +116,59 @@ describe('a reply', () => {
       .toMatchObject({ batch: { queries: { _: { set: { ...unchanged, score: 5, ratio: 0 } } } } });
   });
 
+  it('normalizes changes-since lineage and keeps the history epoch lossless', () => {
+    const reply = {
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: {
+          changes: { records: [{
+            typedReply: 4,
+            changes_since: 3,
+            events: [],
+            gap_at: null,
+            visible_through: null,
+            lineage_id: '00112233445566778899aabbccddeeff',
+            history_epoch: 9007199254740993n,
+          }] },
+        },
+        execution_plan: [['changes']],
+        execution_time_us: 1,
+      },
+    };
+    const normalized = fromNamedReply(reply) as { response: { results: Record<string, { records: unknown[] }> } };
+    expect(normalized.response.results['changes']!.records[0]).toEqual({
+      typedReply: 4,
+      changes_since: 3,
+      events: [],
+      gap_at: null,
+      visible_through: null,
+      lineage_id: '00112233445566778899aabbccddeeff',
+      history_epoch: 9007199254740993n,
+    });
+    const legacy = fromNamedReply({
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: { changes: { records: [{ typedReply: 4, changes_since: 3, events: [], gap_at: null }] } },
+        execution_plan: [['changes']],
+        execution_time_us: 1,
+      },
+    }) as { response: { results: Record<string, { records: Record<string, unknown>[] }> } };
+    expect(legacy.response.results['changes']!.records[0]).not.toHaveProperty('lineage_id');
+    expect(legacy.response.results['changes']!.records[0]).not.toHaveProperty('history_epoch');
+    const legacyWithInvalidIdentity = thrownBy({
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: { changes: { records: [{ typedReply: 4, changes_since: 3, events: [], lineage_id: 'lineage' }] } },
+        execution_plan: [['changes']],
+        execution_time_us: 1,
+      },
+    });
+    expect(legacyWithInvalidIdentity).toBeInstanceOf(NamedFormError);
+  });
+
   it('has one type for every position, small ones too', () => {
     expect(fromNamedReply({ kind: 'tx_committed', transaction })).toEqual({
       kind: 'tx_committed', transaction: settled,
@@ -152,6 +205,10 @@ describe('a reply', () => {
   it('keeps a missing tx_opened timing pair omitted for an old server', () => {
     expect(fromNamedReply({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10, isolation: 'snapshot' }))
       .toEqual({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10n, isolation: 'snapshot' });
+    expect(fromNamedReply({
+      kind: 'tx_opened', tx_handle: 9, snapshot_version: 10, isolation: 'snapshot',
+      idle_timeout_secs: null, lifetime_secs: null,
+    })).toEqual({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10n, isolation: 'snapshot' });
   });
 
   it('has it in nested bodies, too, when the request is given', () => {
@@ -309,7 +366,7 @@ describe('a refusal', () => {
       code: 'unknown_fault(114)',
       message: 'Unknown server fault; request outcome is unknown',
       outcome: 'unknown',
-      retryable: false,
+      retryable: true,
       fault: { code: 'unknown_fault(114)' },
     });
     expect(error).toMatchObject({

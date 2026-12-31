@@ -46,12 +46,11 @@ tokio::task_local! {
     pub(crate) static PULL_RETRY_HOOK: Arc<PullRetryHook>;
 }
 
-use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_connect::server::session::Session;
 use shamir_db::access::{Action, ResourcePath};
 use shamir_db::engine::repo::{RepoInstance, SeedFollower};
 use shamir_query_types::admin::CreatePublicationOp;
-use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::preflight::encode_reply;
 use shamir_query_types::wire::repl::{
     follower_of, seed_hold_of, ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER,
     REPL_CAP_IDENTITY_FENCE,
@@ -88,36 +87,57 @@ fn advertises_identity_fence(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == REPL_CAP_IDENTITY_FENCE))
 }
 
-/// Encoded Hello frame-body size, including the numeric `DbResponse` wrapper
-/// and outer response envelope. The largest request id makes this safe for
-/// every request; the frame limit excludes TCP's four-byte length prefix.
-pub(crate) fn hello_response_frame_size(
-    leader_epoch: u64,
-    repos: &[ReplRepoInfo],
-) -> Option<usize> {
-    let response = DbResponse::Repl(ReplResponse::Hello {
-        leader_epoch,
-        repos: repos.to_vec(),
-    });
-    let response_bytes = wire_encode(&response).ok()?;
-    ResponseEnvelope::ok(Some(u32::MAX), response_bytes)
-        .to_msgpack()
-        .ok()
-        .map(|frame_body| frame_body.len())
+/// Add the independent per-repository encoded lengths. This is a lower bound
+/// on the final list, so exceeding the frame limit can fail early without
+/// repeatedly serializing an ever-growing repository vector (O(n²)).
+fn encoded_repo_lower_bound(info: &ReplRepoInfo) -> Result<usize, WireFaultCode> {
+    encode_reply(info)
+        .map(|bytes| bytes.len())
+        .map_err(|_| WireFaultCode::Internal)
 }
 
-/// Check the complete encoded response against a frame-body budget.
-pub(crate) fn hello_response_budget(
-    leader_epoch: u64,
-    repos: &[ReplRepoInfo],
-    max_frame_size: usize,
-) -> Result<(), WireFaultCode> {
-    let frame_size =
-        hello_response_frame_size(leader_epoch, repos).ok_or(WireFaultCode::Internal)?;
-    if frame_size > max_frame_size {
-        Err(WireFaultCode::ResultTooLarge)
+/// Outer response envelope size for the largest request id. It serializes as
+/// `[ROLE_RESPONSE, u32::MAX, bin(response)]`; the frame cap excludes TCP's
+/// four-byte length prefix. The boundary is checked against `to_msgpack()` in
+/// the replication budget test to keep this accounting tied to the actual API.
+fn response_envelope_frame_size(response_bytes: usize) -> Option<usize> {
+    let response_bytes_u32 = u32::try_from(response_bytes).ok()?;
+    let bin_header = if response_bytes_u32 <= u8::MAX as u32 {
+        2usize
+    } else if response_bytes_u32 <= u16::MAX as u32 {
+        3
     } else {
-        Ok(())
+        5
+    };
+    response_bytes.checked_add(7 + bin_header)
+}
+
+/// Encoded response frame-body size, including the numeric `DbResponse`
+/// wrapper and outer response envelope. The largest request id makes this
+/// safe for every request without allocating a second full-sized frame.
+fn response_frame_size(response: &DbResponse) -> Option<usize> {
+    let response_bytes = encode_reply(response).ok()?;
+    response_envelope_frame_size(response_bytes.len())
+}
+
+/// Check and return the exact response that was measured. The production path
+/// keeps ownership of the repository list and does not clone it for sizing.
+pub(crate) fn checked_hello_response(
+    leader_epoch: u64,
+    repos: Vec<ReplRepoInfo>,
+    max_frame_size: usize,
+) -> Result<ReplResponse, WireFaultCode> {
+    let response = DbResponse::Repl(ReplResponse::Hello {
+        leader_epoch,
+        repos,
+    });
+    let frame_size = response_frame_size(&response).ok_or(WireFaultCode::Internal)?;
+    if frame_size > max_frame_size {
+        return Err(WireFaultCode::ResultTooLarge);
+    }
+    match response {
+        DbResponse::Repl(repl_response) => Ok(repl_response),
+        _ => unreachable!("constructed a replication response"),
     }
 }
 
@@ -248,18 +268,18 @@ impl ShamirDbHandler {
                 .await
             {
                 Ok(Some(info)) => {
-                    let candidate_bytes = match wire_encode(&info) {
-                        Ok(bytes) => bytes.len(),
-                        Err(_) => {
+                    let candidate_bytes = match encoded_repo_lower_bound(&info) {
+                        Ok(bytes) => bytes,
+                        Err(fault_code) => {
                             return ReplResponse::Error {
                                 leader_epoch: self.leader_epoch,
-                                fault_code: WireFaultCode::Internal,
+                                fault_code,
                             }
                         }
                     };
                     encoded_repo_bytes = encoded_repo_bytes.saturating_add(candidate_bytes);
-                    // This is a cheap lower bound. The exact full response,
-                    // including wrappers and envelope, is checked below.
+                    // Independent encoded entries form a linear-time lower
+                    // bound; full nested and envelope overhead is checked once.
                     if encoded_repo_bytes > shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT {
                         return ReplResponse::Error {
                             leader_epoch: self.leader_epoch,
@@ -275,20 +295,16 @@ impl ShamirDbHandler {
             }
         }
 
-        if let Err(fault_code) = hello_response_budget(
+        match checked_hello_response(
             self.leader_epoch,
-            &repos,
+            repos,
             shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT,
         ) {
-            return ReplResponse::Error {
+            Ok(response) => response,
+            Err(fault_code) => ReplResponse::Error {
                 leader_epoch: self.leader_epoch,
                 fault_code,
-            };
-        }
-
-        ReplResponse::Hello {
-            leader_epoch: self.leader_epoch,
-            repos,
+            },
         }
     }
 

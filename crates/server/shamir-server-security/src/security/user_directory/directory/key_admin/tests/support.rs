@@ -12,7 +12,8 @@ use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
-use crate::auth_keys::AuthKeyRecord;
+use crate::auth_keys::audit::AuthKeyAuditTarget;
+use crate::auth_keys::{AuthKeyAuditAction, AuthKeyAuditRecord, AuthKeyRecord};
 use crate::user_directory::FjallUserDirectory;
 
 pub(crate) fn user_record() -> UserRecord {
@@ -117,4 +118,29 @@ pub(crate) fn seed_revoked_legacy_records(
         .persist(PersistMode::SyncAll)
         .expect("persist legacy keys");
     records
+}
+
+pub(crate) fn seed_revocation_audit_records(
+    directory: &FjallUserDirectory,
+    user_id: [u8; 16],
+    username: &str,
+    records: &[AuthKeyRecord],
+) {
+    let mut batch = directory.db.batch();
+    for key in records {
+        let audit = AuthKeyAuditRecord::ok(
+            directory.next_audit_seq(),
+            key.revoked_at_ns.expect("legacy fixture is revoked"),
+            "legacy-actor",
+            AuthKeyAuditAction::RevokeAuthKey,
+            AuthKeyAuditTarget { user_id, username },
+            Some((&key.kid, &key.fingerprint)),
+        );
+        directory
+            .stage_audit(&mut batch, &audit)
+            .expect("stage audit");
+    }
+    directory
+        .commit_batch(batch)
+        .expect("persist audit history");
 }

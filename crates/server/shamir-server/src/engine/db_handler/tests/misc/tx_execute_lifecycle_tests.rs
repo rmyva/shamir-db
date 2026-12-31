@@ -186,9 +186,7 @@ fn tx_begin_returns_effective_interactive_transaction_limits() {
             lifetime_secs,
             Some(crate::db_handler::handler::INTERACTIVE_TX_MAX_LIFETIME.as_secs())
         );
-        handler
-            .tx_rollback(&session, "app", tx_handle)
-            .await;
+        handler.tx_rollback(&session, "app", tx_handle).await;
         assert!(handler
             .tx_registry
             .get_owned(tx_handle, &session.session_id)

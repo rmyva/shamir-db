@@ -749,10 +749,8 @@ pub enum DbResponse {
         /// Effective isolation (`"snapshot"` | `"serializable"`).
         isolation: String,
         /// Effective idle timeout in seconds; omitted by servers without timing metadata.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         idle_timeout_secs: Option<u64>,
         /// Effective absolute lifetime in seconds; omitted by servers without timing metadata.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         lifetime_secs: Option<u64>,
     },
     /// Reply to [`DbRequest::TxExecute`] — the same [`BatchResponse`] a non-tx

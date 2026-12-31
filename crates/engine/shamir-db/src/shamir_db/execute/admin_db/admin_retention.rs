@@ -348,14 +348,17 @@ impl ShamirAdminExecutor {
                 )))
             }
         };
-        // The journal is read by name: it must be the declared repo's.
+        // The journal is read by name: it must be the declared repo's. Its
+        // identity accompanies the cursor so clients can fence history changes.
         self.pinned
             .require_live(self.shamir.get_db(&self.db_name).as_ref(), &op.repo)?;
-        let identity = repo
-            .map(|repo| repo.repo_identity())
-            .transpose()
-            .map_err(|e| err(e.to_string()))?;
-        let lineage_id = identity.as_ref().map(|identity| hex_lineage(&identity.lineage_id));
+        let identity = match repo.as_ref() {
+            Some(repo) => Some(repo.repo_identity().await.map_err(|e| err(e.to_string()))?),
+            None => None,
+        };
+        let lineage_id = identity
+            .as_ref()
+            .map(|identity| hex_lineage(&identity.lineage_id));
         let history_epoch = identity.map(|identity| identity.history_epoch);
         let response = ChangesSinceResponse {
             changes_since: op.changes_since,
@@ -378,7 +381,13 @@ impl ShamirAdminExecutor {
 }
 
 fn hex_lineage(lineage: &[u8; 16]) -> String {
-    lineage.iter().map(|byte| format!("{byte:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(32);
+    for &byte in lineage {
+        encoded.push(char::from(HEX[(byte >> 4) as usize]));
+        encoded.push(char::from(HEX[(byte & 0x0f) as usize]));
+    }
+    encoded
 }
 
 fn changes_event_from_source(

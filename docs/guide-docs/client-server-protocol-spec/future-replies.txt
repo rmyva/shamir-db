@@ -1,5 +1,8 @@
-# Error replies of a newer server, read by the Rust, TypeScript and Node tests.
-# name<TAB>hex of the reply body<TAB>code the client reports
+# Reply vectors of a newer server, read by Rust, TypeScript and Node consumers.
+# name<TAB>hex of the reply body<TAB>code the client reports, or success:<reply kind>
+# Success vectors end with an unknown optional member after all known fields.
 unknown_code	810e8200720ba56c61746572	unknown_fault(114)
 unknown_member	810e82000a0b01	internal
 unknown_leaf	810e8200060a928100708200060b01	validation
+future_tx_opened	810f860005010902a8736e617073686f74031e04cd012c0591a6667574757265	success:tx_opened
+future_changes_since	810381008400010181008101918104870007019002c0030804d92030303131323233333434353536363737383839396161626263636464656566660509069180029191000405	success:changes_since

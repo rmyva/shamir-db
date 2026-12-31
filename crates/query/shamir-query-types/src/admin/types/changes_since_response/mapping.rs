@@ -6,17 +6,12 @@
 //! descendants and are not part of the crate's public API.
 //!
 //! The live reply in `admin_retention.rs` (`handle_changes_since`) still
-//! projects every position through the lossy `u64 as i64` cast
-//! (`gap_at`/`changes_since`/`visible_through`) and round-trips the events
-//! via `to_qv`. These constructors are the DELIBERATELY UNUSED alternative:
-//! they fill the typed shape directly from the source `u64` values, with no
-//! `i64` projection anywhere, so positions above `i64::MAX` survive exactly.
-//! The family tests pin (a) values above `i64::MAX`, including `u64::MAX`,
-//! and (b) a named control proving that for the exercised in-range sample,
-//! the mapping produces BYTE-IDENTICAL reply bytes to the legacy reply —
-//! i.e. switching the live path to this mapping would not change
-//! today's wire for that in-range payload. The live emission is NOT switched in
-//! this lane.
+//! projects journal positions through the legacy `u64 as i64`/`to_qv` path.
+//! These constructors are the DELIBERATELY UNUSED alternative: they fill
+//! event values directly from source `u64` values, with no `i64` projection,
+//! so positions above `i64::MAX` survive exactly. The family tests pin values
+//! above `i64::MAX` and a named control for byte-identical in-range payloads.
+//! This lane does not describe or replace live server emission.
 
 use shamir_types::access::Actor;
 

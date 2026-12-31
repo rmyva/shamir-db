@@ -8,6 +8,17 @@ use shamir_query_types::auth::auth_key::{AuthKeyAlgorithm, AuthKeyView};
 
 /// Keyspace for per-user authentication key records: key = user_id (16
 /// bytes) followed by the UTF-8 key id, value = msgpack `AuthKeyRecord`.
+/// These entries are separate from `users_v1`: the directory has no
+/// application-level byte cap for the SCRAM user-record value, and the
+/// key-count limits below are not user-record byte limits. A valid auth-key
+/// value is at most 463 bytes in named MessagePack (64-byte kid, 32-byte
+/// public key, 64-byte fingerprint, 128-byte label, version 1 and maximum-
+/// width timestamps/epoch); including its 16-byte user id and up-to-64-byte
+/// kid key, one stored entry is at most 543 bytes. Thus 8 active + 32 retained
+/// revoked entries account for at most 21,720 bytes in this keyspace after
+/// history trimming, excluding the separate append-only audit keyspace.
+/// `encode_auth_key` only serializes: callers must enforce the constraints
+/// behind this derived maximum.
 pub(crate) const AUTH_KEYS_KEYSPACE: &str = "auth_keys_v1";
 /// Keyspace for key-administration audit records: key = sequence number
 /// (big-endian `u64`), value = msgpack `AuthKeyAuditRecord`.
@@ -21,10 +32,51 @@ pub const MAX_ACTIVE_AUTH_KEYS_PER_USER: usize = 8;
 pub const MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER: usize = 32;
 /// Maximum UTF-8 byte length of an authentication-key label.
 pub const MAX_AUTH_KEY_LABEL_BYTES: usize = 128;
-/// Maximum byte length of an authentication-key identifier.
+/// Maximum UTF-8 byte length of an authentication-key identifier.
 pub const MAX_AUTH_KEY_KID_BYTES: usize = 64;
 /// Ed25519 public-key length in bytes.
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
+/// Hex fingerprint length in bytes (SHA-256 rendered lowercase hexadecimal).
+pub const AUTH_KEY_FINGERPRINT_HEX_BYTES: usize = 64;
+
+/// Maximum encoded size of an active `AuthKeyView` in the numeric MessagePack
+/// wire format, at the limits above and with every `u64` at `u64::MAX`.
+/// The eight numeric map keys are one byte each; strings use `str8`, the
+/// public key uses `bin8`, option fields carry their present/absent marker,
+/// and the algorithm tag is one byte. Encoded values are pinned by a real
+/// numeric codec test alongside the response total below.
+pub const MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES: usize = 1
+    + 8
+    + (2 + MAX_AUTH_KEY_KID_BYTES)
+    + 1
+    + (2 + ED25519_PUBLIC_KEY_BYTES)
+    + (2 + AUTH_KEY_FINGERPRINT_HEX_BYTES)
+    + (2 + MAX_AUTH_KEY_LABEL_BYTES)
+    + 9
+    + 1
+    + 9;
+/// Maximum encoded size of a revoked `AuthKeyView`, where the revocation
+/// timestamp is a nine-byte `u64::MAX` representation, while active views
+/// encode it as a one-byte nil marker.
+pub const MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES: usize =
+    MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES + 8;
+/// Maximum record count returned in one key listing (8 active + 32 revoked).
+pub const MAX_AUTH_KEY_LIST_ENTRIES_PER_USER: usize =
+    MAX_ACTIVE_AUTH_KEYS_PER_USER + MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER;
+/// Maximum encoded numeric MessagePack size of `DbResponse::AuthKeysListed`
+/// at the key-count and per-field limits above. The seven envelope bytes are
+/// `{28: {0: <array16>}}`: outer map+variant id, payload map+field id, and
+/// the three-byte `array16` header for 40 records.
+pub const MAX_AUTH_KEY_LIST_ENCODED_BYTES: usize = 7
+    + MAX_ACTIVE_AUTH_KEYS_PER_USER * MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES
+    + MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER * MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES;
+/// Maximum encoded transport response body, including the positional
+/// `ResponseEnvelope` with a full-width request id and bin16 payload header.
+pub const MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES: usize = MAX_AUTH_KEY_LIST_ENCODED_BYTES + 10;
+
+const _: () = assert!(
+    MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES <= shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT
+);
 
 /// One persisted authentication key. Public material only; `Debug` redacts
 /// the raw public-key bytes.

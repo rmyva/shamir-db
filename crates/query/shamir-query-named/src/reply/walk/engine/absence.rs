@@ -21,7 +21,7 @@ pub(super) enum Absence {
 const LEFT_OUT: [&str; 17] = [
     "ActivityPage",
     "ActivityRow",
-    "BatchResponse",
+    "ChangesSinceResponse",
     "DurabilityOverride",
     "ExplainPlan",
     "FailedTransaction",

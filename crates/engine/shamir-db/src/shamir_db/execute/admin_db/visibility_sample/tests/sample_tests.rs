@@ -1,7 +1,6 @@
-//! VIS-4c: the `changes_since` response carries the sampled settled prefix
-//! as an ADDITIVE, omitted-when-unavailable field; payloads without it (and
-//! old clients) still decode. Wire fixtures use `rmp_serde` mirrors — this
-//! crate's unit tests have no `serde_json` dependency.
+//! The `changes_since` response carries `visible_through` as an additive,
+//! omitted-when-unavailable settlement sample. A legacy-shaped payload still
+//! decodes. Wire fixtures use `rmp_serde` mirrors; no `serde_json` dependency.
 
 use rmp_serde::{from_slice, to_vec_named};
 use serde::{Deserialize, Serialize};
@@ -18,7 +17,7 @@ fn response_with_visible_through(w: u64) -> QueryValue {
     })
 }
 
-// The pre-VIS-4c shape: the field is simply absent.
+// The legacy changes_since shape: visible_through and identity members are absent.
 fn response_without_visible_through() -> QueryValue {
     mpack!({
         "changes_since": @(QueryValue::Int(41)),
@@ -35,7 +34,7 @@ struct Mirror {
     visible_through: Option<i64>,
 }
 
-// Red before VIS-4c: no `visible_through` existed on the response.
+// The additive visible_through field round-trips and older data defaults it.
 #[test]
 fn visible_through_round_trips_and_reports_the_sample() {
     let bytes = to_vec_named(&response_with_visible_through(7)).unwrap();

@@ -874,7 +874,7 @@ test('changesSince preserves optional lineage and epoch and leaves them absent o
       gap_at: null,
       visible_through: 9,
       lineage_id: '00112233445566778899aabbccddeeff',
-      history_epoch: 7,
+      history_epoch: 9007199254740993n,
     }] } },
     { changes_since: { records: [{ changes_since: 5, events: [], gap_at: null, visible_through: 9 }] } },
   ];
@@ -885,7 +885,7 @@ test('changesSince preserves optional lineage and epoch and leaves them absent o
     gap_at: null,
     visible_through: 9n,
     lineage_id: '00112233445566778899aabbccddeeff',
-    history_epoch: 7n,
+    history_epoch: 9007199254740993n,
   });
   assert.deepStrictEqual(await client.changesSince('shop', 'main', 5), {
     changes_since: 5n,

@@ -266,9 +266,6 @@ pub fn fault_words(code: WireFaultCode) -> &'static str {
         }
         WireFaultCode::TxRollbackOnly => "roll back the transaction and start again",
         WireFaultCode::AsOfBelowHistoryFloor => "the as-of point is older than the kept history",
-        WireFaultCode::TableRenameInProgress => {
-            "the table is frozen while a rename rebuilds it; retry after it completes"
-        }
         _ => "an unknown server fault occurred; the request outcome is unknown",
     }
 }

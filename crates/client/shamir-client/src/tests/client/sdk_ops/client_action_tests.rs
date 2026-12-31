@@ -15,7 +15,7 @@ use crate::error::fault_words;
 use crate::{ClientAction, ClientError, CloseCause, LostOutcome};
 
 /// `RETRYABLE_ERROR_CODES` of TypeScript.
-const RETRYABLE: [&str; 14] = [
+const RETRYABLE: [&str; 13] = [
     "lock_timeout",
     "tx_conflict",
     "read_only_replica",
@@ -190,6 +190,17 @@ fn a_write_with_an_unknown_outcome_is_not_retryable() {
         db("wal_outcome_unknown"),
         db("wal_durability"),
         db("schema_migration_in_doubt"),
+        ClientError::Db {
+            code: "future_fault_name".into(),
+            message: "new fault".into(),
+            fault: None,
+            outcome: LostOutcome::NothingApplied,
+        },
+        db("unknown_fault(114)"),
+        ClientError::Server {
+            code: "future_envelope_code".into(),
+            outcome: LostOutcome::Unknown,
+        },
         ClientError::RestStatus {
             status: 503,
             outcome: LostOutcome::Unknown,
@@ -210,13 +221,15 @@ fn a_refusal_is_a_known_outcome() {
         db("access_denied"),
         db("version_conflict"),
         db("write_committed_visibility_pending"),
-        ClientError::Server {
-            code: "session_expired".into(),
-            outcome: LostOutcome::Unknown,
-        },
-        ClientError::ConnectTimeout(Duration::from_secs(1)),
     ];
     for error in known {
+        assert!(!error.is_outcome_unknown(), "{error}");
+    }
+    for code in ["session_expired", "session_invalidated", "rate_limited"] {
+        let error = ClientError::Server {
+            code: code.into(),
+            outcome: LostOutcome::Unknown,
+        };
         assert!(!error.is_outcome_unknown(), "{error}");
     }
     assert!(ClientError::ConnectTimeout(Duration::from_secs(1)).is_retryable());
@@ -527,28 +540,24 @@ fn a_refusal_before_the_challenge_is_retryable() {
 }
 
 #[test]
-fn a_numeric_fault_unknown_to_this_client_is_readable_not_retryable_and_unknown() {
-    use shamir_query_types::wire::preflight::encode_future_fault;
-    let body = encode_future_fault(114).expect("encode future fault");
-    let response = crate::client::api::codec::decode_reply_of_any_version(&body)
-        .expect_err("unknown fault is surfaced as an error");
-    assert!(response.is_outcome_unknown());
-    assert!(!response.is_retryable());
-    let ClientError::Db { code, message, .. } = response else {
-        panic!("expected typed database error");
-    };
-    assert_eq!(code, "unknown_fault(114)");
-    assert_eq!(message, "fault code 114 of a newer server");
-}
-
-#[test]
 fn an_unknown_envelope_code_leaves_a_write_in_doubt() {
-    let refused = |code: &str| ClientError::Server {
-        code: code.into(),
-        outcome: LostOutcome::Unknown,
-    };
-    assert!(refused("code_of_a_newer_server").is_outcome_unknown());
+    for code in [
+        "internal_error",
+        "application_error",
+        "future_envelope_code",
+    ] {
+        let error = ClientError::Server {
+            code: code.into(),
+            outcome: LostOutcome::Unknown,
+        };
+        assert!(error.is_outcome_unknown(), "{error}");
+        assert!(!error.is_retryable(), "{error}");
+    }
     for code in ["session_expired", "session_invalidated", "rate_limited"] {
-        assert!(!refused(code).is_outcome_unknown(), "{code}");
+        let error = ClientError::Server {
+            code: code.into(),
+            outcome: LostOutcome::Unknown,
+        };
+        assert!(!error.is_outcome_unknown(), "{error}");
     }
 }

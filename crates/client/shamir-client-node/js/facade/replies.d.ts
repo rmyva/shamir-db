@@ -62,7 +62,7 @@ export interface TxOpened {
   tx_handle: U64;
   snapshot_version: bigint;
   isolation: string;
-  /** Effective server idle timeout in seconds; omitted by old servers. */
+  /** Effective server idle timeout in seconds; omitted by older servers. */
   idle_timeout_secs?: bigint;
   /** Effective server absolute lifetime in seconds; omitted by old servers. */
   lifetime_secs?: bigint;
