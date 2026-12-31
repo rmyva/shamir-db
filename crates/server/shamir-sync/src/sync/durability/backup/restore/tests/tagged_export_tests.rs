@@ -468,24 +468,56 @@ fn public_restore_refuses_wrong_type_snapshot_catalogue_before_inventory() {
     }
 }
 
+fn v2_section_fixture(kind: Option<&str>, include_consistency: bool, include_wal: bool) -> String {
+    let kind_field = kind
+        .map(|kind| {
+            format!(
+                r#"  "kind": "{kind}",
+"#
+            )
+        })
+        .unwrap_or_default();
+    let consistency_field = if include_consistency {
+        r#"  "consistency": {
+    "per_repo": {},
+    "system_store_version": 0
+  },
+"#
+    } else {
+        ""
+    };
+    let wal_field = if include_wal {
+        r#"  "wal": {
+    "dirs": []
+  },
+"#
+    } else {
+        ""
+    };
+    format!(
+        r#"{{
+  "format_version": 2,
+{kind_field}  "created_at_unix_ns": 1,
+{consistency_field}{wal_field}  "files": [
+    {{
+      "path": "missing.bin",
+      "sha256": "{sha256}",
+      "size_bytes": 1
+    }}
+  ]
+}}"#,
+        sha256 = "00".repeat(32)
+    )
+}
+
 #[test]
 fn v2_offline_or_default_kind_with_online_sections_refuses_before_target_probe() {
     for kind in [Some("offline"), None] {
-        for section in [
-            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
-            "\"wal\": {\"dirs\": []}",
-            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}, \"wal\": {\"dirs\": []}",
-        ] {
+        for (include_consistency, include_wal) in [(true, false), (false, true), (true, true)] {
             let root = TempDir::new().expect("fixture root");
             let snapshot = root.path().join("snapshot");
             fs::create_dir(&snapshot).expect("snapshot dir");
-            let kind_field = kind
-                .map(|kind| format!("\"kind\": \"{kind}\",\n  "))
-                .unwrap_or_default();
-            let raw = format!(
-                "{{\n  \"format_version\": 2,\n  {kind_field}\"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
-                "00".repeat(32)
-            );
+            let raw = v2_section_fixture(kind, include_consistency, include_wal);
             fs::write(snapshot.join("manifest.json"), raw).expect("write manifest");
 
             let target = root.path().join("live");
@@ -506,24 +538,21 @@ fn v2_offline_or_default_kind_with_online_sections_refuses_before_target_probe()
                 "unexpected section refusal: {error:?}"
             );
             assert!(!probe_called, "the target probe must not run");
-            assert_eq!(recursive_listing(&target), before, "target changed on refusal");
+            assert_eq!(
+                recursive_listing(&target),
+                before,
+                "target changed on refusal"
+            );
         }
     }
 
-    for (section, missing) in [
-        ("\"wal\": {\"dirs\": []}", "consistency"),
-        (
-            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
-            "wal",
-        ),
-    ] {
+    for (include_consistency, include_wal, missing) in
+        [(false, true, "consistency"), (true, false, "wal")]
+    {
         let root = TempDir::new().expect("online fixture root");
         let snapshot = root.path().join("snapshot");
         fs::create_dir(&snapshot).expect("snapshot dir");
-        let raw = format!(
-            "{{\n  \"format_version\": 2,\n  \"kind\": \"online\",\n  \"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
-            "00".repeat(32)
-        );
+        let raw = v2_section_fixture(Some("online"), include_consistency, include_wal);
         fs::write(snapshot.join("manifest.json"), raw).expect("write manifest");
         let target = root.path().join("live");
         fs::create_dir(&target).expect("live target");

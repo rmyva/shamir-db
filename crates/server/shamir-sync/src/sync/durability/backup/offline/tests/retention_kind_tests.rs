@@ -40,6 +40,48 @@ fn entry(path: &Path, root: &Path) -> ManifestFileEntry {
     }
 }
 
+fn v2_manifest_fixture(kind: Option<&str>, include_consistency: bool, include_wal: bool) -> String {
+    let kind = kind
+        .map(|kind| {
+            format!(
+                r#"    "kind": "{kind}",
+"#
+            )
+        })
+        .unwrap_or_default();
+    let consistency = if include_consistency {
+        r#"    "consistency": {
+        "per_repo": {},
+        "system_store_version": 0
+    },
+"#
+    } else {
+        ""
+    };
+    let wal = if include_wal {
+        r#"    "wal": {
+        "dirs": []
+    },
+"#
+    } else {
+        ""
+    };
+    format!(
+        r#"{{
+    "format_version": 2,
+{kind}    "created_at_unix_ns": 1,
+{consistency}{wal}    "files": [
+        {{
+            "path": "missing.bin",
+            "sha256": "{sha256}",
+            "size_bytes": 1
+        }}
+    ]
+}}"#,
+        sha256 = "00".repeat(32)
+    )
+}
+
 /// A v2-offline manifest whose only listed file does NOT exist on disk.
 /// Before the kind-first fix the verifier read the tree first and failed
 /// with a NotFound I/O error; after the fix the kind refusal comes first.
@@ -76,30 +118,18 @@ fn offline_kind_is_refused_before_the_tree_is_read() {
 fn offline_kind_with_online_sections_refuses_before_payload_io() {
     let dir = TempDir::new().expect("temp dir");
     for kind in [Some("offline"), None] {
-        for (section, name) in [
-            (
-                "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
-                "consistency",
-            ),
-            ("\"wal\": {\"dirs\": []}", "wal"),
-            (
-                "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}, \"wal\": {\"dirs\": []}",
-                "consistency",
-            ),
+        for (include_consistency, include_wal, expected_section) in [
+            (true, false, "consistency"),
+            (false, true, "wal"),
+            (true, true, "consistency"),
         ] {
-            let kind_field = kind
-                .map(|kind| format!("\"kind\": \"{kind}\",\n  "))
-                .unwrap_or_default();
-            let raw = format!(
-                "{{\n  \"format_version\": 2,\n  {kind_field}\"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
-                "00".repeat(32)
-            );
+            let raw = v2_manifest_fixture(kind, include_consistency, include_wal);
 
             let error = verify_retention_candidate(dir.path(), raw.as_bytes())
                 .expect_err("offline manifests must not carry online-only sections");
             assert!(
                 matches!(&error, BackupError::ManifestInvalid(message)
-                    if message.contains("offline manifest") && message.contains(name)),
+                    if message.contains("offline manifest") && message.contains(expected_section)),
                 "the section refusal must precede missing payload I/O, got: {error}"
             );
         }
@@ -109,22 +139,15 @@ fn offline_kind_with_online_sections_refuses_before_payload_io() {
 #[test]
 fn online_kind_requires_both_online_sections_before_payload_io() {
     let dir = TempDir::new().expect("temp dir");
-    for (section, expected) in [
-        ("\"wal\": {\"dirs\": []}", "consistency"),
-        (
-            "\"consistency\": {\"per_repo\": {}, \"system_store_version\": 0}",
-            "wal",
-        ),
-    ] {
-        let raw = format!(
-            "{{\n  \"format_version\": 2,\n  \"kind\": \"online\",\n  \"created_at_unix_ns\": 1,\n  {section},\n  \"files\": [{{\"path\": \"missing.bin\", \"sha256\": \"{}\", \"size_bytes\": 1}}]\n}}",
-            "00".repeat(32)
-        );
+    for (include_consistency, include_wal, expected_section) in
+        [(false, true, "consistency"), (true, false, "wal")]
+    {
+        let raw = v2_manifest_fixture(Some("online"), include_consistency, include_wal);
         let error = verify_retention_candidate(dir.path(), raw.as_bytes())
             .expect_err("online manifests require both sections");
         assert!(
-            matches!(&error, BackupError::MissingOnlineSection(name) if *name == expected),
-            "expected missing {expected} before payload I/O, got: {error}"
+            matches!(&error, BackupError::MissingOnlineSection(name) if *name == expected_section),
+            "expected missing {expected_section} before payload I/O, got: {error}"
         );
     }
 }

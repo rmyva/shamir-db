@@ -81,23 +81,17 @@ pub(super) fn decode_manifest_v2(raw: &[u8]) -> Result<online_manifest::Manifest
             expected: online_manifest::MANIFEST_FORMAT_VERSION_V2,
         });
     }
-    const KIND_SECTION_RULES: [(&str, bool, bool); 2] =
-        [("online", true, true), ("offline", false, false)];
-    let kind = match &decoded.kind {
-        BackupKind::Online => "online",
-        BackupKind::Offline => "offline",
+    let (consistency_required, wal_required) = match &decoded.kind {
+        BackupKind::Online => (true, true),
+        BackupKind::Offline => (false, false),
     };
-    let (_, consistency_required, wal_required) = KIND_SECTION_RULES
-        .iter()
-        .find(|(rule_kind, _, _)| *rule_kind == kind)
-        .expect("every decoded backup kind has one section rule");
     for (section, present, required) in [
         (
             "consistency",
             decoded.consistency.is_some(),
-            *consistency_required,
+            consistency_required,
         ),
-        ("wal", decoded.wal.is_some(), *wal_required),
+        ("wal", decoded.wal.is_some(), wal_required),
     ] {
         if required && !present {
             return Err(BackupError::MissingOnlineSection(section));
