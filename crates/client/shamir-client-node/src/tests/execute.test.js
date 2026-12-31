@@ -1137,8 +1137,77 @@ test('a refused batch that applies operation by operation is unknown, not retrya
   const two = () => Batch.create('w').add('a', ddl.createDb('a')).add('b', ddl.createDb('b')).build();
   await assert.rejects(() => start(faultReply(15)).execute('default', two()), error =>
     error instanceof wrapper.ShamirDbError && wrapper.isOutcomeUnknown(error) && !error.retryable);
+  // `server_busy` comes before the first change of an operation, `tx_conflict` may not.
+  await assert.rejects(() => start(faultReply(70)).execute('default', one()), error =>
+    error.unknownOutcome === false && error.retryable);
   await assert.rejects(() => start(faultReply(15)).execute('default', one()), error =>
-    !wrapper.isOutcomeUnknown(error) && error.retryable);
+    wrapper.isOutcomeUnknown(error) && !error.retryable);
+});
+
+test('a refusal is judged by the request it answers', async () => {
+  const { Batch, Query, subscribe, write } = await builders();
+  const insert = () => Batch.create('w').add('w', write.insert('items', {})).build();
+  const beside = { ...Batch.create('w').add('w', write.insert('items', {}))
+    .add('s', subscribe({ table: 'items' })).build(), transactional: true };
+  const read = Batch.create('r').add('r', Query.from('items')).build();
+  const refused = (client, call) => call(client).then(() => assert.fail('refused'), error => error);
+  for (const [batch, code, unknown] of [
+    // The write-ahead log does not say whether the write is there.
+    [insert(), 17, true],
+    // Subscriptions start when the write beside them is committed.
+    [beside, 40, true],
+    [beside, 7, false],
+    // The deadline is asked for the last time before the commit.
+    [insert(), 75, false],
+  ]) {
+    const error = await refused(start('dump_named', faultReply(code)), client => client.execute('shop', batch));
+    assert.equal(error.unknownOutcome, unknown, error.code);
+    assert.equal(wrapper.isOutcomeUnknown(error), unknown, error.code);
+  }
+  const reading = await refused(start(faultReply(10)), client => client.execute('shop', read));
+  assert.equal(wrapper.isOutcomeUnknown(reading), false);
+  // The commit before this one may have ended the transaction, and its reply was lost.
+  const commit = await refused(start(faultReply(72)), client => client.txCommit('shop', 7));
+  assert.equal(commit.code, 'tx_not_found');
+  assert.equal(wrapper.isOutcomeUnknown(commit), true);
+});
+
+test('a batch with a stored call is not sent again for a stale dictionary', async () => {
+  const { Batch, call } = await builders();
+  const client = start(faultReply(2));
+  await assert.rejects(() => client.execute('shop', Batch.create('c').add('c', call('report', [])).build()), error =>
+    error.code === 'dictionary_mismatch' && wrapper.isOutcomeUnknown(error));
+  assert.equal(sent.length, 1);
+});
+
+test('a schema that was read is set again with the same bytes', async () => {
+  const { Batch, ddl, filter, float } = await builders();
+  const rules = [
+    ddl.field(['max']).int().default(filter.fn('math/abs', [filter.ref(['blob', 'min'])])).build(),
+    ddl.field(['ratio']).f64().min(float(0)).max(5).oneOf([float(1), { min: float(2) }]).default(float(1)).build(),
+    ddl.field(['id']).any().default([1, float(2), null]).build(),
+    ddl.field(['min']).any().default(filter.cond(filter.eq('id', 1), filter.ref('max'), null)).build(),
+  ];
+  const setting = schema => Batch.create('s').add('s', ddl.setTableSchema('items', schema)).build();
+  const client = start('dump_named', 'ack');
+  await client.execute('shop', setting(rules));
+  const set = sent[1].bytes.toString('hex');
+  // Table and repository stand before the rules, the options of the batch behind them.
+  const table = '00a56974656d7301a46d61696e02';
+  const [, after] = set.split(table);
+  const schema = after.slice(0, after.indexOf('01c308c20a8a'));
+  script.push(
+    Buffer.from(`81038100840000018100810191811282003701 84${table}${schema}0301 02900400`.replaceAll(' ', ''), 'hex'),
+    'ack',
+  );
+  const { results } = await client.execute('shop', Batch.create('g').add('g', ddl.getTableSchema('items')).build());
+  const read = results.g.records[0].schema;
+  assert.deepEqual(read[0].default, { $fn: { name: 'math/abs', args: [{ $ref: ['blob', 'min'] }] } });
+  // It is a float to the client and a number to everybody else.
+  assert.equal(read[1].default + 1, 2);
+  assert.equal(JSON.stringify(read[1].one_of), '[1,{"min":2}]');
+  await client.execute('shop', setting(read));
+  assert.equal(sent.at(-1).bytes.toString('hex'), set);
 });
 
 test('an operator write refused after it ran is unknown', async () => {

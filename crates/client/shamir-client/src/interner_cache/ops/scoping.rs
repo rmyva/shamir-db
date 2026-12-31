@@ -1,7 +1,8 @@
 //! The dictionaries a read or a subscription declares: the cached incarnations
 //! go out with the request, and a `dictionary_mismatch` fetches them and sends
-//! it once more. Nothing was executed, so the repeat is safe.
+//! it once more, if that refusal proves that nothing was executed.
 
+use shamir_query_types::batch::refusal::Effects;
 use shamir_query_types::batch::{
     addressed_repos, field_id_op, field_id_repos, keyed_reply_repos, BatchRequest,
     TransactionAbortReason,
@@ -24,17 +25,26 @@ pub(crate) struct Declaration {
 }
 
 impl Declaration {
-    /// Whether `reply` refused a dictionary the client can declare anew.
-    pub(crate) fn refused(&self, reply: Result<&DbResponse, &ClientError>) -> bool {
+    /// Whether `reply` refused a dictionary the client can declare anew, and
+    /// `request` stored nothing. A function of the batch can be refused the same
+    /// way, behind a write, and a rollback undoes no administrative operation.
+    pub(crate) fn refused(
+        &self,
+        request: &DbRequest,
+        reply: Result<&DbResponse, &ClientError>,
+    ) -> bool {
         !self.repos.is_empty()
             && match reply {
-                Err(ClientError::Db { code, .. }) => code == "dictionary_mismatch",
+                Err(error @ ClientError::Db { code, .. }) => {
+                    code == "dictionary_mismatch" && !error.is_outcome_unknown()
+                }
                 Ok(DbResponse::Batch { response } | DbResponse::TxBatch { response }) => {
                     response
                         .transaction
                         .as_ref()
                         .and_then(|tx| tx.abort_reason())
                         == Some(TransactionAbortReason::DictionaryMismatch)
+                        && !Effects::of(request).administers()
                 }
                 _ => false,
             }
@@ -138,7 +148,7 @@ impl Client {
         }
         let declared = batch.scopes.len() > declaration.own;
         match failed {
-            Some(error) if !declared => Err(error),
+            Some(error) if !declared => Err(error.before_sending()),
             _ => Ok(declared),
         }
     }
@@ -159,7 +169,7 @@ impl Client {
             _ => return self.roundtrip_with_grants(request).await,
         };
         let reply = self.roundtrip_with_grants(request).await;
-        if !declaration.refused(reply.as_ref().map(|(response, _)| response)) {
+        if !declaration.refused(request, reply.as_ref().map(|(response, _)| response)) {
             return reply;
         }
         let (DbRequest::Execute { batch, .. } | DbRequest::TxExecute { batch, .. }) = request

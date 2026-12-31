@@ -67,7 +67,7 @@ impl Client {
         let plan = match reply.names.plan.slots.get(&handle.slot()) {
             Some(SlotPlan::Subscribe(plan)) => plan.clone(),
             _ => {
-                return Err(ClientError::Protocol(format!(
+                return Err(ClientError::not_sent(format!(
                     "op slot {} is not a top-level subscribe of this batch",
                     handle.slot()
                 )))
@@ -79,7 +79,7 @@ impl Client {
             .find(|granted| granted.slot.0 == handle.slot())
             .and_then(|granted| granted.grant.sub())
             .ok_or_else(|| {
-                ClientError::Protocol(format!(
+                ClientError::not_sent(format!(
                     "the server granted no subscription for op slot {}",
                     handle.slot()
                 ))

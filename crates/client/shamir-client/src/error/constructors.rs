@@ -1,6 +1,7 @@
 //! How the crate builds a [`ClientError`] from the failures below it.
 
 use super::{ClientError, IdentityFailure, PendingRotation, ServerIdentityChange};
+use crate::LostOutcome;
 
 impl From<rustls::Error> for ClientError {
     fn from(e: rustls::Error) -> Self {
@@ -12,6 +13,28 @@ impl From<rustls::Error> for ClientError {
 }
 
 impl ClientError {
+    /// A request the client refuses before sending it.
+    pub(crate) fn not_sent(message: impl Into<String>) -> Self {
+        ClientError::NotSent(message.into())
+    }
+
+    /// `self` as the failure of a step before the caller's request, which
+    /// therefore was not sent.
+    pub(crate) fn before_sending(mut self) -> Self {
+        if let ClientError::ConnectionClosed(_, outcome)
+        | ClientError::RequestTimeout(_, outcome)
+        | ClientError::Server { outcome, .. }
+        | ClientError::Db { outcome, .. } = &mut self
+        {
+            *outcome = LostOutcome::NothingApplied;
+        }
+        if self.is_outcome_unknown() {
+            Self::not_sent(self.to_string())
+        } else {
+            self
+        }
+    }
+
     /// TLS failure with a typed source (rustls, pki-types, config build).
     pub(crate) fn tls(
         context: &'static str,
@@ -123,5 +146,5 @@ impl ClientError {
 /// into a sent request via `try_build` (batch validation must surface, never
 /// silently drop deferred registration errors).
 pub(crate) fn client_batch_error(e: shamir_query_builder::batch::BuildError) -> ClientError {
-    ClientError::Protocol(format!("batch validation: {e}"))
+    ClientError::not_sent(format!("batch validation: {e}"))
 }

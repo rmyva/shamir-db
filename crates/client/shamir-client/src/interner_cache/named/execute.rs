@@ -5,6 +5,7 @@ use std::future::Future;
 
 use shamir_collections::{TFxMap, TFxSet, TMap};
 use shamir_query_builder::batch::Batch;
+use shamir_query_types::batch::refusal::{Body, Effects};
 use shamir_query_types::batch::{
     subscription_reserved_field, BatchOp, BatchRequest, BatchResponse, BatchTreeVisitor,
     TransactionAbortReason,
@@ -67,9 +68,9 @@ impl Client {
     /// the server sends with a record id also carries it as `_id`.
     ///
     /// `build` runs once when the cache knows every name; otherwise it runs a
-    /// second time after the names are learned. A `dictionary_mismatch`
-    /// (nothing was executed) is retried once. It must build the same batch
-    /// every time.
+    /// second time after the names are learned. A `dictionary_mismatch` is
+    /// retried once, unless a stored call of the batch can have given it. It must
+    /// build the same batch every time.
     ///
     /// The message of a refused write also names its field paths
     /// (`fields=[..]`), by the dictionaries the batch declared.
@@ -107,6 +108,9 @@ impl Client {
                 mut names,
                 handles,
             } = self.prepare_named(db, &build).await?;
+            // Asked for only when the transaction was rolled back.
+            let administers = request.transactional
+                && Effects::of_batch(&Body::of(&request), false).administers();
             match send(request).await {
                 Err(error) => {
                     let code = match &error {
@@ -117,7 +121,7 @@ impl Client {
                     if mismatch || code == "unknown_field_id" {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried {
+                    if !mismatch || retried || error.is_outcome_unknown() {
                         return Err(self.with_field_names(&names, error).await);
                     }
                 }
@@ -131,7 +135,7 @@ impl Client {
                     if mismatch {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried {
+                    if !mismatch || retried || administers {
                         let response = self.name_reply(&names, response).await?;
                         return Ok(NamedReply {
                             response,
@@ -237,8 +241,8 @@ impl Client {
         analysis: &Analysis,
         wanted: &TMap<String, Vec<String>>,
     ) -> Result<TFxMap<String, Resolution>, ClientError> {
-        // A repository this batch creates cannot own what is cached under its
-        // name.
+        // A repository that is new under its name cannot own what is cached
+        // there.
         for repo in &analysis.created {
             self.forget_dictionary(db, repo);
         }
@@ -247,8 +251,8 @@ impl Client {
         for (repo, names) in wanted {
             if analysis.created.contains(repo) {
                 if !names.is_empty() {
-                    return Err(ClientError::Protocol(format!(
-                        "repository {repo:?} is created by this batch, so its field names cannot be lowered yet: create it in an earlier batch"
+                    return Err(ClientError::not_sent(format!(
+                        "repository {repo:?} is created by this batch or renamed to this name, so its field names cannot be lowered yet: name them in a later batch"
                     )));
                 }
                 continue;
@@ -263,7 +267,7 @@ impl Client {
                 }
                 // Nothing to lower here: the server gives its own verdict.
                 Err(_) if names.is_empty() => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.before_sending()),
             }
         }
         Ok(repos)
@@ -380,7 +384,8 @@ impl Client {
             plan,
         };
         self.naming(db, &names.repos, &names.scope_repos, &names.absent)
-            .check_labels(&names.plan)?;
+            .check_labels(&names.plan)
+            .map_err(ClientError::before_sending)?;
         Ok(names)
     }
 

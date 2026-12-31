@@ -192,6 +192,7 @@ describe('definitive server rejection across ShamirDbError runtimes', () => {
       new NodeShamirDbError('timeout', 'deferred'),
       new NodeShamirDbError('validation'),
       new NodeShamirDbError('result_too_large'),
+      new NodeShamirDbError('cancelled'),
       new NodeShamirDbError('internal'),
       new NodeShamirDbError('wal_durability'),
       new NodeShamirDbError('wal_outcome_unknown'),

@@ -270,7 +270,7 @@ const REASONS = [
     ([, detail]) => new ChallengeLayoutError(detail)],
   [new RegExp(`^handshake: (${Object.keys(SESSION_AUTH_CODES).join('|')})$`),
     ([, detail]) => new SessionAuthError(SESSION_AUTH_CODES[detail], detail)],
-  [/^protocol: (REST authority .*)$/s, ([, detail]) => new RestConfigError(detail)],
+  [/^not sent: (REST authority .*)$/s, ([, detail]) => new RestConfigError(detail)],
   [/^unknown_server:([0-9a-f]{64})$/, ([, pin]) => new UnknownServerError(Buffer.from(pin, 'hex'))],
   [/^password_changed$/, () => new PasswordChangedError()],
   [/^connection_closed:(none|unknown):(.*)$/s,

@@ -5,6 +5,7 @@ import { DictionaryCache, NEVER_ISSUED_FIELD_ID } from '../../dictionary-cache.j
 import { ShamirDbError } from '../../../errors.js';
 import { Query } from '../../../../builders/read/query.js';
 import { filter } from '../../../../builders/read/filter.js';
+import { del, insert, upsert } from '../../../../builders/write/write.js';
 import { NumericSession } from '../session.js';
 import { lowerForWire } from '../executor.js';
 import { ReplyNamer } from '../name-reply.js';
@@ -50,6 +51,19 @@ describe('stale dictionary', () => {
       })).rejects.toThrow(code);
       expect(sent).toBe(sends);
     }
+  });
+
+  it('a batch with a stored call is not sent again: the function may have written', async () => {
+    const cache = cacheWith(['age']);
+    const batch = execute({ c: { call: 'report', repo: 'main' }, r: Query.from('t').where(filter.eq('age', 1)).build() });
+    let sent = 0;
+    await expect(new NumericSession(cache, fakeServer(['age'])).send(batch, async () => {
+      sent += 1;
+      throw new ShamirDbError('dictionary_mismatch', 'of a request of the function');
+    })).rejects.toMatchObject({ code: 'dictionary_mismatch' });
+    expect(sent).toBe(1);
+    // The next request declares the dictionary that is there by then.
+    expect(cache.incarnationOf('app', 'main')).toBeUndefined();
   });
 
   it('a cursor refused by the scope fence retries only if the Inc moved', async () => {
@@ -140,6 +154,71 @@ describe('a repository created by the same batch', () => {
     const server = fakeServer();
     await new NumericSession(new DictionaryCache(), server).send(batch, OK);
     expect(server.log).toEqual(['dump logs', 'touch logs id']);
+  });
+});
+
+describe('a repository that becomes another one in the batch', () => {
+  const renamed = {
+    d: { drop_repo: 'b', cascade: true },
+    r: { rename_repo: 'a', to: 'b' },
+  };
+  const scopes = (req: object, cache: DictionaryCache): unknown =>
+    (lowerForWire(cache, req) as unknown as { batch: { scopes?: unknown } }).batch.scopes;
+
+  it.each<[what: string, queries: Record<string, unknown>]>([
+    ['renamed to its name', renamed],
+    ['dropped and created again', { d: { drop_repo: 'b' }, r: { create_repo: 'b' } }],
+    ['renamed in a nested body', { n: { batch: { id: 1, queries: renamed } } }],
+  ])('declares nothing of the one that is there now: %s', async (_, queries) => {
+    const cache = cacheWith(['age'], 'b');
+    const server = fakeServer(['age']);
+    let declared: unknown = 'not sent';
+    await new NumericSession(cache, server).send(
+      execute({ ...queries, t: { create_table: 'notes', repo: 'b' } }),
+      async (req) => {
+        declared = scopes(req, cache);
+        return OK();
+      },
+    );
+    expect(declared).toBeUndefined();
+    expect(server.log).toEqual([]);
+  });
+
+  it('refuses names of it before anything is sent', async () => {
+    const server = fakeServer(['age']);
+    const write = insert('notes', { age: 1 }, { repo: 'b' });
+    await expect(new NumericSession(cacheWith(['age'], 'b'), server).send(execute({ ...renamed, w: write }), OK))
+      .rejects.toThrow(/"b" becomes another one in this batch/);
+    expect(server.log).toEqual([]);
+  });
+});
+
+describe('a write that names no field', () => {
+  it.each<[what: string, write: object]>([
+    ['an empty record', insert('t', {})],
+    ['a record that is an expression', insert('t', filter.param('row'))],
+    ['an empty key and value', upsert('t', {}, {})],
+    ['a condition without a field', del('t', filter.and([]))],
+  ])('asks for the dictionary all the same: %s', async (_, write) => {
+    const cache = new DictionaryCache();
+    const server = fakeServer();
+    const body = { id: 1, queries: { w: write } };
+    let declared: unknown;
+    await new NumericSession(cache, server).send(
+      execute({ n: { batch: body, bind: { row: 1 } } }),
+      async (req) => {
+        declared = (lowerForWire(cache, req) as unknown as { batch: { scopes: unknown[] } }).batch.scopes;
+        return OK();
+      },
+    );
+    expect(server.log).toEqual(['dump main']);
+    expect(declared).toHaveLength(1);
+  });
+
+  it('a read without names asks for nothing', async () => {
+    const server = fakeServer();
+    await new NumericSession(new DictionaryCache(), server).send(execute({ r: Query.from('t').build() }), OK);
+    expect(server.log).toEqual([]);
   });
 });
 

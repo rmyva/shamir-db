@@ -66,7 +66,7 @@ impl ReconnectState {
         };
         let bytes = request
             .encode()
-            .map_err(|error| ClientError::Protocol(format!("reconnect request encode: {error}")))?;
+            .map_err(|error| ClientError::not_sent(format!("reconnect request encode: {error}")))?;
         write_frame(&mut *w, &bytes)
             .await
             .map_err(|e| ClientError::transport("send reconnect request", e))?;
@@ -169,7 +169,7 @@ impl ReconnectState {
         let proof = self.holder.prove(&proof_transcript);
         let bytes = ReconnectProofFrame { proof }
             .encode()
-            .map_err(|error| ClientError::Protocol(format!("reconnect proof encode: {error}")))?;
+            .map_err(|error| ClientError::not_sent(format!("reconnect proof encode: {error}")))?;
         write_frame(&mut *w, &bytes)
             .await
             .map_err(|e| ClientError::transport("send reconnect proof", e))?;

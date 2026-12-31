@@ -74,6 +74,11 @@ pub enum ClientError {
     #[error("protocol: {0}")]
     Protocol(String),
 
+    /// The client did not send the request: it cannot be built, or a step before
+    /// it failed. The server has seen nothing of it.
+    #[error("not sent: {0}")]
+    NotSent(String),
+
     /// Server replied with an envelope-level error. The envelope carries a
     /// single string which IS the spec §14 code (e.g. `session_expired`,
     /// `session_invalidated`, `rate_limited`) — there is no separate

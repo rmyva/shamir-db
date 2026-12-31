@@ -73,9 +73,9 @@ impl Client {
     pub fn sign_op(&self, db: &str, op: impl Signable) -> Result<BatchOp, ClientError> {
         let mut op = op
             .into_unsigned_op()
-            .map_err(|e| ClientError::Protocol(format!("sign: {e}")))?;
+            .map_err(|e| ClientError::not_sent(format!("sign: {e}")))?;
         sign_batch_op(&self.session_hmac_key(), db, &mut op)
-            .map_err(|e| ClientError::Protocol(format!("sign: {e:?}")))?;
+            .map_err(|e| ClientError::not_sent(format!("sign: {e:?}")))?;
         Ok(op)
     }
 
@@ -88,7 +88,7 @@ impl Client {
     /// Tag of an HMAC-bearing top-level request.
     pub(super) fn request_tag(&self, request: &DbRequest) -> Result<String, ClientError> {
         let canonical = canonical_db_request(request)
-            .map_err(|e| ClientError::Protocol(format!("canonical request failed: {e:?}")))?;
+            .map_err(|e| ClientError::not_sent(format!("canonical request failed: {e:?}")))?;
         Ok(compute_tag_hex(&self.session_hmac_key(), &canonical))
     }
 

@@ -85,7 +85,7 @@ function publicNumbers(value) {
     return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER)
       ? Number(value) : value;
   }
-  if (ArrayBuffer.isView(value)) return value;
+  if (ArrayBuffer.isView(value) || value?.[FLOAT] === true) return value;
   if (Array.isArray(value)) return value.map(publicNumbers);
   if (value !== null && typeof value === 'object') {
     const kept = value[BIGINT_MEMBERS];
@@ -159,6 +159,29 @@ const requireSdk = () => loaded(sdkModule, sdkFailure);
 /** The loaded `@shamir/client/numeric`, likewise. */
 const requireNumeric = () => loaded(numericModule, numericFailure);
 
+/** The server's refusals, each with the operation it names. */
+const serverRefusals = new WeakMap();
+
+/**
+ * `error` of a refused `request` with what is known of its writes, by the rule
+ * of `@shamir/client`. Without that peer only the code tells it.
+ */
+async function refused(error, request) {
+  if (!serverRefusals.has(error)) return error;
+  const numeric = await loadNumeric().catch(() => undefined);
+  return numeric === undefined ? error
+    : numeric.refusedRequest(error, request, { op_trace: serverRefusals.get(error) });
+}
+
+/** `read` of the reply to a request without names; a refusal is judged by `op`, its name. */
+async function answered(op, read) {
+  try {
+    return await read();
+  } catch (error) {
+    throw await refused(error, { op });
+  }
+}
+
 /**
  * One executor, and so one dictionary cache, per client instance.
  * `transportOf(client)` gives the native calls it sends through;
@@ -197,4 +220,7 @@ module.exports = {
   requireSdk,
   requireNumeric,
   executorCache,
+  serverRefusals,
+  refused,
+  answered,
 };

@@ -9,12 +9,14 @@ use shamir_query_builder::dict::LocalFieldDictionary;
 use shamir_query_builder::filter;
 use shamir_query_builder::query::Query;
 use shamir_query_builder::response::BatchResponseExt;
+use shamir_query_builder::select;
 use shamir_query_builder::write::{doc, insert, Insert};
 use shamir_query_types::batch::{BatchOp, SubBatchOp};
 use shamir_query_types::read::{FieldId, QueryRecord};
 use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::write::DVal;
 use shamir_types::mpack;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::QueryValue;
 
 use super::server::{connect, refusal, rows, Fake, INC, INC2};
@@ -255,10 +257,128 @@ async fn names_of_a_repository_created_by_the_same_batch_are_refused() {
         .expect_err("cannot lower for a repository that does not exist yet");
 
     assert!(
-        matches!(&error, ClientError::Protocol(m) if m.contains("created by this batch")),
+        matches!(&error, ClientError::NotSent(m) if m.contains("created by this batch")),
         "{error}"
     );
     assert!(fake.lock().expect("fake state").log.is_empty());
+}
+
+// Red before: the row was lowered with the dictionary of the dropped
+// repository; the server did everything and refused with `repository_replaced`.
+#[tokio::test]
+async fn names_of_a_repository_that_takes_over_a_name_are_refused() {
+    let (client, fake) = connect(Fake::new(&["name"]));
+    client.dump_repo("db", "main").await.expect("dump");
+    fake.lock().expect("fake state").log.clear();
+
+    let error = client
+        .execute_named("db", |batch, names| {
+            batch.try_op("drop", ddl::drop_repo("main").hmac("00"))?;
+            batch.rename_repo("rename", ddl::rename_repo("next", "main"));
+            let row = doc().set("name", "Ann")?;
+            Ok(batch.try_insert("add", insert("users").row(row), &names.repo("main"))?)
+        })
+        .await
+        .expect_err("the cached dictionary is that of the dropped repository");
+
+    assert!(
+        matches!(&error, ClientError::NotSent(m) if m.contains("renamed to this name")),
+        "{error}"
+    );
+    assert!(fake.lock().expect("fake state").log.is_empty());
+}
+
+// Red before: each was a `Protocol` error, which says "may have been applied".
+#[tokio::test]
+async fn what_the_client_refuses_before_sending_leaves_nothing_unknown() {
+    fn unbuildable(_: &mut Batch, _: &NameScopes) -> Result<Handle, NamedBuildError> {
+        Err(NamedBuildError::Other("no such field".to_owned()))
+    }
+    fn one_label_twice(batch: &mut Batch, names: &NameScopes) -> Result<Handle, NamedBuildError> {
+        let query = Query::from("users")
+            .with_scope(names.repo("main"))
+            .select([select::unnamed("name"), select::named("name", "city")]);
+        Ok(batch.try_query("read", query)?)
+    }
+    let (client, fake) = connect(Fake::new(&["name", "city"]));
+    // Its reply to the dump binds one name to two ids.
+    let (broken, broken_fake) = connect(Fake::new(&["other", "other"]));
+
+    let errors = [
+        client
+            .execute_named("db", unbuildable)
+            .await
+            .expect_err("build"),
+        client
+            .execute_named("db", one_label_twice)
+            .await
+            .expect_err("labels"),
+        broken
+            .execute_named("db", write_and_read)
+            .await
+            .expect_err("dump"),
+        broken
+            .get_record_named("db", "main", "users", RecordId::new())
+            .await
+            .expect_err("dump"),
+    ];
+
+    for error in errors {
+        assert!(matches!(error, ClientError::NotSent(_)), "{error:?}");
+        assert!(!error.is_outcome_unknown(), "{error}");
+        assert!(!error.is_retryable(), "{error}");
+    }
+    assert!(!fake.lock().expect("fake state").log.contains(&"batch"));
+    assert_eq!(
+        broken_fake.lock().expect("fake state").log,
+        ["dump", "dump"]
+    );
+}
+
+// Red before: the refusal can come from a request of the function, and the
+// batch was sent twice.
+#[tokio::test]
+async fn a_batch_with_a_call_is_not_sent_again_after_a_dictionary_mismatch() {
+    let fake = Fake::new(&["name"]).on_batch(|_, _| refusal(WireFaultCode::DictionaryMismatch));
+    let (client, fake) = connect(fake);
+
+    let error = client
+        .execute_named("db", |batch, _| {
+            Ok(batch.call("run", "f", Vec::<i64>::new()))
+        })
+        .await
+        .expect_err("refused");
+    let plain = {
+        let mut batch = Batch::new();
+        batch.call("run", "f", Vec::<i64>::new());
+        batch.query("read", Query::from("users").unwrap_build());
+        client
+            .execute("db", batch.build())
+            .await
+            .expect_err("refused")
+    };
+
+    for error in [error, plain] {
+        assert!(error.is_outcome_unknown(), "{error}");
+        assert!(!error.is_retryable(), "{error}");
+    }
+    assert_eq!(fake.lock().expect("fake state").batches.len(), 2);
+}
+
+#[tokio::test]
+async fn a_write_without_field_names_declares_the_dictionary() {
+    let (client, fake) = connect(Fake::new(&["name"]));
+
+    client
+        .execute_named("db", |batch, names| {
+            Ok(batch.try_insert("add", insert("users").row(doc()), &names.repo("main"))?)
+        })
+        .await
+        .expect("an empty record");
+
+    let fake = fake.lock().expect("fake state");
+    assert_eq!(fake.log, ["dump", "batch"]);
+    assert_eq!(fake.batches[0].scopes[0].incarnation, INC.to_vec());
 }
 
 #[tokio::test]

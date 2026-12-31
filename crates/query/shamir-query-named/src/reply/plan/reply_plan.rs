@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use super::{BodyPlan, Effects, RequestPlan, RootPlan};
+use shamir_query_types::batch::refusal::Effects;
+
+use super::{BodyPlan, RequestPlan, RootPlan};
 
 /// What the reply to one request is named by: the labels of its columns, its
 /// nested bodies, the repositories of its operations and the dictionaries it

@@ -1,6 +1,9 @@
 /**
- * A batch that is not transactional commits each operation on its own and
- * answers one error for all: such a refusal is unknown and not retryable.
+ * What a refused request may have left. A batch that is not transactional
+ * commits each operation on its own and answers one error for all, and an
+ * administrative operation has steps: where the code does not prove that nothing
+ * was stored, the refusal is unknown and not retryable. The same rule in Rust is
+ * tested in `shamir-query-named` (`outcome_tests.rs`, `admin_tests.rs`).
  */
 
 import { describe, it, expect, afterEach } from 'vitest';
@@ -8,9 +11,10 @@ import type { FakeClientOptions, FakeClientSession } from '../../../../__tests__
 import { isOutcomeUnknown, RestHttpError, ShamirDbError } from '../../../support/errors.js';
 import { createNumericExecutor } from '../../../support/dictionary/numeric/executor.js';
 import { encodeDbResponse } from '../../../support/wire-dict/root/response.js';
-import { createDb, renameTable } from '../../../builders/ddl/index.js';
-import { unsubscribeOp } from '../../../builders/stream/subscribe.js';
+import { createDb, createTable, renameIndex, renameTable } from '../../../builders/ddl/index.js';
+import { subscribe, unsubscribeOp } from '../../../builders/stream/subscribe.js';
 import { Batch } from '../../../builders/write/batch.js';
+import { refusedRequest } from '../../api/repeatable.js';
 import { openSession, reply, request } from './harness.js';
 
 const open: FakeClientSession[] = [];
@@ -21,7 +25,7 @@ afterEach(async () => {
 const failureOf = (p: Promise<unknown>): Promise<any> => p.then(() => undefined, (e: unknown) => e);
 
 const two = () => Batch.create().add('d', createDb('shop')).add('r', renameTable('a', 'b')).build();
-const one = () => Batch.create().add('r', renameTable('a', 'b')).build();
+const one = () => Batch.create().add('r', renameIndex('items', 'a', 'b')).build();
 const staged = () => {
   const batch = Batch.create().add('a', unsubscribeOp(1)).add('b', unsubscribeOp(2));
   return { ...batch.build(), transactional: true };
@@ -58,15 +62,71 @@ describe('a refused batch', () => {
   });
 
   it('of one operation or one transaction stays all or nothing', async () => {
+    // A backup runs: the operation did not begin.
     const conflict = await refusedWith(one(), 'tx_conflict');
     expect(isOutcomeUnknown(conflict)).toBe(false);
     expect(conflict.retryable).toBe(true);
-    expect((await refusedWith(one(), 'lock_timeout')).clientAction).toBe('retry_with_backoff');
+    expect((await refusedWith(one(), 'server_busy')).clientAction).toBe('retry_with_backoff');
     expect(isOutcomeUnknown(await refusedWith(staged(), 'tx_conflict'))).toBe(false);
     // Given after the operation ran, and by the durability step behind it.
-    for (const code of ['result_too_large', 'cancelled', 'wal_durability', 'schema_migration_in_doubt']) {
+    for (const code of ['result_too_large', 'cancelled', 'wal_durability', 'wal_requires_reopen', 'internal']) {
       expect(isOutcomeUnknown(await refusedWith(one(), code)), code).toBe(true);
+      expect(isOutcomeUnknown(await refusedWith({ ...one(), transactional: true }, code)), code).toBe(true);
     }
+  });
+
+  it('of an administrative operation is known only for what is checked first', async () => {
+    const create = () => Batch.create().add('t', createTable('notes')).build();
+    for (const code of ['exists', 'access_denied', 'unsupported_operation', 'server_busy']) {
+      expect((await refusedWith(create(), code)).unknownOutcome, code).toBe(false);
+    }
+    // The table can be there: its row was stored before the refusal.
+    for (const code of ['invalid_request', 'internal', 'timeout', 'lock_timeout', 'validation']) {
+      const error = await refusedWith(create(), code);
+      expect(error.unknownOutcome, code).toBe(true);
+      expect(error.retryable, code).toBe(false);
+    }
+    // Both indexes are there.
+    expect((await refusedWith(one(), 'rename_index_failed')).unknownOutcome).toBe(true);
+  });
+
+  it('with subscriptions beside a write is unknown when they do not start', async () => {
+    const beside = () => ({
+      ...Batch.create().add('u', unsubscribeOp(1)).add('s', subscribe({ table: 'items' })).build(),
+      transactional: true,
+    });
+    for (const code of ['unknown_table', 'server_busy', 'result_too_large']) {
+      const error = await refusedWith(beside(), code);
+      expect(error.unknownOutcome, code).toBe(true);
+      expect(error.retryable, code).toBe(false);
+    }
+    expect((await refusedWith(beside(), 'unique_violation')).unknownOutcome).toBe(false);
+    // Without a write a refusal ends what it began.
+    const alone = Batch.create().add('s', subscribe({ table: 'items' })).build();
+    for (const code of ['unknown_table', 'internal', 'cancelled']) {
+      expect((await refusedWith(alone, code)).unknownOutcome, code).toBe(false);
+    }
+  });
+
+  it('of one transaction after its deadline left nothing: the commit comes last', async () => {
+    for (const code of ['timeout', 'schema_migration_in_doubt', 'validation']) {
+      expect(isOutcomeUnknown(await refusedWith(staged(), code)), code).toBe(false);
+      expect(isOutcomeUnknown(await refusedWith(two(), code)), code).toBe(true);
+    }
+  });
+
+  it('that only reads left nothing, whatever the code', async () => {
+    const read = { id: 1, queries: { r: { list: 'databases' } } };
+    for (const code of ['internal', 'timeout']) {
+      expect(isOutcomeUnknown(await refusedWith(read, code)), code).toBe(false);
+    }
+    expect((await refusedWith(read, 'lock_timeout')).retryable).toBe(true);
+    // A code of a newer server.
+    const newer = (batch: object): boolean => isOutcomeUnknown(
+      refusedRequest(new ShamirDbError('unknown_fault(9999)', ''), { op: 'execute', batch }, {}),
+    );
+    expect(newer(read)).toBe(false);
+    expect(newer(staged())).toBe(true);
   });
 
   it('with an administrative write does not trust schema_migration_in_progress', async () => {
@@ -108,6 +168,28 @@ describe('a refused batch', () => {
       expect(isOutcomeUnknown(await refusedWith(batch, 'tx_conflict'))).toBe(true);
     }
     expect(isOutcomeUnknown(await refusedWith(nested, 'tx_conflict'))).toBe(false);
+    // The function gives them for requests of its own.
+    for (const code of ['dictionary_mismatch', 'unknown_db']) {
+      expect(isOutcomeUnknown(await refusedWith(call, code)), code).toBe(true);
+      expect(isOutcomeUnknown(await refusedWith(nested, code)), code).toBe(false);
+    }
+  });
+
+  it('that is no batch is judged by its name', () => {
+    const judged = (op: string, code: string): boolean | undefined =>
+      (refusedRequest(new ShamirDbError(code, ''), { op }, {}) as ShamirDbError).unknownOutcome;
+    // A commit before this one may have ended the transaction.
+    expect(judged('tx_commit', 'tx_not_found')).toBe(true);
+    expect(judged('tx_commit', 'tx_rollback_only')).toBe(false);
+    // The user is there, its roles are not.
+    expect(judged('create_scram_user', 'invalid_request')).toBe(true);
+    expect(judged('create_scram_user', 'user_exists')).toBe(false);
+    // They store nothing.
+    for (const op of ['ping', 'get_record', 'create_cursor', 'fetch_next', 'tx_begin', 'tx_rollback']) {
+      expect(judged(op, 'internal'), op).toBe(false);
+    }
+    // All of it was stored, only nobody sees it yet.
+    expect(judged('tx_commit', 'write_committed_visibility_pending')).toBe(false);
   });
 
   it('is marked the same over the session', async () => {

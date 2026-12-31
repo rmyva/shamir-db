@@ -151,13 +151,13 @@ const selections: readonly NamedCase[] = [
       select.aggregate(func, 'age', { alias: `age_${func}`, distinct: func === 'count' }),
     ])),
   columns('an aggregate of the row', ['SelectItem:aggregate', 'AggregateField:All'], () => [select.count()]),
-  // The dictionary and the lowering have `input`, the builder does not.
+  // The type of a column has `input`, no builder sets it.
   columns('an aggregate of a value', ['SelectItem:aggregate', 'FilterValue:Expr'], () => [
-    { ...select.aggregate('max', null), input: filter.expr('add', [filter.ref('age'), 1]) } as unknown as SelectItem,
+    { ...select.aggregate('max', null), input: filter.expr('add', [filter.ref('age'), 1]) },
   ]),
   columns('an aggregate of the value null', ['SelectItem:aggregate', 'SelectItem:aggregate_fn', 'FilterValue:Null'], () => [
-    { ...select.count(), input: null } as unknown as SelectItem,
-    { ...select.aggregateFn('median', null), input: null } as unknown as SelectItem,
+    { ...select.count(), input: null },
+    { ...select.aggregateFn('median', null), input: null },
   ]),
   columns('aggregate_fn', ['SelectItem:aggregate_fn'], () => [select.aggregateFn('percentile', 'age', { args: [0.9] })]),
   columns('function', ['SelectItem:function'], () => [

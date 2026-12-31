@@ -1,12 +1,12 @@
 //! What became of a transaction (`ops/batch/req/transaction_info.rs`).
 
+use shamir_query_types::batch::refusal::Effects;
 use shamir_query_types::wire::WireFaultCode;
 
 use super::read::Fault;
 use super::Refusal;
 use crate::json::Place;
 use crate::reply::bytes::{member, Reader};
-use crate::reply::plan::Effects;
 use crate::reply::walk::dictionary::Scope;
 use crate::reply::walk::root::Walk;
 use crate::reply::Outcome;

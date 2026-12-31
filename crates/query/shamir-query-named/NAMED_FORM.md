@@ -495,28 +495,24 @@ section 9.
 | Here | There | Why |
 |---|---|---|
 | a commit that failed and a batch that was rolled back are `error` | `commit` throws, a batch keeps its kind | a reader of `kind` must not take a failure for a success |
-| `outcome`, for every refusal | `unknownOutcome`, only where it is so | a text has no methods to ask |
-| `unknown` for `wal_requires_reopen`, for a write beside a `subscribe` and for administrative operations and `tx_commit` without a proof | not told | something may have changed |
+| `outcome` with three words | `unknownOutcome`: whether a write may be in effect | `applied` needs no second question |
+| `unknown` also for a request that only opens or repeats something (`tx_begin`, `cancel_request`) | `unknownOutcome` is `false`: no write is behind it | a reader of the text is told of everything the request was to do |
 | `retryable` is `false` for the codes of a node that only reads, in an open transaction and after a commit | `true` by the code alone | the same request is refused again |
-| `unknown` for operations that may be repeated (`cancel_request`), and for a write refused as `cancelled` or `result_too_large` | not told | something may have changed |
-| `not_applied` for a request that only reads, whatever the code | `internal` and `timeout` count as unknown | nothing can be left |
-| `not_applied` for a transaction after `timeout` and `schema_migration_in_doubt` | unknown | both come before the commit |
 | no `clientAction` | what the application should do next | `code`, `message`, `outcome` and `retryable` have to do |
 | `path` of a fault has names | `path` has ids, `fields` the names | a reader of the text has no dictionary |
 | `details` and `message` stand in the reply | an exception has them | a text has no exceptions |
 | every fault has one form, and all of it stands beside its code | some have only the code | a limit or a field would be lost |
 | a refused subscription has `"subscriptionGrant": false` | `true` | it is no grant |
 | `key` and `value` of `changes_since` are named | bytes, which `name_record` of the Rust client names | the ids inside mean nothing to a reader |
-| `{"$unnamed": ...}` in a default | the variant of the codec | a mark no request takes |
-| whole floats have `$f64` | a number | JavaScript does not tell them apart |
+| whole floats have `$f64` | a number; in the rules of a schema `float(n)` | JavaScript does not tell them apart, and a rule has to be set again as it was |
 | a field as a value is its name | a scope and an id | as in the Rust client |
 | no `variant` in the resource of `chmod` | `variant` | the form of the request |
 | `interner_dump` and `interner_touch` have `incarnation` | also the raw members `0` to `3` and `typedReply` | the client keeps them for itself |
 | `details` of an audit record that are no single value are `$bin` | the whole reply cannot be read | the other records are worth reading; `fromNamedReply` gives the bytes, too |
 
-Where `repeatable.ts` and `client_action.rs` differ, the more careful one holds: an error about a time that
-cannot be read (`as_of_future_version`, `resync_required` and their like) in a batch that commits operation by
-operation is `unknown`, as in TypeScript; and so is `write_committed_visibility_pending` there.
+What a refusal leaves is told by one rule, `shamir_query_types::batch::refusal`. This crate and the Rust client
+ask it; the TypeScript client, which the Node package uses, has a copy (`repeatable.ts`), and so has the Go
+client. A test of this crate compares the lists of TypeScript.
 
 ## 17. A program without a server
 

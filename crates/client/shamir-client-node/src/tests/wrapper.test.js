@@ -388,7 +388,7 @@ test('reasons of the Rust client become the errors TypeScript throws', async () 
     ['handshake: ', 'activation challenge expired', '', wrapper.SessionAuthError, 'challenge_expired'],
     ['handshake: ', 'key login grant mismatch', '', wrapper.SessionAuthError, 'grant_mismatch'],
     ['handshake: ', 'reconnect binding mismatch', '', wrapper.SessionAuthError, 'reconnect_rejected'],
-    ['protocol: ', 'REST authority must be a lowercase host[:port]', '', wrapper.RestConfigError, 'invalid_rest_config'],
+    ['not sent: ', 'REST authority must be a lowercase host[:port]', '', wrapper.RestConfigError, 'invalid_rest_config'],
     ['', 'client closed', '', wrapper.ConnectionLostError, 'connection_closed'],
   ];
   // The words are matched as the Rust sources spell them.
@@ -628,6 +628,8 @@ test('the questions about an error have the TypeScript meaning', async () => {
   assert.ok(wrapper.isOutcomeUnknown(new wrapper.ServerEnvelopeError('code_of_a_newer_server')));
   assert.ok(!wrapper.isOutcomeUnknown(new wrapper.ServerEnvelopeError('session_expired')));
   assert.ok(wrapper.isOutcomeUnknown(db('wal_outcome_unknown')));
+  assert.ok(wrapper.isOutcomeUnknown(db('wal_requires_reopen')));
+  assert.ok(!wrapper.isOutcomeUnknown(db('timeout')));
   assert.ok(!wrapper.isOutcomeUnknown(db('validation')));
   assert.ok(wrapper.isVersionConflict(db('version_conflict')));
   assert.ok(!wrapper.isVersionConflict(db('tx_conflict')));
@@ -677,9 +679,28 @@ test('a fault code of a newer server keeps its number', async () => {
   assert.ok(hex);
   // The number comes from the shared vector: a registered code is not "unknown".
   response = errorBuf(Number(/\((\d+)\)/.exec(code)[1]));
-  await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), (error) =>
-    error instanceof wrapper.ShamirDbError && error.code === code
-    && !error.retryable && wrapper.isOutcomeUnknown(error));
+  const client = new wrapper.ShamirClient();
+  for (const [call, unknown] of [
+    [() => client.createScramUser('u', 'p', []), true],
+    // It changes nothing.
+    [() => client.repl(Buffer.alloc(0)), false],
+  ]) {
+    await assert.rejects(call, (error) =>
+      error instanceof wrapper.ShamirDbError && error.code === code
+      && !error.retryable && wrapper.isOutcomeUnknown(error) === unknown);
+  }
+});
+
+test('a call that has several steps is unknown when it can have stopped between them', async () => {
+  const client = new wrapper.ShamirClient();
+  // `invalid_request` may stand behind the new user, whose roles were refused.
+  response = errorBuf(0);
+  await assert.rejects(() => client.createScramUser('u', 'p', ['clerk']), error => error.unknownOutcome === true);
+  // `user_exists` and `not_found` come before the first change.
+  response = errorBuf(71);
+  await assert.rejects(() => client.createScramUser('u', 'p', ['clerk']), error => error.unknownOutcome === false);
+  response = errorBuf(42);
+  await assert.rejects(() => client.setReplicator('u', true), error => error.unknownOutcome === false);
 });
 
 test('a request becomes the named form without a client', async () => {

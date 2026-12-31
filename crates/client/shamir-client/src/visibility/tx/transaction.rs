@@ -1,7 +1,8 @@
 use shamir_query_types::batch::{BatchRequest, BatchResponse, IsolationLevel, VisibilityWait};
+use shamir_query_types::wire::WireFaultCode;
 
 use super::TxOpened;
-use crate::{Client, ClientError, CommitResult};
+use crate::{Client, ClientError, CommitResult, LostOutcome};
 
 /// An open interactive transaction. End it with [`Transaction::commit`] or
 /// [`Transaction::rollback`].
@@ -54,7 +55,8 @@ impl<'c> Transaction<'c> {
     /// Commit. `Ok` is committed; [`ClientError::TransactionOutcome`] carries
     /// an abort with its reason or an indeterminate result;
     /// [`ClientError::is_outcome_unknown`] tells whether the writes may have
-    /// landed. Never retried, and no rollback follows an unknown outcome.
+    /// landed. Never retried. A rollback follows only a refusal that was given
+    /// before the commit itself was reached.
     ///
     /// cancel-safe: NO — see [`Client::tx_commit`].
     pub async fn commit(
@@ -67,9 +69,15 @@ impl<'c> Transaction<'c> {
             .client
             .tx_commit(&self.db, self.opened.tx_handle, visibility_wait)
             .await;
-        // A refusal can leave the transaction open on the server.
-        if let Err(error @ ClientError::Db { .. }) = &result {
-            self.finished = error.is_outcome_unknown();
+        // A refusal can leave the transaction open on the server, unless its
+        // commit was reached and only the end of it is not known.
+        match &result {
+            Err(ClientError::Db { code, .. }) => {
+                let code = WireFaultCode::from_label(code);
+                self.finished = LostOutcome::of_code(code) == LostOutcome::Unknown;
+            }
+            Err(ClientError::NotSent(_)) => self.finished = false,
+            _ => {}
         }
         result
     }

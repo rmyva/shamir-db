@@ -94,6 +94,25 @@ What changed for those who built from source before is in
   dropped it, so the rule had no default and an insert without a required field failed. A
   rule object that has no default leaves the member out instead of `default: null`; the
   rules `getTableSchema` gives do so (#2811).
+- All clients: a refusal that is told as "nothing was written" now proves it, by one rule for
+  the Rust, TypeScript and Node clients and the named form. `is_outcome_unknown()` and
+  `isOutcomeUnknown(error)` are now true, and the refusal is not retryable, for
+  `wal_requires_reopen`; for `unknown_table` and `server_busy` when a `subscribe` stands beside
+  a write; for `dictionary_mismatch` of a batch with a `call`; for one administrative operation
+  or request (`rename_index`, `create_scram_user`, …) unless the code comes before its first
+  step; for `tx_commit` refused with `tx_not_found`; for an aborted batch that also holds an
+  administrative operation. They are now false for `timeout` and `schema_migration_in_doubt` of
+  one operation on records or of a transaction, and for every refusal of a request that only
+  reads. `unknownOutcome` of a refusal in TypeScript and Node is always `true` or `false`. The
+  shell prints the unknown ones as `outcome_unknown` and ends with 7 (#2838).
+- Rust client: what the client refuses before it sends anything is `ClientError::NotSent`, no
+  longer `ClientError::Protocol`, for which `is_outcome_unknown()` is true (#2838).
+- TypeScript and Node clients: the rules `getTableSchema` and `describeTable` give have the form
+  `setTableSchema` takes. An expression or a list as `default`, and a map or a float in `one_of`,
+  came in the form of the codec, with field ids inside, or the reply could not be read. A whole
+  number that is stored as a float comes back as `float(n)`, in `min` and `max` too, also from
+  `fromNamedReply`; it computes and prints as its number. A part of a default that no request can
+  say is `{ $unnamed: … }` (#2852).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -146,6 +165,19 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Clients: a batch with a `call` that is refused with `dictionary_mismatch` is not sent a second
+  time. The refusal can come from a request of the function, after it wrote (#2838).
+- Clients: field names of a repository that takes over a name in the same batch (`rename_repo` to
+  it; in TypeScript and Node also `create_repo` after `drop_repo`) are refused before anything is
+  sent. They were lowered with the dictionary of the repository that is gone; the server did
+  everything and refused at the end (#2838).
+- TypeScript and Node clients: a write without field names, such as `insert('items', {})` or a
+  record that is one expression, no longer fails in a client that has not read the dictionary yet
+  (#2838).
+- Rust client: `execute_named` takes the typed rules of a schema that was read
+  (`set_table_schema_scoped`). They name no field, so they were refused as sent without their
+  dictionary (#2852).
+- TypeScript: the types of `aggregate` and `aggregate_fn` have `input`, a value per row (#2852).
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

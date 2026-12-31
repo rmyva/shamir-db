@@ -572,6 +572,7 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         // Local request-construction failures: server-side classification
         // (exit 5), no detail forwarded.
         ClientError::Protocol(_)
+        | ClientError::NotSent(_)
         | ClientError::Encode(_)
         | ClientError::Decode(_)
         | ClientError::RequestIdMismatch { .. }

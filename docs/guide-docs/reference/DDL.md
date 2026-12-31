@@ -249,6 +249,11 @@ refused; rows that were there before are not checked again.
 Only the owner of the table or a superuser may change its rules. The right to write
 data is not enough.
 
+The rules that were read can be set again as they are, defaults with expressions
+included: in TypeScript and Node with field names inside, in Rust as typed rules with
+field ids. A whole number that is stored as a float comes back as `float(n)`, which
+computes and prints as its number.
+
 A rule names a field, its type and what must hold. Types: `string`, `int` (signed 64
 bit), `f64`, `bool`, `bin`, `list`, `map`, `any`.
 

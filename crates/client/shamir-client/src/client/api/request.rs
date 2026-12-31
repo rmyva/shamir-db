@@ -373,7 +373,7 @@ impl Client {
         // into an unlimited wait.
         let deadline_dur = request_deadline(self.request_timeout, req);
         let deadline_at = deadline_from_now(deadline_dur).map_err(|_| {
-            ClientError::Protocol("request_timeout is beyond the monotonic clock range".into())
+            ClientError::not_sent("request_timeout is beyond the monotonic clock range")
         })?;
         // Absolute sleeps: safe to re-create per phase, the timer never re-arms.
         let deadline_wait = || async {
@@ -542,7 +542,7 @@ impl Client {
                 Err(error) => {
                     self.state
                         .shutdown(CloseCause::Protocol(Arc::from("proof frame encode")));
-                    return Err(ClientError::Protocol(format!(
+                    return Err(ClientError::not_sent(format!(
                         "proof frame encode: {error}"
                     )));
                 }
@@ -552,7 +552,7 @@ impl Client {
                 Err(error) => {
                     self.state
                         .shutdown(CloseCause::Protocol(Arc::from("proof frame encode")));
-                    return Err(ClientError::Protocol(format!(
+                    return Err(ClientError::not_sent(format!(
                         "proof frame encode: {error}"
                     )));
                 }

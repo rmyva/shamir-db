@@ -87,8 +87,7 @@ describe('bridge: the value null', () => {
   });
 
   it('is the input of an aggregate; without the member there is none', () => {
-    // The dictionary has `input`, the public types have not.
-    const read = (item: object) => encoded('ReadQuery', Query.from('t').select([item as SelectItem]).build());
+    const read = (item: SelectItem) => encoded('ReadQuery', Query.from('t').select([item]).build());
     // Member 2 of both, with the variant 0.
     expect(read({ ...select.count(), input: null })).toContain('810285000001010200030004c2');
     expect(read(select.count())).toContain('81028400000101030004c2');

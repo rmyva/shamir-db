@@ -3,13 +3,14 @@
 //! and a transactional batch that was rolled back with an empty batch: only the
 //! status of the transaction tells it.
 
+use shamir_query_types::batch::refusal::Effects;
 use shamir_query_types::wire::WireFaultCode;
 
 use super::read::Fault;
 use super::transaction::not_committed;
 use crate::json::Place;
 use crate::reply::bytes::{member, Reader};
-use crate::reply::plan::Effects;
+use crate::reply::plan::is_retryable;
 use crate::reply::walk::root::Walk;
 use crate::reply::Outcome;
 use crate::NamedError;
@@ -51,7 +52,7 @@ impl Refusal {
 
     pub(super) fn with_outcome(fault: Fault, outcome: Outcome, effects: &Effects) -> Self {
         Self {
-            retryable: effects.is_retryable(fault.known(), outcome),
+            retryable: is_retryable(effects, fault.known(), outcome),
             fault,
             outcome,
         }
