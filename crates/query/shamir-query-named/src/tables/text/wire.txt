@@ -913,7 +913,7 @@ enum WriteOp
 enum PurgeScope
 - 0 older_than struct | 0 timestamp u64
 - 1 older_than_age struct | 0 age_secs u64
-struct SubscriptionSource | 0 table TableRef | 4 filter Option<Filter> default;skip=Option::is_none | 2 events EventMask default
+struct SubscriptionSource | 0 table TableRef | 2 events EventMask default | 4 filter Option<Filter> default;skip=Option::is_none
 enum DeliverMode
 - 0 records unit
 - 1 keys unit

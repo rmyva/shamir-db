@@ -187,7 +187,6 @@ fn apply(tables: &mut Tables, owner: &str, change: &Change) -> Option<()> {
         }
         Change::Tag(_) | Change::Flatten { .. } => return None,
     }
-    fields.sort_by_key(|field| field.id);
     Some(())
 }
 
