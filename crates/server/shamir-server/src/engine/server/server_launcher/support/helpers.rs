@@ -287,6 +287,16 @@ pub(super) fn log_bootstrap_outcome(name: &str, outcome: &BootstrapOutcome) {
         BootstrapOutcome::AlreadyExists => {
             tracing::debug!(user = %name, "bootstrap: user already exists");
         }
+        BootstrapOutcome::NoSuperuser => {
+            tracing::warn!(
+                user = %name,
+                "bootstrap: no account was created, because this one exists; but it is not a \
+                 superuser and there is no other one, so nobody can administer this server. \
+                 Start the server once with --bootstrap-user and another name: that account \
+                 becomes the first superuser. Then drop this one, or make it a superuser with \
+                 `user superuser NAME on`",
+            );
+        }
         BootstrapOutcome::SuperuserExists { names } => {
             tracing::warn!(
                 user = %name,

@@ -124,11 +124,10 @@ pub enum DbRequest {
         /// can no longer leak through `Debug`/logging before the
         /// server-side `Zeroizing` wrap happens.
         password: crate::auth::SecretString,
-        /// Roles to grant. Other strings are opaque to the protocol
-        /// (RBAC is app-defined). NOTE (task #557): the literal
-        /// `"superuser"` string is RESERVED at the directory write boundary
-        /// — supplying it here surfaces a `query`-class error from the
-        /// server. Use [`DbRequest::SetSuperuser`] to grant admin powers.
+        /// Role labels; they are opaque to the server and give no rights. The
+        /// names `superuser` and `replicator` are refused here with
+        /// `invalid_request`: they are flags of the account, see
+        /// [`DbRequest::SetSuperuser`] and [`DbRequest::SetReplicator`].
         #[serde(default)]
         roles: Vec<String>,
         /// Hex-encoded HMAC-SHA256 tag over the canonical form — always

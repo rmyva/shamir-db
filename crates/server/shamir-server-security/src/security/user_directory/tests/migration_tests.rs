@@ -18,6 +18,10 @@
 //! `set_superuser` / reservation behaviours lives in `tests/user_directory.rs`
 //! (public API).
 
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
 use serde::Serialize;
 
 use shamir_connect::common::crypto::StoredKey;
@@ -331,34 +335,101 @@ fn normalization_migrates_superuser_role_string_and_is_idempotent_in_crate() {
     }
 }
 
-/// A `"replicator"` label that `grant_role` once accepted never gave access:
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Open the directory at `path`; also what that logged.
+fn open_logged(path: &Path) -> (FjallUserDirectory, String) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || LogSink(Arc::clone(&sink)))
+        .finish();
+    let store = tracing::subscriber::with_default(subscriber, || {
+        FjallUserDirectory::open(path).expect("open")
+    });
+    let text = String::from_utf8(log.lock().expect("log").clone()).expect("utf-8");
+    (store, text)
+}
+
+/// A `"replicator"` label that `grant_role` once accepted gives no access:
 /// opening the directory drops it, keeps the other labels and grants nothing.
 /// It could not be revoked any more, because the name is refused there (#2840).
+/// The account of a replica has the flag as well and keeps it; an account that
+/// only has the label is named in a warning.
 #[test]
-fn normalization_drops_a_replicator_label_and_grants_nothing() {
+fn normalization_drops_a_replicator_label_and_leaves_the_flag() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().join("users.redb");
-    let uid = {
+    let accounts = [("labelled", false), ("replica", true)];
+    let ids = {
         let store = FjallUserDirectory::open(&path).expect("open");
-        store.insert("alice".to_string(), sample_record()).unwrap()
+        accounts.map(|(name, _)| store.insert(name.to_owned(), sample_record()).unwrap())
     };
-    let labels = ["reader", "replicator"].map(str::to_owned).to_vec();
-    let stored = PersistedUser::from_record(uid, &sample_record(), labels, false, None);
     {
         let db = fjall::Database::builder(&path).open().expect("fjall open");
         let users = db
             .keyspace("users_v1", fjall::KeyspaceCreateOptions::default)
             .expect("users keyspace");
-        let bytes = rmp_serde::to_vec_named(&stored).expect("encode the record");
-        users
-            .insert("alice".as_bytes(), bytes.as_slice())
-            .expect("store the record");
+        for ((name, flag), id) in accounts.iter().zip(ids) {
+            let labels = ["reader", "replicator"].map(str::to_owned).to_vec();
+            let mut user = PersistedUser::from_record(id, &sample_record(), labels, false, None);
+            user.replicator = *flag;
+            let bytes = rmp_serde::to_vec_named(&user).expect("encode the record");
+            users
+                .insert(name.as_bytes(), bytes.as_slice())
+                .expect("store the record");
+        }
         db.persist(fjall::PersistMode::SyncAll).expect("persist");
     }
 
-    let store = FjallUserDirectory::open(&path).expect("reopen");
-    let alice = store.state_by_user_id(&uid).expect("alice resolves");
-    assert_eq!(alice.roles, ["reader"]);
-    assert!(!alice.replicator, "a label never becomes the right");
-    assert!(!alice.superuser);
+    let (store, log) = open_logged(&path);
+    for ((name, flag), id) in accounts.iter().zip(ids) {
+        let state = store.state_by_user_id(&id).expect("the account resolves");
+        assert_eq!(state.roles, ["reader"], "{name}");
+        assert_eq!(state.replicator, *flag, "{name}");
+        assert!(!state.superuser, "{name}");
+    }
+    assert!(log.contains("labelled") && log.contains("user replicator NAME on"));
+    assert!(!log.contains("\"replica\""), "it lost nothing: {log}");
+    drop(store);
+    let (_store, log) = open_logged(&path);
+    assert!(!log.contains("labelled"), "said once: {log}");
+}
+
+/// A login looks for the common form of a name. An account stored in another one
+/// is found by its exact name only, and the server names it when it starts.
+#[test]
+fn an_account_no_login_finds_is_named_and_found_by_its_exact_name() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("users.redb");
+    {
+        let store = FjallUserDirectory::open(&path).expect("open");
+        for name in ["alice", "Bob"] {
+            store.insert(name.to_owned(), sample_record()).unwrap();
+        }
+        store
+            .insert_disabled_import("Imported".to_owned(), None)
+            .unwrap();
+    }
+
+    let (store, log) = open_logged(&path);
+    assert!(log.contains("Bob"), "{log}");
+    assert!(!log.contains("alice") && !log.contains("Imported"), "{log}");
+    let stored = |name: &str| store.stored_name(name).unwrap();
+    assert_eq!(stored("ALICE").as_deref(), Some("alice"));
+    assert_eq!(stored("Bob").as_deref(), Some("Bob"));
+    assert_eq!(stored("bob"), None);
+    assert_eq!(stored("two words"), None);
 }

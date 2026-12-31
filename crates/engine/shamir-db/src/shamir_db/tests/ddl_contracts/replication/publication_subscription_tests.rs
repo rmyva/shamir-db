@@ -375,14 +375,23 @@ async fn a_taken_publication_name_keeps_its_scopes() {
     assert_eq!(published_repos(&shamir, "pub_a").await, ["main", "side"]);
 }
 
-/// Red before (#2842): both were a success, and the later one stayed.
+/// Red before (#2842): both were a success, and the later one stayed. The held
+/// lock brings both requests to the place where they would read the free name:
+/// without the lock they pass it, and with a lock that starts after the read
+/// both are stored.
 #[tokio::test]
 async fn of_two_publications_created_at_one_time_one_is_refused() {
     let shamir = setup().await;
-    let (main, side) = tokio::join!(
-        run(&shamir, pub_a(&["main"])),
-        run(&shamir, pub_a(&["side"])),
-    );
+    let control = shamir.lock_replication_control().await;
+    let mut main = Box::pin(run(&shamir, pub_a(&["main"])));
+    let mut side = Box::pin(run(&shamir, pub_a(&["side"])));
+    for _ in 0..64 {
+        assert!(futures::poll!(main.as_mut()).is_pending());
+        assert!(futures::poll!(side.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(control);
+    let (main, side) = tokio::join!(main, side);
     let (stored, refused) = match (main, side) {
         (Ok(_), Err(refused)) => ("main", refused),
         (Err(refused), Ok(_)) => ("side", refused),

@@ -16,8 +16,8 @@ use tokio::sync::Notify;
 use crate::replication::supervisor::Subscription;
 
 use super::lease_gate_tests::{
-    build_db, create_profile_and_subscription, leader_version, run_op, sub_generation, supervisor,
-    wait_until_lease_gone, write_rows,
+    build_db, create_profile_and_subscription, leader_version, run_op, sub_generation, sub_row,
+    sub_state, supervisor, wait_until_lease_gone, write_rows,
 };
 
 /// Polls `op` until its quiesce has invalidated the lease (the catalogue reads
@@ -109,6 +109,63 @@ async fn profile_resolution_failure_after_issuance_cleans_the_lease() {
         bookmark_(&follower).await >= version,
         "the repaired reconcile must start the subscription"
     );
+}
+
+async fn note(follower: &ShamirDb) -> Option<String> {
+    let row = sub_row(follower, "sub_a").await.expect("the subscription");
+    let note = row.get("status_message")?;
+    note.as_str().map(String::from)
+}
+
+/// A profile that was dropped and created with another Pull destination no
+/// longer covers the subscription: after a restart it stays `active` and gets
+/// nothing. The row says so, until a start succeeds.
+#[tokio::test]
+async fn a_failed_start_is_shown_until_a_start_succeeds() {
+    let leader = build_db().await;
+    let follower = build_db().await;
+    create_profile_and_subscription(&follower).await;
+    let profile_over = |repo: &str| {
+        replication_profile("prof_a")
+            .stream(
+                repl_scope("app").repo(repo).build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            )
+            .into()
+    };
+    let dropped = || {
+        drop_replication_profile("prof_a")
+            .hmac("direct-db-test")
+            .build()
+            .expect("build drop replication profile")
+    };
+    run_op(&follower, dropped()).await;
+    run_op(&follower, profile_over("other")).await;
+
+    let sup = supervisor(follower.clone(), leader.clone()).with_max_iterations(1);
+    for _ in 0..2 {
+        sup.reconcile().await;
+        assert!(!sup.is_running("sub_a"));
+        assert_eq!(
+            note(&follower).await.as_deref(),
+            Some(
+                "start failed: profile 'prof_a' does not cover bound destination 'app/main'; \
+                 it is tried again"
+            )
+        );
+    }
+    assert_eq!(
+        sub_state(&follower, "sub_a").await.as_deref(),
+        Some("active")
+    );
+    wait_until_lease_gone(&follower, "sub_a").await;
+
+    run_op(&follower, dropped()).await;
+    run_op(&follower, profile_over("main")).await;
+    sup.reconcile().await;
+    assert_eq!(note(&follower).await, None);
+    sup.wait_for_subscription("sub_a").await;
 }
 
 /// Follower `app/main` bookmark (local alias to keep the import list tight).

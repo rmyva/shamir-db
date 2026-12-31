@@ -248,7 +248,7 @@ The response variants described here are encoded on the numeric-only database wi
 | Field       | Type          | Description                                                                 |
 |-------------|---------------|-------------------------------------------------------------------------------|
 | `cursor_id` | `u64`         | The cursor this page belongs to.                                             |
-| `page`      | `QueryResult` | This page's records/stats — the SAME shape a regular read result uses (`read/query_result.rs`); no duplicated `records`/`stats` schema. |
+| `page`      | `QueryResult` | This page's records/stats — the SAME shape a regular read result uses (`read/query_result.rs`); no duplicated `records`/`stats` schema. Its `pagination` describes this page of the cursor: `page_size` is the size that was asked for, `has_next` equals `has_more`, `has_prev` is false on the first page only. With `count_total`, every page has the number of rows of the whole query in `total_count`. |
 | `has_more`  | `bool`        | `true` if a further `FetchNext` will return at least one more record; `false` when this was the last page (the server has already released the cursor). |
 
 ### 5.2. `CursorClosed`

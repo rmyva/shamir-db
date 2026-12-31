@@ -16,7 +16,8 @@ use shamir_sync::format_stamp::{
 
 use crate::audit_appender::FjallAuditAppender;
 use crate::bootstrap::{
-    ensure_superuser, BootstrapOutcome, BootstrapPolicy, DEFAULT_BOOTSTRAP_NAME,
+    account_name, ensure_superuser, BootstrapError, BootstrapOutcome, BootstrapPolicy,
+    DEFAULT_BOOTSTRAP_NAME,
 };
 use crate::config::{Config, ResolvedSchedule};
 use crate::server::boot_error::BootError;
@@ -321,12 +322,14 @@ pub(super) async fn open(
             username,
             token_path,
         } => {
-            let name = username.as_deref().unwrap_or(DEFAULT_BOOTSTRAP_NAME);
+            // The login compares this name with the one of the token record.
+            let name = account_name(username.as_deref().unwrap_or(DEFAULT_BOOTSTRAP_NAME))
+                .map_err(BootstrapError::from)?;
             let now_ns = boot_now_ns()?;
             let outcome = ensure_superuser(
                 &user_dir,
                 &config.data_dir,
-                name,
+                &name,
                 BootstrapPolicy::RandomToken(token_path.clone()),
                 &kdf_for_bootstrap,
             )?;
@@ -336,7 +339,7 @@ pub(super) async fn open(
             } = &outcome
             {
                 if let Err(e) = meta.set_bootstrap_token(
-                    name,
+                    &name,
                     shamir_connect::common::crypto::sha256(tok.as_bytes()),
                     now_ns.saturating_add(crate::bootstrap::BOOTSTRAP_TOKEN_TTL_NS),
                     path.clone(),
@@ -344,7 +347,7 @@ pub(super) async fn open(
                     tracing::warn!(?e, "bootstrap: failed to persist token TTL/consume record");
                 }
             }
-            log_bootstrap_outcome(name, &outcome);
+            log_bootstrap_outcome(&name, &outcome);
         }
         BootstrapMode::Skip => {
             tracing::debug!("bootstrap: skipped per BootstrapMode::Skip");

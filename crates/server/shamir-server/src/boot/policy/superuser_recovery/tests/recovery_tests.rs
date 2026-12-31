@@ -312,6 +312,23 @@ fn only_an_existing_enabled_superuser_is_recovered() {
     assert!(!meta(temp.path()).bootstrap_token_active());
 }
 
+/// The token record must name the account as the login does: the first login
+/// ends the token by that name.
+#[test]
+fn a_superuser_is_recovered_under_its_stored_name() {
+    let temp = data_dir();
+
+    let report = run(temp.path(), &args("ROOT"), &kdf_config(), || true).expect("recovery");
+
+    assert_eq!(report.user, "root");
+    assert_eq!(
+        meta(temp.path()).bootstrap_username().as_deref(),
+        Some("root")
+    );
+    let entries = FjallAuditAppender::read_log_for_verify(temp.path()).expect("audit log");
+    assert!(entries.iter().all(|entry| entry.user == "root"));
+}
+
 #[test]
 fn a_directory_without_server_data_is_left_empty() {
     let temp = TempDir::new().expect("tempdir");

@@ -644,8 +644,10 @@ export class ShamirClient {
    * Requires a superuser session AND an HMAC confirmation tag — the tag is
    * unconditional (every call signs it), mirroring `setSuperuser`'s gate
    * (task #604). The server runs Argon2id with its KDF defaults and writes
-   * the durable user record. `roles: ["superuser"]` grants admin powers;
-   * other strings are app-defined.
+   * the durable user record, under the name in lower case and in its common
+   * Unicode form: the reply has the stored name. `roles` are labels of the
+   * application and give no rights; `superuser` and `replicator` are refused
+   * there, use `setSuperuser` and `setReplicator`.
    */
   async createScramUser(
     name: string,

@@ -1,7 +1,8 @@
-//! Byte-budget + error-shaping helpers for the cursor wire handlers.
+//! Byte-budget + reply-shaping helpers for the cursor wire handlers.
 
 use shamir_connect::server::session::Session;
 use shamir_db::query::batch::BatchError;
+use shamir_db::query::read::PaginationInfo;
 use shamir_query_types::wire::{WireFault, WireFaultCode};
 
 use crate::byte_budget::{stash_guard, ByteBudgetGuard, RESPONSE_BUDGET_WAIT};
@@ -79,6 +80,27 @@ pub(in crate::engine::db_handler) fn error_response(e: &BatchError) -> DbRespons
         crate::db_handler::handler::error_code(e).to_string(),
         e.to_string(),
     )
+}
+
+/// What a page of a cursor says about itself. The engine describes the read
+/// behind the page: one row more than asked for, and after the first page only
+/// the rows behind the bookmark. `offset` rows were returned before this page,
+/// `total` is the count of the first page.
+pub(super) fn page_info(
+    engine: Option<PaginationInfo>,
+    page_size: u32,
+    offset: u64,
+    has_more: bool,
+    total: Option<u64>,
+) -> Option<PaginationInfo> {
+    engine.map(|info| PaginationInfo {
+        total_count: total,
+        total_pages: total.map(|total| total.div_ceil(u64::from(page_size))),
+        page_size: Some(u64::from(page_size)),
+        has_next: has_more,
+        has_prev: offset > 0,
+        ..info
+    })
 }
 
 /// CR-B2: reserve an upfront, pessimistic slice of the RI-15 global

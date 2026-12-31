@@ -11,11 +11,14 @@ use tracing::{debug, error, info, warn};
 #[cfg(test)]
 use super::handle::StartRaceHook;
 use super::handle::SubHandle;
-use super::ReplSourceFactory;
+use super::{ReplSourceFactory, Subscription};
 use crate::replication::error::ReplError;
 #[cfg(test)]
 use crate::replication::follower_loop::ApplyParkHook;
 use crate::replication::source;
+
+/// Starts the note of a subscription that could not be started.
+const START_NOTE: &str = "start failed: ";
 
 /// Test-only gate that parks a wrapper between its loop's return and its housekeeping.
 #[cfg(test)]
@@ -398,11 +401,48 @@ impl SubscriptionSupervisor {
                         "supervisor: stale snapshot; start dropped"
                     );
                 }
-                Ok(true) => {}
+                Ok(true) => self.note_start(sub, "").await,
                 Err(e) => {
                     warn!(subscription = %sub.name, error = %e, "supervisor: start failed");
+                    // Every other error has marked the row itself.
+                    if let ReplError::Start(why) = e {
+                        let note = format!("{START_NOTE}{why}; it is tried again");
+                        self.note_start(sub, &note).await;
+                    }
                 }
             }
+        }
+    }
+
+    /// Show in the row's `status_message` why `sub` does not start; an empty
+    /// `note` takes such a note away. The row is read first: most starts change
+    /// nothing, and the write waits for the replication control lock.
+    async fn note_start(&self, sub: &Subscription, note: &str) {
+        let outdated = |old: &str| {
+            if note.is_empty() {
+                old.starts_with(START_NOTE)
+            } else {
+                old != note
+            }
+        };
+        let row = match self.read_subscription_row(&sub.name).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(error) => {
+                warn!(subscription = %sub.name, error = %error, "supervisor: start note not read");
+                return;
+            }
+        };
+        let message = row.get("status_message").and_then(|value| value.as_str());
+        if !outdated(message.unwrap_or_default()) {
+            return;
+        }
+        if let Err(error) = self
+            .local
+            .set_subscription_status_message_if(&sub.name, note, sub.binding_generation, outdated)
+            .await
+        {
+            warn!(subscription = %sub.name, error = %error, "supervisor: start note not written");
         }
     }
 

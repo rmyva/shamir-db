@@ -148,8 +148,9 @@ pub struct DropReplicationProfileOp {
     pub hmac: Option<String>,
 }
 
-/// Declare what the leader publishes: a set of [`ReplScope`]s that
-/// downstream subscribers may pull. `system/*` (users, roles, settings) is
+/// Declare what the leader advertises: a set of [`ReplScope`]s. It gives and
+/// limits no access: an account with the `replicator` flag may pull every
+/// repository it may read. `system/*` (users, roles, settings) is
 /// included by adding its scope explicitly — there is no separate
 /// "replicate accounts" op (§5.5 insight).
 ///

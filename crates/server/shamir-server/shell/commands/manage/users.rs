@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::GroupRef;
+use shamir_server::bootstrap::account_name;
 use zeroize::Zeroizing;
 
 use super::plan::{routing, send, Guard, Plan, Refusal, Reply, Work};
@@ -391,7 +392,8 @@ impl UserWork {
             } => {
                 let password = password.ok_or(ShellError::InvalidSecret)?;
                 let text = std::str::from_utf8(&password).map_err(|_| ShellError::InvalidSecret)?;
-                let shown = output::sanitize(&name);
+                // The server stores this form.
+                let shown = output::sanitize(account_name(&name).as_ref().unwrap_or(&name));
                 match database {
                     None => {
                         let secret = Zeroizing::new(text.to_owned());
@@ -424,9 +426,9 @@ impl UserWork {
             Self::Member { group, user, add } => {
                 let db = routing(db)?;
                 let users = sdk.list_users(db).await.map_err(request_error)?;
-                let principal = users
-                    .iter()
-                    .find(|entry| entry.name == user)
+                let named = |name: &str| users.iter().find(|entry| entry.name == name);
+                let principal = named(&user)
+                    .or_else(|| named(&account_name(&user).ok()?))
                     .map(|entry| entry.principal64)
                     .ok_or(ShellError::UnknownPrincipal)?;
                 let target = GroupRef::Name {

@@ -15,7 +15,7 @@ use crate::cursor_registry::retained_size;
 use crate::cursor_registry::{Cursor, CursorActivity, CursorRegistryError, PaginationMode};
 
 use super::budget::{
-    enforce_page_budget, error_response, reserve_page_budget_upfront, wrap_engine_err,
+    enforce_page_budget, error_response, page_info, reserve_page_budget_upfront, wrap_engine_err,
     wrap_table_lookup_err,
 };
 use super::fetch::resumes_by_id;
@@ -517,6 +517,8 @@ impl ShamirDbHandler {
             seek_key
         };
         let offset = page.records.len() as u64;
+        let total_count = page.pagination.as_ref().and_then(|info| info.total_count);
+        page.pagination = page_info(page.pagination.take(), page_size, 0, has_more, total_count);
 
         // CR-D4 (#785, N-4): mint `cursor_id` BEFORE the budget/size check
         // (instead of after, as it was pre-CR-D4) so the FULL `DbResponse`
@@ -607,6 +609,7 @@ impl ShamirDbHandler {
             state.seek_key = seek_key;
             state.tie_skip = tie_skip;
             state.offset = offset;
+            state.total_count = total_count;
             state.exhausted = !has_more;
             state.after_id = after_id;
         }

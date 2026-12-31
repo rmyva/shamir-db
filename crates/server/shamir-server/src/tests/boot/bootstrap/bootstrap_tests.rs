@@ -8,8 +8,8 @@ use shamir_connect::common::time::UnixNanos;
 use tempfile::TempDir;
 
 use crate::bootstrap::{
-    ensure_superuser, rotate_bootstrap_credential_to_random, BootstrapOutcome, BootstrapPolicy,
-    DEFAULT_BOOTSTRAP_NAME,
+    ensure_superuser, password_verifier, rotate_bootstrap_credential_to_random, BootstrapOutcome,
+    BootstrapPolicy, BOOTSTRAP_TOKEN_FILE, DEFAULT_BOOTSTRAP_NAME,
 };
 use crate::server_meta::ServerMetaStore;
 use crate::user_directory::FjallUserDirectory;
@@ -399,10 +399,7 @@ fn a_directory_with_a_superuser_gets_no_second_one() {
         }
     }
     assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
-    assert!(!dir
-        .path()
-        .join(crate::bootstrap::BOOTSTRAP_TOKEN_FILE)
-        .exists());
+    assert!(!dir.path().join(BOOTSTRAP_TOKEN_FILE).exists());
 }
 
 /// The token cannot be written: no account may stay behind that nobody can log
@@ -435,4 +432,129 @@ fn a_token_that_cannot_be_written_leaves_no_account() {
         panic!("expected a new account, got {created:?}");
     };
     assert_eq!(fs::read_to_string(&path).unwrap(), token);
+}
+
+/// The account and its superuser flag are one write: a failure before it leaves
+/// neither, and the next start creates both.
+#[test]
+fn a_first_superuser_that_cannot_be_stored_leaves_nothing() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = || {
+        ensure_superuser(
+            &user_dir,
+            dir.path(),
+            DEFAULT_BOOTSTRAP_NAME,
+            BootstrapPolicy::RandomToken(None),
+            &fast_kdf(),
+        )
+    };
+    let token_file = dir.path().join(BOOTSTRAP_TOKEN_FILE);
+
+    user_dir.inject_commit_fault(true);
+    ensure().expect_err("the write fails");
+    user_dir.inject_commit_fault(false);
+    assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
+    assert!(!token_file.exists());
+
+    assert!(matches!(ensure(), Ok(BootstrapOutcome::Created { .. })));
+    assert!(user_dir.has_superuser());
+}
+
+/// After a failed flush the account is there, so its password must stay
+/// readable, and it is a whole superuser.
+#[test]
+fn a_first_superuser_whose_flush_fails_is_whole_and_keeps_its_token() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = || {
+        ensure_superuser(
+            &user_dir,
+            dir.path(),
+            DEFAULT_BOOTSTRAP_NAME,
+            BootstrapPolicy::RandomToken(None),
+            &fast_kdf(),
+        )
+    };
+
+    user_dir.inject_persist_fault(true);
+    ensure().expect_err("the flush fails");
+    user_dir.inject_persist_fault(false);
+    assert_eq!(
+        user_dir.superuser_names().unwrap(),
+        [DEFAULT_BOOTSTRAP_NAME]
+    );
+    let token = fs::read(dir.path().join(BOOTSTRAP_TOKEN_FILE)).expect("the token file");
+    let record = user_dir.lookup_by_name(DEFAULT_BOOTSTRAP_NAME).unwrap();
+    let by_token = DerivedKeys::derive(&token, &record.salt, &record.kdf_params).unwrap();
+    assert_eq!(record.stored_key.0, by_token.stored_key.0);
+
+    assert!(matches!(ensure(), Ok(BootstrapOutcome::AlreadyExists)));
+    user_dir
+        .remove(DEFAULT_BOOTSTRAP_NAME)
+        .expect_err("it is counted, so the last superuser cannot be dropped");
+}
+
+/// What a start that stopped between two writes left behind in earlier
+/// versions: the account is there and nobody is a superuser. The start says so,
+/// and one under another name makes the first superuser.
+#[test]
+fn an_account_without_any_superuser_is_reported_and_another_name_helps() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = |name: &str| {
+        ensure_superuser(
+            &user_dir,
+            dir.path(),
+            name,
+            BootstrapPolicy::Password(b"hunter2"),
+            &fast_kdf(),
+        )
+        .expect("ensure")
+    };
+    let half_made = password_verifier(b"lost", &fast_kdf()).unwrap();
+    user_dir
+        .insert(DEFAULT_BOOTSTRAP_NAME.to_string(), half_made)
+        .unwrap();
+
+    assert!(matches!(
+        ensure(DEFAULT_BOOTSTRAP_NAME),
+        BootstrapOutcome::NoSuperuser
+    ));
+    assert!(!user_dir.has_superuser(), "no right is given to it");
+
+    assert!(matches!(ensure("rescue"), BootstrapOutcome::Created { .. }));
+    assert_eq!(user_dir.superuser_names().unwrap(), ["rescue"]);
+    assert!(matches!(
+        ensure(DEFAULT_BOOTSTRAP_NAME),
+        BootstrapOutcome::AlreadyExists
+    ));
+}
+
+/// The login looks for the common form of a name, so the account is stored
+/// under it, and a second start finds it.
+#[test]
+fn the_first_superuser_is_stored_under_the_name_a_login_uses() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let ensure = |name: &str| {
+        ensure_superuser(
+            &user_dir,
+            dir.path(),
+            name,
+            BootstrapPolicy::Password(b"hunter2"),
+            &fast_kdf(),
+        )
+    };
+
+    assert!(matches!(
+        ensure("Admin"),
+        Ok(BootstrapOutcome::Created { .. })
+    ));
+    assert_eq!(user_dir.superuser_names().unwrap(), ["admin"]);
+    assert!(matches!(
+        ensure("ADMIN"),
+        Ok(BootstrapOutcome::AlreadyExists)
+    ));
+    assert!(ensure("").is_err(), "no login can have this name");
 }

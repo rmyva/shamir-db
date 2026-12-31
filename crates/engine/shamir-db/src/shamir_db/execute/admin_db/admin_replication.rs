@@ -134,10 +134,11 @@ impl ShamirAdminExecutor {
         self.create_repl_row(
             &table,
             "replication_profiles",
-            "replication profile",
             &name,
             "streams",
             &op.streams,
+            "a replication profile of this name has other streams: create one under a new name \
+             and choose it with `set_profile`",
         )
         .await?;
         Ok(admin_result(mpack!({
@@ -241,10 +242,11 @@ impl ShamirAdminExecutor {
         self.create_repl_row(
             &table,
             "publications",
-            "publication",
             &name,
             "scopes",
             &op.scopes,
+            "a publication of this name has other scopes: drop it and create it again, or use a \
+             new name",
         )
         .await?;
         Ok(admin_result(mpack!({
@@ -828,16 +830,17 @@ impl ShamirAdminExecutor {
 
     /// Create the row `name` of a replication catalogue; `content` is its one
     /// other field, `field`. A name never gets other content: the same content
-    /// is a success, other content is refused. The caller holds replication
-    /// control, so of two requests at one time the second sees the first.
+    /// is a success, other content is refused with `taken`. The caller holds
+    /// replication control, so of two requests at one time the second sees the
+    /// first.
     async fn create_repl_row<T>(
         &self,
         table: &TableManager,
         catalogue: &str,
-        what: &str,
         name: &str,
         field: &str,
         content: &T,
+        taken: &str,
     ) -> Result<(), BatchError>
     where
         T: Serialize + DeserializeOwned + PartialEq,
@@ -845,20 +848,13 @@ impl ShamirAdminExecutor {
         let err = |e: DbError| batch_err(e.to_string());
         let store = self.shamir.system_store();
         let rows = Self::read_all(table, catalogue).await.map_err(err)?;
-        let taken = rows
+        let existing = rows
             .iter()
             .find(|row| row.get("name").and_then(|value| value.as_str()) == Some(name));
-        if let Some(row) = taken {
+        if let Some(row) = existing {
             let stored = row.get(field).map(from_query_value::<T>);
             if !matches!(stored, Some(Ok(stored)) if stored == *content) {
-                return Err(BatchError::query_coded(
-                    "",
-                    "already_exists",
-                    format!(
-                        "{what} '{name}' already exists with other content: drop it first or \
-                         use a new name"
-                    ),
-                ));
+                return Err(BatchError::query_coded("", "already_exists", taken));
             }
         } else {
             let mut record = crate::types::common::new_map();

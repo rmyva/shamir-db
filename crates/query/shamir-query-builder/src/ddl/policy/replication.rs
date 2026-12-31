@@ -167,8 +167,9 @@ impl TryIntoBatchOp for DropReplicationProfile {
 // create_publication
 // ============================================================================
 
-/// Declare a publication that downstream subscribers may pull. It does not
-/// replace: under a taken name the server refuses other scopes.
+/// Declare a publication: the scopes a leader advertises. It gives and limits no
+/// access. It does not replace: under a taken name the server refuses other
+/// scopes.
 pub fn publication(name: impl Into<String>) -> PublicationBuilder {
     PublicationBuilder {
         name: name.into(),

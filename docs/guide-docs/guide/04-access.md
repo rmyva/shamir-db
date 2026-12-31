@@ -31,6 +31,13 @@ created.name;    // 'alice'
 created.user_id; // Uint8Array(16)
 ```
 
+The name is stored in lower case and in its common Unicode form, exactly as the
+login looks for it: `Alice` is stored as `alice`, and `created.name` says so. A
+later request about the account finds it under both spellings. If the name is
+taken, the answer is `user_exists`; a name with a space or a control character is
+`invalid_username`. `internal` means that the server cannot say whether the user
+was stored: look at the list of users before you try again.
+
 The server assigns the user a random 64-bit `principal64` (a projection of the
 16-byte `user_id`, NOT a hash of the name). This ID is used in `chown`,
 `addGroupMember`/`removeGroupMember` and so on. The client cannot compute it
@@ -456,8 +463,8 @@ entries). Do not keep in them anything that other functions must not see.
 
 **Replicator and repository rights.** An account with the `replicator` flag and
 `r` on a repository receives the whole change stream of that repository: every
-table, whatever the mode of the table. Grant it only to a replica that may hold
-all of that data.
+table, whatever the mode of the table. A publication does not limit it. Grant it
+only to a replica that may hold all of that data.
 
 **Dropping a user.** A user who still owns databases, repositories, tables,
 functions, function folders, groups or validators is not dropped. The refusal

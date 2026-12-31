@@ -3,8 +3,8 @@
 //!
 //! On clean install the user directory is empty, so no client can log in.
 //! [`ensure_superuser`] writes a single SCRAM record (Argon2id-derived
-//! `stored_key` + `server_key` from the supplied password, with the role
-//! `superuser`) iff the directory currently holds no entry for that name and
+//! `stored_key` + `server_key` from the supplied password, with the superuser
+//! flag) iff the directory currently holds no entry for that name and
 //! no superuser at all.
 //!
 //! Idempotent: a subsequent boot with the same password is a no-op. A
@@ -43,6 +43,7 @@ use shamir_connect::common::crypto::try_random_array;
 use shamir_connect::common::error::{Error as ConnectError, Result as ConnectResult};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::scram::DerivedKeys;
+use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::user_record::UserRecord;
 use shamir_private_dir::create_secret_file;
@@ -82,6 +83,10 @@ pub enum BootstrapOutcome {
     /// The directory already contained an entry for `name`; nothing was
     /// touched.
     AlreadyExists,
+    /// The directory already contained an entry for `name`, which is no
+    /// superuser, and no other account is one either; nothing was touched.
+    /// Nobody can administer the server.
+    NoSuperuser,
     /// There is no `name`, but the directory already has these superusers;
     /// nothing was touched. The bootstrap path only creates the first one.
     SuperuserExists {
@@ -111,7 +116,13 @@ pub enum BootstrapError {
     Io(#[from] std::io::Error),
 }
 
-/// Make sure `dir` has a first superuser. See module docs for semantics.
+/// The form of `name` a login looks for; the account is stored under it.
+pub fn account_name(name: &str) -> ConnectResult<String> {
+    Ok(NormalizedUsername::from_raw(name)?.as_str().to_owned())
+}
+
+/// Make sure `dir` has a first superuser, stored under the [`account_name`] of
+/// `name`. See module docs for semantics.
 ///
 /// `data_dir` is only used in `RandomToken` mode (to place the token
 /// file). The `kdf` params control the Argon2id cost — pass the same
@@ -124,10 +135,15 @@ pub fn ensure_superuser(
     policy: BootstrapPolicy<'_>,
     kdf: &KdfParams,
 ) -> Result<BootstrapOutcome, BootstrapError> {
+    let name = account_name(name)?;
     // Existence, not password login: an account that is quarantined or uses
     // keys only is hidden from `lookup_by_name`.
-    if dir.user_id(name).is_some() {
-        return Ok(BootstrapOutcome::AlreadyExists);
+    if dir.user_id(&name).is_some() {
+        return Ok(if dir.has_superuser() {
+            BootstrapOutcome::AlreadyExists
+        } else {
+            BootstrapOutcome::NoSuperuser
+        });
     }
     let names = dir.superuser_names()?;
     if !names.is_empty() {
@@ -176,8 +192,10 @@ pub fn ensure_superuser(
         None
     };
 
-    if let Err(error) = insert_superuser(dir, name, record) {
-        if let Some(path) = &token_path {
+    if let Err(error) = dir.insert_superuser(name.clone(), record) {
+        // After a failed fsync the account is there all the same, and the token
+        // is its password.
+        if let Some(path) = token_path.filter(|_| dir.user_id(&name).is_none()) {
             let _ = fs::remove_file(path);
         }
         return Err(error.into());
@@ -205,23 +223,6 @@ pub(crate) fn password_verifier(password: &[u8], kdf: &KdfParams) -> ConnectResu
         kdf_params: *kdf,
         tickets_invalid_before_ns: 0,
     })
-}
-
-/// Insert a fresh user and grant it superuser status. The superuser flag
-/// can't be set in a single transaction via the [`UserDirectory`] trait
-/// (see comment in [`FjallUserDirectory::insert`]), so this helper does
-/// `insert` + `set_superuser`.
-///
-/// Task #557: previously this helper was `insert_with_role(.., "superuser")`
-/// which went through `update_roles` — but task #557 reserves the literal
-/// `"superuser"` string at the directory write boundary, so the superuser
-/// flag is now flipped via the dedicated `set_superuser` method instead.
-fn insert_superuser(dir: &FjallUserDirectory, name: &str, record: UserRecord) -> ConnectResult<()> {
-    dir.insert(name.to_string(), record)?;
-    // now_ns=0: grant without bumping the validity epoch (no existing
-    // sessions can be invalidated on a fresh install anyway).
-    dir.set_superuser(name, true, 0)?;
-    Ok(())
 }
 
 /// CR-A6: rotate `username`'s SCRAM credential to a fresh, random,

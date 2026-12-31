@@ -1,11 +1,11 @@
 //! Admin-mutation inherent methods on
 //! [`FjallUserDirectory`](super::FjallUserDirectory): user creation
-//! (`insert_with_roles`, `insert_with_scope`, `insert_disabled_import`),
-//! removal (`remove`), and privilege changes (`set_superuser`,
-//! `set_replicator`). Split out
-//! of `directory.rs` to stay under the 1000-line layout cap; declared as
-//! a child module of `directory` so it can see the type's private
-//! fields, mirroring the `table_manager/operations` split pattern.
+//! (`insert_with_roles`, `insert_with_scope`, `insert_superuser`,
+//! `insert_disabled_import`), removal (`remove`), and privilege changes
+//! (`set_superuser`, `set_replicator`). Split out of `directory.rs` to stay
+//! under the 1000-line layout cap; declared as a child module of `directory` so
+//! it can see the type's private fields, mirroring the
+//! `table_manager/operations` split pattern.
 
 use std::sync::atomic::Ordering;
 
@@ -20,6 +20,14 @@ use shamir_types::access::principal64;
 
 pub(super) mod reserved_roles;
 use reserved_roles::refuse_reserved_roles;
+
+/// The refusal of a name that an account has already.
+const NAME_TAKEN: &str = "username exists";
+
+/// Whether `error` refused a new account because its name is taken.
+pub fn is_name_taken(error: &Error) -> bool {
+    matches!(error, Error::InvalidInput(NAME_TAKEN))
+}
 
 impl FjallUserDirectory {
     /// Permanently delete a user account: all three keyspaces, atomically.
@@ -305,6 +313,7 @@ impl FjallUserDirectory {
     /// of which `shamir-connect`'s SCRAM-only `UserRecord` can carry. All of
     /// it is one durable write: a refusal or a crash never leaves a user
     /// without its roles. A reserved name among the roles is refused first.
+    /// After a storage error the user may be there, whole.
     pub fn insert_with_roles(
         &self,
         username: String,
@@ -313,6 +322,22 @@ impl FjallUserDirectory {
         database: Option<String>,
     ) -> Result<[u8; 16]> {
         refuse_reserved_roles(&roles)?;
+        self.insert_account(username, &record, roles, false, database)
+    }
+
+    /// Insert a fresh superuser: the account and its flag are one durable write.
+    pub fn insert_superuser(&self, username: String, record: UserRecord) -> Result<[u8; 16]> {
+        self.insert_account(username, &record, Vec::new(), true, None)
+    }
+
+    fn insert_account(
+        &self,
+        username: String,
+        record: &UserRecord,
+        roles: Vec<String>,
+        superuser: bool,
+        database: Option<String>,
+    ) -> Result<[u8; 16]> {
         let _guard = self.write_lock.lock();
 
         let exists = self
@@ -320,7 +345,7 @@ impl FjallUserDirectory {
             .contains_key(username.as_bytes())
             .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))?;
         if exists {
-            return Err(Error::InvalidInput("username exists"));
+            return Err(Error::InvalidInput(NAME_TAKEN));
         }
 
         // Mint a user_id whose 63-bit principal64 projection is non-zero and
@@ -330,7 +355,7 @@ impl FjallUserDirectory {
         let projected = principal64(user_id);
         let pkey = projected.to_be_bytes();
 
-        let persisted = PersistedUser::from_record(user_id, &record, roles, false, database);
+        let persisted = PersistedUser::from_record(user_id, record, roles, superuser, database);
         let bytes = rmp_serde::to_vec_named(&persisted)
             .map_err(|e| Error::Encoding(format!("rmp encode: {e}")))?;
 
@@ -340,13 +365,17 @@ impl FjallUserDirectory {
         batch.insert(&self.users, username.as_bytes(), bytes.as_slice());
         batch.insert(&self.user_id_index, &user_id[..], username.as_bytes());
         batch.insert(&self.principal64_index, &pkey[..], username.as_bytes());
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.commit_batch(batch)?;
+        self.commit_unsynced(batch)?;
 
-        // Populate the cache so the hot-path lookup sees this user immediately.
-        // New users start at tickets_invalid_before_ns = 0 (no invalidation).
+        // The user can be seen from here on, whatever the fsync says. New users
+        // start at tickets_invalid_before_ns = 0 (no invalidation).
         self.update_cache(&user_id, persisted.tickets_invalid_before_ns);
+        if superuser {
+            self.superuser_count.fetch_add(1, Ordering::Relaxed);
+        }
 
+        // Spec §3.5 / §6.2: fsync before returning.
+        self.persist_sync()?;
         Ok(user_id)
     }
 
@@ -372,7 +401,7 @@ impl FjallUserDirectory {
             .contains_key(username.as_bytes())
             .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))?;
         if exists {
-            return Err(Error::InvalidInput("username exists"));
+            return Err(Error::InvalidInput(NAME_TAKEN));
         }
 
         let user_id = self.mint_unique_user_id()?;

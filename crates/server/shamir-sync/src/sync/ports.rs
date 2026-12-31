@@ -11,12 +11,16 @@ use std::sync::Arc;
 use shamir_connect::common::error::{EnvironmentError, Error};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
-use shamir_db::{PortError, PrincipalInfo, PrincipalResolver, UserAdminPort};
+use shamir_connect::common::username::NormalizedUsername;
+use shamir_connect::server::admin::UserDirectory as _;
+use shamir_db::{PortError, PortErrorKind, PrincipalInfo, PrincipalResolver, UserAdminPort};
 use shamir_server_security::background::JobKind;
 
 use shamir_server_security::user_directory::{
-    derive_scram_record_gated, refuse_reserved_roles, ScramDerivationError, ScramDerivationGate,
+    derive_scram_record_gated, is_name_taken, refuse_reserved_roles, ScramDerivationError,
+    ScramDerivationGate, UserDirectoryState,
 };
+use shamir_types::access::principal64;
 
 use crate::user_directory::FjallUserDirectory;
 
@@ -81,24 +85,58 @@ impl DirectoryPorts {
             .ok_or_else(|| PortError::server_busy("the server is shutting down"))?;
         tokio::task::spawn_blocking(job.cover_blocking(move || op(&dir)))
             .await
-            .map_err(|error| PortError::other(error.to_string()))?
-            .map_err(|error| match error {
-                Error::UserNotFound => PortError::user_not_found(error.to_string()),
-                other => PortError::other(other.to_string()),
-            })
+            .map_err(|error| PortError::new(PortErrorKind::Storage, error.to_string()))?
+            .map_err(port_error)
+    }
+
+    /// [`Self::write`] on the account called `name`, given the name it is
+    /// stored under.
+    async fn write_account(
+        &self,
+        name: &str,
+        op: impl FnOnce(&FjallUserDirectory, &str) -> Result<bool, Error> + Send + 'static,
+    ) -> Result<(), PortError> {
+        let name = name.to_owned();
+        self.write(move |dir| {
+            let stored = dir.stored_name(&name)?.ok_or(Error::UserNotFound)?;
+            op(dir, &stored).map(drop)
+        })
+        .await
+    }
+}
+
+fn port_error(error: Error) -> PortError {
+    let kind = match &error {
+        Error::UserNotFound => PortErrorKind::UserNotFound,
+        Error::InvalidUsername(_) => PortErrorKind::InvalidUsername,
+        taken if is_name_taken(taken) => PortErrorKind::UserExists,
+        Error::Encoding(_) | Error::StorageFailed => PortErrorKind::Storage,
+        _ => PortErrorKind::Other,
+    };
+    PortError::new(kind, error.to_string())
+}
+
+fn principal((principal64, state): (u64, UserDirectoryState)) -> PrincipalInfo {
+    PrincipalInfo {
+        principal64,
+        name: state.username,
+        user_id: state.user_id,
+        database: state.database,
+        superuser: state.superuser,
     }
 }
 
 impl PrincipalResolver for DirectoryPorts {
     fn resolve(&self, principal64_key: u64) -> Option<PrincipalInfo> {
-        let st = self.dir.resolve_by_principal64(principal64_key)?;
-        Some(PrincipalInfo {
-            principal64: principal64_key,
-            name: st.username,
-            user_id: st.user_id,
-            database: st.database,
-            superuser: st.superuser,
-        })
+        let state = self.dir.resolve_by_principal64(principal64_key)?;
+        Some(principal((principal64_key, state)))
+    }
+
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        let stored = self.dir.stored_name(name).ok().flatten()?;
+        let user_id = self.dir.user_id(&stored)?;
+        let state = self.dir.state_by_user_id(&user_id)?;
+        Some(principal((principal64(user_id), state)))
     }
 
     fn list(&self) -> Vec<PrincipalInfo> {
@@ -106,16 +144,7 @@ impl PrincipalResolver for DirectoryPorts {
             Ok(v) => v,
             Err(_) => return Vec::new(),
         };
-        entries
-            .into_iter()
-            .map(|(principal64, st)| PrincipalInfo {
-                principal64,
-                name: st.username,
-                user_id: st.user_id,
-                database: st.database,
-                superuser: st.superuser,
-            })
-            .collect()
+        entries.into_iter().map(principal).collect()
     }
 }
 
@@ -130,7 +159,10 @@ impl UserAdminPort for DirectoryPorts {
     ) -> Result<[u8; 16], PortError> {
         // The directory refuses a reserved name too; asking first spares the
         // expensive derivation.
-        refuse_reserved_roles(&roles).map_err(|error| PortError::other(error.to_string()))?;
+        refuse_reserved_roles(&roles).map_err(port_error)?;
+        // The login looks for this form of the name, and so does every request
+        // about the account.
+        let name = NormalizedUsername::from_raw(name).map_err(port_error)?;
         // Argon2id derivation reuses the shared gated helper factored out
         // of `create_scram_user` (task #559 brief §3: don't duplicate a
         // third time), routed through the boot's derivation gate so the
@@ -143,10 +175,10 @@ impl UserAdminPort for DirectoryPorts {
                     ScramDerivationError::Busy => PortError::server_busy(error.to_string()),
                     ScramDerivationError::Failed(msg) => PortError::other(msg),
                 })?;
-        // The user and its roles are one write: a failure leaves neither.
-        self.dir
-            .insert_with_roles(name.to_string(), record, roles, database)
-            .map_err(|error| PortError::other(error.to_string()))
+        self.write(move |dir| {
+            dir.insert_with_roles(name.as_str().to_owned(), record, roles, database)
+        })
+        .await
     }
 
     async fn drop_user(&self, name: &str) -> Result<bool, PortError> {
@@ -156,22 +188,21 @@ impl UserAdminPort for DirectoryPorts {
 
     async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        let (user, role) = (user.to_owned(), role.to_owned());
-        self.write(move |dir| dir.grant_role(&user, &role, now_ns).map(drop))
+        let role = role.to_owned();
+        self.write_account(user, move |dir, user| dir.grant_role(user, &role, now_ns))
             .await
     }
 
     async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        let (user, role) = (user.to_owned(), role.to_owned());
-        self.write(move |dir| dir.revoke_role(&user, &role, now_ns).map(drop))
+        let role = role.to_owned();
+        self.write_account(user, move |dir, user| dir.revoke_role(user, &role, now_ns))
             .await
     }
 
     async fn set_superuser(&self, user: &str, on: bool) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        let user = user.to_owned();
-        self.write(move |dir| dir.set_superuser(&user, on, now_ns).map(drop))
+        self.write_account(user, move |dir, user| dir.set_superuser(user, on, now_ns))
             .await
     }
 }

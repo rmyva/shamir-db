@@ -251,7 +251,10 @@ impl ReplicationCli {
                 )
             }
             Self::PublicationDrop { name, yes } => {
-                let loss = format!("the publication {name}; its subscribers stop receiving");
+                let loss = format!(
+                    "the publication {name}; running replicas keep receiving, their access ends \
+                     with `user replicator NAME off` or without `r` on the repository"
+                );
                 let op = ddl::drop_publication(name)
                     .hmac(String::new())
                     .build()

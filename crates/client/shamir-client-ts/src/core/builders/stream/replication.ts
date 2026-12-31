@@ -96,9 +96,9 @@ export function dropReplicationProfile(signer: HmacSigner, name: string): DropRe
 // ── Publication ops ─────────────────────────────────────────────────
 
 /**
- * Declare a publication — a set of `ReplScope`s that downstream subscribers
- * may pull. It does not replace: under a taken name the server refuses other
- * scopes. Wire shape: `{ create_publication: name, scopes: [...] }`.
+ * Declare a publication — the `ReplScope`s a leader advertises. It gives and
+ * limits no access. It does not replace: under a taken name the server refuses
+ * other scopes. Wire shape: `{ create_publication: name, scopes: [...] }`.
  */
 export function publication(
   name: string,

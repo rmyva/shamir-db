@@ -16,9 +16,9 @@
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
 use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
-use crate::shamir_db::gateway::ports::PortErrorKind;
 use crate::types::value::QueryValue;
 use crate::DbResult;
+use shamir_types::access::principal64;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
@@ -55,19 +55,23 @@ impl ShamirAdminExecutor {
                 "user administration is not configured on this server".to_string(),
             ));
         };
-        port.create_user(
-            &op.create_user,
-            op.password.reveal(),
-            op.roles.clone(),
-            op.database.clone(),
-        )
-        .await
-        .map_err(|e| match e.kind() {
-            PortErrorKind::ServerBusy => err_code("server_busy", e.to_string()),
-            _ => err_code("query", e.to_string()),
-        })?;
+        let user_id = port
+            .create_user(
+                &op.create_user,
+                op.password.reveal(),
+                op.roles.clone(),
+                op.database.clone(),
+            )
+            .await
+            .map_err(|e| err_code(e.code(), e.to_string()))?;
+        // The directory may have stored the name in another form.
+        let stored = self
+            .shamir
+            .principal_resolver()
+            .and_then(|resolver| resolver.resolve(principal64(user_id)));
+        let name = stored.map_or_else(|| op.create_user.clone(), |user| user.name);
         Ok(admin_result(mpack!({
-            "created_user": @(QueryValue::Str(op.create_user.clone())),
+            "created_user": @(QueryValue::Str(name)),
         })))?
     }
 
@@ -180,12 +184,9 @@ impl ShamirAdminExecutor {
             ));
         }
         let existed = port
-            .drop_user(&op.drop_user)
+            .drop_user(&user.name)
             .await
-            .map_err(|e| match e.kind() {
-                PortErrorKind::ServerBusy => err_code("server_busy", e.to_string()),
-                _ => err_code("query", e.to_string()),
-            })?;
+            .map_err(|e| err_code(e.code(), e.to_string()))?;
         Ok(admin_result(mpack!({
             "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
             "existed": @(QueryValue::Bool(existed)),
@@ -222,18 +223,8 @@ impl ShamirAdminExecutor {
         // shamir-db-level lock would be redundant double-locking (harmless
         // but dead weight).
         //
-        // Surface `not_found` for an unknown target user (mirrors the
-        // pre-#559 handler's explicit code + `set_superuser`'s precedent) and
-        // `server_busy` for a retryable refusal; any other directory error
-        // falls back to the generic `query`.
         if let Err(e) = port.grant_role(&op.user, &op.grant_role).await {
-            let msg = e.to_string();
-            let code = match e.kind() {
-                PortErrorKind::UserNotFound => "not_found",
-                PortErrorKind::ServerBusy => "server_busy",
-                PortErrorKind::Other => "query",
-            };
-            return Err(err_code(code, msg));
+            return Err(err_code(e.code(), e.to_string()));
         }
         Ok(admin_result(mpack!({
             "granted_role": @(QueryValue::Str(op.grant_role.clone())),
@@ -266,13 +257,7 @@ impl ShamirAdminExecutor {
             ));
         };
         if let Err(e) = port.revoke_role(&op.user, &op.revoke_role).await {
-            let msg = e.to_string();
-            let code = match e.kind() {
-                PortErrorKind::UserNotFound => "not_found",
-                PortErrorKind::ServerBusy => "server_busy",
-                PortErrorKind::Other => "query",
-            };
-            return Err(err_code(code, msg));
+            return Err(err_code(e.code(), e.to_string()));
         }
         Ok(admin_result(mpack!({
             "revoked_role": @(QueryValue::Str(op.revoke_role.clone())),

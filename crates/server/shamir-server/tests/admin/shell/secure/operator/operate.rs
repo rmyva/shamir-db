@@ -51,6 +51,10 @@ fn shell_operator_tools() {
     assert_eq!(publications["publications"][0]["name"], "feed");
     ok(&fixture, &["replication", "status"]);
     asks_first(&fixture, &["replication", "publication-drop", "feed"]);
+    // A publication gives no access, so dropping it cuts no replica off.
+    let asked = run(&fixture, &["replication", "publication-drop", "feed"]);
+    let question = String::from_utf8_lossy(&asked.stderr);
+    assert!(question.contains("keep receiving"), "{question}");
     ok(
         &fixture,
         &["replication", "publication-drop", "feed", "--yes"],

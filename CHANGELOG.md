@@ -94,6 +94,12 @@ What changed for those who built from source before is in
   `grant_role` and in `revoke_role`. Granting `replicator` and revoking either of them was
   answered with a success and changed no right. Use `set_superuser` and `set_replicator`
   (#2840).
+- `create_user` in a batch stores the name as `create_scram_user` and the login do: in
+  lower case and in its common Unicode form. Its reply has the stored name. Before,
+  `Alice` was stored as it was sent, and nobody could log in to it. A taken name is
+  refused with `user_exists` (before: `invalid_request`), a name no login can have with
+  `invalid_username`. The name of `--bootstrap-user` is stored in the same form. Rust:
+  `CreateUserInput` of `shamir-connect` has no `roles` any more; they were dropped (#2854).
 - TypeScript and Node clients: `undefined` in the key of an `upsert`, and as a record of an
   `insert`, is refused before anything is sent. It was sent as `null`, and such a key finds
   the record another program has stored with `null` there. A field of a record left
@@ -153,6 +159,23 @@ What changed for those who built from source before is in
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).
+- A user operation whose write fails in the storage is answered with `internal`, because
+  the user may be stored all the same. Before, it was `invalid_request`, which says that
+  nothing was changed (#2840).
+- The first superuser and its flag are one write. Before, a start that stopped between the
+  two left a server without any superuser and said nothing. A start that finds such a server
+  now warns and names the way out: one start with another `--bootstrap-user` (#2840).
+- Requests of an administrator about a user find the account under any spelling of its name:
+  `drop_user`, `grant_role`, `revoke_role`, `set_superuser`, `set_replicator`, the offline
+  commands `recover-superuser` and `release-quarantine`, `rights chown` and `group add` of
+  the shell, `resolvePrincipal` of the TypeScript client. The server names in its log, when
+  it starts, the accounts that no login can find, and the accounts that lost the role label
+  `replicator` without having the flag (#2854, #2840).
+- A subscription that does not start says why in `status_message` (`start failed: ...`), until
+  it starts. Before, only the log of the follower did (#2842).
+- The page information of a cursor page: `page_size` was one too high, `has_next` could be
+  false before the last page, and with `count_total` a later page could count only the rows
+  behind the previous one (#2854).
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran

@@ -87,6 +87,13 @@ impl FjallUserDirectory {
 
     /// Commit `batch` and fsync it.
     pub(super) fn commit_batch(&self, batch: OwnedWriteBatch) -> Result<()> {
+        self.commit_unsynced(batch)?;
+        self.persist_sync()
+    }
+
+    /// Commit `batch`. An error means that nothing of it was stored; the caller
+    /// goes on with [`Self::persist_sync`], whose error comes too late for that.
+    pub(super) fn commit_unsynced(&self, batch: OwnedWriteBatch) -> Result<()> {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.commit_fault.load(Ordering::SeqCst) {
             return Err(Error::Encoding(
@@ -95,8 +102,7 @@ impl FjallUserDirectory {
         }
         batch
             .commit()
-            .map_err(|e| Error::Encoding(format!("fjall: batch commit: {e}")))?;
-        self.persist_sync()
+            .map_err(|e| Error::Encoding(format!("fjall: batch commit: {e}")))
     }
 
     /// Fsync the journal.

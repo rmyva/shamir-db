@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use shamir_connect::common::error::{Error, Result};
+use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::admin::{ActiveKeys, UserDirectory};
 use shamir_connect::server::changepw::ChangePwApply;
 use shamir_connect::server::user_record::UserRecord;
@@ -28,12 +29,17 @@ use super::record::{
 use crate::auth_keys::record::{AUTH_KEYS_KEYSPACE, AUTH_KEY_AUDIT_KEYSPACE};
 
 // Admin-mutation methods (`remove`, `set_superuser`, `set_replicator`,
-// `insert_with_roles`, `insert_with_scope`, `insert_disabled_import`) live in
-// this child module — a descendant of `directory`, so it sees the type's
-// private fields (same pattern as `table_manager/operations`).
+// `insert_with_roles`, `insert_with_scope`, `insert_superuser`,
+// `insert_disabled_import`) live in this child module — a descendant of
+// `directory`, so it sees the type's private fields (same pattern as
+// `table_manager/operations`).
 mod directory_admin;
+pub use directory_admin::is_name_taken;
 pub use directory_admin::reserved_roles::refuse_reserved_roles;
 use directory_admin::reserved_roles::reserved_role;
+
+/// Most account names in one warning of [`FjallUserDirectory::open`].
+const NAMES_IN_A_WARNING: usize = 16;
 
 // Key-administration methods (enroll/revoke/list, credential flags) live
 // in this child module — another descendant of `directory`, so it sees the
@@ -88,9 +94,9 @@ pub struct FjallUserDirectory {
     /// unknown from known via [`FjallUserDirectory::state_by_user_id`]).
     tickets_cache: SccHashMap<[u8; 16], AtomicU64, THasher>,
     /// Count of persisted users with `superuser == true`, warmed once at
-    /// `open()` and maintained by `remove()`. Guards the last-superuser
-    /// removal in [`FjallUserDirectory::remove`]. `Relaxed` ordering is safe:
-    /// the only mutators are `remove()` (under `write_lock`) and the
+    /// `open()` and maintained by every writer of the flag. Guards the
+    /// last-superuser removal in [`FjallUserDirectory::remove`]. `Relaxed`
+    /// ordering is safe: the only mutators run under `write_lock`, except the
     /// single-threaded `open()` warm.
     superuser_count: AtomicU64,
     /// Keyspace for per-user authentication-key records (`auth_keys_v1`).
@@ -244,6 +250,8 @@ impl FjallUserDirectory {
         let mut migrate_batch = db.batch();
         let mut migrations = 0u32;
         let mut superuser_count = 0u64;
+        let mut lost_labels = Vec::new();
+        let mut unreachable = Vec::new();
 
         for guard in users.iter() {
             let (username_bytes, blob) = match guard.into_inner() {
@@ -258,8 +266,12 @@ impl FjallUserDirectory {
             // Migrate the legacy "superuser" role string → flag. Idempotent:
             // an already-migrated record has no reserved string, so this
             // `any` check is false on the second boot. "replicator" is only
-            // removed: a grant of it was once accepted and never gave access.
+            // removed: it gave access until the flag took its place, and nothing
+            // since then, so whoever relied on it is told.
             if user.roles.iter().any(|r| reserved_role(r).is_some()) {
+                if !user.replicator && user.roles.iter().any(|r| r == "replicator") {
+                    lost_labels.push(String::from_utf8_lossy(username_bytes.as_ref()).into_owned());
+                }
                 user.superuser |= user.roles.iter().any(|r| r == "superuser");
                 user.roles.retain(|r| reserved_role(r).is_none());
                 let new_bytes = rmp_serde::to_vec_named(&user).map_err(|e| {
@@ -270,6 +282,15 @@ impl FjallUserDirectory {
                 })?;
                 migrate_batch.insert(users, username_bytes.as_ref(), new_bytes.as_slice());
                 migrations += 1;
+            }
+
+            // A login looks for the common form only. An imported identity never
+            // logs in.
+            let name = String::from_utf8_lossy(username_bytes.as_ref());
+            let reachable =
+                NormalizedUsername::from_raw(&name).is_ok_and(|common| common.as_str() == name);
+            if !reachable && !user.disabled {
+                unreachable.push(name.into_owned());
             }
 
             if let Some(id) = user.user_id_array() {
@@ -286,8 +307,50 @@ impl FjallUserDirectory {
             // Spec §3.5 / §6.2: fsync the re-encoding before returning.
             db.persist(PersistMode::SyncAll)?;
         }
+        if !lost_labels.is_empty() {
+            tracing::warn!(
+                accounts = lost_labels.len(),
+                first = ?&lost_labels[..lost_labels.len().min(NAMES_IN_A_WARNING)],
+                "user directory: the role label `replicator` was removed from these accounts; it \
+                 gives no access. An account that shall replicate needs `user replicator NAME on`",
+            );
+        }
+        if !unreachable.is_empty() {
+            tracing::warn!(
+                accounts = unreachable.len(),
+                first = ?&unreachable[..unreachable.len().min(NAMES_IN_A_WARNING)],
+                "user directory: nobody can log in to these accounts, because a login looks for \
+                 the name in lower case and in its common Unicode form. Drop them under the name \
+                 shown here and create them again",
+            );
+        }
 
         Ok(superuser_count)
+    }
+
+    /// The name under which the account called `name` is stored: exactly `name`,
+    /// else its common form, which a login uses and new accounts are stored
+    /// under. An account from before that rule is found by its exact name only.
+    pub fn stored_name(&self, name: &str) -> Result<Option<String>> {
+        if self.has_name(name)? {
+            return Ok(Some(name.to_owned()));
+        }
+        let Ok(common) = NormalizedUsername::from_raw(name) else {
+            return Ok(None);
+        };
+        let common = common.as_str();
+        Ok(self.has_name(common)?.then(|| common.to_owned()))
+    }
+
+    fn has_name(&self, name: &str) -> Result<bool> {
+        self.users
+            .contains_key(name.as_bytes())
+            .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))
+    }
+
+    /// Whether any account is a superuser.
+    pub fn has_superuser(&self) -> bool {
+        self.superuser_count.load(Ordering::Relaxed) > 0
     }
 
     /// `tickets_invalid_before_ns` lookup keyed by `user_id` — used by the

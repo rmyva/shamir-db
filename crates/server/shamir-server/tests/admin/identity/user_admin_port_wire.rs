@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 // Fixtures
 // ---------------------------------------------------------------------------
 
-fn fast_kdf() -> KdfParams {
+pub(super) fn fast_kdf() -> KdfParams {
     KdfParams {
         memory_kb: 19_456,
         time: 2,
@@ -55,7 +55,7 @@ fn fast_kdf() -> KdfParams {
     }
 }
 
-fn fixture_record() -> UserRecord {
+pub(super) fn fixture_record() -> UserRecord {
     let salt = [0xa1u8; 16];
     let stored = StoredKey([0xc3u8; 32]);
     let mut server_key = Zeroizing::new([0u8; 32]);
@@ -71,7 +71,7 @@ fn fixture_record() -> UserRecord {
     }
 }
 
-fn root_session() -> Session {
+pub(super) fn root_session() -> Session {
     Session::new(
         [0xAB; 16],
         "root".into(),
@@ -83,7 +83,7 @@ fn root_session() -> Session {
     )
 }
 
-fn session_key(session: &Session) -> [u8; 32] {
+pub(super) fn session_key(session: &Session) -> [u8; 32] {
     canon::derive_session_hmac_key(&session.session_id)
 }
 
@@ -101,7 +101,8 @@ fn expect_error(res: DbResponse) -> (String, String) {
 /// FjallUserDirectory + in-memory ShamirDb. This is the key difference from
 /// `set_superuser_wire.rs`'s `build_handler` — the ports are injected so
 /// the BatchOp-level user-admin handlers route through the real directory.
-async fn build_handler_with_ports() -> (ShamirDbHandler, Arc<FjallUserDirectory>, Arc<ShamirDb>) {
+pub(super) async fn build_handler_with_ports(
+) -> (ShamirDbHandler, Arc<FjallUserDirectory>, Arc<ShamirDb>) {
     let tmp = TempDir::new().unwrap();
     let user_dir = Arc::new(FjallUserDirectory::open(tmp.path().join("u.redb")).unwrap());
     let db = ShamirDb::init_memory().await.expect("init shamir");
@@ -876,7 +877,7 @@ async fn create_user_with_reserved_superuser_role_leaves_no_orphan_account() {
 }
 
 /// One signed operation of a superuser in a batch of its own.
-async fn exec_signed(handler: &ShamirDbHandler, mut op: BatchOp) -> DbResponse {
+pub(super) async fn exec_signed(handler: &ShamirDbHandler, mut op: BatchOp) -> DbResponse {
     let session = root_session();
     canon::sign_batch_op(&session_key(&session), "scratch", &mut op).expect("sign");
     let mut b = shamir_query_builder::batch::Batch::new();

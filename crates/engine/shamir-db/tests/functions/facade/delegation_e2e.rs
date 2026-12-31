@@ -430,18 +430,10 @@ impl UserAdminPort for FailingRolePort {
         Ok(false)
     }
     async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Err(match self.kind {
-            PortErrorKind::UserNotFound => PortError::user_not_found(self.message.clone()),
-            PortErrorKind::ServerBusy => PortError::server_busy(self.message.clone()),
-            PortErrorKind::Other => PortError::other(self.message.clone()),
-        })
+        Err(PortError::new(self.kind, self.message.clone()))
     }
     async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
-        Err(match self.kind {
-            PortErrorKind::UserNotFound => PortError::user_not_found(self.message.clone()),
-            PortErrorKind::ServerBusy => PortError::server_busy(self.message.clone()),
-            PortErrorKind::Other => PortError::other(self.message.clone()),
-        })
+        Err(PortError::new(self.kind, self.message.clone()))
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
         Ok(())
@@ -608,11 +600,7 @@ impl UserAdminPort for FailingCreateUserPort {
         _roles: Vec<String>,
         _database: Option<String>,
     ) -> Result<[u8; 16], PortError> {
-        Err(match self.kind {
-            PortErrorKind::UserNotFound => PortError::user_not_found(self.message.clone()),
-            PortErrorKind::ServerBusy => PortError::server_busy(self.message.clone()),
-            PortErrorKind::Other => PortError::other(self.message.clone()),
-        })
+        Err(PortError::new(self.kind, self.message.clone()))
     }
     async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
         Ok(false)

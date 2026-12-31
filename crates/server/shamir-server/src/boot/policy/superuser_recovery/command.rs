@@ -191,11 +191,13 @@ fn reset_access(
         .map_err(|_| RecoveryError::Clock)?
         .as_u64();
     let directory = FjallUserDirectory::open(data_dir.join("users"))?;
-    let user = args.user.as_str();
+    let unknown = || RecoveryError::UnknownUser(args.user.clone());
+    let stored = directory.stored_name(&args.user)?.ok_or_else(unknown)?;
+    let user = stored.as_str();
     let state = directory
         .user_id(user)
         .and_then(|id| directory.state_by_user_id(&id))
-        .ok_or_else(|| RecoveryError::UnknownUser(user.to_string()))?;
+        .ok_or_else(unknown)?;
     if !state.superuser {
         return Err(RecoveryError::NotSuperuser(user.to_string()));
     }
@@ -214,8 +216,8 @@ fn reset_access(
     if let Some(other) = expired {
         // Its login is refused already; the next boot would end it the same
         // way.
-        let unknown = new_token()?;
-        directory.replace_verifier(&other, &password_verifier(unknown.as_bytes(), kdf)?)?;
+        let discarded = new_token()?;
+        directory.replace_verifier(&other, &password_verifier(discarded.as_bytes(), kdf)?)?;
     }
 
     let token = new_token()?;
