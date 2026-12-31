@@ -200,7 +200,34 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
     expect(req['query_version']).not.toBe(1);
   });
 
-  it('txBegin() sends query_version = CURRENT_QUERY_LANG_VERSION (not the stale 1)', async () => {
+  it('txBegin preserves the effective timeout pair as bigints and uses current query version', async () => {
+    const session = await resumeV2Client();
+    const { client, socket } = session;
+    pushDbResponse(socket, 1, {
+      kind: 'tx_opened',
+      tx_handle: 42,
+      snapshot_version: 7,
+      isolation: 'snapshot',
+      idle_timeout_secs: 30,
+      lifetime_secs: 300,
+    });
+
+    await expect(client.txBegin('mydb', 'main')).resolves.toEqual({
+      tx_handle: 42,
+      snapshot_version: 7n,
+      isolation: 'snapshot',
+      idle_timeout_secs: 30n,
+      lifetime_secs: 300n,
+    });
+
+    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'tx_begin request frame');
+    const req = decodeLastRequest(session);
+    expect(req['op']).toBe('tx_begin');
+    expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
+    expect(req['query_version']).not.toBe(1);
+  });
+
+  it('txBegin keeps both optional timing fields absent for older servers', async () => {
     const session = await resumeV2Client();
     const { client, socket } = session;
     pushDbResponse(socket, 1, {
@@ -210,13 +237,11 @@ describe('ShamirClient request bodies carry CURRENT_QUERY_LANG_VERSION', () => {
       isolation: 'snapshot',
     });
 
-    await client.txBegin('mydb', 'main');
-
-    await waitFor(() => socket.bodySent.length >= 3, 30_000, 'tx_begin request frame');
-    const req = decodeLastRequest(session);
-    expect(req['op']).toBe('tx_begin');
-    expect(req['query_version']).toBe(CURRENT_QUERY_LANG_VERSION);
-    expect(req['query_version']).not.toBe(1);
+    await expect(client.txBegin('mydb', 'main')).resolves.toEqual({
+      tx_handle: 42,
+      snapshot_version: 7n,
+      isolation: 'snapshot',
+    });
   });
 
   it('txCommit opts into v3 and rejects missing committed visibility', async () => {

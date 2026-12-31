@@ -209,7 +209,7 @@ function renderFault(fault) {
   if (fault[8] !== undefined) detail += ` member=${fault[8]}`;
   if (fault[9] !== undefined) detail += ` limit=${fault[9]}`;
   if (fault[10] !== undefined) {
-    const leaves = fault[10].map((leaf) => FAULT_CODE_NAMES[leaf[0]]
+    const leaves = fault[10].map((leaf) => (FAULT_CODE_NAMES[leaf[0]] ?? `unknown_fault(${leaf[0]})`)
       + (leaf[3] === undefined ? '' : ` path=[${leaf[3].join(',')}]`));
     detail += ` leaves=[${leaves.join('; ')}]`;
   }
@@ -224,7 +224,7 @@ function renderFault(fault) {
 function fieldFaults(fault) {
   const leaves = fault[10] ?? (fault[3] === undefined ? [] : [fault]);
   return leaves.map((leaf) => ({
-    code: FAULT_CODE_NAMES[leaf[0]],
+    code: FAULT_CODE_NAMES[leaf[0]] ?? `unknown_fault(${leaf[0]})`,
     ...(leaf[2] !== undefined && { repo: leaf[2] }),
     ...(leaf[3] !== undefined && { path: leaf[3] }),
   }));
@@ -379,7 +379,12 @@ function decodeOrThrow(buf) {
   if (isDbErrorMarker(decoded)) {
     // A code of a newer server keeps its number.
     const code = FAULT_CODE_NAMES[decoded[14][0]] ?? `unknown_fault(${decoded[14][0]})`;
-    const error = dbError(code, renderFault(decoded[14]), fieldFaults(decoded[14]));
+    const raw = decoded[14];
+    const detail = FAULT_CODE_NAMES[raw[0]] === undefined
+      ? `unknown fault code ${raw[0]} of a newer server`
+      : renderFault(raw);
+    const error = dbError(code, detail, fieldFaults(raw));
+    if (FAULT_CODE_NAMES[raw[0]] === undefined) Object.assign(error, { retryable: false, unknownOutcome: true });
     serverRefusals.set(error, decoded[14][4]);
     throw error;
   }

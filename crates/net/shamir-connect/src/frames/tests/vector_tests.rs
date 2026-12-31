@@ -145,6 +145,8 @@ fn sample_session_grant(fixed: &FixedInputs) -> SessionGrant {
                 .try_into()
                 .expect("incarnation 16 bytes"),
             watermark: fixed.dictionary_watermark,
+            lineage_id: None,
+            history_epoch: None,
             complete: true,
             entries: vec![(
                 fixed.dictionary_entry_id,

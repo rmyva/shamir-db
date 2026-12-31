@@ -123,6 +123,8 @@ fn decode_reads_visible_through_when_present() {
         events: Vec::new(),
         gap_at: None,
         visible_through: Some(BIG),
+        lineage_id: None,
+        history_epoch: None,
     };
     let decoded = decode_changes_since(&typed_batch_response(&typed), OpSlot(0)).unwrap();
     assert_eq!(decoded, typed);
@@ -137,6 +139,8 @@ fn decode_refuses_a_wrong_slot_response() {
         events: Vec::new(),
         gap_at: None,
         visible_through: Some(BIG),
+        lineage_id: None,
+        history_epoch: None,
     };
     let wrong_slot = OpSlot(7);
     let result = decode_changes_since(&typed_batch_response(&typed), wrong_slot);
@@ -156,6 +160,8 @@ fn numeric_changes_since_refuses_direct_payload() {
         events: Vec::new(),
         gap_at: None,
         visible_through: None,
+        lineage_id: None,
+        history_epoch: None,
     };
     let result = decode_changes_since(&batch_response(payload(&typed)), OpSlot(0));
     assert!(matches!(

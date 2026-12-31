@@ -84,9 +84,8 @@ use super::tx_abort_release::spawn_abort_release;
 /// Phase B Stage 6 — default idle TTL for an open interactive tx.
 /// Matches `TRANSACTIONS.md` (30 s) and `PHASE_B_INTERACTIVE_TX.md` §6.4.
 ///
-/// The absolute lifetime cap is a separate constant
-/// (`INTERACTIVE_TX_MAX_LIFETIME` in `db_handler.rs`, 5 min, mirroring
-/// `shamir_engine::DEFAULT_MAX_TX_LIFETIME`). Both are checked by
+/// The absolute lifetime cap is supplied by the handler; idle expiry uses
+/// [`DEFAULT_INTERACTIVE_TX_IDLE_TTL`]. Both bounds are checked by
 /// [`InteractiveTx::is_expired`] and so by [`TxRegistry::expired_handles`].
 pub const DEFAULT_INTERACTIVE_TX_IDLE_TTL: Duration = Duration::from_secs(30);
 

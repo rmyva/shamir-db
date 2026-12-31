@@ -55,12 +55,23 @@ describe.each(REPLIES)('integers of a transaction in a %s reply', (_kind, reply,
   });
 });
 
-describe('the version of an opened transaction', () => {
+describe('opened transaction versions and optional timing limits', () => {
   it.each(INTEGERS.accepted.filter((row) => row.snapshot_version !== null))('$name', (row) => {
     const reply = decoded({
       kind: 'tx_opened', tx_handle: 5n,
       snapshot_version: BigInt(row.snapshot_version!), isolation: 'snapshot',
+      idle_timeout_secs: 30, lifetime_secs: 300,
     });
     expect(reply['snapshot_version']).toBe(BigInt(row.snapshot_version!));
+    expect(reply['idle_timeout_secs']).toBe(30n);
+    expect(reply['lifetime_secs']).toBe(300n);
+  });
+
+  it('keeps both tx_opened timing fields absent for a legacy reply', () => {
+    const reply = decoded({
+      kind: 'tx_opened', tx_handle: 5n, snapshot_version: 1n, isolation: 'snapshot',
+    });
+    expect(reply['idle_timeout_secs']).toBeUndefined();
+    expect(reply['lifetime_secs']).toBeUndefined();
   });
 });

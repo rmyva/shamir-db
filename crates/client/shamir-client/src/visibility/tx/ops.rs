@@ -29,10 +29,14 @@ impl Client {
                 tx_handle,
                 snapshot_version,
                 isolation,
+                idle_timeout_secs,
+                lifetime_secs,
             } => Ok(TxOpened {
                 tx_handle,
                 snapshot_version,
                 isolation: parse_isolation(&isolation)?,
+                idle_timeout_secs,
+                lifetime_secs,
             }),
             other => Err(ClientError::Protocol(format!(
                 "expected TxOpened, got {other:?}"

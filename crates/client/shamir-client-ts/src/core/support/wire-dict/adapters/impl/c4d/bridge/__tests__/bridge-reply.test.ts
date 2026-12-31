@@ -367,6 +367,31 @@ describe('numeric dial bridge: reply projection', () => {
     expect(results['a']).toBeDefined();
   });
 
+  it('a_tx_opened_keeps_optional_timing_members_as_exact_bigints', () => {
+    const response = projectDbReply({
+      kind: 'tx_opened',
+      tx_handle: 5,
+      snapshot_version: 1,
+      isolation: 'snapshot',
+      idle_timeout_secs: 30,
+      lifetime_secs: 9007199254740993n,
+    });
+    expect(response).toEqual({
+      kind: 'tx_opened',
+      tx_handle: 5,
+      snapshot_version: 1n,
+      isolation: 'snapshot',
+      idle_timeout_secs: 30n,
+      lifetime_secs: 9007199254740993n,
+    });
+  });
+
+  it('a_legacy_tx_opened_keeps_absent_optional_timing_members_absent', () => {
+    expect(projectDbReply({
+      kind: 'tx_opened', tx_handle: 5, snapshot_version: 1, isolation: 'snapshot',
+    })).toEqual({ kind: 'tx_opened', tx_handle: 5, snapshot_version: 1n, isolation: 'snapshot' });
+  });
+
   it('a_transaction_info_folds_numeric_wire_fault_reason_and_error', () => {
     expect(projectTransactionInfo({
       tx_id: 7,

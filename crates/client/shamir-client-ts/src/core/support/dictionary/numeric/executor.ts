@@ -13,7 +13,7 @@ import { isRepeatable, refusedRequest } from '../../../client/api/repeatable.js'
 import type { TxOpened } from '../../../client/api/internals.js';
 import { CURRENT_QUERY_LANG_VERSION } from '../../../protocol/scram.js';
 import { commitTransaction } from '../../../visibility/commit.js';
-import { keepBigInt, validateTransactionVisibility } from '../../../visibility/positions.js';
+import { keepBigInt, position, validateTransactionVisibility } from '../../../visibility/positions.js';
 import { responseError } from '../../../visibility/errors.js';
 import type { VisibilityState, VisibilityWait } from '../../../visibility/types.js';
 import { waitForVisibility } from '../../../visibility/wait.js';
@@ -180,11 +180,17 @@ export function createNumericExecutor(
           repo,
           ...(isolation === undefined ? {} : { isolation }),
         }), 'tx_opened');
+        const optionalPosition = (key: 'idle_timeout_secs' | 'lifetime_secs'): Partial<TxOpened> => {
+          const value = reply[key];
+          return value === undefined ? {} : { [key]: position(value) };
+        };
         return keepBigInt({
           tx_handle: reply['tx_handle'] as number,
           snapshot_version: reply['snapshot_version'] as bigint,
           isolation: reply['isolation'] as string,
-        }, ['snapshot_version']);
+          ...optionalPosition('idle_timeout_secs'),
+          ...optionalPosition('lifetime_secs'),
+        }, ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs']);
       },
       async txExecute(db, txHandle, batch) {
         const req = { op: 'tx_execute', query_version: CURRENT_QUERY_LANG_VERSION, db, tx_handle: txHandle, batch };

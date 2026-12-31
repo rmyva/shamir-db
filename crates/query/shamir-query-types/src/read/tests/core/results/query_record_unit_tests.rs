@@ -215,6 +215,8 @@ fn typed_export_records_use_numeric_golden_envelopes_and_roundtrip() {
                     events: Vec::new(),
                     gap_at: None,
                     visible_through: Some(8),
+                    lineage_id: None,
+                    history_epoch: None,
                 },
             ))),
             vec![
@@ -258,6 +260,8 @@ fn typed_changes_since_reply_roundtrips_u64_max_and_binary_changes() {
         }],
         gap_at: Some(u64::MAX - 3),
         visible_through: Some(u64::MAX - 4),
+        lineage_id: None,
+        history_epoch: None,
     };
     let record = QueryRecord::TypedReply(Box::new(TypedReplyDto::ChangesSinceResponse(value)));
     let bytes = wire_encode(&record).unwrap();

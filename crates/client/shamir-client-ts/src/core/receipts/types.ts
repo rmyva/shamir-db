@@ -67,4 +67,8 @@ export interface ChangesSinceResult {
   events: ChangesSinceEvent[];
   gap_at: bigint | null;
   visible_through: bigint | null;
+  /** Durable lineage as lowercase hex when supported by the server. */
+  lineage_id?: string | null;
+  /** Durable history epoch when supported by the server. */
+  history_epoch?: bigint | null;
 }

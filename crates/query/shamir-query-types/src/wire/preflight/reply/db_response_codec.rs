@@ -101,11 +101,15 @@ impl serde::Serialize for DbResponse {
                 tx_handle,
                 snapshot_version,
                 isolation,
+                idle_timeout_secs,
+                lifetime_secs,
             } => {
                 let payload = __WireCodecDbResponseTxOpenedRef {
                     tx_handle,
                     snapshot_version,
                     isolation,
+                    idle_timeout_secs,
+                    lifetime_secs,
                 };
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(&ids::TX_OPENED, &payload)?;
@@ -493,6 +497,8 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                             tx_handle: payload.tx_handle,
                             snapshot_version: payload.snapshot_version,
                             isolation: payload.isolation,
+                            idle_timeout_secs: payload.idle_timeout_secs,
+                            lifetime_secs: payload.lifetime_secs,
                         }),
                     ids::TX_BATCH => {
                         map.next_value::<__WireCodecDbResponseTxBatchPayload>()

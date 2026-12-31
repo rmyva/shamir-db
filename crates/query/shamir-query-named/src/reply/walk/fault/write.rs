@@ -69,7 +69,7 @@ impl<'w> Walk<'w> {
         self.out.text(&label, at)?;
         let words = match fault.known() {
             Some(code) => fault_words(code),
-            None => label.as_ref(),
+            None => "Unknown server fault; request outcome is unknown",
         };
         self.out.key("message", at)?;
         match fault.numeric_limit {

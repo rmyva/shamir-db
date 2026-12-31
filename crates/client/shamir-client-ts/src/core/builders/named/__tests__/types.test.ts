@@ -40,6 +40,10 @@ interface JackClient {
 
 const DECLARED: [
   Same<Answer<'tx_opened'>['snapshot_version'], bigint>,
+  Same<Answer<'tx_opened'>['idle_timeout_secs'], bigint | undefined>,
+  Same<Answer<'tx_opened'>['lifetime_secs'], bigint | undefined>,
+  Same<Extract<NodeNamedReply, { kind: 'tx_opened' }>['idle_timeout_secs'], bigint | undefined>,
+  Same<Extract<NodeNamedReply, { kind: 'tx_opened' }>['lifetime_secs'], bigint | undefined>,
   Same<Answer<'visibility_observed'>['version'], bigint>,
   Same<Answer<'auth_keys_listed'>['keys'][number]['created_at_ns'], bigint>,
   Same<Answer<'read_audit'>['records'][number]['seq'], bigint>,
@@ -50,7 +54,7 @@ const DECLARED: [
   Same<NodeNamedReply['kind'], NamedReply['kind']>,
   Same<NodeNamedRequest['op'], NamedRequest['op']>,
   Same<NonNullable<ShamirDbError['transaction']>['tx_id'], bigint>,
-] = [true, true, true, true, true, true, true, true, true, true];
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true];
 
 async function sent(client: JackClient): Promise<BatchResponse> {
   const request = toNamedRequest(Query.from('users'), { db: 'app' });

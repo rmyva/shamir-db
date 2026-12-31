@@ -113,6 +113,10 @@ export interface TxOpened {
   snapshot_version: bigint;
   /** Effective isolation (`"snapshot"` | `"serializable"`). */
   isolation: string;
+  /** Effective server idle timeout in seconds; omitted by old servers. */
+  idle_timeout_secs?: bigint;
+  /** Effective server absolute lifetime in seconds; omitted by old servers. */
+  lifetime_secs?: bigint;
 }
 
 /** Result of {@link ShamirClient.createScramUser} (`DbResponse::UserCreated`). */

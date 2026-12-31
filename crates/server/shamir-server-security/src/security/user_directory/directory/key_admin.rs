@@ -6,6 +6,8 @@
 //! before the call returns. Declared as a child module of `directory` so it
 //! can see the type's private fields and helpers.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use fjall::PersistMode;
 use shamir_connect::common::crypto::try_random_array;
 use shamir_connect::common::error::{Error, Result};
@@ -18,6 +20,7 @@ use crate::auth_keys::audit::{decode_auth_key_audit, encode_auth_key_audit, Auth
 use crate::auth_keys::record::{
     auth_key_fingerprint, decode_auth_key, encode_auth_key, encode_auth_key_key, is_valid_kid,
     AUTH_KEY_RECORD_VERSION, MAX_ACTIVE_AUTH_KEYS_PER_USER, MAX_AUTH_KEY_LABEL_BYTES,
+    MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER,
 };
 use crate::auth_keys::{
     AuthCredentialMetadata, AuthKeyAuditAction, AuthKeyAuditRecord, AuthKeyEnrollError,
@@ -34,15 +37,18 @@ const MAX_ACTOR_BYTES: usize = 128;
 const KID_MINT_ATTEMPTS: u32 = 16;
 
 impl FjallUserDirectory {
-    /// List every authentication key (active AND revoked) for `username`,
-    /// in fjall key order. Unknown user is `UserNotFound`.
+    /// List the active keys and up to 32 most recently revoked keys for
+    /// `username`, in fjall key order. Unknown user is `UserNotFound`.
     pub fn list_auth_keys(&self, username: &str) -> Result<Vec<AuthKeyRecord>> {
+        let _guard = self.write_lock.lock();
         let (user_id, _) = self.load_user_for_auth_key_op(username)?;
         self.list_auth_key_records(&user_id)
     }
 
-    /// List every authentication key for `user_id`, in fjall key order.
+    /// List the active keys and up to 32 most recently revoked keys for
+    /// `user_id`, in fjall key order.
     pub fn list_auth_keys_by_user_id(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
+        let _guard = self.write_lock.lock();
         self.list_auth_key_records(user_id)
     }
 
@@ -134,8 +140,8 @@ impl FjallUserDirectory {
         if user.credentials_quarantined {
             return Err(Error::InvalidInput("credentials are quarantined").into());
         }
-        let active = existing.iter().filter(|r| r.is_active()).count();
-        if active >= MAX_ACTIVE_AUTH_KEYS_PER_USER {
+        let active_count = existing.iter().filter(|record| record.is_active()).count();
+        if active_count >= MAX_ACTIVE_AUTH_KEYS_PER_USER {
             return Err(Error::InvalidInput("maximum active authentication keys reached").into());
         }
 
@@ -164,6 +170,7 @@ impl FjallUserDirectory {
         let value = encode_auth_key(&record)?;
         let key = encode_auth_key_key(&user_id, &record.kid);
         let mut batch = self.db.batch();
+        self.stage_revoked_history_trim(&mut batch, &user_id, &[])?;
         batch.insert(&self.auth_keys, key.as_slice(), value.as_slice());
         self.stage_audit(&mut batch, &audit)?;
         _index_refresh = self.index_refresh_notice(user_id);
@@ -225,6 +232,8 @@ impl FjallUserDirectory {
         );
         let mut batch = self.db.batch();
         batch.insert(&self.auth_keys, key.as_slice(), value.as_slice());
+        let newly_revoked = [(record.kid.as_str(), now_ns)];
+        self.stage_revoked_history_trim(&mut batch, &user_id, &newly_revoked)?;
         self.stage_audit(&mut batch, &audit)?;
         self.commit_batch(batch)?;
         Ok(AuthKeyRevocationOutcome {
@@ -301,7 +310,7 @@ impl FjallUserDirectory {
         }
         if disabled {
             let records = self.list_auth_key_records(&user_id)?;
-            if !records.iter().any(|r| r.is_active()) {
+            if !records.iter().any(|record| record.is_active()) {
                 return Err(Error::InvalidInput(
                     "cannot disable password login without an active authentication key",
                 ));
@@ -635,20 +644,90 @@ impl FjallUserDirectory {
     /// All stored key records (active + revoked) for `user_id`, in fjall
     /// key order. Any undecodable record fails closed.
     fn list_auth_key_records(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
-        let mut out = Vec::new();
+        let mut active = Vec::new();
+        let mut retained: BTreeMap<(u64, String), AuthKeyRecord> = BTreeMap::new();
         for guard in self.auth_keys.prefix(&user_id[..]) {
             let (key, value) = guard
                 .into_inner()
                 .map_err(|e| Error::Encoding(format!("auth keys: iteration: {e}")))?;
             let kid = std::str::from_utf8(&key.as_ref()[16..])
                 .map_err(|_| Error::Encoding("auth keys: malformed key".to_string()))?;
-            out.push(decode_auth_key(kid, value.as_ref())?);
+            let record = decode_auth_key(kid, value.as_ref())?;
+            let Some(revoked_at) = record.revoked_at_ns else {
+                active.push(record);
+                continue;
+            };
+            retained.insert((revoked_at, record.kid.clone()), record);
+            if retained.len() > MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER {
+                retained.pop_first();
+            }
         }
-        Ok(out)
+        let mut records = active;
+        records.extend(retained.into_values());
+        records.sort_by(|left, right| left.kid.cmp(&right.kid));
+        Ok(records)
     }
 
-    /// Mint a `kid` that collides with no existing stored record (revoked
-    /// records stay stored, so the probe runs against the live store).
+    /// Choose the 32 newest persisted revoked keys plus the current operation's
+    /// revocations, then stage each omitted valid record for atomic removal.
+    pub(super) fn stage_revoked_history_trim(
+        &self,
+        batch: &mut fjall::OwnedWriteBatch,
+        user_id: &[u8; 16],
+        newly_revoked: &[(&str, u64)],
+    ) -> Result<()> {
+        let revoked_at_by_kid: BTreeMap<&str, u64> = newly_revoked.iter().copied().collect();
+        let mut retained: BTreeSet<(u64, String)> = BTreeSet::new();
+        for guard in self.auth_keys.prefix(&user_id[..]) {
+            let (key, value) = guard
+                .into_inner()
+                .map_err(|e| Error::Encoding(format!("auth keys: iteration: {e}")))?;
+            let kid = key
+                .as_ref()
+                .get(user_id.len()..)
+                .and_then(|kid| std::str::from_utf8(kid).ok());
+            let Some(Ok(record)) = kid.map(|kid| decode_auth_key(kid, value.as_ref())) else {
+                continue;
+            };
+            let revoked_at = record
+                .revoked_at_ns
+                .or_else(|| revoked_at_by_kid.get(record.kid.as_str()).copied());
+            if let Some(revoked_at) = revoked_at {
+                retained.insert((revoked_at, record.kid));
+                if retained.len() > MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER {
+                    retained.pop_first();
+                }
+            }
+        }
+        for guard in self.auth_keys.prefix(&user_id[..]) {
+            let (key, value) = guard
+                .into_inner()
+                .map_err(|e| Error::Encoding(format!("auth keys: iteration: {e}")))?;
+            let kid = key
+                .as_ref()
+                .get(user_id.len()..)
+                .and_then(|kid| std::str::from_utf8(kid).ok());
+            let Some(Ok(record)) = kid.map(|kid| decode_auth_key(kid, value.as_ref())) else {
+                continue;
+            };
+            let Some(revoked_at) = record
+                .revoked_at_ns
+                .or_else(|| revoked_at_by_kid.get(record.kid.as_str()).copied())
+            else {
+                continue;
+            };
+            if !retained.contains(&(revoked_at, record.kid)) {
+                batch.remove(
+                    &self.auth_keys,
+                    encode_auth_key_key(user_id, kid).as_slice(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Mint a `kid` that collides with no existing stored record. History
+    /// trimming can remove revoked records, so this probes after any trim.
     fn generate_unique_kid(&self, user_id: &[u8; 16]) -> Result<String> {
         for _ in 0..KID_MINT_ATTEMPTS {
             let bytes: [u8; 16] = try_random_array::<16>()?;

@@ -313,8 +313,8 @@ impl ClientAction {
     }
 }
 
-/// `(retryable, action)` of a wire code. No wildcard arm: a new code does not
-/// compile until it is classified here.
+/// `(retryable, action)` of a code this client recognizes. This namespace is
+/// non-exhaustive; callers classify unknown numeric codes as unknown outcome.
 const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
     match code {
         WireFaultCode::InvalidRequest
@@ -452,6 +452,7 @@ const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
         WireFaultCode::TxRollbackOnly => (false, Some(ClientAction::RollbackAndRestart)),
         WireFaultCode::CursorIdConflict => (true, Some(ClientAction::RetryWithBackoff)),
         WireFaultCode::UnsupportedQueryVersion => (false, Some(ClientAction::CheckAvailability)),
+        _ => (false, None),
     }
 }
 
@@ -546,9 +547,10 @@ impl ClientError {
             Self::TransactionOutcome(info) => info.status == TransactionStatus::Indeterminate,
             Self::Db { code, outcome, .. } => {
                 *outcome == LostOutcome::Unknown
+                    || WireFaultCode::from_label(code).is_none()
                     || matches!(
                         WireFaultCode::from_label(code),
-                        None | Some(
+                        Some(
                             WireFaultCode::WalOutcomeUnknown
                                 | WireFaultCode::WalDurability
                                 | WireFaultCode::Internal
@@ -562,10 +564,7 @@ impl ClientError {
             // client does not know may follow it.
             Self::Server { code, outcome } => {
                 *outcome == LostOutcome::Unknown
-                    && !matches!(
-                        code.as_str(),
-                        "session_expired" | "session_invalidated" | "rate_limited"
-                    )
+                    || WireFaultCode::from_label(code).is_none()
             }
             Self::Tls { .. }
             | Self::Handshake { .. }

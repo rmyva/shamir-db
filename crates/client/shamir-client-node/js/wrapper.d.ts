@@ -547,6 +547,10 @@ export interface ChangesSinceResult {
   }>;
   gap_at: bigint | null;
   visible_through: bigint | null;
+  /** Durable repository lineage as lowercase hex, when sent by the server. */
+  lineage_id?: string | null;
+  /** Durable repository history epoch, when sent by the server. */
+  history_epoch?: bigint | null;
 }
 
 /** Scope of an export of the database. */
@@ -805,9 +809,9 @@ export declare class ShamirClient {
    * Resolves to the number of sessions ended.
    */
   kickSessions(user: string, session?: bigint | number, options?: CallOptions): Promise<number>;
-  // ── interactive transactions ──
+  // ── transactions ──
   txBegin(db: string, repo: string, isolation?: IsolationLevel, options?: CallOptions): Promise<TxOpened>;
-  /** A batch result; nothing is committed until `txCommit`. */
+  /** Batch result; nothing is committed until `txCommit`. */
   txExecute(db: string, txHandle: U64, batch: object, options?: CallOptions): Promise<BatchResponse>;
   /**
    * One attempt, never replayed: after a `RequestTimeoutError` or a lost
@@ -988,10 +992,6 @@ export declare class ShamirClient {
    * session.
    */
   close(): Promise<void>;
-  /**
-   * Closes the connection only: the session stays until the server ends it by
-   * its own rules (idle and absolute limits, password change, key revocation,
-   * restart).
-   */
+  /** Closes the connection; the session remains governed by server limits. */
   disconnect(): Promise<void>;
 }

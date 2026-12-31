@@ -10,7 +10,9 @@ use crate::byte_budget::{
     run_with_guard_slot, stash_guard, stash_serialized_response, take_stashed_guard,
     take_stashed_serialized_response,
 };
-use crate::tx_registry::{InteractiveTx, TxAbortRelease, TxRegistryError};
+use crate::tx_registry::{
+    InteractiveTx, TxAbortRelease, TxRegistryError, DEFAULT_INTERACTIVE_TX_IDLE_TTL,
+};
 
 use super::activity::server_busy_response;
 use super::handler::{
@@ -178,6 +180,8 @@ impl ShamirDbHandler {
                 tx_handle: handle,
                 snapshot_version,
                 isolation: iso.as_str().to_string(),
+                idle_timeout_secs: Some(DEFAULT_INTERACTIVE_TX_IDLE_TTL.as_secs()),
+                lifetime_secs: Some(INTERACTIVE_TX_MAX_LIFETIME.as_secs()),
             },
         }
     }

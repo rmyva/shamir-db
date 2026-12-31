@@ -131,6 +131,29 @@ describe('a reply', () => {
     });
   });
 
+  it('preserves a lossless optional lifetime and a zero idle timeout as bigints', () => {
+    expect(fromNamedReply({
+      kind: 'tx_opened',
+      tx_handle: 9,
+      snapshot_version: 10,
+      isolation: 'snapshot',
+      idle_timeout_secs: 0,
+      lifetime_secs: 9007199254740993n,
+    })).toEqual({
+      kind: 'tx_opened',
+      tx_handle: 9,
+      snapshot_version: 10n,
+      isolation: 'snapshot',
+      idle_timeout_secs: 0n,
+      lifetime_secs: 9007199254740993n,
+    });
+  });
+
+  it('keeps a missing tx_opened timing pair omitted for an old server', () => {
+    expect(fromNamedReply({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10, isolation: 'snapshot' }))
+      .toEqual({ kind: 'tx_opened', tx_handle: 9, snapshot_version: 10n, isolation: 'snapshot' });
+  });
+
   it('has it in nested bodies, too, when the request is given', () => {
     const add = () => Batch.create().add('add', insert('users', { age: filter.param('age') }));
     const request = toNamedRequest(Batch.create()
@@ -279,6 +302,25 @@ describe('a refusal', () => {
     ],
     fault: { code: 'validation' },
   };
+
+  it('an unknown numeric code is readable, not retryable, with unknown outcome', () => {
+    const error = refusalOf({
+      kind: 'error',
+      code: 'unknown_fault(114)',
+      message: 'Unknown server fault; request outcome is unknown',
+      outcome: 'unknown',
+      retryable: false,
+      fault: { code: 'unknown_fault(114)' },
+    });
+    expect(error).toMatchObject({
+      code: 'unknown_fault(114)',
+      detail: 'Unknown server fault; request outcome is unknown',
+      retryable: false,
+      outcome: 'unknown',
+      unknownOutcome: true,
+    });
+    expect(isOutcomeUnknown(error)).toBe(true);
+  });
 
   it('is an error with the names of the refused fields', () => {
     const error = refusalOf(refusal);

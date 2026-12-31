@@ -371,7 +371,7 @@ export function projectDbReply(response: Record<string, unknown>): Record<string
     case 'tx_opened':
       return keepBigInt(
         { ...response, snapshot_version: position(response['snapshot_version']) },
-        ['snapshot_version'],
+        ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs'],
       );
     case 'tx_committed':
       return { ...response, transaction: projectTransactionInfo(response['transaction']) };

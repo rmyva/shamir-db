@@ -91,12 +91,20 @@ pub(super) struct __WireCodecDbResponseTxOpenedRef<'__wire_codec> {
     pub(super) tx_handle: &'__wire_codec u64,
     pub(super) snapshot_version: &'__wire_codec u64,
     pub(super) isolation: &'__wire_codec String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) idle_timeout_secs: &'__wire_codec Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) lifetime_secs: &'__wire_codec Option<u64>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseTxOpenedPayload {
     pub(super) tx_handle: u64,
     pub(super) snapshot_version: u64,
     pub(super) isolation: String,
+    #[serde(default)]
+    pub(super) idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub(super) lifetime_secs: Option<u64>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseTxBatchRef<'__wire_codec> {

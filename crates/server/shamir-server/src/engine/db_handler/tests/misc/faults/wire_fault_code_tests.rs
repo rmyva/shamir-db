@@ -158,6 +158,10 @@ fn rendered_label_round_trips_every_code() {
         assert_eq!(part_code, rendered);
         assert_eq!(part_message, rendered);
     }
+    assert_eq!(
+        db_fault_label(&WireFault::code(WireFaultCode::TableRenameInProgress)),
+        "table_rename_in_progress"
+    );
 }
 
 /// Every schema-migration server label has its own code, and the code renders

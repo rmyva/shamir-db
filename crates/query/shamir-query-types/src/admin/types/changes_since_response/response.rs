@@ -55,6 +55,16 @@ pub struct ChangesSinceResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub visible_through: Option<u64>,
+    /// Durable repository lineage as lowercase hexadecimal; absent on old servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<String>,
+    /// Durable repository history epoch; absent on old servers.
+    #[serde(
+        default,
+        deserialize_with = "super::u64_wire::deserialize_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub history_epoch: Option<u64>,
 }
 
 /// One response map key: a known member (by name or declaration id) or an
@@ -64,6 +74,8 @@ enum ResponseKey {
     Events,
     GapAt,
     VisibleThrough,
+    LineageId,
+    HistoryEpoch,
     UnknownId(u64),
     UnknownName(String),
 }
@@ -85,6 +97,8 @@ impl<'de> Deserialize<'de> for ResponseKey {
                     1 => ResponseKey::Events,
                     2 => ResponseKey::GapAt,
                     3 => ResponseKey::VisibleThrough,
+                    4 => ResponseKey::LineageId,
+                    5 => ResponseKey::HistoryEpoch,
                     other => ResponseKey::UnknownId(other),
                 })
             }
@@ -95,6 +109,8 @@ impl<'de> Deserialize<'de> for ResponseKey {
                     "events" => ResponseKey::Events,
                     "gap_at" => ResponseKey::GapAt,
                     "visible_through" => ResponseKey::VisibleThrough,
+                    "lineage_id" => ResponseKey::LineageId,
+                    "history_epoch" => ResponseKey::HistoryEpoch,
                     other => ResponseKey::UnknownName(other.to_owned()),
                 })
             }
@@ -143,6 +159,8 @@ impl<'de> Deserialize<'de> for ChangesSinceResponse {
                 let mut events = None;
                 let mut gap_at = None;
                 let mut visible_through = None;
+                let mut lineage_id = None;
+                let mut history_epoch = None;
                 // Unconditional seen-set (#2618): a repeated member is
                 // refused, known or unknown; an UNKNOWN member's whole value
                 // is drained with IgnoredAny and skipped (success replies
@@ -177,6 +195,18 @@ impl<'de> Deserialize<'de> for ChangesSinceResponse {
                             }
                             visible_through = Some(map.next_value_seed(OptionalU64Wire)?);
                         }
+                        ResponseKey::LineageId => {
+                            if lineage_id.is_some() {
+                                return Err(de::Error::duplicate_field("lineage_id"));
+                            }
+                            lineage_id = Some(map.next_value::<Option<String>>()?);
+                        }
+                        ResponseKey::HistoryEpoch => {
+                            if history_epoch.is_some() {
+                                return Err(de::Error::duplicate_field("history_epoch"));
+                            }
+                            history_epoch = Some(map.next_value_seed(OptionalU64Wire)?);
+                        }
                         ResponseKey::UnknownId(id) => {
                             if !seen_ids.insert(id) {
                                 return Err(de::Error::custom(
@@ -201,13 +231,22 @@ impl<'de> Deserialize<'de> for ChangesSinceResponse {
                     events: events.ok_or_else(|| de::Error::missing_field("events"))?,
                     gap_at: gap_at.unwrap_or_default(),
                     visible_through: visible_through.unwrap_or_default(),
+                    lineage_id: lineage_id.unwrap_or_default(),
+                    history_epoch: history_epoch.unwrap_or_default(),
                 })
             }
         }
 
         deserializer.deserialize_struct(
             "ChangesSinceResponse",
-            &["changes_since", "events", "gap_at", "visible_through"],
+            &[
+                "changes_since",
+                "events",
+                "gap_at",
+                "visible_through",
+                "lineage_id",
+                "history_epoch",
+            ],
             ResponseVisitor,
         )
     }
@@ -235,11 +274,15 @@ impl ChangesSinceResponse {
             .collect::<Result<Vec<_>, String>>()?;
         let gap_at = parse_optional_u64(map.get("gap_at"))?;
         let visible_through = parse_optional_u64(map.get("visible_through"))?;
+        let lineage_id = parse_optional_string(map.get("lineage_id"), "lineage_id")?;
+        let history_epoch = parse_optional_u64(map.get("history_epoch"))?;
         Ok(Self {
             changes_since,
             events,
             gap_at,
             visible_through,
+            lineage_id,
+            history_epoch,
         })
     }
 }
@@ -271,6 +314,14 @@ fn parse_u64(value: &QueryValue) -> Result<u64, String> {
             .parse::<u64>()
             .map_err(|error| format!("invalid position string: {error}")),
         other => Err(format!("expected a position, got {other:?}")),
+    }
+}
+
+fn parse_optional_string(value: Option<&QueryValue>, what: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(QueryValue::Null) => Ok(None),
+        Some(QueryValue::Str(value)) => Ok(Some(value.clone())),
+        Some(other) => Err(format!("{what} must be a string, got {other:?}")),
     }
 }
 

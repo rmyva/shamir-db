@@ -1057,6 +1057,24 @@
        "wire": "isolation",
        "type": "String",
        "serde": []
+      },
+      {
+       "name": "idle_timeout_secs",
+       "wire": "idle_timeout_secs",
+       "type": "Option<u64>",
+       "serde": [
+        { "name": "default" },
+        { "name": "skip_serializing_if", "value": "Option::is_none" }
+       ]
+      },
+      {
+       "name": "lifetime_secs",
+       "wire": "lifetime_secs",
+       "type": "Option<u64>",
+       "serde": [
+        { "name": "default" },
+        { "name": "skip_serializing_if", "value": "Option::is_none" }
+       ]
       }
      ]
     },
@@ -16003,6 +16021,25 @@
        "name": "skip_serializing_if",
        "value": "Option::is_none"
       }
+     ]
+    },
+    {
+     "name": "lineage_id",
+     "wire": "lineage_id",
+     "type": "Option<String>",
+     "serde": [
+      { "name": "default" },
+      { "name": "skip_serializing_if", "value": "Option::is_none" }
+     ]
+    },
+    {
+     "name": "history_epoch",
+     "wire": "history_epoch",
+     "type": "Option<u64>",
+     "serde": [
+      { "name": "default" },
+      { "name": "deserialize_with", "value": "super::u64_wire::deserialize_option" },
+      { "name": "skip_serializing_if", "value": "Option::is_none" }
      ]
     }
    ]

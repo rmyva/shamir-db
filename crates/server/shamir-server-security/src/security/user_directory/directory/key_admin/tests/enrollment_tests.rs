@@ -7,11 +7,15 @@ use shamir_connect::server::admin::UserDirectory;
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 
 use crate::auth_keys::record::{auth_key_fingerprint, is_valid_kid, AUTH_KEY_RECORD_VERSION};
-use crate::auth_keys::{AuthKeyAuditAction, AuthKeyEnrollError, AuthKeyEnrollment};
+use crate::auth_keys::{
+    AuthKeyAuditAction, AuthKeyEnrollError, AuthKeyEnrollment,
+    MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER,
+};
 use crate::user_directory::FjallUserDirectory;
 
-use super::support::{audit_len, enroll, keypair, new_directory, seed_user};
-
+use super::support::{
+    audit_len, enroll, keypair, new_directory, seed_revoked_legacy_records, seed_user,
+};
 #[test]
 fn enroll_persists_key_shape_and_audit() {
     let (_tmp, directory) = new_directory();
@@ -183,6 +187,110 @@ fn enroll_enforces_cap_of_eight_active_keys() {
     assert_eq!(stored.len(), 9);
     assert_eq!(stored.iter().filter(|k| k.is_active()).count(), 8);
     assert_eq!(audit_len(&directory), 10);
+}
+
+/// Bounded listing and atomic cleanup of legacy revoked records, ordered by
+/// revocation time while preserving active keys and append-only audit records.
+#[test]
+fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
+    let (_tmp, directory) = new_directory();
+    let user_id = seed_user(&directory, "u");
+    let active = enroll(&directory, "u", 250, "active", 10_000);
+    let legacy =
+        seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 3);
+
+    let listed = directory.list_auth_keys("u").expect("bounded legacy list");
+    assert_eq!(listed.len(), MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 1);
+    assert!(listed
+        .iter()
+        .any(|key| key.kid == active.kid && key.is_active()));
+    assert_eq!(
+        listed.iter().filter(|key| !key.is_active()).count(),
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER
+    );
+    assert!(listed.iter().all(|key| key.kid != legacy[0].kid));
+    assert!(directory
+        .lookup_auth_key(&user_id, &legacy[0].kid)
+        .expect("oldest record is still stored before cleanup")
+        .is_some());
+    assert!(directory
+        .list_auth_key_audit_records()
+        .expect("audit survives history eviction")
+        .iter()
+        .any(|entry| entry.action == AuthKeyAuditAction::EnrollAuthKey));
+
+    let added = directory
+        .enroll_auth_key(
+            "u",
+            AuthKeyAlgorithm::Ed25519,
+            &keypair(253).public_bytes(),
+            "new active",
+            "actor",
+            20_000,
+        )
+        .expect("enroll and trim legacy history");
+    let listed = directory
+        .list_auth_keys("u")
+        .expect("bounded persisted list");
+    assert_eq!(listed.len(), 34);
+    assert!(listed
+        .iter()
+        .any(|key| key.kid == active.kid && key.is_active()));
+    assert!(listed
+        .iter()
+        .any(|key| key.kid == added.key.kid && key.is_active()));
+    assert_eq!(
+        listed.iter().filter(|key| !key.is_active()).count(),
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER
+    );
+    assert!(directory
+        .lookup_auth_key(&user_id, &legacy[0].kid)
+        .expect("lookup trimmed oldest")
+        .is_none());
+    assert!(directory
+        .lookup_auth_key(&user_id, &legacy[3].kid)
+        .expect("lookup retained")
+        .is_some());
+    assert_eq!(audit_len(&directory), 2, "both enrollments are audited");
+}
+
+/// A lifecycle write trims persisted records outside the newest revoked-key
+/// window while retaining the newest legacy key.
+#[test]
+fn revoke_order_uses_revocation_time_not_enrollment_time() {
+    let (_tmp, directory) = new_directory();
+    let user_id = seed_user(&directory, "u");
+    let legacy =
+        seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 1);
+    let newest_legacy_kid = legacy[legacy.len() - 1].kid.clone();
+    let oldest_legacy_kid = legacy[0].kid.clone();
+
+    let new_active = directory
+        .enroll_auth_key(
+            "u",
+            AuthKeyAlgorithm::Ed25519,
+            &keypair(254).public_bytes(),
+            "new active",
+            "actor",
+            20_000,
+        )
+        .expect("enroll and trim history");
+    let listed = directory.list_auth_keys("u").expect("bounded list");
+    assert_eq!(listed.len(), MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 1);
+    assert!(listed.iter().all(|record| record.kid != oldest_legacy_kid));
+    assert!(listed.iter().any(|record| record.kid == newest_legacy_kid));
+    assert!(listed
+        .iter()
+        .any(|record| record.kid == new_active.key.kid && record.is_active()));
+    assert!(directory
+        .lookup_auth_key(&user_id, &oldest_legacy_kid)
+        .expect("oldest record trimmed by enrollment")
+        .is_none());
+    assert_eq!(
+        audit_len(&directory),
+        1,
+        "the lifecycle enrollment is audited"
+    );
 }
 
 #[test]

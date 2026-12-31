@@ -406,19 +406,61 @@ test('a transaction lowers its batches, names the rows and ends once', async () 
   const { Batch } = await builders();
   const { reply, batch, decodeRequest } = await codec();
   const client = start(
-    reply({ kind: 'tx_opened', tx_handle: 5n, snapshot_version: 9n, isolation: 'snapshot' }),
+    reply({
+      kind: 'tx_opened',
+      tx_handle: 5n,
+      snapshot_version: 9n,
+      isolation: 'snapshot',
+      idle_timeout_secs: 30n,
+      lifetime_secs: 300n,
+    }),
     'dump_named',
     reply({ kind: 'tx_batch', response: batch }),
     reply({ kind: 'tx_rolled_back', tx_handle: 5n }),
   );
   const tx = await client.txBegin('shop', 'main', 'serializable');
-  assert.deepStrictEqual(tx, { tx_handle: 5, snapshot_version: 9n, isolation: 'snapshot' });
+  assert.deepStrictEqual(tx, {
+    tx_handle: 5,
+    snapshot_version: 9n,
+    isolation: 'snapshot',
+    idle_timeout_secs: 30n,
+    lifetime_secs: 300n,
+  });
   const inside = await client.txExecute('shop', tx.tx_handle, Batch.create('r').add('r', await byId()).build());
   assert.deepStrictEqual(inside.results.r.records, [ROW]);
   await client.txRollback('shop', tx.tx_handle);
   assert.deepEqual(sent.map(s => s.db), [undefined, 'shop', undefined, undefined]);
   assert.deepEqual([0, 2, 3].map(at => decodeRequest(sent[at].bytes).op), ['tx_begin', 'tx_execute', 'tx_rollback']);
   assert.deepEqual([sent[0], sent[2]].map(s => s.bytes.toString('hex')), ['tx_begin', 'tx_execute'].map(hex));
+});
+
+test('txBegin preserves both advertised timeout fields as bigint', async () => {
+  const { reply } = await codec();
+  const client = start(reply({
+    kind: 'tx_opened',
+    tx_handle: 5n,
+    snapshot_version: 9n,
+    isolation: 'snapshot',
+    idle_timeout_secs: 30n,
+    lifetime_secs: 300n,
+  }));
+  assert.deepStrictEqual(await client.txBegin('shop', 'main'), {
+    tx_handle: 5,
+    snapshot_version: 9n,
+    isolation: 'snapshot',
+    idle_timeout_secs: 30n,
+    lifetime_secs: 300n,
+  });
+});
+
+test('txBegin keeps both timing fields absent on replies without them', async () => {
+  const { reply } = await codec();
+  const client = start(reply({ kind: 'tx_opened', tx_handle: 5n, snapshot_version: 9n, isolation: 'snapshot' }));
+  assert.deepStrictEqual(await client.txBegin('shop', 'main'), {
+    tx_handle: 5,
+    snapshot_version: 9n,
+    isolation: 'snapshot',
+  });
 });
 
 test('a cursor carries its scope fence and yields named rows page by page', async () => {
@@ -610,13 +652,14 @@ test('a transaction has one form of its integers', async () => {
   }
 });
 
-test('an opened and a committed transaction give bigint versions', async () => {
+test('an opened and a committed transaction preserve bigint versions and optional timing limits', async () => {
   const { reply } = await codec();
   for (const row of INTEGERS.accepted.filter(r => r.commit_version !== null)) {
     const client = start(
       reply({
         kind: 'tx_opened', tx_handle: 5n,
         snapshot_version: BigInt(row.snapshot_version), isolation: 'snapshot',
+        idle_timeout_secs: 30n, lifetime_secs: 300n,
       }),
       reply({
         kind: 'tx_committed',
@@ -628,6 +671,8 @@ test('an opened and a committed transaction give bigint versions', async () => {
     );
     const opened = await client.txBegin('shop', 'main');
     assert.equal(opened.snapshot_version, version(row.snapshot_version), row.name);
+    assert.equal(opened.idle_timeout_secs, 30n, row.name);
+    assert.equal(opened.lifetime_secs, 300n, row.name);
     const receipt = await client.txCommit('shop', 5);
     assert.equal(receipt.snapshot_version, version(row.snapshot_version), row.name);
     assert.equal(receipt.commit_version, version(row.commit_version), row.name);
@@ -818,6 +863,36 @@ test('receipts are reachable from this package', async () => {
   };
   const observed = await wrapper.reconcileReceipts([receipt], async () => ({ state: 'visible' }));
   assert.deepStrictEqual(observed, [{ repo: 'main', version: 3n, visibility: { state: 'visible' } }]);
+});
+
+test('changesSince preserves optional lineage and epoch and leaves them absent on legacy replies', async () => {
+  const client = start();
+  const answers = [
+    { changes_since: { records: [{
+      changes_since: 4,
+      events: [],
+      gap_at: null,
+      visible_through: 9,
+      lineage_id: '00112233445566778899aabbccddeeff',
+      history_epoch: 7,
+    }] } },
+    { changes_since: { records: [{ changes_since: 5, events: [], gap_at: null, visible_through: 9 }] } },
+  ];
+  client.execute = async () => ({ results: answers.shift() });
+  assert.deepStrictEqual(await client.changesSince('shop', 'main', 4), {
+    changes_since: 4n,
+    events: [],
+    gap_at: null,
+    visible_through: 9n,
+    lineage_id: '00112233445566778899aabbccddeeff',
+    history_epoch: 7n,
+  });
+  assert.deepStrictEqual(await client.changesSince('shop', 'main', 5), {
+    changes_since: 5n,
+    events: [],
+    gap_at: null,
+    visible_through: 9n,
+  });
 });
 
 test('changesSince and resolvePrincipal run through execute', async () => {

@@ -39,7 +39,7 @@ enum DbResponse tag=kind
 - 12 shape_stats_page struct | 0 page ShapeStatsPage
 - 13 shape_stats_reset unit
 - 14 error newtype | 0 0 Box<crate::wire::WireFault>
-- 15 tx_opened struct | 0 tx_handle u64 | 1 snapshot_version u64 | 2 isolation String
+- 15 tx_opened struct | 0 tx_handle u64 | 1 snapshot_version u64 | 2 isolation String | 3 idle_timeout_secs Option<u64> default;skip=Option::is_none | 4 lifetime_secs Option<u64> default;skip=Option::is_none
 - 16 tx_batch struct | 0 response BatchResponse
 - 17 tx_committed struct | 0 transaction TransactionInfo
 - 18 tx_rolled_back struct | 0 tx_handle u64
@@ -134,7 +134,7 @@ struct ServerMetricsReply | 0 samples Vec<MetricSample> | 1 total u64 | 2 trunca
 struct ExportStartReceipt | 0 export_id String
 struct ExportStatusReceipt | 0 export_id String | 1 phase ExportPhase | 2 sections u64 | 3 items u64 | 4 bytes u64 | 5 artifact_name Option<String> default;skip=Option::is_none | 6 failure Option<ExportFailure> default;skip=Option::is_none
 struct ExportCancelReceipt | 0 cancelled bool
-struct ChangesSinceResponse | 0 changes_since u64 | 1 events Vec<ChangesSinceEvent> | 2 gap_at Option<u64> default | 3 visible_through Option<u64> default;skip=Option::is_none
+struct ChangesSinceResponse | 0 changes_since u64 | 1 events Vec<ChangesSinceEvent> | 2 gap_at Option<u64> default | 3 visible_through Option<u64> default;skip=Option::is_none | 4 lineage_id Option<String> default;skip=Option::is_none | 5 history_epoch Option<u64> default;skip=Option::is_none
 struct SchemaMigrationApplyResult | 0 protocol_version u16 | 1 migration_id String | 2 ordinal u64 | 3 checksum [u8;32] with=crate::wire::scalars::checksum32 | 4 status String | 5 applied_at_unix_micros Option<u64> default;skip=Option::is_none | 6 fence_generation Option<u64> default;skip=Option::is_none | 7 error Option<super::SchemaMigrationErrorCode> default;skip=Option::is_none
 struct SchemaMigrationPlanResult | 0 protocol_version u16 | 1 migration SchemaMigrationMetadata | 2 checksum [u8;32] with=crate::wire::scalars::checksum32 | 3 predecessor SchemaMigrationPredecessor with=reply_predecessor | 4 operations Vec<SchemaMigrationPlannedOperation> | 5 total_work_bound Option<u64> default;skip=Option::is_none | 6 warnings Vec<SchemaMigrationWarning> default;skip=Vec::is_empty | 7 recovery_summary Option<Vec<SchemaMigrationRecoveryAdvice>> default;skip=Option::is_none | 8 requires_server_wide_fence Option<bool> default;skip=Option::is_none
 struct SchemaMigrationStatusResult | 0 protocol_version u16 | 1 target SchemaMigrationTarget | 2 last_applied_id Option<String> default;skip=Option::is_none | 3 last_applied_ordinal u64 | 4 last_applied_checksum Option<[u8;32]> default;skip=Option::is_none;with=crate::wire::scalars::checksum32::option | 5 checksum_validation SchemaMigrationChecksumValidation | 6 in_flight Option<SchemaMigrationInFlight> default;skip=Option::is_none | 7 error Option<super::SchemaMigrationErrorCode> default;skip=Option::is_none | 8 fence_generation u64 default | 9 applied Vec<SchemaMigrationAppliedEntry> default;skip=Vec::is_empty

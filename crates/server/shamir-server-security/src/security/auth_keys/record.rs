@@ -16,6 +16,9 @@ pub(crate) const AUTH_KEY_AUDIT_KEYSPACE: &str = "auth_key_audit_v1";
 pub const AUTH_KEY_RECORD_VERSION: u32 = 1;
 /// Maximum active (non-revoked) authentication keys per user.
 pub const MAX_ACTIVE_AUTH_KEYS_PER_USER: usize = 8;
+/// Maximum retained revoked-key history per user. This bounds key listings
+/// without pruning the separate append-only audit history.
+pub const MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER: usize = 32;
 /// Maximum UTF-8 byte length of an authentication-key label.
 pub const MAX_AUTH_KEY_LABEL_BYTES: usize = 128;
 /// Maximum byte length of an authentication-key identifier.

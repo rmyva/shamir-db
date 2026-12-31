@@ -116,6 +116,8 @@ fn numeric_slot_refuses_a_direct_substitute_and_other_typed_ids() {
                 events: Vec::new(),
                 gap_at: None,
                 visible_through: None,
+                lineage_id: None,
+                history_epoch: None,
             }),
         ))],
     )]);

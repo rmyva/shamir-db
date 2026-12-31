@@ -80,5 +80,7 @@ pub(super) fn response_from_source(
         events,
         gap_at,
         visible_through,
+        lineage_id: None,
+        history_epoch: None,
     }
 }

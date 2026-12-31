@@ -46,10 +46,12 @@ tokio::task_local! {
     pub(crate) static PULL_RETRY_HOOK: Arc<PullRetryHook>;
 }
 
+use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_connect::server::session::Session;
 use shamir_db::access::{Action, ResourcePath};
 use shamir_db::engine::repo::{RepoInstance, SeedFollower};
 use shamir_query_types::admin::CreatePublicationOp;
+use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::repl::{
     follower_of, seed_hold_of, ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER,
     REPL_CAP_IDENTITY_FENCE,
@@ -58,7 +60,7 @@ use shamir_query_types::wire::replicated::{
     ReplicatedChangeOp as WireChangeOp, ReplicatedEvent as WireReplicatedEvent,
     ReplicatedRecordChange as WireRecordChange,
 };
-use shamir_query_types::wire::WireFaultCode;
+use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_query_types::ReplicationServe;
 use shamir_sync::replication::{LeaderStreamMetrics, ReplError};
 
@@ -84,6 +86,39 @@ fn fence_required(mut modes: impl Iterator<Item = ReplicationServe>) -> bool {
 /// Does the request advertise the identity-fence capability?
 fn advertises_identity_fence(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == REPL_CAP_IDENTITY_FENCE))
+}
+
+/// Encoded Hello frame-body size, including the numeric `DbResponse` wrapper
+/// and outer response envelope. The largest request id makes this safe for
+/// every request; the frame limit excludes TCP's four-byte length prefix.
+pub(crate) fn hello_response_frame_size(
+    leader_epoch: u64,
+    repos: &[ReplRepoInfo],
+) -> Option<usize> {
+    let response = DbResponse::Repl(ReplResponse::Hello {
+        leader_epoch,
+        repos: repos.to_vec(),
+    });
+    let response_bytes = wire_encode(&response).ok()?;
+    ResponseEnvelope::ok(Some(u32::MAX), response_bytes)
+        .to_msgpack()
+        .ok()
+        .map(|frame_body| frame_body.len())
+}
+
+/// Check the complete encoded response against a frame-body budget.
+pub(crate) fn hello_response_budget(
+    leader_epoch: u64,
+    repos: &[ReplRepoInfo],
+    max_frame_size: usize,
+) -> Result<(), WireFaultCode> {
+    let frame_size =
+        hello_response_frame_size(leader_epoch, repos).ok_or(WireFaultCode::Internal)?;
+    if frame_size > max_frame_size {
+        Err(WireFaultCode::ResultTooLarge)
+    } else {
+        Ok(())
+    }
 }
 
 impl ShamirDbHandler {
@@ -204,6 +239,7 @@ impl ShamirDbHandler {
         }
 
         let mut repos = Vec::new();
+        let mut encoded_repo_bytes = 0usize;
         for (db_name, repo_name, instance) in &candidates {
             // A repository that cannot answer is left out: the others are
             // served, and its follower asks again.
@@ -211,12 +247,43 @@ impl ShamirDbHandler {
                 .repo_info(db_name, repo_name, instance, &publications)
                 .await
             {
-                Ok(Some(info)) => repos.push(info),
+                Ok(Some(info)) => {
+                    let candidate_bytes = match wire_encode(&info) {
+                        Ok(bytes) => bytes.len(),
+                        Err(_) => {
+                            return ReplResponse::Error {
+                                leader_epoch: self.leader_epoch,
+                                fault_code: WireFaultCode::Internal,
+                            }
+                        }
+                    };
+                    encoded_repo_bytes = encoded_repo_bytes.saturating_add(candidate_bytes);
+                    // This is a cheap lower bound. The exact full response,
+                    // including wrappers and envelope, is checked below.
+                    if encoded_repo_bytes > shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT {
+                        return ReplResponse::Error {
+                            leader_epoch: self.leader_epoch,
+                            fault_code: WireFaultCode::ResultTooLarge,
+                        };
+                    }
+                    repos.push(info);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!("replication: {db_name}/{repo_name} left out of Hello: {error}");
                 }
             }
+        }
+
+        if let Err(fault_code) = hello_response_budget(
+            self.leader_epoch,
+            &repos,
+            shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT,
+        ) {
+            return ReplResponse::Error {
+                leader_epoch: self.leader_epoch,
+                fault_code,
+            };
         }
 
         ReplResponse::Hello {

@@ -248,11 +248,13 @@ fn members_of_an_unknown_code() {
     let ping = r#"{"op": "ping"}"#;
     let error = named(ping, &unhex("810e82007203a178")).unwrap();
     assert_eq!(error["fault"], object(r#"{"code": "unknown_fault(114)"}"#));
+    assert_eq!(error["message"], "Unknown server fault; request outcome is unknown");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["outcome"], "unknown");
     let leaf = named(ping, &unhex("810e8200060a918203a1780072")).unwrap();
     assert_eq!(leaf["fault"], object(r#"{"code": "validation"}"#));
 }
 
-/// The words are those of the other clients: `errors.ts` has the same table.
 #[test]
 fn every_code_has_the_words_of_the_typescript_client() {
     let path = concat!(
@@ -270,9 +272,10 @@ fn every_code_has_the_words_of_the_typescript_client() {
         let named = named(r#"{"op": "ping"}"#, &reply).unwrap();
         assert_eq!(named["code"], code.label());
         let words = named["message"].as_str().unwrap();
+        assert!(!words.starts_with("Unknown server fault"), "{}", code.label());
         let line = format!("{}: '{words}'", code.label());
         assert!(table.contains(&line), "{line:?} is not in errors.ts");
         checked += 1;
     }
-    assert!(checked > 100, "{checked} codes");
+    assert_eq!(checked, WireFaultCode::all().count());
 }

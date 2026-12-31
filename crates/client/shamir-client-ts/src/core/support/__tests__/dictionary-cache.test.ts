@@ -37,6 +37,12 @@ function snapshot(overrides: Partial<DictionarySnapshot> = {}): DictionarySnapsh
 }
 
 describe('parseAuthDictionaries', () => {
+  it('keeps the closed legacy snapshot wire and rejects unknown members', () => {
+    const old = { 0: 'db', 1: 'main', 2: new Uint8Array(16).fill(1), 3: 2, 4: true, 5: [] };
+    expect(parseAuthDictionaries([old])[0]).toEqual(snapshot({ incarnation: new Uint8Array(16).fill(1), entries: [] }));
+    expect(() => parseAuthDictionaries([{ ...old, 6: new Uint8Array(16), 7: 1 }])).toThrow(/unknown member/);
+  });
+
   it('absent_tail_parses_to_empty', () => {
     expect(parseAuthDictionaries(undefined)).toEqual([]);
     expect(parseAuthDictionaries(null)).toEqual([]);

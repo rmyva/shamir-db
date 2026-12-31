@@ -38,6 +38,7 @@
 
 ### Reference (informative)
 - **[TRANSACTION_OUTCOMES.md](TRANSACTION_OUTCOMES.md)** — transaction status/reason/error, WAL durability warnings, materialization, `invalid_request` and other batch error codes, interactive handle cleanup and retry decisions.
+- **[WRITE_PROTOCOL.md](WRITE_PROTOCOL.md)** — bounded login-key history, unknown write outcomes, repository lineage/epoch, replication Hello size failures and transaction timing metadata.
 - **[SECURITY_MODEL.md](SECURITY_MODEL.md)** — adversary model, threat coverage, non-guarantees.
 - **[IMPLEMENTATION_GUIDE.md](IMPLEMENTATION_GUIDE.md)** — operational details (storage, observability, audit, recovery runbooks).
 

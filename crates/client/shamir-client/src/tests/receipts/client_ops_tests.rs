@@ -274,6 +274,8 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
                                     events: Vec::new(),
                                     gap_at: None,
                                     visible_through: Some(40),
+                                    lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
+                                    history_epoch: Some(7),
                                 },
                             ),
                         )),
@@ -337,6 +339,8 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
             events: Vec::new(),
             gap_at: None,
             visible_through: Some(40),
+            lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
+            history_epoch: Some(7),
         }
     );
 }

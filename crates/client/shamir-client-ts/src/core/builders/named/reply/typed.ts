@@ -134,11 +134,18 @@ export function typedReply(reply: Members, batch: unknown): NamedReply {
       case 'batch':
       case 'tx_batch':
         return withMembers({ response: batchResponse(reply['response'], batch) });
-      case 'tx_opened':
-        return keepBigInt(
-          withMembers({ snapshot_version: position(reply['snapshot_version']) }),
-          ['snapshot_version'],
-        );
+      case 'tx_opened': {
+        const widened = withMembers({
+          snapshot_version: position(reply['snapshot_version']),
+          ...(reply['idle_timeout_secs'] === undefined
+            ? {}
+            : { idle_timeout_secs: position(reply['idle_timeout_secs']) }),
+          ...(reply['lifetime_secs'] === undefined
+            ? {}
+            : { lifetime_secs: position(reply['lifetime_secs']) }),
+        });
+        return keepBigInt(widened, ['snapshot_version', 'idle_timeout_secs', 'lifetime_secs']);
+      }
       case 'tx_committed':
         return withMembers({ transaction: committed(reply['transaction'], ['transaction']) });
       case 'visibility_observed':

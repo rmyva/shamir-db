@@ -118,6 +118,8 @@ export function decodeChangesSince(
     events: Array.isArray(p.events) ? p.events.map(decodeEvent) : [],
     gap_at: p.gap_at == null ? null : positionOnWire(p.gap_at),
     visible_through: p.visible_through == null ? null : positionOnWire(p.visible_through),
+    ...(p.lineage_id == null ? {} : { lineage_id: String(p.lineage_id) }),
+    ...(p.history_epoch == null ? {} : { history_epoch: positionOnWire(p.history_epoch) }),
   };
 }
 

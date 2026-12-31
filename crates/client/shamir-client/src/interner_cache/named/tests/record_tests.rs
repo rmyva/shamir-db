@@ -83,6 +83,8 @@ async fn changes_since_reports_the_dictionary_it_declared() {
             events: Vec::new(),
             gap_at: None,
             visible_through: None,
+            lineage_id: None,
+            history_epoch: None,
         };
         let reply = TypedReplyDto::ChangesSinceResponse(reply);
         rows(vec![(0, vec![QueryRecord::TypedReply(Box::new(reply))])])

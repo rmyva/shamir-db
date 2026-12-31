@@ -9,7 +9,10 @@ use shamir_connect::common::error::Error;
 use shamir_connect::server::admin::{ActiveKeys, UserDirectory};
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 
-use crate::auth_keys::{AuthKeyAuditAction, AuthKeyEnrollmentOutcome, AuthKeyRevokeError};
+use crate::auth_keys::{
+    AuthKeyAuditAction, AuthKeyEnrollmentOutcome, AuthKeyRevokeError,
+    MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER,
+};
 use crate::user_directory::FjallUserDirectory;
 
 use super::support::{
@@ -118,6 +121,58 @@ fn concurrent_same_key_enrollment_creates_one_key() {
     );
     assert_eq!(dir.list_auth_keys("u").expect("list").len(), 1);
     assert_eq!(audit_len(&dir), 1);
+}
+
+/// Concurrent revocations trim legacy records and keep the independently
+/// append-only audit history.
+#[test]
+fn concurrent_revocations_keep_the_newest_32_by_revocation_time_atomically() {
+    let (_tmp, directory) = new_directory();
+    let user_id = seed_user(&directory, "u");
+    let legacy =
+        seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 8);
+    let first_legacy_kid = legacy[0].kid.clone();
+    let active: Vec<_> = (80..88u8)
+        .map(|seed| enroll(&directory, "u", seed, "active", 10_000))
+        .collect();
+    let dir = Arc::new(directory);
+    let barrier = Arc::new(Barrier::new(8));
+    let handles: Vec<_> = active
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let dir = Arc::clone(&dir);
+            let barrier = Arc::clone(&barrier);
+            let kid = record.kid.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                dir.revoke_auth_key("u", &kid, "actor", 10_000 + index as u64)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect();
+    assert!(results.iter().all(Result::is_ok));
+
+    let listed = dir.list_auth_keys("u").expect("bounded list");
+    assert_eq!(
+        listed.iter().filter(|key| !key.is_active()).count(),
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER
+    );
+    assert!(active.iter().all(|record| listed
+        .iter()
+        .any(|key| key.kid == record.kid && !key.is_active())));
+    assert!(dir
+        .lookup_auth_key(&user_id, &first_legacy_kid)
+        .expect("oldest record trimmed by concurrent revocations")
+        .is_none());
+    assert_eq!(
+        audit_len(&dir),
+        active.len() * 2,
+        "all enrollment and revoke audit records remain"
+    );
 }
 
 #[test]

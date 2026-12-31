@@ -115,10 +115,9 @@ use super::super::operator_state::table_unavailable_response;
 use super::super::repo_audit::CancelRefusalAudit;
 use super::OperatorBootContext;
 
-/// Absolute lifetime cap for an interactive (Phase B) transaction — bounds
-/// how long any one open tx can pin MVCC GC, even if a client keeps it busy.
-/// Mirrors the engine's `DEFAULT_MAX_TX_LIFETIME` (5 min); the commit path's
-/// own `is_expired` check is the final backstop.
+/// Absolute lifetime cap for an interactive (Phase B) transaction: bounds how
+/// long an open tx can pin MVCC GC, even while busy. Mirrors the engine's
+/// default maximum; commit checks expiry as a backstop.
 pub(in crate::engine::db_handler) const INTERACTIVE_TX_MAX_LIFETIME: Duration =
     Duration::from_secs(300);
 

@@ -161,7 +161,41 @@ fn read_from_repo(repo: &str) -> BatchRequest {
     batch.build()
 }
 
-/// Catches explicit distinct_repos refusal leaving its handle parked: before this fix
+#[test]
+fn tx_begin_returns_effective_interactive_transaction_limits() {
+    on_big_stack(|| async {
+        let (handler, session, handle) = fixture(Duration::from_secs(300)).await;
+        handler.tx_rollback(&session, "app", handle).await;
+        let response = handler
+            .tx_begin(&session, CURRENT_QUERY_LANG_VERSION, "app", "main", None)
+            .await;
+        let DbResponse::TxOpened {
+            tx_handle,
+            idle_timeout_secs,
+            lifetime_secs,
+            ..
+        } = response
+        else {
+            panic!("begin failed");
+        };
+        assert_eq!(
+            idle_timeout_secs,
+            Some(crate::tx_registry::DEFAULT_INTERACTIVE_TX_IDLE_TTL.as_secs())
+        );
+        assert_eq!(
+            lifetime_secs,
+            Some(crate::db_handler::handler::INTERACTIVE_TX_MAX_LIFETIME.as_secs())
+        );
+        handler
+            .tx_rollback(&session, "app", tx_handle)
+            .await;
+        assert!(handler
+            .tx_registry
+            .get_owned(tx_handle, &session.session_id)
+            .is_err());
+    });
+}
+
 /// that branch returned tx_wrong_repo but a subsequent TxExecute on the same handle succeeded.
 #[test]
 fn tx_execute_explicit_wrong_existing_repo_consumes_handle() {

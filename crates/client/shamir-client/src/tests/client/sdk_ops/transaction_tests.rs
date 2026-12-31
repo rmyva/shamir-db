@@ -13,6 +13,8 @@ const OPENED: TxOpened = TxOpened {
     tx_handle: 41,
     snapshot_version: 1,
     isolation: IsolationLevel::Snapshot,
+    idle_timeout_secs: Some(30),
+    lifetime_secs: Some(300),
 };
 
 struct Peer {
@@ -70,6 +72,112 @@ impl Peer {
         let fault = Box::new(WireFault::code(code));
         self.reply(rid, DbResponse::Error { fault }).await;
     }
+}
+
+#[tokio::test]
+async fn tx_begin_preserves_advertised_timing_for_opened_and_scoped_transactions() {
+    let (client, mut peer) = Peer::connect();
+    let caller = async {
+        let opened = client.tx_begin("db", "main", None).await.expect("open");
+        assert_eq!(opened.idle_timeout_secs, Some(30));
+        assert_eq!(opened.lifetime_secs, Some(300));
+        client.tx_rollback("db", opened.tx_handle).await.expect("rollback");
+
+        let tx = client
+            .transaction("db", "main", None)
+            .await
+            .expect("open transaction");
+        assert_eq!(tx.idle_timeout_secs(), Some(30));
+        assert_eq!(tx.lifetime_secs(), Some(300));
+        drop(tx);
+        client.ping().await.expect("ping after opened tx");
+    };
+    let server = async {
+        let (rid, request) = peer.request().await;
+        assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
+        peer.reply(
+            rid,
+            DbResponse::TxOpened {
+                tx_handle: 41,
+                snapshot_version: 1,
+                isolation: "snapshot".into(),
+                idle_timeout_secs: Some(30),
+                lifetime_secs: Some(300),
+            },
+        )
+        .await;
+        peer.expect_rollback().await;
+
+        let (rid, request) = peer.request().await;
+        assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
+        peer.reply(
+            rid,
+            DbResponse::TxOpened {
+                tx_handle: 41,
+                snapshot_version: 1,
+                isolation: "snapshot".into(),
+                idle_timeout_secs: Some(30),
+                lifetime_secs: Some(300),
+            },
+        )
+        .await;
+        peer.expect_rollback().await;
+        peer.expect_ping().await;
+    };
+    tokio::join!(caller, server);
+}
+
+#[tokio::test]
+async fn legacy_tx_opened_keeps_optional_timing_absent_for_opened_and_scoped_transactions() {
+    let (client, mut peer) = Peer::connect();
+    let caller = async {
+        let opened = client.tx_begin("db", "main", None).await.expect("open");
+        assert_eq!(opened.idle_timeout_secs, None);
+        assert_eq!(opened.lifetime_secs, None);
+        client.tx_rollback("db", opened.tx_handle).await.expect("rollback");
+
+        let tx = client
+            .transaction("db", "main", None)
+            .await
+            .expect("open transaction");
+        assert_eq!(tx.idle_timeout_secs(), None);
+        assert_eq!(tx.lifetime_secs(), None);
+        drop(tx);
+        client.ping().await.expect("ping after legacy tx");
+    };
+    let server = async {
+        let (rid, request) = peer.request().await;
+        assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
+        peer.reply(
+            rid,
+            DbResponse::TxOpened {
+                tx_handle: 41,
+                snapshot_version: 1,
+                isolation: "snapshot".into(),
+                idle_timeout_secs: None,
+                lifetime_secs: None,
+            },
+        )
+        .await;
+        peer.expect_rollback().await;
+
+        let (rid, request) = peer.request().await;
+        assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
+        peer.reply(
+            rid,
+            DbResponse::TxOpened {
+                tx_handle: 41,
+                snapshot_version: 1,
+                isolation: "snapshot".into(),
+                idle_timeout_secs: None,
+                lifetime_secs: None,
+            },
+        )
+        .await;
+        peer.expect_rollback().await;
+        peer.expect_ping().await;
+    };
+    tokio::join!(caller, server);
 }
 
 #[tokio::test]

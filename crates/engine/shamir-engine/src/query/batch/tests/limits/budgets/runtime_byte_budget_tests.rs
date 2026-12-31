@@ -132,6 +132,8 @@ fn estimator_exact_scalars_containers_and_binary_records() {
             }],
             gap_at: Some(u64::MAX),
             visible_through: Some(u64::MAX),
+            lineage_id: None,
+            history_epoch: None,
         },
     )));
     let typed_result = QueryResult::records_only(vec![large_typed.clone()]);

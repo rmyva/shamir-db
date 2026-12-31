@@ -81,6 +81,13 @@ What changed for those who built from source before is in
 - `toNamedRequest` and `fromNamedReply` take the three operations and their replies, too. The
   details of an audit record are plain JSON there.
 
+### Write protocol and compatibility
+- Login-key listings are bounded separately from active-key admission: a user may keep up to 8 active keys, and the list retains at most the 32 most recently revoked key records. Credential mutations trim older revoked records atomically; the separate append-only key audit retains older revocation events.
+- `WireFaultCode` is now `#[non_exhaustive]` for downstream Rust. Unknown numeric fault codes remain readable as `unknown_fault(N)` and are not retryable; for writes their outcome is unknown, not proof of non-application. The Rust numeric decoder and TypeScript/Node numeric and named reply adapters preserve this conservative classification. This repository has no Go client; independent clients should follow the same wire contract.
+- Replication `Hello` now fails with `result_too_large` when the encoded repository listing exceeds the default frame budget, instead of attempting an oversized success reply.
+- `changes_since` replies may include optional `lineage_id` and `history_epoch` values. They identify the repository history associated with the cursor; older servers omit them. Repository recreation mints a new lineage, restore operations advance the history epoch idempotently, and a rename of the same repository instance does not by itself change that identity. Logical imports and seed installs mint destination identity locally; the seed's source identity is provenance. Promotion/failover remains unsupported.
+- `tx_opened` may include optional `idle_timeout_secs` and `lifetime_secs` metadata. The current server reports its 30-second idle and 300-second absolute limits; older-server absence remains optional in Rust, TypeScript and Node.
+
 ### Breaking
 - Rust query builder: `Batch` has a type parameter, `Batch<K: BatchKind = Numeric>`; code
   that names `Batch` alone compiles as before. `BuildError` gained `ForeignNames`, so an

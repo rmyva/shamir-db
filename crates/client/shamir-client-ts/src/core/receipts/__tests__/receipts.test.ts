@@ -592,6 +592,29 @@ describe('typed changes_since reply record (ID 4)', () => {
     expect(omitted.visible_through).toBeNull();
   });
 
+  it('decodes optional durable lineage and epoch, preserving absence on legacy replies', () => {
+    const identity = decodeChangesSince({
+      changes_since: 3,
+      events: [],
+      lineage_id: '00112233445566778899aabbccddeeff',
+      history_epoch: 7,
+    });
+    expect(identity).toEqual({
+      changes_since: 3n,
+      events: [],
+      gap_at: null,
+      visible_through: null,
+      lineage_id: '00112233445566778899aabbccddeeff',
+      history_epoch: 7n,
+    });
+    expect(decodeChangesSince({ changes_since: 3, events: [] })).toEqual({
+      changes_since: 3n,
+      events: [],
+      gap_at: null,
+      visible_through: null,
+    });
+  });
+
   it('a WRONG reply kind and a Direct numeric-slot substitute fail malformed', () => {
     // A migration status record (typedReply 7) offered to this reader.
     expect(() => decodeChangesSince({ typedReply: 7, changes_since: 41, events: [] })).toThrow(

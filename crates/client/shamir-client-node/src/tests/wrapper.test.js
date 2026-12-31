@@ -120,6 +120,18 @@ const errorBuf = (code, extra = {}) => {
     Buffer.from([Number(k), members[k]])));
   return Buffer.concat([Buffer.from([0x81, 0x0e, 0x80 + faultKeys.length]), fault]);
 };
+test('unknown numeric fault codes are not swallowed and keep unknown outcome', async () => {
+  response = Buffer.from([0x81, 0x0e, 0x82, 0x00, 114, 0x04, 0x91, 0x00]);
+  await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), error => {
+    assert.ok(error instanceof wrapper.ShamirDbError);
+    assert.equal(error.code, 'unknown_fault(114)');
+    assert.equal(error.detail, 'unknown fault code 114 of a newer server');
+    assert.equal(error.retryable, false);
+    assert.equal(wrapper.isOutcomeUnknown(error), true);
+    assert.equal(error.unknownOutcome, true);
+    return true;
+  });
+});
 test('a nesting refusal keeps its limit and is not retryable', async () => {
   response = errorBuf(85, { 9: 64 });
   const batch = { id: 'n', queries: {} };
@@ -680,6 +692,28 @@ test('a fault code of a newer server keeps its number', async () => {
   await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), (error) =>
     error instanceof wrapper.ShamirDbError && error.code === code
     && !error.retryable && wrapper.isOutcomeUnknown(error));
+});
+
+test('the named bridge preserves optional tx_opened timing as bigint', async () => {
+  const opened = {
+    kind: 'tx_opened',
+    tx_handle: 5n,
+    snapshot_version: 9n,
+    isolation: 'snapshot',
+    idle_timeout_secs: 30n,
+    lifetime_secs: 300n,
+  };
+  assert.deepEqual(await wrapper.fromNamedReply(opened), {
+    ...opened,
+    tx_handle: 5,
+    snapshot_version: 9n,
+  });
+  assert.deepEqual(await wrapper.fromNamedReply({
+    kind: 'tx_opened',
+    tx_handle: 5n,
+    snapshot_version: 9n,
+    isolation: 'snapshot',
+  }), { kind: 'tx_opened', tx_handle: 5, snapshot_version: 9n, isolation: 'snapshot' });
 });
 
 test('a request becomes the named form without a client', async () => {

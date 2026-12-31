@@ -20,8 +20,9 @@ import { wireFaultLabelFromCode } from './wire-dict/primitives/fault-codes.js';
  * Numeric WireFault contract (FK1 §15): the server error reply carries ONLY
  * numeric members (code, field path, nested faults) — the design forbids free
  * text on the wire (`wire/scalars/wire_fault.rs` has no `message`). The SDK renders
- * readable prose LOCALLY from this single code -> text table; no consumer
- * may rely on server-provided error text.
+ * readable prose LOCALLY from this single code -> text table. Unknown numeric
+ * fault codes keep `unknown_fault(N)`, are not retryable and always have
+ * `unknownOutcome: true`; their meaning cannot prove that a write did not apply.
  */
 export const FAULT_CODE_TEXT: Readonly<Record<string, string>> = Object.freeze({
   invalid_request: 'Invalid request',

@@ -344,9 +344,11 @@ pub fn db_fault_label(fault: &WireFault) -> String {
         WireFaultCode::UnknownRepoScope => "unknown_repo_scope".to_string(),
         WireFaultCode::BufferConfigNoEffect => "buffer_config_no_effect".to_string(),
         WireFaultCode::CursorIdConflict => "cursor_id_conflict".to_string(),
-        WireFaultCode::UnsupportedQueryVersion => "unsupported_query_version".to_string(),
         WireFaultCode::TransactionAborted => "transaction_aborted".to_string(),
         WireFaultCode::TxRollbackOnly => "tx_rollback_only".to_string(),
+        WireFaultCode::AsOfBelowHistoryFloor => "as_of_below_history_floor".to_string(),
+        WireFaultCode::TableRenameInProgress => "table_rename_in_progress".to_string(),
+        _ => format!("unknown_fault({})", fault.code.label()),
     }
 }
 

@@ -50,6 +50,8 @@ fn visible_through_round_trips_and_defaults_when_absent() {
         events: vec![sample_event(BIG)],
         gap_at: None,
         visible_through: Some(40),
+        lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
+        history_epoch: Some(7),
     };
     let bytes = rmp_serde::to_vec_named(&fresh).unwrap();
     assert_eq!(decode(&bytes), fresh);
@@ -62,6 +64,8 @@ fn visible_through_round_trips_and_defaults_when_absent() {
     let bytes = rmp_serde::to_vec_named(&old).unwrap();
     let decoded = decode(&bytes);
     assert_eq!(decoded.visible_through, None);
+    assert_eq!(decoded.lineage_id, None);
+    assert_eq!(decoded.history_epoch, None);
     assert_eq!(decoded.gap_at, Some(38));
     assert_eq!(decoded.changes_since, 41);
     assert_eq!(decoded.events, fresh.events);
@@ -74,6 +78,8 @@ fn u64_positions_survive_native_msgpack_exactly() {
         events: vec![sample_event(u64::MAX)],
         gap_at: Some(u64::MAX),
         visible_through: Some(BIG),
+        lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
+        history_epoch: Some(u64::MAX),
     };
     let bytes = rmp_serde::to_vec_named(&response).unwrap();
     assert_eq!(decode(&bytes), response);
@@ -166,10 +172,16 @@ fn from_query_value_accepts_decimal_string_positions_above_i64_max() {
         "visible_through".to_string(),
         QueryValue::Big(BigInt::from(high)),
     );
+    payload.insert("lineage_id".to_string(), QueryValue::Null);
+    payload.insert("history_epoch".to_string(), QueryValue::Null);
     let decoded = ChangesSinceResponse::from_query_value(&QueryValue::Map(payload)).unwrap();
     assert_eq!(decoded.changes_since, high);
     assert_eq!(decoded.visible_through, Some(high));
     assert_eq!(decoded.gap_at, None);
+    assert_eq!(decoded.lineage_id, None);
+    assert_eq!(decoded.history_epoch, None);
+    assert_eq!(decoded.lineage_id, None);
+    assert_eq!(decoded.history_epoch, None);
 }
 
 #[test]
@@ -181,6 +193,8 @@ fn from_query_value_decodes_the_server_payload() {
         events: vec![sample_event(BIG)],
         gap_at: None,
         visible_through: Some(40),
+        lineage_id: None,
+        history_epoch: None,
     };
     let bytes = rmp_serde::to_vec_named(&response).unwrap();
     let payload: shamir_types::types::value::QueryValue = rmp_serde::from_slice(&bytes).unwrap();

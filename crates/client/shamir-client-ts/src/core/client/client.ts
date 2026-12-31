@@ -8,7 +8,7 @@
  */
 
 import type { VisibilityWait, VisibilityState } from '../visibility/types.js';
-import { validateTransactionVisibility, normalizeWait } from '../visibility/positions.js';
+import { validateTransactionVisibility, normalizeWait, position } from '../visibility/positions.js';
 import { commitTransaction } from '../visibility/commit.js';
 import { waitForVisibility } from '../visibility/wait.js';
 import { executeWithReceipts, requestChangesSince, type AliasReceipt, type ChangesSinceResult } from '../receipts/index.js';
@@ -473,10 +473,16 @@ export class ShamirClient {
     if (r.kind !== 'tx_opened') {
       throw new Error(`unexpected DbResponse kind for tx_begin: ${r.kind}`);
     }
+    const timing = (key: 'idle_timeout_secs' | 'lifetime_secs'): Partial<TxOpened> => {
+      const value = r[key];
+      return value === undefined ? {} : { [key]: position(value) };
+    };
     return {
       tx_handle: r.tx_handle as number | bigint,
       snapshot_version: r.snapshot_version as bigint,
       isolation: r.isolation as string,
+      ...timing('idle_timeout_secs'),
+      ...timing('lifetime_secs'),
     };
   }
 

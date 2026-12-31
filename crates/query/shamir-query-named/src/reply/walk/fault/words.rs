@@ -132,5 +132,6 @@ pub(super) fn fault_words(code: WireFaultCode) -> &'static str {
         WireFaultCode::TableRenameInProgress => {
             "Table is frozen while a rename is in progress; retry after it completes"
         }
+        _ => "Unknown server fault; request outcome is unknown",
     }
 }

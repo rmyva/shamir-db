@@ -243,6 +243,8 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
                 tx_handle: 9,
                 snapshot_version: 41,
                 isolation: "snapshot".into(),
+                idle_timeout_secs: None,
+                lifetime_secs: None,
             },
         ),
         (

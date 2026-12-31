@@ -9,6 +9,10 @@ pub struct TxOpened {
     pub tx_handle: u64,
     /// MVCC version the transaction reads at.
     pub snapshot_version: u64,
-    /// Effective isolation level.
+    /// Effective isolation level (`"snapshot"` | `"serializable"`).
     pub isolation: IsolationLevel,
+    /// Effective server idle timeout in seconds; absent on old servers.
+    pub idle_timeout_secs: Option<u64>,
+    /// Effective server absolute lifetime in seconds; absent on old servers.
+    pub lifetime_secs: Option<u64>,
 }

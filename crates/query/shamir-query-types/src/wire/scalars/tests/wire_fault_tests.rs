@@ -59,6 +59,16 @@ fn member_ten_and_fault_maps_refuse_invalid_forms() {
 }
 
 #[test]
+fn future_fault_codes_remain_outside_the_registered_namespace() {
+    assert_eq!(WireFaultCode::from_number(114), None);
+    assert_eq!(WireFaultCode::from_number(22), None);
+    assert_eq!(WireFaultCode::from_number(51), None);
+    assert_eq!(WireFaultCode::from_number(52), None);
+    assert_eq!(WireFaultCode::from_number(53), None);
+    assert_eq!(WireFaultCode::all().count(), 110);
+}
+
+#[test]
 fn field_fault_refuses_empty_or_zero_paths() {
     assert!(field_fault(WireFaultCode::Validation, 7, vec![]).is_err());
     assert!(field_fault(WireFaultCode::Validation, 7, vec![1, 0, 2]).is_err());
@@ -369,6 +379,7 @@ fn every_code_round_trips_number_label_and_serde() {
     for &(n, label, code) in TABLE {
         assert_eq!(code as u64, n, "code {label}");
         assert_eq!(code.label(), label);
+        assert_eq!(WireFaultCode::from_label(label), Some(code));
         assert_eq!(WireFaultCode::from_number(n), Some(code));
         // AmbiguousOutput must carry op trace + column (validated on both
         // directions); every other bare code encodes as the one-entry map.

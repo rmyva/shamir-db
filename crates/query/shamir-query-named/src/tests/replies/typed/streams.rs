@@ -145,6 +145,8 @@ pub(super) fn changes() -> Vec<Typed> {
                 }],
                 gap_at: None,
                 visible_through: Some(2),
+                lineage_id: None,
+                history_epoch: None,
             }),
             r#"{
                 "typedReply": 4,
@@ -221,6 +223,8 @@ pub(super) fn changes() -> Vec<Typed> {
                 }],
                 gap_at: Some(2),
                 visible_through: None,
+                lineage_id: None,
+                history_epoch: None,
             }),
             r#"{
                 "typedReply": 4,

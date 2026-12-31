@@ -50,6 +50,8 @@ fn changes_since(repo_bytes: usize, payload_bytes: usize) -> ChangesSinceRespons
         }],
         gap_at: Some(u64::MAX),
         visible_through: Some(u64::MAX),
+        lineage_id: None,
+        history_epoch: None,
     }
 }
 

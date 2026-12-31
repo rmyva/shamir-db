@@ -37,6 +37,7 @@ impl FjallUserDirectory {
             }
             current
         })?;
+        self.stage_revoked_history_trim(batch, &user_id, &[])?;
         Ok(())
     }
 
@@ -48,10 +49,18 @@ impl FjallUserDirectory {
         user_id: &[u8; 16],
         now_ns: u64,
     ) -> Result<usize> {
-        self.stage_active_keys(batch, user_id, |key| {
+        let mut newly_revoked_kids = Vec::new();
+        let staged = self.stage_active_keys(batch, user_id, |key| {
+            newly_revoked_kids.push(key.kid.clone());
             key.revoked_at_ns = Some(now_ns);
             true
-        })
+        })?;
+        let newly_revoked: Vec<(&str, u64)> = newly_revoked_kids
+            .iter()
+            .map(|kid| (kid.as_str(), now_ns))
+            .collect();
+        self.stage_revoked_history_trim(batch, user_id, &newly_revoked)?;
+        Ok(staged)
     }
 
     /// Rewrite the active keys `change` accepts and count them. An undecodable

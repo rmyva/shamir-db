@@ -2,6 +2,7 @@
 //! `UserRecord` (same shape as `floor_tests`), a temp-dir-backed directory,
 //! deterministic Ed25519 keypairs, and enrollment/audit shortcuts.
 
+use fjall::PersistMode;
 use shamir_connect::common::crypto::{Ed25519Keypair, StoredKey};
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::UserDirectory;
@@ -76,4 +77,44 @@ pub(crate) fn audit_len(directory: &FjallUserDirectory) -> usize {
         .list_auth_key_audit_records()
         .expect("list audit records")
         .len()
+}
+
+pub(crate) fn seed_revoked_legacy_records(
+    directory: &FjallUserDirectory,
+    username: &str,
+    count: usize,
+) -> Vec<AuthKeyRecord> {
+    let user_id = directory.user_id(username).expect("user id");
+    let mut records = Vec::with_capacity(count);
+    let mut batch = directory.db.batch();
+    for index in 0..count {
+        let public_key =
+            keypair(u8::try_from(index).expect("test fixture key seed fits in u8")).public_bytes();
+        let record = AuthKeyRecord {
+            record_version: crate::auth_keys::record::AUTH_KEY_RECORD_VERSION,
+            kid: format!("legacy-{index:04}"),
+            algorithm: AuthKeyAlgorithm::Ed25519,
+            fingerprint: crate::auth_keys::record::auth_key_fingerprint(
+                AuthKeyAlgorithm::Ed25519,
+                &public_key,
+            )
+            .expect("fingerprint"),
+            public_key: public_key.to_vec(),
+            label: "legacy".to_string(),
+            created_at_ns: u64::try_from(count - index).expect("test fixture time fits in u64"),
+            last_used_at_ns: None,
+            revoked_at_ns: Some(u64::try_from(index).expect("test fixture time fits in u64") + 100),
+            credential_version: 0,
+        };
+        let key = crate::auth_keys::record::encode_auth_key_key(&user_id, &record.kid);
+        let value = crate::auth_keys::record::encode_auth_key(&record).expect("encode key");
+        batch.insert(&directory.auth_keys, key.as_slice(), value.as_slice());
+        records.push(record);
+    }
+    batch.commit().expect("commit legacy keys");
+    directory
+        .db
+        .persist(PersistMode::SyncAll)
+        .expect("persist legacy keys");
+    records
 }

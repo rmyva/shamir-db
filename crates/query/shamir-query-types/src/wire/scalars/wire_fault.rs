@@ -8,6 +8,7 @@ use std::fmt;
 use crate::read::{FieldId, IdPath, OpSlot, OutputSlot};
 
 /// Stable fault-code namespace (FK1 §15).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u64)]
 pub enum WireFaultCode {

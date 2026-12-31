@@ -45,10 +45,14 @@ const DECLARED: [
   Same<Required<NodeTransactionInfo>['snapshot_version' | 'commit_version'], bigint>,
   Same<TxOpened['snapshot_version'], bigint>,
   Same<NodeTxOpened['snapshot_version'], bigint>,
+  Same<TxOpened['idle_timeout_secs'], bigint | undefined>,
+  Same<TxOpened['lifetime_secs'], bigint | undefined>,
+  Same<NodeTxOpened['idle_timeout_secs'], bigint | undefined>,
+  Same<NodeTxOpened['lifetime_secs'], bigint | undefined>,
   Same<(SubscriptionRecord | SubscriptionKeyRecord)['commitVersion'], bigint>,
   Same<Extract<NodePushData, { variant: 'records' | 'keys' }>['commitVersion'], bigint>,
   Same<Extract<NodeVisibilityState, { state: 'pending' }>['visible_through' | 'blocking_version'], bigint>,
-] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
+] = [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true];
 
 const OP_ID = '8DfbjXLth7APvt3qQPgtf';
 const ABOVE_SAFE = 9007199254740993n;

@@ -44,6 +44,16 @@ impl<'c> Transaction<'c> {
         self.opened.isolation
     }
 
+    /// Effective server idle timeout in seconds, if advertised.
+    pub fn idle_timeout_secs(&self) -> Option<u64> {
+        self.opened.idle_timeout_secs
+    }
+
+    /// Effective server absolute lifetime in seconds, if advertised.
+    pub fn lifetime_secs(&self) -> Option<u64> {
+        self.opened.lifetime_secs
+    }
+
     /// Run a batch inside the transaction; see [`Client::tx_execute`].
     pub async fn execute(&self, batch: BatchRequest) -> Result<BatchResponse, ClientError> {
         self.client
