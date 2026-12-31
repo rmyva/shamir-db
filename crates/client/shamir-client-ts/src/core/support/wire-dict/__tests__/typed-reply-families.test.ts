@@ -527,13 +527,35 @@ describe('unknown-member tolerance per typed-reply family (lane #2618b)', () => 
     const atBound = typedFrame(4, [...known, [9, nestedArrays(SKIP_BUDGET)]]);
     // `gap_at` is a plain `Option` (present-nil `c0`), so the canonical
     // re-encode writes it even though the input omitted it. Optional identity
-    // fields remain omitted on this legacy-shaped reply.
+    // fields stay absent on legacy-shaped replies.
     const canonical = typedFrame(4, [
       [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],
       [2, (writer) => writer.writeNil()], [3, unsigned(8)],
     ]);
     expect(adapterRead(atBound)).toEqual(expected);
+    expect(adapterRead(atBound)).not.toHaveProperty('lineage_id');
+    expect(adapterRead(atBound)).not.toHaveProperty('history_epoch');
     expect(adapterRoundTrip(atBound)).toBe(hexOf(canonical));
+
+    const lineageOnlyFrame = typedFrame(4, [
+      [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],
+      [2, (writer) => writer.writeNil()], [3, unsigned(8)],
+      [4, (writer) => writer.writeStr('00112233445566778899aabbccddeeff')],
+    ]);
+    expect(adapterRead(lineageOnlyFrame)).toEqual({
+      typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8,
+      lineage_id: '00112233445566778899aabbccddeeff',
+    });
+
+    const epochOnlyFrame = typedFrame(4, [
+      [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],
+      [2, (writer) => writer.writeNil()], [3, unsigned(8)],
+      [5, unsigned(9)],
+    ]);
+    expect(adapterRead(epochOnlyFrame)).toEqual({
+      typedReply: 4, changes_since: 7, events: [], gap_at: null, visible_through: 8,
+      history_epoch: 9n,
+    });
 
     const identityFrame = typedFrame(4, [
       [0, unsigned(7)], [1, (writer) => writer.writeArrayHeader(0)],

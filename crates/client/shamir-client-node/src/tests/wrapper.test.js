@@ -787,6 +787,56 @@ test('a request becomes the named form without a client', async () => {
   await assert.rejects(() => wrapper.toNamedRequest(query), { code: 'named_form', place: '$.db' });
 });
 
+test('the named reply bridge leaves a colliding ordinary row alone without its request', async () => {
+  const row = { typedReply: 4, lineage_id: 'not-a-lineage', history_epoch: 'not-a-position' };
+  const reply = {
+    kind: 'batch',
+    response: {
+      id: 1,
+      results: { rows: { records: [row] } },
+      execution_plan: [['rows']],
+      execution_time_us: 1,
+    },
+  };
+  const normalized = await wrapper.fromNamedReply(reply);
+  assert.deepEqual(normalized.response.results.rows.records[0], row);
+  const { Batch, Query } = await import('@shamir/client');
+  const request = await wrapper.toNamedRequest(Batch.create().add('rows', Query.from('users')), { db: 'shop' });
+  const withOrdinaryRequest = await wrapper.fromNamedReply(reply, request);
+  assert.deepEqual(withOrdinaryRequest.response.results.rows.records[0], row);
+});
+
+test('the named reply bridge keeps changes_since identity when given its request', async () => {
+  const { Batch, ddl } = await import('@shamir/client');
+  const request = await wrapper.toNamedRequest(
+    Batch.create().add('changes', ddl.changesSince(3)),
+    { db: 'shop' },
+  );
+  const identity = {
+    typedReply: 4,
+    changes_since: 3,
+    events: [],
+    gap_at: null,
+    visible_through: null,
+    lineage_id: '00112233445566778899aabbccddeeff',
+    history_epoch: 9,
+  };
+  const reply = {
+    kind: 'batch',
+    response: {
+      id: 1,
+      results: { changes: { records: [identity] } },
+      execution_plan: [['changes']],
+      execution_time_us: 1,
+    },
+  };
+  const normalized = await wrapper.fromNamedReply(reply, request);
+  assert.deepEqual(normalized.response.results.changes.records[0], {
+    ...identity,
+    history_epoch: 9n,
+  });
+});
+
 test('the named form takes and refuses the same values as in TypeScript', async () => {
   const { ddl, filter, float, migrationFloat, Query, write } = await import('@shamir/client');
   const operation = async body => (await wrapper.toNamedRequest(body, { db: 'shop' })).batch.queries._;

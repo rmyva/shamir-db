@@ -59,6 +59,7 @@ const CHANGES_SINCE_IDENTITY_FIELDS: readonly ReplyField[] = DICTIONARY_CHANGES_
   wire: field.wire,
   kind: field.type === 'string' ? 'optStrSkip' : 'optU64Big',
   req: false,
+  omitWhenAbsent: field.type === 'string',
 }));
 
 const CHANGES_SINCE_FIELDS: readonly ReplyField[] = [

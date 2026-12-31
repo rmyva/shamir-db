@@ -11,7 +11,8 @@ use shamir_connect::frames::session::SessionFrame;
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::{HandlerFuture, RequestHandler};
 use shamir_connect::server::Session;
-use shamir_query_types::wire::preflight::decode_db_response;
+use shamir_query_types::wire::preflight::{decode_db_response, encode_reply};
+use shamir_query_types::wire::repl::ReplResponse;
 use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_transport_tcp::framing::{read_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_transport_ws::framing::{ws_recv, MAX_WS_FRAME_SIZE};
@@ -24,10 +25,31 @@ use super::support::{
     duplex, request_frame, scram_login, FixtureCores, PeerFramer, FIXTURE_PASSWORD,
 };
 use crate::connection::reply_room;
+use crate::connection::support::reply_room::refusal_without_room;
 use crate::framer::{FrameWriter, Framer, FramerError, TcpFramer, WsFramer};
 
 /// Only for a hang: the real frames are 16 MiB.
 const WATCHDOG: Duration = Duration::from_secs(60);
+
+/// The shared refusal helper accepts a body at the exact boundary and emits
+/// `ResultTooLarge` when the same body is one byte over the available room.
+#[test]
+fn shared_refusal_uses_the_inclusive_body_boundary() {
+    let body = encode_reply(&DbResponse::Repl(ReplResponse::Hello {
+        leader_epoch: 1,
+        repos: Vec::new(),
+    }))
+    .expect("Hello body encodes");
+
+    assert!(refusal_without_room(body.len(), body.len()).is_none());
+
+    let refusal = refusal_without_room(body.len(), body.len() - 1)
+        .expect("one byte too little refuses the body");
+    assert!(matches!(
+        decode_db_response(&refusal).expect("refusal decodes"),
+        DbResponse::Error { fault } if fault.code == WireFaultCode::ResultTooLarge
+    ));
+}
 
 /// Bound of the narrow writer; a body of this order still has the longest head.
 const NARROW: usize = 100 * 1024;

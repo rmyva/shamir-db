@@ -317,6 +317,8 @@ fn tx_opened_response_roundtrip_and_tag() {
     let (id, payload) = numeric_variant(&resp);
     assert_eq!(id, 15);
     assert_eq!(number(&payload, 0), Some(99));
+    assert_eq!(number(&payload, 1), Some(1234));
+    assert_eq!(text(&payload, 2), Some("snapshot"));
     assert_eq!(number(&payload, 3), Some(30));
     assert_eq!(number(&payload, 4), Some(300));
 
@@ -329,7 +331,7 @@ fn tx_opened_response_roundtrip_and_tag() {
             lifetime_secs: None,
         })
         .expect("numeric encode"),
-        hex("811581030063018204a8736e617073686f74"),
+        hex("810f83006301cd04d202a8736e617073686f74"),
         "absent timing is omitted to retain the legacy wire shape",
     );
 
@@ -341,16 +343,17 @@ fn tx_opened_response_roundtrip_and_tag() {
 
 #[test]
 fn tx_opened_defaults_missing_timing_members_for_old_servers() {
-    let bytes = hex("811581030063018204a8736e617073686f74");
+    let bytes = hex("810f83006301cd04d202a8736e617073686f74");
     let response: DbResponse = wire_decode(&bytes).expect("legacy tx_opened reply");
     assert!(matches!(
         response,
         DbResponse::TxOpened {
             tx_handle: 99,
+            snapshot_version: 1234,
+            isolation,
             idle_timeout_secs: None,
             lifetime_secs: None,
-            ..
-        }
+        } if isolation == "snapshot"
     ));
 }
 

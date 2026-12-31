@@ -144,11 +144,23 @@ fn closed_set_is_total_one_to_one_and_round_trips() {
     );
 }
 
+/// Every registered code renders its primary legacy label. Most primary
+/// labels are the canonical wire label; UnsupportedOperation and Internal
+/// retain the older `not_supported` and `internal_error` spellings.
 #[test]
-fn rendered_label_round_trips_every_code() {
-    for (_, _, code) in CLOSED_SET {
+fn rendered_primary_label_matches_every_registered_code() {
+    for (_, canonical_label, code) in CLOSED_SET {
         let fault = WireFault::code(code);
         let rendered = db_fault_label(&fault);
+        let expected = match code {
+            WireFaultCode::UnsupportedOperation => "not_supported",
+            WireFaultCode::Internal => "internal_error",
+            _ => canonical_label,
+        };
+        assert_eq!(
+            rendered, expected,
+            "primary label for {code:?} must be {expected:?}"
+        );
         assert_eq!(
             fault_code(&rendered),
             code,

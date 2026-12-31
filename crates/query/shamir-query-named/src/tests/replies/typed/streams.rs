@@ -114,9 +114,7 @@ pub(super) fn changes() -> Vec<Typed> {
                     }
                 ],
                 "gap_at": null,
-                "visible_through": 15,
-                "lineage_id": "00112233445566778899aabbccddeeff",
-                "history_epoch": 9
+                "visible_through": 15
             }"#,
         ),
         written(
@@ -255,6 +253,65 @@ pub(super) fn changes() -> Vec<Typed> {
                 "visible_through": null,
                 "lineage_id": "00112233445566778899aabbccddeeff",
                 "history_epoch": 9
+            }"#,
+        ),
+        written(
+            "changes since with lineage and no history epoch",
+            r#"{"changes_since": 1}"#,
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
+                changes_since: 1,
+                events: vec![],
+                gap_at: None,
+                visible_through: None,
+                lineage_id: Some("00112233445566778899aabbccddeeff".to_string()),
+                history_epoch: None,
+            }),
+            r#"{
+                "typedReply": 4,
+                "changes_since": 1,
+                "events": [],
+                "gap_at": null,
+                "visible_through": null,
+                "lineage_id": "00112233445566778899aabbccddeeff"
+            }"#,
+        ),
+        written(
+            "changes since with history epoch and no lineage",
+            r#"{"changes_since": 1}"#,
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
+                changes_since: 1,
+                events: vec![],
+                gap_at: None,
+                visible_through: None,
+                lineage_id: None,
+                history_epoch: Some(9),
+            }),
+            r#"{
+                "typedReply": 4,
+                "changes_since": 1,
+                "events": [],
+                "gap_at": null,
+                "visible_through": null,
+                "history_epoch": 9
+            }"#,
+        ),
+        written(
+            "changes since without optional lineage identity",
+            r#"{"changes_since": 1}"#,
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
+                changes_since: 1,
+                events: vec![],
+                gap_at: None,
+                visible_through: None,
+                lineage_id: None,
+                history_epoch: None,
+            }),
+            r#"{
+                "typedReply": 4,
+                "changes_since": 1,
+                "events": [],
+                "gap_at": null,
+                "visible_through": null
             }"#,
         ),
     ]

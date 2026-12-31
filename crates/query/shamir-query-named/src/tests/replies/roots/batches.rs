@@ -368,6 +368,24 @@ pub(super) fn transactions() -> Vec<Answer> {
                 "isolation": "snapshot"
             }"#,
         ),
+        written(
+            "dbresponse-tx-opened-with-timing",
+            &DbResponse::TxOpened {
+                tx_handle: 9,
+                snapshot_version: 10,
+                isolation: "snapshot".to_owned(),
+                idle_timeout_secs: Some(30),
+                lifetime_secs: Some(300),
+            },
+            r#"{
+                "kind": "tx_opened",
+                "tx_handle": 9,
+                "snapshot_version": 10,
+                "isolation": "snapshot",
+                "idle_timeout_secs": 30,
+                "lifetime_secs": 300
+            }"#,
+        ),
         shared(
             "dbresponse-tx-rolled-back",
             r#"{

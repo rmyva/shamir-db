@@ -133,7 +133,9 @@ const SAMPLES: Readonly<Record<string, Record<string, unknown>>> = {
   'dbresponse-replicator-set': { user: 'carol', on: false },
   // Numeric round: error payload is the Rust `WireFault` map; vector `810e81000a` pins fault code 10 (`internal`) with every other member skipped, so the named form carries the label alone.
   'dbresponse-error': { code: 'internal' },
-  'dbresponse-tx-opened': { tx_handle: 9, snapshot_version: 10, isolation: 'snapshot' },
+  'dbresponse-tx-opened': {
+    tx_handle: 9, snapshot_version: 10, isolation: 'snapshot', idle_timeout_secs: null, lifetime_secs: null,
+  },
   'dbresponse-change-password-challenge': {
     server_nonce_cp: new Uint8Array([1, 2, 3, 4]),
     salt: new Uint8Array([0xaa, 0xaa]),

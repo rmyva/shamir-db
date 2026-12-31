@@ -51,6 +51,9 @@ export interface ReplyField {
    * wire — an absent/null member RE-ENCODES as `c0` instead of being
    * omitted (the changes-since `gap_at`, the seed-status row facts). */
   readonly nilWhenAbsent?: boolean;
+  /** Optional fields whose absent wire member stays absent in the named
+   * form instead of being materialized as `null`. */
+  readonly omitWhenAbsent?: boolean;
   /** A `Vec` member WITHOUT serde `default`: an absent member is the
    * missing-field `decode` refusal, never synthesized as the empty vec. */
   readonly requirePresent?: boolean;
@@ -509,9 +512,9 @@ export function readFieldMap(reader: StrictReader, fields: readonly ReplyField[]
   const out: Record<string, unknown> = {};
   for (const field of fields) {
     if (!seen.has(BigInt(field.index))) {
-      // Double-`Option` members (and the single skip-`Option<u64>`) omit
-      // the key when the outer option is `None`: the Rust named form.
-      if (isOmittedWhenAbsent(field.kind)) continue;
+      // Skip-`Option` identity members and explicitly omitted optional fields
+      // keep absent keys out of the named form when missing on the wire.
+      if (field.omitWhenAbsent === true || isOmittedWhenAbsent(field.kind)) continue;
       if (field.req) {
         // `Vec` members with `skip_serializing_if = Vec::is_empty` decode an
         // absent member as the empty vec; true `Option`s as `null`.

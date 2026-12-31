@@ -80,17 +80,18 @@ impl<'w> Walk<'w> {
         at: &Place<'_>,
         scope: &Scope<'w>,
     ) -> Result<(), NamedError> {
-        let absence = Absence::of(owner);
         while let Some(number) = entries.next(reader, at)? {
             match fields.iter().find(|field| field.id == number) {
-                Some(field) if field.ty != UNSAID && !absence.drops(field, reader) => {
+                Some(field)
+                    if field.ty != UNSAID && !Absence::of(owner, field).drops(field, reader) =>
+                {
                     self.member(field, reader, at, scope)?;
                 }
                 _ => reader.skip(at)?,
             }
         }
         for field in fields.iter().filter(|field| !entries.seen(field.id)) {
-            self.absent(field, absence, at, scope)?;
+            self.absent(field, Absence::of(owner, field), at, scope)?;
         }
         Ok(())
     }

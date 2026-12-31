@@ -4,16 +4,18 @@ import { describe, expect, it } from 'vitest';
 import { isOutcomeUnknown, ShamirDbError } from '../../../support/errors.js';
 import { VisibilityError } from '../../../visibility/errors.js';
 import { isExpression } from '../../read/expression.js';
+import { Query } from '../../read/query.js';
 import { filter } from '../../read/filter.js';
 import { Batch } from '../../write/batch.js';
 import { call } from '../../write/call.js';
+import { changesSince } from '../../ddl/ddl-misc.js';
 import { insert, update } from '../../write/write.js';
 import { fromNamedReply, NamedFormError, toNamedRequest } from '../index.js';
 
 /** What `reply` throws. */
-function thrownBy(reply: unknown): unknown {
+function thrownBy(reply: unknown, request?: Parameters<typeof fromNamedReply>[1]): unknown {
   try {
-    fromNamedReply(reply);
+    fromNamedReply(reply, request);
   } catch (error) {
     return error;
   }
@@ -136,7 +138,8 @@ describe('a reply', () => {
         execution_time_us: 1,
       },
     };
-    const normalized = fromNamedReply(reply) as { response: { results: Record<string, { records: unknown[] }> } };
+    const request = toNamedRequest(Batch.create().add('@changes', changesSince(3)), { db: 'app' });
+    const normalized = fromNamedReply(reply, request) as { response: { results: Record<string, { records: unknown[] }> } };
     expect(normalized.response.results['changes']!.records[0]).toEqual({
       typedReply: 4,
       changes_since: 3,
@@ -154,7 +157,7 @@ describe('a reply', () => {
         execution_plan: [['changes']],
         execution_time_us: 1,
       },
-    }) as { response: { results: Record<string, { records: Record<string, unknown>[] }> } };
+    }, request) as { response: { results: Record<string, { records: Record<string, unknown>[] }> } };
     expect(legacy.response.results['changes']!.records[0]).not.toHaveProperty('lineage_id');
     expect(legacy.response.results['changes']!.records[0]).not.toHaveProperty('history_epoch');
     const legacyWithInvalidIdentity = thrownBy({
@@ -165,8 +168,60 @@ describe('a reply', () => {
         execution_plan: [['changes']],
         execution_time_us: 1,
       },
-    });
+    }, request);
     expect(legacyWithInvalidIdentity).toBeInstanceOf(NamedFormError);
+  });
+
+  it('normalizes a nested changes-since result under an aliased sub-batch', () => {
+    const request = toNamedRequest(Batch.create().subBatch('@outer',
+      Batch.create().add('@changes', changesSince(3))), { db: 'app' });
+    const identity = {
+      typedReply: 4,
+      changes_since: 3,
+      events: [],
+      gap_at: null,
+      visible_through: null,
+      lineage_id: '00112233445566778899aabbccddeeff',
+      history_epoch: 9,
+    };
+    const reply = {
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: { outer: { records: [], value: { changes: { records: [identity] } } } },
+        execution_plan: [['outer']],
+        execution_time_us: 1,
+      },
+    };
+    expect(fromNamedReply(reply, request)).toMatchObject({
+      response: {
+        results: { outer: { value: { changes: { records: [{ ...identity, history_epoch: 9n }] } } } },
+      },
+    });
+    const normalized = fromNamedReply(reply, request) as {
+      response: { results: { outer: { value: { changes: { records: Record<string, unknown>[] } } } } };
+    };
+    expect(normalized.response.results.outer.value.changes.records[0]!.history_epoch).toBe(9n);
+  });
+
+  it('does not normalize a colliding ordinary row without its originating request', () => {
+    const row = { typedReply: 4, lineage_id: 'not-a-lineage', history_epoch: 'not-a-position' };
+    const reply = {
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: { rows: { records: [row] } },
+        execution_plan: [['rows']],
+        execution_time_us: 1,
+      },
+    };
+    expect(fromNamedReply(reply)).toMatchObject({
+      response: { results: { rows: { records: [row] } } },
+    });
+    const request = toNamedRequest(Batch.create().add('rows', Query.from('users')), { db: 'app' });
+    expect(fromNamedReply(reply, request)).toMatchObject({
+      response: { results: { rows: { records: [row] } } },
+    });
   });
 
   it('has one type for every position, small ones too', () => {

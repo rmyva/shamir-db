@@ -21,7 +21,7 @@ pub(super) enum Absence {
 const LEFT_OUT: [&str; 17] = [
     "ActivityPage",
     "ActivityRow",
-    "ChangesSinceResponse",
+    "BatchResponse",
     "DurabilityOverride",
     "ExplainPlan",
     "FailedTransaction",
@@ -52,10 +52,15 @@ const AS_SENT: [&str; 8] = [
 ];
 
 impl Absence {
-    pub(super) fn of(owner: &str) -> Self {
+    pub(super) fn of(owner: &str, field: &Field) -> Self {
         if LEFT_OUT.contains(&owner) {
             Self::LeftOut
-        } else if AS_SENT.contains(&owner) {
+        } else if AS_SENT.contains(&owner)
+            || (owner == "ChangesSinceResponse"
+                && ["lineage_id", "history_epoch"].contains(&field.name))
+            || (owner == "DbResponse"
+                && ["idle_timeout_secs", "lifetime_secs"].contains(&field.name))
+        {
             Self::AsSent
         } else {
             Self::Null

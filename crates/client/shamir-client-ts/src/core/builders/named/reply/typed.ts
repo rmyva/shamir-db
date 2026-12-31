@@ -98,7 +98,8 @@ function operationsOf(batch: unknown): ReadonlyMap<string, unknown> {
 function queryResult(raw: unknown, operation: unknown, path: readonly Step[]): unknown {
   if (!isMembers(raw)) return raw;
   const result: Members = { ...raw };
-  if (Array.isArray(raw['records'])) {
+  const isChangesSince = isMembers(operation) && Object.hasOwn(operation, 'changes_since');
+  if (isChangesSince && Array.isArray(raw['records'])) {
     result['records'] = raw['records'].map(changesSinceRecord);
   }
   if (raw['receipt'] != null) result['receipt'] = committed(raw['receipt'], [...path, 'receipt']);
