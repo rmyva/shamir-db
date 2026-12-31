@@ -300,6 +300,15 @@ function lowerFilter(raw: unknown, context: BridgeContext, lower: LowerFn): Reco
   if (members === undefined) {
     shapeError(`Filter has no variant "${op}" (variants: ${FILTER_VARIANTS.join(', ')})`);
   }
+  // The Rust comparator has Big/Str support, not Int/Str; an above-i64
+  // literal is lowered to Str, so ordering it against an ordinary Int is
+  // incomparable. Keep eq's existing decimal-string behavior.
+  if (
+    (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte') &&
+    typeof raw['value'] === 'bigint' && raw['value'] > I64_MAX
+  ) {
+    shapeError('an integer beyond i64::MAX cannot be used in an ordering comparison');
+  }
   const declared = new Set(members.map(([wire]) => wire));
   for (const key of Object.keys(raw)) {
     if (key === 'op') continue;

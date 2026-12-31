@@ -32,6 +32,12 @@ export interface RunLiveResult {
   subs: Record<string, SubscriptionHandle>;
 }
 
+/** Options applied to every handle created by `Db.runLive`. */
+export interface RunLiveOptions {
+  /** Maximum queued live events (1–65,536; default 256). */
+  maxQueuedEvents?: number;
+}
+
 /** Something that has a `.build()` method returning a wire op. */
 interface Buildable {
   build(): object;
@@ -111,19 +117,20 @@ export class Db {
    * Run a batch that contains one or more `subscribe` ops and wire each
    * grant into a live {@link SubscriptionHandle}.
    *
-   * Walks `response.results` and for every alias whose `value` is an object
-   * carrying a numeric `sub` field (the server-assigned subscription id),
-   * constructs a `SubscriptionHandle` registered on the client's shared
-   * `SubscriptionRouter`. Push frames already buffered in the router (the
-   * server may begin pushing before the response arrives) are flushed into
-   * the handle on registration.
+   * Walks `response.results` and registers a handle only for each checked
+   * numeric subscribe grant, using its exact unsigned id. Push frames already
+   * buffered in the router (the server may push before its response arrives)
+   * are flushed into that handle on registration.
    *
-   * Returns the raw `BatchResponse` (so non-subscribe ops in the same batch
-   * are still observable) and `subs` keyed by alias. If the server refuses
-   * any subscription source, the whole batch promise rejects; no readable
-   * stream is returned, even for sources that would individually be readable.
+   * Returns the raw BatchResponse and checked handles keyed by alias. Queue options
+   * are validated before send, defaulting to 256 events.
    */
-  async runLive(batch: Batch): Promise<RunLiveResult> {
+  async runLive(batch: Batch, options: RunLiveOptions = {}): Promise<RunLiveResult> {
+    const maxQueuedEvents = options.maxQueuedEvents;
+    if (maxQueuedEvents !== undefined &&
+      (!Number.isSafeInteger(maxQueuedEvents) || maxQueuedEvents < 1 || maxQueuedEvents > 65_536)) {
+      throw new RangeError('maxQueuedEvents must be an integer from 1 through 65536');
+    }
     // Bind the immutable request description at send: which aliases are
     // subscribe ops and with how many sources (the grant's
     // `sources_count` must echo it exactly). Used to refuse lookalikes
@@ -151,6 +158,7 @@ export class Db {
         this.client,
         this.name,
         this.client.pushNamer(this.name, request.queries[alias] as object),
+        maxQueuedEvents,
       );
     }
     return { response, subs };

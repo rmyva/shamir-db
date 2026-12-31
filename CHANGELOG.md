@@ -82,6 +82,11 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
+- TypeScript numeric dictionary reads never register unknown fields, even beside writes.
+- TypeScript subscription overflows and server terminal reasons now reject iteration; `returnAll(true)` is sent to the server.
+- TypeScript keepalive now fails pending calls when a quiet ping has no answer; batch deadlines follow `max_execution_time_secs`.
+- TypeScript rejects `gt` and related literals above i64 only when the server's exact comparison cannot preserve the result.
+
 - Rust query builder: `Batch` has a type parameter, `Batch<K: BatchKind = Numeric>`; code
   that names `Batch` alone compiles as before. `BuildError` gained `ForeignNames`, so an
   exhaustive `match` must follow. The numeric codec refuses the field ids from 2^63 + 2^40

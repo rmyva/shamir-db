@@ -576,6 +576,19 @@ describe('ShamirClient numeric subscription demux (unit, fake WS socket)', () =>
     await client.close();
   });
 
+  it('keepalive timeout fails the client channel', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
+    try {
+      const { client } = await openSession({ requestTimeoutMs: 0 });
+      client.setKeepalive(10);
+      await vi.advanceTimersByTimeAsync(10);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await expect(client.ping()).rejects.toMatchObject({ name: 'ConnectionLostError', unknownOutcome: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a numeric-looking frame that refuses the strict grammar terminates the client', async () => {
     const { client, socket } = await openSession({ requestTimeoutMs: 0 });
 
@@ -643,7 +656,7 @@ describe('ShamirClient subscriptions end with the connection', () => {
     await expect(waiting).rejects.toBeInstanceOf(ConnectionLostError);
   });
 
-  it.each(['close', 'disconnect', 'logout'] as const)('%s by the caller ends it normally', async (how) => {
+  it.each(['close', 'disconnect', 'logout'] as const)('%s leaves a waiting handle complete', async (how) => {
     const { client } = await openSession({ requestTimeoutMs: 50 });
     const waiting = next(new SubscriptionHandle(7, client.subscriptions));
     await client[how]().catch(() => undefined);

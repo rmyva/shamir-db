@@ -16,6 +16,11 @@ import { filter } from '../../builders/read/filter.js';
 import { write } from '../../builders/write/write.js';
 import * as ddl from '../../builders/ddl/index.js';
 import { SubscriptionRouter } from '../subscription-router.js';
+import { WireWriter } from '../../support/wire-dict/primitives/writer.js';
+import {
+  decodeDbReply,
+  deriveGrantExpectations,
+} from '../../support/wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import { subscribe } from '../../builders/stream/subscribe.js';
 
 // ─── fake infrastructure ────────────────────────────────────────────────────
@@ -380,7 +385,74 @@ describe('Db handle (unit)', () => {
     expect(response.results.messages.value).toMatchObject({ sub: 7 });
   });
 
-  it('db.runLive: rejects the whole promise when the batch refuses a mixed subscription', async () => {
+  it('db.runLive applies maxQueuedEvents locally to checked grants', async () => {
+    const router = new SubscriptionRouter();
+    const sent: object[] = [];
+    let response: BatchResponse;
+    const client = {
+      execute: async (): Promise<BatchResponse> => response,
+      executeWithTouch: async (_db: string, request: object): Promise<BatchResponse> => {
+        sent.push(request);
+        return response;
+      },
+      get subscriptions(): SubscriptionRouter { return router; },
+      pushNamer: () => async () => ({}),
+    };
+    const db = new Db(client as unknown as import('../client.js').ShamirClient, 'live_db');
+    const batch = db.batch('bounded').subscribe('messages', { table: 'messages' });
+    const request = batch.build();
+    const writer = new WireWriter();
+    writer.writeValue({
+      entries: [{
+        key: 3,
+        value: { entries: [{
+          key: 0,
+          value: { entries: [
+            { key: 0, value: 1 },
+            { key: 1, value: { entries: [{
+              key: 0,
+              value: { entries: [
+                { key: 1, value: [] },
+                { key: 4, value: { entries: [{
+                  key: 9,
+                  value: { entries: [
+                    { key: 0, value: true },
+                    { key: 1, value: 1 },
+                    { key: 2, value: 7 },
+                  ] },
+                }] } },
+              ] },
+            }] } },
+            { key: 2, value: [] },
+            { key: 4, value: 5 },
+          ] },
+        }] },
+      }] }],
+    } as WireValue);
+    response = decodeDbReply(writer.finish(), deriveGrantExpectations(request))['response'] as BatchResponse;
+
+    const { subs } = await db.runLive(batch, { maxQueuedEvents: 8 });
+    expect(subs.messages.maxQueuedEvents).toBe(8);
+    expect(sent).toEqual([request]);
+    await expect(subs.messages.return()).resolves.toMatchObject({ done: true });
+  });
+
+  it('db.runLive refuses invalid maxQueuedEvents before executing', async () => {
+    const sent: object[] = [];
+    const client = {
+      executeWithTouch: async (_db: string, request: object): Promise<BatchResponse> => {
+        sent.push(request);
+        return { id: 1 as WireValue, results: {}, execution_plan: [], execution_time_us: 0 };
+      },
+      subscriptions: new SubscriptionRouter(),
+    };
+    const db = new Db(client as unknown as import('../client.js').ShamirClient, 'live_db');
+    await expect(db.runLive(db.batch('invalid').subscribe('messages', { table: 'messages' }), { maxQueuedEvents: 0 }))
+      .rejects.toThrow(RangeError);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('db.runLive: rejects a refused mixed subscription', async () => {
     const router = new SubscriptionRouter();
     const failure = new Error('unknown_table: table is unavailable');
     const client = {
@@ -398,7 +470,6 @@ describe('Db handle (unit)', () => {
     )).rejects.toBe(failure);
     expect(router).toBeDefined();
   });
-
 
   it('db.runLive: aliases without a numeric sub are not turned into handles', async () => {
     const router = new SubscriptionRouter();

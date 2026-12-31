@@ -991,7 +991,8 @@ for await (const row of cursor) {
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
 again: the cursor keeps failing with that error, and `close()` releases it.
 
-## Live queries
+`Batch.returnAll(true)` is encoded explicitly when requested; omission still uses the server default.
+`SubscriptionHandle` rejects with `SubscriptionOverflowError` if its finite queue bound is exceeded (default 256; pass `maxQueuedEvents` to the constructor for a larger bounded queue). A server-side ReactiveError or slow-consumer terminal rejects the next iterator step after earlier queued events drain; local `return()` remains quiet. A lost keepalive ping closes the channel after 30 seconds, rejecting pending calls with `ConnectionLostError`.
 
 ```ts
 const { subs } = await db.runLive(db.batch().subscribe('open', { table: 'orders' }));

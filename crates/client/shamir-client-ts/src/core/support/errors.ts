@@ -424,6 +424,18 @@ export class ShamirDbError extends Error {
   }
 }
 
+/** The client could not retain every subscription event without losing data. */
+export class SubscriptionOverflowError extends Error {
+  readonly code = 'subscription_overflow';
+  readonly retryable = false;
+  readonly unknownOutcome = false;
+  constructor(readonly maxQueuedEvents: number) {
+    super(`subscription queue limit ${maxQueuedEvents} exceeded; reconcile the subscription before resubscribing`);
+    this.name = 'SubscriptionOverflowError';
+    Object.setPrototypeOf(this, SubscriptionOverflowError.prototype);
+  }
+}
+
 /**
  * Raised when a pending request or a connection attempt exceeds its client-side
  * deadline (Finding 2.2). The server bounds only `Execute` via

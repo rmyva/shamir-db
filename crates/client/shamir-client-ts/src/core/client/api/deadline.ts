@@ -14,6 +14,11 @@ import { DEFAULT_REQUEST_TIMEOUT_MS } from '../../types/connection.js';
 
 type Rec = Record<string, unknown>;
 
+/** Five seconds of slack beyond the server's execution limit. */
+const DEFAULT_TIMEOUT_MARGIN_MS = 5_000;
+/** Largest delay supported by browser and Node timers without overflowing. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 const LONG_OPS: readonly string[] = [
   'create_index', 'rename_index', 'rename_table', 'set_table_schema', 'add_schema_rule',
   'remove_schema_rule', 'purge_history',
@@ -42,7 +47,17 @@ export function isLongRequest(req: object): boolean {
   return (op === 'execute' || op === 'tx_execute') && longBatch(batch);
 }
 
-/** The deadline of `req` in ms, `0` for none; `configured` always wins. */
+function executionLimit(batch: unknown): number | undefined {
+  if (!isRec(batch) || !isRec(batch['limits'])) return undefined;
+  const seconds = batch['limits']['max_execution_time_secs'];
+  if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds < 0) return undefined;
+  return Math.min(Math.max(seconds, 1) * 1000 + DEFAULT_TIMEOUT_MARGIN_MS, MAX_TIMER_DELAY_MS);
+}
+
+/** The deadline of `req` in ms, `0` for none; explicit caller values always win. */
 export function requestDeadline(configured: number | undefined, req: object): number {
-  return configured ?? (isLongRequest(req) ? 0 : DEFAULT_REQUEST_TIMEOUT_MS);
+  if (configured !== undefined) return configured;
+  // The server runs long operations to completion regardless of batch limits.
+  if (isLongRequest(req)) return 0;
+  return executionLimit((req as Rec)['batch']) ?? DEFAULT_REQUEST_TIMEOUT_MS;
 }

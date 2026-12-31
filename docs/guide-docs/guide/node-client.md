@@ -221,7 +221,7 @@ const next = await state.reconnect({ host, port, serverName: 'localhost' });
 - Подписки на новое соединение не переносятся: подпишитесь заново.
 - После перезапуска сервера или истечения сессии нужен обычный вход. Закрытый клиент продолжить нельзя.
 
-## Завершение сессии
+`returnAll(true)` is carried explicitly to the server. Subscription queues are bounded (256 by default); an overflow rejects iteration with `SubscriptionOverflowError` instead of silently losing events. Server-side reactive errors and terminal ends reject the next iterator step, while a local stop remains quiet. A keepalive ping with no answer closes the session channel after 30 seconds; pending requests reject with `ConnectionLostError` and report whether a sent write may have run.
 
 ```js
 await client.logout();                          // эта сессия

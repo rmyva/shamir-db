@@ -12,7 +12,7 @@ import type { BridgeDictionary } from '../../wire-dict/adapters/impl/c4d/bridge/
 import { decodeSubscriptionData } from '../../wire-dict/adapters/impl/c4k/subscription/data.js';
 import { DictionaryFieldError, type DictionaryCache } from '../dictionary-cache.js';
 import { dbFaultDetail, ShamirDbError, type FieldFault } from '../../errors.js';
-import { collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
+import { collectFieldNames, collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
 import { ReplyNamer } from './name-reply.js';
 import { keyedReplyRepos, planBatch, planRead, planSubscribe, type AliasPlan, type BatchPlan } from './request-plan.js';
 
@@ -147,9 +147,63 @@ function newRepos(plan: BatchPlan): { created: Set<string>; replaced: Set<string
   return { created, replaced };
 }
 
-function readsOnly(plan: BatchPlan): boolean {
-  return [...plan.values()].every((alias) =>
-    alias.op === 'from' || alias.op === 'subscribe' || (alias.body !== undefined && readsOnly(alias.body)));
+function addPathNames(value: unknown, names: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) addPathNames(item, names);
+    return;
+  }
+  if (!isRec(value)) return;
+  for (const [key, child] of Object.entries(value)) {
+    if ((key === 'field' || key === 'path') && Array.isArray(child)) {
+      for (const name of child) if (typeof name === 'string') names.add(name);
+    }
+    addPathNames(child, names);
+  }
+}
+
+function writeFieldNames(plan: BatchPlan, repo: string): Set<string> {
+  const writes = new Set<string>();
+  for (const alias of plan.values()) {
+    if (alias.body) for (const name of writeFieldNames(alias.body, repo)) writes.add(name);
+    if (alias.op === 'subscribe') {
+      const reactive = planSubscribe(alias.request).reactive;
+      if (reactive !== undefined) {
+        for (const name of writeFieldNames(planBatch(reactive), repo)) writes.add(name);
+      }
+    }
+    if (alias.repo !== repo || alias.op === 'from' || alias.op === 'subscribe' || alias.body !== undefined) continue;
+    if (TABLE_WRITES.has(alias.op)) {
+      const names = new Map<string, string[]>();
+      collectFieldNames(alias.request, names);
+      for (const name of names.get(repo) ?? []) writes.add(name);
+    }
+    addPathNames(alias.request, writes);
+  }
+  return writes;
+}
+
+/** Unknown fields used only by reads must remain absent even in a mixed batch. */
+function readOnlyFieldNames(plan: BatchPlan, repo: string): Set<string> {
+  const reads = new Set<string>();
+  for (const alias of plan.values()) {
+    if (alias.body !== undefined) {
+      for (const name of readOnlyFieldNames(alias.body, repo)) reads.add(name);
+    } else if (alias.op === 'from' && alias.repo === repo) {
+      addPathNames(alias.request, reads);
+      if (isHistory(alias)) {
+        reads.add('_version');
+        reads.add('_ts');
+      }
+    } else if (alias.op === 'subscribe') {
+      const push = planSubscribe(alias.request);
+      for (const source of (alias.request['subscribe'] as unknown[] | undefined) ?? []) addPathNames(source, reads);
+      if (push.reactive !== undefined) {
+        for (const name of readOnlyFieldNames(planBatch(push.reactive), repo)) reads.add(name);
+      }
+    }
+  }
+  const writes = writeFieldNames(plan, repo);
+  return new Set([...reads].filter((name) => !writes.has(name)));
 }
 
 /** The repos whose dictionary the batch's own DDL retires or replaces. */
@@ -411,34 +465,25 @@ export class NumericSession {
           }
         }
         const unknown = () => names.filter((name) => this.cache.fieldMap(db, repo)?.getId(name) === undefined);
-        // A read may not register: another writer may have done it since the
-        // dictionary was delivered, so one refresh comes first.
-        if (unknown().length > 0 && readsOnly(plan) && !((this.dumped.get(`${db}\0${repo}`) ?? 0) > since)) {
+        let missing = unknown();
+        if (missing.length === 0) return;
+        const readOnlyNames = readOnlyFieldNames(plan, repo);
+        // Refresh once for names used only by reads; never touch them for
+        // registration, even when a separate operation in the batch writes.
+        if (missing.some((name) => readOnlyNames.has(name))
+          && !((this.dumped.get(`${db}\0${repo}`) ?? 0) > since)) {
           await this.refresh(db, repo);
+          missing = unknown();
         }
         const incarnation = this.cache.incarnationOf(db, repo);
-        const missing = unknown();
-        if (incarnation === undefined || missing.length === 0) return;
-        // A reader that was refused these names is not asked again: the refresh
-        // above is what finds a name another writer registers.
-        if (readsOnly(plan) && missing.every((name) => this.cache.isRefused(db, repo, name))) {
-          absent.set(repo, new Set(missing));
-          return;
-        }
-        let ids: bigint[];
-        try {
-          ids = await this.control(() => this.transport.touch(db, repo, missing, incarnation));
-        } catch (error) {
-          // Registering needs Write; a read of a never-written field only has
-          // to match nothing, as it does on the server.
-          if (codeOf(error) !== 'access_denied' || !readsOnly(plan)) throw error;
-          this.cache.noteRefused(db, repo, missing);
-          absent.set(repo, new Set(missing));
-          return;
-        }
-        // Re-read: the map may have been replaced during the await.
+        const absentNames = missing.filter((name) => readOnlyNames.has(name));
+        if (absentNames.length > 0) absent.set(repo, new Set(absentNames));
+        const touchNames = missing.filter((name) => !readOnlyNames.has(name));
+        if (incarnation === undefined || touchNames.length === 0) return;
+        if (touchNames.every((name) => this.cache.isRefused(db, repo, name))) return;
+        const ids = await this.control(() => this.transport.touch(db, repo, touchNames, incarnation));
         const map = this.cache.fieldMap(db, repo);
-        missing.forEach((name, i) => map?.insertEntry(name, ids[i] as bigint));
+        touchNames.forEach((name, i) => map?.insertEntry(name, ids[i] as bigint));
       });
     }
     return absent;
@@ -579,7 +624,7 @@ export class NumericSession {
     };
     const sent = pending.length === 0
       ? dispatch(new Map())
-      : this.learn(db, pending, plan ?? new Map(), since).then(dispatch);
+      : this.learn(db, pending, plan ?? (cursor === undefined ? new Map() : new Map([['cursor', cursor]])), since).then(dispatch);
     const reply = plan === undefined ? sent : sent.catch(async (error: unknown) => {
       await this.nameFaults(db, slots, (error as { faults?: unknown } | null)?.faults);
       throw error;

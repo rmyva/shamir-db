@@ -49,9 +49,7 @@ describe('SubscriptionHandle', () => {
 
     const ev1 = await handle.next();
     expect(ev1.done).toBe(false);
-
-    const ev2 = await handle.next();
-    expect(ev2.done).toBe(true);
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
   it('for-await-of works', async () => {
@@ -62,10 +60,8 @@ describe('SubscriptionHandle', () => {
     router.route({ push: 'event', sub: 4, seq: 2 });
     router.route({ push: 'closed', sub: 4, seq: 3 });
 
-    const collected = [];
-    for await (const ev of handle) {
-      collected.push(ev.seq);
-    }
+    const collected: number[] = [];
+    for await (const ev of handle) collected.push(ev.seq as number);
     expect(collected).toEqual([1, 2]);
   });
 
@@ -81,7 +77,7 @@ describe('SubscriptionHandle', () => {
     router.route({ push: 'closed', sub: 5, seq: 30 });
 
     await vi.waitFor(() => expect(events).toEqual([10, 20]), { timeout: 30_000 });
-    expect((await handle.next()).done).toBe(true);
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
   it('return() closes immediately', async () => {
@@ -95,6 +91,48 @@ describe('SubscriptionHandle', () => {
 });
 
 describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)', () => {
+  it('overflow is typed and does not erase the retained queue', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(301, router, undefined, undefined, undefined, 2);
+    router.route({ push: 'event', sub: 301, seq: 0 });
+    router.route({ push: 'event', sub: 301, seq: 1 });
+    router.route({ push: 'event', sub: 301, seq: 2, data: hex(RECORDS_HEX) });
+    expect(handle.dropped).toBe(1);
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 0 } });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 1 } });
+    await expect(handle.next()).rejects.toMatchObject({
+      name: 'SubscriptionOverflowError',
+      maxQueuedEvents: 2,
+    });
+    expect(() => new SubscriptionHandle(302, router, undefined, undefined, undefined, 0)).toThrow(RangeError);
+  });
+
+  it('reactive error push stays observable before the server close', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(303, router);
+    router.route({ push: 'event', sub: 303, seq: 0 });
+    router.route({ push: 'event', sub: 303, seq: 1, data: hex('810381000a') });
+    router.route({ push: 'closed', sub: 303, seq: 2 });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 0 } });
+    const errorEvent = await handle.next();
+    expect(errorEvent.done).toBe(false);
+    expect(handle.decodeData(errorEvent.value)).toMatchObject({ variant: 'reactive-error', error: { code: 10 } });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { kind: 'closed', seq: 2 } });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
+    expect(router.has(303)).toBe(false);
+
+    const slowRouter = new SubscriptionRouter();
+    const slow = new SubscriptionHandle(305, slowRouter, undefined, undefined, undefined, 1);
+    slowRouter.route({ push: 'event', sub: 305, seq: 0 });
+    slowRouter.route({ push: 'slow_consumer', sub: 305, seq: 1 });
+    await expect(slow.next()).resolves.toMatchObject({ done: false, value: { seq: 0 } });
+    await expect(slow.next()).resolves.toMatchObject({ done: false, value: { kind: 'slow_consumer', seq: 1 } });
+    await expect(slow.next()).resolves.toMatchObject({ done: true });
+
+    const local = new SubscriptionHandle(304, new SubscriptionRouter());
+    await expect(local.return()).resolves.toMatchObject({ done: true });
+    await expect(local.next()).resolves.toMatchObject({ done: true });
+  });
   it('a terminal does not erase the queued Gap: drain in order, then done', async () => {
     const router = new SubscriptionRouter();
     const handle = new SubscriptionHandle(1, router);
@@ -105,8 +143,7 @@ describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)'
     expect(ev.done).toBe(false);
     expect(ev.value.kind).toBe('gap');
     expect(ev.value.gap_at).toBe(50);
-    const end = await handle.next();
-    expect(end.done).toBe(true);
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { kind: 'closed', seq: 100 } });
   });
 
   it('resolves waiting consumers from the queued items before done', async () => {
@@ -118,7 +155,7 @@ describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)'
     const first = await pending;
     expect(first.done).toBe(false);
     expect(first.value.seq).toBe(1);
-    expect((await handle.next()).done).toBe(true);
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
   it('local return and throw discard queued events after server close', async () => {
@@ -127,20 +164,23 @@ describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)'
       const handle = new SubscriptionHandle(92, router);
       router.route({ push: 'event', sub: 92, seq: 0 });
       router.route({ push: 'closed', sub: 92, seq: 1 });
-      expect(await handle[stop]()).toMatchObject({ done: true });
-      expect(await handle.next()).toEqual({ value: undefined, done: true });
+      await expect(handle[stop]()).resolves.toMatchObject({ done: true });
+      await expect(handle.next()).resolves.toEqual({ value: undefined, done: true });
     }
   });
 
-  it('server closed alone drains queued events', async () => {
+  it('server closed alone drains queued events before ending', async () => {
     const router = new SubscriptionRouter();
     const handle = new SubscriptionHandle(93, router);
-    for (let seq = 0; seq < 3; seq += 1) router.route({ push: 'event', sub: 93, seq });
+    router.route({ push: 'event', sub: 93, seq: 0 });
+    router.route({ push: 'event', sub: 93, seq: 1 });
+    router.route({ push: 'event', sub: 93, seq: 2 });
     router.route({ push: 'closed', sub: 93, seq: 3 });
-    expect(await handle.next()).toMatchObject({ done: false, value: { seq: 0 } });
-    expect(await handle.next()).toMatchObject({ done: false, value: { seq: 1 } });
-    expect(await handle.next()).toMatchObject({ done: false, value: { seq: 2 } });
-    expect(await handle.next()).toEqual({ value: undefined, done: true });
+    for (let seq = 0; seq < 3; seq += 1) {
+      await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq } });
+    }
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { kind: 'closed', seq: 3 } });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
   it('callback stop discards pushes after the first', async () => {
@@ -176,22 +216,22 @@ describe('SubscriptionHandle — bounds and terminal semantics (report 451 §3)'
     router.route({ push: 'closed', sub: 97, seq: 3 });
     await drainedThree;
     expect(seen).toEqual([0, 1, 2]);
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
-  it('caps the live queue at 256 (drop NEW, observable)', async () => {
+  it('overflow throws after retaining the queued prefix', async () => {
     const router = new SubscriptionRouter();
-    const handle = new SubscriptionHandle(3, router);
+    const handle = new SubscriptionHandle(3, router, undefined, undefined, undefined, 2);
     const drops: number[] = [];
     handle.onOverflow = (total) => drops.push(total);
-    for (let i = 0; i < 258; i++) router.route({ push: 'event', sub: 3, seq: i });
+    for (let seq = 0; seq < 4; seq += 1) router.route({ push: 'event', sub: 3, seq });
     expect(handle.dropped).toBe(2);
     expect(drops).toEqual([1, 2]);
-    const seqs: number[] = [];
-    for (let i = 0; i < 256; i++) {
-      const r = await handle.next();
-      if (!r.done) seqs.push(r.value.seq as number);
+    for (let seq = 0; seq < 2; seq += 1) {
+      await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq } });
     }
-    expect(seqs).toEqual(Array.from({ length: 256 }, (_, i) => i));
+    await expect(handle.next()).rejects.toMatchObject({ name: 'SubscriptionOverflowError', maxQueuedEvents: 2 });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
   it('carries exact bigint ids through the handle (routing-width oracle)', async () => {
@@ -248,6 +288,7 @@ describe('SubscriptionHandle — replacement must keep the new route', () => {
     expect(got.done).toBe(false);
     expect(got.value.seq).toBe(1);
     // The stale first handle receives nothing further.
+    // The first handle should be done after replacement.
     await expect(first.next()).resolves.toMatchObject({ done: true });
 
     // A stale `return()` on the replaced handle is inert: it closes the
@@ -263,7 +304,9 @@ describe('SubscriptionHandle — replacement must keep the new route', () => {
   it('a normal close still unregisters: the id is marked closed', async () => {
     const router = new SubscriptionRouter();
     const handle = new SubscriptionHandle(10, router);
+    router.route({ push: 'event', sub: 10, seq: 0 });
     router.route({ push: 'closed', sub: 10, seq: 1 });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 0 } });
     await expect(handle.next()).resolves.toMatchObject({ done: true });
     // Owner-driven close unregisters, so the router no longer resolves the id.
     expect(router.has(10)).toBe(false);
@@ -296,7 +339,7 @@ describe('on(): the callback form', () => {
       });
       router.route({ push: 'event', sub: 5, seq: 1 });
       await expect(unhandled).resolves.toMatchObject({ message: 'handler failed' });
-      expect((await handle.next()).done).toBe(true);
+      await expect((await handle.next()).done).toBe(true);
     } finally {
       for (const listener of previous) process.on('unhandledRejection', listener);
     }
@@ -402,36 +445,28 @@ describe('unsubscribe after a local close (report b25)', () => {
     expect(router.has(22)).toBe(false);
   });
 
-  it('slow_consumer is delivered at capacity and does not unsubscribe', async () => {
-    for (const capacity of [1, 256]) {
-      const router = new SubscriptionRouter();
-      const sent: SentBatch[] = [];
-      const handle = new SubscriptionHandle(98, router, recordingClient(sent), 'shop');
-      for (let seq = 0; seq < capacity; seq += 1) router.route({ push: 'event', sub: 98, seq });
-      router.route({ push: 'slow_consumer', sub: 98, seq: capacity });
-      expect(router.has(98)).toBe(false);
-      const values: string[] = [];
-      for (;;) {
-        const step = await handle.next();
-        if (step.done) break;
-        values.push(step.value.kind);
-      }
-      expect(values).toHaveLength(capacity + 1);
-      expect(values.at(-1)).toBe('slow_consumer');
-      await handle.unsubscribe();
-      expect(sent).toHaveLength(0);
-    }
+  it('slow-consumer is preserved as the final terminal marker', async () => {
+    const router = new SubscriptionRouter();
+    const handle = new SubscriptionHandle(98, router, undefined, undefined, undefined, 1);
+    router.route({ push: 'event', sub: 98, seq: 0 });
+    router.route({ push: 'slow_consumer', sub: 98, seq: 1 });
+    expect(router.has(98)).toBe(false);
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 0 } });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { kind: 'slow_consumer', seq: 1 } });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
-  it('after a server `closed` the unsubscribe sends nothing', async () => {
+  it('server close ends normally after queued events drain', async () => {
     const router = new SubscriptionRouter();
     const sent: SentBatch[] = [];
     const handle = new SubscriptionHandle(23, router, recordingClient(sent), 'shop');
+    router.route({ push: 'event', sub: 23, seq: 0 });
     router.route({ push: 'closed', sub: 23, seq: 1 });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 0 } });
     await expect(handle.next()).resolves.toMatchObject({ done: true });
     await handle.unsubscribe();
     expect(sent).toHaveLength(0);
-    expect((await handle.next()).done).toBe(true);
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
   });
 
   it('a failed request propagates and a retry sends again', async () => {

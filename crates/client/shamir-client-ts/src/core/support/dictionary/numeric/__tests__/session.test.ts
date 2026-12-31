@@ -42,15 +42,15 @@ describe('NumericSession', () => {
       sent = wire(r, cache);
       return { kind: 'batch', response: { results: {} } };
     });
-    expect(server.log).toEqual(['dump main', 'touch main age,email']);
+    expect(server.log).toEqual(['dump main', 'touch main email']);
     expect(sent!['batch'].scopes).toHaveLength(1);
   });
 
-  it('registers the history metadata names a SELECT * history read returns', async () => {
+  it('keeps history metadata fields read-only', async () => {
     const server = fakeServer();
     const session = new NumericSession(new DictionaryCache(), server);
     await session.send(execute({ r: Query.from('log').history({ order: 'asc' }).build() }), batchReply({}));
-    expect(server.log).toEqual(['dump main', 'touch main _ts,_version']);
+    expect(server.log).toEqual(['dump main']);
   });
 
   it('sends synchronously when every name is known', () => {
@@ -61,6 +61,22 @@ describe('NumericSession', () => {
       return {};
     });
     expect(sent).toBe(true);
+  });
+
+  it('a cursor read with a missing name never touches it', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    const session = new NumericSession(cache, server);
+    const request = createCursor('app', Query.from('t').where(filter.eq('missing', 1)).build(), 2);
+    let lowered: Record<string, any> | undefined;
+    await session.send(request, async (req, absent) => {
+      lowered = wire(req, cache, absent);
+      expect(absent.get('main')).toEqual(new Set(['missing']));
+      return { kind: 'cursor_page', cursor_id: 10, has_more: false, page: { records: [] } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(lowered?.query.op.where.field[0]).toBe(0xffff_ffff_ffff_ffffn);
+    expect(cache.fieldMap('app', 'main')?.getId('missing')).toBeUndefined();
   });
 
   it('names full and projected rows, restoring the caller id', async () => {
@@ -242,7 +258,65 @@ describe('NumericSession translating once and remembering refusals', () => {
     expect(ready).toBeDefined();
   });
 
-  it('does not ask again for a refused name until another writer registers it', async () => {
+  it('reads, including projections, stay absent in a batch with a writer', async () => {
+    const server = fakeServer(['age']);
+    const cache = cacheWith(['age']);
+    const session = new NumericSession(cache, server);
+    const mixed = execute({
+      read: Query.from('t').select(['projection_missing', 'age'])
+        .where(filter.eq('filter_missing', 1)).build(),
+      write: { insert_into: 't', values: [{ age: 2 }] },
+    });
+    let lowered: Record<string, any> | undefined;
+    await session.send(mixed, async (req, absent) => {
+      lowered = wire(req, cache, absent);
+      expect(absent.get('main')).toEqual(new Set(['filter_missing', 'projection_missing']));
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(lowered?.batch.queries['0'].op.where.field[0]).toBe(0xffff_ffff_ffff_ffffn);
+    expect(lowered?.batch.queries['0'].op.select.items[0].path[0]).toBe(0xffff_ffff_ffff_ffffn);
+    expect(cache.fieldMap('app', 'main')?.getId('filter_missing')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('projection_missing')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('age')).toBe(1n);
+  });
+
+  it('refreshes unknown read and projection names, then leaves them absent', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    const session = new NumericSession(cache, server);
+    const read = execute({
+      r: Query.from('t').select(['missing_projection'])
+        .where(filter.eq('missing_filter', 1)).build(),
+    });
+    let absent: ReadonlySet<string> | undefined;
+    await session.send(read, async (_req, names) => {
+      absent = names.get('main');
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main']);
+    expect(absent).toEqual(new Set(['missing_filter', 'missing_projection']));
+    expect(cache.fieldMap('app', 'main')?.getId('missing_filter')).toBeUndefined();
+    expect(cache.fieldMap('app', 'main')?.getId('missing_projection')).toBeUndefined();
+  });
+
+  it('a write still touches its own name beside a read', async () => {
+    const server = fakeServer(['age']);
+    const cache = cacheWith(['age']);
+    const session = new NumericSession(cache, server);
+    await session.send(execute({
+      read: Query.from('t').select(['missing_projection'])
+        .where(filter.eq('missing_filter', 1)).build(),
+      write: { insert_into: 't', values: [{ brand_new: 2 }] },
+    }), async (_req, absent) => {
+      expect(absent.get('main')).toEqual(new Set(['missing_filter', 'missing_projection']));
+      return { kind: 'batch', response: { results: {} } };
+    });
+    expect(server.log).toEqual(['dump main', 'touch main brand_new']);
+    expect(cache.fieldMap('app', 'main')?.getId('brand_new')).toBe(2n);
+    expect(cache.fieldMap('app', 'main')?.getId('missing_projection')).toBeUndefined();
+  });
+  it('does not refresh again for an absent read name until another writer registers it', async () => {
     const server = fakeServer(['age']);
     const register = server.touch.bind(server);
     server.touch = async (_db, repo, names) => {
@@ -260,7 +334,7 @@ describe('NumericSession translating once and remembering refusals', () => {
 
     await session.send(read(), send);
     await session.send(read(), send);
-    expect(server.log).toEqual(['dump main', 'touch main later', 'dump main']);
+    expect(server.log).toEqual(['dump main', 'dump main']);
 
     await register('app', 'main', ['later'], INC);
     server.log.length = 0;

@@ -226,6 +226,14 @@ describe('Batch — durability, name, returnOnly, limits', () => {
     expect(Object.keys(decoded.limits)).toHaveLength(6);
   });
 
+  it('limits honours an explicit max_execution_time_secs override', () => {
+    const req = Batch.create()
+      .add('u', Query.from('users'))
+      .limits({ max_execution_time_secs: 90 })
+      .build();
+    expect(req.limits?.max_execution_time_secs).toBe(90);
+  });
+
   it('limits honours an explicit max_iterations override (#662)', () => {
     const req = Batch.create()
       .add('u', Query.from('users'))
@@ -263,7 +271,11 @@ describe('Batch — returnAll', () => {
     expect(req.return_all).toBeUndefined();
   });
 
-  it('emits return_all: false when set to false', () => {
+  it('emits return_all: true when explicitly requested', () => {
+    expect(Batch.create().add('u', Query.from('users')).returnAll(true).build().return_all).toBe(true);
+  });
+
+  it('emits return_all: false when explicitly requested', () => {
     const req = Batch.create()
       .add('u', Query.from('users'))
       .returnAll(false)

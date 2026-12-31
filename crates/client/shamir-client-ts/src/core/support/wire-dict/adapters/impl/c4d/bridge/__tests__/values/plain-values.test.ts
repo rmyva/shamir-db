@@ -220,6 +220,24 @@ describe('float and unsigned members', () => {
     });
   });
 
+  it('refuses above-i64 bigint ordering comparisons but preserves equality and strings', () => {
+    expect(() => lowered(Query.from('t').where(filter.gt('a', 2 ** 53)).build()))
+      .toThrow(/integer beyond the safe range/);
+
+    const value = (1n << 63n) + 7n;
+    for (const op of [filter.gt, filter.gte, filter.lt, filter.lte]) {
+      expect(() => lowered(Query.from('t').where(op('a', value)).build()))
+        .toThrow(/beyond i64::MAX cannot be used in an ordering comparison/);
+      expect(() => lowered(Query.from('t').where(op('a', filter.litU64(value))).build()))
+        .toThrow(/beyond i64::MAX cannot be used in an ordering comparison/);
+    }
+
+    const eq = lowered(Query.from('t').where(filter.eq('a', filter.litU64(value))).build());
+    expect(eq['where']).toMatchObject({ value: { variant: 'String', value: value.toString() } });
+    const string = lowered(Query.from('t').where(filter.gt('a', value.toString())).build());
+    expect(string['where']).toMatchObject({ value: { variant: 'String', value: value.toString() } });
+  });
+
   it('writes litU64 above i64::MAX as the number', () => {
     const rows = [
       lowered(update('t').set({ a: filter.litU64(big) }).build())['set'],
