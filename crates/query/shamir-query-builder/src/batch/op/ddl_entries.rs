@@ -10,6 +10,7 @@ use shamir_query_types::batch::BatchOp;
 
 use super::super::handle::Handle;
 use super::super::into_batch_op::IntoBatchOp;
+use super::super::offline::BatchKind;
 use super::super::try_into_batch_op::TryIntoBatchOp;
 use super::super::Batch;
 use crate::ddl::{
@@ -19,7 +20,7 @@ use crate::ddl::{
 use crate::dict::{Detached, DictError, FieldResolver};
 use crate::write::BuilderError;
 
-impl Batch {
+impl<K: BatchKind> Batch<K> {
     // ── DDL: database ──────────────────────────────────────────────
 
     /// Create a new database.

@@ -13,7 +13,7 @@ use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
 use crate::json::{self, Json};
 use crate::lower::{request_plan, Lowering};
 use crate::reply::{NamedOperation, ReplyPlan, RequestPlan};
-use crate::tables::tables;
+use crate::tables::{is_confirmed, tables};
 use crate::{NamedError, NamedErrorKind};
 
 /// Repositories one request may declare: the decoder refuses more.
@@ -84,7 +84,7 @@ pub fn parse_with_draft(bytes: &[u8]) -> Result<(NamedRequest, DbRequest), Named
 pub fn requests_with_hmac() -> Result<Vec<&'static str>, NamedError> {
     let requests = tables()?.enumeration("DbRequest");
     let variants = requests.into_iter().flat_map(|def| &def.variants);
-    let tagged = variants.filter(|variant| variant.fields.iter().any(|field| field.name == "hmac"));
+    let tagged = variants.filter(|variant| is_confirmed(&variant.fields));
     Ok(tagged.map(|variant| variant.name).collect())
 }
 

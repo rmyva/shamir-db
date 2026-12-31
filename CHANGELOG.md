@@ -82,10 +82,18 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
+- Rust query builder: `Batch` has a type parameter, `Batch<K: BatchKind = Numeric>`; code
+  that names `Batch` alone compiles as before. `BuildError` gained `ForeignNames`, so an
+  exhaustive `match` must follow. The numeric codec refuses the field ids from 2^63 + 2^40
+  up to 2^63 + 2^41, which no dictionary issues and no client uses (#2811).
 - TypeScript and Node clients: `undefined` in the key of an `upsert`, and as a record of an
   `insert`, is refused before anything is sent. It was sent as `null`, and such a key finds
   the record another program has stored with `null` there. A field of a record left
   `undefined` is still stored as `null` (#2807).
+- TypeScript and Node clients: `default(null)` of a schema rule stores `null`. The client
+  dropped it, so the rule had no default and an insert without a required field failed. A
+  rule object that has no default leaves the member out instead of `default: null`; the
+  rules `getTableSchema` gives do so (#2811).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -573,6 +581,10 @@ What changed for those who built from source before is in
   and the error is reported at the field type instead of the enum name (#2740).
 
 ### Added
+- Rust: a program without a connection writes requests as JSON with names and reads the
+  named replies, as a caller of the experimental mcp-jack listener does. The crate
+  `shamir-query-named` takes the ordinary query builders for it: `OfflineNames`,
+  `OfflineRequest`, `to_named_request` and `NamedReply` (#2811).
 - TypeScript and Node clients: `float(5)` is sent as a float wherever a value stands: in
   records, conditions, calls, the key of a page, schema rules and constant columns. It
   keeps `-0` and `1e300`. A plain `5.0` stays the integer 5, as JavaScript has it (#2807).

@@ -162,6 +162,7 @@ export class ReplyNamer {
         const field = await this.path(repo, item['ref_field']);
         setNamed(out, key, { ...item, ref_field: Array.isArray(field) && field.length === 1 ? field[0] : field });
       } else if ((key === 'min' || key === 'max') && isRec(item)) setNamed(out, key, await this.service(repo, item['0']));
+      else if (key === 'default' && isRec(item) && item['variant'] === 'Null') setNamed(out, key, null);
       else if (key === 'default' && isRec(item) && 'value' in item) setNamed(out, key, item['value']);
       else setNamed(out, key, await this.service(repo, item));
     }

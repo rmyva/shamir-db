@@ -7,7 +7,7 @@ use super::{Key, Wire};
 use crate::{NamedError, NamedErrorKind};
 
 /// Extension tag of a write operand (`ops/write/operand.rs`).
-const OPERAND_TAG: i8 = 1;
+pub(crate) const OPERAND_TAG: i8 = 1;
 
 /// Encode one request.
 pub(crate) fn encode(wire: &Wire<'_>) -> Result<Vec<u8>, NamedError> {

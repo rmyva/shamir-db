@@ -1,7 +1,7 @@
 //! Databases, repositories, tables, indexes, schemas, functions, validators,
 //! dictionaries and history.
 
-use shamir_query_builder::ddl;
+use shamir_query_builder::{ddl, val};
 use shamir_query_types::admin::{BufferConfigDto, BufferConfigPatch, PurgeScope, Retention};
 use shamir_query_types::write::DVal;
 use shamir_query_types::{
@@ -421,6 +421,8 @@ fn schemas() -> Vec<Case> {
         .build(&MAIN_NAMES)
         .unwrap();
     other_constraints.keyset_safe = true;
+    let email_or_null = ddl::field(["email"]).string().nullable();
+    let email_or_null = email_or_null.default(val::null());
     vec![
         Case::operation(
             "create_table with a schema",
@@ -522,6 +524,24 @@ fn schemas() -> Vec<Case> {
             MAIN,
             ddl::add_schema_rule("users")
                 .rule(every_constraint)
+                .build(&MAIN_NAMES)
+                .unwrap(),
+        ),
+        // Null is a default like any other; left out there is none.
+        Case::operation(
+            "add_schema_rule with the default null",
+            r#"{
+                "add_schema_rule": "users",
+                "rule": {
+                    "path": ["email"],
+                    "type": "string",
+                    "nullable": true,
+                    "default": null
+                }
+            }"#,
+            MAIN,
+            ddl::add_schema_rule("users")
+                .rule(email_or_null)
                 .build(&MAIN_NAMES)
                 .unwrap(),
         ),

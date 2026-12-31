@@ -6,7 +6,7 @@ use shamir_db::access::{principal64, Actor};
 use shamir_db::ShamirDb;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::interner_touch;
-use shamir_query_named::{IdNames, Ids, NameUse, Names, RepoNames, Wanted, WantedIds};
+use shamir_query_named::server::{IdNames, Ids, NameUse, Names, RepoNames, Wanted, WantedIds};
 use shamir_query_types::batch::BatchOp;
 use shamir_query_types::wire::{DbRequest, WireFaultCode};
 use shamir_types::core::interner::quota::MAX_REGISTRATION_NAMES_PER_REQUEST;

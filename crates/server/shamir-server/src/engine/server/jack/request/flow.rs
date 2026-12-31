@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::server::conn_services::ConnectionServices;
-use shamir_query_named::{
-    parse_with_draft, render, wanted_ids, Ids, NamedErrorKind, NamedRequest, Names, Outcome,
-    Rendered, ReplyPlan,
+use shamir_query_named::server::{
+    parse_with_draft, render, wanted_ids, Ids, NamedRequest, Names, Rendered, ReplyPlan,
 };
+use shamir_query_named::{NamedErrorKind, Outcome};
 use shamir_query_types::batch::{TransactionInfo, TransactionStatus};
 use shamir_query_types::wire::preflight::{decode_db_request, decode_db_response, encode_reply};
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -22,14 +23,60 @@ impl FieldId {
     pub const fn is_reserved_absent(self) -> bool {
         self.0 >= RESERVED_ABSENT_FIELD_ID_FLOOR
     }
+
+    /// Whether a program without a server gave this id to a name, for a request
+    /// it writes by name. It means nothing outside of that program.
+    pub const fn is_local(self) -> bool {
+        self.0 >= LOCAL_FIELD_ID_FLOOR && self.0 < LOCAL_FIELD_ID_END
+    }
+
+    /// The codec takes a local id only inside of [`with_local_field_ids`], so
+    /// that none gets into a numeric request, whatever carried it there.
+    pub(crate) fn on_the_wire(self) -> Result<Self, &'static str> {
+        if self.is_local() && !LOCAL_IDS_ALLOWED.get() {
+            return Err(LOCAL_ID_REFUSED);
+        }
+        Ok(self)
+    }
 }
 
 /// Dictionaries issue ids from 1 upwards and never reach this half.
 pub const RESERVED_ABSENT_FIELD_ID_FLOOR: u64 = 1 << 63;
 
+/// The ids of [`FieldId::is_local`]. They are of the half above, in a place no
+/// client takes the ids of absent names from: those count down from the end.
+pub const LOCAL_FIELD_ID_FLOOR: u64 = RESERVED_ABSENT_FIELD_ID_FLOOR + (1 << 40);
+/// The first id after them.
+pub const LOCAL_FIELD_ID_END: u64 = LOCAL_FIELD_ID_FLOOR + (1 << 40);
+
+const LOCAL_ID_REFUSED: &str =
+    "a field id of a program without a server has no place in a numeric request";
+
+thread_local! {
+    /// Whether this thread writes a request by name, see [`with_local_field_ids`].
+    static LOCAL_IDS_ALLOWED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `codec` with local field ids allowed: for the builder of requests by name,
+/// which turns each of them back into its name.
+#[doc(hidden)]
+pub fn with_local_field_ids<T>(codec: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOCAL_IDS_ALLOWED.set(self.0);
+        }
+    }
+    let _restore = Restore(LOCAL_IDS_ALLOWED.replace(true));
+    codec()
+}
+
 impl Serialize for FieldId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(self.0)
+        let id = self
+            .on_the_wire()
+            .map_err(<S::Error as serde::ser::Error>::custom)?;
+        serializer.serialize_u64(id.0)
     }
 }
 
@@ -61,7 +108,10 @@ impl<'de> Visitor<'de> for FieldIdVisitor {
     }
 
     fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
-        FieldId::new(value).ok_or_else(|| E::custom("field id must be nonzero"))
+        FieldId::new(value)
+            .ok_or("field id must be nonzero")
+            .and_then(FieldId::on_the_wire)
+            .map_err(E::custom)
     }
 
     // Fixed generic identifier errors: no visitor callback may interpolate

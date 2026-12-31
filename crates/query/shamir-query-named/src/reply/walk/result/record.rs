@@ -85,7 +85,7 @@ impl<'w> Walk<'w> {
         at: &Place<'_>,
     ) -> Result<bool, NamedError> {
         for _ in 0..count {
-            if self.field_key(&mut reader, at)? == field {
+            if reader.field_key(at)? == field {
                 return Ok(true);
             }
             reader.skip(at)?;

@@ -342,7 +342,8 @@ function lowerFieldRuleDto(value: unknown, ctx: BridgeContext, lower: LowerFn): 
         out[key] = raw === null ? null : lower('ForeignKeyDto', raw, ctx);
         break;
       case 'default':
-        out[key] = raw === null ? null : lower('FilterValue', raw, ctx);
+        // Null is a default, too; a rule without one lacks the member.
+        out[key] = lower('FilterValue', raw, ctx);
         break;
       case 'one_of':
         if (raw === null) out[key] = null;

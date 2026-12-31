@@ -8,18 +8,14 @@ use crate::NamedError;
 
 /// Numbers that were read already: none may come twice.
 #[derive(Debug, Default)]
-pub(in crate::reply) struct Seen {
+pub(crate) struct Seen {
     /// The numbers below 128, which almost all are.
     low: u128,
     high: TFxSet<u64>,
 }
 
 impl Seen {
-    pub(in crate::reply) fn insert(
-        &mut self,
-        number: u64,
-        at: &Place<'_>,
-    ) -> Result<(), NamedError> {
+    pub(crate) fn insert(&mut self, number: u64, at: &Place<'_>) -> Result<(), NamedError> {
         let fresh = if number < 128 {
             let bit = 1 << number;
             let fresh = self.low & bit == 0;
@@ -35,7 +31,7 @@ impl Seen {
         }
     }
 
-    pub(in crate::reply) fn contains(&self, number: u64) -> bool {
+    pub(crate) fn contains(&self, number: u64) -> bool {
         if number < 128 {
             self.low & (1 << number) != 0
         } else {
@@ -48,16 +44,13 @@ impl Seen {
 /// passed over by the caller: a reply may gain some within one version of the
 /// query language. One that comes twice is refused, known or not.
 #[derive(Debug)]
-pub(in crate::reply) struct Entries {
+pub(crate) struct Entries {
     left: usize,
     seen: Seen,
 }
 
 impl Entries {
-    pub(in crate::reply) fn open(
-        reader: &mut Reader<'_>,
-        at: &Place<'_>,
-    ) -> Result<Self, NamedError> {
+    pub(crate) fn open(reader: &mut Reader<'_>, at: &Place<'_>) -> Result<Self, NamedError> {
         Ok(Self {
             left: reader.map_len(at)?,
             seen: Seen::default(),
@@ -65,7 +58,7 @@ impl Entries {
     }
 
     /// The number of the next member; its value stands at the reader.
-    pub(in crate::reply) fn next(
+    pub(crate) fn next(
         &mut self,
         reader: &mut Reader<'_>,
         at: &Place<'_>,
@@ -80,7 +73,7 @@ impl Entries {
     }
 
     /// The next member has to be this one.
-    pub(in crate::reply) fn expect(
+    pub(crate) fn expect(
         &mut self,
         number: u64,
         reader: &mut Reader<'_>,
@@ -94,7 +87,7 @@ impl Entries {
     }
 
     /// Pass over what is left.
-    pub(in crate::reply) fn skip_rest(
+    pub(crate) fn skip_rest(
         &mut self,
         reader: &mut Reader<'_>,
         at: &Place<'_>,
@@ -105,14 +98,14 @@ impl Entries {
         Ok(())
     }
 
-    pub(in crate::reply) fn seen(&self, number: u64) -> bool {
+    pub(crate) fn seen(&self, number: u64) -> bool {
         self.seen.contains(number)
     }
 }
 
 /// The value of one member of the struct at the reader, which stays where it
 /// is; `None` when it is left out or nil.
-pub(in crate::reply) fn member<'b>(
+pub(crate) fn member<'b>(
     mut reader: Reader<'b>,
     number: u64,
     at: &Place<'_>,

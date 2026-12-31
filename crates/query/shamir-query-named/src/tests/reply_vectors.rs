@@ -21,6 +21,17 @@ const ONLY_HERE: &str = "incarnation";
 
 /// What is wrong with a row.
 pub(super) fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
+    let given = json::parse(&text_of(row, corpus)?).unwrap();
+    let expected = row.get("named").ok_or("the row has no named form")?;
+    let difference = match text(expected, "kind") {
+        Some("error" | "as_of_visibility_timeout") => of_refusals(expected, &given),
+        _ => difference(expected, &given, "$"),
+    };
+    difference.map_or(Ok(()), Err)
+}
+
+/// The text this crate gives for the bytes of a row.
+pub(super) fn text_of(row: &Json, corpus: &Json) -> Result<Vec<u8>, String> {
     let refused = |error: NamedError| format!("refused: {error}");
     let answered = text(row, "request").ok_or("the row names no request")?;
     let is_answered = |other: &&Json| {
@@ -36,14 +47,7 @@ pub(super) fn judge(row: &Json, corpus: &Json) -> Result<(), String> {
     let reply = unhex(text(row, "hex").ok_or("the row has no bytes")?);
     let wanted = wanted_ids(&plan, &reply).map_err(refused)?;
     let ids = ids_of(dictionary, &wanted);
-    let given = render(&plan, &reply, &ids, 1 << 24).text.map_err(refused)?;
-    let given = json::parse(&given).unwrap();
-    let expected = row.get("named").ok_or("the row has no named form")?;
-    let difference = match text(expected, "kind") {
-        Some("error" | "as_of_visibility_timeout") => of_refusals(expected, &given),
-        _ => difference(expected, &given, "$"),
-    };
-    difference.map_or(Ok(()), Err)
+    render(&plan, &reply, &ids, 1 << 24).text.map_err(refused)
 }
 
 /// The names that were asked for.

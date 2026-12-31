@@ -10,6 +10,7 @@ use super::Batch;
 use crate::batch::build_error::BuildError;
 use crate::batch::handle::Handle;
 use crate::batch::into_batch_op::IntoBatchOp;
+use crate::batch::offline::BatchKind;
 use crate::filter::{and, not, or};
 use crate::write::finite::{filter_is_finite, op_is_finite};
 use shamir_collections::{new_map, TMap};
@@ -49,6 +50,13 @@ impl Batch {
     /// sent/executed request MUST use [`Batch::try_build`]
     /// (or [`Batch::to_msgpack`]) instead.
     pub fn build(&self) -> BatchRequest {
+        self.request()
+    }
+}
+
+impl<K: BatchKind> Batch<K> {
+    /// The accumulated state as a request.
+    pub(super) fn request(&self) -> BatchRequest {
         BatchRequest::default()
             .with_id(self.id)
             .with_name(self.name.clone())
@@ -113,7 +121,9 @@ impl Batch {
             .find(|(_, name)| name.as_str() == alias)
             .map(|(ordinal, _)| OpSlot(ordinal as u64))
     }
+}
 
+impl Batch {
     /// Build with client-side validation.
     ///
     /// Walks typed operations for op-slot references and checks:
@@ -131,8 +141,10 @@ impl Batch {
         self.validate()?;
         Ok(self.build())
     }
+}
 
-    fn validate(&self) -> Result<(), BuildError> {
+impl<K: BatchKind> Batch<K> {
+    pub(super) fn validate(&self) -> Result<(), BuildError> {
         // Surface deferred registration errors first — they happened at a
         // specific registration call site and must not be lost by later calls.
         if let Some(err) = self.deferred_errors.first() {

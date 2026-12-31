@@ -11,6 +11,6 @@ mod value;
 
 pub(crate) use batch::request_plan;
 pub(crate) use lowering::Lowering;
-pub(crate) use value::EXPRESSIONS;
 #[cfg(test)]
 pub(crate) use value::TARGET_READS;
+pub(crate) use value::{nav_step, Level, EVENT_MEMBERS, EXPRESSIONS};
