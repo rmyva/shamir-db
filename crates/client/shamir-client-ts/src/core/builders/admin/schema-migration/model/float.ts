@@ -38,6 +38,11 @@ export class MigrationFloat {
     return this.value;
   }
 
+  /** Use the numeric value for arithmetic and normal string interpolation. */
+  [Symbol.toPrimitive](_hint: string): number {
+    return this.value;
+  }
+
   toJSON(): number {
     return this.value;
   }

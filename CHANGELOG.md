@@ -123,6 +123,11 @@ What changed for those who built from source before is in
   differs from the url is refused, as are more than 1024 request headers. On Windows
   revoked certificates are no longer detected, and a public root certificate that is
   not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
+- TypeScript/Node: the literal document variant of a schema default has no named JSON form; the named form now explicitly refuses it with the limit named instead of a generic expression refusal (#2838).
+- TypeScript/Node: a whole-number float returned by schema reads has `Symbol.toPrimitive`, so it computes and prints as its number without losing its float marker when sent again (#2838).
+- Rust: only `execute_transactional` maps an aborted transactional batch containing an administrative operation to `ClientError::Db` with an unknown outcome. TypeScript/Node return the aborted reply without adding that Rust-specific hint; the named form does not synthesize a Rust client error (#2838).
+- TypeScript/Node: aggregate inputs explicitly accept wire-legal `null`; the aggregate constructors preserve their discriminated public types so spreading `select.count()` and `select.aggregateFn()` accepts that null without `any` (#2838).
+- Fixed spacing in the named-vector `found` helper (`replies.ts`).
 - Administrative shell: an ambiguous refused write is reported as `outcome_unknown` (exit 7), with its allowlisted stable `server_code` shown beside it. A lost reply is described separately from a refusal that replied but may have partial effects; unknown server strings remain redacted (#2838).
 - Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind

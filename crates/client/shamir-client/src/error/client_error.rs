@@ -86,7 +86,12 @@ pub enum ClientError {
     #[error("not sent: {0}")]
     BeforeSending(#[source] Box<ClientError>),
 
-    /// The server refused or omitted the named subscription in its reply; no live stream exists.
+    /// Refreshing a dictionary after the server refused the caller's request
+    /// failed. Keep the typed refresh failure and its source chain intact.
+    #[error("dictionary refresh failed after refusal: {0}")]
+    RefreshFailed(#[source] Box<ClientError>),
+
+    /// The server replied but did not establish the named subscription.
     #[error("named subscription unavailable for op slot {slot}")]
     NamedSubscriptionUnavailable { slot: u64 },
 

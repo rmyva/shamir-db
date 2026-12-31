@@ -183,11 +183,27 @@ function codeOf(error: unknown): string | undefined {
   return shaped?.name === 'ShamirDbError' && typeof shaped.code === 'string' ? shaped.code : undefined;
 }
 
-/** A transaction aborted before anything ran because a dictionary was stale. */
-function abortedByDictionary(reply: Rec): boolean {
+function dictionaryFenceRepo(value: unknown): number | bigint | undefined {
+  if (!isRec(value)) return undefined;
+  const marker = value['repo'] !== undefined
+    ? value['repo']
+    : (value as Record<symbol, unknown>)[Symbol.for('shamir.dictionaryFenceRepo')];
+  if (typeof marker === 'bigint') return marker >= 0n ? marker : undefined;
+  return typeof marker === 'number' && Number.isSafeInteger(marker) && marker >= 0 ? marker : undefined;
+}
+
+/** A transaction aborted for a dictionary mismatch; a repo marker identifies a marked outer fence. */
+function abortedByDictionary(reply: Rec): { repo?: number | bigint } | undefined {
   const transaction = isRec(reply['response']) ? reply['response']['transaction'] : undefined;
-  return isRec(transaction) && transaction['status'] === 'aborted'
-    && transaction['reason'] === 'dictionary_mismatch';
+  if (!isRec(transaction) || transaction['status'] !== 'aborted') return undefined;
+  const reason = transaction['reason'];
+  const marker = isRec(reason)
+    ? reason['repo']
+    : (transaction as Record<symbol, unknown>)[Symbol.for('shamir.dictionaryFenceRepo')];
+  if (!(isRec(reason) ? reason['code'] === 'dictionary_mismatch' : reason === 'dictionary_mismatch')) return undefined;
+  if (marker === undefined) return {};
+  return typeof marker === 'bigint' ? marker >= 0n ? { repo: marker } : undefined
+    : typeof marker === 'number' && Number.isSafeInteger(marker) && marker >= 0 ? { repo: marker } : undefined;
 }
 
 /** Repo -> spellings the request lowers through that repo's dictionary, and whether it can be lowered. */
@@ -470,8 +486,12 @@ export class NumericSession {
     });
     return this.attempt(record, send, false).then(
       async (reply) => {
-        const mismatch = new ShamirDbError('dictionary_mismatch', dbFaultDetail('dictionary_mismatch'));
-        if (!abortedByDictionary(reply) || !(await this.stale(record, mismatch)) || mayOutliveAbort(record)) return reply;
+        const mismatch = abortedByDictionary(reply);
+        if (mismatch === undefined || !(await this.stale(
+          record,
+          Object.assign(new ShamirDbError('dictionary_mismatch', dbFaultDetail('dictionary_mismatch')),
+            mismatch.repo === undefined ? {} : { repo: mismatch.repo }),
+        )) || mayOutliveAbort(record)) return reply;
         return again(() => reply);
       },
       async (error: unknown) => {
@@ -507,15 +527,18 @@ export class NumericSession {
   }
 
   /**
-   * Only refusals made before execution qualify: a fenced read's scope fence
-   * (`invalid_request`) once a dump shows a new Inc, and `dictionary_mismatch`,
-   * unless a function of the batch can have given it, behind a write.
+   * A marked outer dictionary fence may retry any batch. A legacy unmarked
+   * mismatch may retry only when the batch has no stored call; a fenced read's
+   * `invalid_request` retries only after a dump shows a new incarnation.
    */
   private async stale(req: Rec, error: unknown): Promise<boolean> {
     const code = codeOf(error);
+    const markedDictionaryFence = code === 'dictionary_mismatch' && dictionaryFenceRepo(error) !== undefined;
+    const dictionaryRetry = code === 'dictionary_mismatch'
+      && (markedDictionaryFence || !mayHaveWritten(req, 'dictionary_mismatch'));
     const fence = code === 'invalid_request' && isFenced(req['op']);
-    if (code !== 'dictionary_mismatch' && !fence) return false;
-    // A scope table the caller wrote is not the client's to change.
+    if (!dictionaryRetry && !fence) return false;
+    // A caller-owned scope is not changed after a dictionary refusal.
     if (!fence && callerScopes(req) !== undefined) return false;
     const db = req['db'] as string;
     const keyed = keyedRepos(req);
@@ -537,7 +560,7 @@ export class NumericSession {
         moved = true;
       }
     }
-    return moved && (fence || !mayHaveWritten(req, 'dictionary_mismatch'));
+    return moved && (fence || dictionaryRetry);
   }
 
   private attempt(record: Rec, send: Send, declare: boolean): Promise<Rec> {

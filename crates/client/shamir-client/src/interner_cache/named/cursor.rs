@@ -163,11 +163,16 @@ impl Client {
     /// Whether `error` refused a stale scope fence, so the request can be
     /// rebuilt: nothing was executed.
     async fn fence_moved(&self, db: &str, repo: &str, sent: [u8; 16], error: &ClientError) -> bool {
-        let ClientError::Db { code, .. } = error else {
+        let ClientError::Db { code, fault, .. } = error else {
             return false;
         };
         match code.as_str() {
-            "dictionary_mismatch" => {
+            "dictionary_mismatch"
+                if fault.as_ref().is_some_and(|fault| {
+                    fault.code == shamir_query_types::wire::WireFaultCode::DictionaryMismatch
+                        && fault.repo.is_some()
+                }) =>
+            {
                 self.forget_dictionary(db, repo);
                 true
             }

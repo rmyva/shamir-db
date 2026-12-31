@@ -646,6 +646,12 @@ describe('the mark of a float', () => {
     }
   });
 
+  it('is a numeric primitive when printed', () => {
+    const float = migrationFloat(5);
+    expect(`${float}`).toBe('5');
+    expect(Number(float)).toBe(5);
+  });
+
   it('stands on a value that does not change', () => {
     const float = migrationFloat(2);
     expect(() => {

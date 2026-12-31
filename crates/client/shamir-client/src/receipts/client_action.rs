@@ -71,8 +71,18 @@ impl Refusal {
     }
 
     /// What only opens or repeats something leaves no write behind.
-    fn outcome(self, code: Option<WireFaultCode>, names_operation: bool) -> LostOutcome {
-        if self.0.changes() && self.0.refused(code, names_operation) == Outcome::Unknown {
+    fn outcome(
+        self,
+        code: Option<WireFaultCode>,
+        names_operation: bool,
+        outer_scope_fence: bool,
+    ) -> LostOutcome {
+        if self.0.changes()
+            && self
+                .0
+                .refused_with_scope_marker(code, names_operation, outer_scope_fence)
+                == Outcome::Unknown
+        {
             LostOutcome::Unknown
         } else {
             LostOutcome::NothingApplied
@@ -89,10 +99,13 @@ impl Refusal {
                 ..
             } => {
                 let named = fault.as_ref().is_some_and(|f| f.op_trace.is_some());
-                *outcome = self.outcome(WireFaultCode::from_label(code), named);
+                let outer_scope_fence = fault.as_ref().is_some_and(|f| {
+                    f.code == WireFaultCode::DictionaryMismatch && f.repo.is_some()
+                });
+                *outcome = self.outcome(WireFaultCode::from_label(code), named, outer_scope_fence);
             }
             ClientError::AsOfVisibilityTimeout { outcome, .. } => {
-                *outcome = self.outcome(Some(WireFaultCode::AsOfVisibilityTimeout), false);
+                *outcome = self.outcome(Some(WireFaultCode::AsOfVisibilityTimeout), false, false);
             }
             _ => {}
         }
@@ -448,8 +461,8 @@ impl ClientError {
             | Self::ConnectionClosed(CloseCause::PasswordChanged, _)
             | Self::RestNotSent { .. }
             | Self::NotSent(_)
-            | Self::BeforeSending(_)
             | Self::NamedSubscriptionUnavailable { .. }
+            | Self::RefreshFailed(_)
             | Self::Encode(_)
             | Self::IdEncodingWithRefs { .. }
             | Self::AsOfFutureVersion { .. }
@@ -459,6 +472,7 @@ impl ClientError {
             | Self::VisibilityFutureVersion { .. }
             | Self::VisibilityWaitInvalid { .. }
             | Self::WriteCommittedVisibilityPending { .. } => false,
+            Self::BeforeSending(_) => false,
             Self::ConnectionClosed(_, outcome)
             | Self::RequestTimeout(_, outcome)
             | Self::Db { outcome, .. }

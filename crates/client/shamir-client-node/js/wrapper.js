@@ -387,11 +387,20 @@ function decodeOrThrow(buf) {
     // A code of a newer server keeps its number.
     const code = FAULT_CODE_NAMES[fault[0]] ?? `unknown_fault(${fault[0]})`;
     const error = dbError(code, renderFault(fault), fieldFaults(fault));
-    if (typeof fault[11] === 'string') {
+    if (code === 'dictionary_mismatch' && fault[2] !== undefined) error.repo = fault[2];
+    if (fault[11] === 'unknown' || fault[11] === 'not_applied') {
       error.unknownOutcome = fault[11] === 'unknown';
-      if (error.unknownOutcome) error.retryable = false;
+      if (error.unknownOutcome) {
+        error.retryable = false;
+        if (error.clientAction === 'retry_with_backoff' || error.clientAction === 'refresh_or_backoff') {
+          error.clientAction = undefined;
+        }
+      }
     }
-    serverRefusals.set(error, fault[4]);
+    serverRefusals.set(error, {
+      op_trace: fault[4],
+      ...(fault[2] === undefined ? {} : { repo: fault[2] }),
+    });
     throw error;
   }
   return decoded;

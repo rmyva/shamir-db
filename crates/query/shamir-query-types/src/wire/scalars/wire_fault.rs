@@ -539,7 +539,6 @@ impl<'de> Deserialize<'de> for LeafFault {
                                 "nested WireFault member 10 is forbidden",
                             ))
                         }
-                        11 => return Err(de::Error::custom("leaf WireFault outcome is forbidden")),
                         _ => return Err(de::Error::custom("unknown WireFault member")),
                     }
                 }
@@ -553,7 +552,6 @@ impl<'de> Deserialize<'de> for LeafFault {
                     iteration_index,
                     grammar_member,
                     numeric_limit,
-                    outcome: None,
                     faults: None,
                 };
                 fault.validate().map_err(de::Error::custom)?;
@@ -615,8 +613,6 @@ pub struct WireFault {
     pub iteration_index: Option<u64>,
     pub grammar_member: Option<u64>,
     pub numeric_limit: Option<u64>,
-    /// The request outcome computed by the Rust client core, where available.
-    pub outcome: Option<String>,
     /// Bounded leaf faults; nested member-10 faults are forbidden.
     pub faults: Option<Vec<WireFault>>,
 }
@@ -633,7 +629,6 @@ impl WireFault {
             iteration_index: None,
             grammar_member: None,
             numeric_limit: None,
-            outcome: None,
             faults: None,
         }
     }
@@ -653,11 +648,6 @@ impl WireFault {
             if children.iter().any(|child| child.faults.is_some()) {
                 return Err("WireFault nesting exceeds one level");
             }
-        }
-        if self.outcome.as_ref().is_some_and(|outcome| {
-            !matches!(outcome.as_str(), "not_applied" | "applied" | "unknown")
-        }) {
-            return Err("WireFault outcome is invalid");
         }
         if self.path.is_some() && self.repo.is_none() {
             return Err("fault path requires repo scope");
@@ -692,7 +682,6 @@ impl Serialize for WireFault {
             + usize::from(self.iteration_index.is_some())
             + usize::from(self.grammar_member.is_some())
             + usize::from(self.numeric_limit.is_some())
-            + usize::from(self.outcome.is_some())
             + usize::from(self.faults.is_some());
         let mut m = s.serialize_map(Some(len))?;
         m.serialize_entry(&0u64, &self.code)?;
@@ -720,9 +709,6 @@ impl Serialize for WireFault {
         if let Some(v) = self.numeric_limit {
             m.serialize_entry(&9u64, &v)?;
         }
-        if let Some(v) = &self.outcome {
-            m.serialize_entry(&11u64, v)?;
-        }
         if let Some(v) = &self.faults {
             m.serialize_entry(&10u64, v)?;
         }
@@ -749,11 +735,8 @@ impl<'de> Deserialize<'de> for WireFault {
                     mut iteration_index,
                     mut grammar_member,
                     mut numeric_limit,
-                    mut outcome,
                     mut faults,
-                ) = (
-                    None, None, None, None, None, None, None, None, None, None, None,
-                );
+                ) = (None, None, None, None, None, None, None, None, None, None);
                 let mut seen = BTreeSet::new();
                 while let Some(k) = m.next_key_seed(UnsignedKey)? {
                     if !seen.insert(k) {
@@ -771,7 +754,6 @@ impl<'de> Deserialize<'de> for WireFault {
                         8 => grammar_member = Some(m.next_value()?),
                         9 => numeric_limit = Some(m.next_value()?),
                         10 => faults = Some(m.next_value::<LeafFaults>()?.0),
-                        11 => outcome = Some(m.next_value()?),
                         _ => return Err(de::Error::custom("unknown WireFault member")),
                     }
                 }
@@ -785,7 +767,6 @@ impl<'de> Deserialize<'de> for WireFault {
                     iteration_index,
                     grammar_member,
                     numeric_limit,
-                    outcome,
                     faults,
                 };
                 fault.validate().map_err(de::Error::custom)?;

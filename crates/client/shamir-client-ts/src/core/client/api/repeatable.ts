@@ -59,6 +59,11 @@ const READING_MIGRATIONS: ReadonlySet<string> = new Set([
 
 const OP_KEYS: ReadonlySet<string> = new Set(BATCH_OP_VARIANTS.map(([wire]) => wire));
 
+function isDictionaryFenceMarker(value: unknown): boolean {
+  return (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+    || (typeof value === 'bigint' && value >= 0n);
+}
+
 function isRec(value: unknown): value is Rec {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -84,7 +89,7 @@ function repeatableEntry(entry: Rec): boolean {
 
 /** Before the first operation of a batch. */
 const BEFORE: ReadonlySet<string> = new Set([
-  'unsupported_query_version', 'dictionary_mismatch', 'read_only_replica',
+  'unsupported_query_version', 'read_only_replica',
   'online_backup_follower_read_only', 'visibility_wait_invalid',
 ]);
 
@@ -98,17 +103,9 @@ const BEFORE_IN_TRANSACTION: ReadonlySet<string> = new Set([
   'tx_not_found', 'tx_expired', 'tx_wrong_db', 'tx_wrong_repo', 'tx_rollback_only',
 ]);
 
-/**
- * Before the commit of an open transaction, for known commit preconditions.
- */
+/** Before the commit of an open transaction, except for a missing commit target. */
 const BEFORE_COMMIT: ReadonlySet<string> = new Set([
-  'unsupported_query_version',
-  'visibility_wait_invalid',
-  'read_only_replica',
-  'tx_rollback_only',
-  'tx_not_found',
-  'access_denied',
-  'tx_wrong_db',
+  'unsupported_query_version', 'visibility_wait_invalid', 'read_only_replica', 'tx_rollback_only',
 ]);
 
 /** Before every operation but a migration, which gives them between its steps. */
@@ -275,7 +272,13 @@ function reachOf(batch: unknown, inTx: boolean): Reach {
 }
 
 /** Whether `code` is only given before the first operation of `batch`. */
-function isBeforeAll(batch: unknown, inTx: boolean, code: string, namesOperation: boolean): boolean {
+function isBeforeAll(
+  batch: unknown,
+  inTx: boolean,
+  code: string,
+  namesOperation: boolean,
+  markedDictionaryFence: boolean,
+): boolean {
   const has = (operation: string): boolean => someOperation(batch, (name) => name === operation);
   switch (code) {
     case 'unknown_repo_scope':
@@ -287,8 +290,10 @@ function isBeforeAll(batch: unknown, inTx: boolean, code: string, namesOperation
       // Also given in turn to an administrative write and to a function.
       return !administers(batch) && !has(MIGRATION) && !has('call');
     case 'dictionary_mismatch':
-      // A request of a function declares dictionaries too.
-      return !has('call');
+      // A function's inner refusal is remapped to `invalid_request` by the
+      // server. Only the outer scope fence carries the repo marker; older
+      // unmarked refusals keep the legacy preflight rule when no call is present.
+      return markedDictionaryFence || !has('call');
     default:
       return BEFORE.has(code)
         || (BEFORE_WITHOUT_MIGRATION.has(code) && !has(MIGRATION))
@@ -304,9 +309,15 @@ function precedes(name: string, code: string): boolean {
 /**
  * Whether something `request` was to store may be there although it was refused
  * with `code`. What only opens, ends or repeats leaves no write behind.
- * `namesOperation`: the refusal names the operation it is about.
+ * `namesOperation`: the refusal names the operation it is about. A marked
+ * dictionary mismatch identifies the outer scope fence.
  */
-export function mayHaveWritten(request: Rec, code: string, namesOperation = false): boolean {
+export function mayHaveWritten(
+  request: Rec,
+  code: string,
+  namesOperation = false,
+  markedDictionaryFence = false,
+): boolean {
   const op = String(request['op']);
   if (isRepeatable(request) || OPENING_REQUESTS.has(op)) return false;
   const inTx = op === 'tx_execute';
@@ -317,21 +328,24 @@ export function mayHaveWritten(request: Rec, code: string, namesOperation = fals
         : { alone: op };
   const activates = someOperation(batch, (name) => name === 'subscribe') && !onlySubscribes(batch);
   if (reach === 'nothing') return false;
+  // Only a marker from the same dictionary-mismatch fault identifies the
+  // outer scope fence; an unmarked legacy refusal remains outcome-unknown.
+  if (code === 'dictionary_mismatch' && !markedDictionaryFence
+    && someOperation(batch, (name) => name === 'call')) return true;
   // A code of a newer server.
   if (code.startsWith('unknown_fault(')) return true;
   // One write is behind it, and all of the request is that write: it is stored.
   if (code === 'write_committed_visibility_pending') {
     return activates || (reach !== 'whole' && reach !== 'commit');
   }
-  const isBefore = (): boolean => isBeforeAll(batch, inTx, code, namesOperation);
+  const isBefore = (): boolean => isBeforeAll(batch, inTx, code, namesOperation, markedDictionaryFence);
   switch (reach) {
     case 'held':
       return false;
     case 'whole':
       return UNKNOWN_OUTCOME_CODES.has(code) || AFTER.has(code) || (activates && ACTIVATION.has(code));
     case 'commit':
-      return !BEFORE_COMMIT.has(code)
-        && !['tx_not_found', 'access_denied', 'tx_wrong_db'].includes(code);
+      return !BEFORE_COMMIT.has(code);
     case 'steps':
       return !isBefore();
     default:
@@ -350,12 +364,20 @@ export function mayOutliveAbort(request: Rec): boolean {
 /**
  * A refusal is told what the request may have left: unknown is never retryable,
  * and an operation that spent its challenge cannot be tried again. The shared
- * `request_outcome_rules.json` beside `named_vectors.json` pins this rule.
+ * `request_outcome_rules.json` beside `named_vectors.json` pins this rule. Its
+ * transaction-missing case remains unknown because a prior commit reply can be lost.
  */
 export function refusedRequest(error: Error, request: object, reply: Rec): Error {
   const { code, clientAction } = error as { code?: unknown; clientAction?: FaultClientAction };
   if (typeof code !== 'string') return error;
-  if (!mayHaveWritten(request as Rec, code, Array.isArray(reply['op_trace']))) {
+  const markedDictionaryFence = code === 'dictionary_mismatch' && isDictionaryFenceMarker(reply['repo']);
+  if (markedDictionaryFence) Object.assign(error, { repo: reply['repo'] });
+  if (!mayHaveWritten(
+    request as Rec,
+    code,
+    Array.isArray(reply['op_trace']),
+    markedDictionaryFence,
+  )) {
     return Object.assign(error, {
       unknownOutcome: false,
       ...(SPENT_REQUESTS.has(String((request as Rec)['op'])) ? { retryable: false } : {}),

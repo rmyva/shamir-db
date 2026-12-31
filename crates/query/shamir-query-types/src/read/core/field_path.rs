@@ -153,7 +153,7 @@ pub struct IdPath {
     segments: Vec<FieldId>,
     /// Client-side origin metadata for schema rules. It is not encoded and is
     /// ignored by equality and hashing; clones retain it for safe reuse.
-    dictionary_origin: Option<FieldIdDictionaryOrigin>,
+    dictionary_origin: Option<Box<FieldIdDictionaryOrigin>>,
 }
 
 impl PartialEq for IdPath {
@@ -191,13 +191,13 @@ impl IdPath {
     /// Client-only origin metadata for schema rules. Never serialized.
     #[doc(hidden)]
     pub fn dictionary_origin(&self) -> Option<&FieldIdDictionaryOrigin> {
-        self.dictionary_origin.as_ref()
+        self.dictionary_origin.as_deref()
     }
 
     /// Attach the dictionary that supplied a typed schema rule.
     #[doc(hidden)]
     pub fn set_dictionary_origin(&mut self, origin: FieldIdDictionaryOrigin) {
-        self.dictionary_origin = Some(origin);
+        self.dictionary_origin = Some(Box::new(origin));
     }
 }
 

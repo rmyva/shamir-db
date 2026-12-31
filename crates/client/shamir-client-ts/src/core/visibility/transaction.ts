@@ -4,9 +4,13 @@ import { assertCommitted } from './commit.js';
 import { validateTransactionVisibility } from './positions.js';
 import type { TransactionOptions, TransactionResult } from './types.js';
 
+/** A single runTransaction commit refusal: it leaves the staged write set unapplied. */
+const KNOWN_PRECOMMIT_REFUSALS = new Set(['tx_not_found', 'access_denied', 'tx_wrong_db']);
+
 /**
  * Commit attempts consume the handle; unknown acknowledgement never triggers rollback/replay.
- * A `tx_rollback_only` refusal leaves the handle open, so it is rolled back.
+ * A refusal known to precede this transaction's single commit attempt leaves
+ * the handle open, so it is rolled back.
  */
 export async function runTransaction<T>(
   client: ShamirClient,
@@ -29,8 +33,14 @@ export async function runTransaction<T>(
     }
     return { status: 'committed', state: 'visible', value, transaction, visibility };
   } catch (error) {
-    // By code: the Node package throws its own `ShamirDbError` class.
-    if ((error as { code?: unknown } | null)?.code === 'tx_rollback_only') commitAttempted = false;
+    // Only a failure of this one commit attempt is covered. Callback failures
+    // with the same code are not commit preconditions and must not be masked.
+    const code = (error as { code?: unknown } | null)?.code;
+    if (commitAttempted && typeof code === 'string'
+      && (code === 'tx_rollback_only' || KNOWN_PRECOMMIT_REFUSALS.has(code))) {
+      commitAttempted = false;
+      if (KNOWN_PRECOMMIT_REFUSALS.has(code)) Object.assign(error as object, { unknownOutcome: false });
+    }
     throw error;
   } finally {
     if (!commitAttempted) await client.txRollback(db, opened.tx_handle).catch(() => {});

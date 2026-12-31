@@ -251,12 +251,14 @@ data is not enough.
 
 The rules that were read can be set again as they are, defaults with expressions
 included: in TypeScript and Node with field names inside, in Rust as typed rules with
-field ids. In Rust, `SchemaGetReceipt` rules retain the database, repository and
-dictionary incarnation they came from. `set_table_schema_scoped` refuses them before
-sending if passed another scope or after the repository's dictionary was replaced;
-read the schema again instead. A `dictionary_mismatch` is not retried for a batch
-carrying those earlier field ids. A whole number that is stored as a float comes back
-as `float(n)`, which computes and prints as its number.
+field ids. A literal document default has no named form, so the TypeScript/Node named
+form explicitly refuses it and names that limit; other schema defaults round-trip.
+In Rust, `SchemaGetReceipt` rules retain the database, repository and dictionary
+incarnation they came from. `set_table_schema_scoped` refuses them before sending if
+passed another scope or after the repository's dictionary was replaced; read the
+schema again instead. A `dictionary_mismatch` is not retried for a batch carrying
+those earlier field ids. A whole number that is stored as a float comes back as
+`float(n)`, which computes and prints as its number.
 
 A rule names a field, its type and what must hold. Types: `string`, `int` (signed 64
 bit), `f64`, `bool`, `bin`, `list`, `map`, `any`.

@@ -573,8 +573,7 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         // (exit 5), no detail forwarded.
         ClientError::BeforeSending(_)
         | ClientError::Protocol(_)
-        ClientError::NotSent(_)
-        | ClientError::NamedSubscriptionUnavailable { .. }
+        | ClientError::NotSent(_)
         | ClientError::Encode(_)
         | ClientError::Decode(_)
         | ClientError::RequestIdMismatch { .. }

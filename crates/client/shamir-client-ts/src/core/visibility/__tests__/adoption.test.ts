@@ -127,12 +127,13 @@ describe('visibility wire adoption', () => {
     } finally { await f.client.close(); }
   });
 
-  // A transaction handle refusal leaves the write set unapplied.
-  it('commit returns a raw refusal with known preconditions not-applied', async () => {
+  // A raw commit handle carries no attempt history, so this refusal may follow
+  // an earlier commit whose reply was lost.
+  it('marks a raw tx_not_found refusal as unknown', async () => {
     const f = await fixture();
     try {
       const result = f.client.txCommit('db', 7);
-      const rejected = expect(result).rejects.toMatchObject({ code: 'tx_not_found', unknownOutcome: false });
+      const rejected = expect(result).rejects.toMatchObject({ code: 'tx_not_found', unknownOutcome: true });
       await f.nextRequest();
       f.respondNumeric({ kind: 'error', code: 'tx_not_found' });
       await rejected;
@@ -157,7 +158,8 @@ describe('visibility wire adoption', () => {
     } finally { await f.client.close(); }
   });
 
-  it.each(['tx_not_found', 'tx_wrong_db', 'access_denied'])('does not mark a refused commit as unknown for %s', async (code) => {
+  // runTransaction's single commit attempt proves these handle checks precede it.
+  it.each(['tx_not_found', 'tx_wrong_db', 'access_denied'])('marks the managed transaction refusal known not-applied for %s', async (code) => {
     const f = await fixture();
     try {
       const result = f.client.db('db').tx(async () => 1);

@@ -254,7 +254,7 @@ const schemaOf = (...rules: WireValue[]): Uint8Array =>
 
 // ── Rows of data ────────────────────────────────────────────────────
 
-const found =(age: number): WireValue => map([[0, records(whole([[1n, 'x'], [3n, age]]))]]);
+const found = (age: number): WireValue => map([[0, records(whole([[1n, 'x'], [3n, age]]))]]);
 
 const own: readonly ReplyCase[] = [
   {

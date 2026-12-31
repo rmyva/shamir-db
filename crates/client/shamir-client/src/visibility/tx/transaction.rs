@@ -1,5 +1,4 @@
 use shamir_query_types::batch::{BatchRequest, BatchResponse, IsolationLevel, VisibilityWait};
-use shamir_query_types::wire::WireFaultCode;
 
 use super::TxOpened;
 use crate::{Client, ClientError, CommitResult, LostOutcome};
@@ -53,10 +52,9 @@ impl<'c> Transaction<'c> {
     }
 
     /// Commit. `Ok` is committed; [`ClientError::TransactionOutcome`] carries
-    /// an abort with its reason or an indeterminate result;
-    /// [`ClientError::is_outcome_unknown`] tells whether the writes may have
-    /// landed. Never retried. A rollback follows only a refusal that was given
-    /// before the commit itself was reached.
+    /// an abort with its reason or an indeterminate result. A refusal that is
+    /// known to precede this transaction's only commit attempt leaves its
+    /// write set unapplied and the handle is rolled back on drop.
     ///
     /// cancel-safe: NO — see [`Client::tx_commit`].
     pub async fn commit(
@@ -69,30 +67,20 @@ impl<'c> Transaction<'c> {
             .client
             .tx_commit(&self.db, self.opened.tx_handle, visibility_wait)
             .await;
-        // A transaction-scoped attempt knows its handle; these checks mean
-        // this commit did not apply the staged write set. Preserve the handle
-        // for the same best-effort rollback path as the rollback-only refusal.
-        let precommit_refusal = matches!(
-            &result,
-            Err(ClientError::Db { code, .. })
+        // A refusal can leave the transaction open on the server, unless its
+        // commit was reached and only the end of it is not known.
+        match &mut result {
+            Err(ClientError::Db { code, outcome, .. }) => {
                 if matches!(
-                    WireFaultCode::from_label(code),
-                    Some(WireFaultCode::TxNotFound | WireFaultCode::AccessDenied | WireFaultCode::TxWrongDb)
-                )
-        );
-        if precommit_refusal {
-            self.finished = false;
-            if let Err(ClientError::Db { outcome, .. }) = &mut result {
-                *outcome = LostOutcome::NothingApplied;
-            }
-        } else {
-            match &result {
-                Err(ClientError::Db { outcome, .. }) => {
-                    self.finished = *outcome == LostOutcome::Unknown;
+                    code.as_str(),
+                    "tx_not_found" | "access_denied" | "tx_wrong_db"
+                ) {
+                    *outcome = LostOutcome::NothingApplied;
                 }
-                Err(ClientError::NotSent(_)) => self.finished = false,
-                _ => {}
+                self.finished = *outcome == LostOutcome::Unknown;
             }
+            Err(ClientError::NotSent(_)) => self.finished = false,
+            _ => {}
         }
         result
     }

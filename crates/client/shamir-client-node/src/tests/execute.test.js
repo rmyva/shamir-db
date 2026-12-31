@@ -1181,8 +1181,8 @@ test('a refusal is judged by the request it answers', async () => {
   assert.equal(wrapper.isOutcomeUnknown(reading), false);
   for (const code of [72, 3, 104]) {
     const error = await refused(start(faultReply(code)), client => client.txCommit('shop', 7));
-    assert.equal(error.unknownOutcome, false, error.code);
-    assert.equal(wrapper.isOutcomeUnknown(error), false, error.code);
+    assert.equal(error.unknownOutcome, true, error.code);
+    assert.equal(wrapper.isOutcomeUnknown(error), true, error.code);
   }
 });
 

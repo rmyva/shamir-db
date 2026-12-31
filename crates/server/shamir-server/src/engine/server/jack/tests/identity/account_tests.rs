@@ -82,32 +82,33 @@ async fn a_changed_password_ends_the_session_of_the_key() {
 }
 
 #[tokio::test]
-async fn a_guarded_last_superuser_refusal_leaves_the_account_unchanged() {
+async fn a_non_superuser_cannot_change_an_account_and_leaves_it_unchanged() {
     let server = JackServer::start().await;
-    let root = server.caller("root", true).await;
+    let _root = server.caller("root", true).await;
+    let alice = server.caller("alice", false).await;
+    server.user("bob", false);
     let before = server
         .services
         .user_dir
         .list_all()
         .expect("accounts")
         .into_iter()
-        .find(|(_, state)| state.username == "root")
-        .expect("root account")
+        .find(|(_, state)| state.username == "bob")
+        .expect("bob account")
         .1;
 
-    let refused = root
+    let refused = alice
         .ask(
             r#"{
                 "op": "set_superuser",
-                "user": "root",
-                "on": false,
-                "hmac": "confirm"
+                "user": "bob",
+                "on": true
             }"#,
         )
         .await;
 
     assert_eq!(refused["kind"], "error", "{refused}");
-    assert_eq!(refused["code"], "invalid_owner", "{refused}");
+    assert_eq!(refused["code"], "permission_denied", "{refused}");
     assert_eq!(refused["outcome"], "not_applied", "{refused}");
     assert_eq!(refused["retryable"], false, "{refused}");
 
@@ -117,11 +118,19 @@ async fn a_guarded_last_superuser_refusal_leaves_the_account_unchanged() {
         .list_all()
         .expect("accounts")
         .into_iter()
-        .find(|(_, state)| state.username == "root")
-        .expect("root account remains")
+        .find(|(_, state)| state.username == "bob")
+        .expect("bob account remains")
         .1;
-    assert!(after.superuser, "the last superuser was demoted");
+    assert_eq!(after.username, before.username);
+    assert_eq!(after.roles, before.roles);
+    assert!(!after.superuser, "the ordinary account was promoted");
+    assert_eq!(after.replicator, before.replicator);
+    assert_eq!(after.database, before.database);
+    assert_eq!(after.user_id, before.user_id);
     assert_eq!(after.credential_epoch, before.credential_epoch);
+    assert_eq!(after.password_login_disabled, before.password_login_disabled);
+    assert_eq!(after.credentials_quarantined, before.credentials_quarantined);
+    assert_eq!(after.disabled, before.disabled);
     assert_eq!(
         after.tickets_invalid_before_ns,
         before.tickets_invalid_before_ns

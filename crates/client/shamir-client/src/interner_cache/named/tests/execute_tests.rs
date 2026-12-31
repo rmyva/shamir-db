@@ -13,7 +13,7 @@ use shamir_query_builder::select;
 use shamir_query_builder::write::{doc, insert, Insert};
 use shamir_query_types::batch::{BatchOp, SubBatchOp};
 use shamir_query_types::read::{FieldId, QueryRecord};
-use shamir_query_types::wire::WireFaultCode;
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
 use shamir_types::mpack;
 use shamir_types::types::record_id::RecordId;
@@ -153,12 +153,16 @@ async fn a_batch_of_known_names_is_built_once() {
 
 #[tokio::test]
 async fn dictionary_mismatch_discards_the_cache_and_sends_once_more() {
-    let fake = Fake::new(&["name"]).on_batch(|fake, _| {
+    let mut stale_fault = WireFault::code(WireFaultCode::DictionaryMismatch);
+    stale_fault.repo = Some(0);
+    let stale_fault = std::sync::Arc::new(stale_fault);
+    let fake = Fake::new(&["name"]).on_batch(move |fake, _| {
         if fake.batches.len() == 1 {
-            // The repository was re-created; `name` now has another id.
             fake.incarnation = INC2;
             fake.names = vec!["age".to_owned(), "name".to_owned()];
-            return refusal(WireFaultCode::DictionaryMismatch);
+            return DbResponse::Error {
+                fault: Box::new((*stale_fault).clone()),
+            };
         }
         rows(vec![(0, vec![fake.row("name", "Ann")])])
     });
@@ -178,8 +182,36 @@ async fn dictionary_mismatch_discards_the_cache_and_sends_once_more() {
 }
 
 #[tokio::test]
+async fn failed_refresh_after_refusal_keeps_its_source_and_does_not_resend() {
+    let fake = Fake::new(&["name"])
+        .refuse_dump_after_batch()
+        .on_batch(|_, _| refusal(WireFaultCode::DictionaryMismatch));
+    let (client, fake) = connect(fake);
+
+    let error = client
+        .execute_named("db", read_name)
+        .await
+        .expect_err("refresh refusal");
+
+    assert!(matches!(&error, ClientError::RefreshFailed(source)
+        if matches!(source.as_ref(), ClientError::Db { code, .. } if code == "access_denied")));
+    assert!(error
+        .to_string()
+        .starts_with("dictionary refresh failed after refusal:"));
+    assert!(!error.is_outcome_unknown());
+    let fake = fake.lock().expect("fake state");
+    assert_eq!(fake.batches.len(), 1);
+    assert_eq!(fake.log, ["dump", "batch", "dump"]);
+}
+
+#[tokio::test]
 async fn a_second_dictionary_mismatch_is_returned() {
-    let fake = Fake::new(&["name"]).on_batch(|_, _| refusal(WireFaultCode::DictionaryMismatch));
+    let mut stale_fault = WireFault::code(WireFaultCode::DictionaryMismatch);
+    stale_fault.repo = Some(0);
+    let stale_fault = std::sync::Arc::new(stale_fault);
+    let fake = Fake::new(&["name"]).on_batch(move |_, _| DbResponse::Error {
+        fault: Box::new((*stale_fault).clone()),
+    });
     let (client, fake) = connect(fake);
 
     let error = client
@@ -335,10 +367,10 @@ async fn what_the_client_refuses_before_sending_leaves_nothing_unknown() {
     );
 }
 
-// Red before: the refusal can come from a request of the function, and the
-// batch was sent twice.
+// A new-server outer fence is retried once only when its typed marker is present;
+// an unmarked dictionary mismatch from an older server remains unknown.
 #[tokio::test]
-async fn a_batch_with_a_call_is_not_sent_again_after_a_dictionary_mismatch() {
+async fn an_inner_dictionary_mismatch_is_returned_without_retry() {
     let fake = Fake::new(&["name"]).on_batch(|_, _| refusal(WireFaultCode::DictionaryMismatch));
     let (client, fake) = connect(fake);
 
@@ -347,22 +379,39 @@ async fn a_batch_with_a_call_is_not_sent_again_after_a_dictionary_mismatch() {
             Ok(batch.call("run", "f", Vec::<i64>::new()))
         })
         .await
-        .expect_err("refused");
-    let plain = {
-        let mut batch = Batch::new();
-        batch.call("run", "f", Vec::<i64>::new());
-        batch.query("read", Query::from("users").unwrap_build());
-        client
-            .execute("db", batch.build())
-            .await
-            .expect_err("refused")
-    };
+        .expect_err("refused by the function's inner request");
+    assert!(error.is_outcome_unknown(), "{error}");
+    assert!(!error.is_retryable(), "{error}");
+    assert_eq!(fake.lock().expect("fake state").batches.len(), 1);
+}
 
-    for error in [error, plain] {
-        assert!(error.is_outcome_unknown(), "{error}");
-        assert!(!error.is_retryable(), "{error}");
-    }
-    assert_eq!(fake.lock().expect("fake state").batches.len(), 2);
+#[tokio::test]
+async fn an_outer_dictionary_fence_with_a_call_retries_once() {
+    let fake = Fake::new(&["name"]).on_batch(|fake, _| {
+        if fake.batches.len() == 1 {
+            fake.incarnation = INC2;
+            fake.names = vec!["age".to_owned(), "name".to_owned()];
+            let mut fault = WireFault::code(WireFaultCode::DictionaryMismatch);
+            fault.repo = Some(0);
+            return DbResponse::Error {
+                fault: Box::new(fault),
+            };
+        }
+        rows(vec![(1, vec![fake.row("name", "Ann")])])
+    });
+    let (client, fake) = connect(fake);
+
+    let result = client
+        .execute_named("db", |batch, names| {
+            batch.call("run", "f", Vec::<i64>::new());
+            read_name(batch, names)
+        })
+        .await;
+
+    assert!(result.is_ok(), "outer fence should retry: {result:?}");
+    let fake = fake.lock().expect("fake state");
+    assert_eq!(fake.batches.len(), 2);
+    assert_eq!(fake.batches[1].scopes[0].incarnation, INC2.to_vec());
 }
 
 #[tokio::test]
@@ -422,9 +471,9 @@ async fn named_subscription_without_an_active_grant_is_a_reply_result() {
         })
         .await
         .expect("the server replied with a batch");
-    let error = client
-        .named_subscription(&reply, &reply.handles)
-        .expect_err("the server did not activate this subscription");
+    let Err(error) = client.named_subscription(&reply, &reply.handles) else {
+        panic!("the server did not activate this subscription");
+    };
 
     assert!(matches!(
         error,

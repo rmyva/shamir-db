@@ -44,6 +44,13 @@ impl ClientError {
         }
     }
 
+    /// A request the caller did not send because refreshing a dictionary
+    /// after a server refusal failed. Keep the refresh failure typed and
+    /// preserve its source chain.
+    pub(crate) fn refresh_failed(self) -> Self {
+        ClientError::RefreshFailed(Box::new(self))
+    }
+
     /// TLS failure with a typed source (rustls, pki-types, config build).
     pub(crate) fn tls(
         context: &'static str,

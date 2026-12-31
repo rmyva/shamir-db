@@ -4,6 +4,7 @@
 
 use std::fs::read_to_string;
 
+use serde_json::Value;
 use shamir_collections::TFxSet;
 use shamir_query_types::batch::refusal::codes::{
     ACTIVATION, AFTER, BEFORE, BEFORE_COMMIT, BEFORE_IN_TRANSACTION, BEFORE_WITHOUT_MIGRATION,
@@ -11,9 +12,9 @@ use shamir_query_types::batch::refusal::codes::{
 };
 use shamir_query_types::batch::refusal::deed::{
     ENDING_REQUESTS, OPENING_REQUESTS, READING_REQUESTS, READS, REPEATABLE, REPEATABLE_REQUESTS,
-    WRITES,
+    SPENT_REQUESTS, WRITES,
 };
-use shamir_query_types::batch::refusal::Effects;
+use shamir_query_types::batch::refusal::{Effects, Outcome};
 use shamir_query_types::wire::preflight::decode_db_request;
 use shamir_query_types::wire::WireFaultCode;
 
@@ -21,11 +22,20 @@ use super::refusals::{
     batch, body, in_transaction, nested, refusal, transactional, CANCEL, CREATE, INSERT, READ,
     SUBSCRIBE,
 };
-use crate::server::passes_later;
+use crate::server::{parse_with_draft, passes_later};
 use crate::tests::cases::{
     admin, batches, ddl, filters, migrations, names_for, reads, roots, streams, writes,
 };
 use crate::{parse, render, Ids};
+
+const RULES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../docs/guide-docs/client-server-protocol-spec/request_outcome_rules.json"
+);
+const NODE_WRAPPER: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../client/shamir-client-node/js/wrapper.js"
+);
 
 const FILES: [&str; 2] = [
     concat!(
@@ -138,6 +148,108 @@ fn the_guards_are_those_of_the_typescript_client() {
         .collect();
     assert!(ours.len() > 50, "{ours:?}");
     assert_eq!(ours, theirs);
+}
+
+fn rules() -> Value {
+    serde_json::from_str(&read_to_string(RULES).expect("shared outcome rules"))
+        .expect("valid shared outcome rules")
+}
+
+fn strings(value: &Value) -> TFxSet<String> {
+    value
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|entry| entry.as_str().expect("a string").to_owned())
+        .collect()
+}
+
+fn source_set(source: &str, name: &str) -> TFxSet<String> {
+    let marker = format!("const {name}");
+    let (_, rest) = source
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let (_, rest) = rest
+        .split_once("new Set([")
+        .unwrap_or_else(|| panic!("{name} is not a set"));
+    let (body, _) = rest
+        .split_once("])")
+        .unwrap_or_else(|| panic!("unterminated {name}"));
+    body.split('\'')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn outcome(case: &Value) -> Outcome {
+    match case["outcome"].as_str().expect("outcome word") {
+        "not_applied" => Outcome::NotApplied,
+        "applied" => Outcome::Applied,
+        "unknown" => Outcome::Unknown,
+        word => panic!("unknown outcome word: {word}"),
+    }
+}
+
+#[test]
+fn shared_lists_match_rust_typescript_and_node() {
+    let rule_data = rules();
+    let expected = strings(&rule_data["unknown_outcome_codes"]);
+    let rust: TFxSet<String> = IN_DOUBT
+        .iter()
+        .map(|code| code.label().to_owned())
+        .collect();
+    let expected_rust: TFxSet<String> = expected
+        .iter()
+        .filter(|label| WireFaultCode::from_label(label).is_some())
+        .cloned()
+        .collect();
+    assert_eq!(rust, expected_rust, "Rust IN_DOUBT");
+    let ts: Vec<String> = FILES
+        .iter()
+        .map(|path| read_to_string(path).expect("TypeScript source"))
+        .collect();
+    assert_eq!(source_set(&ts[1], "UNKNOWN_OUTCOME_CODES"), expected);
+    let node = read_to_string(NODE_WRAPPER).expect("Node wrapper source");
+    assert_eq!(source_set(&node, "UNKNOWN_OUTCOME_CODES"), expected);
+
+    let spent = strings(&rule_data["spent_requests"]);
+    let rust_spent: TFxSet<String> = SPENT_REQUESTS.iter().map(|op| (*op).to_owned()).collect();
+    assert_eq!(rust_spent, spent, "Rust SPENT_REQUESTS");
+    assert_eq!(spent.len(), 2, "spent request cases");
+    for op in ["change_password_verify", "add_auth_key"] {
+        assert!(spent.contains(op), "rules omit spent request {op}");
+        assert!(
+            !Effects::of_request(op).stays_valid(WireFaultCode::ServerBusy),
+            "Rust permits retrying spent request {op}"
+        );
+    }
+    assert!(Effects::of_request("ping").stays_valid(WireFaultCode::ServerBusy));
+    assert_eq!(source_set(&ts[0], "SPENT_REQUESTS"), spent);
+    assert_eq!(source_set(&node, "SPENT_REQUESTS"), spent);
+}
+
+#[test]
+fn shared_cases_match_the_rust_refusal_rule() {
+    for case in rules()["cases"].as_array().expect("cases") {
+        let name = case["name"].as_str().expect("case name");
+        let request = serde_json::to_vec(&case["request"]).expect("request JSON");
+        let (named, draft) = parse_with_draft(&request)
+            .unwrap_or_else(|error| panic!("{name}: request did not parse: {error}"));
+        assert_eq!(
+            named.op(),
+            case["request_kind"].as_str().expect("request kind"),
+            "{name}: request kind"
+        );
+        let code = WireFaultCode::from_label(case["code"].as_str().expect("code"))
+            .unwrap_or_else(|| panic!("{name}: unknown fault code"));
+        let names_operation = case["names_operation"].as_bool().expect("names_operation");
+        assert_eq!(
+            Effects::of(&draft).refused(Some(code), names_operation),
+            outcome(case),
+            "{name}"
+        );
+    }
 }
 
 #[test]

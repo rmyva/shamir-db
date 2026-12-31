@@ -168,10 +168,26 @@ const serverRefusals = new WeakMap();
  */
 async function refused(error, request) {
   if (!serverRefusals.has(error)) return error;
+  const refusal = serverRefusals.get(error);
+  const metadata = Array.isArray(refusal) ? { op_trace: refusal } : refusal;
+  if (typeof error.unknownOutcome === 'boolean') {
+    if (request?.op === 'change_password_verify' || request?.op === 'add_auth_key') {
+      error.retryable = false;
+    }
+    if (error.unknownOutcome) {
+      error.retryable = false;
+      if (error.clientAction === 'retry_with_backoff' || error.clientAction === 'refresh_or_backoff') {
+        error.clientAction = undefined;
+      }
+    }
+    return error;
+  }
   const numeric = await loadNumeric().catch(() => undefined);
-  if (typeof error.unknownOutcome === 'boolean') return error;
-  return numeric === undefined ? error
-    : numeric.refusedRequest(error, request, { op_trace: serverRefusals.get(error) });
+  if (numeric === undefined) return error;
+  return numeric.refusedRequest(error, request, {
+    ...(metadata?.op_trace === undefined ? {} : { op_trace: metadata.op_trace }),
+    ...(metadata?.repo === undefined ? {} : { repo: metadata.repo }),
+  });
 }
 
 /** `read` of the reply to a request without names; a refusal is judged by `op`, its name. */

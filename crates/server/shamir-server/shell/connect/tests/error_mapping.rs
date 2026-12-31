@@ -433,7 +433,10 @@ fn a_reply_with_partial_effects_keeps_only_its_bounded_server_code() {
         fault: None,
         outcome: LostOutcome::Unknown,
     });
-    assert_eq!(mapped, ShellError::OutcomeUnknownWithCode(Some(WireFaultCode::ServerBusy)));
+    assert_eq!(
+        mapped,
+        ShellError::OutcomeUnknownWithCode(Some(WireFaultCode::ServerBusy))
+    );
     assert_eq!(mapped.code(), "outcome_unknown");
     assert_eq!(mapped.server_code(), Some("server_busy"));
     assert_eq!(mapped.exit(), 7);
@@ -441,7 +444,6 @@ fn a_reply_with_partial_effects_keeps_only_its_bounded_server_code() {
     assert!(!mapped.message().contains("discard"));
 }
 
-#[test]
 #[test]
 fn unrecognized_server_code_does_not_escape_the_bounded_outcome() {
     let mapped = request_error(ClientError::Db {
@@ -455,7 +457,6 @@ fn unrecognized_server_code_does_not_escape_the_bounded_outcome() {
     assert_eq!(mapped.code(), "outcome_unknown");
 }
 
-#[test]
 #[test]
 fn cancelled_reply_keeps_its_typed_code_even_when_effects_are_partial() {
     let mapped = request_error(ClientError::Db {

@@ -288,7 +288,9 @@ impl ShellError {
             ShellError::SecretTooLong => "secret_too_long",
             ShellError::SecretSourceConflict => "secret_source_conflict",
             ShellError::Timeout => "timeout_outcome_unknown",
-            ShellError::OutcomeUnknownWithCode(_) | ShellError::OutcomeUnknown | ShellError::WriteLost => "outcome_unknown",
+            ShellError::OutcomeUnknownWithCode(_)
+            | ShellError::OutcomeUnknown
+            | ShellError::WriteLost => "outcome_unknown",
             ShellError::Interrupted => "interrupted",
             ShellError::RootMutation => "root_mutation_refused",
             ShellError::ConfirmationRequired => "confirmation_required",

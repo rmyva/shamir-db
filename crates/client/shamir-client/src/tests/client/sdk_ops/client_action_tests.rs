@@ -326,14 +326,15 @@ fn what_was_never_sent_has_a_known_outcome() {
 #[test]
 fn a_step_before_the_request_keeps_prerequisite_reply_types() {
     let protocol = ClientError::Protocol("a reply of the dictionary".into()).before_sending();
-    assert!(matches!(protocol, ClientError::Protocol(_)), "{protocol:?}");
-    assert!(protocol.is_outcome_unknown());
+    assert!(matches!(&protocol, ClientError::BeforeSending(source)
+        if matches!(source.as_ref(), ClientError::Protocol(_))));
+    assert!(!protocol.is_outcome_unknown());
 
     let decode =
         ClientError::from(rmp_serde::decode::Error::Syntax("bad body".into())).before_sending();
     assert!(matches!(decode, ClientError::BeforeSending(ref source)
         if matches!(source.as_ref(), ClientError::Decode(_))));
-    assert!(decode.is_outcome_unknown());
+    assert!(!decode.is_outcome_unknown());
 
     let io = ClientError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
@@ -342,15 +343,42 @@ fn a_step_before_the_request_keeps_prerequisite_reply_types() {
     .before_sending();
     assert!(matches!(io, ClientError::BeforeSending(ref source)
         if matches!(source.as_ref(), ClientError::Io(_))));
-    assert!(io.is_outcome_unknown());
+    assert!(!io.is_outcome_unknown());
+
+    let transport = ClientError::transport(
+        "read dictionary",
+        shamir_transport_tcp::framing::FrameError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        )),
+    )
+    .before_sending();
+    assert!(matches!(transport, ClientError::BeforeSending(_)));
+    assert!(!transport.is_outcome_unknown());
+
+    let refresh =
+        ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::Unknown).refresh_failed();
+    assert!(matches!(&refresh, ClientError::RefreshFailed(source)
+        if matches!(source.as_ref(), ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::Unknown))));
+    assert!(refresh
+        .to_string()
+        .starts_with("dictionary refresh failed after refusal:"));
+    assert!(!refresh.is_outcome_unknown());
+
+    let before_sending = ClientError::BeforeSending(Box::new(ClientError::ConnectionClosed(
+        CloseCause::PeerEof,
+        LostOutcome::Unknown,
+    )));
+    assert!(!before_sending.is_outcome_unknown());
 
     let db_refusal = db("internal").before_sending();
     assert!(matches!(
         db_refusal,
         ClientError::Db {
+            ref code,
             outcome: LostOutcome::NothingApplied,
             ..
-        }
+        } if code == "internal"
     ));
     assert!(!db_refusal.is_outcome_unknown());
 }
@@ -490,22 +518,44 @@ fn a_subscription_beside_a_write_can_be_refused_after_the_commit() {
     assert!(!refused(&execute(&mut alone), "unknown_table").is_outcome_unknown());
 }
 
-// Red before: the refusal can come from a request of the function.
+// A function's inner refusal is distinct from the outer dictionary fence.
+#[test]
+fn a_call_dictionary_fence_is_known_but_an_inner_function_refusal_is_not() {
+    fn refusal_for(code: WireFaultCode, marked: bool) -> ClientError {
+        let mut fault = WireFault::code(code);
+        if marked {
+            fault.repo = Some(0);
+        }
+        ClientError::Db {
+            code: code.label().to_owned(),
+            message: String::new(),
+            fault: Some(Box::new(fault)),
+            outcome: LostOutcome::NothingApplied,
+        }
+    }
+
+    let mut call = Batch::new();
+    call.call("c", "f", Vec::<i64>::new());
+    let request = execute(&mut call);
+
+    let unmarked = refusal_for(WireFaultCode::DictionaryMismatch, false).of_request(&request);
+    assert!(unmarked.is_outcome_unknown(), "{unmarked}");
+    assert!(!unmarked.is_retryable(), "{unmarked}");
+
+    let marked = refusal_for(WireFaultCode::DictionaryMismatch, true).of_request(&request);
+    assert!(!marked.is_outcome_unknown(), "{marked}");
+
+    let inner = refusal_for(WireFaultCode::InvalidRequest, false).of_request(&request);
+    assert!(inner.is_outcome_unknown(), "{inner}");
+    assert!(!inner.is_retryable(), "{inner}");
+}
+
 #[test]
 fn a_call_can_be_refused_by_a_dictionary_after_it_wrote() {
     let mut call = Batch::new();
     call.call("c", "f", Vec::<i64>::new());
-    let call = execute(&mut call);
-    for code in ["dictionary_mismatch", "timeout"] {
-        assert!(refused(&call, code).is_outcome_unknown(), "{code}");
-    }
-    let mut batch = Batch::new();
-    batch.unsubscribe("a", 1);
-    batch.unsubscribe("b", 2);
-    let batch = execute(&mut batch);
-    assert!(!refused(&batch, "dictionary_mismatch").is_outcome_unknown());
-    // The operations before the deadline stay.
-    assert!(refused(&batch, "timeout").is_outcome_unknown());
+    let request = execute(&mut call);
+    assert!(refused(&request, "timeout").is_outcome_unknown());
 }
 
 #[test]

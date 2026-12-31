@@ -100,7 +100,7 @@
       "outcome": "not_applied"
     },
     {
-      "name": "function_dictionary_mismatch_after_call",
+      "name": "function_inner_dictionary_fence_is_remapped_after_call",
       "request_kind": "execute",
       "request": {
         "op": "execute",
@@ -116,7 +116,7 @@
           }
         }
       },
-      "code": "dictionary_mismatch",
+      "code": "invalid_request",
       "names_operation": false,
       "outcome": "unknown"
     },

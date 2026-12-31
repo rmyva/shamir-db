@@ -33,21 +33,30 @@ impl Declaration {
         request: &DbRequest,
         reply: Result<&DbResponse, &ClientError>,
     ) -> bool {
-        !self.repos.is_empty()
-            && match reply {
-                Err(error @ ClientError::Db { code, .. }) => {
-                    code == "dictionary_mismatch" && !error.is_outcome_unknown()
-                }
-                Ok(DbResponse::Batch { response } | DbResponse::TxBatch { response }) => {
-                    response
+        match reply {
+            Err(ClientError::Db { code, fault, .. }) => {
+                !self.repos.is_empty()
+                    && code == "dictionary_mismatch"
+                    && fault.as_ref().is_some_and(|fault| {
+                        fault.code == WireFaultCode::DictionaryMismatch && fault.repo.is_some()
+                    })
+            }
+            Ok(DbResponse::Batch { response } | DbResponse::TxBatch { response }) => {
+                !self.repos.is_empty()
+                    && response
                         .transaction
                         .as_ref()
                         .and_then(|tx| tx.abort_reason())
                         == Some(TransactionAbortReason::DictionaryMismatch)
-                        && !Effects::of(request).administers()
-                }
-                _ => false,
+                    && response.transaction.as_ref().is_some_and(|tx| {
+                        tx.reason.as_ref().is_some_and(|fault| {
+                            fault.code == WireFaultCode::DictionaryMismatch && fault.repo.is_some()
+                        })
+                    })
+                    && !Effects::of(request).administers()
             }
+            _ => false,
+        }
     }
 }
 
@@ -128,9 +137,6 @@ impl Client {
         }
     }
 
-    /// Refetching declarations precedes the caller's request. Preserve typed
-    /// failures from that prerequisite request rather than describing its reply
-    /// as lost; a decoded dictionary response can also fail validation.
     /// Fetch the declared dictionaries anew and declare them. `false`: there
     /// is nothing to declare and the refusal stands.
     pub(crate) async fn redeclare(
@@ -151,7 +157,7 @@ impl Client {
         }
         let declared = batch.scopes.len() > declaration.own;
         match failed {
-            Some(error) if !declared => Err(error.before_sending()),
+            Some(error) if !declared => Err(error.refresh_failed()),
             _ => Ok(declared),
         }
     }

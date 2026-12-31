@@ -34,36 +34,83 @@ describe('stale dictionary', () => {
     const incs: number[] = [];
     await new NumericSession(cache, server).send(read, async (r) => {
       incs.push(scopeInc(r, cache));
-      if (incs.length === 1) throw new ShamirDbError('dictionary_mismatch', 'stale');
+      if (incs.length === 1) {
+        throw Object.assign(new ShamirDbError('dictionary_mismatch', 'stale'), { repo: 0 });
+      }
       return OK();
     });
     expect(incs).toEqual([7, 9]);
     expect(server.log).toEqual(['dump main']);
   });
 
-  it('a second refusal is returned, and other errors are never retried', async () => {
-    for (const [code, sends] of [['dictionary_mismatch', 2], ['wal_outcome_unknown', 1], ['invalid_request', 1]] as const) {
+  it('retries marked and legacy non-call dictionary refusals, but not other errors', async () => {
+    for (const repo of [0, 2, undefined]) {
       let sent = 0;
       const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
-      await expect(session.send(read, async () => {
+      await expect(session.send(write, async () => {
+        sent += 1;
+        if (sent === 1) {
+          const error = new ShamirDbError('dictionary_mismatch', 'outer fence');
+          if (repo !== undefined) Object.assign(error, { repo });
+          throw error;
+        }
+        return OK();
+      })).resolves.toEqual(expect.objectContaining({ kind: 'batch' }));
+      expect(sent).toBe(2);
+    }
+    for (const code of ['wal_outcome_unknown', 'invalid_request']) {
+      let sent = 0;
+      const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+      await expect(session.send(write, async () => {
         sent += 1;
         throw new ShamirDbError(code, 'no');
       })).rejects.toThrow(code);
-      expect(sent).toBe(sends);
+      expect(sent).toBe(1);
     }
   });
 
-  it('a batch with a stored call is not sent again: the function may have written', async () => {
+  it('a batch with a stored call is not replayed after an inner refusal', async () => {
     const cache = cacheWith(['age']);
     const batch = execute({ c: { call: 'report', repo: 'main' }, r: Query.from('t').where(filter.eq('age', 1)).build() });
     let sent = 0;
     await expect(new NumericSession(cache, fakeServer(['age'])).send(batch, async () => {
       sent += 1;
-      throw new ShamirDbError('dictionary_mismatch', 'of a request of the function');
+      throw new ShamirDbError('invalid_request', 'function inner dictionary refusal');
+    })).rejects.toMatchObject({ code: 'invalid_request', retryable: false });
+    expect(sent).toBe(1);
+    expect(cache.incarnationOf('app', 'main')).toEqual(INC);
+  });
+
+  it('keeps an unmarked dictionary refusal for a stored call from replaying', async () => {
+    const batch = execute({ c: { call: 'report', repo: 'main' } });
+    let sent = 0;
+    const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    await expect(session.send(batch, async () => {
+      sent += 1;
+      throw new ShamirDbError('dictionary_mismatch', 'legacy refusal');
     })).rejects.toMatchObject({ code: 'dictionary_mismatch' });
     expect(sent).toBe(1);
-    // The next request declares the dictionary that is there by then.
-    expect(cache.incarnationOf('app', 'main')).toBeUndefined();
+  });
+
+  it('an outer dictionary fence retries once even when the batch has a call', async () => {
+    const cache = cacheWith(['age']);
+    const server = fakeServer(['age']);
+    server.dump = async (_db, repo) => {
+      server.log.push(`dump ${repo}`);
+      return { ...snapshot(['age'], repo), incarnation: new Uint8Array(16).fill(9) };
+    };
+    let sent = 0;
+    await new NumericSession(cache, server).send(
+      execute({ c: { call: 'report', repo: 'main' }, r: Query.from('t').where(filter.eq('age', 1)).build() }),
+      async () => {
+        sent += 1;
+        if (sent === 1) {
+          throw Object.assign(new ShamirDbError('dictionary_mismatch', 'outer scope fence'), { repo: 0 });
+        }
+        return OK();
+      },
+    );
+    expect(sent).toBe(2);
   });
 
   it('a cursor refused by the scope fence retries only if the Inc moved', async () => {
@@ -230,9 +277,21 @@ describe('a host transport with its own ShamirDbError class', () => {
     let sent = 0;
     await new NumericSession(cacheWith(['age']), fakeServer(['age'])).send(read, async () => {
       sent += 1;
+      const error = hostError('dictionary_mismatch');
+      if (sent === 1) Object.assign(error, { repo: 0 });
+      throw error;
+    }).catch(() => {});
+    expect(sent).toBe(2);
+  });
+
+  it('retries a legacy unmarked Node error for a non-call read', async () => {
+    let sent = 0;
+    const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    await expect(session.send(write, async () => {
+      sent += 1;
       if (sent === 1) throw hostError('dictionary_mismatch');
       return OK();
-    });
+    })).resolves.toEqual(expect.objectContaining({ kind: 'batch' }));
     expect(sent).toBe(2);
   });
 

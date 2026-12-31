@@ -301,7 +301,13 @@ fn write_human_error(stderr: &mut dyn Write, err: &ShellError) {
         width = 9
     );
     if let Some(server_code) = err.server_code() {
-        let _ = writeln!(body, "{:<width$}  {}", "server_code", server_code, width = 9);
+        let _ = writeln!(
+            body,
+            "{:<width$}  {}",
+            "server_code",
+            server_code,
+            width = 9
+        );
     }
     write_human(stderr, "error\n", &body);
 }

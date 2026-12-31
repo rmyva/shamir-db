@@ -6,14 +6,19 @@ use crate::shell::output::ShellError;
 #[test]
 fn human_partial_outcome_places_server_code_beside_outcome_code() {
     let mut stderr = Vec::new();
-    let error = ShellError::OutcomeUnknownWithCode(Some(shamir_query_types::wire::WireFaultCode::ServerBusy));
+    let error = ShellError::OutcomeUnknownWithCode(Some(
+        shamir_query_types::wire::WireFaultCode::ServerBusy,
+    ));
 
     assert_eq!(emit_human(&mut stderr, "test", Err(error)), 7);
     let rendered = String::from_utf8(stderr).expect("human output is UTF-8");
     assert!(rendered.contains("outcome_unknown"), "{rendered}");
     assert!(rendered.contains("server_code  server_busy"), "{rendered}");
-    assert!(rendered.contains("reply"), "{rendered}");
-    assert!(!rendered.contains("reply was lost"), "{rendered}");
+    assert!(rendered.contains("the server replied with a refusal whose effects may be partial; do not resend the request"), "{rendered}");
+    assert!(
+        !rendered.contains("the outcome is unknown: the reply was lost"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -35,5 +40,9 @@ fn json_partial_outcome_places_server_code_beside_outcome_code() {
     assert_eq!(rendered["code"], json!("outcome_unknown"));
     assert_eq!(rendered["server_code"], json!("server_busy"));
     assert_eq!(rendered["retryable"], json!(false));
-    assert!(!rendered["message"].as_str().unwrap().contains("reply was lost"));
+    assert_eq!(rendered["message"], json!("the server replied with a refusal whose effects may be partial; do not resend the request"));
+    assert!(!rendered["message"]
+        .as_str()
+        .unwrap()
+        .contains("reply was lost"));
 }

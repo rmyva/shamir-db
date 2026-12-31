@@ -104,23 +104,49 @@ async fn an_explicit_rollback_is_not_repeated() {
 }
 
 #[tokio::test]
-async fn a_refusal_before_commit_is_rolled_back_and_keeps_nothing_applied() {
+async fn commit_refusals_use_the_request_outcome_before_rolling_back() {
     for (code, unknown) in [
         (WireFaultCode::TxRollbackOnly, false),
         (WireFaultCode::TxNotFound, false),
         (WireFaultCode::TxWrongDb, false),
         (WireFaultCode::AccessDenied, false),
+        (WireFaultCode::Timeout, true),
     ] {
         let (client, mut peer) = Peer::connect();
         let caller = async {
             let tx = Transaction::new(&client, "db", OPENED);
             let error = tx.commit(None).await.expect_err("refused");
-            assert_eq!(error.is_outcome_unknown(), unknown, "{code}: {error}");
+            assert_eq!(error.is_outcome_unknown(), unknown, "{code:?}: {error}");
+            assert!(!error.is_retryable(), "{code:?}: {error}");
             client.ping().await.expect("ping");
         };
         let server = async {
             peer.refuse_commit(code).await;
-            peer.expect_rollback().await;
+            if !unknown {
+                peer.expect_rollback().await;
+            }
+            peer.expect_ping().await;
+        };
+        tokio::join!(caller, server);
+    }
+}
+
+#[tokio::test]
+async fn a_raw_commit_refusal_does_not_prove_the_transaction_has_not_committed() {
+    for code in [
+        WireFaultCode::TxNotFound,
+        WireFaultCode::AccessDenied,
+        WireFaultCode::TxWrongDb,
+    ] {
+        let (client, mut peer) = Peer::connect();
+        let caller = async {
+            let error = client.tx_commit("db", 41, None).await.expect_err("refused");
+            assert!(error.is_outcome_unknown(), "{code:?}: {error}");
+            assert!(!error.is_retryable(), "{code:?}: {error}");
+            client.ping().await.expect("ping");
+        };
+        let server = async {
+            peer.refuse_commit(code).await;
             peer.expect_ping().await;
         };
         tokio::join!(caller, server);

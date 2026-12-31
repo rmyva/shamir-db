@@ -504,26 +504,42 @@ fn encode_db_error(
 ) -> Result<Buffer> {
     let Some(fault_code) = fault_code(&code) else {
         // A code of a newer server travels as its number: `{14: {0: N}}`.
-        if let Some(number) = unknown_fault_number(&code) {
-            let bytes = encode_future_fault(number)
-                .map_err(|e| Error::from_reason(format!("encode db error: {e}")))?;
-            return Ok(Buffer::from(bytes));
+        if let Some(fault_code) = unknown_fault_number(&code) {
+            // Unknown numeric server codes stay raw; never add local outcome markers
+            // to a code this binding cannot classify.
+            return encode_future_fault(fault_code)
+                .map(Buffer::from)
+                .map_err(|e| Error::from_reason(format!("encode db error: {e}")));
         }
         return Err(Error::from_reason(format!("db error [{code}]: {message}")));
     };
     let numeric_limit = (fault_code == WireFaultCode::NestingTooDeep)
         .then(|| core::rendered_limit(&message))
         .flatten();
-    let mut wire_fault = fault.unwrap_or_else(|| {
+    let wire_fault = fault.unwrap_or_else(|| {
         Box::new(WireFault {
             numeric_limit,
             ..WireFault::code(fault_code)
         })
     });
-    if wire_fault.op_trace.is_none() {
-        wire_fault.outcome = Some(outcome.as_str().to_owned());
+    let mut bytes = wire_encode(&DbResponse::Error { fault: wire_fault })
+        .map_err(|e| Error::from_reason(format!("encode db error: {e}")))?;
+    // The numeric outcome member is private to this local addon Buffer.
+    // Bump the WireFault fixmap and append member 11 without widening the
+    // shared WireFault type or altering the protocol encoder.
+    let Some(map_len) = bytes.get_mut(2) else {
+        return Err(Error::from_reason("encoded db error is too short"));
+    };
+    if !(0x81..=0x8f).contains(map_len) {
+        return Err(Error::from_reason("encoded db error fault is not a fixmap"));
     }
-    let err = DbResponse::Error { fault: wire_fault };
-    let bytes = wire_encode(&err).map_err(|e| Error::from_reason(format!("encode db error: {e}")))?;
+    *map_len += 1;
+    let word = match outcome {
+        core::LostOutcome::NothingApplied => "not_applied",
+        core::LostOutcome::Unknown => "unknown",
+    };
+    bytes.push(11);
+    bytes.push(0xa0 | word.len() as u8);
+    bytes.extend_from_slice(word.as_bytes());
     Ok(Buffer::from(bytes))
 }

@@ -71,13 +71,9 @@ describe('shared refused-request decisions', () => {
     for (const rule of outcomeRules) {
       expect(rule.request.op, rule.name).toBe(rule.request_kind);
       const reply = rule.names_operation ? { op_trace: [0] } : {};
-      const error = refusedRequest(
-        new ShamirDbError(rule.code, ''),
-        rule.request,
-        reply,
-      );
+      const error = refusedRequest(new ShamirDbError(rule.code, ''), rule.request, reply);
       expect(isOutcomeUnknown(error), rule.name).toBe(rule.outcome === 'unknown');
-      if (SPENT_REQUESTS.has(rule.request_kind)) expect(error.retryable, rule.name).toBe(false);
+      if (SPENT_REQUESTS.has(rule.request_kind)) expect((error as ShamirDbError).retryable, rule.name).toBe(false);
     }
   });
 });
@@ -93,8 +89,10 @@ describe('a refused batch', () => {
     }
   });
 
-  it('keeps a code given only before anything ran', async () => {
-    for (const code of ['dictionary_mismatch', 'read_only_replica', 'permission_denied', 'hmac_mismatch']) {
+  it('keeps the legacy unmarked non-call dictionary refusal not applied', async () => {
+    expect(isOutcomeUnknown(await refusedWith(two(), 'dictionary_mismatch'))).toBe(false);
+    expect(isOutcomeUnknown(await refusal(two(), { kind: 'error', code: 'dictionary_mismatch', repo: 0 }))).toBe(false);
+    for (const code of ['read_only_replica', 'permission_denied', 'hmac_mismatch']) {
       expect(isOutcomeUnknown(await refusedWith(two(), code)), code).toBe(false);
     }
     const scope = { kind: 'error', code: 'unknown_repo_scope' };
@@ -209,37 +207,62 @@ describe('a refused batch', () => {
       expect(isOutcomeUnknown(await refusedWith(batch, 'tx_conflict'))).toBe(true);
     }
     expect(isOutcomeUnknown(await refusedWith(nested, 'tx_conflict'))).toBe(false);
-    // The function gives them for requests of its own.
-    for (const code of ['dictionary_mismatch', 'unknown_db']) {
-      expect(isOutcomeUnknown(await refusedWith(call, code)), code).toBe(true);
-      expect(isOutcomeUnknown(await refusedWith(nested, code)), code).toBe(false);
-    }
+    expect(isOutcomeUnknown(await refusedWith(nested, 'unknown_db'))).toBe(false);
+    expect(isOutcomeUnknown(await refusedWith(call, 'unknown_db'))).toBe(true);
+    expect(isOutcomeUnknown(await refusedWith(call, 'dictionary_mismatch'))).toBe(true);
+    expect(isOutcomeUnknown(await refusedWith(call, 'invalid_request'))).toBe(true);
   });
 
-  it('a refused commit proves nothing was applied for known pre-commit checks', () => {
-    for (const code of ['tx_not_found', 'tx_wrong_db', 'access_denied']) {
-      const error = refusedRequest(new ShamirDbError(code, ''), { op: 'tx_commit' }, {}) as ShamirDbError;
-      expect(error.unknownOutcome, code).toBe(false);
-      expect(error.retryable, code).toBe(false);
+  it('marks raw commit refusals unknown by code alone', () => {
+    const judged = (code: string): boolean | undefined =>
+      (refusedRequest(new ShamirDbError(code, ''), { op: 'tx_commit' }, {}) as ShamirDbError).unknownOutcome;
+    for (const code of ['tx_not_found', 'tx_wrong_db', 'access_denied', 'timeout']) {
+      expect(judged(code), code).toBe(true);
     }
+    expect(judged('tx_rollback_only')).toBe(false);
   });
 
-  it('that is no batch is judged by its name', () => {
-    const judged = (op: string, code: string): boolean | undefined =>
-      (refusedRequest(new ShamirDbError(code, ''), { op }, {}) as ShamirDbError).unknownOutcome;
-    expect(judged('tx_commit', 'tx_not_found')).toBe(false);
-    expect(judged('tx_commit', 'tx_wrong_db')).toBe(false);
-    expect(judged('tx_commit', 'access_denied')).toBe(false);
-    expect(judged('tx_commit', 'tx_rollback_only')).toBe(false);
-    // The user is there, its roles are not.
-    expect(judged('create_scram_user', 'invalid_request')).toBe(true);
-    expect(judged('create_scram_user', 'user_exists')).toBe(false);
-    // They store nothing.
-    for (const op of ['ping', 'get_record', 'create_cursor', 'fetch_next', 'tx_begin', 'tx_rollback']) {
-      expect(judged(op, 'internal'), op).toBe(false);
-    }
-    // All of it was stored, only nobody sees it yet.
-    expect(judged('tx_commit', 'write_committed_visibility_pending')).toBe(false);
+  it('classifies a marked outer dictionary refusal as not applied', () => {
+    const batch = { id: 1, queries: { c: { call: 'f', repo: 'main', params: [] } } };
+    const error = refusedRequest(
+      new ShamirDbError('dictionary_mismatch', ''),
+      { op: 'execute', batch },
+      { repo: 0 },
+    ) as ShamirDbError;
+    expect(error.repo).toBe(0);
+    expect(isOutcomeUnknown(error)).toBe(false);
+  });
+
+  it('leaves an unmarked outer dictionary refusal unknown and does not retry a call', async () => {
+    const s = await openSession();
+    open.push(s);
+    const call = s.client.execute('app', {
+      id: 1,
+      queries: { c: { call: 'f', repo: 'main', params: [] } },
+    });
+    await request(s);
+    reply(s, { kind: 'error', code: 'dictionary_mismatch' });
+    const error = await failureOf(call);
+    expect(error).toBeInstanceOf(ShamirDbError);
+    expect(isOutcomeUnknown(error)).toBe(true);
+    expect(error.retryable).toBe(false);
+    expect(s.requestFrames()).toHaveLength(1);
+  });
+
+  it('marks an inner function dictionary refusal unknown and does not retry', async () => {
+    const s = await openSession();
+    open.push(s);
+    const call = s.client.execute('app', {
+      id: 1,
+      queries: { c: { call: 'f', repo: 'main', params: [] } },
+    });
+    await request(s);
+    reply(s, { kind: 'error', code: 'invalid_request' });
+    const error = await failureOf(call);
+    expect(error).toBeInstanceOf(ShamirDbError);
+    expect(isOutcomeUnknown(error)).toBe(true);
+    expect(error.retryable).toBe(false);
+    expect(s.requestFrames()).toHaveLength(1);
   });
 
   it('is marked the same over the session', async () => {

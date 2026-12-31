@@ -89,7 +89,7 @@ fn validate_typed_rules(
             return Ok(());
         };
         let same_scope = origin.database == db && origin.repo == repo;
-        let same_incarnation = repos.map_or(true, |repos| {
+        let same_incarnation = repos.is_none_or(|repos| {
             repos
                 .get(repo)
                 .and_then(|resolution| resolution.incarnation)
@@ -124,18 +124,15 @@ fn validate_typed_rules(
     Ok(())
 }
 
-fn has_typed_rules(request: &BatchRequest) -> bool {
+/// A typed rule carries numeric ids. Receipt rules retain their origin, but a
+/// caller may also pass a prebuilt DTO without that metadata; neither is safe
+/// to lower again after `dictionary_mismatch`. Conservatively stop the retry
+/// for any schema rule rather than treating an untagged id as freshly lowered.
+fn has_typed_rule_ids(request: &BatchRequest) -> bool {
     BatchTreeVisitor::new(&request.queries).any(|visit| match &visit.entry.op {
-        BatchOp::SetTableSchema(op) => op
-            .schema
-            .iter()
-            .any(|rule| rule.path.dictionary_origin().is_some()),
-        BatchOp::CreateTable(op) => op.schema.as_ref().is_some_and(|rules| {
-            rules
-                .iter()
-                .any(|rule| rule.path.dictionary_origin().is_some())
-        }),
-        BatchOp::AddSchemaRule(op) => op.rule.path.dictionary_origin().is_some(),
+        BatchOp::SetTableSchema(op) => !op.schema.is_empty(),
+        BatchOp::CreateTable(op) => op.schema.as_ref().is_some_and(|rules| !rules.is_empty()),
+        BatchOp::AddSchemaRule(_) => true,
         _ => false,
     })
 }
@@ -177,10 +174,11 @@ impl Client {
     ///
     /// `build` runs once when the cache knows every name; otherwise it runs a
     /// second time after the names are learned. A `dictionary_mismatch` is
-    /// retried once only when every field id was lowered in this pass (and no
-    /// stored call can have given it). Typed schema rules carried forward from
-    /// a schema receipt are pinned to that receipt's dictionary and are never
-    /// retried. It must build the same batch every time.
+    /// retried once only when every field id was lowered in this pass and no
+    /// stored call could have supplied stale ids. Typed schema rules carry
+    /// numeric field ids and are pinned to their receipt's dictionary; they
+    /// are not retried after a mismatch. Prebuilt typed DTOs have the same
+    /// restriction. It must build the same batch every time.
     ///
     /// The message of a refused write also names its field paths
     /// (`fields=[..]`), by the dictionaries the batch declared.
@@ -217,37 +215,47 @@ impl Client {
                 request,
                 mut names,
                 handles,
-            } = self.prepare_named(db, &build).await?;
-            let has_receipt_rules = has_typed_rules(&request);
+            } = self.prepare_named_attempt(db, &build, retried).await?;
+            let has_typed_rule_ids = has_typed_rule_ids(&request);
             validate_typed_rules(&request, db, None)?;
             // Asked for only when the transaction was rolled back.
             let administers = request.transactional
                 && Effects::of_batch(&Body::of(&request), false).administers();
             match send(request).await {
                 Err(error) => {
-                    let code = match &error {
-                        ClientError::Db { code, .. } => code.as_str(),
-                        _ => "",
+                    let (code, outer_scope_fence) = match &error {
+                        ClientError::Db { code, fault, .. } => (
+                            code.as_str(),
+                            fault.as_ref().is_some_and(|fault| {
+                                fault.code
+                                    == shamir_query_types::wire::WireFaultCode::DictionaryMismatch
+                                    && fault.repo.is_some()
+                            }),
+                        ),
+                        _ => ("", false),
                     };
-                    let mismatch = code == "dictionary_mismatch";
+                    let mismatch = code == "dictionary_mismatch" && outer_scope_fence;
                     if mismatch || code == "unknown_field_id" {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried || error.is_outcome_unknown() || has_receipt_rules {
+                    if !mismatch || retried || error.is_outcome_unknown() || has_typed_rule_ids {
                         return Err(self.with_field_names(&names, error).await);
                     }
                 }
                 Ok((response, grants, scopes)) => {
                     names.pinned = pins_of(&scopes);
-                    let mismatch = response
-                        .transaction
-                        .as_ref()
-                        .and_then(|tx| tx.abort_reason())
-                        == Some(TransactionAbortReason::DictionaryMismatch);
+                    let mismatch = response.transaction.as_ref().is_some_and(|tx| {
+                        tx.abort_reason() == Some(TransactionAbortReason::DictionaryMismatch)
+                            && tx.reason.as_ref().is_some_and(|fault| {
+                                fault.code
+                                    == shamir_query_types::wire::WireFaultCode::DictionaryMismatch
+                                    && fault.repo.is_some()
+                            })
+                    });
                     if mismatch {
                         self.forget_reply_repos(&names);
                     }
-                    if !mismatch || retried || administers || has_receipt_rules {
+                    if !mismatch || retried || administers || has_typed_rule_ids {
                         let response = self.name_reply(&names, response).await?;
                         return Ok(NamedReply {
                             response,
@@ -268,6 +276,18 @@ impl Client {
         &self,
         db: &str,
         build: F,
+    ) -> Result<NamedBatch<T>, ClientError>
+    where
+        F: Fn(&mut Batch, &NameScopes) -> Result<T, NamedBuildError>,
+    {
+        self.prepare_named_attempt(db, build, false).await
+    }
+
+    async fn prepare_named_attempt<F, T>(
+        &self,
+        db: &str,
+        build: F,
+        after_refusal: bool,
     ) -> Result<NamedBatch<T>, ClientError>
     where
         F: Fn(&mut Batch, &NameScopes) -> Result<T, NamedBuildError>,
@@ -306,7 +326,9 @@ impl Client {
         } = match ready {
             Some(built) => built,
             None => {
-                let repos = self.learn_names(db, &analysis, &wanted).await?;
+                let repos = self
+                    .learn_names(db, &analysis, &wanted, after_refusal)
+                    .await?;
                 let scopes = NameScopes::resolving(repos.clone());
                 let (handles, request) = scopes.build(&build)?;
                 let declared = scopes.declared();
@@ -354,6 +376,7 @@ impl Client {
         db: &str,
         analysis: &Analysis,
         wanted: &TMap<String, Vec<String>>,
+        after_refusal: bool,
     ) -> Result<TFxMap<String, Resolution>, ClientError> {
         // A repository that is new under its name cannot own what is cached
         // there.
@@ -381,7 +404,13 @@ impl Client {
                 }
                 // Nothing to lower here: the server gives its own verdict.
                 Err(_) if names.is_empty() => {}
-                Err(error) => return Err(error.before_sending()),
+                Err(error) => {
+                    return Err(if after_refusal {
+                        error.refresh_failed()
+                    } else {
+                        error.before_sending()
+                    });
+                }
             }
         }
         Ok(repos)
