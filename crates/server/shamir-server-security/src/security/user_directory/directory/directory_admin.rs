@@ -41,14 +41,11 @@ impl FjallUserDirectory {
     /// task's scope (the wire-level `DropUser` handler wiring is task #559's
     /// job).
     ///
-    /// Refuses to remove the last remaining superuser account
-    /// (last-superuser guard) — returns a typed error, deletes nothing.
-    ///
-    /// Returns `Ok(false)` for an already-absent username (idempotent no-op),
-    /// `Ok(true)` if the account was removed.
-    ///
-    /// Refuses with `Error::Encoding` (writing nothing) when the stored
-    /// user_id is indexed under a different username (task #2193).
+    /// Refuses to remove the last superuser. It also refuses the last
+    /// login-form superuser if legacy unloginable superusers remain.
+    /// Returns `Ok(false)` for an already-absent username and `Ok(true)` if
+    /// removed. Refuses with `Error::Encoding` when the stored ID's index is
+    /// under another username (task #2193).
     pub fn remove(&self, username: &str) -> Result<bool> {
         let mut fence = self.fence_after_write();
         let _guard = self.write_lock.lock();
@@ -91,7 +88,11 @@ impl FjallUserDirectory {
             }
         }
 
-        if user.superuser && self.superuser_count.load(Ordering::Relaxed) <= 1 {
+        if user.superuser
+            && (self.superuser_count.load(Ordering::Relaxed) <= 1
+                || (is_login_form_name(username)
+                    && self.login_form_superuser_count.load(Ordering::Relaxed) <= 1))
+        {
             return Err(Error::InvalidInput(
                 "cannot remove the last remaining superuser account",
             ));
@@ -105,28 +106,21 @@ impl FjallUserDirectory {
         batch.remove(&self.users, username.as_bytes());
         batch.remove(&self.user_id_index, &user_id[..]);
         batch.remove(&self.principal64_index, &pkey[..]);
-        batch
-            .commit()
-            .map_err(|e| Error::Encoding(format!("fjall: batch commit: {e}")))?;
+        self.commit_unsynced(batch)?;
 
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.db
-            .persist(PersistMode::SyncAll)
-            .map_err(|e| Error::Encoding(format!("fjall: persist: {e}")))?;
-
-        // Evict the tickets_cache entry too — the cache is the AUTHORITATIVE
-        // source `tickets_invalid_before_ns_by_user_id` reads from. A stale
-        // cache entry surviving past `remove()` would make a deleted
-        // account's user_id still resolve to a (stale) tib value instead of
-        // the fail-open 0 — reproducing exactly the fail-open bug the
-        // `UserStateLookup` fix closes, just via a different path. This is
-        // NOT optional.
+        // The batch is now visible, even if the durability barrier fails.
+        // Keep the in-memory cache aligned with the committed keyspaces.
         let _ = self.tickets_cache.remove_sync(&user_id);
-
         if user.superuser {
             self.superuser_count.fetch_sub(1, Ordering::Relaxed);
+            if is_login_form_name(username) {
+                self.login_form_superuser_count
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
         }
 
+        // Spec §3.5 / §6.2: fsync before returning.
+        self.persist_sync()?;
         Ok(true)
     }
 
@@ -145,23 +139,9 @@ impl FjallUserDirectory {
         Ok(false)
     }
 
-    /// Grant or revoke superuser status (task #557). Idempotent (no-op if
-    /// the flag is already at the requested value, returns `Ok(false)` with
-    /// no write). On an actual change: bumps `tickets_invalid_before_ns`
-    /// (spec §12.6 — a privilege change must invalidate existing sessions,
-    /// same rule as `update_roles`), persists with `SyncAll`, updates the
-    /// `tickets_cache`, and adjusts `superuser_count` atomically in the
-    /// SAME critical section as the blob mutation.
-    ///
-    /// Refuses to revoke the LAST remaining superuser (uses the O(1)
-    /// `superuser_count` warmed at `open()` and maintained by `remove()` +
-    /// this method) — mirrors `remove()`'s last-superuser guard so the
-    /// system can never lock itself out of admin.
-    ///
-    /// This is deliberately a bespoke method (not routed through
-    /// `read_modify_write`) because it needs to adjust `superuser_count`
-    /// in the SAME critical section as the blob mutation — `read_modify_write`'s
-    /// closure has no way to touch the counter.
+    /// Grant or revoke superuser status (task #557). No-op calls flush before
+    /// returning; changed calls bump session validity, update cache and counters
+    /// after commit, then flush. The last total and login-form superusers stay.
     pub fn set_superuser(&self, username: &str, on: bool, now_ns: u64) -> Result<bool> {
         let mut fence = self.fence_after_write();
         let _guard = self.write_lock.lock();
@@ -174,10 +154,18 @@ impl FjallUserDirectory {
             strict_decode_user(&blob).map_err(|e| Error::Encoding(format!("rmp decode: {e}")))?;
 
         if user.superuser == on {
+            self.persist_sync()?;
             return Ok(false); // already at the requested state — no-op
         }
-        // Last-superuser guard: refuse to revoke if this is the only one.
-        if user.superuser && !on && self.superuser_count.load(Ordering::Relaxed) <= 1 {
+        // Both guards matter: preserve the sole superuser overall, and do
+        // not let an unloginable legacy name mask loss of the last login-form
+        // superuser.
+        if user.superuser
+            && !on
+            && (self.superuser_count.load(Ordering::Relaxed) <= 1
+                || (is_login_form_name(username)
+                    && self.login_form_superuser_count.load(Ordering::Relaxed) <= 1))
+        {
             return Err(Error::InvalidInput(
                 "cannot revoke superuser status from the last remaining superuser account",
             ));
@@ -195,28 +183,33 @@ impl FjallUserDirectory {
         }
         let mut batch = self.db.batch();
         self.stage_account(&mut batch, username, &user, old_epoch)?;
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.commit_batch(batch)?;
+        self.commit_unsynced(batch)?;
 
+        // The committed state is visible even when the subsequent fsync fails;
+        // update its cache and counters before returning that durability error.
         if let Some(id) = user.user_id_array() {
             self.update_cache(&id, user.tickets_invalid_before_ns);
         }
         if on {
             self.superuser_count.fetch_add(1, Ordering::Relaxed);
+            if is_login_form_name(username) {
+                self.login_form_superuser_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             self.superuser_count.fetch_sub(1, Ordering::Relaxed);
+            if is_login_form_name(username) {
+                self.login_form_superuser_count
+                    .fetch_sub(1, Ordering::Relaxed);
+            }
         }
+        self.persist_sync()?;
         Ok(true)
     }
 
-    /// Grant or revoke replication-API access (task #621). Mirrors
-    /// [`Self::set_superuser`] almost literally — same idempotent no-op
-    /// shape, same §12.6 privilege-change tickets-invalidation bump, same
-    /// cache update — but deliberately WITHOUT a last-remaining guard or a
-    /// counter: unlike superuser (which must always have at least one
-    /// holder so the system can't lock itself out of admin), zero
-    /// replicators is a perfectly normal state — nothing is gated on "how
-    /// many are left".
+    /// Grant or revoke replication-API access (task #621). No-op calls flush;
+    /// changed calls update cache after commit and then flush. No minimum
+    /// replicator count is required.
     pub fn set_replicator(&self, username: &str, on: bool, now_ns: u64) -> Result<bool> {
         let mut fence = self.fence_after_write();
         let _guard = self.write_lock.lock();
@@ -229,6 +222,7 @@ impl FjallUserDirectory {
             strict_decode_user(&blob).map_err(|e| Error::Encoding(format!("rmp decode: {e}")))?;
 
         if user.replicator == on {
+            self.persist_sync()?;
             return Ok(false); // already at the requested state — no-op
         }
 
@@ -244,11 +238,12 @@ impl FjallUserDirectory {
         }
         let mut batch = self.db.batch();
         self.stage_account(&mut batch, username, &user, old_epoch)?;
-        self.commit_batch(batch)?;
+        self.commit_unsynced(batch)?;
 
         if let Some(id) = user.user_id_array() {
             self.update_cache(&id, user.tickets_invalid_before_ns);
         }
+        self.persist_sync()?;
         Ok(true)
     }
 
@@ -372,6 +367,10 @@ impl FjallUserDirectory {
         self.update_cache(&user_id, persisted.tickets_invalid_before_ns);
         if superuser {
             self.superuser_count.fetch_add(1, Ordering::Relaxed);
+            if is_login_form_name(&username) {
+                self.login_form_superuser_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         // Spec §3.5 / §6.2: fsync before returning.
@@ -431,4 +430,4 @@ impl FjallUserDirectory {
 }
 
 #[cfg(test)]
-mod hostile_input;
+mod tests;

@@ -28,6 +28,19 @@ impl PrincipalResolver for KnownNames {
     fn resolve(&self, _id: u64) -> Option<PrincipalInfo> {
         None // only resolve_by_name matters here
     }
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        let principals = self.list();
+        principals
+            .iter()
+            .find(|principal| principal.name == name)
+            .or_else(|| {
+                let login_form = name.to_lowercase();
+                principals
+                    .iter()
+                    .find(|principal| principal.name == login_form)
+            })
+            .cloned()
+    }
     fn list(&self) -> Vec<PrincipalInfo> {
         self.0
             .iter()
@@ -217,10 +230,12 @@ async fn drop_user_of_a_resolvable_principal_still_reaches_the_port() {
         .with_user_admin_port(port.clone() as Arc<dyn UserAdminPort>)
         .with_principal_resolver(Arc::new(KnownNames(BTreeSet::from(["holder"]))));
 
-    let req = one_op(ddl::drop_user("holder").hmac("dummy").build().unwrap());
-    shamir
+    let req = one_op(ddl::drop_user("Holder").hmac("dummy").build().unwrap());
+    let error = shamir
         .execute_as(Actor::System, "testdb", &req)
         .await
-        .expect("a resolvable principal is dropped through the port");
-    assert_eq!(port.drop_calls(), ["holder"]);
+        .expect_err("alternate login-form spelling cannot delete a different stored name");
+    assert_eq!(error.code(), Some("not_found"));
+    assert!(error.to_string().contains("holder"), "{error}");
+    assert!(port.drop_calls().is_empty());
 }

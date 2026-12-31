@@ -231,10 +231,11 @@ async fn write_account(
     maintenance: Option<WriterDrainGuard>,
     name: String,
     write: impl FnOnce(&FjallUserDirectory, &str) -> Result<bool, ConnectError> + Send + 'static,
-) -> Result<bool, Box<DbResponse>> {
+) -> Result<String, Box<DbResponse>> {
     write_directory(admin, maintenance, move |dir| {
         let stored = dir.stored_name(&name)?.ok_or(ConnectError::UserNotFound)?;
-        write(dir, &stored)
+        write(dir, &stored)?;
+        Ok(stored)
     })
     .await
 }
@@ -335,7 +336,7 @@ pub(crate) async fn set_superuser(
     })
     .await;
     match written {
-        Ok(_) => DbResponse::SuperuserSet { user, on },
+        Ok(user) => DbResponse::SuperuserSet { user, on },
         Err(refused) => *refused,
     }
 }
@@ -413,7 +414,7 @@ pub(crate) async fn set_replicator(
     })
     .await;
     match written {
-        Ok(_) => DbResponse::ReplicatorSet { user, on },
+        Ok(user) => DbResponse::ReplicatorSet { user, on },
         Err(refused) => *refused,
     }
 }

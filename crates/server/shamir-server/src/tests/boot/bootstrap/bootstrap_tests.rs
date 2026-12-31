@@ -7,10 +7,12 @@ use shamir_connect::common::scram::DerivedKeys;
 use shamir_connect::common::time::UnixNanos;
 use tempfile::TempDir;
 
+use crate::boot::superuser_recovery::{run, RecoveryError, SuperuserRecoveryArgs};
 use crate::bootstrap::{
     ensure_superuser, password_verifier, rotate_bootstrap_credential_to_random, BootstrapOutcome,
     BootstrapPolicy, BOOTSTRAP_TOKEN_FILE, DEFAULT_BOOTSTRAP_NAME,
 };
+use crate::config::KdfConfig;
 use crate::server_meta::ServerMetaStore;
 use crate::user_directory::FjallUserDirectory;
 use shamir_connect::server::admin::UserDirectory;
@@ -388,17 +390,16 @@ fn a_directory_with_a_superuser_gets_no_second_one() {
     user_dir
         .quarantine_all_credentials("restore", 1)
         .expect("quarantine");
-
     for policy in [
         BootstrapPolicy::Password(b"other-password"),
         BootstrapPolicy::RandomToken(None),
     ] {
         match ensure(DEFAULT_BOOTSTRAP_NAME, policy) {
-            BootstrapOutcome::SuperuserExists { names } => assert_eq!(names, ["alice"]),
+            BootstrapOutcome::SuperuserExists { names, .. } => assert_eq!(names, ["alice"]),
             other => panic!("expected SuperuserExists, got {other:?}"),
         }
     }
-    assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
+    assert!(user_dir.has_superuser());
     assert!(!dir.path().join(BOOTSTRAP_TOKEN_FILE).exists());
 }
 
@@ -424,6 +425,11 @@ fn a_token_that_cannot_be_written_leaves_no_account() {
 
     let path = dir.path().join("token");
     fs::write(&path, b"left by a start that stopped").unwrap();
+    ensure(path.clone()).expect_err("an existing secret file is never overwritten");
+    assert_eq!(fs::read(&path).unwrap(), b"left by a start that stopped");
+    assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
+    fs::remove_file(&path).unwrap();
+
     let created = ensure(path.clone()).expect("the next start");
     let BootstrapOutcome::Created {
         token: Some(token), ..
@@ -434,8 +440,111 @@ fn a_token_that_cannot_be_written_leaves_no_account() {
     assert_eq!(fs::read_to_string(&path).unwrap(), token);
 }
 
-/// The account and its superuser flag are one write: a failure before it leaves
-/// neither, and the next start creates both.
+/// A failed account fsync leaves both the account's only working token file
+/// and its already-committed token lifecycle metadata available for recovery.
+#[test]
+fn a_first_superuser_whose_flush_fails_keeps_usable_token_and_record() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let meta = ServerMetaStore::open_or_init(dir.path().join("server_meta")).unwrap();
+    let token_path = dir.path().join(BOOTSTRAP_TOKEN_FILE);
+
+    user_dir.inject_persist_fault(true);
+    let failed = crate::bootstrap::ensure_superuser_with_token_record(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::RandomToken(None),
+        &fast_kdf(),
+        &meta,
+        100,
+    );
+    assert!(failed.is_err());
+    user_dir.inject_persist_fault(false);
+
+    let existing = user_dir
+        .lookup_by_name(DEFAULT_BOOTSTRAP_NAME)
+        .expect("existing account");
+    let token_password =
+        fs::read(&token_path).expect("token survives committed account flush failure");
+    let by_token = DerivedKeys::derive(&token_password, &existing.salt, &existing.kdf_params)
+        .expect("derive token");
+    assert_eq!(existing.stored_key.0, by_token.stored_key.0);
+
+    let next_boot = ensure_superuser(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::Password(b"different-password"),
+        &fast_kdf(),
+    )
+    .expect("idempotent bootstrap");
+    assert!(matches!(next_boot, BootstrapOutcome::AlreadyExists));
+    assert_eq!(fs::read(&token_path).unwrap(), token_password);
+}
+
+/// A pre-existing token path and an outstanding token belonging to another
+/// account are never replaced by bootstrap.
+#[test]
+fn bootstrap_does_not_replace_existing_token_material() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let meta = ServerMetaStore::open_or_init(dir.path().join("server_meta")).unwrap();
+    let token_path = dir.path().join(BOOTSTRAP_TOKEN_FILE);
+    fs::write(&token_path, b"operator-owned").expect("seed file");
+
+    let failed = crate::bootstrap::ensure_superuser_with_token_record(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::RandomToken(None),
+        &fast_kdf(),
+        &meta,
+        100,
+    );
+    assert!(failed.is_err());
+    assert_eq!(fs::read(&token_path).unwrap(), b"operator-owned");
+    assert!(!meta.bootstrap_token_active());
+}
+
+/// Imported disabled identities are included in the bootstrap warning names.
+#[test]
+fn bootstrap_outcome_includes_disabled_import_names() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    user_dir
+        .insert_superuser(
+            "Admin".into(),
+            password_verifier(b"legacy", &fast_kdf()).unwrap(),
+        )
+        .expect("seed legacy superuser");
+    user_dir
+        .insert_disabled_import("imported-owner".into(), None)
+        .expect("seed disabled import");
+
+    let outcome = ensure_superuser(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::Password(b"unused"),
+        &fast_kdf(),
+    )
+    .expect("outcome");
+    assert!(matches!(
+        outcome,
+        BootstrapOutcome::SuperuserExists {
+            names,
+            disabled_names,
+            non_login_names,
+        } if names == ["Admin", "imported-owner"]
+            && disabled_names == ["imported-owner"]
+            && non_login_names == ["Admin"]
+    ));
+    assert!(user_dir.has_superuser());
+}
+
+/// A first-superuser commit that fails before writing removes the token file
+/// and token metadata; the next attempt can create the account.
 #[test]
 fn a_first_superuser_that_cannot_be_stored_leaves_nothing() {
     let dir = TempDir::new().unwrap();
@@ -457,47 +566,151 @@ fn a_first_superuser_that_cannot_be_stored_leaves_nothing() {
     assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_none());
     assert!(!token_file.exists());
 
-    assert!(matches!(ensure(), Ok(BootstrapOutcome::Created { .. })));
+    assert!(matches!(
+        ensure(),
+        Ok(BootstrapOutcome::Created {
+            token: Some(_),
+            token_path: Some(_),
+        })
+    ));
     assert!(user_dir.has_superuser());
 }
 
-/// After a failed flush the account is there, so its password must stay
-/// readable, and it is a whole superuser.
+/// A committed account's failed fsync preserves the usable token file, so a
+/// later bootstrap cannot rotate it silently.
 #[test]
 fn a_first_superuser_whose_flush_fails_is_whole_and_keeps_its_token() {
     let dir = TempDir::new().unwrap();
     let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let meta = ServerMetaStore::open_or_init(dir.path().join("server_meta")).unwrap();
+    let token_path = dir.path().join(BOOTSTRAP_TOKEN_FILE);
     let ensure = || {
-        ensure_superuser(
+        crate::bootstrap::ensure_superuser_with_token_record(
             &user_dir,
             dir.path(),
             DEFAULT_BOOTSTRAP_NAME,
             BootstrapPolicy::RandomToken(None),
             &fast_kdf(),
+            &meta,
+            100,
         )
     };
-
     user_dir.inject_persist_fault(true);
     ensure().expect_err("the flush fails");
     user_dir.inject_persist_fault(false);
-    assert_eq!(
-        user_dir.superuser_names().unwrap(),
-        [DEFAULT_BOOTSTRAP_NAME]
-    );
-    let token = fs::read(dir.path().join(BOOTSTRAP_TOKEN_FILE)).expect("the token file");
-    let record = user_dir.lookup_by_name(DEFAULT_BOOTSTRAP_NAME).unwrap();
-    let by_token = DerivedKeys::derive(&token, &record.salt, &record.kdf_params).unwrap();
-    assert_eq!(record.stored_key.0, by_token.stored_key.0);
+    let existing = user_dir
+        .lookup_by_name(DEFAULT_BOOTSTRAP_NAME)
+        .expect("existing account");
+    let token = fs::read(&token_path).expect("token file");
+    let derived =
+        DerivedKeys::derive(&token, &existing.salt, &existing.kdf_params).expect("derive token");
+    assert_eq!(existing.stored_key.0, derived.stored_key.0);
 
-    assert!(matches!(ensure(), Ok(BootstrapOutcome::AlreadyExists)));
-    user_dir
-        .remove(DEFAULT_BOOTSTRAP_NAME)
-        .expect_err("it is counted, so the last superuser cannot be dropped");
+    let next_boot = ensure_superuser(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::Password(b"different-password"),
+        &fast_kdf(),
+    )
+    .expect("existing bootstrap user is left alone");
+    assert!(matches!(next_boot, BootstrapOutcome::AlreadyExists));
 }
 
-/// What a start that stopped between two writes left behind in earlier
-/// versions: the account is there and nobody is a superuser. The start says so,
-/// and one under another name makes the first superuser.
+/// Bootstrap must not create a second, reachable administrator when a legacy
+/// unloginable superuser already supplies the original overall protection.
+#[test]
+fn legacy_superuser_blocks_bootstrap_from_creating_another_right() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    user_dir
+        .insert_superuser(
+            "Admin".into(),
+            password_verifier(b"legacy", &fast_kdf()).unwrap(),
+        )
+        .expect("seed the pre-normalization legacy account");
+    user_dir
+        .insert_disabled_import("imported-owner".into(), None)
+        .expect("seed disabled imported identity");
+
+    let outcome = ensure_superuser(
+        &user_dir,
+        dir.path(),
+        DEFAULT_BOOTSTRAP_NAME,
+        BootstrapPolicy::Password(b"new-bootstrap-password"),
+        &fast_kdf(),
+    )
+    .expect("bootstrap reports existing superuser");
+
+    assert!(matches!(
+        outcome,
+        BootstrapOutcome::SuperuserExists {
+            names,
+            disabled_names,
+            non_login_names,
+        } if names == ["Admin", "imported-owner"]
+            && disabled_names == ["imported-owner"]
+            && non_login_names == ["Admin"]
+    ));
+    assert!(user_dir.has_superuser());
+}
+
+/// A pre-existing legacy superuser with a non-login-form name cannot be
+/// bootstrapped, recovered, or silently hidden by skip-bootstrap advice.
+#[test]
+fn legacy_admin_is_reported_without_creating_a_login_form_account() {
+    let dir = TempDir::new().unwrap();
+    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    user_dir
+        .insert_superuser(
+            "Admin".into(),
+            password_verifier(b"legacy", &fast_kdf()).unwrap(),
+        )
+        .expect("seed legacy admin");
+
+    let outcome = ensure_superuser(
+        &user_dir,
+        dir.path(),
+        "admin",
+        BootstrapPolicy::Password(b"new-password"),
+        &fast_kdf(),
+    )
+    .expect("bootstrap checks existing superusers");
+    assert!(matches!(
+        outcome,
+        BootstrapOutcome::SuperuserExists {
+            names,
+            disabled_names,
+            non_login_names,
+        } if names == ["Admin"]
+            && disabled_names.is_empty()
+            && non_login_names == ["Admin"]
+    ));
+    assert!(user_dir.user_id("admin").is_none());
+    assert_eq!(user_dir.superuser_names().unwrap(), ["Admin"]);
+
+    let config = KdfConfig {
+        memory_kb: fast_kdf().memory_kb,
+        time: fast_kdf().time,
+        parallelism: fast_kdf().parallelism,
+        argon2_version: fast_kdf().argon2_version,
+    };
+    let missing = TempDir::new().expect("empty target");
+    let recovery_args = SuperuserRecoveryArgs {
+        user: "Admin".into(),
+        actor: "test-operator".into(),
+    };
+    let no_side_effects = run(missing.path(), &recovery_args, &config, || true);
+    assert!(matches!(
+        no_side_effects,
+        Err(RecoveryError::NonLoginFormAdmin(_))
+    ));
+    assert!(missing.path().read_dir().unwrap().next().is_none());
+}
+
+/// What a start that stopped between two writes left behind in earlier versions:
+/// the account is there and nobody is a superuser. The start says so, and a
+/// different name creates the first superuser.
 #[test]
 fn an_account_without_any_superuser_is_reported_and_another_name_helps() {
     let dir = TempDir::new().unwrap();
@@ -517,10 +730,15 @@ fn an_account_without_any_superuser_is_reported_and_another_name_helps() {
         .insert(DEFAULT_BOOTSTRAP_NAME.to_string(), half_made)
         .unwrap();
 
+    let outcome = ensure(DEFAULT_BOOTSTRAP_NAME);
     assert!(matches!(
-        ensure(DEFAULT_BOOTSTRAP_NAME),
-        BootstrapOutcome::NoSuperuser
+        outcome,
+        BootstrapOutcome::NoSuperuser {
+            existing_name,
+            login_form: true,
+        } if existing_name == DEFAULT_BOOTSTRAP_NAME
     ));
+    assert!(user_dir.user_id(DEFAULT_BOOTSTRAP_NAME).is_some());
     assert!(!user_dir.has_superuser(), "no right is given to it");
 
     assert!(matches!(ensure("rescue"), BootstrapOutcome::Created { .. }));

@@ -111,9 +111,12 @@ pub enum RecoveryError {
     /// No such account.
     #[error("no user named {0}")]
     UnknownUser(String),
-    /// The account is not a superuser.
-    #[error("user {0} is not a superuser")]
-    NotSuperuser(String),
+    /// Non-login-form superuser names are refused before touching data.
+    #[error(
+        "user {0} is a superuser, but its stored name is not in login form; \
+         recover-superuser refuses to rename accounts or issue tokens for unreachable identities"
+    )]
+    NonLoginFormAdmin(String),
     /// An imported identity that can never log in.
     #[error("user {0} is a disabled imported identity")]
     Disabled(String),
@@ -165,6 +168,13 @@ pub fn run(
     if args.user.is_empty() || args.actor.is_empty() {
         return Err(RecoveryError::EmptyArgument);
     }
+    // Refuse non-login-form admin spellings before entering or locking data.
+    if args.user.to_lowercase() != args.user
+        || crate::bootstrap::account_name(&args.user)
+            .is_ok_and(|normalized| normalized != args.user)
+    {
+        return Err(RecoveryError::NonLoginFormAdmin(args.user.clone()));
+    }
     // Before the lock: nothing is opened or created until this passes.
     let access = enter(DataUse::Existing(data_dir))?;
     let data_dir = access.path().unwrap_or(data_dir);
@@ -198,6 +208,9 @@ fn reset_access(
         .user_id(user)
         .and_then(|id| directory.state_by_user_id(&id))
         .ok_or_else(unknown)?;
+    if !is_login_form_name(user) && !state.disabled {
+        return Err(RecoveryError::NonLoginFormAdmin(user.to_string()));
+    }
     if !state.superuser {
         return Err(RecoveryError::NotSuperuser(user.to_string()));
     }
@@ -255,6 +268,10 @@ fn reset_access(
         token,
         revoked_keys,
     })
+}
+
+fn is_login_form_name(name: &str) -> bool {
+    crate::bootstrap::account_name(name).is_ok_and(|login_name| login_name == name)
 }
 
 /// There is one token record. Overwriting the unused token of another account

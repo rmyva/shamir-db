@@ -19,6 +19,7 @@ use crate::replication::source;
 
 /// Starts the note of a subscription that could not be started.
 const START_NOTE: &str = "start failed: ";
+pub(super) const DEFERRED_NOTE: &str = "start deferred: ";
 
 /// Test-only gate that parks a wrapper between its loop's return and its housekeeping.
 #[cfg(test)]
@@ -385,28 +386,27 @@ impl SubscriptionSupervisor {
             }
         }
 
-        // 2. Start loops for active subscriptions not yet running.
+        // 2. Clear obsolete start/defer notes for paused rows and start loops
+        // for active subscriptions not yet running.
         for sub in &subs {
-            if !sub.is_active() || self.registry.contains_sync(&sub.name) {
+            if !sub.is_active() {
+                // A prior start failure is no longer an actionable reason once
+                // the catalogue pauses the subscription. Preserve unrelated
+                // follower status messages via note_start's prefix predicate.
+                self.note_start(sub, "").await;
+                continue;
+            }
+            if self.registry.contains_sync(&sub.name) {
                 continue;
             }
             match self.start_subscription(sub).await {
-                // Stale snapshot: expected under races — a concurrent admin
-                // write changed the row between the catalogue read and the
-                // start. The pass that observes the new row owns any
-                // restart; no terminal marking.
-                Ok(false) => {
-                    debug!(
-                        subscription = %sub.name,
-                        "supervisor: stale snapshot; start dropped"
-                    );
-                }
+                Ok(false) => {}
                 Ok(true) => self.note_start(sub, "").await,
                 Err(e) => {
                     warn!(subscription = %sub.name, error = %e, "supervisor: start failed");
                     // Every other error has marked the row itself.
                     if let ReplError::Start(why) = e {
-                        let note = format!("{START_NOTE}{why}; it is tried again");
+                        let note = format!("{START_NOTE}{why}");
                         self.note_start(sub, &note).await;
                     }
                 }
@@ -414,13 +414,15 @@ impl SubscriptionSupervisor {
         }
     }
 
-    /// Show in the row's `status_message` why `sub` does not start; an empty
-    /// `note` takes such a note away. The row is read first: most starts change
-    /// nothing, and the write waits for the replication control lock.
-    async fn note_start(&self, sub: &Subscription, note: &str) {
+    /// Deferred reasons are written by `start_subscription`; `Ok(false)` does
+    /// not clear them because that result can also report a stale generation.
+    pub(super) async fn note_start(&self, sub: &Subscription, note: &str) {
         let outdated = |old: &str| {
             if note.is_empty() {
-                old.starts_with(START_NOTE)
+                old.starts_with(START_NOTE) || old.starts_with(DEFERRED_NOTE)
+            } else if note.starts_with(START_NOTE) || note.starts_with(DEFERRED_NOTE) {
+                (old.is_empty() || old.starts_with(START_NOTE) || old.starts_with(DEFERRED_NOTE))
+                    && old != note
             } else {
                 old != note
             }
@@ -444,6 +446,11 @@ impl SubscriptionSupervisor {
         {
             warn!(subscription = %sub.name, error = %error, "supervisor: start note not written");
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn note_start_for_test(&self, sub: &Subscription, note: &str) {
+        self.note_start(sub, note).await;
     }
 
     /// Shutdown, first step: latch the stop admission and cancel EVERY follower

@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use futures_util::poll; // poll! re-export
 use shamir_db::ShamirDb;
-use shamir_query_builder::ddl::{drop_replication_profile, repl_scope, replication_profile};
+use shamir_query_builder::ddl::{
+    alter_subscription, drop_replication_profile, repl_scope, replication_profile,
+};
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use tokio::sync::Notify;
 
@@ -143,16 +145,15 @@ async fn a_failed_start_is_shown_until_a_start_succeeds() {
     run_op(&follower, dropped()).await;
     run_op(&follower, profile_over("other")).await;
 
+    // An accepted failure note describes only the failed attempt; it does not
+    // promise that reconcile has already retried the start.
     let sup = supervisor(follower.clone(), leader.clone()).with_max_iterations(1);
     for _ in 0..2 {
         sup.reconcile().await;
         assert!(!sup.is_running("sub_a"));
         assert_eq!(
             note(&follower).await.as_deref(),
-            Some(
-                "start failed: profile 'prof_a' does not cover bound destination 'app/main'; \
-                 it is tried again"
-            )
+            Some("start failed: profile 'prof_a' does not cover bound destination 'app/main'")
         );
     }
     assert_eq!(
@@ -160,6 +161,31 @@ async fn a_failed_start_is_shown_until_a_start_succeeds() {
         Some("active")
     );
     wait_until_lease_gone(&follower, "sub_a").await;
+
+    run_op(
+        &follower,
+        alter_subscription("sub_a")
+            .pause()
+            .hmac("direct-db-test")
+            .build()
+            .expect("build pause subscription"),
+    )
+    .await;
+    sup.reconcile().await;
+    assert_eq!(
+        note(&follower).await,
+        None,
+        "pause clears obsolete start failures"
+    );
+    run_op(
+        &follower,
+        alter_subscription("sub_a")
+            .resume()
+            .hmac("direct-db-test")
+            .build()
+            .expect("build resume subscription"),
+    )
+    .await;
 
     run_op(&follower, dropped()).await;
     run_op(&follower, profile_over("main")).await;

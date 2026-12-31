@@ -330,6 +330,17 @@ fn a_superuser_is_recovered_under_its_stored_name() {
 }
 
 #[test]
+fn recovery_refuses_legacy_non_login_admin_without_side_effects() {
+    let empty = TempDir::new().expect("empty target");
+    let refused = run(empty.path(), &args("Admin"), &kdf_config(), || true);
+    assert!(matches!(
+        refused,
+        Err(RecoveryError::NonLoginFormAdmin(name)) if name == "Admin"
+    ));
+    assert!(snapshot(empty.path()).is_empty());
+}
+
+#[test]
 fn a_directory_without_server_data_is_left_empty() {
     let temp = TempDir::new().expect("tempdir");
 

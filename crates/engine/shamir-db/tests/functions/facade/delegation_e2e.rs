@@ -315,6 +315,8 @@ type CreateUserCall = (String, Vec<String>, Option<String>);
 struct RecordingPort {
     calls: Mutex<Vec<CreateUserCall>>,
     drop_calls: Mutex<Vec<String>>,
+    /// Recorded account name for each role mutation.
+    role_calls: Mutex<Vec<(String, String, bool)>>,
     /// Opt-in state for drop-deletion proofs: whether `holder` still exists
     /// in the simulated directory. Default `false`, so every existing test
     /// keeps the old `Ok(false)` behaviour; the deletion test seeds it via
@@ -355,10 +357,18 @@ impl UserAdminPort for RecordingPort {
             Ok(false)
         }
     }
-    async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+    async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
+        self.role_calls
+            .lock()
+            .unwrap()
+            .push((user.to_owned(), role.to_owned(), true));
         Ok(())
     }
-    async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+    async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
+        self.role_calls
+            .lock()
+            .unwrap()
+            .push((user.to_owned(), role.to_owned(), false));
         Ok(())
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
@@ -605,10 +615,18 @@ impl UserAdminPort for FailingCreateUserPort {
     async fn drop_user(&self, _name: &str) -> Result<bool, PortError> {
         Ok(false)
     }
-    async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+    async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
+        self.role_calls
+            .lock()
+            .unwrap()
+            .push((user.to_owned(), role.to_owned(), true));
         Ok(())
     }
-    async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
+    async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
+        self.role_calls
+            .lock()
+            .unwrap()
+            .push((user.to_owned(), role.to_owned(), false));
         Ok(())
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {
@@ -754,6 +772,11 @@ impl PrincipalResolver for KnownNames {
     fn resolve(&self, _id: u64) -> Option<PrincipalInfo> {
         None // not used by these tests — only resolve_by_name matters
     }
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        self.list()
+            .into_iter()
+            .find(|principal| principal.name == name)
+    }
     fn list(&self) -> Vec<PrincipalInfo> {
         self.0
             .iter()
@@ -773,6 +796,11 @@ struct OneUser(u64);
 impl PrincipalResolver for OneUser {
     fn resolve(&self, id: u64) -> Option<PrincipalInfo> {
         self.list().into_iter().find(|p| p.principal64 == id)
+    }
+    fn resolve_by_name(&self, name: &str) -> Option<PrincipalInfo> {
+        self.list()
+            .into_iter()
+            .find(|principal| principal.name == name)
     }
     fn list(&self) -> Vec<PrincipalInfo> {
         vec![PrincipalInfo {

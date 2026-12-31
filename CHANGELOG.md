@@ -165,12 +165,17 @@ What changed for those who built from source before is in
 - The first superuser and its flag are one write. Before, a start that stopped between the
   two left a server without any superuser and said nothing. A start that finds such a server
   now warns and names the way out: one start with another `--bootstrap-user` (#2840).
-- Requests of an administrator about a user find the account under any spelling of its name:
-  `drop_user`, `grant_role`, `revoke_role`, `set_superuser`, `set_replicator`, the offline
-  commands `recover-superuser` and `release-quarantine`, `rights chown` and `group add` of
-  the shell, `resolvePrincipal` of the TypeScript client. The server names in its log, when
-  it starts, the accounts that no login can find, and the accounts that lost the role label
-  `replicator` without having the flag (#2854, #2840).
+- User administration checks the exact stored name first, then the normalized login form;
+  replies use the stored spelling. `drop_user` is exact-only: another spelling returns
+  `not_found`, or `existed: false` with `if_exists`. Use the spelling in `user list` or
+  the startup warning for a legacy account.
+- A legacy `Admin` stored with uppercase letters cannot log in and cannot be renamed.
+  `recover-superuser` refuses non-login-form accounts and does not promote ordinary ones.
+  A free bootstrap name can create a separate superuser only when none exists; it does
+  not repair an old account. Keep a verified offline backup and do not reinitialize data.
+  Before promoting a bootstrap account that may still use its one-time token as password,
+  set a known password in the token-authenticated session or drop and recreate it.
+
 - A subscription that does not start says why in `status_message` (`start failed: ...`), until
   it starts. Before, only the log of the follower did (#2842).
 - The page information of a cursor page: `page_size` was one too high, `has_next` could be

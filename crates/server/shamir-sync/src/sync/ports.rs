@@ -126,6 +126,26 @@ fn principal((principal64, state): (u64, UserDirectoryState)) -> PrincipalInfo {
     }
 }
 
+fn principal_if_name_matches(
+    stored: &str,
+    user_id: [u8; 16],
+    state: UserDirectoryState,
+) -> Option<PrincipalInfo> {
+    (state.username == stored).then(|| principal((principal64(user_id), state)))
+}
+
+impl DirectoryPorts {
+    #[cfg(test)]
+    fn state_by_id_checked_name(
+        &self,
+        user_id: &[u8; 16],
+        expected: &str,
+    ) -> Option<PrincipalInfo> {
+        let state = self.dir.state_by_user_id(user_id)?;
+        (state.username == expected).then(|| principal((principal64(*user_id), state)))
+    }
+}
+
 impl PrincipalResolver for DirectoryPorts {
     fn resolve(&self, principal64_key: u64) -> Option<PrincipalInfo> {
         let state = self.dir.resolve_by_principal64(principal64_key)?;
@@ -136,7 +156,7 @@ impl PrincipalResolver for DirectoryPorts {
         let stored = self.dir.stored_name(name).ok().flatten()?;
         let user_id = self.dir.user_id(&stored)?;
         let state = self.dir.state_by_user_id(&user_id)?;
-        Some(principal((principal64(user_id), state)))
+        principal_if_name_matches(&stored, user_id, state)
     }
 
     fn list(&self) -> Vec<PrincipalInfo> {
@@ -147,6 +167,10 @@ impl PrincipalResolver for DirectoryPorts {
         entries.into_iter().map(principal).collect()
     }
 }
+
+#[cfg(test)]
+#[path = "ports_tests.rs"]
+mod tests;
 
 #[async_trait::async_trait]
 impl UserAdminPort for DirectoryPorts {
@@ -182,6 +206,9 @@ impl UserAdminPort for DirectoryPorts {
     }
 
     async fn drop_user(&self, name: &str) -> Result<bool, PortError> {
+        self.dir
+            .user_id(name)
+            .ok_or_else(|| port_error(Error::UserNotFound))?;
         let name = name.to_owned();
         self.write(move |dir| dir.remove(&name)).await
     }
@@ -189,20 +216,26 @@ impl UserAdminPort for DirectoryPorts {
     async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
         let role = role.to_owned();
-        self.write_account(user, move |dir, user| dir.grant_role(user, &role, now_ns))
-            .await
+        self.write_account(user, move |dir, stored| {
+            dir.grant_role(stored, &role, now_ns)
+        })
+        .await
     }
 
     async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
         let role = role.to_owned();
-        self.write_account(user, move |dir, user| dir.revoke_role(user, &role, now_ns))
-            .await
+        self.write_account(user, move |dir, stored| {
+            dir.revoke_role(stored, &role, now_ns)
+        })
+        .await
     }
 
     async fn set_superuser(&self, user: &str, on: bool) -> Result<(), PortError> {
         let now_ns = now_ns_for_port()?;
-        self.write_account(user, move |dir, user| dir.set_superuser(user, on, now_ns))
-            .await
+        self.write_account(user, move |dir, stored| {
+            dir.set_superuser(stored, on, now_ns)
+        })
+        .await
     }
 }

@@ -41,6 +41,11 @@ use directory_admin::reserved_roles::reserved_role;
 /// Most account names in one warning of [`FjallUserDirectory::open`].
 const NAMES_IN_A_WARNING: usize = 16;
 
+/// Whether a stored name is in the normalized form that login searches.
+fn is_login_form_name(name: &str) -> bool {
+    NormalizedUsername::from_raw(name).is_ok_and(|common| common.as_str() == name)
+}
+
 // Key-administration methods (enroll/revoke/list, credential flags) live
 // in this child module — another descendant of `directory`, so it sees the
 // type's private fields (same pattern as `directory_admin`).
@@ -93,12 +98,11 @@ pub struct FjallUserDirectory {
     /// default for the §7.5 check; resume's `UserStateLookup` distinguishes
     /// unknown from known via [`FjallUserDirectory::state_by_user_id`]).
     tickets_cache: SccHashMap<[u8; 16], AtomicU64, THasher>,
-    /// Count of persisted users with `superuser == true`, warmed once at
-    /// `open()` and maintained by every writer of the flag. Guards the
-    /// last-superuser removal in [`FjallUserDirectory::remove`]. `Relaxed`
-    /// ordering is safe: the only mutators run under `write_lock`, except the
-    /// single-threaded `open()` warm.
+    /// Total stored superuser count, including legacy unloginable names.
     superuser_count: AtomicU64,
+    /// Count of superusers with stored names in login's normalized form.
+    /// Guards the last reachable administrator beside legacy accounts.
+    login_form_superuser_count: AtomicU64,
     /// Keyspace for per-user authentication-key records (`auth_keys_v1`).
     auth_keys: Keyspace,
     /// Keyspace for key-administration audit records (`auth_key_audit_v1`).
@@ -164,7 +168,8 @@ impl FjallUserDirectory {
         // tickets cache, and counts superusers.
         let tickets_cache: SccHashMap<[u8; 16], AtomicU64, THasher> =
             SccHashMap::with_hasher(THasher::default());
-        let superuser_count = Self::migrate_roles_and_warm(&db, &users, &tickets_cache)?;
+        let (superuser_count, login_form_superuser_count) =
+            Self::migrate_roles_and_warm(&db, &users, &tickets_cache)?;
         let audit_seq = Self::load_last_audit_seq(&auth_audit);
 
         Ok(Self {
@@ -175,6 +180,7 @@ impl FjallUserDirectory {
             write_lock: Mutex::new(()),
             tickets_cache,
             superuser_count: AtomicU64::new(superuser_count),
+            login_form_superuser_count: AtomicU64::new(login_form_superuser_count),
             auth_keys,
             auth_audit,
             jack_key_index: Default::default(),
@@ -246,10 +252,11 @@ impl FjallUserDirectory {
         db: &Database,
         users: &Keyspace,
         tickets_cache: &SccHashMap<[u8; 16], AtomicU64, THasher>,
-    ) -> std::result::Result<u64, fjall::Error> {
+    ) -> std::result::Result<(u64, u64), fjall::Error> {
         let mut migrate_batch = db.batch();
         let mut migrations = 0u32;
         let mut superuser_count = 0u64;
+        let mut login_form_superuser_count = 0u64;
         let mut lost_labels = Vec::new();
         let mut unreachable = Vec::new();
 
@@ -287,8 +294,7 @@ impl FjallUserDirectory {
             // A login looks for the common form only. An imported identity never
             // logs in.
             let name = String::from_utf8_lossy(username_bytes.as_ref());
-            let reachable =
-                NormalizedUsername::from_raw(&name).is_ok_and(|common| common.as_str() == name);
+            let reachable = is_login_form_name(&name);
             if !reachable && !user.disabled {
                 unreachable.push(name.into_owned());
             }
@@ -299,6 +305,9 @@ impl FjallUserDirectory {
             }
             if user.superuser {
                 superuser_count += 1;
+                if reachable {
+                    login_form_superuser_count += 1;
+                }
             }
         }
 
@@ -325,7 +334,7 @@ impl FjallUserDirectory {
             );
         }
 
-        Ok(superuser_count)
+        Ok((superuser_count, login_form_superuser_count))
     }
 
     /// The name under which the account called `name` is stored: exactly `name`,
@@ -348,7 +357,7 @@ impl FjallUserDirectory {
             .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))
     }
 
-    /// Whether any account is a superuser.
+    /// Whether a user is a superuser.
     pub fn has_superuser(&self) -> bool {
         self.superuser_count.load(Ordering::Relaxed) > 0
     }
@@ -544,6 +553,7 @@ impl FjallUserDirectory {
         let old_epoch = user.credential_epoch;
         let changed = mutate(&mut user);
         if !changed {
+            self.persist_sync()?;
             return Ok(false);
         }
         if let Some(id) = user.user_id_array() {
@@ -552,16 +562,13 @@ impl FjallUserDirectory {
 
         let mut batch = self.db.batch();
         self.stage_account(&mut batch, username, &user, old_epoch)?;
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.commit_batch(batch)?;
-
-        // Update the in-memory cache so the new tickets_invalid_before_ns is
-        // visible on the very next hot-path lookup. This covers ALL
-        // read_modify_write callers (update_roles + bump_tickets_invalid +
-        // any future write) in one place.
+        self.commit_unsynced(batch)?;
+        // The batch is visible even if its fsync fails. Keep the authoritative
+        // ticket cache in step with that committed state before the barrier.
         if let Some(id) = user.user_id_array() {
             self.update_cache(&id, user.tickets_invalid_before_ns);
         }
+        self.persist_sync()?;
         Ok(true)
     }
 

@@ -32,11 +32,15 @@ created.user_id; // Uint8Array(16)
 ```
 
 The name is stored in lower case and in its common Unicode form, exactly as the
-login looks for it: `Alice` is stored as `alice`, and `created.name` says so. A
-later request about the account finds it under both spellings. If the name is
-taken, the answer is `user_exists`; a name with a space or a control character is
-`invalid_username`. `internal` means that the server cannot say whether the user
-was stored: look at the list of users before you try again.
+login looks for it: `Alice` is stored as `alice`, and `created.name` says so. For
+account administration, the server first tries the exact stored spelling, then
+the normalized login form; replies that include the account name use its stored
+spelling. `drop_user` is exact-only: a different spelling returns `not_found`, or
+`existed: false` when `if_exists` is used. To remove a legacy account, use its
+exact stored spelling from `user list` or a startup warning. If the user name is
+already taken, creation returns `user_exists`; a name with a space or control
+character is `invalid_username`. `internal` means that the server cannot say whether
+the user was stored: look at the list before trying again.
 
 The server assigns the user a random 64-bit `principal64` (a projection of the
 16-byte `user_id`, NOT a hash of the name). This ID is used in `chown`,

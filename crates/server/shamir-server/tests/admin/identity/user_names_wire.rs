@@ -213,17 +213,30 @@ async fn a_request_about_an_account_finds_it_under_any_spelling() {
             hmac: None,
         },
     ];
-    for request in flags {
-        let response = send(&handler, request).await;
-        assert!(
-            !matches!(response, DbResponse::Error { .. }),
-            "got {response:?}"
-        );
-    }
+    let superuser_response = send(&handler, flags[0].clone()).await;
+    assert!(
+        matches!(superuser_response, DbResponse::SuperuserSet { ref user, .. } if user == "carol")
+    );
+    let replicator_response = send(&handler, flags[1].clone()).await;
+    assert!(
+        matches!(replicator_response, DbResponse::ReplicatorSet { ref user, .. } if user == "carol")
+    );
     let state = carol().expect("carol");
     assert!(state.superuser && state.replicator);
 
-    done(&handler, drop_user("Carol")).await;
+    let dropped = exec_signed(&handler, drop_user("Carol")).await;
+    let DbResponse::Batch { response } = dropped else {
+        panic!("drop Carol should succeed, got {dropped:?}");
+    };
+    let [QueryRecord::Result(DVal::Array(values), _)] =
+        response.results[&OpSlot(0)].records.as_slice()
+    else {
+        panic!(
+            "unexpected drop reply: {:?}",
+            response.results[&OpSlot(0)].records
+        );
+    };
+    assert!(matches!(values.as_slice(), [DVal::String(name), DVal::Bool(true)] if name == "carol"));
     assert!(carol().is_none());
 }
 
@@ -235,6 +248,9 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
     let old = user_dir
         .insert("Bob".to_owned(), fixture_record())
         .expect("insert");
+    let common = user_dir
+        .insert("bob".to_owned(), fixture_record())
+        .expect("insert common-form account");
 
     done(&handler, grant("analyst", "Bob")).await;
     assert_eq!(
@@ -247,9 +263,61 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
         "the name a login uses is free"
     );
 
-    done(&handler, drop_user("Bob")).await;
+    let dropped = exec_signed(&handler, drop_user("Bob")).await;
+    let DbResponse::Batch { response } = dropped else {
+        panic!("drop legacy account should succeed, got {dropped:?}");
+    };
+    let [QueryRecord::Result(DVal::Array(values), _)] =
+        response.results[&OpSlot(0)].records.as_slice()
+    else {
+        panic!(
+            "unexpected drop reply: {:?}",
+            response.results[&OpSlot(0)].records
+        );
+    };
+    assert!(matches!(values.as_slice(), [DVal::String(name), DVal::Bool(true)] if name == "Bob"));
     assert!(user_dir.state_by_user_id(&old).is_none());
-    assert!(user_dir.user_id("bob").is_some(), "the other one stays");
+
+    let common_id = user_dir
+        .user_id("bob")
+        .expect("the common-form account remains");
+
+    let repeated = exec_signed(
+        &handler,
+        ddl::drop_user("Bob")
+            .hmac("")
+            .build()
+            .expect("build repeated drop"),
+    )
+    .await;
+    assert!(
+        matches!(repeated, DbResponse::Error { fault } if fault.code == WireFaultCode::NotFound),
+        "a repeated drop of the removed legacy name must not remove `bob`: {repeated:?}"
+    );
+    assert!(user_dir.state_by_user_id(&common_id).is_some());
+
+    let no_op = exec_signed(
+        &handler,
+        ddl::drop_user("Bob")
+            .if_exists()
+            .hmac("")
+            .build()
+            .expect("build idempotent repeated drop"),
+    )
+    .await;
+    let DbResponse::Batch { response } = no_op else {
+        panic!("IF EXISTS must answer with a batch reply, got {no_op:?}");
+    };
+    let [QueryRecord::Result(DVal::Array(values), _)] =
+        response.results[&OpSlot(0)].records.as_slice()
+    else {
+        panic!(
+            "unexpected IF EXISTS reply: {:?}",
+            response.results[&OpSlot(0)].records
+        );
+    };
+    assert!(matches!(values.as_slice(), [DVal::String(name), DVal::Bool(false)] if name == "Bob"));
+    assert!(user_dir.state_by_user_id(&common_id).is_some());
 }
 
 /// `create` derives the password on the only blocking thread; its write has to

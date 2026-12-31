@@ -140,6 +140,10 @@ pub(in crate::shell) enum UserWork {
     },
 }
 
+fn drop_loss(name: &str) -> String {
+    format!("the account {name}: its password, login keys and role grants; it can no longer log in")
+}
+
 fn valid(names: &[&str]) -> Result<(), ShellError> {
     let bad = |name: &&str| {
         name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control)
@@ -208,19 +212,16 @@ impl UserCli {
                 yes,
             } => {
                 valid(&[&name])?;
-                let loss = format!(
-                    "the account {name}: its password, login keys and role grants; it can no longer \
-                     log in"
-                );
-                let mut drop = ddl::drop_user(name).hmac(String::new());
-                if if_exists {
-                    drop = drop.if_exists();
-                }
+                let op = ddl::drop_user(name.clone()).hmac(String::new());
+                let op = if if_exists { op.if_exists() } else { op };
                 Plan::admin(
                     id,
                     "DropUser",
-                    Guard::Destroy { yes, loss },
-                    drop.build().map_err(|_| ShellError::Usage)?,
+                    Guard::Destroy {
+                        yes,
+                        loss: drop_loss(&name),
+                    },
+                    op.build().map_err(|_| ShellError::Usage)?,
                     Reply::Fields("drop_user"),
                 )
             }
@@ -416,12 +417,18 @@ impl UserWork {
                 }
             }
             Self::Superuser { name, on } => {
-                sdk.set_superuser(&name, on).await.map_err(request_error)?;
-                Ok(json!({ "user": output::sanitize(&name), "superuser": on }))
+                let shown = sdk
+                    .set_superuser_stored_name(&name, on)
+                    .await
+                    .map_err(request_error)?;
+                Ok(json!({ "user": output::sanitize(&shown), "superuser": on }))
             }
             Self::Replicator { name, on } => {
-                sdk.set_replicator(&name, on).await.map_err(request_error)?;
-                Ok(json!({ "user": output::sanitize(&name), "replicator": on }))
+                let shown = sdk
+                    .set_replicator_stored_name(&name, on)
+                    .await
+                    .map_err(request_error)?;
+                Ok(json!({ "user": output::sanitize(&shown), "replicator": on }))
             }
             Self::Member { group, user, add } => {
                 let db = routing(db)?;

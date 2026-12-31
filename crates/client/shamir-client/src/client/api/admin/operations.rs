@@ -67,6 +67,16 @@ impl Client {
     /// session key. The server refuses to revoke the last superuser and ends
     /// the target's sessions.
     pub async fn set_superuser(&self, user: &str, on: bool) -> Result<(), ClientError> {
+        self.set_superuser_stored_name(user, on).await.map(drop)
+    }
+
+    /// Like [`Self::set_superuser`], returning the exact stored account name
+    /// reported by the server after its exact-first/normalized lookup.
+    pub async fn set_superuser_stored_name(
+        &self,
+        user: &str,
+        on: bool,
+    ) -> Result<String, ClientError> {
         let mut req = DbRequest::SetSuperuser {
             user: user.to_string(),
             on,
@@ -77,7 +87,7 @@ impl Client {
             *hmac = Some(tag);
         }
         match self.roundtrip(&req).await? {
-            DbResponse::SuperuserSet { .. } => Ok(()),
+            DbResponse::SuperuserSet { user, .. } => Ok(user),
             other => Err(ClientError::Protocol(format!(
                 "expected SuperuserSet, got {other:?}"
             ))),
@@ -95,6 +105,16 @@ impl Client {
     /// checked before the HMAC gate). The confirmation tag is computed from
     /// `self.internal_identity` — callers don't need to know about the HMAC plumbing.
     pub async fn set_replicator(&self, user: &str, on: bool) -> Result<(), ClientError> {
+        self.set_replicator_stored_name(user, on).await.map(drop)
+    }
+
+    /// Like [`Self::set_replicator`], returning the exact stored account name
+    /// reported by the server after its exact-first/normalized lookup.
+    pub async fn set_replicator_stored_name(
+        &self,
+        user: &str,
+        on: bool,
+    ) -> Result<String, ClientError> {
         let mut req = DbRequest::SetReplicator {
             user: user.to_string(),
             on,
@@ -105,7 +125,7 @@ impl Client {
             *hmac = Some(tag);
         }
         match self.roundtrip(&req).await? {
-            DbResponse::ReplicatorSet { .. } => Ok(()),
+            DbResponse::ReplicatorSet { user, .. } => Ok(user),
             other => Err(ClientError::Protocol(format!(
                 "expected ReplicatorSet, got {other:?}"
             ))),

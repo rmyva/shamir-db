@@ -160,27 +160,54 @@ fn prepare<'a>(
                     )));
                 }
             };
-            if normalized.as_str() == ctx.session.username {
+            let stored_name = match admin.user_dir.stored_name(name) {
+                Ok(Some(stored_name)) => stored_name,
+                Ok(None) => {
+                    return Err(Box::new(crate::db_handler::db_error_response(
+                        "not_found",
+                        "unknown user",
+                    )));
+                }
+                Err(error) => return Err(Box::new(map_dir_error(&error))),
+            };
+            let Some(user_id) = admin.user_dir.user_id(&stored_name) else {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            };
+            let Some(state) = admin.user_dir.state_by_user_id(&user_id) else {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            };
+            if state.username != stored_name {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            }
+            if normalized.as_str() == ctx.session.username && stored_name == ctx.session.username {
                 ResolvedTarget {
                     user_id: ctx.session.user_id,
-                    username: ctx.session.username.clone(),
+                    username: stored_name,
                 }
             } else {
-                // Refuse non-administrators before the existence probe.
+                // Refuse non-administrators before the existence probe for
+                // every target other than the caller's stored account.
                 if !ctx.session.permissions.is_superuser {
                     return Err(Box::new(denial_response(KeyAdminDenial::NotAdministrator)));
                 }
-                match admin.user_dir.user_id(normalized.as_str()) {
-                    None => {
-                        return Err(Box::new(crate::db_handler::db_error_response(
-                            "not_found",
-                            "unknown user",
-                        )));
-                    }
-                    Some(id) => ResolvedTarget {
-                        user_id: id,
-                        username: normalized.as_str().to_owned(),
-                    },
+                let Some(id) = admin.user_dir.user_id(&stored_name) else {
+                    return Err(Box::new(crate::db_handler::db_error_response(
+                        "not_found",
+                        "unknown user",
+                    )));
+                };
+                ResolvedTarget {
+                    user_id: id,
+                    username: stored_name,
                 }
             }
         }
