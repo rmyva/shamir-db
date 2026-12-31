@@ -15,7 +15,9 @@ use crate::table_manager::TableManager;
 /// The shared `newest_row` loop: read the row's version, skip the storage
 /// read while it is not newer than `snapshot_version`, and load by version
 /// otherwise — retrying while the version keeps moving. `version_of` reads
-/// the current version, `load` fetches the bytes of one version.
+/// the current version, `load` fetches the bytes at it with the version they
+/// have. That one is returned: a direct write raises the version of its row
+/// before the bytes are there, and a row read below it must be refused.
 pub(crate) async fn newest_row_via<V, F, Fut>(
     snapshot_version: u64,
     version_of: V,
@@ -24,7 +26,7 @@ pub(crate) async fn newest_row_via<V, F, Fut>(
 where
     V: Fn() -> u64,
     F: Fn(u64) -> Fut,
-    Fut: Future<Output = DbResult<Option<Bytes>>>,
+    Fut: Future<Output = DbResult<(u64, Option<Bytes>)>>,
 {
     loop {
         let version = version_of();
@@ -35,9 +37,9 @@ where
         }
         // By version: the newest one may be committed and not yet be seen
         // by ordinary reads.
-        let bytes = load(version).await?;
+        let (read, bytes) = load(version).await?;
         if version_of() == version {
-            return Ok((version, bytes));
+            return Ok((read, bytes));
         }
     }
 }
@@ -70,7 +72,8 @@ impl TableManager {
                     .await?;
             }
             let (version, current) = self.newest_row(id, tx.snapshot_version).await?;
-            // Not written since the snapshot, so what was found is the newest.
+            // Not written since the snapshot, so what was found is the newest;
+            // or a write is on its way, and the commit waits for it.
             if version <= tx.snapshot_version {
                 newest.push((id, bytes));
                 continue;
@@ -112,7 +115,7 @@ impl TableManager {
         newest_row_via(
             snapshot_version,
             || versions.version_of(key),
-            |version| versions.get_at(key, version),
+            |version| versions.get_at_versioned(key, version),
         )
         .await
     }

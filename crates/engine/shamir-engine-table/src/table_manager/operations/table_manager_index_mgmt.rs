@@ -40,12 +40,7 @@ impl TableManager {
         // (test timeout). The cheap persisted-tombstone read below rejects
         // without touching the domain; the same check re-runs inside the
         // admitted body (closing the admit→check race for admitted callers).
-        let index_type = op.index_type.as_deref().unwrap_or("btree");
-        if index_type != "btree" {
-            self.reject_create_while_drop_in_flight(&op.create_index)
-                .await?;
-        }
-        let permit = self.admit().await?;
+        let permit = self.admit_index_create(op).await?;
         self.create_index_v2_admitted(op, &permit).await
     }
 
@@ -206,7 +201,7 @@ impl TableManager {
     /// `false` a moment before the flag went up — same pattern as
     /// `create_index_v2`.
     pub async fn create_index(&self, name: &str, paths: &[&str]) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build("an index build").await?;
         self.create_index_admitted(name, paths, &permit).await
     }
 
@@ -227,7 +222,7 @@ impl TableManager {
     /// # Errors
     /// Returns `DbError::UniqueIndexCreationFailed` if duplicate values exist.
     pub async fn create_unique_index(&self, name: &str, paths: &[&str]) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build("an index build").await?;
         self.create_unique_index_admitted(name, paths, &permit)
             .await
     }
@@ -986,7 +981,7 @@ impl TableManager {
         new_name: &str,
         op_id: Option<shamir_types::types::record_id::RecordId>,
     ) -> DbResult<()> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build("the renaming of an index").await?;
         self.rename_index_admitted(old_name, new_name, op_id, &permit)
             .await
     }

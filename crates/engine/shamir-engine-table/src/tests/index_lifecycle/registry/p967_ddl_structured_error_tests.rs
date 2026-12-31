@@ -447,3 +447,160 @@ async fn p967_rename_unique_hash_index_failure_writes_structured_error() {
         "op_kind must be RenameUniqueHashIndex"
     );
 }
+
+/// #2836: an index2 rename that fails after begin writes a terminal Failed status.
+#[tokio::test]
+async fn p2836_rename_index2_post_begin_failure_writes_failed_status() {
+    let faulty = Arc::new(FailableSetStore::new(
+        Arc::new(InMemoryStore::new()) as Arc<dyn Store>
+    ));
+    let info_store: Arc<dyn Store> = faulty.clone();
+    let data_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let mgr = TableManager::create("default".into(), data_store, Arc::clone(&info_store))
+        .await
+        .unwrap();
+
+    let interner = mgr.interner().get().await.unwrap();
+    let field_id = match interner.touch_ind("name").unwrap() {
+        shamir_types::core::interner::TouchInd::Exists(key)
+        | shamir_types::core::interner::TouchInd::New(key) => key.id(),
+    };
+    mgr.interner().persist().await.unwrap();
+    let create = shamir_query_types::admin::types::CreateIndexOp {
+        create_index: "lower_name".into(),
+        table: "default".into(),
+        fields: vec![shamir_query_types::read::IdPath::new(vec![
+            shamir_query_types::read::FieldId::new(field_id).unwrap(),
+        ])
+        .unwrap()],
+        unique: false,
+        sorted: false,
+        repo: "main".into(),
+        index_type: Some("functional".into()),
+        fts_tokenizer: None,
+        fts_language: None,
+        functional_op: Some("lower".into()),
+        functional_args: None,
+        vector_dim: None,
+        vector_metric: None,
+        vector_quantization: None,
+        include: Vec::new(),
+        if_not_exists: false,
+    };
+    mgr.create_index_v2(&create).await.unwrap();
+
+    let op_id = RecordId::system("ddl_rename_index2_lower_name");
+    let hook = Arc::new(crate::index2_backfill_hook::BackfillPauseHook::new());
+    mgr.set_rename_index2_mid_pause_hook(Some(Arc::clone(&hook)));
+
+    let mgr_c = mgr.clone();
+    let mut rename_task = tokio::spawn(async move {
+        mgr_c
+            .rename_index("lower_name", "lower_name_renamed", Some(op_id))
+            .await
+    });
+
+    tokio::select! {
+        result = &mut rename_task => {
+            panic!("index2 rename completed before the mid pause hook fired: {result:?}");
+        }
+        _ = hook.wait_until_parked() => {}
+    }
+    // The hook is after begin and rename_entry; fail the next metadata write.
+    faulty.armed.store(true, Ordering::SeqCst);
+    hook.release();
+
+    let result = rename_task.await.unwrap();
+    assert!(
+        matches!(result, Err(DbError::Io(ref io)) if io.kind() == ErrorKind::PermissionDenied),
+        "rename must preserve the injected metadata-save error"
+    );
+
+    let status = shamir_index::base_index::ddl_op_log::read_op_status(&info_store, &op_id)
+        .await
+        .expect("read_op_status should not error")
+        .expect("op_id must remain in the status log after failure");
+    assert!(
+        matches!(status.kind, DdlOpKind::RenameIndex2 { .. }),
+        "op_kind must be RenameIndex2"
+    );
+    assert!(
+        matches!(&status.state, DdlOpState::Failed { .. }),
+        "post-begin failure must leave a terminal Failed status, got {:?}",
+        status.state
+    );
+}
+
+/// #2836: a sorted RENAME failure after begin writes terminal Failed status.
+#[tokio::test]
+async fn p2836_rename_sorted_post_begin_rekey_failure_writes_failed_status() {
+    let faulty = Arc::new(FailableSetStore::new(
+        Arc::new(InMemoryStore::new()) as Arc<dyn Store>
+    ));
+    let info_store: Arc<dyn Store> = faulty.clone();
+    let data_store: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let mgr = TableManager::create("default".into(), data_store, Arc::clone(&info_store))
+        .await
+        .unwrap();
+    mgr.create_sorted_index("sorted_name", &["name"])
+        .await
+        .unwrap();
+
+    let op_id = RecordId::system("ddl_rename_sorted_name");
+    let hook = Arc::new(BackfillPauseHook::new());
+    mgr.sorted_indexes_for_test()
+        .set_rename_rekey_pause_hook(Some(Arc::clone(&hook)));
+
+    let mgr_c = mgr.clone();
+    let mut rename_task = tokio::spawn(async move {
+        mgr_c
+            .rename_index("sorted_name", "sorted_name_renamed", Some(op_id))
+            .await
+    });
+
+    tokio::select! {
+        result = &mut rename_task => {
+            panic!("sorted rename completed before the rekey pause hook fired: {result:?}");
+        }
+        _ = hook.wait_until_parked() => {}
+    }
+
+    let in_progress = shamir_index::base_index::ddl_op_log::read_op_status(&info_store, &op_id)
+        .await
+        .expect("read_op_status should not error")
+        .expect("op_id must be present after rename begins");
+    assert!(
+        matches!(in_progress.state, DdlOpState::InProgress),
+        "rename must be InProgress while parked, got {:?}",
+        in_progress.state
+    );
+
+    faulty.scan_armed.store(true, Ordering::SeqCst);
+    hook.release();
+
+    let result = rename_task.await.unwrap();
+    assert!(
+        matches!(
+            &result,
+            Err(DbError::Io(io))
+                if io.kind() == ErrorKind::PermissionDenied
+                    && io.to_string().contains("injected scan failure")
+                    && io.to_string().contains("RENAME SORTED INDEX")
+        ),
+        "rename must retain the injected, contextualized rekey error: {result:?}"
+    );
+
+    let status = shamir_index::base_index::ddl_op_log::read_op_status(&info_store, &op_id)
+        .await
+        .expect("read_op_status should not error")
+        .expect("op_id must remain in the status log after failure");
+    assert!(
+        matches!(status.kind, DdlOpKind::RenameSortedIndex { .. }),
+        "op_kind must be RenameSortedIndex"
+    );
+    assert!(
+        matches!(&status.state, DdlOpState::Failed { .. }),
+        "post-begin failure must leave a terminal Failed status, got {:?}",
+        status.state
+    );
+}

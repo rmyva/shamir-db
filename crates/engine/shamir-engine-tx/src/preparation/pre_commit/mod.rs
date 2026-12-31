@@ -11,7 +11,10 @@ mod stale_value;
 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub use claims::{PostPrelockPreMaterializeHook, TEST_POST_PRELOCK_PRE_MATERIALIZE_HOOK};
+pub use claims::{
+    PostPrelockPreMaterializeHook, TEST_POST_CLAIM_PRE_VERSION_HOOK,
+    TEST_POST_PRELOCK_PRE_MATERIALIZE_HOOK,
+};
 // Only `tx::tests::recovery::recovery_tests` consumes the old path; within the module
 // `locked` reads `claims::REPO_INTERNER_SCOPE` directly.
 #[doc(hidden)]

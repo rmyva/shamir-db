@@ -1,5 +1,6 @@
-//! A rename or drop whose request is given up while it still waits for its
-//! turn is not carried out, and one the caller may not make waits for nothing.
+//! A rename, a drop or an index build whose request is given up while it still
+//! waits for its turn is not carried out, and one the caller may not make waits
+//! for nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use shamir_query_types::batch::{BatchError, BatchOp, BatchRequest, ExecPolicy};
 use shamir_tx::CancelHandle;
 
 use crate::access::{Actor, ResourceMeta, ResourcePath};
+use crate::shamir_db::dict_scope::field_scope;
 use crate::shamir_db::ShamirDb;
 use crate::AdminExecOptions;
 
@@ -31,19 +33,22 @@ async fn fixture() -> ShamirDb {
     db
 }
 
-/// Send `op`, give the request up while it waits for the control lock, and
-/// return what it answered once the lock is free.
-async fn given_up(db: &ShamirDb, serving: &str, op: BatchOp) -> Result<(), BatchError> {
+/// Send the request, which has to wait, and give it up. `then` runs before its
+/// answer is asked for.
+async fn given_up(
+    db: &ShamirDb,
+    serving: &str,
+    request: &BatchRequest,
+    then: impl FnOnce(),
+) -> Result<(), BatchError> {
     let cancel = Arc::new(CancelHandle::default());
     let options = AdminExecOptions {
         policy: ExecPolicy::EMBEDDED,
         repo_admin_observer: None,
         cancel: Some(Arc::clone(&cancel)),
     };
-    let request = request(op);
-    let control = db.lock_replication_control().await;
     let mut running =
-        Box::pin(db.execute_with_admin_options(Actor::System, serving, &request, options));
+        Box::pin(db.execute_with_admin_options(Actor::System, serving, request, options));
     for _ in 0..64 {
         assert!(futures::poll!(&mut running).is_pending());
         tokio::task::yield_now().await;
@@ -51,8 +56,11 @@ async fn given_up(db: &ShamirDb, serving: &str, op: BatchOp) -> Result<(), Batch
     cancel
         .try_cancel()
         .expect("nothing is claimed while the request waits");
-    drop(control);
-    running.await.map(|_| ())
+    then();
+    tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .expect("the request waits on")
+        .map(|_| ())
 }
 
 #[tokio::test]
@@ -74,13 +82,67 @@ async fn a_rename_or_drop_given_up_while_it_waits_changes_nothing() {
         ("other", ddl::drop_db("a").hmac("x").build().expect("op")),
     ];
     for (serving, op) in ops {
-        let answer = given_up(&db, serving, op).await;
+        let control = db.lock_replication_control().await;
+        let answer = given_up(&db, serving, &request(op), || drop(control)).await;
         assert!(matches!(answer, Err(BatchError::Cancelled)), "{answer:?}");
         let app = db.get_db("a").expect("the database keeps its name");
         let mut tables = app.list_tables("main").expect("the repository stays");
         tables.sort();
         assert_eq!(tables, ["t", "u"]);
     }
+}
+
+/// #2836 — an index build or rename waits until the drain has applied a commit
+/// that broke off. The commit stays where it is, and the wait ends all the same.
+///
+/// Red while nothing but the drain ended that wait: the request hung, and with
+/// it the stop of the server, which waits for its requests.
+#[tokio::test]
+async fn an_index_change_given_up_while_it_waits_for_the_drain_changes_nothing() {
+    let db = fixture().await;
+    let scope = field_scope(&db, "a", "main", &["n"]).await;
+    let scoped = |op: BatchOp| {
+        let mut batch = Batch::new();
+        batch.scopes([scope.scope.clone()]);
+        batch.op("op", op);
+        batch.try_build().expect("batch request encoding")
+    };
+    let create = |name: &str| {
+        let index = ddl::create_index(name, "t").field("n");
+        index.build(scope.resolver.as_ref()).expect("op")
+    };
+    db.execute("a", &scoped(create("here"))).await.unwrap();
+
+    let repo = db.get_db("a").unwrap().get_repo("main").unwrap();
+    let table = repo.get_table("t").await.unwrap();
+    let gate = repo.tx_gate().await.unwrap();
+    let no_pass = repo.drainer().pause().acquire().await.expect("drain pause");
+    let mut commit = gate.assign_next_version_guarded();
+    commit.wal_accepted();
+    let version = commit.version();
+    drop(commit);
+    assert_eq!(gate.unreplayed_commit(), Some(version));
+
+    for op in [create("new"), ddl::rename_index("t", "here", "new").build()] {
+        let answer = given_up(&db, "a", &scoped(op), || ()).await;
+        assert!(matches!(answer, Err(BatchError::Cancelled)), "{answer:?}");
+        assert!(table.index_exists("here").await);
+        assert!(!table.index_exists("new").await);
+    }
+
+    // What the drain does with it; the changes left nothing in their own way.
+    gate.complete_orphaned_post_wal(version);
+    gate.mark_durable(version);
+    gate.forget_orphaned_post_wal(version);
+    drop(no_pass);
+    for op in [
+        create("new"),
+        ddl::rename_index("t", "here", "there").build(),
+    ] {
+        db.execute("a", &scoped(op)).await.unwrap();
+    }
+    assert!(table.index_exists("new").await);
+    assert!(table.index_exists("there").await);
 }
 
 #[tokio::test]

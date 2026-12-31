@@ -1,23 +1,36 @@
 //! Direct (non-transactional) insert, set and delete of one row.
 //!
-//! With an `MvccStore` the order is: row durable under a deferred version, SSI
-//! footprint, counter and index postings, version published. Everything from
-//! the first durable await on belongs to an [`OwnedWrite`], so a caller that
-//! goes away does not stop it.
+//! With an `MvccStore` the order is: new field names stored, row durable under a
+//! deferred version, SSI footprint, counter and index postings, version
+//! published. Everything from the row on belongs to an [`OwnedWrite`], so a
+//! caller that goes away does not stop it.
+//!
+//! A set or delete holds the lock of its row, which the commits take too, from
+//! the read of the old value to the end of the write: the old value is the one
+//! it replaces, the counter and the entries follow from it. An insert has a new
+//! id and takes none.
 
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::RecordKey;
 use shamir_tx::{DeferredBatchWrite, DeferredSingleWrite, IndexWriteOp};
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::time::{timeout_at, Instant};
 
 use crate::support::guards::owned_write::OwnedWrite;
 use crate::support::guards::writer_drain_barrier::WriterDrainGuard;
 use crate::support::test_seams::write_barrier_hooks::fire_post_barrier_pre_write_test_hook;
 use crate::table_manager::TableManager;
+
+/// From when on a wait for a row is in the log, and how often after that.
+const ROW_WAIT_REPORT_AFTER: Duration = Duration::from_secs(5);
+const ROW_WAIT_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 /// Holds DDL off until the write is complete: the drain guard on the fast
 /// path, the write lock under a barrier.
@@ -55,7 +68,10 @@ enum DirectPostings {
 }
 
 impl TableManager {
+    /// Refused after a write whose outcome is unknown: each one gets that answer
+    /// until the reopen.
     pub(super) async fn direct_write_guards(&self) -> DbResult<DirectWriteGuards> {
+        self.refuse_unsettled()?;
         // F-48 (#859): bump the drain counter BEFORE reading the barrier flag.
         // See `writer_drain_barrier` for the memory-model rationale.
         let drain = self.writer_drain.enter_writer();
@@ -73,6 +89,81 @@ impl TableManager {
             });
         }
         Ok((None, Some(barrier)))
+    }
+
+    fn refuse_unsettled(&self) -> DbResult<()> {
+        match &self.mvcc_store {
+            Some(mvcc) => mvcc.refuse_unsettled(),
+            None => Ok(()),
+        }
+    }
+
+    /// Put field names nobody has stored yet on disk, before the append of a row
+    /// that uses them: no WAL entry carries them for a direct write, and after a
+    /// stop the row would come back with ids that have no name, or that of
+    /// another field. An error refuses the write, of which nothing is there yet.
+    ///
+    /// Before the locks of the write, which would wait for the flush. When all
+    /// names are stored it reads three atomics. Otherwise it stores all of them,
+    /// also those that a commit or a DDL has given; of several writers the first
+    /// does it, the others wait for it.
+    pub(super) async fn store_new_names(&self) -> DbResult<()> {
+        self.refuse_unsettled()?;
+        self.interner.persist().await
+    }
+
+    /// The lock of `row`. The log names a long wait: a write that has started
+    /// and is not polled keeps its lock, and nothing else tells what the others
+    /// wait for.
+    async fn lock_row(&self, row: &RecordId) -> OwnedMutexGuard<()> {
+        let lock = self.row_commit_locks.of_row(row.as_bytes());
+        match Arc::clone(lock).try_lock_owned() {
+            Ok(held) => held,
+            // Rare, so not in the state of every write.
+            Err(_) => on_heap(|| self.wait_for_row(Arc::clone(lock))).await,
+        }
+    }
+
+    async fn wait_for_row(&self, lock: Arc<Mutex<()>>) -> OwnedMutexGuard<()> {
+        let started = Instant::now();
+        let mut report_at = started + ROW_WAIT_REPORT_AFTER;
+        let mut held = pin!(lock.lock_owned());
+        loop {
+            if let Ok(held) = timeout_at(report_at, held.as_mut()).await {
+                return held;
+            }
+            log::warn!(
+                "table '{}': a direct write waits for {} s for another write of its row, or of a \
+                 row with the same lock. A write that has started must be polled to its end",
+                self.name,
+                started.elapsed().as_secs(),
+            );
+            report_at = Instant::now() + ROW_WAIT_REPORT_EVERY;
+        }
+    }
+
+    /// The guards of a write of `row`, and the row: every other write of it is
+    /// held out. `RowCommitLocks` names the order of the locks.
+    ///
+    /// Not beside a commit of the row that broke off: the drain applies it
+    /// later, with the index entries of its value, and the write would not have
+    /// removed them. Waits for the drain without the guards, which it needs;
+    /// writes of other rows do not wait.
+    ///
+    /// cancel-safe: yes, nothing is written yet.
+    async fn hold_row(&self, row: &RecordId) -> DbResult<(DirectWriteGuards, OwnedMutexGuard<()>)> {
+        loop {
+            let guards = self.direct_write_guards().await?;
+            fire_post_barrier_pre_write_test_hook().await;
+            let held = self.lock_row(row).await;
+            if self.unreplayed_commit_of(row).is_none() {
+                return Ok((guards, held));
+            }
+            drop(held);
+            drop(guards);
+            on_heap(|| self.await_replayed("a direct write", || self.unreplayed_commit_of(row)))
+                .await?;
+        }
     }
 
     /// This manager behind one reference count, for a write that may outlive its
@@ -211,6 +302,7 @@ impl TableManager {
         value: &InnerValue,
     ) -> DbResult<(RecordId, u64)> {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
+        self.store_new_names().await?;
         let guards = self.direct_write_guards().await?;
         // F-48 test seam: parks strictly AFTER the flag read, BEFORE the
         // write. No-op in every non-test build.
@@ -251,8 +343,7 @@ impl TableManager {
 
     /// Delete the row; `false` and version `0` when there is none.
     pub(crate) async fn delete_unacknowledged(&self, id: RecordId) -> DbResult<(bool, u64)> {
-        let guards = self.direct_write_guards().await?;
-        fire_post_barrier_pre_write_test_hook().await;
+        let (guards, row_guard) = self.hold_row(&id).await?;
         let Some(old) = self.get_applied(id).await? else {
             return Ok((false, 0));
         };
@@ -276,6 +367,7 @@ impl TableManager {
                 Ok((true, version))
             }
             .await;
+            drop(row_guard);
             drop(guards);
             written
         })
@@ -289,8 +381,8 @@ impl TableManager {
         value: &InnerValue,
     ) -> DbResult<(bool, u64)> {
         let value = crate::write::write_helpers::stored_form(value)?.into_owned();
-        let guards = self.direct_write_guards().await?;
-        fire_post_barrier_pre_write_test_hook().await;
+        self.store_new_names().await?;
+        let (guards, row_guard) = self.hold_row(&id).await?;
         let old = self.get_applied(id).await?;
         self.validate_vector_write(old.as_ref(), std::slice::from_ref(&value))
             .await?;
@@ -327,6 +419,7 @@ impl TableManager {
                 Ok((created, version))
             }
             .await;
+            drop(row_guard);
             drop(guards);
             written
         })

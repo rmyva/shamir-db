@@ -2,9 +2,15 @@ use std::fmt;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio::time::timeout;
+
+/// How often a wait asks the probe of [`CancelHandle::abandon_when`], which
+/// tells nobody when its answer changes.
+const PROBE_EVERY: Duration = Duration::from_secs(1);
 
 /// Typed marker for a request stopped by cooperative cancellation.
 #[derive(Debug, Error)]
@@ -145,6 +151,7 @@ impl CancelHandle {
     /// holds after the commit claim: the executor starts no further operation.
     pub fn abandon(&self) {
         self.abandoned.store(true, Ordering::Release);
+        self.cancelled.notify_waiters();
     }
 
     /// Also count the request abandoned once `gone` says so. The first probe
@@ -169,6 +176,23 @@ impl CancelHandle {
                 return;
             }
             notified.await;
+        }
+    }
+
+    /// Wait until the request is cancelled or nobody waits for it any more.
+    /// Also ends a request that has claimed its commit, or has made one, and
+    /// waits now: that claim refuses a cancellation, and a server that stops
+    /// waits for the request.
+    ///
+    /// cancel-safe: yes, as [`wait_cancelled`](Self::wait_cancelled).
+    pub async fn wait_given_up(&self) {
+        loop {
+            let mut notified = pin!(self.cancelled.notified());
+            notified.as_mut().enable();
+            if self.is_cancelled() || self.is_abandoned() {
+                return;
+            }
+            let _ = timeout(PROBE_EVERY, notified).await;
         }
     }
 

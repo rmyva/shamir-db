@@ -10,7 +10,8 @@ impl MvccStore {
     /// Synchronous body of [`publish_cell`]. Same max-monotonic cell
     /// semantics; no `.await`, no I/O — callable from the synchronous
     /// PUBLISH half of the publication split. `removed` says the version is a
-    /// tombstone.
+    /// tombstone. Returns version and `removed` of the cell this call replaced,
+    /// for [`take_back_cell`](Self::take_back_cell).
     /// `pub(in crate::mvcc_store)` so sibling modules of `write_receipt`
     /// (e.g. `mvcc_history`) can call it, matching the old scope.
     pub(in crate::mvcc_store) fn publish_cell_sync(
@@ -18,16 +19,22 @@ impl MvccStore {
         key: RecordKey,
         version: u64,
         removed: bool,
-    ) {
+    ) -> Option<(u64, bool)> {
         let row = key.clone();
-        let has_older = match self.inner.cells.entry_sync(key) {
+        let (replaced, has_older) = match self.inner.cells.entry_sync(key) {
             scc::hash_map::Entry::Occupied(mut e) => {
-                let known = e.get().version;
+                let cell = e.get_mut();
+                let known = cell.version;
+                let mut replaced = None;
                 if version > known {
-                    e.get_mut().version = version;
-                    e.get_mut().removed = removed;
+                    replaced = Some((known, cell.removed));
+                    cell.version = version;
+                    cell.removed = removed;
+                    cell.overtook = false;
+                } else if version < known {
+                    cell.overtook = true;
                 }
-                known > 0 && known != version
+                (replaced, known > 0 && known != version)
             }
             scc::hash_map::Entry::Vacant(e) => {
                 e.insert_entry(RecordCell {
@@ -35,12 +42,54 @@ impl MvccStore {
                     vacuum_anchor: 0,
                     reserved_by: 0,
                     removed,
+                    overtook: false,
                 });
-                removed
+                (None, removed)
             }
         };
         if has_older {
             self.mark_superseded(row);
+        }
+        replaced
+    }
+
+    /// Put the cell back after a write whose append failed and was cleaned up:
+    /// a cell on a version nobody wrote refuses every transaction that read the
+    /// row before it. `replaced` is what
+    /// [`publish_cell_sync`](Self::publish_cell_sync) returned.
+    ///
+    /// For a writer that holds the row alone. The drain can still replay an
+    /// older commit of the row meanwhile; a cell below that one would hide it,
+    /// so the cell stays then, as it does after a newer version. A version too
+    /// high only costs a conflict: a read that misses it falls back.
+    pub(in crate::mvcc_store) fn take_back_cell(
+        &self,
+        key: RecordKey,
+        attempted: u64,
+        replaced: Option<(u64, bool)>,
+    ) {
+        let scc::hash_map::Entry::Occupied(mut e) = self.inner.cells.entry_sync(key) else {
+            return;
+        };
+        let cell = e.get_mut();
+        if cell.version != attempted || cell.overtook {
+            return;
+        }
+        match replaced {
+            Some((version, removed)) => {
+                cell.version = version;
+                cell.removed = removed;
+                // What stood below this one is forgotten.
+                cell.overtook = true;
+            }
+            // The version was not known before: it is unknown again.
+            None if cell.reserved_by == 0 => {
+                let _ = e.remove_entry();
+            }
+            None => {
+                cell.version = 0;
+                cell.removed = false;
+            }
         }
     }
 

@@ -1,13 +1,180 @@
+//! The version log for many rows at once: their timelines, and the versions of
+//! the rows that a read has returned.
+
 use bytes::Bytes;
+use futures::future::try_join_all;
 use futures::StreamExt;
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::DbResult;
+use shamir_storage::types::RecordKey;
 use shamir_tunables::store_defaults::HISTORY_SCAN_BATCH;
 
 use super::super::{ts_key, MvccStore};
 use super::mvcc_gc::decode_commit_time;
 use super::version_entry::VersionEntry;
+use crate::repo_tx_gate::SnapshotGuard;
 use crate::version_codec::{decode_version_key, encode_version_key};
+
+/// Rows whose version is looked up in the log at once.
+const LOOKUPS_AT_ONCE: usize = 16;
+
+/// Entries asked per trip when walking back from the newest version of a row.
+const WALK_BACK_BATCH: usize = 4;
+const WALK_BACK_MAX_BATCH: usize = 64;
+
+/// When a read was made whose versions are asked for.
+#[derive(Clone, Copy, Debug)]
+pub enum ReadSince {
+    /// After this version was the committed one, which is pinned since.
+    After(u64),
+    /// As of this version, in a transaction.
+    AsOf(u64),
+}
+
+impl MvccStore {
+    /// Keep the versions that a read beginning now can meet, for
+    /// [`versions_of_read`](Self::versions_of_read).
+    pub fn pin_current(&self) -> SnapshotGuard {
+        let gate = &self.inner.gate;
+        gate.pin_scan(|| gate.last_committed())
+    }
+
+    /// The versions of the rows a read returned, in their order: not
+    /// [`version_of`](Self::version_of) them, which can be newer.
+    ///
+    /// With the bytes the read returned for a row that had a version above that
+    /// of `read` by then. Bytes that no version has are not stored yet: they
+    /// count as the row of that version.
+    ///
+    /// Rows with no supplied bytes and a cached version at or before `read`
+    /// cost nothing. A missing cell needs one history seek; supplied bytes may
+    /// require a backward walk through that row's later versions.
+    /// Not [`history_of_many`](Self::history_of_many), which reads all rows
+    /// between the first and the last one.
+    pub async fn versions_of_read(
+        &self,
+        read: ReadSince,
+        rows: &[(&[u8], Option<Bytes>)],
+    ) -> DbResult<Vec<u64>> {
+        let (ReadSince::After(since) | ReadSince::AsOf(since)) = read;
+        let mut versions = Vec::with_capacity(rows.len());
+        let mut unknown = Vec::new();
+        for (at, (key, bytes)) in rows.iter().enumerate() {
+            let known = self.version_of(key);
+            if bytes.is_some() || known == 0 || known > since {
+                unknown.push(at);
+            }
+            versions.push(known);
+        }
+        for some in unknown.chunks(LOOKUPS_AT_ONCE) {
+            let found = try_join_all(some.iter().map(|&at| {
+                let (key, bytes) = &rows[at];
+                self.version_of_read(read, since, key, bytes.as_ref())
+            }));
+            for (&at, version) in some.iter().zip(found.await?) {
+                versions[at] = version;
+            }
+        }
+        Ok(versions)
+    }
+
+    async fn version_of_read(
+        &self,
+        read: ReadSince,
+        since: u64,
+        key: &[u8],
+        bytes: Option<&Bytes>,
+    ) -> DbResult<u64> {
+        // The newest one with the bytes: a write that compares with an older one
+        // would be refused for nothing.
+        if let (ReadSince::After(_), Some(bytes)) = (read, bytes) {
+            if let Some(version) = self.newest_version_with(key, since, bytes).await? {
+                return Ok(version);
+            }
+        }
+        let (version, value) = self.get_at_versioned(key, since).await?;
+        // Only now, as the row can have been written many times since then.
+        if let (ReadSince::AsOf(_), Some(bytes)) = (read, bytes) {
+            if value.as_ref() != Some(bytes) {
+                if let Some(version) = self.newest_version_with(key, since, bytes).await? {
+                    return Ok(version);
+                }
+            }
+        }
+        if version > 0 {
+            // A write compares with the cell, which a row not written since the
+            // open does not have.
+            self.seed_version(RecordKey::from_slice(key), version).await;
+        }
+        Ok(version)
+    }
+
+    /// The newest version of `key` above `since` with these bytes. Walks back
+    /// from the newest one: it reads what was written since, and no other row.
+    async fn newest_version_with(
+        &self,
+        key: &[u8],
+        since: u64,
+        bytes: &Bytes,
+    ) -> DbResult<Option<u64>> {
+        // Before the log, for the reason in `history_of`.
+        let undrained = self
+            .inner
+            .overlay
+            .versions_of(key)
+            .into_iter()
+            .rev()
+            .take_while(|(version, _)| *version > since)
+            .find(|(_, value)| value == bytes)
+            .map(|(version, _)| version);
+        let above = undrained.unwrap_or(since).saturating_add(1);
+        if since == u64::MAX && undrained.is_none() {
+            return Ok(None);
+        }
+        let mut upper = u64::MAX;
+        let mut batch_size = WALK_BACK_BATCH;
+        loop {
+            let mut newer = self.inner.history.iter_range_stream_reverse(
+                Some(encode_version_key(key, above)),
+                Some(encode_version_key(key, upper)),
+                batch_size,
+            );
+            let mut oldest = None;
+            while let Some(batch) = newer.next().await {
+                for (physical, value) in batch? {
+                    if let Some((original, version)) = decode_version_key(&physical) {
+                        if original != key {
+                            continue;
+                        }
+                        oldest = Some(oldest.map_or(version, |old: u64| old.min(version)));
+                        if value.as_ref() == bytes.as_ref() {
+                            return Ok(Some(version));
+                        }
+                    }
+                }
+                if oldest.is_some() && batch_size < WALK_BACK_MAX_BATCH {
+                    break;
+                }
+            }
+            if batch_size == WALK_BACK_MAX_BATCH {
+                break;
+            }
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if oldest <= above {
+                break;
+            }
+            // The range bounds are inclusive; continue strictly below the
+            // oldest version returned to avoid rereading that page boundary.
+            upper = oldest.saturating_sub(1);
+            if batch_size < WALK_BACK_MAX_BATCH {
+                batch_size = (batch_size * 2).min(WALK_BACK_MAX_BATCH);
+            }
+        }
+        Ok(undrained)
+    }
+}
 
 /// Read timelines in input order, including duplicate keys. Each sorted,
 /// bounded-size group uses one inclusive archive range; gaps between keys

@@ -1,8 +1,10 @@
+use super::index_rename_start::HashRename;
 use super::TableManager;
 use futures::StreamExt;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::index_keys::build_index_key_from_record;
 use shamir_storage::error::DbResult;
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::time::unix_millis;
 use shamir_types::types::common::{new_map, TMap};
 use shamir_types::types::record_id::RecordId;
@@ -16,6 +18,18 @@ impl TableManager {
         &self,
         name: &str,
         paths: &[&str],
+        permit: &RepoWritePermit,
+    ) -> DbResult<()> {
+        on_heap(|| self.create_index_for(name, paths, None, permit)).await
+    }
+
+    /// `rename`: begins under the barrier of the build, right before the new
+    /// index is registered.
+    pub(in crate::table_manager) async fn create_index_for(
+        &self,
+        name: &str,
+        paths: &[&str],
+        rename: Option<&HashRename<'_>>,
         permit: &RepoWritePermit,
     ) -> DbResult<()> {
         self.write_domain.debug_check_permit(permit);
@@ -57,7 +71,7 @@ impl TableManager {
         // table or a directly-constructed test table), fall back to the whole-barrier
         // path below.
         let result = match self
-            .phase_b_a_backfill(name, index_def.clone(), 1000, permit)
+            .phase_b_a_backfill_for(name, index_def.clone(), 1000, rename, permit)
             .await?
         {
             Some(phase_ba) => {
@@ -77,11 +91,11 @@ impl TableManager {
                 // table. See `TableManager::begin_write_barrier` and
                 // `writer_drain_barrier`'s "F-70" doc section.
                 let (_barrier, _uwl_guard) = self
-                    .begin_write_barrier_admitted(
+                    .begin_build_barrier_admitted(
                         shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE,
                         permit,
                     )
-                    .await;
+                    .await?;
                 self.write_domain.sync_wal().await?;
                 // R0-C (#1010): cross-family name-uniqueness preflight, done WHILE
                 // holding `ddl_admission` (via the barrier above) — see
@@ -96,6 +110,9 @@ impl TableManager {
                         "index '{name}' already exists on this table (possibly in a different \
                          index family — names are unique per table across all families)"
                     )));
+                }
+                if let Some(rename) = rename {
+                    rename.begin().await?;
                 }
                 // F-78 (#905): stream the backfill instead of materializing the WHOLE
                 // table into a `Vec<(RecordId, InnerValue)>`. `list_stream` already
@@ -177,11 +194,11 @@ impl TableManager {
         // Tables without unique indexes pay this harmlessly (no contention);
         // this is a low-frequency DDL operation.
         let (_barrier, _uwl_guard) = self
-            .begin_write_barrier_admitted(
+            .begin_build_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::UNIQUE_INDEX_CREATE,
                 permit,
             )
-            .await;
+            .await?;
         self.write_domain.sync_wal().await?;
         self.create_unique_index_body(name, paths, permit).await
     }

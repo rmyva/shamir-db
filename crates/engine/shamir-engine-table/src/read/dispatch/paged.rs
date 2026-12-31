@@ -22,7 +22,7 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 
 use crate::read::execution::dispatch::{
-    collect_versions, is_select_all, is_select_simple, DynBatchStream,
+    collect_versions, is_select_all, is_select_simple, note_row_version, DynBatchStream,
 };
 use crate::read::numeric_row::{field_projection_row, typed_row, RowContract};
 
@@ -157,7 +157,7 @@ impl TableManager {
         // FG-2: track which RecordId survived filter+pagination so we can
         // emit a parallel `versions` array when `with_version == true`.
         // Only populated when an MvccStore backs this table.
-        let tracking_versions = query.with_version && self.mvcc_store_ref().is_some();
+        let tracking_versions = ctx.row_versions.is_some();
         let mut version_ids: Vec<RecordId> = if tracking_versions {
             Vec::with_capacity(16)
         } else {
@@ -203,6 +203,7 @@ impl TableManager {
                                         meter.charge_record(&row)?;
                                     }
                                     if tracking_versions {
+                                        note_row_version(ctx, *id, cow);
                                         version_ids.push(*id);
                                     }
                                     result.push(row);
@@ -216,6 +217,7 @@ impl TableManager {
                                     meter.charge_record(&row)?;
                                 }
                                 if tracking_versions {
+                                    note_row_version(ctx, *id, cow);
                                     version_ids.push(*id);
                                 }
                                 result.push(row);
@@ -300,11 +302,7 @@ impl TableManager {
             },
         )
         .with_pagination(pagination)
-        .with_versions(collect_versions(
-            query.with_version,
-            self.mvcc_store_ref(),
-            &version_ids,
-        ))
+        .with_versions(collect_versions(ctx, &version_ids).await?)
         .with_corrupt_records(corrupt))
     }
 
@@ -375,7 +373,7 @@ impl TableManager {
         let mut has_next = false;
         let mut done = false;
         // FG-2: track per-result RecordId for `with_version` reporting.
-        let tracking_versions = query.with_version && self.mvcc_store_ref().is_some();
+        let tracking_versions = ctx.row_versions.is_some();
         let mut version_ids: Vec<RecordId> = if tracking_versions {
             Vec::with_capacity(16)
         } else {
@@ -444,6 +442,7 @@ impl TableManager {
                                 meter.charge_record(&record)?;
                             }
                             if tracking_versions {
+                                note_row_version(ctx, *id, cow);
                                 version_ids.push(*id);
                             }
                             result.push(record);
@@ -482,6 +481,7 @@ impl TableManager {
                                 meter.charge_record(&record)?;
                             }
                             if tracking_versions {
+                                note_row_version(ctx, *id, cow);
                                 version_ids.push(*id);
                             }
                             result.push(record);
@@ -523,6 +523,7 @@ impl TableManager {
                             meter.charge_record(&row)?;
                         }
                         if tracking_versions {
+                            note_row_version(ctx, *id, cow);
                             version_ids.push(*id);
                         }
                         result.push(row);
@@ -570,11 +571,7 @@ impl TableManager {
             },
         )
         .with_pagination(pagination)
-        .with_versions(collect_versions(
-            query.with_version,
-            self.mvcc_store_ref(),
-            &version_ids,
-        ))
+        .with_versions(collect_versions(ctx, &version_ids).await?)
         .with_corrupt_records(corrupt))
     }
 }

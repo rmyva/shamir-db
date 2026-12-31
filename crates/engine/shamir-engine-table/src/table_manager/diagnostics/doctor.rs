@@ -578,7 +578,7 @@ impl TableManager {
     /// 3. Recount the counter from the data store.
     /// 4. Heal stuck index2 backends.
     pub async fn repair(&self) -> DbResult<RepairReport> {
-        let permit = self.admit().await?;
+        let permit = self.admit_for_build("the repair").await?;
         self.repair_admitted(&permit).await
     }
 
@@ -601,11 +601,11 @@ impl TableManager {
         // serialises `repair` with other DDL (F-3, #1030); any one bit does.
         // The index managers called under it do not take it again.
         let (_barrier, _uwl_guard) = self
-            .begin_write_barrier_admitted(
+            .begin_build_barrier_admitted(
                 shamir_index::base_index::write_barrier_flags::REGULAR_INDEX_CREATE,
                 permit,
             )
-            .await;
+            .await?;
         self.write_domain.sync_wal().await?;
 
         self.rebuild_indexes_for_repair(&regular_defs, &unique_defs, &sorted_defs)

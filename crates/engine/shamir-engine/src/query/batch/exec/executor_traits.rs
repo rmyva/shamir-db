@@ -16,6 +16,7 @@ use shamir_query_types::CallOp;
 use shamir_storage::error::DbResult;
 use shamir_tx::{CancelHandle, CancelState};
 use shamir_types::access::Actor;
+use std::future::Future;
 use std::sync::Arc;
 
 pub use crate::table::TableResolver;
@@ -87,6 +88,19 @@ impl CommitClaim {
                 Err(BatchError::Cancelled)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// The answer of `wait`, or `Cancelled` when the request is given up first.
+    /// `wait` is dropped then: it must not have changed anything yet.
+    pub async fn unless_given_up<T>(&self, wait: impl Future<Output = T>) -> Result<T, BatchError> {
+        let Some(handle) = &self.0 else {
+            return Ok(wait.await);
+        };
+        tokio::select! {
+            biased;
+            _ = handle.wait_given_up() => Err(BatchError::Cancelled),
+            answer = wait => Ok(answer),
         }
     }
 }
