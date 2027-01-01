@@ -960,7 +960,7 @@ export declare class ShamirClient {
   /** What the new key signs for `addAuthKey`. */
   authKeyEnrollmentTranscript(
     publicKey: Uint8Array,
-    challenge: AuthKeyEnrollmentChallenge,
+    challenge: Omit<AuthKeyEnrollmentChallenge, 'kind' | 'user'>,
     options?: AuthKeyListOptions,
   ): Buffer;
   addAuthKey(

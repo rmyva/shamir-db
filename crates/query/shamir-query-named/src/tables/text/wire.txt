@@ -52,10 +52,10 @@ enum DbResponse tag=kind
 - 25 cancel_outcome struct | 0 outcome CancelOutcome
 - 26 status struct | 0 status OperatorStatus
 - 27 record struct | 0 record QueryRecord
-- 28 auth_keys_listed struct | 0 keys Vec<AuthKeyView> | 1 user Option<String>
-- 29 auth_key_enrollment_challenge struct | 0 challenge_id String | 1 nonce Vec<u8> with=serde_bytes | 2 expires_at_ns u64 | 3 user Option<String>
-- 30 auth_key_added struct | 0 key AuthKeyView | 1 user Option<String>
-- 31 auth_key_revoked struct | 0 kid String | 1 user Option<String>
+- 28 auth_keys_listed struct | 0 keys Vec<AuthKeyView> | 1 user Option<String> default;skip=Option::is_none
+- 29 auth_key_enrollment_challenge struct | 0 challenge_id String | 1 nonce Vec<u8> with=serde_bytes | 2 expires_at_ns u64 | 3 user Option<String> default;skip=Option::is_none
+- 30 auth_key_added struct | 0 key AuthKeyView | 1 user Option<String> default;skip=Option::is_none
+- 31 auth_key_revoked struct | 0 kid String | 1 user Option<String> default;skip=Option::is_none
 - 32 sessions_ended newtype | 0 0 SessionsEnded
 - 33 rest_session_opened struct | 0 handle Vec<u8> with=serde_bytes | 1 generation u64 | 2 generation_nonce Vec<u8> with=serde_bytes | 3 certificate_sha256 Vec<u8> with=serde_bytes | 4 expires_at_ns u64 | 5 query_version_min Option<u8> | 6 query_version_max Option<u8>
 - 34 rest_nonces_issued struct | 0 nonces Vec<u8> with=serde_bytes | 1 ttl_ms u32

@@ -1301,7 +1301,15 @@
        "name": "user",
        "wire": "user",
        "type": "Option<String>",
-       "serde": []
+       "serde": [
+        {
+         "name": "default"
+        },
+        {
+         "name": "skip_serializing_if",
+         "value": "Option::is_none"
+        }
+       ]
       }
      ]
     },
@@ -1339,7 +1347,15 @@
        "name": "user",
        "wire": "user",
        "type": "Option<String>",
-       "serde": []
+       "serde": [
+        {
+         "name": "default"
+        },
+        {
+         "name": "skip_serializing_if",
+         "value": "Option::is_none"
+        }
+       ]
       }
      ]
     },
@@ -1360,7 +1376,15 @@
        "name": "user",
        "wire": "user",
        "type": "Option<String>",
-       "serde": []
+       "serde": [
+        {
+         "name": "default"
+        },
+        {
+         "name": "skip_serializing_if",
+         "value": "Option::is_none"
+        }
+       ]
       }
      ]
     },
@@ -1381,7 +1405,15 @@
        "name": "user",
        "wire": "user",
        "type": "Option<String>",
-       "serde": []
+       "serde": [
+        {
+         "name": "default"
+        },
+        {
+         "name": "skip_serializing_if",
+         "value": "Option::is_none"
+        }
+       ]
       }
      ]
     },

@@ -701,7 +701,7 @@ export class ShamirClient {
   /** What the new key signs for `addAuthKey`: this session's server and account (or `forUser`). */
   authKeyEnrollmentTranscript(
     publicKey: Uint8Array,
-    challenge: AuthKeyEnrollmentChallenge,
+    challenge: Omit<AuthKeyEnrollmentChallenge, 'user'>,
     options?: AuthKeyListOptions,
   ): Uint8Array {
     const account = options?.forUser ?? this._normalizedUser;

@@ -50,10 +50,10 @@ pub(super) fn plan_outcome(
             return (id, None, Err(err));
         }
     }
+    if let Err(err) = with_session(shell, mode, session, runtime, needs_db, ctx) {
+        return (id, Some(op), Err(err));
+    }
     if exact_drop_confirmation {
-        if let Err(err) = with_session(shell, mode, session, runtime, needs_db, ctx) {
-            return (id, Some(op), Err(err));
-        }
         let Some((profile, client)) = session.as_ref().and_then(|state| state.live.as_ref()) else {
             return (id, Some(op), Err(ShellError::Connection));
         };
@@ -151,7 +151,9 @@ fn answer(mode: Mode, guard: &Guard, ctx: &mut Ctx<'_>) -> Result<(), ShellError
             }
             ctx.confirm(mode, *yes, CONFIRM_PROMPT)
         }
-        Guard::UserDrop { yes, .. } => ctx.confirm(mode, *yes, CONFIRM_PROMPT),
+        // Interactively `plan_outcome` asks for the stored name instead.
+        Guard::UserDrop { yes: true, .. } => Ok(()),
+        Guard::UserDrop { yes: false, .. } => Err(ShellError::ConfirmationRequired),
     }
 }
 
