@@ -181,18 +181,28 @@ export class RequestChannel {
     if (this.terminalError === undefined || this.terminalError instanceof ConnectionLostError) {
       this.terminalError = error;
     }
+    const terminal = this.terminalError;
+    this.rejectAll((slot) => (lostWrite(slot)
+      ? new ConnectionLostError(terminal, true)
+      : terminal));
     this.endSubscriptions();
     void this.framer.close().catch(() => undefined);
   }
 
   /** Round-trip one `DbRequest` and return the decoded `DbResponse`. */
-  send(req: object, options?: CallOptions, expectedResponse?: ExpectedResponse): Promise<Reply> {
+  send(
+    req: object,
+    options?: CallOptions,
+    expectedResponse?: ExpectedResponse,
+    /** Internal deadline override in milliseconds; used to bound keepalive. */
+    deadlineMs?: number,
+  ): Promise<Reply> {
     const signal = options?.signal;
     if (signal?.aborted) return Promise.reject(new ShamirAbortError(signal.reason, false));
     const repeatable = isRepeatable(req as Record<string, unknown>);
     const call: Call = { signal, sent: false };
     return abortable(call, repeatable, this.numeric.send(req, (r, absent, ready) =>
-      this.roundtrip(r, absent, repeatable, call, expectedResponse, ready)));
+      this.roundtrip(r, absent, repeatable, call, expectedResponse, ready, deadlineMs)));
   }
 
   /**
@@ -235,6 +245,7 @@ export class RequestChannel {
     call: Call,
     expectedResponse: ExpectedResponse | undefined,
     ready?: { op: string },
+    deadlineMs?: number,
   ): Promise<Reply> {
     if (this.terminalError !== undefined) return Promise.reject(this.terminalError);
     if (call.signal?.aborted) {
@@ -257,7 +268,7 @@ export class RequestChannel {
       };
 
       // Without a deadline a lost reply would hang the caller forever.
-      const limit = requestDeadline(this.requestTimeoutMs, req);
+      const limit = deadlineMs ?? requestDeadline(this.requestTimeoutMs, req);
       if (limit > 0) {
         slot.timer = setTimeout(() => {
           if (this.pending.get(rid) === slot) {
@@ -285,8 +296,6 @@ export class RequestChannel {
         if (slot.dropped) return;
         const sequence = this.sequence.claim();
         claimed = true;
-        slot.sent = true;
-        call.sent = true;
         const frame = await signProofRequestFrame(
           this.platform,
           {
@@ -300,6 +309,20 @@ export class RequestChannel {
           },
           this.session.holder,
         );
+        // A keepalive timeout can make the channel terminal while signing is
+        // suspended. Do not let that already-claimed request leave afterwards.
+        if (this.terminalError !== undefined) throw this.terminalError;
+        if (slot.dropped) {
+          // Its sequence was claimed, so abandoning the frame leaves a gap.
+          const lost = new ConnectionLostError('request abandoned after sequence claim', false);
+          this.closed = true;
+          this.fail(lost);
+          throw lost;
+        }
+        // From this point a concurrent channel loss must account for the
+        // frame being handed to the transport as potentially sent.
+        slot.sent = true;
+        call.sent = true;
         try {
           this.framer.send(encodeProofRequestFrame(frame.authenticatedBytes, frame.proof));
         } catch (err) {
@@ -320,7 +343,6 @@ export class RequestChannel {
         if (claimed && this.terminalError === undefined) {
           if (err instanceof ConnectionLostError) {
             this.closed = true;
-            this.rejectAll((other) => new ConnectionLostError(err.cause, lostWrite(other)));
             this.fail(err);
           } else {
             const terminal = Object.assign(
@@ -347,7 +369,6 @@ export class RequestChannel {
         frameBytes = await this.framer.recv();
       } catch (err) {
         this.closed = true;
-        // Every later call names the same loss, and nothing of it is sent.
         this.terminalError ??= new ConnectionLostError(err, false);
         this.rejectAll((slot) => new ConnectionLostError(err, lostWrite(slot)));
         this.endSubscriptions();
@@ -481,6 +502,9 @@ export class RequestChannel {
   private rejectAll(error: (slot: PendingRequest) => Error): void {
     for (const waiter of this.pending.values()) {
       if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      // A request that has not started on the serialized send chain must not
+      // leave after the channel becomes terminal.
+      waiter.dropped = true;
       waiter.reject(error(waiter));
     }
     this.pending.clear();

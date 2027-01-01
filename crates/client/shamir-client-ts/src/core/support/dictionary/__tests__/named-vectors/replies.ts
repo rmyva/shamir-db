@@ -27,7 +27,7 @@ import { tag } from './tags.js';
 
 export interface ReplyCase {
   readonly name: string;
-  /** Name of the `request` row it answers; that request uses the full dictionary. */
+  /** Name of the `request` row it answers. */
   readonly answers: string;
   readonly covers: readonly string[];
   readonly reply: Uint8Array;
@@ -256,7 +256,15 @@ const schemaOf = (...rules: WireValue[]): Uint8Array =>
 
 const found = (age: number): WireValue => map([[0, records(whole([[1n, 'x'], [3n, age]]))]]);
 
+const groupedReply = batch(records(columns(['Paris', 'Rome', 3])), records(), records());
+
 const own: readonly ReplyCase[] = [
+  {
+    name: 'reply grouped aliases',
+    answers: 'read grouped city keys under distinct aliases',
+    covers: ['Row:projection'],
+    reply: groupedReply,
+  },
   {
     name: 'reply with every kind of value',
     answers: 'read everything',
@@ -437,12 +445,19 @@ export function refusalOf(kind: string, error: ShamirDbError): Members {
 
 /** What the client gives the sender of `request` for `reply`. */
 export async function answerTo(request: object, reply: Uint8Array): Promise<unknown> {
+  const dictionary = reply === groupedReply ? 'empty' : 'full';
+  const cache = cacheOf(dictionary);
   const client = createNumericExecutor({
     execute: async () => {
+      // The read-only refresh for home and work returns an unchanged empty dictionary.
+      if (dictionary === 'empty') {
+        const incarnation = cache.incarnationOf('app', 'main')!;
+        return batch(records(map([[21, numbered([60, incarnation, 0, []])]])));
+      }
       throw new Error('the reply has an id that is not in the dictionary');
     },
     request: async () => reply,
-  }, cacheOf('full'));
+  }, cache);
   try {
     return await client.request(request);
   } catch (error) {
@@ -458,7 +473,7 @@ export async function replyRow({ name, answers, covers, reply }: ReplyCase, requ
     name,
     kind: 'reply',
     db: 'app',
-    dictionary: 'full',
+    dictionary: reply === groupedReply ? 'empty' : 'full',
     request: answers,
     covers,
     named: tag(await answerTo(request, reply), 'reply'),

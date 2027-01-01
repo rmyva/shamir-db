@@ -3,6 +3,7 @@
 //! a final one.
 
 use shamir_engine::table::ddl_op_log;
+use shamir_engine::table::index2_backfill_hook::BackfillPauseHook;
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl;
 use shamir_query_types::batch::{BatchOp, BatchRequest};
@@ -16,7 +17,7 @@ use shamir_storage::error::DbError;
 use shamir_storage::types::{RecordKey, Store};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
@@ -236,6 +237,63 @@ async fn a_refused_rename_can_be_sent_again() {
         );
         assert!(table.index_exists(new_name).await);
     }
+}
+
+/// A regular RENAME refused by Phase D clears the matching InProgress record,
+/// so the identical request id can reach the public dispatch path again.
+#[tokio::test]
+async fn regular_busy_rename_retries_through_dispatch_with_same_request_id() {
+    let (shamir, table) = db_with_index().await;
+    let db = shamir.get_db("testdb").unwrap();
+    let repo = db.get_repo("main").unwrap();
+    let gate = repo.tx_gate().await.unwrap();
+    let op_id = RecordId::new();
+    let request = rename("by_city", "by_city_new", op_id);
+    let phase_d = Arc::new(BackfillPauseHook::new());
+    table.set_phase_d_pause_hook(Some(Arc::clone(&phase_d)));
+
+    let first_shamir = shamir.clone();
+    let first_request = request.clone();
+    let mut first =
+        tokio::spawn(async move { first_shamir.execute("testdb", &first_request).await });
+    tokio::select! {
+        result = &mut first => panic!("rename returned before Phase D paused: {result:?}"),
+        _ = phase_d.wait_until_parked() => {}
+    }
+    assert!(matches!(
+        state(&table, op_id).await,
+        Some(DdlOpState::InProgress)
+    ));
+
+    let mut orphan = gate.assign_next_version_guarded();
+    let orphan_version = orphan.version();
+    orphan.wal_accepted();
+    drop(orphan);
+    phase_d.release();
+
+    let first_error = first.await.unwrap().unwrap_err();
+    assert!(
+        format!("{first_error:?}").contains("commit that broke off"),
+        "expected the Phase D ServerBusy refusal, got {first_error:?}"
+    );
+    // The test created the orphan directly, so model the drainer settling its
+    // ticket after the refusal point; no wall-clock wait is involved.
+    gate.complete_orphaned_post_wal(orphan_version);
+    gate.forget_orphaned_post_wal(orphan_version);
+    assert!(table.index_exists("by_city").await);
+    assert!(!table.index_exists("by_city_new").await);
+    assert_eq!(state(&table, op_id).await, None);
+
+    // The hook is table-scoped, so remove it before the same request retries
+    // Phase D; otherwise the retry would park at the old rendezvous again.
+    table.set_phase_d_pause_hook(None);
+    shamir.execute("testdb", &request).await.unwrap();
+    assert!(!table.index_exists("by_city").await);
+    assert!(table.index_exists("by_city_new").await);
+    assert!(matches!(
+        state(&table, op_id).await,
+        Some(DdlOpState::Succeeded { .. })
+    ));
 }
 
 /// Nothing is to be done, and that is a success. Red while such a rename stayed

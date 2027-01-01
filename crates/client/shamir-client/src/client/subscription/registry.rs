@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use shamir_collections::THasher;
@@ -39,19 +39,23 @@ fn data_len(env: &PushEnvelope) -> usize {
 
 /// Per-subscription routing state. One map entry per subscription id, so
 /// every transition is a single atomic per-key operation.
+struct Early {
+    items: VecDeque<PushEnvelope>,
+    /// Number of envelopes retained before the first early loss.
+    gap_at: Option<usize>,
+}
+
 enum RouteState {
-    /// Pushes that arrived before the subscription registered, in arrival
-    /// order. Flushed to the registering channel under the entry guard.
-    Early(VecDeque<PushEnvelope>),
+    /// Pushes that arrived before registration, in arrival order.
+    Early(Early),
     /// Registered route and its single-shot termination channel.
     Live {
         sender: PushSender,
         terminal: oneshot::Sender<SubEnd>,
+        strict: bool,
     },
     /// The handle was dropped: late pushes are discarded, outside the budget.
-    /// The field is the ring slot of the id's mark in `marks`, so a later
-    /// close that displaces a *stale* mark of the same id (the ring wrapped
-    /// past a newer mark) does not evict the entry.
+    /// The field is the ring slot of the id's mark in `marks`.
     Closed(usize),
 }
 
@@ -78,6 +82,9 @@ enum RouteState {
 /// global snapshot; correctness comes from the post-operation re-read.
 pub(crate) struct SubscriptionRegistry {
     map: scc::HashMap<u64, RouteState, THasher>,
+    /// Bounded ids that lost pushes before an early queue could be allocated.
+    /// Access is serialized with the corresponding `map` entry guard.
+    loss_marks: scc::HashMap<u64, (), THasher>,
     early_total: AtomicUsize,
     early_bytes: AtomicUsize,
     /// Ids of the latest marks; the slot being overwritten names the mark to
@@ -86,6 +93,8 @@ pub(crate) struct SubscriptionRegistry {
     mark_cursor: AtomicUsize,
     dropped_full: AtomicUsize,
     terminal_only: AtomicUsize,
+    loss_marks_held: AtomicUsize,
+    loss_marks_saturated: AtomicBool,
     closed: Arc<ClosedState>,
 }
 
@@ -95,6 +104,7 @@ impl SubscriptionRegistry {
     pub(crate) fn new(closed: Arc<ClosedState>) -> Self {
         Self {
             map: scc::HashMap::with_hasher(THasher::default()),
+            loss_marks: scc::HashMap::with_hasher(THasher::default()),
             early_total: AtomicUsize::new(0),
             early_bytes: AtomicUsize::new(0),
             marks: (0..CLOSED_MARKS_CAP)
@@ -103,6 +113,8 @@ impl SubscriptionRegistry {
             mark_cursor: AtomicUsize::new(0),
             dropped_full: AtomicUsize::new(0),
             terminal_only: AtomicUsize::new(0),
+            loss_marks_held: AtomicUsize::new(0),
+            loss_marks_saturated: AtomicBool::new(false),
             closed,
         }
     }
@@ -135,17 +147,19 @@ impl SubscriptionRegistry {
             .is_ok()
     }
 
-    fn release(&self, items: &VecDeque<PushEnvelope>) {
-        if items.is_empty() {
+    fn release(&self, items: &Early) {
+        if items.items.is_empty() {
             return;
         }
-        let bytes: usize = items.iter().map(data_len).sum();
+        let bytes: usize = items.items.iter().map(data_len).sum();
         let ordinary = items
+            .items
             .iter()
             .filter(|env| env.push != PushKind::Closed)
             .count();
         let old = self.early_total.fetch_sub(ordinary, Ordering::AcqRel);
         if items
+            .items
             .front()
             .is_some_and(|env| env.push == PushKind::Closed)
         {
@@ -188,6 +202,44 @@ impl SubscriptionRegistry {
         }
     }
 
+    fn record_loss(early: &mut Early) {
+        early.gap_at.get_or_insert(early.items.len());
+    }
+
+    /// Record the first loss for a vacant id in a separately bounded map.
+    /// The caller holds that id's entry guard in `map`, serializing this with
+    /// registration and all other pushes for the id.
+    fn mark_vacant_loss(&self, id: u64) {
+        if self.loss_marks.contains_sync(&id) {
+            return;
+        }
+        let admitted = self
+            .loss_marks_held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < CLOSED_MARKS_CAP).then_some(held + 1)
+            })
+            .is_ok();
+        if !admitted {
+            self.loss_marks_saturated.store(true, Ordering::Release);
+        }
+        if admitted && self.loss_marks.insert_sync(id, ()).is_err() {
+            self.loss_marks_held.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn remove_loss_mark(&self, id: u64) -> bool {
+        if self.loss_marks.remove_sync(&id).is_some() {
+            let _ =
+                self.loss_marks_held
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                        held.checked_sub(1)
+                    });
+            true
+        } else {
+            false
+        }
+    }
+
     /// Route one push to a live route. Returns eviction info when the route
     /// was ended here by a `Closed` frame: the route is retired regardless of
     /// queue room (with room the frame flows through the channel; when full
@@ -201,9 +253,30 @@ impl SubscriptionRegistry {
         state: &mut RouteState,
         env: PushEnvelope,
     ) -> Option<(usize, u64)> {
-        let RouteState::Live { sender, terminal } = state else {
+        let RouteState::Live {
+            sender,
+            terminal,
+            strict,
+        } = state
+        else {
             return None;
         };
+        if *strict && env.push != PushKind::Closed {
+            match sender.try_send(env) {
+                Ok(()) => return None,
+                Err(mpsc::error::TrySendError::Closed(_)) => return None,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let (dummy, _) = oneshot::channel();
+                    let terminal = std::mem::replace(terminal, dummy);
+                    let _ = terminal.send(SubEnd::Overflow);
+                    let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
+                    let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
+                    return Some((slot, evicted));
+                }
+            }
+        }
+        // Closed is always handled by the preserved terminal path below,
+        // including for strict registrations with a full queue.
         if env.push != PushKind::Closed {
             self.send(sender, env);
             return None;
@@ -271,8 +344,9 @@ impl SubscriptionRegistry {
                         *entry.get_mut() = RouteState::Closed(slot);
                         evicted = Some((slot, displaced));
                     }
-                } else if let RouteState::Early(items) = entry.get_mut() {
-                    if items
+                } else if let RouteState::Early(early) = entry.get_mut() {
+                    if early
+                        .items
                         .back()
                         .is_some_and(|last| last.push == PushKind::Closed)
                     {
@@ -282,17 +356,19 @@ impl SubscriptionRegistry {
                         if !self.reserve_bytes(bytes) {
                             return Err(());
                         }
-                        items.push_back(env);
-                    } else if items.len() >= EARLY_BUFFER_CAP {
+                        early.items.push_back(env);
+                    } else if early.items.len() >= EARLY_BUFFER_CAP {
                         tracing::debug!(
                             "reader_task: early buffer full for sub {id}; push dropped"
                         );
+                        Self::record_loss(early);
                     } else if self.reserve(bytes) {
-                        items.push_back(env);
+                        early.items.push_back(env);
                     } else {
                         tracing::debug!(
                             "reader_task: aggregate early buffer full; push for sub {id} dropped"
                         );
+                        Self::record_loss(early);
                     }
                 }
             }
@@ -304,20 +380,29 @@ impl SubscriptionRegistry {
                             (count < CLOSED_MARKS_CAP).then_some(count + 1)
                         })
                         .is_ok();
-                    if !admitted {
+                    if !admitted || !self.reserve_bytes(bytes) {
+                        if admitted {
+                            self.terminal_only.fetch_sub(1, Ordering::AcqRel);
+                        }
                         return Err(());
                     }
-                    if !self.reserve_bytes(bytes) {
-                        self.terminal_only.fetch_sub(1, Ordering::AcqRel);
-                        return Err(());
+                    entry.insert_entry(RouteState::Early(Early {
+                        items: VecDeque::from([env]),
+                        gap_at: None,
+                    }));
+                } else {
+                    if !self.reserve(bytes) {
+                        tracing::debug!(
+                            "reader_task: aggregate early buffer full; push for sub {id} dropped"
+                        );
+                        self.mark_vacant_loss(id);
+                        return Ok(None);
                     }
-                } else if !self.reserve(bytes) {
-                    tracing::debug!(
-                        "reader_task: aggregate early buffer full; push for sub {id} dropped"
-                    );
-                    return Ok(None);
+                    entry.insert_entry(RouteState::Early(Early {
+                        items: VecDeque::from([env]),
+                        gap_at: None,
+                    }));
                 }
-                entry.insert_entry(RouteState::Early(VecDeque::from([env])));
             }
         }
         Ok(evicted)
@@ -329,12 +414,12 @@ impl SubscriptionRegistry {
         if !self.closed.is_closed() {
             return;
         }
-        if let Some((_, RouteState::Early(items))) = self
-            .map
-            .remove_if_sync(&id, |state| matches!(state, RouteState::Early(_)))
-        {
+        if let Some((_, RouteState::Early(items))) = self.map.remove_if_sync(&id, |state| {
+            matches!(state, RouteState::Early(_) | RouteState::Closed(_))
+        }) {
             self.release(&items);
         }
+        self.remove_loss_mark(id);
     }
 
     /// Install the live route for `id`, flushing its early buffer in arrival
@@ -346,8 +431,27 @@ impl SubscriptionRegistry {
         sender: PushSender,
         terminal: oneshot::Sender<SubEnd>,
     ) -> Result<(), CloseCause> {
+        self.register_mode(id, sender, terminal, false)
+    }
+
+    pub(crate) fn register_strict(
+        &self,
+        id: u64,
+        sender: PushSender,
+        terminal: oneshot::Sender<SubEnd>,
+    ) -> Result<(), CloseCause> {
+        self.register_mode(id, sender, terminal, true)
+    }
+
+    fn register_mode(
+        &self,
+        id: u64,
+        sender: PushSender,
+        terminal: oneshot::Sender<SubEnd>,
+        strict: bool,
+    ) -> Result<(), CloseCause> {
         let terminal = self.register_precheck(terminal)?;
-        self.register_insert(id, &sender, terminal);
+        self.register_insert(id, &sender, terminal, strict);
         self.register_postcheck(id, &sender)
     }
 
@@ -364,44 +468,81 @@ impl SubscriptionRegistry {
         }
     }
 
-    fn register_insert(&self, id: u64, sender: &PushSender, terminal: oneshot::Sender<SubEnd>) {
+    fn register_insert(
+        &self,
+        id: u64,
+        sender: &PushSender,
+        terminal: oneshot::Sender<SubEnd>,
+        strict: bool,
+    ) {
+        let mut evicted = None;
         match self.map.entry_sync(id) {
             scc::hash_map::Entry::Vacant(entry) => {
-                entry.insert_entry(RouteState::Live {
-                    sender: sender.clone(),
-                    terminal,
-                });
+                let lost = self.remove_loss_mark(id);
+                let saturated = strict && self.loss_marks_saturated.load(Ordering::Acquire);
+                if strict && (lost || saturated) {
+                    let _ = terminal.send(SubEnd::Overflow);
+                    let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
+                    let displaced = self.marks[slot].swap(id, Ordering::AcqRel);
+                    entry.insert_entry(RouteState::Closed(slot));
+                    evicted = Some((slot, displaced));
+                } else {
+                    entry.insert_entry(RouteState::Live {
+                        sender: sender.clone(),
+                        terminal,
+                        strict,
+                    });
+                }
             }
             scc::hash_map::Entry::Occupied(mut entry) => {
-                let mut evicted = None;
-                let live = RouteState::Live {
-                    sender: sender.clone(),
-                    terminal,
-                };
-                // The flush runs under the entry guard: a concurrent `route`
-                // for this id waits for the guard, so buffered pushes always
-                // precede later live pushes. A buffered `closed` frame (one
-                // that arrived before registration) retires the route here
-                // exactly like `send_live` does for a live route; the frames
-                // buffered behind it are discarded.
-                if let RouteState::Early(buffered) = std::mem::replace(entry.get_mut(), live) {
+                let lost = self.remove_loss_mark(id);
+                let saturated = strict && self.loss_marks_saturated.load(Ordering::Acquire);
+                let prior = std::mem::replace(
+                    entry.get_mut(),
+                    RouteState::Live {
+                        sender: sender.clone(),
+                        terminal,
+                        strict,
+                    },
+                );
+                if let RouteState::Early(buffered) = prior {
+                    let overflow = strict && (lost || saturated || buffered.gap_at.is_some());
+                    let limit = if lost || saturated {
+                        0
+                    } else {
+                        buffered.gap_at.unwrap_or(buffered.items.len())
+                    };
                     self.release(&buffered);
-                    for env in buffered {
+                    for env in
+                        buffered
+                            .items
+                            .into_iter()
+                            .take(if strict { limit } else { usize::MAX })
+                    {
                         if let Some((slot, displaced)) = self.send_live(id, entry.get_mut(), env) {
                             *entry.get_mut() = RouteState::Closed(slot);
                             evicted = Some((slot, displaced));
                             break;
                         }
                     }
+                    if overflow && evicted.is_none() {
+                        if let RouteState::Live { terminal, .. } = entry.get_mut() {
+                            let (dummy, _) = oneshot::channel();
+                            let terminal = std::mem::replace(terminal, dummy);
+                            let _ = terminal.send(SubEnd::Overflow);
+                        }
+                        let slot =
+                            self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
+                        let displaced = self.marks[slot].swap(id, Ordering::AcqRel);
+                        *entry.get_mut() = RouteState::Closed(slot);
+                        evicted = Some((slot, displaced));
+                    }
                 }
                 drop(entry);
-                if let Some((slot, displaced)) = evicted {
-                    // The entry guard must be released before the ring
-                    // eviction touches the map again (same ordering as
-                    // `route` and `remove_owned`).
-                    self.evict_displaced(slot, displaced);
-                }
             }
+        }
+        if let Some((slot, displaced)) = evicted {
+            self.evict_displaced(slot, displaced);
         }
     }
 
@@ -409,6 +550,7 @@ impl SubscriptionRegistry {
         match self.closed.cause() {
             Some(cause) => {
                 self.remove_owned(id, sender, Some(cause.clone()));
+                self.route_cleanup(id);
                 Err(cause)
             }
             None => Ok(()),
@@ -461,9 +603,6 @@ impl SubscriptionRegistry {
         self.map.retain_sync(|_, state| {
             match state {
                 RouteState::Live { terminal, .. } => {
-                    // Move the sender out (oneshot::Sender is not Clone):
-                    // leave a throwaway channel behind — the entry is
-                    // removed anyway.
                     let (dummy, _) = oneshot::channel();
                     let _ =
                         std::mem::replace(terminal, dummy).send(SubEnd::Connection(cause.clone()));
@@ -473,6 +612,19 @@ impl SubscriptionRegistry {
             }
             false
         });
+        let mut removed = 0usize;
+        self.loss_marks.retain_sync(|_, _| {
+            removed += 1;
+            false
+        });
+        if removed > 0 {
+            let _ =
+                self.loss_marks_held
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                        held.checked_sub(removed)
+                    });
+        }
+        self.loss_marks_saturated.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -511,7 +663,7 @@ impl SubscriptionRegistry {
         if let Some(hook) = before_insert {
             hook.fire().await;
         }
-        self.register_insert(id, &sender, terminal);
+        self.register_insert(id, &sender, terminal, false);
         if let Some(hook) = after_insert {
             hook.fire().await;
         }
@@ -531,6 +683,7 @@ impl SubscriptionRegistry {
         self.map.iter_sync(|_, state| {
             if let RouteState::Early(items) = state {
                 sum += items
+                    .items
                     .iter()
                     .filter(|env| env.push != PushKind::Closed)
                     .count();

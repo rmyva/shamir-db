@@ -14,16 +14,8 @@
 //! `p1066_index2_rename_durability_tests.rs` for the proven shape this
 //! file copies.
 //!
-//! The sorted family is NOT covered by an equivalent crash-recovery test
-//! here: `SortedIndexManager`'s DROP/RENAME tombstones (`Vec<u64>` /
-//! `Vec<(u64, u64)>`) do not carry an `op_id` at all — only the terminal
-//! status write on the INLINE (no-crash) path was in this task's scope
-//! (see the brief's "Explicitly out of scope" section: the tombstone
-//! FORMAT itself, which would be needed for a sorted crash-recovery status
-//! test, is a separate, deeper change). index2 RENAME's tombstone already
-//! carries `op_id` end-to-end (#1051/#1066), so it is the one family where
-//! a real crash-recovery `SucceededViaCrashRecovery` proof is achievable
-//! within #1067's scope.
+//! Sorted DROP/RENAME use op-id-free tombstones; the open-time status
+//! reconciler checks their recovered catalogue outcomes against the op log.
 
 use std::sync::Arc;
 

@@ -192,9 +192,7 @@ same id into the new op-status log (§1.4). Concretely:
    `table_manager_index_mgmt.rs:1098-1177`), so the `op_id` is in hand at the
    exact moment the entry should be written.
 
-A client (or a *new* client instance, or an operator's monitoring tool) polling
-by `op_id` after restart then sees `SucceededViaCrashRecovery` — a coherent,
-distinguishable-from-inline-success answer.
+One post-recovery pass covers the status-only crash windows (including a crash before any tombstone was persisted) by comparing each known DROP/RENAME status with its family catalogue. Completed work becomes `SucceededViaCrashRecovery`; an unfinished `InProgress` operation becomes `Failed`. A pre-existing `Failed` sorted DROP/RENAME status is promoted to `SucceededViaCrashRecovery` only when the catalogue proves completion; otherwise it stays `Failed`. `CreateHashIndex`/`CreateUniqueHashIndex` statuses are not reconciled by that pass. Recovery differs by family: an interrupted index2 build found persisted as `Building` is dropped and rebuilt from scratch automatically at open; a regular/unique/sorted base-index build remains `Building`, planner-invisible, and requires explicit `TableManager::repair()`. An online build's surviving `InProgress` status therefore does not imply it resumes. Existing terminal history and unknown kinds remain unchanged, with no tombstone format change.
 
 ### 2.3 Worked example — #997 unique RENAME, SEVERE case
 

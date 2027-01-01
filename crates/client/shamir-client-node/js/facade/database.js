@@ -18,12 +18,42 @@ const closedByCaller = (client) => closing.add(client);
 function liveRouter({ SubscriptionRouter, native, client }) {
   const router = new SubscriptionRouter();
   const { register, unregister } = SubscriptionRouter.prototype;
+  // The SDK router exposes `has`, not its registered handler. Keep the exact
+  // registration token here so an old pump cannot overflow or unregister a
+  // replacement route for the same subscription id.
+  const routes = new Map();
 
-  const pump = async (subId, id) => {
+  const pump = async (subId, id, route) => {
+    let expected = 0n;
+    const ownsRoute = () => routes.get(id) === route && router.has(subId);
+    const overflow = () => {
+      if (!ownsRoute()) return false;
+      const handler = route.handler;
+      if (handler && typeof handler.onOverflow === 'function') {
+        // SubscriptionHandle contains observer exceptions itself. Keep any
+        // other handler exception local too: overflow is not a connection end.
+        try { handler.onOverflow.call(handler); } catch {}
+      }
+      return true;
+    };
     try {
       for (;;) {
+        if (!ownsRoute()) break;
         const frame = await typed(native.nextPush.call(client, id));
         if (frame === null) break;
+        if (frame.kind === 'overflow') {
+          overflow();
+          break;
+        }
+        // A forward jump is a local overflow, except when an explicit Gap
+        // already reports the missing sequence. Repeated seqs (Gap then
+        // Closed) are valid and are not forward jumps.
+        if (frame.seq > expected && frame.kind !== 'gap') {
+          overflow();
+          break;
+        }
+        if (frame.seq >= expected) expected = frame.seq + 1n;
+        if (!ownsRoute()) break;
         router.route({
           push: frame.kind,
           sub: id,
@@ -37,7 +67,7 @@ function liveRouter({ SubscriptionRouter, native, client }) {
       // A lost connection ends every iteration with its error.
       if (!closing.has(client)) router.end(error);
     }
-    if (router.has(subId)) router.unregister(subId);
+    if (ownsRoute()) router.unregister(subId);
   };
 
   router.register = (subId, handler) => {
@@ -48,13 +78,20 @@ function liveRouter({ SubscriptionRouter, native, client }) {
       register.call(router, subId, handler);
       return;
     }
-    native.openSubscription.call(client, id);
+    const route = { handler };
+    native.openSubscription.call(client, id, true);
+    routes.set(id, route);
     register.call(router, subId, handler);
-    pump(subId, id);
+    // Registration can synchronously flush an early overflow and detach this
+    // handler. Only start the pump if it still owns the route.
+    if (routes.get(id) !== route || !router.has(subId)) return;
+    pump(subId, id, route);
   };
   router.unregister = (subId) => {
+    const id = toU64(subId, 'subId');
+    routes.delete(id);
     unregister.call(router, subId);
-    native.closeSubscription.call(client, toU64(subId, 'subId'));
+    native.closeSubscription.call(client, id);
   };
   return router;
 }

@@ -3,9 +3,42 @@
 use crate::json::{clip, Json, Members, Place};
 use crate::lower::scope::Scope;
 use crate::lower::Lowering;
-use crate::request::{Wire, MAIN};
+use crate::request::{NameUse, Wire, MAIN};
 use crate::tables::{EnumDef, Ty, Variant};
 use crate::NamedError;
+
+/// Operations that write no record and no schema: a name nobody has written
+/// stays unknown there (`READ_FIELD_OPS` in `numeric/session.ts`). Those with a
+/// body are here because the operations inside are judged each by itself.
+const READS: [&str; 27] = [
+    "from",
+    "list",
+    "access_tree",
+    "describe_function",
+    "export_function",
+    "check_function",
+    "describe_table",
+    "describe_repo",
+    "get_table_schema",
+    "get_buffer_config",
+    "list_validators",
+    "changes_since",
+    "list_activity",
+    "list_shape_stats",
+    "read_log",
+    "read_audit",
+    "server_metrics",
+    "backup_status",
+    "export_status",
+    "list_publications",
+    "list_subscriptions",
+    "replication_status",
+    "list_journal_holds",
+    "interner_dump",
+    "subscribe",
+    "batch",
+    "for_each",
+];
 
 impl<'j> Lowering<'_, 'j> {
     pub(super) fn operation(
@@ -15,6 +48,9 @@ impl<'j> Lowering<'_, 'j> {
         scope: &Scope<'_>,
     ) -> Result<Wire<'j>, NamedError> {
         let variant = named_operation(self.enumeration("BatchOp")?, members, at)?;
+        let reads = !scope.subscription && READS.contains(&variant.name);
+        let usage = if reads { NameUse::Read } else { NameUse::Write };
+        let scope = &Scope { usage, ..*scope };
         let field = variant
             .fields
             .first()

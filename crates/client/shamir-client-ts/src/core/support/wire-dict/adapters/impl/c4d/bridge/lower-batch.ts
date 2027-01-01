@@ -299,6 +299,20 @@ export function lowerBatchOp(value: unknown, ctx: BridgeContext, lower: LowerFn)
     // `TypeError`) is the numeric dial's failure class — never a guess.
     variantTypeError('BatchOp entry carries no single discriminator key (the BatchOp adapter refuses it)');
   }
+  const restoreOperation = ctx.enterOperation?.(wire);
+  try {
+    return lowerBatchOpPayload(value, ctx, lower, wire);
+  } finally {
+    restoreOperation?.();
+  }
+}
+
+function lowerBatchOpPayload(
+  value: Record<string, unknown>,
+  ctx: BridgeContext,
+  lower: LowerFn,
+  wire: string,
+): Record<string, unknown> {
   const payloadType = payloadTypeOf(wire);
   if (BARE_U64_PAYLOADS.has(payloadType)) {
     const raw = value[wire];

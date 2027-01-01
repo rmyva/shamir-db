@@ -8,7 +8,7 @@ use shamir_query_types::wire::preflight::numeric_caps::NumericPreflightError;
 use shamir_query_types::wire::preflight::{decode_db_request, RequestDecodeError};
 use shamir_query_types::wire::DbRequest;
 
-use super::repos::{reads_only, scope_repos};
+use super::repos::scope_repos;
 use super::{encode, Collector, Lookup, Names, Resolver, Wanted, Wire};
 use crate::json::{self, Json};
 use crate::lower::{request_plan, Lowering};
@@ -25,7 +25,6 @@ const MAX_REPOS: usize = BatchLimits::CEILING.max_queries;
 pub struct NamedRequest {
     root: Json,
     scope_repos: Vec<String>,
-    reads_only: bool,
     wanted: Wanted,
     reply: Arc<RequestPlan>,
 }
@@ -52,7 +51,6 @@ pub fn parse(bytes: &[u8]) -> Result<NamedRequest, NamedError> {
 pub fn parse_with_draft(bytes: &[u8]) -> Result<(NamedRequest, DbRequest), NamedError> {
     let root = json::parse(bytes)?;
     let mut request = NamedRequest {
-        reads_only: reads_only(&root)?,
         scope_repos: scope_repos(&root)?,
         root,
         wanted: Wanted::default(),
@@ -143,7 +141,7 @@ impl NamedRequest {
     }
 
     fn lower(&self, names: &dyn Resolver) -> Result<Wire<'_>, NamedError> {
-        Lowering::new(tables()?, names, &self.scope_repos).request(&self.root, self.reads_only)
+        Lowering::new(tables()?, names, &self.scope_repos).request(&self.root)
     }
 }
 

@@ -61,7 +61,12 @@ import type {
   ShapeStatsRequest,
   StartBackupReceipt,
 } from '../types/access/operator.js';
-import { PasswordChangedError, LoggedOutError } from '../support/errors.js';
+import {
+  PasswordChangedError,
+  LoggedOutError,
+  ConnectionLostError,
+  ShamirTimeoutError,
+} from '../support/errors.js';
 import { CursorIterator } from './cursor-iterator.js';
 import type { QueryBuildable } from './cursor-iterator.js';
 import type { RotationInProgress } from '../protocol/protocol.js';
@@ -130,6 +135,8 @@ export type { CallOptions } from './api/channel.js';
 
 /** Quiet time before a ping; twice this is within the server's idle limits. */
 const DEFAULT_KEEPALIVE_MS = 180_000;
+/** How long a quiet keepalive ping may wait before the channel is considered lost. */
+const DEFAULT_KEEPALIVE_PING_TIMEOUT_MS = 30_000;
 /** How long `close` waits for the server to end the session. */
 const CLOSE_LOGOUT_MS = 5_000;
 
@@ -186,6 +193,7 @@ export class ShamirClient {
   private _keepalive: ReturnType<typeof setTimeout> | undefined;
   /** The quiet period in force (`null`/`0` = off); an unchanged value is a no-op. */
   private _keepaliveQuietMs: number | null = null;
+  private _keepaliveGeneration = 0;
 
   /**
    * Optional hook called for decoded response/error frames that carry
@@ -841,7 +849,7 @@ export class ShamirClient {
     return this.channel.pushNamer(db, op);
   }
 
-  /** Access the subscription router for registering/unregistering push handlers. */
+  /** @internal Used for session-owned subscription demuxing. */
   get subscriptions(): SubscriptionRouter {
     return this.subscriptionRouter;
   }
@@ -891,14 +899,20 @@ export class ShamirClient {
     this._keepaliveQuietMs = next;
     if (this._keepalive !== undefined) clearTimeout(this._keepalive);
     this._keepalive = undefined;
+    const generation = ++this._keepaliveGeneration;
     if (next === null) return;
     const arm = (delay: number): void => {
       this._keepalive = setTimeout(tick, delay);
       (this._keepalive as { unref?: () => void }).unref?.();
     };
+    const armAfterTraffic = (): void => {
+      if (generation !== this._keepaliveGeneration || this._keepaliveQuietMs !== next || this.channel.isClosed) return;
+      arm(Math.max(0, next - this.channel.msSinceLastSend()));
+    };
     const tick = (): void => {
       // A stale callback of a schedule that was replaced or switched off.
-      if (this._keepaliveQuietMs !== next) return;
+      if (generation !== this._keepaliveGeneration || this._keepaliveQuietMs !== next) return;
+      this._keepalive = undefined;
       if (this.channel.isClosed) {
         this._keepaliveQuietMs = null;
         return;
@@ -909,10 +923,25 @@ export class ShamirClient {
         arm(remaining);
         return;
       }
-      // The ping is deferred only by real traffic; a lost ping is not an
-      // error of anyone's call.
-      void this.channel.send({ op: 'ping' }).catch(() => undefined);
-      arm(next);
+      const ping = this.channel.send({ op: 'ping' }, undefined, undefined, DEFAULT_KEEPALIVE_PING_TIMEOUT_MS);
+      void ping.then(
+        () => {
+          if (generation !== this._keepaliveGeneration || this._keepaliveQuietMs !== next || this.channel.isClosed) return;
+          armAfterTraffic();
+        },
+        (error: unknown) => {
+          if (error instanceof ShamirTimeoutError) {
+            if (!this.channel.isClosed) {
+              this.channel.fail(new ConnectionLostError('keepalive ping timed out', false));
+            }
+            return;
+          }
+          if (generation !== this._keepaliveGeneration || this._keepaliveQuietMs !== next || this.channel.isClosed) return;
+          // A non-terminal error reply leaves the channel usable; try again
+          // after another quiet period. Channel loss clears this schedule.
+          armAfterTraffic();
+        },
+      );
     };
     arm(Math.max(0, next - this.channel.msSinceLastSend()));
   }

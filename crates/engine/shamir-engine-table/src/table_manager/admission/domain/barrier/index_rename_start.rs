@@ -3,6 +3,7 @@
 //! are made when the rename begins. A refused one leaves neither, so the next
 //! open does not carry it out, and its request id can run again.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use shamir_engine_repo::RepoWritePermit;
@@ -19,6 +20,7 @@ pub(in crate::table_manager) struct RenameOp<'a> {
     table: &'a TableManager,
     op_id: Option<RecordId>,
     begun: OnceLock<DdlOpKind>,
+    clean_rollback: AtomicBool,
 }
 
 impl<'a> RenameOp<'a> {
@@ -27,6 +29,7 @@ impl<'a> RenameOp<'a> {
             table,
             op_id,
             begun: OnceLock::new(),
+            clean_rollback: AtomicBool::new(false),
         }
     }
 
@@ -50,12 +53,51 @@ impl<'a> RenameOp<'a> {
         }
     }
 
+    /// Whether this rename crossed the durable begin boundary.
+    pub(in crate::table_manager) fn has_begun(&self) -> bool {
+        self.begun.get().is_some()
+    }
+
+    /// A regular hash rename removed its Building target and tombstone after
+    /// an uncertain Phase D commit. Remove only its matching InProgress record
+    /// so the caller may retry this id; other failed renames remain terminal.
+    pub(in crate::table_manager) async fn clear_in_progress_after_clean_rollback(
+        &self,
+        kind: &DdlOpKind,
+    ) -> DbResult<()> {
+        let Some(op_id) = self.op_id else {
+            return Ok(());
+        };
+        let Some(status) = ddl_op_log::read_op_status(&self.table.info_store, &op_id).await? else {
+            return Ok(());
+        };
+        if status.op_id == op_id
+            && &status.kind == kind
+            && matches!(status.state, DdlOpState::InProgress)
+        {
+            self.table
+                .info_store
+                .remove(ddl_op_log::op_status_key(&op_id))
+                .await?;
+            self.clean_rollback.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// Whether the begun regular rename rolled back cleanly and its InProgress
+    /// record was removed to permit a same-id retry.
+    pub(in crate::table_manager) fn was_cleanly_rolled_back(&self) -> bool {
+        self.clean_rollback.load(Ordering::Acquire)
+    }
+
     /// The rename has returned an error.
     pub(in crate::table_manager) async fn end_failed(&self, permit: &RepoWritePermit) {
-        if let (Some(op_id), Some(kind)) = (self.op_id, self.begun.get()) {
-            self.table
-                .end_failed_ddl_op_admitted(op_id, kind.clone(), permit)
-                .await;
+        if !self.was_cleanly_rolled_back() {
+            if let (Some(op_id), Some(kind)) = (self.op_id, self.begun.get()) {
+                self.table
+                    .end_failed_ddl_op_admitted(op_id, kind.clone(), permit)
+                    .await;
+            }
         }
     }
 }

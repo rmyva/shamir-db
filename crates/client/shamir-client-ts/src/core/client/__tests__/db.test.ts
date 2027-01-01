@@ -7,15 +7,22 @@
 import { describe, it, expect } from 'vitest';
 
 import { Db } from '../db.js';
-import type { ExecCtx } from '../../support/exec-ctx.js';
 import type { BatchResponse, QueryResult } from '../../types/write/batch.js';
-import type { WireValue } from '../../types/write/write.js';
+import type { WireValue as PublicWireValue } from '../../types/write/write.js';
+import type { WireValue } from '../../support/wire-dict/primitives/reader.js';
 import { Query } from '../../builders/read/query.js';
 import { Batch } from '../../builders/write/batch.js';
 import { filter } from '../../builders/read/filter.js';
 import { write } from '../../builders/write/write.js';
-import * as ddl from '../../builders/ddl/index.js';
 import { SubscriptionRouter } from '../subscription-router.js';
+import { SubscriptionEndedError } from '../../support/errors.js';
+import type { GrantWireFault } from '../../support/wire-dict/adapters/impl/c4k/subscription/grant.js';
+import { encodeSubscriptionData } from '../../support/wire-dict/adapters/impl/c4k/subscription/data.js';
+import { WireWriter } from '../../support/wire-dict/primitives/writer.js';
+import {
+  decodeDbReply,
+  deriveGrantExpectations,
+} from '../../support/wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import { subscribe } from '../../builders/stream/subscribe.js';
 
 // ─── fake infrastructure ────────────────────────────────────────────────────
@@ -36,7 +43,7 @@ function fakeClient(captured: Captured[]) {
     records: [{ id: 'fake', ok: true }],
   };
   const okBatch: BatchResponse = {
-    id: 1 as WireValue,
+    id: 1 as PublicWireValue,
     results: { _: okResult },
     execution_plan: [],
     execution_time_us: 0,
@@ -45,7 +52,7 @@ function fakeClient(captured: Captured[]) {
     execute: async (db: string, batch: object): Promise<BatchResponse> => {
       captured.push({ db, batch });
       return {
-        id: ((batch as { id?: unknown }).id ?? 1) as WireValue,
+        id: ((batch as { id?: unknown }).id ?? 1) as PublicWireValue,
         results: { _: okResult },
         execution_plan: [],
         execution_time_us: 0,
@@ -54,7 +61,7 @@ function fakeClient(captured: Captured[]) {
     executeWithTouch: async (db: string, batch: object): Promise<BatchResponse> => {
       captured.push({ db, batch });
       return {
-        id: ((batch as { id?: unknown }).id ?? 1) as WireValue,
+        id: ((batch as { id?: unknown }).id ?? 1) as PublicWireValue,
         results: { _: okResult },
         execution_plan: [],
         execution_time_us: 0,
@@ -346,11 +353,11 @@ describe('Db handle (unit)', () => {
   function fakeLiveClient(subId: number) {
     const router = new SubscriptionRouter();
     const resp: BatchResponse = {
-      id: 1 as WireValue,
+      id: 1 as PublicWireValue,
       results: {
         messages: {
           records: [],
-          value: { subscription_grant: true, sources_count: 1, sub: subId } as WireValue,
+          value: { subscription_grant: true, sources_count: 1, sub: subId } as PublicWireValue,
         },
       },
       execution_plan: [],
@@ -361,12 +368,68 @@ describe('Db handle (unit)', () => {
       client: {
         execute: async (_db: string, _batch: object): Promise<BatchResponse> => resp,
         executeWithTouch: async (_db: string, _batch: object): Promise<BatchResponse> => resp,
-        get subscriptions(): SubscriptionRouter {
-          return router;
-        },
+        get subscriptions(): SubscriptionRouter { return router; },
       },
     };
   }
+
+  function checkedLiveResponse(request: object, subId: number): BatchResponse {
+    const writer = new WireWriter();
+    writer.writeValue({
+      entries: [{
+        key: 3,
+        value: { entries: [{
+          key: 0,
+          value: { entries: [
+            { key: 0, value: 1 },
+            { key: 1, value: { entries: [{
+              key: 0,
+              value: { entries: [
+                { key: 1, value: [] },
+                { key: 4, value: { entries: [{
+                  key: 9,
+                  value: { entries: [
+                    { key: 0, value: true },
+                    { key: 1, value: 1 },
+                    { key: 2, value: subId },
+                  ] },
+                }] } },
+              ] },
+            }] } },
+            { key: 2, value: [] },
+            { key: 4, value: 5 },
+          ] },
+        }] },
+      }],
+    } as WireValue);
+    return decodeDbReply(writer.finish(), deriveGrantExpectations(request))['response'] as BatchResponse;
+  }
+
+  it('db.runLive: drains a reactive-error event and rejects plain server Closed', async () => {
+    const router = new SubscriptionRouter();
+    const db = new Db({
+      execute: async (_db: string, request: object) => checkedLiveResponse(request, 8),
+      executeWithTouch: async (_db: string, request: object) => checkedLiveResponse(request, 8),
+      get subscriptions(): SubscriptionRouter { return router; },
+      pushNamer: () => async () => ({}),
+    } as unknown as import('../client.js').ShamirClient, 'live_db');
+    const { subs } = await db.runLive(
+      db.batch('closed').subscribe('messages', { store: 'main', table: 'messages' }),
+    );
+    const error: GrantWireFault = { code: 10 };
+    router.route({
+      push: 'event',
+      sub: 8,
+      seq: 1,
+      data: encodeSubscriptionData({ variant: 'reactive-error', error }),
+    });
+    router.route({ push: 'closed', sub: 8, seq: 2 });
+
+    const reactive = await subs.messages.next();
+    expect(reactive).toMatchObject({ done: false, value: { seq: 1, kind: 'event' } });
+    await expect(subs.messages.next()).rejects.toBeInstanceOf(SubscriptionEndedError);
+    await expect(subs.messages.next()).resolves.toMatchObject({ done: true });
+  });
 
   it('db.runLive: does not treat a legacy named grant lookalike as a checked grant', async () => {
     const { client } = fakeLiveClient(7);
@@ -380,7 +443,51 @@ describe('Db handle (unit)', () => {
     expect(response.results.messages.value).toMatchObject({ sub: 7 });
   });
 
-  it('db.runLive: rejects the whole promise when the batch refuses a mixed subscription', async () => {
+  it('db.runLive applies maxQueuedEvents locally to checked grants', async () => {
+    const router = new SubscriptionRouter();
+    const executeSent: object[] = [];
+    const sent: object[] = [];
+    const client = {
+      execute: async (_db: string, request: object): Promise<BatchResponse> => {
+        executeSent.push(request);
+        return checkedLiveResponse(request, 7);
+      },
+      executeWithTouch: async (_db: string, request: object): Promise<BatchResponse> => {
+        sent.push(request);
+        return checkedLiveResponse(request, 7);
+      },
+      get subscriptions(): SubscriptionRouter { return router; },
+      pushNamer: () => async () => ({}),
+    };
+    const db = new Db(client as unknown as import('../client.js').ShamirClient, 'live_db');
+    const batch = db.batch('bounded').subscribe('messages', { table: 'messages' });
+    const request = batch.build();
+
+    const { subs } = await db.runLive(batch, { maxQueuedEvents: 8 });
+    expect(subs.messages.maxQueuedEvents).toBe(8);
+    expect(executeSent).toHaveLength(0);
+    expect(sent).toEqual([request]);
+    await expect(subs.messages.return()).resolves.toMatchObject({ done: true });
+  });
+
+  it('db.runLive refuses unsafe maxQueuedEvents before executing', async () => {
+    const sent: object[] = [];
+    const client = {
+      executeWithTouch: async (_db: string, request: object): Promise<BatchResponse> => {
+        sent.push(request);
+        return { id: 1 as PublicWireValue, results: {}, execution_plan: [], execution_time_us: 0 };
+      },
+      subscriptions: new SubscriptionRouter(),
+    };
+    const db = new Db(client as unknown as import('../client.js').ShamirClient, 'live_db');
+    const batch = db.batch('invalid').subscribe('messages', { table: 'messages' });
+    for (const maxQueuedEvents of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 65_537]) {
+      await expect(db.runLive(batch, { maxQueuedEvents })).rejects.toThrow(RangeError);
+    }
+    expect(sent).toHaveLength(0);
+  });
+
+  it('db.runLive: rejects a refused mixed subscription', async () => {
     const router = new SubscriptionRouter();
     const failure = new Error('unknown_table: table is unavailable');
     const client = {
@@ -399,16 +506,15 @@ describe('Db handle (unit)', () => {
     expect(router).toBeDefined();
   });
 
-
   it('db.runLive: aliases without a numeric sub are not turned into handles', async () => {
     const router = new SubscriptionRouter();
     const resp: BatchResponse = {
-      id: 1 as WireValue,
+      id: 1 as PublicWireValue,
       results: {
         // A regular read result — no value.sub. Must NOT produce a handle.
         plain: { records: [{ id: 'x' }] },
         // value present but not an object — must NOT produce a handle.
-        scalar: { records: [], value: 42 as WireValue },
+        scalar: { records: [], value: 42 as PublicWireValue },
       },
       execution_plan: [],
       execution_time_us: 0,
@@ -441,7 +547,7 @@ describe('Db.tx() (unit)', () => {
 
   const okResult: QueryResult = { records: [{ ok: true }] };
   const okBatchResponse: BatchResponse = {
-    id: 1 as WireValue,
+    id: 1 as PublicWireValue,
     results: { _: okResult },
     execution_plan: [],
     execution_time_us: 0,
@@ -670,7 +776,7 @@ describe('Db.run edge cases', () => {
   /** Fake client whose execute returns a BatchResponse with NO `_` result. */
   function emptyResultClient() {
     const resp: BatchResponse = {
-      id: 1 as WireValue,
+      id: 1 as PublicWireValue,
       results: {},
       execution_plan: [],
       execution_time_us: 0,
@@ -707,8 +813,8 @@ describe('db.runLive strict grant reader', () => {
   function liveClientWithValue(value: unknown) {
     const router = new SubscriptionRouter();
     const resp: BatchResponse = {
-      id: 1 as WireValue,
-      results: { messages: { records: [], value: value as WireValue } },
+      id: 1 as PublicWireValue,
+      results: { messages: { records: [], value: value as PublicWireValue } },
       execution_plan: [],
       execution_time_us: 0,
     };

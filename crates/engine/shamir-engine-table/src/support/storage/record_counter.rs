@@ -330,14 +330,11 @@ impl RecordCounter {
     /// last persisted value or lacks the stamp of this open. No-op otherwise.
     /// A counter that is not exact writes nothing and takes its stamp away.
     ///
-    /// "Differs" is computed by directly comparing `cache` against
-    /// `last_persisted` — both before AND after taking `persist_lock`
-    /// — rather than consulting a separate dirty flag. This closes the
-    /// task-group-14 / #2 race: a concurrent `increment()` landing
-    /// while `write_through` is in-flight bumps `cache` with no flag
-    /// to lose track of, so the post-write re-check below reliably
-    /// notices it and leaves work for the next `persist()` call
-    /// instead of silently dropping the delta.
+    /// "Differs" is computed by comparing `cache` against `last_persisted`
+    /// after acquiring `persist_lock`, rather than consulting a separate
+    /// dirty flag. A concurrent `increment()` landing while `write_through`
+    /// is in-flight leaves `cache` different from the value recorded as
+    /// persisted, so the next `persist()` call sees and flushes the delta.
     pub async fn persist(&self) -> DbResult<()> {
         // S5c-X: repo admission BEFORE sampling the cache.
         let permit = self.admit().await?;
@@ -349,29 +346,35 @@ impl RecordCounter {
         self.write_domain.debug_check_permit(permit);
         let cache = self.ensure_cache().await?;
         if !self.exact.load(Ordering::Acquire) {
-            let _guard = self.persist_lock.lock().await;
-            return self.remove_stamp().await;
+            let guard = Arc::clone(&self.persist_lock).lock_owned().await;
+            let counter = self.clone();
+            return crate::support::guards::owned_write::OwnedWrite::new(async move {
+                let _guard = guard;
+                counter.remove_stamp().await
+            })
+            .await;
         }
-        if !self.needs_stamp()
-            && cache.load(Ordering::Acquire) == self.last_persisted.load(Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        let _guard = self.persist_lock.lock().await;
+        let guard = Arc::clone(&self.persist_lock).lock_owned().await;
         // Re-check inside the lock — another task may have flushed.
         let cur = cache.load(Ordering::Acquire);
         if !self.needs_stamp() && cur == self.last_persisted.load(Ordering::Acquire) {
+            drop(guard);
             return Ok(());
         }
-        self.write_through(cur).await?;
-        // `cur` is exactly what we just wrote — record it as
-        // persisted regardless of what `cache` holds NOW (a
-        // concurrent `increment()` may have moved it further while
-        // `write_through` awaited). Nothing is lost: if `cache` has
-        // since diverged from `cur`, the next `persist()` call will
-        // see that divergence and flush the remainder.
-        self.last_persisted.store(cur, Ordering::Release);
-        Ok(())
+        let counter = self.clone();
+        crate::support::guards::owned_write::OwnedWrite::new(async move {
+            let _guard = guard;
+            counter.write_through(cur).await?;
+            // `cur` is exactly what we just wrote — record it as
+            // persisted regardless of what `cache` holds NOW (a
+            // concurrent `increment()` may have moved it further while
+            // `write_through` awaited). Nothing is lost: if `cache` has
+            // since diverged from `cur`, the next `persist()` call will
+            // see that divergence and flush the remainder.
+            counter.last_persisted.store(cur, Ordering::Release);
+            Ok(())
+        })
+        .await
     }
 
     #[cfg(test)]
