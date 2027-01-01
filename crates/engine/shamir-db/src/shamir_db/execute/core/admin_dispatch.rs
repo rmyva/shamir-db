@@ -58,12 +58,13 @@ pub(super) struct ShamirAdminExecutor {
     pub(super) repo_admin_observer: Option<std::sync::Arc<dyn RepoAdminObserver>>,
     /// The request's declared dictionaries, for DDL that carries field ids.
     pub(super) pinned: PinnedRepos,
-    /// Taken by a rename or drop once it holds its locks: until then a request
-    /// its client gave up is not carried out.
+    /// Taken by a rename, a drop or an index build once it has what it waits
+    /// for: until then a request its client gave up is not carried out.
     pub(super) claim: CommitClaim,
 }
 
-/// The ops whose handler waits for the control lock and takes `claim` itself.
+/// The ops whose handler waits for the control lock or for the writers of a
+/// table and takes `claim` itself.
 fn claims_after_its_locks(op: &BatchOp) -> bool {
     matches!(
         op,
@@ -73,6 +74,8 @@ fn claims_after_its_locks(op: &BatchOp) -> bool {
             | BatchOp::RenameDb(_)
             | BatchOp::RenameRepo(_)
             | BatchOp::RenameTable(_)
+            | BatchOp::CreateIndex(_)
+            | BatchOp::RenameIndex(_)
     )
 }
 
@@ -85,7 +88,11 @@ impl AdminExecutor for ShamirAdminExecutor {
     ) -> Result<QueryResult, BatchError> {
         if !claims_after_its_locks(op) {
             claim.claim()?;
-            return self.execute_admin(op).await;
+            // Its steps can be ones of the above: they end a wait when the
+            // request is given up.
+            if !matches!(op, BatchOp::ApplicationSchema(_)) {
+                return self.execute_admin(op).await;
+            }
         }
         let mut executor = self.clone();
         executor.claim = claim;

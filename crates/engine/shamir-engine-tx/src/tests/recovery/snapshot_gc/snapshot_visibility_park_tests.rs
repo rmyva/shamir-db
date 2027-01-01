@@ -27,6 +27,27 @@ use crate::tx::materialize::TEST_PRE_MATERIALIZE_REPO;
 use crate::tx::tests::drain::orphans::post_wal_orphan_ordering_tests::fixture;
 use crate::tx::{MaterializationState, TxOutcome};
 
+/// A transaction that inserts `value` in a row whose lock is not that of
+/// `parked`, a row that a commit stopped by the test holds. Two rows can share a
+/// lock (1 in 1024), and this commit would then wait for the stopped one.
+pub(crate) async fn stage_apart_from(
+    repo: &RepoInstance,
+    table: &TableManager,
+    value: &str,
+    parked: RecordId,
+) -> (TxContext, SnapshotGuard, RecordId) {
+    loop {
+        let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+        let value = InnerValue::Str(value.into());
+        let id = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
+        let rows = [parked.to_bytes(), id.to_bytes()];
+        let locks = table.row_commit_locks();
+        if locks.of_rows(rows.iter().map(|row| row.as_ref())).len() == 2 {
+            return (tx, pin, id);
+        }
+    }
+}
+
 // Observe the actual driver poll after its own version settles, not scheduling.
 pub(crate) async fn spawn_settled_commit(
     repo: &RepoInstance,

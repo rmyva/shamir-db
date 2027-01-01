@@ -254,7 +254,7 @@ const schemaOf = (...rules: WireValue[]): Uint8Array =>
 
 // ── Rows of data ────────────────────────────────────────────────────
 
-const found =(age: number): WireValue => map([[0, records(whole([[1n, 'x'], [3n, age]]))]]);
+const found = (age: number): WireValue => map([[0, records(whole([[1n, 'x'], [3n, age]]))]]);
 
 const own: readonly ReplyCase[] = [
   {
@@ -331,7 +331,7 @@ const own: readonly ReplyCase[] = [
     name: 'reply with a default that has no form',
     answers: 'get_table_schema',
     covers: ['TypedReply:18'],
-    reply: schemaOf(rule(13, 'bool', [12, calling('has_key', reference(5), part(13, 300))])),
+    reply: schemaOf(rule(13, 'bool', [12, calling('has_key', part(13, 300))])),
   },
   {
     // Id 1 is `id` in one repository and `age` in the other.

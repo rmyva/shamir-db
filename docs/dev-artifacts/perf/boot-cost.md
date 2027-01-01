@@ -31,13 +31,22 @@ Per-REPO keyspaces opened eagerly during open (all via `store_get`):
 | `__interner__` | repo interner | `crates/engine/shamir-engine/src/repo/instance/repo_instance/lifecycle.rs:286`, `seed_metadata_impl.rs:13` |
 | `__seed_schema__` | seed catalogue | `crates/engine/shamir-engine/src/repo/instance/repo_instance/lifecycle/seed_backing_impl.rs:8,23` |
 
-Per-TABLE keyspaces: each table materialises lazily on first
-`get_table` → `create_table_context`, which opens THREE stores —
+Per-TABLE keyspaces: table managers are lazy on repository open. For a plain
+`CREATE TABLE` (no schema or retention), the new table manager is eagerly
+opened after its durable catalogue row is saved, while holding the same
+repository admission permit acquired before the save. `CREATE TABLE` with a
+schema or retention opens the table before saving its catalogue row, so its
+binding/policy is part of the creation path. `CREATE REPO … TABLES (…)` opens
+its inline tables after the repo and table catalogue rows are saved and the
+repo is published, under an admission permit acquired before publication. A
+failed post-catalogue eager open for a plain table or inline table logs a
+warning without failing DDL; a later ordinary lookup retries lazily. For a
+schema/retention table, opening happens before the catalogue save, so an open
+failure occurs before commit. Startup-restored and untouched tables remain
+lazy. Table setup opens THREE stores —
 `__data__<t>`, `__info__<t>`, `__history__<t>` — OBSERVED
-`crates/engine/shamir-engine/src/repo/instance/repo_instance/catalog/repo_membership_impl.rs:229-232`
-and `crates/engine/shamir-engine/src/table/support/model/names.rs:18-24`.
-Tables NOT touched stay closed (`from_box_repo_with_wal_dir` only
-registers configs/tokens; `crates/engine/shamir-engine/src/repo/instance/repo_instance.rs:88-108`).
+`crates/engine/shamir-engine-tx/src/commit/core/catalog_access.rs:424-426`
+and `crates/engine/shamir-engine-table/src/support/model/names.rs:18-24`.
 
 The boot path then touches four catalogue tables, each opening its three
 stores (12 keyspace opens):

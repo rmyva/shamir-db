@@ -58,6 +58,37 @@ fn rv_types_1eba1d8a_forward_visibility_never_precedes_reverse_publication() {
     );
 }
 
+/// #2836 — a writer that finds a name another one is publishing asks the
+/// generation whether it is stored yet. An old one would let it append a row
+/// whose name is on no disk.
+#[test]
+fn a_name_that_is_found_is_counted_in_the_generation() {
+    const NAMES: u64 = 4000;
+    let interner = Arc::new(Interner::new());
+    let publisher = Arc::clone(&interner);
+    let publishing = thread::spawn(move || {
+        for n in 0..NAMES {
+            let name = format!("name-{n}");
+            if n % 2 == 0 {
+                publisher.touch_ind(&name).unwrap();
+            } else {
+                publisher.touch_with_id(&name, n + 1).unwrap();
+            }
+        }
+    });
+    for n in 0..NAMES {
+        let name = format!("name-{n}");
+        while interner.get_ind(&name).is_none() {
+            let ended = publishing.is_finished();
+            assert!(!ended || interner.get_ind(&name).is_some(), "{name}");
+            thread::yield_now();
+        }
+        let generation = interner.generation();
+        assert!(generation > n, "{name} found at generation {generation}");
+    }
+    publishing.join().unwrap();
+}
+
 #[test]
 fn rv_types_3cfa3fb6_explicit_and_automatic_ids_do_not_collide() {
     let interner = Arc::new(Interner::new());

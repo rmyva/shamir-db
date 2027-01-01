@@ -1,12 +1,13 @@
 use std::str::FromStr;
 
+use super::index_rename_start::{HashRename, RenameOp};
 use super::TableManager;
 use shamir_engine_repo::RepoWritePermit;
 use shamir_index::base_index::index_info_item::IndexInfoItem;
-use shamir_index::base_index::index_manager::HashRenameTombstone;
 use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
 use shamir_storage::error::DbResult;
 use shamir_types::core::interner::InternerKey;
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::time::unix_millis;
 use shamir_types::types::record_id::RecordId;
 
@@ -223,6 +224,10 @@ impl TableManager {
     }
 
     /// S5c-X admitted twin — caller already holds repo admission.
+    ///
+    /// The status of `op_id` is written when the rename begins: one that is
+    /// refused leaves none. One that has begun and fails ends as `Failed`; its
+    /// tombstone stays, and the next open finishes it.
     pub async fn rename_index_admitted(
         &self,
         old_name: &str,
@@ -230,13 +235,48 @@ impl TableManager {
         op_id: Option<shamir_types::types::record_id::RecordId>,
         permit: &RepoWritePermit,
     ) -> DbResult<()> {
+        let op = RenameOp::new(self, op_id);
+        let renamed =
+            on_heap(|| self.rename_index_steps(old_name, new_name, op_id, &op, permit)).await;
+        if renamed.is_err() {
+            op.end_failed(permit).await;
+        }
+        renamed
+    }
+
+    /// The family of the index under `id`.
+    async fn rename_kind(&self, id: u64, old_name: &str, new_name: &str) -> DdlOpKind {
+        let (old_name, new_name) = (old_name.to_string(), new_name.to_string());
+        if self.index_manager.unique_index_exists(id) {
+            DdlOpKind::RenameUniqueHashIndex { old_name, new_name }
+        } else if self.sorted_indexes.find_by_name_interned(id).is_some() {
+            DdlOpKind::RenameSortedIndex { old_name, new_name }
+        } else if self.index2_registry.get_by_name(id).await.is_some() {
+            DdlOpKind::RenameIndex2 { old_name, new_name }
+        } else {
+            DdlOpKind::RenameHashIndex { old_name, new_name }
+        }
+    }
+
+    async fn rename_index_steps(
+        &self,
+        old_name: &str,
+        new_name: &str,
+        op_id: Option<shamir_types::types::record_id::RecordId>,
+        op: &RenameOp<'_>,
+        permit: &RepoWritePermit,
+    ) -> DbResult<()> {
         self.write_domain.debug_check_permit(permit);
         self.ensure_attached()?;
         let old_id = self.intern_string(old_name).await?;
         let new_id = self.intern_string(new_name).await?;
+        self.interner.persist().await?;
+        let kind = self.rename_kind(old_id, old_name, new_name).await;
 
         if old_id == new_id {
             // Nothing to do — same interned id means same name.
+            let completed_at = unix_millis();
+            op.write(kind, DdlOpState::Succeeded { completed_at }).await;
             return Ok(());
         }
 
@@ -318,29 +358,28 @@ impl TableManager {
             let paths = resolve_index_paths(interner, &old_def.paths);
             let path_refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
 
-            // #997: write a durable rename tombstone BEFORE the first mutating
-            // step (create_index). The tombstone carries the resolved string
-            // names + paths so recovery can rebuild from nothing if the crash
-            // strands it (unlike sorted's id-pair tombstone, a hash rename is
-            // drop+rebuild — the old def is gone by the time the tombstone
-            // matters). Cleared AFTER the last step succeeds. Mirrors #962's
-            // durable "Renaming" tombstone (sorted) and #959's `idx_drop`
-            // (same IndexManager owner).
-            self.index_manager
-                .add_to_renaming(
-                    false,
-                    old_id,
-                    HashRenameTombstone {
-                        old_name: old_name.to_string(),
-                        new_name: new_name.to_string(),
-                        paths: paths.clone(),
-                        op_id: op_id.as_ref().map(|id| id.to_string()),
-                    },
-                )
-                .await?;
+            // #997: the durable rename tombstone comes BEFORE the first mutating
+            // step (create_index). It carries the resolved string names + paths
+            // so recovery can rebuild from nothing if the crash strands it
+            // (unlike sorted's id-pair tombstone, a hash rename is drop+rebuild —
+            // the old def is gone by the time the tombstone matters). Cleared
+            // AFTER the last step succeeds. Mirrors #962's durable "Renaming"
+            // tombstone (sorted) and #959's `idx_drop` (same IndexManager owner).
+            //
+            // Written by the build under its barrier: what refuses the build
+            // before that leaves no tombstone.
+            let rename = HashRename {
+                op,
+                kind: kind.clone(),
+                unique: false,
+                old_id,
+                old_name,
+                new_name,
+                paths: paths.clone(),
+            };
 
             // Create the new index FIRST (registers + backfills under new_id).
-            self.create_index_admitted(new_name, &path_refs, permit)
+            self.create_index_for(new_name, &path_refs, Some(&rename), permit)
                 .await?;
 
             // #997 test seam — park here (tombstone written, new index created,
@@ -350,8 +389,9 @@ impl TableManager {
 
             // Then drop the old index (removes old-id postings only).
             // P1-2 (#967): if this fails after create_index succeeded, both
-            // old and new indexes exist — enrich the error with context AND
-            // write a structured typed `Failed { fault }` to the op-status log.
+            // old and new indexes exist — enrich the error with context. The
+            // caller writes a structured typed `Failed { fault }` to the
+            // op-status log.
             match self
                 .index_manager
                 .drop_index(old_id, None, Some(old_name))
@@ -365,36 +405,6 @@ impl TableManager {
                          index '{old_name}' failed: {e}. Both indexes now exist — \
                          call TableManager::verify() to confirm state."
                     );
-                    // Write structured failure status if op_id is available.
-                    if let Some(ref id) = op_id {
-                        let status = shamir_query_types::read::DdlOpStatus {
-                            op_id: *id,
-                            kind: shamir_query_types::read::DdlOpKind::RenameHashIndex {
-                                old_name: old_name.to_string(),
-                                new_name: new_name.to_string(),
-                            },
-                            // §15: the persisted status carries a typed,
-                            // code-only fault (Internal — the safe fallback
-                            // code); prose stays in the local error/log
-                            // channels only, never in the op-status record.
-                            state: shamir_query_types::read::DdlOpState::Failed {
-                                fault: shamir_query_types::wire::WireFault::code(
-                                    shamir_query_types::wire::WireFaultCode::Internal,
-                                ),
-                            },
-                        };
-                        if let Err(write_err) =
-                            shamir_index::base_index::ddl_op_log::write_op_status(
-                                &self.info_store,
-                                &status,
-                            )
-                            .await
-                        {
-                            log::error!(
-                                "#967: failed to write Failed status for RENAME '{old_name}' → '{new_name}': {write_err}",
-                            );
-                        }
-                    }
                     log::error!("{}", detail);
                     return Err(shamir_index::backend::contextualize_db_error(e, detail));
                 }
@@ -472,24 +482,6 @@ impl TableManager {
             let paths = resolve_index_paths(interner, &old_def.paths);
             let path_refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
 
-            // #997: write the durable rename tombstone BEFORE the barrier (the
-            // tombstone write is an I/O op; holding the barrier during it is a
-            // real cost). A crash after the tombstone write but before the
-            // barrier/drop is safe: nothing was mutated yet, and recovery sees
-            // the tombstone + old still present → re-runs the rename.
-            self.index_manager
-                .add_to_renaming(
-                    true,
-                    old_id,
-                    HashRenameTombstone {
-                        old_name: old_name.to_string(),
-                        new_name: new_name.to_string(),
-                        paths: paths.clone(),
-                        op_id: op_id.as_ref().map(|id| id.to_string()),
-                    },
-                )
-                .await?;
-
             // Hold the barrier bit + unique_write_lock across drop + create.
             // This is the SAME lock non-tx writers acquire
             // (table_manager_crud.rs) and the tx commit pipeline acquires
@@ -508,12 +500,25 @@ impl TableManager {
             // completes strictly before this span begins, regardless of how
             // long the span itself then holds the lock for.
             let (_barrier, _uwl_guard) = self
-                .begin_write_barrier_admitted(
+                .begin_build_barrier_admitted(
                     shamir_index::base_index::write_barrier_flags::UNIQUE_INDEX_CREATE,
                     permit,
                 )
-                .await;
+                .await?;
             self.write_domain.sync_wal().await?;
+
+            // #997: the durable rename tombstone, before the first change and
+            // behind the barrier: a refused rename leaves none.
+            let rename = HashRename {
+                op,
+                kind: kind.clone(),
+                unique: true,
+                old_id,
+                old_name,
+                new_name,
+                paths: paths.clone(),
+            };
+            rename.begin().await?;
 
             self.index_manager
                 .drop_unique_index(old_id, None, Some(old_name))
@@ -529,8 +534,8 @@ impl TableManager {
             // deadlock (`tokio::sync::Mutex` is NOT reentrant).
             // P1-2 (#967): if this fails after drop_unique_index succeeded,
             // the old index is gone but the new one doesn't exist — enrich the
-            // error with context AND write a structured typed `Failed { fault }`
-            // to the op-status log.
+            // error with context. The caller writes a structured typed
+            // `Failed { fault }` to the op-status log.
             match self
                 .create_unique_index_body(new_name, &path_refs, permit)
                 .await
@@ -544,36 +549,6 @@ impl TableManager {
                          gone — call TableManager::verify() to confirm state, or \
                          re-create the index manually."
                     );
-                    // Write structured failure status if op_id is available.
-                    if let Some(ref id) = op_id {
-                        let status = shamir_query_types::read::DdlOpStatus {
-                            op_id: *id,
-                            kind: shamir_query_types::read::DdlOpKind::RenameUniqueHashIndex {
-                                old_name: old_name.to_string(),
-                                new_name: new_name.to_string(),
-                            },
-                            // §15: the persisted status carries a typed,
-                            // code-only fault (Internal — the safe fallback
-                            // code); prose stays in the local error/log
-                            // channels only, never in the op-status record.
-                            state: shamir_query_types::read::DdlOpState::Failed {
-                                fault: shamir_query_types::wire::WireFault::code(
-                                    shamir_query_types::wire::WireFaultCode::Internal,
-                                ),
-                            },
-                        };
-                        if let Err(write_err) =
-                            shamir_index::base_index::ddl_op_log::write_op_status(
-                                &self.info_store,
-                                &status,
-                            )
-                            .await
-                        {
-                            log::error!(
-                                "#967: failed to write Failed status for unique RENAME '{old_name}' → '{new_name}': {write_err}",
-                            );
-                        }
-                    }
                     log::error!("{}", detail);
                     return Err(shamir_index::backend::contextualize_db_error(e, detail));
                 }
@@ -649,13 +624,16 @@ impl TableManager {
         // fix, nothing serialized this rename against a concurrent CREATE/
         // DROP/RENAME on the same table's sorted family.
         if is_sorted {
+            // The drain would write the entries of a commit that broke off
+            // under the old name.
             let (_barrier, _uwl_guard) = self
-                .begin_write_barrier_admitted(
+                .begin_build_barrier_admitted(
                     shamir_index::base_index::write_barrier_flags::SORTED_INDEX_CREATE,
                     permit,
                 )
-                .await;
+                .await?;
             self.write_domain.sync_wal().await?;
+            op.begin(kind.clone()).await;
             // #1067: thread op_id + the resolved string names down so the
             // terminal DdlOpStatus write (inside rename_index_sorted, before
             // its own tombstone clear) carries the caller's correlation id —
@@ -702,19 +680,6 @@ impl TableManager {
                 .await;
             self.write_domain.sync_wal().await?;
 
-            // #1066: `new_id` (interned above via `self.intern_string(new_name)`
-            // at the top of this function) MUST be durable BEFORE anything
-            // below references it — otherwise a crash before the interner's
-            // next incidental persist leaves `new_name`'s interned id
-            // unrecoverable, and a FRESH interner minted on restart can
-            // assign that SAME numeric id to a completely different string
-            // (the interner's id counter resumes from the last persisted
-            // entry). `recover_index2_renames` would then silently compare
-            // against the wrong string. Mirrors `create_index`/
-            // `create_unique_index_body`'s own `self.interner.persist()`
-            // call before publishing a newly-interned name.
-            self.interner.persist().await?;
-
             // Re-resolve the backend to get its u32 descriptor id — reuse
             // the SAME lookup `is_index2` was computed from above (by
             // old_id), not a different derivation (e.g. via new_id or a
@@ -743,6 +708,7 @@ impl TableManager {
                 &self.info_store,
             )
             .await?;
+            op.begin(kind).await;
 
             // #1066 test seam — park here (tombstone written, registry NOT
             // yet mutated) if a test installed the early pause hook. This is

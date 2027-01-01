@@ -58,6 +58,26 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### mcp-jack: guide, specification and live tests
+- The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
+  experimental listener on to the first request of an agent with the least rights, and tells what
+  to look at when it fails. The protocol is in
+  [TRANSPORT_JACK.md](docs/guide-docs/client-server-protocol-spec/TRANSPORT_JACK.md).
+- The server program is tested over real sockets with the Rust client of mcp-jack, on Linux and
+  Windows.
+- The log line `mcp-jack listener bound` names the key that callers pin, as `answer_key` with
+  `answer_key_id`. No stop of the server is needed any more to learn it; `jack-public-key` stays.
+- One address may have as many connections at once as a key requests (`max_requests_per_key`), at
+  least 16. Before, a higher setting had no effect for callers on one host.
+- Shell: `key enroll --key-file` works together with `--secret-prompt`, which asks for the login
+  password only. Before, it was refused with `secret_source_conflict`.
+- Server log: a text of a request that a line about a refusal repeats is one quoted text, and no
+  value of any line can hold a line break or another control character: they are escaped. Before,
+  the name of a database that is not there could write a whole line that looked like one of the
+  server.
+- QUIC: a server that stops while a handshake ends closes the connection with code 1, no longer
+  with the code 0 of an ordinary end.
+
 ### Log, audit log and metrics by request
 - A superuser reads the server log, the audit log and the metrics with ordinary requests:
   `read_log`, `read_audit` and `server_metrics`, in the Rust client under the same names
@@ -102,25 +122,44 @@ What changed for those who built from source before is in
   dropped it, so the rule had no default and an insert without a required field failed. A
   rule object that has no default leaves the member out instead of `default: null`; the
   rules `getTableSchema` gives do so (#2811).
-- All clients: a refusal that is told as "nothing was written" now proves it, by one rule for
-  the Rust, TypeScript and Node clients and the named form. `is_outcome_unknown()` and
-  `isOutcomeUnknown(error)` are now true, and the refusal is not retryable, for
-  `wal_requires_reopen`; for `unknown_table` and `server_busy` when a `subscribe` stands beside
-  a write; for `dictionary_mismatch` of a batch with a `call`; for one administrative operation
-  or request (`rename_index`, `create_scram_user`, …) unless the code comes before its first
-  step; for `tx_commit` refused with `tx_not_found`; for an aborted batch that also holds an
-  administrative operation. They are now false for `timeout` and `schema_migration_in_doubt` of
-  one operation on records or of a transaction, and for every refusal of a request that only
-  reads. `unknownOutcome` of a refusal in TypeScript and Node is always `true` or `false`. The
-  shell prints the unknown ones as `outcome_unknown` and ends with 7 (#2838).
-- Rust client: what the client refuses before it sends anything is `ClientError::NotSent`, no
-  longer `ClientError::Protocol`, for which `is_outcome_unknown()` is true (#2838).
-- TypeScript and Node clients: the rules `getTableSchema` and `describeTable` give have the form
-  `setTableSchema` takes. An expression or a list as `default`, and a map or a float in `one_of`,
-  came in the form of the codec, with field ids inside, or the reply could not be read. A whole
-  number that is stored as a float comes back as `float(n)`, in `min` and `max` too, also from
-  `fromNamedReply`; it computes and prints as its number. A part of a default that no request can
-  say is `{ $unnamed: … }` (#2852).
+- Refusal outcomes and retries depend on the request path, not one blanket
+  cross-client rule. For a batch containing a `call`, an unmarked
+  `dictionary_mismatch` is outcome-unknown and is not retried. A marked outer
+  repository-scope fence proves the batch did not start and permits one retry
+  even with a `call`; the marker is not required for every safe retry of batches
+  without a `call`, which follow each client's normal refusal rules. Rust
+  `execute_named` still does not retry batches carrying typed schema field ids.
+  Raw `tx_commit` and named-form commit requests treat `tx_not_found`,
+  `tx_wrong_db` and `access_denied` as outcome-unknown, as they do a commit
+  `timeout`. Managed single-transaction commits (`Transaction::commit` in Rust
+  and `db.tx()` in TypeScript/Node) classify those three refusals from that
+  commit attempt as nothing applied, but do not make a commit timeout known.
+  `wal_requires_reopen`; `unknown_table` and `server_busy` beside a write and
+  `subscribe`; and administrative operations refused after their first step
+  remain outcome-unknown. A refused read-only request is known not to have
+  written. For an aborted transactional batch containing administrative
+  operations, Rust `execute_transactional` converts
+  `ClientError::TransactionOutcome` to `ClientError::Db` with an unknown
+  outcome; TypeScript and Node keep the aborted reply, while named form reports
+  unknown outcome when administrative effects may survive. The shell prints
+  unknown outcomes as `outcome_unknown` and exits 7 (#2838).
+- A request with a one-time proof or challenge (`ChangePasswordVerify`, `AddAuthKey`) is
+  never retryable as it is. Rust gives a passing refusal of it as
+  `ClientError::ProofSpent`, whose source is the server's refusal; TypeScript also takes
+  `retry_with_backoff` and `refresh_or_backoff` away (#2838).
+- TypeScript client: a request is copied when it is sent. Changing the caller's object
+  afterwards changes neither what is retried nor how a refusal is judged (#2838).
+- Rust client: the ordinary `execute` and `tx_execute` refuse, before sending, schema rules
+  that were read under another dictionary, as `execute_named` does (#2852).
+- Rust client: the client refusal before sending is now `ClientError::NotSent`,
+  not `ClientError::Protocol`, whose `is_outcome_unknown()` is true (#2838).
+- TypeScript and Node clients: schema reads preserve the shape accepted by
+  `setTableSchema`, keeping field names and expressions intact. A literal document
+  schema default has no named-form representation and is explicitly refused there.
+  A whole-number float in a schema rule is returned as `float(n)`, including `min`
+  and `max`, and from `fromNamedReply`; it coerces and prints like its numeric value,
+  but is a wrapper, not strictly equal (`===`) to a primitive number. Defaults with
+  no named representation contain `{ $unnamed: … }` (#2852).
 - `ctx.http_fetch` uses a built-in HTTP/1.1 client; the system `curl` is no longer
   needed. A function sees response header names in lower case, and the headers of an
   interim response (103) no longer mix into those of the final one. A request body gets no
@@ -131,9 +170,7 @@ What changed for those who built from source before is in
   differs from the url is refused, as are more than 1024 request headers. On Windows
   revoked certificates are no longer detected, and a public root certificate that is
   not installed yet is not downloaded. `CurlNetGateway` is now `HttpNetGateway`.
-- Administrative shell: a write whose connection was lost after it was sent ends
-  with `outcome_unknown` and exit code 7, no longer with `connection_lost` and
-  code 2, which a script could take for a connection that never opened.
+- Administrative shell: an ambiguous refused write is reported as `outcome_unknown` (exit 7), with its allowlisted stable `server_code` shown beside it. A lost reply is described separately from a refusal that replied but may have partial effects; unknown server strings remain redacted (#2838).
 - Configuration validation now rejects unsupported listener pairs such as `ws` + `plain` and `tcp` + `tls_no_export` instead of starting without those listeners.
 - `TableManager::insert_many`, `insert_many_with_receipt` and the helpers behind
   them exist only under `cfg(test)` or the `test-util` feature: an index error or a
@@ -173,8 +210,13 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
-- Clients: a batch with a `call` that is refused with `dictionary_mismatch` is not sent a second
-  time. The refusal can come from a request of the function, after it wrote (#2838).
+- Plain `CREATE TABLE` and `CREATE REPO … TABLES (…)` open their table stores before answering, under repository write admission, so the first read does not incur the cold open. A store-open failure after catalog persistence is logged and leaves the normal lazy retry path available (#2859).
+- A `dictionary_mismatch` retry follows each client's refusal rules; a marker
+  is not needed for every safe retry. For a batch containing a `call`, only the
+  server's `repo` marker on an outer repository-scope fence proves no operation
+  ran and allows retry. Without it, the mismatch may come from the function
+  after it wrote. Rust `execute_named` also stops instead of retrying batches
+  with typed schema field ids from an earlier read (#2838).
 - Clients: field names of a repository that takes over a name in the same batch (`rename_repo` to
   it; in TypeScript and Node also `create_repo` after `drop_repo`) are refused before anything is
   sent. They were lowered with the dictionary of the repository that is gone; the server did
@@ -186,9 +228,27 @@ What changed for those who built from source before is in
   (`set_table_schema_scoped`). They name no field, so they were refused as sent without their
   dictionary (#2852).
 - TypeScript: the types of `aggregate` and `aggregate_fn` have `input`, a value per row (#2852).
+- TypeScript and Node clients: a table whose schema has a default with a deeply nested condition
+  can be read; `getTableSchema` failed with `nested slice depth budget exceeded` (#2852).
+- A replica could not be seeded from a repository in which one commit had written two or more
+  rows of a table: the leader refused with `corrupt history timestamp` (#2861).
 - TypeScript client: `ws` 8.23.4. A hostile server could keep a program in Node busy with crafted
   WebSocket frames (GHSA-25qv-j4h4-x525). GHSA-8862-65x6-997w does not concern the client, which
   does not use compression.
+- A reply over 16 MiB no longer closes its connection. Over TCP, WebSocket, QUIC and local
+  sockets a reply is one frame, and a request that raised `max_result_size` over that, or a
+  page of a cursor of large rows, lost the connection with the outcome of every other
+  request on it. Now that request alone is refused: with `result_too_large`, or
+  `cursor_page_too_large` for a page, and the cursor stays where it was. A transactional
+  batch is refused before its commit, an interactive transaction is rolled back; a plain
+  batch has run, and the clients call its outcome unknown, as before (#2851).
+- Subscriptions: a change whose whole journal event exceeds the repository journal page's
+  16 MiB byte budget normally fails before push-frame delivery, ending with `closed` alone
+  (no version or reason); resuming repeats the failure, and a smaller event-count limit does
+  not help. This differs from a record that reaches the push-frame check but is too large:
+  only that subscription ends with a versioned `gap`, `result_too_large`, then `closed`.
+  An oversized reactive result becomes `result_too_large`; a transactional reactive batch
+  may refuse before commit, while non-transactional effects may already have happened.
 - An operation that has to stand alone in its batch (`list_activity`, `cancel_request`,
   `cancel_tx`, `cancel_cursor_admin`, `list_shape_stats`, `reset_shape_stats`) is refused
   with `invalid_request` in a nested batch or a loop, over every transport. Before, it ran
@@ -463,7 +523,19 @@ What changed for those who built from source before is in
 ### Fixed
 - An embedded `insert`, `set` or `delete` outside a transaction reaches snapshots and `AS OF` reads only together with its index entries, also when its caller is cancelled, and a Serializable transaction no longer overlooks it.
 - `CREATE INDEX` and `repair()` no longer leave out a row whose version waits for a write of another table, nor a row changed again during an online build, nor one that a transaction staged during the build and committed after it; a second embedded `delete` or `set` of such a row no longer counts it twice or keeps an old index entry.
+- Two embedded writes of one row at the same time, or one beside the commit of a transaction, no longer leave a wrong `count`, an index entry of a value that is gone, or a write that is undone although it had succeeded.
+- `CREATE INDEX`, `repair()` and `count` no longer miss the rows of a commit that broke off after its journal entry and is applied later.
 - After an unclean stop `count` agrees with the rows a read shows, also when an embedded write was cut off in the middle.
+- Embedded writes outside a transaction that were acknowledged are no longer hidden after an unclean stop. Before: the write was acknowledged under a version that only the log of its table named; the process stopped before the next drain pass stored that version; the open started below it, so reads and `count` left the row out, and later writes got the same version again. Now the open takes the newest version of every table into account, of a table nobody opens as well, and gives none of them again. A write that the stop cut off half way shows at once, too; the open names the tables with such writes in one warning and advises `repair` for them. A repository with a version log that cannot be read is not opened.
+- Data directories of an earlier build: writes that it hid after an unclean stop show at the first open with this build, also one that it had refused with a storage error. Because it gave their versions again, such a write can stand in place of a value written later. The log names the tables where the times show it.
+- An embedded write whose outcome is not known now says so. Before: the storage refused the row, for example on a full disk, and then its removal as well; the caller got the plain storage error, repeated the insert, and after the reopen both rows were there. Now the call returns `repo_requires_reopen` with the text that the outcome is unknown until the reopen: read before you repeat an insert. Every later embedded write is refused with the same code until then and leaves nothing behind. When the removal succeeded, the write is absent and refused with the storage error, as before.
+- The new field names of an embedded write are on disk before its row. Before: the row went to disk with the id of a new field and the write was acknowledged, while the name was still in memory only; after an unclean stop the id had no name, or the next new field got it and the old row showed that field. Now the names are stored and flushed first, before the write takes any lock; if that fails, the write is refused and nothing of it is there. When all names are stored, a write pays nothing for it.
+- A request that is given up while its field names are being stored no longer takes other names away. Before: its write went on in the storage, landed late on the names that the next writer had stored in the same place, and those were gone after a restart, although the rows with them had been acknowledged.
+- A write of a row, embedded or of a transaction, waits for an earlier commit of the same row that broke off after its journal entry, so that commit no longer leaves an index entry of a value that is gone. Writes of other rows do not wait.
+- A commit whose data or index entries fail keeps its rows and tables until it is registered for the replay; before, a write or an index build in between could miss it. This does not hold for the index entries of a commit with asynchronous indexes: it is published before they are written, so a later write does not wait for their repetition.
+- `with_version` returns the version whose bytes the record shows, also when the row is replaced while the read runs. Before, the version of the newer value could stand beside the older one, and an update that expected it overwrote the newer value.
+- `CREATE INDEX`, `RENAME INDEX` and commits that wait for the replay of a broken-off commit end with `cancelled` when the request is cancelled, its client is gone or the server stops. The log names such a wait after 5 seconds and then every minute.
+- A `RENAME INDEX` that is refused is no longer carried out at the next open, and its `request_id` can be sent again. Before, the rename stored its intention and the status "in progress" first; a refusal after that, for example because the index is not found or the new name is taken, left both. A rename or a `DROP INDEX` that fails, and a drop that finds nothing left, now end with a final status.
 - A Serializable transaction whose caller goes away during its commit still notices the embedded writes it has missed.
 - `shamir_wal_effective_commit` now reports buffered for in-memory repositories even when configured as synced.
 - An index scrape no longer opens tables, survives a table it cannot read and never repeats the old values of a table that is gone: `shamir_export_tables_skipped` counts the tables without samples, `shamir_export_tables_truncated` is 1 only when rows were folded into `(other)`.

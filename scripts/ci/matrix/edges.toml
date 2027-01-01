@@ -29,6 +29,13 @@ flags = ["ts"]
 reason = "the TypeScript client makes the named vectors and the Rust named form is judged by them"
 
 [[edge]]
+paths = ["docs/guide-docs/client-server-protocol-spec/request_outcome_rules.json"]
+crates = ["shamir-query-named"]
+propagate = "tests"
+flags = ["ts", "node"]
+reason = "Rust and TypeScript compare their refused-request decisions with this shared corpus; shamir-query-named also compares the Node wrapper's outcome and spent-request lists against it"
+
+[[edge]]
 paths = ["deploy/shamir-db.service"]
 crates = ["shamir-server-security"]
 propagate = "tests"

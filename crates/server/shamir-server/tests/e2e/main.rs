@@ -16,6 +16,7 @@ mod interactive_tx_e2e;
 mod ipc_e2e;
 #[path = "transport/ipc_resume_e2e.rs"]
 mod ipc_resume_e2e;
+mod jack;
 mod key_login_e2e;
 #[path = "../connection/max_connections.rs"]
 mod max_connections;

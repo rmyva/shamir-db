@@ -1,5 +1,4 @@
 use shamir_query_types::batch::{BatchRequest, BatchResponse, IsolationLevel, VisibilityWait};
-use shamir_query_types::wire::WireFaultCode;
 
 use super::TxOpened;
 use crate::{Client, ClientError, CommitResult, LostOutcome};
@@ -53,10 +52,9 @@ impl<'c> Transaction<'c> {
     }
 
     /// Commit. `Ok` is committed; [`ClientError::TransactionOutcome`] carries
-    /// an abort with its reason or an indeterminate result;
-    /// [`ClientError::is_outcome_unknown`] tells whether the writes may have
-    /// landed. Never retried. A rollback follows only a refusal that was given
-    /// before the commit itself was reached.
+    /// an abort with its reason or an indeterminate result. A refusal that is
+    /// known to precede this transaction's only commit attempt leaves its
+    /// write set unapplied and the handle is rolled back on drop.
     ///
     /// cancel-safe: NO — see [`Client::tx_commit`].
     pub async fn commit(
@@ -65,16 +63,21 @@ impl<'c> Transaction<'c> {
     ) -> Result<CommitResult, ClientError> {
         // Set before the send: a rollback must never race a commit in flight.
         self.finished = true;
-        let result = self
+        let mut result = self
             .client
             .tx_commit(&self.db, self.opened.tx_handle, visibility_wait)
             .await;
         // A refusal can leave the transaction open on the server, unless its
         // commit was reached and only the end of it is not known.
-        match &result {
-            Err(ClientError::Db { code, .. }) => {
-                let code = WireFaultCode::from_label(code);
-                self.finished = LostOutcome::of_code(code) == LostOutcome::Unknown;
+        match &mut result {
+            Err(ClientError::Db { code, outcome, .. }) => {
+                if matches!(
+                    code.as_str(),
+                    "tx_not_found" | "access_denied" | "tx_wrong_db"
+                ) {
+                    *outcome = LostOutcome::NothingApplied;
+                }
+                self.finished = *outcome == LostOutcome::Unknown;
             }
             Err(ClientError::NotSent(_)) => self.finished = false,
             _ => {}

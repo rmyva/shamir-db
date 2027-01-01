@@ -11,9 +11,11 @@
 //! The read-only counterpart of this file is `read_only_views.rs`.
 
 use shamir_index::base_index::ddl_op_log;
-use shamir_query_types::read::DdlOpStatus;
+use shamir_query_types::read::{DdlOpKind, DdlOpState, DdlOpStatus};
+use shamir_query_types::wire::{WireFault, WireFaultCode};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_types::codecs::interned::query_value_to_inner;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 
 use super::TableManager;
@@ -22,9 +24,9 @@ use shamir_engine_repo::RepoWritePermit;
 impl TableManager {
     /// Admitted twin of `ddl_op_log::write_op_status`: write the InProgress
     /// crash-safety record for a DDL op into this table's info store. The
-    /// caller (shamir-db DROP/RENAME INDEX facade) holds repo admission for
-    /// the op; the subsequent mutation itself re-admits through the public
-    /// `drop_index` / `rename_index` entry points as before.
+    /// caller (shamir-db DROP INDEX facade) holds repo admission for the op; the
+    /// subsequent mutation itself re-admits through the public `drop_index`
+    /// entry points as before. A rename writes its own, see `RenameOp`.
     pub async fn write_ddl_op_status_admitted(
         &self,
         status: &DdlOpStatus,
@@ -33,6 +35,38 @@ impl TableManager {
         self.write_domain.debug_check_permit(permit);
         self.ensure_attached()?;
         ddl_op_log::write_op_status(&self.info_store, status).await
+    }
+
+    /// `Failed` for an index operation that has ended without a final state:
+    /// nothing of it goes on in this process. Open-time recovery can finish
+    /// remaining tombstoned work, but sorted DROP/RENAME recovery does not
+    /// reconcile this status record. The state has no text, only a safe code;
+    /// the text is in the error of the operation.
+    pub async fn end_failed_ddl_op_admitted(
+        &self,
+        op_id: RecordId,
+        kind: DdlOpKind,
+        permit: &RepoWritePermit,
+    ) {
+        let ended = match ddl_op_log::read_op_status(&self.info_store, &op_id).await {
+            Ok(status) => status.is_some_and(|s| !matches!(s.state, DdlOpState::InProgress)),
+            Err(e) => {
+                log::error!("the state of the index operation {op_id:?} is not known: {e}");
+                return;
+            }
+        };
+        if ended {
+            return;
+        }
+        let fault = WireFault::code(WireFaultCode::Internal);
+        let status = DdlOpStatus {
+            op_id,
+            kind,
+            state: DdlOpState::Failed { fault },
+        };
+        if let Err(e) = self.write_ddl_op_status_admitted(&status, permit).await {
+            log::error!("{status:?} is not in the status log: {e}");
+        }
     }
 
     /// Admitted "drop every index of every family" sweep used by the DROP

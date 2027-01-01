@@ -159,6 +159,9 @@ const requireSdk = () => loaded(sdkModule, sdkFailure);
 /** The loaded `@shamir/client/numeric`, likewise. */
 const requireNumeric = () => loaded(numericModule, numericFailure);
 
+/** Requests with a challenge consumed by their first attempt. */
+const SPENT_REQUESTS = new Set(['change_password_verify', 'add_auth_key']);
+
 /** The server's refusals, each with the operation it names. */
 const serverRefusals = new WeakMap();
 
@@ -168,9 +171,23 @@ const serverRefusals = new WeakMap();
  */
 async function refused(error, request) {
   if (!serverRefusals.has(error)) return error;
+  const refusal = serverRefusals.get(error);
+  const metadata = Array.isArray(refusal) ? { op_trace: refusal } : refusal;
+  if (typeof error.unknownOutcome === 'boolean') {
+    const spent = SPENT_REQUESTS.has(request?.op);
+    if (spent || error.unknownOutcome) error.retryable = false;
+    if ((spent || error.unknownOutcome) &&
+        (error.clientAction === 'retry_with_backoff' || error.clientAction === 'refresh_or_backoff')) {
+      error.clientAction = undefined;
+    }
+    return error;
+  }
   const numeric = await loadNumeric().catch(() => undefined);
-  return numeric === undefined ? error
-    : numeric.refusedRequest(error, request, { op_trace: serverRefusals.get(error) });
+  if (numeric === undefined) return error;
+  return numeric.refusedRequest(error, request, {
+    ...(metadata?.op_trace === undefined ? {} : { op_trace: metadata.op_trace }),
+    ...(metadata?.repo === undefined ? {} : { repo: metadata.repo }),
+  });
 }
 
 /** `read` of the reply to a request without names; a refusal is judged by `op`, its name. */
@@ -221,6 +238,7 @@ module.exports = {
   requireNumeric,
   executorCache,
   serverRefusals,
+  SPENT_REQUESTS,
   refused,
   answered,
 };

@@ -17,7 +17,7 @@ use shamir_types::types::record_id::RecordId;
 
 use super::read_planner::nulls_come_first;
 use crate::read::dispatch::explain::apply_select_value_bytes;
-use crate::read::execution::dispatch::collect_versions;
+use crate::read::execution::dispatch::{collect_versions, note_versions};
 use crate::read::numeric_row::RowContract;
 use crate::table_manager::TableManager;
 
@@ -99,6 +99,7 @@ impl TableManager {
             }
         }
 
+        note_versions(ctx, &matched);
         let mut corrupt: Vec<shamir_engine_query::query::read::CorruptRecordRef> = Vec::new();
         let result_qv = apply_select_value_bytes(
             &matched,
@@ -131,10 +132,7 @@ impl TableManager {
                     execution_time_us: start.elapsed().as_micros() as u64,
                 }))
                 .with_pagination(exec::fast_path_pagination(&query.pagination))
-                .with_versions({
-                    let ids: Vec<RecordId> = matched.iter().map(|(id, _)| *id).collect();
-                    collect_versions(query.with_version, self.mvcc_store_ref(), &ids)
-                })
+                .with_versions(collect_versions(ctx, &ids).await?)
                 .with_corrupt_records(corrupt),
         ))
     }
@@ -265,6 +263,7 @@ impl TableManager {
 
         // Project to QueryValue in value order — no sort, no exclusion
         // filter (both are now handled by the ordered early-stop walk).
+        note_versions(ctx, &matched);
         let mut corrupt: Vec<shamir_engine_query::query::read::CorruptRecordRef> = Vec::new();
         let result_qv = apply_select_value_bytes(
             &matched,
@@ -321,11 +320,7 @@ impl TableManager {
                 },
             )
             .with_pagination(exec::fast_path_pagination(&query.pagination))
-            .with_versions(collect_versions(
-                query.with_version,
-                self.mvcc_store_ref(),
-                &ids,
-            ))
+            .with_versions(collect_versions(ctx, &ids).await?)
             .with_corrupt_records(corrupt),
         ))
     }

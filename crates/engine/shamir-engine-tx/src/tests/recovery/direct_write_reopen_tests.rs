@@ -27,7 +27,7 @@ enum Kind {
     Delete,
 }
 
-fn runtime() -> Runtime {
+pub(super) fn runtime() -> Runtime {
     Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -36,13 +36,13 @@ fn runtime() -> Runtime {
 }
 
 /// The store gives its directory lock back when its workers notice the drop.
-async fn open(path: &Path) -> RepoInstance {
+pub(super) async fn open(path: &Path, tables: &[&str]) -> RepoInstance {
     let mut last = None;
     for _ in 0..200 {
         match RepoInstance::from_factory(
             "direct_reopen".into(),
             BoxRepoFactory::fjall_raw(path.to_path_buf()),
-            vec![TableConfig::new("t")],
+            tables.iter().copied().map(TableConfig::new).collect(),
         )
         .await
         {
@@ -54,20 +54,37 @@ async fn open(path: &Path) -> RepoInstance {
     panic!("the repository did not open again: {last:?}");
 }
 
-async fn row(table: &TableManager, n: i64) -> InnerValue {
+/// A row whose only field is `name`.
+pub(super) async fn named_row(table: &TableManager, name: &str, n: i64) -> InnerValue {
     let interner = table.interner().get().await.unwrap();
     let mut row = new_map();
     row.insert(
-        interner.touch_ind("n").unwrap().into_key(),
+        interner.touch_ind(name).unwrap().into_key(),
         InnerValue::Int(n),
     );
     InnerValue::Map(row)
 }
 
+pub(super) async fn row(table: &TableManager, n: i64) -> InnerValue {
+    named_row(table, "n", n).await
+}
+
+/// The count agrees with what a scan shows.
+pub(super) async fn check_count(table: &TableManager, expected: usize, when: &str) {
+    let mut listed = 0;
+    let rows = table.list_stream(16);
+    futures::pin_mut!(rows);
+    while let Some(batch) = rows.next().await {
+        listed += batch.unwrap().len();
+    }
+    assert_eq!(listed, expected, "{when}: listed");
+    assert_eq!(table.count().await.unwrap(), expected, "{when}: counted");
+}
+
 /// Two settled rows; then `kind` on the first, stopped with the row durable and
 /// nothing else of it done. Returns the first row.
 async fn run_until_the_stop(path: &Path, kind: Kind) -> (RepoInstance, RecordId) {
-    let repo = open(path).await;
+    let repo = open(path, &["t"]).await;
     let table = repo.get_table("t").await.unwrap();
     let first = table.insert(&row(&table, 8).await).await.unwrap();
     table.insert(&row(&table, 20).await).await.unwrap();
@@ -94,84 +111,58 @@ async fn run_until_the_stop(path: &Path, kind: Kind) -> (RepoInstance, RecordId)
     (repo, first)
 }
 
-/// The count agrees with what a scan shows.
-async fn check_count(table: &TableManager, expected: usize, when: &str) {
-    let mut listed = 0;
-    let rows = table.list_stream(16);
-    futures::pin_mut!(rows);
-    while let Some(batch) = rows.next().await {
-        listed += batch.unwrap().len();
-    }
-    assert_eq!(listed, expected, "{when}: listed");
-    assert_eq!(table.count().await.unwrap(), expected, "{when}: counted");
-}
-
-/// What the open finds: no read shows the stopped write, no posting is there,
-/// and the repository takes writes, so no version blocks the floor.
+/// What the open finds: the stopped write shows at once, whole, with the index
+/// entries of the row before it until `repair()`; and the repository takes
+/// writes, so no version blocks the floor. `later` is a row that a transaction
+/// committed beside the stopped write.
 ///
-/// The count of an unclean stop is unknown, so the table is counted anew. The
-/// durable row stands in the log above the version the open knows. Red while
-/// the count read past that version: a stopped insert counted 3 rows, a stopped
-/// delete 1.
-///
-/// Known gap, older than #2822: a direct write leaves no WAL entry, so the open
-/// cannot know its version and issues the same number again. The stopped row
-/// then appears with the next write, without its postings, until `repair()`.
-async fn check_after_the_open(path: &Path, kind: Kind, first: RecordId) {
-    let repo = open(path).await;
+/// Red while the open knew only the versions of its marker and of the WAL: the
+/// row was hidden, and the next write got its version and made it appear.
+async fn check_after_the_open(path: &Path, kind: Kind, first: RecordId, later: Option<RecordId>) {
+    let repo = open(path, &["t"]).await;
     let gate = repo.tx_gate().await.unwrap();
     assert!(!gate.requires_reopen(), "{kind:?}");
     assert!(!gate.writes_fenced(), "{kind:?}");
     let table = repo.get_table("t").await.unwrap();
-    assert_eq!(
-        table.get(first).await.unwrap(),
-        row(&table, 8).await,
-        "{kind:?}: half a write is visible"
-    );
-    check_count(&table, 2, &format!("{kind:?} after the open")).await;
+    let rows = usize::from(later.is_some())
+        + match kind {
+            Kind::Insert => 3,
+            Kind::Set => 2,
+            Kind::Delete => 1,
+        };
+    check_count(&table, rows, &format!("{kind:?} after the open")).await;
+    let expected = match kind {
+        Kind::Insert => Some(8),
+        Kind::Set => Some(9),
+        Kind::Delete => None,
+    };
+    match expected {
+        Some(n) => assert_eq!(table.get(first).await.unwrap(), row(&table, n).await),
+        None => assert!(matches!(table.get(first).await, Err(DbError::NotFound(_)))),
+    }
+    if let Some(later) = later {
+        assert_eq!(table.get(later).await.unwrap(), row(&table, 30).await);
+    }
+
+    table.repair().await.unwrap();
     let report = table.verify().await.unwrap();
     assert!(report.is_healthy(), "{kind:?}: {report:?}");
+    check_count(&table, rows, &format!("{kind:?} after the repair")).await;
 
     // Waits until its version is visible.
     let next = tokio::time::timeout(Duration::from_secs(30), async {
-        table.insert(&row(&table, 30).await).await
+        table.insert(&row(&table, 40).await).await
     })
     .await
     .unwrap_or_else(|_| panic!("{kind:?}: the stopped version blocks the floor"))
     .unwrap();
-    assert_eq!(table.get(next).await.unwrap(), row(&table, 30).await);
-
-    // The stopped write has appeared with it, and the count has followed.
-    let shown = shown_with_one_more(kind);
-    check_count(&table, shown, &format!("{kind:?} after the next write")).await;
-
-    // Old or new, but a whole row, and the repair brings the index to it.
-    match table.get(first).await {
-        Ok(value) => assert!(
-            value == row(&table, 8).await || value == row(&table, 9).await,
-            "{kind:?}: {value:?}"
-        ),
-        Err(DbError::NotFound(_)) => assert!(matches!(kind, Kind::Delete)),
-        Err(error) => panic!("{kind:?}: {error}"),
-    }
-    table.repair().await.unwrap();
+    assert_eq!(table.get(next).await.unwrap(), row(&table, 40).await);
+    check_count(&table, rows + 1, &format!("{kind:?} after the next write")).await;
     let report = table.verify().await.unwrap();
     assert!(report.is_healthy(), "{kind:?}: {report:?}");
-    check_count(&table, shown, &format!("{kind:?} after the repair")).await;
 }
 
-/// Rows in the table once the stopped write shows, with one more row.
-fn shown_with_one_more(kind: Kind) -> usize {
-    match kind {
-        Kind::Insert => 4,
-        Kind::Set => 3,
-        Kind::Delete => 2,
-    }
-}
-
-/// The same stop, but a transaction has committed above the pending write. Its
-/// WAL frame carries the open past the number of the stopped write, which
-/// therefore shows at once: whole, with wrong index entries until `repair()`.
+/// The same stop, but a transaction has committed above the pending write.
 #[test]
 fn a_direct_write_stopped_below_a_commit_shows_after_the_open() {
     for kind in KINDS {
@@ -181,9 +172,17 @@ fn a_direct_write_stopped_below_a_commit_shows_after_the_open() {
         let (first, later) = before.block_on(async {
             let (repo, first) = run_until_the_stop(&path, kind).await;
             let table = repo.get_table("t").await.unwrap();
-            let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
             let value = row(&table, 30).await;
-            let later = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
+            // Two rows can share a row lock, and the stopped write keeps its own.
+            let (tx, _pin, later) = loop {
+                let (mut tx, pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+                let later = table.insert_tx(&value, Some(&mut tx)).await.unwrap();
+                let rows = [first.to_bytes(), later.to_bytes()];
+                let locks = table.row_commit_locks();
+                if locks.of_rows(rows.iter().map(|row| row.as_ref())).len() == 2 {
+                    break (tx, pin, later);
+                }
+            };
             repo.commit_tx_with_options(tx, VisibilityWait::Bounded { timeout_ms: 0 })
                 .await
                 .unwrap();
@@ -192,26 +191,7 @@ fn a_direct_write_stopped_below_a_commit_shows_after_the_open() {
         drop(before);
 
         let after = runtime();
-        after.block_on(async {
-            let repo = open(&path).await;
-            let table = repo.get_table("t").await.unwrap();
-            assert_eq!(table.get(later).await.unwrap(), row(&table, 30).await);
-            let shown = shown_with_one_more(kind);
-            check_count(&table, shown, &format!("{kind:?} after the open")).await;
-            let expected = match kind {
-                Kind::Insert => Some(8),
-                Kind::Set => Some(9),
-                Kind::Delete => None,
-            };
-            match expected {
-                Some(n) => assert_eq!(table.get(first).await.unwrap(), row(&table, n).await),
-                None => assert!(matches!(table.get(first).await, Err(DbError::NotFound(_)))),
-            }
-            table.repair().await.unwrap();
-            let report = table.verify().await.unwrap();
-            assert!(report.is_healthy(), "{kind:?}: {report:?}");
-            check_count(&table, shown, &format!("{kind:?} after the repair")).await;
-        });
+        after.block_on(check_after_the_open(&path, kind, first, Some(later)));
         drop(after);
     }
 }
@@ -219,7 +199,7 @@ fn a_direct_write_stopped_below_a_commit_shows_after_the_open() {
 /// The stop is the end of the runtime: every task, the parked write included,
 /// is dropped where it stands, and nothing of the repository lives on.
 #[test]
-fn a_direct_write_stopped_between_its_halves_is_absent_after_the_open() {
+fn a_direct_write_stopped_between_its_halves_shows_after_the_open() {
     for kind in KINDS {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("repo");
@@ -228,7 +208,7 @@ fn a_direct_write_stopped_between_its_halves_is_absent_after_the_open() {
         drop(before);
 
         let after = runtime();
-        after.block_on(check_after_the_open(&path, kind, first));
+        after.block_on(check_after_the_open(&path, kind, first, None));
         drop(after);
     }
 }

@@ -1,5 +1,6 @@
 //! [`QuicListener`]: the server side.
 
+use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,5 +141,26 @@ impl QuicIncoming {
     pub async fn handshake(self) -> Result<QuicConnection, QuicError> {
         let inner = self.incoming.accept()?.await?;
         Ok(QuicConnection { inner })
+    }
+
+    /// As [`Self::handshake`], but `stopping` ends it with `None`: the peer, who
+    /// may have finished the handshake on his side, then gets the code of a
+    /// shutdown. A dropped handshake would tell him the code of an ordinary end.
+    pub async fn handshake_unless(
+        self,
+        stopping: impl Future<Output = ()>,
+    ) -> Result<Option<QuicConnection>, QuicError> {
+        let mut connecting = self.incoming.accept()?;
+        tokio::select! {
+            biased;
+            () = stopping => {
+                // Always `Ok` on the side of a server.
+                if let Ok((inner, _)) = connecting.into_0rtt() {
+                    QuicConnection { inner }.close_for_shutdown();
+                }
+                Ok(None)
+            }
+            result = &mut connecting => Ok(Some(QuicConnection { inner: result? })),
+        }
     }
 }

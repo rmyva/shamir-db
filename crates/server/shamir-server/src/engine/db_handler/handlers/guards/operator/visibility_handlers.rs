@@ -3,6 +3,7 @@ use shamir_db::query::batch::BatchError;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{ResyncRequiredDetail, VisibilityWait};
 use shamir_query_types::wire::DbResponse;
+use shamir_sync::connection::reply_room;
 
 use crate::db_handler::cursor_handlers::error_response;
 use crate::db_handler::handler::{session_actor, ShamirDbHandler};
@@ -78,6 +79,7 @@ impl ShamirDbHandler {
     pub(crate) fn execution_policy(&self) -> shamir_query_types::batch::ExecPolicy {
         let mut policy = self.query_limits.policy();
         policy.read_visibility_timeout_ms = self.transactions.read_visibility_timeout_ms;
+        policy.max_reply_bytes = reply_room();
         policy
     }
 }

@@ -42,7 +42,7 @@ const native = require('../native/index.js');
 const { errorClasses, typed } = require('./errors.js');
 const {
   copied, snapshot, publicNumbers, loadSdk, requireSdk, requireNumeric, executorCache,
-  serverRefusals, refused, answered,
+  serverRefusals, refused, answered, SPENT_REQUESTS,
 } = require('./numeric.js');
 const { operations } = require('./operations.js');
 const { abortable } = require('./facade/abort.js');
@@ -209,6 +209,7 @@ function renderFault(fault) {
   if (fault[7] !== undefined) detail += ` iteration=${fault[7]}`;
   if (fault[8] !== undefined) detail += ` member=${fault[8]}`;
   if (fault[9] !== undefined) detail += ` limit=${fault[9]}`;
+  if (fault[11] !== undefined) detail += ` outcome=${fault[11]}`;
   if (fault[10] !== undefined) {
     const leaves = fault[10].map((leaf) => FAULT_CODE_NAMES[leaf[0]]
       + (leaf[3] === undefined ? '' : ` path=[${leaf[3].join(',')}]`));
@@ -375,10 +376,24 @@ function isDbErrorMarker(decoded) {
 function decodeOrThrow(buf) {
   const decoded = publicNumbers(decode(buf, { useBigInt64: true }));
   if (isDbErrorMarker(decoded)) {
+    const fault = decoded[14];
     // A code of a newer server keeps its number.
-    const code = FAULT_CODE_NAMES[decoded[14][0]] ?? `unknown_fault(${decoded[14][0]})`;
-    const error = dbError(code, renderFault(decoded[14]), fieldFaults(decoded[14]));
-    serverRefusals.set(error, decoded[14][4]);
+    const code = FAULT_CODE_NAMES[fault[0]] ?? `unknown_fault(${fault[0]})`;
+    const error = dbError(code, renderFault(fault), fieldFaults(fault));
+    if (code === 'dictionary_mismatch' && fault[2] !== undefined) error.repo = fault[2];
+    if (fault[11] === 'unknown' || fault[11] === 'not_applied') {
+      error.unknownOutcome = fault[11] === 'unknown';
+      if (error.unknownOutcome) {
+        error.retryable = false;
+        if (error.clientAction === 'retry_with_backoff' || error.clientAction === 'refresh_or_backoff') {
+          error.clientAction = undefined;
+        }
+      }
+    }
+    serverRefusals.set(error, {
+      op_trace: fault[4],
+      ...(fault[2] === undefined ? {} : { repo: fault[2] }),
+    });
     throw error;
   }
   return decoded;
@@ -973,6 +988,8 @@ module.exports = {
   isOutcomeUnknown,
   isVersionConflict,
   isCursorHandleLost,
+  UNKNOWN_OUTCOME_CODES,
+  SPENT_REQUESTS,
   RETRYABLE_ERROR_CODES,
   faultCodeClientAction,
   executeWithReceipts,

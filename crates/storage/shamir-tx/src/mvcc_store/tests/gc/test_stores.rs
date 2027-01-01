@@ -330,6 +330,7 @@ pub(in crate::mvcc_store::tests) mod counting_store {
         pub range_count: AtomicUsize,
         /// Entries handed out by reverse range walks and forward ones.
         pub range_entries: Arc<AtomicUsize>,
+        pub range_batch_sizes: Arc<std::sync::Mutex<Vec<usize>>>,
     }
 
     impl CountingStore {
@@ -339,6 +340,7 @@ pub(in crate::mvcc_store::tests) mod counting_store {
                 scan_prefix_count: AtomicUsize::new(0),
                 range_count: AtomicUsize::new(0),
                 range_entries: Arc::new(AtomicUsize::new(0)),
+                range_batch_sizes: Arc::new(std::sync::Mutex::new(Vec::new())),
             }
         }
     }
@@ -393,6 +395,7 @@ pub(in crate::mvcc_store::tests) mod counting_store {
             end: Option<Bytes>,
             batch_size: usize,
         ) -> Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbError>> + Send>> {
+            self.range_batch_sizes.lock().unwrap().push(batch_size);
             let entries = Arc::clone(&self.range_entries);
             let stream = self.inner.iter_range_stream_reverse(start, end, batch_size);
             Box::pin(stream.inspect(move |batch| {

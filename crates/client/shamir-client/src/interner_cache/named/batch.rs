@@ -73,17 +73,14 @@ impl Client {
                 )))
             }
         };
-        let sub_id = reply
+        let granted = reply
             .grants
             .iter()
             .find(|granted| granted.slot.0 == handle.slot())
-            .and_then(|granted| granted.grant.sub())
-            .ok_or_else(|| {
-                ClientError::not_sent(format!(
-                    "the server granted no subscription for op slot {}",
-                    handle.slot()
-                ))
-            })?;
+            .and_then(|granted| granted.grant.sub());
+        let sub_id = granted.ok_or(ClientError::NamedSubscriptionUnavailable {
+            slot: handle.slot(),
+        })?;
         Ok(NamedSubscription::new(
             self,
             reply.names.db.clone(),

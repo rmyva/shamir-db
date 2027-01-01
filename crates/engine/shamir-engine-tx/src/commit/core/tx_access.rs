@@ -7,10 +7,23 @@ use crate::repo::RepoWritePermit;
 use crate::table::interner_manager::InternerManager;
 use crate::tx::commit::pipeline::admission::gate::CommitAdmissionGate;
 use crate::tx::preparation::repo_version_provider::RepoVersionProvider;
+use futures::StreamExt;
+use shamir_collections::TFxSet;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{AtomicBatch, Repo as _, Store};
+use shamir_tx::mvcc_store::{is_older_than_those_below, newest_versions_above, NewestVersions};
+use shamir_types::core::own_frame::on_heap;
 use shamir_types::types::common::THasher;
 use std::sync::{Arc, Weak};
+
+/// How the store of a version log is named, before the name of the table.
+const VERSION_LOG_PREFIX: &str = "__history__";
+
+/// Version logs asked at once at an open.
+const LOGS_AT_ONCE: usize = 16;
+
+/// Tables that the message of an unclean stop names.
+const TABLES_NAMED: usize = 20;
 
 impl RepoCore {
     pub(crate) fn name(&self) -> &str {
@@ -48,44 +61,65 @@ impl RepoCore {
     /// `assign_next_version()` is strictly greater than every version a
     /// recovered entry will replay at. The scan is the same cheap
     /// `recover()` replay recovery runs and happens once per gate (OnceCell).
+    ///
+    /// A direct write has no WAL entry, and the marker follows it only with the
+    /// next drain pass. After a stop its version stands in the log of its table
+    /// alone, so the floor is raised to those as well: such a write was
+    /// acknowledged, or was cut off, or its caller knows that its outcome is
+    /// not known. Nothing else can stand there above the marker without a WAL
+    /// entry: the drain and the replay write a commit only behind its durable
+    /// frame, which goes only once the marker covers it, and a follower or a
+    /// seed stores the marker before its rows.
     pub async fn tx_gate(&self) -> DbResult<Arc<shamir_tx::RepoTxGate>> {
-        self.horizon
-            .tx_gate_cell()
-            .get_or_try_init(|| async {
-                let info_store = self.repo.store_get("__tx__").await?;
-
-                let marker = recovery_marker::load_last_committed(&info_store)
-                    .await?
-                    .unwrap_or(0);
-                let next_tx_id = recovery_marker::load_next_tx_id_snapshot(&info_store)
-                    .await?
-                    .unwrap_or(1);
-
-                // Pre-scan inflight V2 entries so the version floor covers
-                // any commit_version stamped before its marker was
-                // persisted (CRIT-B). Best-effort: a WAL read error here
-                // falls back to the marker rather than blocking gate
-                // construction — recovery (which propagates errors) runs
-                // separately on the open path.
-                let max_inflight = self.max_inflight_commit_version().await.unwrap_or(0);
-                let checkpoint = self.checkpoint_allocation_floor().await?;
-                // A version under the index undo floor must never be issued again.
-                let undo_floor = load_index_undo_floor(&info_store).await?;
-                let last_committed = marker.max(max_inflight).max(checkpoint).max(undo_floor);
-                let gate = provenance_gate(last_committed, next_tx_id, &info_store).await?;
-                // Best-effort: a WAL-init failure must NOT fail the gate
-                // init. The old contract (see commit_wal_init_failure tests)
-                // keeps the repo_wal OnceCell uninitialised and retryable —
-                // the failure surfaces only at commit_tx's repo_wal() call.
-                if let Ok(group) = self.wal_group().await {
-                    if let Some(coverage) = group.coverage_observer() {
-                        gate.completion().install_abort_coverage(coverage);
-                    }
-                }
-                Ok::<Arc<shamir_tx::RepoTxGate>, DbError>(gate)
-            })
+        let cell = self.horizon.tx_gate_cell();
+        if let Some(gate) = cell.get() {
+            return Ok(Arc::clone(gate));
+        }
+        // On the heap: every caller awaits this function, and its future would
+        // carry the state of the open on the stack of each of them.
+        on_heap(|| cell.get_or_try_init(|| self.open_tx_gate()))
             .await
             .cloned()
+    }
+
+    async fn open_tx_gate(&self) -> DbResult<Arc<shamir_tx::RepoTxGate>> {
+        let info_store = self.repo.store_get("__tx__").await?;
+
+        let marker = recovery_marker::load_last_committed(&info_store)
+            .await?
+            .unwrap_or(0);
+        let next_tx_id = recovery_marker::load_next_tx_id_snapshot(&info_store)
+            .await?
+            .unwrap_or(1);
+
+        // Pre-scan inflight V2 entries so the version floor covers
+        // any commit_version stamped before its marker was
+        // persisted (CRIT-B). Best-effort: a WAL read error here
+        // falls back to the marker rather than blocking gate
+        // construction — recovery (which propagates errors) runs
+        // separately on the open path.
+        let inflight = self.inflight_commit_versions().await.unwrap_or_default();
+        let max_inflight = inflight.iter().copied().max().unwrap_or(0);
+        let checkpoint = self.checkpoint_allocation_floor().await?;
+        // A version under the index undo floor must never be issued again.
+        let undo_floor = load_index_undo_floor(&info_store).await?;
+        let logged = Box::pin(self.newest_logged_version(marker, &inflight)).await?;
+        let last_committed = marker
+            .max(max_inflight)
+            .max(checkpoint)
+            .max(undo_floor)
+            .max(logged);
+        let gate = provenance_gate(last_committed, next_tx_id, &info_store).await?;
+        // Best-effort: a WAL-init failure must NOT fail the gate
+        // init. The old contract (see commit_wal_init_failure tests)
+        // keeps the repo_wal OnceCell uninitialised and retryable —
+        // the failure surfaces only at commit_tx's repo_wal() call.
+        if let Ok(group) = self.wal_group().await {
+            if let Some(coverage) = group.coverage_observer() {
+                gate.completion().install_abort_coverage(coverage);
+            }
+        }
+        Ok(gate)
     }
 
     pub fn tx_metrics(&self) -> &Arc<shamir_tx::TxMetrics> {
@@ -129,9 +163,124 @@ impl RepoCore {
     /// version floor (CRIT-B) so recovered commit versions are never
     /// re-issued.
     pub(crate) async fn max_inflight_commit_version(&self) -> DbResult<u64> {
+        let versions = self.inflight_commit_versions().await?;
+        Ok(versions.into_iter().max().unwrap_or(0))
+    }
+
+    async fn inflight_commit_versions(&self) -> DbResult<TFxSet<u64>> {
         let wal = self.repo_wal().await?;
         let entries = wal.recover().await?;
-        Ok(entries.iter().map(|e| e.commit_version).max().unwrap_or(0))
+        Ok(entries.iter().map(|e| e.commit_version).collect())
+    }
+
+    /// The highest version above `marker` that a version log of the repository
+    /// holds, 0 if none does. Asks every log there is, also of a table nobody
+    /// has opened or that is dropped and not yet removed: no number that one of
+    /// them holds is given twice. One seek for each log, no row is read.
+    ///
+    /// A log that cannot be read refuses the open: what it holds would be hidden
+    /// and its numbers given again.
+    async fn newest_logged_version(&self, marker: u64, inflight: &TFxSet<u64>) -> DbResult<u64> {
+        let stores = self.repo.stores_list().await?;
+        let mut logs = futures::stream::iter(
+            stores
+                .into_iter()
+                .filter(|store| store.starts_with(VERSION_LOG_PREFIX))
+                .map(|name| async move {
+                    let newest = self.newest_in_log(&name, marker, inflight).await;
+                    (name, newest)
+                }),
+        )
+        .buffer_unordered(LOGS_AT_ONCE);
+        let mut highest = 0;
+        let (mut direct, mut hidden) = (TFxSet::default(), TFxSet::default());
+        while let Some((name, log)) = logs.next().await {
+            let log = log.inspect_err(|e| {
+                log::error!(
+                    "repository '{}' is not opened: its version log '{name}' cannot be read: {e}",
+                    self.name
+                );
+            });
+            let Some((newest, old)) = log? else {
+                continue;
+            };
+            highest = highest.max(newest.highest);
+            if old {
+                hidden.insert(name.clone());
+            }
+            if newest.unjournaled.is_some() {
+                direct.insert(name);
+            }
+        }
+        self.report_direct_writes(marker, &direct, &hidden);
+        Ok(highest)
+    }
+
+    /// What one version log holds above `marker`, and whether its newest direct
+    /// write is older than what stands below it.
+    async fn newest_in_log(
+        &self,
+        name: &str,
+        marker: u64,
+        inflight: &TFxSet<u64>,
+    ) -> DbResult<Option<(NewestVersions, bool)>> {
+        let Some(log) = self.repo.store_get_existing(name).await? else {
+            return Ok(None);
+        };
+        let known = |version| inflight.contains(&version);
+        let Some(newest) = newest_versions_above(log.as_ref(), marker, known).await? else {
+            return Ok(None);
+        };
+        let old = match newest.unjournaled {
+            Some(direct) => is_older_than_those_below(log.as_ref(), direct, marker).await?,
+            None => false,
+        };
+        Ok(Some((newest, old)))
+    }
+
+    /// Once for an open, and for one stop: the marker covers these writes
+    /// before the open is done. `hidden`: logs with one that is older than what
+    /// stands below it, see `is_older_than_those_below`.
+    fn report_direct_writes(&self, marker: u64, direct: &TFxSet<String>, hidden: &TFxSet<String>) {
+        if let Some(tables) = self.tables_of(direct) {
+            log::warn!(
+                "repository '{}' was not stopped cleanly: the tables {tables} hold writes made \
+                 outside a transaction after version {marker}. They are kept. One that was cut \
+                 off half way is visible, and its index entries can be wrong: run `repair` on \
+                 these tables",
+                self.name,
+            );
+        }
+        if let Some(tables) = self.tables_of(hidden) {
+            log::warn!(
+                "repository '{}': some of these writes in {tables} are older than others with a \
+                 lower version. An earlier build hid them after a stop and gave their versions \
+                 again. They are visible now and can stand in place of a newer value",
+                self.name,
+            );
+        }
+    }
+
+    /// The tables these version logs belong to, for a message.
+    fn tables_of(&self, logs: &TFxSet<String>) -> Option<String> {
+        if logs.is_empty() {
+            return None;
+        }
+        let mut tables = self.list_table_names();
+        tables.retain(|table| {
+            self.mapped_table_store_names(table)
+                .is_some_and(|(_, _, log)| logs.contains(&log))
+        });
+        if tables.is_empty() {
+            return None;
+        }
+        tables.sort_unstable();
+        let more = tables.len().saturating_sub(TABLES_NAMED);
+        tables.truncate(TABLES_NAMED);
+        Some(match more {
+            0 => format!("{tables:?}"),
+            more => format!("{tables:?} and {more} more"),
+        })
     }
 
     /// Audit §1.7: mutex guarding the recovery-marker disk write. See the

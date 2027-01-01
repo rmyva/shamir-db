@@ -5,6 +5,7 @@ use shamir_db::engine::tx::apply_replicated::ApplyRejectReason;
 use shamir_db::engine::tx::{ApplyOutcome, ApplyPolicy, ReplicatedEvent};
 use shamir_db::ShamirDb;
 use shamir_query_types::wire::{ReplResponse, WireFaultCode};
+use shamir_types::core::own_frame::on_heap;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -75,14 +76,18 @@ pub async fn run_follower_loop(
     cfg: FollowerLoopConfig,
     cancel: CancellationToken,
 ) -> Result<(), ReplError> {
-    run_follower_loop_internal(
-        db,
-        source,
-        cfg,
-        cancel,
-        #[cfg(test)]
-        None,
-    )
+    // On the heap: its state is that of everything from a pull to a commit,
+    // and a caller that awaits it in place would hold it once more.
+    on_heap(|| {
+        run_follower_loop_internal(
+            db,
+            source,
+            cfg,
+            cancel,
+            #[cfg(test)]
+            None,
+        )
+    })
     .await
 }
 

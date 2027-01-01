@@ -71,8 +71,18 @@ impl Refusal {
     }
 
     /// What only opens or repeats something leaves no write behind.
-    fn outcome(self, code: Option<WireFaultCode>, names_operation: bool) -> LostOutcome {
-        if self.0.changes() && self.0.refused(code, names_operation) == Outcome::Unknown {
+    fn outcome(
+        self,
+        code: Option<WireFaultCode>,
+        names_operation: bool,
+        outer_scope_fence: bool,
+    ) -> LostOutcome {
+        if self.0.changes()
+            && self
+                .0
+                .refused_with_scope_marker(code, names_operation, outer_scope_fence)
+                == Outcome::Unknown
+        {
             LostOutcome::Unknown
         } else {
             LostOutcome::NothingApplied
@@ -89,14 +99,26 @@ impl Refusal {
                 ..
             } => {
                 let named = fault.as_ref().is_some_and(|f| f.op_trace.is_some());
-                *outcome = self.outcome(WireFaultCode::from_label(code), named);
+                let outer_scope_fence = fault.as_ref().is_some_and(|f| {
+                    f.code == WireFaultCode::DictionaryMismatch && f.repo.is_some()
+                });
+                *outcome = self.outcome(WireFaultCode::from_label(code), named, outer_scope_fence);
             }
             ClientError::AsOfVisibilityTimeout { outcome, .. } => {
-                *outcome = self.outcome(Some(WireFaultCode::AsOfVisibilityTimeout), false);
+                *outcome = self.outcome(Some(WireFaultCode::AsOfVisibilityTimeout), false, false);
             }
             _ => {}
         }
-        error
+        match &error {
+            ClientError::Db { code, .. }
+                if self.0.spends_challenge()
+                    && !error.is_outcome_unknown()
+                    && label_is_retryable(code) =>
+            {
+                ClientError::ProofSpent(Box::new(error))
+            }
+            _ => error,
+        }
     }
 
     /// `error` of its transaction. A rollback undoes no administrative operation
@@ -398,6 +420,14 @@ impl ClientError {
     /// What the application should do, for the faults that name an action.
     /// No repeating action is named where writes may be behind the refusal.
     pub fn client_action(&self) -> Option<ClientAction> {
+        if let Self::ProofSpent(refusal) = self {
+            return refusal.client_action().filter(|action| {
+                !matches!(
+                    action,
+                    ClientAction::RetryWithBackoff | ClientAction::RefreshOrBackoff
+                )
+            });
+        }
         let code = match self {
             Self::Db { code, .. } | Self::Server { code, .. } => WireFaultCode::from_label(code),
             Self::AsOfBelowHistoryFloor { .. } => Some(WireFaultCode::AsOfBelowHistoryFloor),
@@ -448,6 +478,9 @@ impl ClientError {
             | Self::ConnectionClosed(CloseCause::PasswordChanged, _)
             | Self::RestNotSent { .. }
             | Self::NotSent(_)
+            | Self::NamedSubscriptionUnavailable { .. }
+            | Self::RefreshFailed(_)
+            | Self::ProofSpent(_)
             | Self::Encode(_)
             | Self::IdEncodingWithRefs { .. }
             | Self::AsOfFutureVersion { .. }
@@ -457,6 +490,7 @@ impl ClientError {
             | Self::VisibilityFutureVersion { .. }
             | Self::VisibilityWaitInvalid { .. }
             | Self::WriteCommittedVisibilityPending { .. } => false,
+            Self::BeforeSending(_) => false,
             Self::ConnectionClosed(_, outcome)
             | Self::RequestTimeout(_, outcome)
             | Self::Db { outcome, .. }

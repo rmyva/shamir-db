@@ -44,9 +44,10 @@ impl Verdict<'_> {
 }
 
 impl Refusal {
-    pub(super) fn of(fault: Fault, effects: &Effects) -> Self {
+    pub(super) fn of(fault: Fault, effects: &Effects, outer_scope_fence: bool) -> Self {
         let code = fault.known();
-        let outcome = effects.refused(code, fault.op_trace.is_some());
+        let outcome =
+            effects.refused_with_scope_marker(code, fault.op_trace.is_some(), outer_scope_fence);
         Self::with_outcome(fault, outcome, effects)
     }
 
@@ -70,7 +71,10 @@ impl Walk<'_> {
         let effects = self.plan.effects();
         let transaction = match kind {
             "error" => {
-                let refusal = Refusal::of(Fault::read(&mut payload, at)?, effects);
+                let fault = Fault::read(&mut payload, at)?;
+                let outer_scope_fence = fault.known() == Some(WireFaultCode::DictionaryMismatch)
+                    && fault.repo.is_some();
+                let refusal = Refusal::of(fault, effects, outer_scope_fence);
                 return Ok(Verdict {
                     outcome: refusal.outcome,
                     error: Some((refusal, None)),
@@ -82,7 +86,11 @@ impl Walk<'_> {
                 return Ok(Verdict {
                     outcome: match fault {
                         Some(mut fault) => {
-                            Refusal::of(Fault::read(&mut fault, at)?, effects).outcome
+                            let fault = Fault::read(&mut fault, at)?;
+                            let outer_scope_fence = fault.known()
+                                == Some(WireFaultCode::DictionaryMismatch)
+                                && fault.repo.is_some();
+                            Refusal::of(fault, effects, outer_scope_fence).outcome
                         }
                         None => effects.without_reply(),
                     },

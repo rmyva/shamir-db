@@ -61,6 +61,7 @@ use shamir_query_types::wire::replicated::{
 use shamir_query_types::wire::WireFaultCode;
 use shamir_query_types::ReplicationServe;
 use shamir_sync::replication::{LeaderStreamMetrics, ReplError};
+use shamir_types::core::bounded_text::log_text;
 
 use crate::replication::in_process::{
     MAX_PULL_EVENTS, PULL_FALLBACK_STEP, PULL_LAG_BURST, PULL_MIN_PARK_DWELL,
@@ -214,7 +215,10 @@ impl ShamirDbHandler {
                 Ok(Some(info)) => repos.push(info),
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::warn!("replication: {db_name}/{repo_name} left out of Hello: {error}");
+                    tracing::warn!(
+                        "replication: {db_name}/{repo_name} left out of Hello: {}",
+                        log_text(&error)
+                    );
                 }
             }
         }
@@ -363,7 +367,12 @@ impl ShamirDbHandler {
             .track_journal_hold(&follower, seed_hold_of(capabilities), from_version)
             .await;
         if let Err(error) = tracked {
-            tracing::warn!("replication: journal hold for {db}/{repo} failed: {error}");
+            tracing::warn!(
+                "replication: journal hold for {}/{} failed: {}",
+                log_text(db),
+                log_text(repo),
+                log_text(&error)
+            );
         }
         // Clamp limit to a non-zero floor so the journal read always has
         // room to return at least one event. A `limit == 0` request is

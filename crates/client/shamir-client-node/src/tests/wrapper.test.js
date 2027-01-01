@@ -7,6 +7,8 @@ const test = require('node:test');
 const Module = require('node:module');
 const codec = require('@msgpack/msgpack');
 const { encode } = codec;
+const numeric = require('../../js/numeric.js');
+const { operations } = require('../../js/operations.js');
 let decodedInputs = [];
 
 // These are codec-boundary responses, not examples of query construction.
@@ -56,6 +58,7 @@ class NativeClient {
   async changePassword(...args) { nativeCalls.push(['changePassword', args]); return response; }
 }
 
+const OUTCOME_RULES = path.join(__dirname, '../../../../../docs/guide-docs/client-server-protocol-spec/request_outcome_rules.json');
 const load = Module._load;
 let wrapper;
 try {
@@ -74,6 +77,12 @@ try {
   Module._load = load;
 }
 
+test('shared request outcome lists match the committed corpus', () => {
+  const rules = JSON.parse(fs.readFileSync(OUTCOME_RULES, 'utf8'));
+  assert.deepEqual([...wrapper.UNKNOWN_OUTCOME_CODES].sort(), [...rules.unknown_outcome_codes].sort());
+  assert.deepEqual([...wrapper.SPENT_REQUESTS].sort(), [...rules.spent_requests].sort());
+  assert.equal(wrapper.SPENT_REQUESTS.has('change_password_verify'), true);
+});
 test('raw user ID colliding with a kind-only error is returned unchanged', async () => {
   response = Buffer.from([0x82, 0xa4, 0x6b, 0x69, 0x6e, 0x64, 0xa5, 0x65,
     0x72, 0x72, 0x6f, 0x72, 0xa1, 0x78, 0xa1, 0x79]);
@@ -116,10 +125,127 @@ const KEY = { username: 'u', kid: 'k', privateKey: SEED, trustedPin: PIN };
 const errorBuf = (code, extra = {}) => {
   const members = { 0: code, ...extra };
   const faultKeys = Object.keys(members).sort((a, b) => a - b);
-  const fault = Buffer.concat(faultKeys.map(k =>
-    Buffer.from([Number(k), members[k]])));
+  const fault = Buffer.concat(faultKeys.flatMap(k => {
+    const value = members[k];
+    const key = Number(k) < 16 ? Buffer.from([Number(k)]) : Buffer.from([0xcc, Number(k)]);
+    const payload = typeof value === 'string'
+      ? Buffer.from([0xa0 + value.length, ...Buffer.from(value)])
+      : value < 0x80 ? Buffer.from([value]) : Buffer.from([0xcc, value]);
+    return [key, payload];
+  }));
   return Buffer.concat([Buffer.from([0x81, 0x0e, 0x80 + faultKeys.length]), fault]);
 };
+test('raw createScramUser keeps the native unknown outcome without the peer', async () => {
+  response = errorBuf(70, { 11: 'unknown' });
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'server_busy'
+      && error.unknownOutcome === true && error.retryable === false && error.clientAction === undefined);
+});
+
+test('native txCommit marker remains unknown without peer or native executor', async () => {
+  response = errorBuf(72, { 11: 'unknown' });
+  let error;
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), caught => {
+    error = caught;
+    return caught instanceof wrapper.ShamirDbError && caught.code === 'tx_not_found'
+      && caught.unknownOutcome === true;
+  });
+  const executor = { withSignal() { return this; }, txCommit: () => Promise.reject(error) };
+  const txCommit = operations({
+    native: {},
+    executorFor: async () => executor,
+    ownError: caught => caught,
+    throwIfError: () => {},
+    faultError: () => {},
+  }).txCommit;
+  await assert.rejects(() => txCommit.call({}, 'db', 7), caught =>
+    caught === error && caught.unknownOutcome === true && wrapper.isOutcomeUnknown(caught));
+});
+
+test('raw createScramUser does not infer unknown from unknown fault code 128', async () => {
+  response = errorBuf(128);
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'unknown_fault(128)'
+      && wrapper.isOutcomeUnknown(error));
+});
+test('native refusal metadata keeps spent challenges and marked dictionary controls safe', async () => {
+  const { Batch, Query, call } = await import('@shamir/client');
+  const callRequest = {
+    op: 'execute',
+    batch: Batch.create('c').add('c', call('report', [])).build(),
+  };
+  const readRequest = {
+    op: 'execute',
+    batch: Batch.create('r').add('r', Query.from('items')).build(),
+  };
+
+  response = errorBuf(70, { 11: 'not_applied' });
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error =>
+    error instanceof wrapper.ShamirDbError && error.unknownOutcome === false
+      && error.retryable === true && error.clientAction === 'retry_with_backoff');
+
+  await assert.rejects(() => new wrapper.ShamirClient().changePassword('old', 'new', 'keep_active'), error =>
+    error instanceof wrapper.ShamirDbError && error.unknownOutcome === false && error.retryable === false);
+
+  response = errorBuf(2, { 11: 'not_applied', 2: 0 });
+  let dictionary;
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error => {
+    dictionary = error;
+    return error instanceof wrapper.ShamirDbError && error.unknownOutcome === false;
+  });
+  assert.strictEqual(await numeric.refused(dictionary, callRequest), dictionary);
+  assert.equal(dictionary.repo, 0);
+  assert.equal(dictionary.unknownOutcome, false);
+
+  response = errorBuf(2, { 11: 'not_applied' });
+  let unmarked;
+  await assert.rejects(() => new wrapper.ShamirClient().createScramUser('u', 'p', ['roles']), error => {
+    unmarked = error;
+    return error instanceof wrapper.ShamirDbError && error.unknownOutcome === false;
+  });
+  assert.strictEqual(await numeric.refused(unmarked, callRequest), unmarked);
+  assert.equal(unmarked.unknownOutcome, false);
+
+  const markedFence = new wrapper.ShamirDbError('dictionary_mismatch', '');
+  numeric.serverRefusals.set(markedFence, { repo: 0 });
+  assert.strictEqual(await numeric.refused(markedFence, callRequest), markedFence);
+  assert.equal(markedFence.repo, 0);
+  assert.equal(markedFence.unknownOutcome, false);
+
+  const unmarkedCall = new wrapper.ShamirDbError('dictionary_mismatch', '');
+  numeric.serverRefusals.set(unmarkedCall, {});
+  assert.strictEqual(await numeric.refused(unmarkedCall, callRequest), unmarkedCall);
+  assert.equal(unmarkedCall.repo, undefined);
+  assert.equal(unmarkedCall.unknownOutcome, true);
+  assert.equal(unmarkedCall.retryable, false);
+
+  const unmarkedRead = new wrapper.ShamirDbError('dictionary_mismatch', '');
+  numeric.serverRefusals.set(unmarkedRead, {});
+  assert.strictEqual(await numeric.refused(unmarkedRead, readRequest), unmarkedRead);
+  assert.equal(unmarkedRead.unknownOutcome, false);
+
+  const unknown = Object.assign(new wrapper.ShamirDbError('server_busy', ''), {
+    unknownOutcome: true,
+    clientAction: 'retry_with_backoff',
+  });
+  numeric.serverRefusals.set(unknown, []);
+  assert.strictEqual(await numeric.refused(unknown, { op: 'execute', batch: {} }), unknown);
+  assert.equal(unknown.retryable, false);
+  assert.equal(unknown.clientAction, undefined);
+
+  assert.strictEqual(wrapper.SPENT_REQUESTS, numeric.SPENT_REQUESTS);
+  for (const op of numeric.SPENT_REQUESTS) {
+    const retry = Object.assign(new wrapper.ShamirDbError('server_busy', ''), {
+      unknownOutcome: false,
+      clientAction: 'retry_with_backoff',
+    });
+    numeric.serverRefusals.set(retry, []);
+    assert.strictEqual(await numeric.refused(retry, { op }), retry);
+    assert.equal(retry.unknownOutcome, false);
+    assert.equal(retry.retryable, false);
+    assert.equal(retry.clientAction, undefined);
+  }
+});
 test('a nesting refusal keeps its limit and is not retryable', async () => {
   response = errorBuf(85, { 9: 64 });
   const batch = { id: 'n', queries: {} };
@@ -803,7 +929,7 @@ test('a named reply has the numbers and the errors of this package', async () =>
     details: [{ code: 'type_mismatch', repo: 'main', path: ['age'] }],
   };
   await assert.rejects(() => wrapper.fromNamedReply(refusal), error =>
-    error instanceof wrapper.ShamirDbError && error.code === 'validation' && error.outcome === 'unknown'
+    error instanceof wrapper.ShamirDbError && error.code === 'validation' && error.unknownOutcome === true
     && !error.retryable && wrapper.isOutcomeUnknown(error)
     && error.faults[0].fields[0] === 'age' && error.reply.details.length === 1);
   await assert.rejects(() => wrapper.fromNamedReply('{'), error =>

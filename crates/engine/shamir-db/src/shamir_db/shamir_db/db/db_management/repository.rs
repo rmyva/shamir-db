@@ -63,11 +63,13 @@ impl ShamirDb {
         let repo_lock = self.repo_create_lock(db_name);
         let _create_guard = repo_lock.lock().await;
         let _control = self.lock_replication_control().await;
-        self.add_repo_as_with_durability_locked(db_name, config, actor, durability, &_control)
-            .await
+        self.add_repo_as_with_durability_locked::<false>(
+            db_name, config, actor, durability, &_control,
+        )
+        .await
     }
 
-    pub(crate) async fn add_repo_as_with_durability_locked(
+    pub(crate) async fn add_repo_as_with_durability_locked<const EAGER_OPEN: bool>(
         &self,
         db_name: &str,
         config: RepoConfig,
@@ -131,6 +133,17 @@ impl ShamirDb {
         let repo = match claim.as_mut() {
             Some(claim) => claim.open(config, policy).await?,
             None => DbInstance::build_repo(config, policy).await?,
+        };
+
+        // Inline DDL holds repository admission across durable publication and
+        // the eager table opens, so cancellation cannot leave an unadmitted
+        // post-save publication tail.
+        let permit = if EAGER_OPEN && !inline_tables.is_empty() {
+            Some(repo.write_domain().admit().await.map_err(|e| {
+                DbError::Internal(format!("repository write admission failed: {e}"))
+            })?)
+        } else {
+            None
         };
 
         // Task #2630: hold the ownership gate SHARED across BOTH owner-
@@ -223,9 +236,25 @@ impl ShamirDb {
             }
         }
 
-        db.install_repo(repo);
+        db.install_repo(repo.clone());
         if let Some(claim) = claim {
             claim.keep().await;
+        }
+        drop(_ownership_gate);
+
+        if let Some(permit) = permit {
+            for (table_name, _, _) in &inline_tables {
+                if let Err(error) = repo.get_table_admitted(table_name, &permit).await {
+                    log::warn!(
+                        "create repository '{}/{}': catalogue committed, eager open of table \
+                         '{}' failed; table will retry lazily: {}",
+                        db_name,
+                        repo_name,
+                        table_name,
+                        error
+                    );
+                }
+            }
         }
 
         Ok(())

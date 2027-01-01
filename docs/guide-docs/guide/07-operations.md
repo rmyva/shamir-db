@@ -269,6 +269,8 @@ segment size. `replication_serve` принимает `durable` (default) и
 
 После нештатной остановки cold open сверяет persistent journal с сохранившимися WAL: восстанавливает выводимые события и сохраняет GAP для отсутствующих/неоднозначных версий; clean horizon продвигается после flush журнала. Для обычного репозитория пропуск в WAL нельзя отличить от потерянного commit, поэтому GAP консервативен. Для follower известный J из bookmark сертифицирует версии до J, неопределённым остаётся только in-flight batch; без известного J действует консервативная сверка. Во время работы перед удалением запечатанных WAL-сегментов drainer сохраняет recovery floor и checkpoint, затем удаляет только безопасный префикс. При превышении retention cap `refuse_writes` отказывает новым writes. `declare_gap` надёжно фиксирует GAP и clean horizon перед удалением; seed hold может ограничить удаляемый префикс. `Held` означает, что hold сохраняет часть диапазона; нового отказа writes он не вызывает, но и прежний не снимает; `Refused` — безопасное удаление не состоялось, writes отказываются. Ошибки floor/journal/checkpoint также отказывают в eviction. Для in-memory/hybrid без persistent WAL retention не применяется. Runtime checkpoint не отменяет GAP, уже возникший при crash/recovery.
 
+При открытии репозиторий спрашивает у журнала версий каждой таблицы его последнюю версию, чтобы не выдать номер повторно. Если журнал хотя бы одной таблицы не читается, не открывается весь репозиторий, в том числе системный: иначе часть строк осталась бы скрытой, а их версии достались бы другим записям. В логе — строка `repository '…' is not opened: its version log '…' cannot be read` с именем журнала. Не удаляйте данные вручную: устраните причину (права, диск) или, если данные повреждены, восстановите репозиторий из копии.
+
 Follower при чтении через подтверждённый GAP останавливается с `JournalGap`, не применяя сопутствующие события и не продвигая bookmark; supervisor помечает subscription `resync_required`.
 
 Дополнительно identity fence проверяет ответы follower Hello/Pull. Отсутствующая
@@ -349,6 +351,8 @@ listeners: [
 
 ### Experimental mcp-jack configuration
 
+Step by step, from switching it on to the first request of an agent: [mcp-jack.md](./mcp-jack.md). The protocol: [TRANSPORT_JACK.md](../client-server-protocol-spec/TRANSPORT_JACK.md).
+
 mcp-jack has not been independently audited. Treat this integration as experimental; it is disabled by default. Disabled, it opens no port and creates no signing key. Enabled, the server takes signed database requests at `addr`: the login key of a request names the account, and each key has one session. A listener that cannot bind fails the start.
 
 | Setting | Default | Meaning / validation |
@@ -361,7 +365,7 @@ mcp-jack has not been independently audited. Treat this integration as experimen
 | `security.jack_listener.max_reply_bytes` | 1 MiB | Reply-body ceiling, 1024 bytes to 1 MiB. |
 | `security.jack_listener.idle_timeout_secs` | 900 (15 min) | Per-key session idle limit, 1 to 900 seconds. |
 | `security.jack_listener.max_sessions_per_user` | 8 | Encrypted sessions of one user, 1 to 4096. One more ends the oldest, whose client then opens another; raise it when a user runs more client processes than that. |
-| `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. |
+| `security.jack_listener.max_requests_per_key` | 16 | Requests of one key that run at once, 1 to 64. One more is refused before it runs. One address may have as many connections at once, but at least 16; one more is closed without an answer. The whole listener has 128 connections and 64 requests, so a value above 32 lets one address, also a proxy or NAT, take half of it or more. |
 
 The upper bounds count for an enabled listener only.
 
@@ -436,7 +440,7 @@ Confirmed:
 
 A refusal names at most 16 operations to confirm and 16 of a migration, and says how many more there are. The word belongs to each operation, also in a nested batch or a loop, and to the account requests `create_scram_user`, `set_superuser`, `set_replicator` and `kick_sessions`. Anything but the word is `hmac_mismatch`. A schema migration cannot hold such an operation, with the word or without it: send it in a batch of its own. Such a migration is refused also when it would not run, because its `when` does not hold or its loop has no turn.
 
-The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
+The server answer-signing key is exposed for client pinning by the offline `jack-public-key` command, which creates the key if missing and prints it in hex and in the base64url form mcp-jack clients pin. The listener names the same key when it starts: the log line `mcp-jack listener bound` has it as `answer_key` (base64url) with `answer_key_id`. The `answer_key` is not the `pin` of the server identity, which is a line of its own. Words of other people's requests also stand in the log, so take that line only with the target `shamir_server::engine::server::jack::listener`, which no request can set: `log --target shamir_server::engine::server::jack::listener --contains "mcp-jack listener bound"` in the shell, whose connection has checked the pin. Compare a key read in the log file or in `journalctl` with `jack-public-key`. Treat the printed key id and public key as pin material and distribute them through a trusted channel. `replace-server-key` rotates the existing answer key along with the server identity and prints the new public key; after restore, rotate again if the restored identity is not trusted. `key enroll --key-file` accepts exactly 32 raw seed bytes (the mcp-jack tool format) or the existing 64 hexadecimal characters; no other file size is inferred as a key. Keep the seed file owner-private.
 
 `security.jack_listener` is strict: misspelled or unknown keys fail parsing. See [`LIMITS_REFERENCE.md`](../LIMITS_REFERENCE.md) for the request/reply and idle defaults.
 
@@ -496,7 +500,7 @@ Bootstrap создаёт только первого суперпользова�
 shamir-server --config db.ktav replace-server-key --actor <кто заменил>
 ```
 
-Сначала команда пытается взять maintenance lock и отказывает, если сервер работает; после проверки format stamp она требует подтверждение (ввести ровно `yes`; без терминала нужен `--yes`). Далее audit chain проверяется до изменений; ошибка проверки означает отказ без замены. После начала замены возможна ошибка, хотя ключ уже сменился; финальная запись аудита может не сохраниться — тогда команда всё равно сообщает успех и печатает предупреждение. При успехе выводятся старый и новый pin. Меняются ключ личности (без окна перекрытия), `server_secret`, `lockout_secret` и ключ билетов; секреты не выводятся. Запустите сервер и по отдельному доверенному каналу передайте новый pin клиентам, в `pin` профилей оболочки и в `replication.upstream_pins` реплик. Старые backup сохраняют прежний ключ, поэтому после restore повторите замену. `audit_chain_key` не меняется. Плановой ротации с перекрытием нет. Условия: IMPLEMENTATION_GUIDE.md §5.3 в `client-server-protocol-spec`.
+Сначала команда пытается взять maintenance lock и отказывает, если сервер работает; после проверки format stamp она требует подтверждение (ввести ровно `yes`; без терминала нужен `--yes`). Далее audit chain проверяется до изменений; ошибка проверки означает отказ без замены. После начала замены возможна ошибка, хотя ключ уже сменился; финальная запись аудита может не сохраниться — тогда команда всё равно сообщает успех и печатает предупреждение. При успехе выводятся старый и новый pin. Меняются ключ личности (без окна перекрытия), `server_secret`, `lockout_secret`, ключ билетов и, если он уже создан, ключ ответов слушателя mcp-jack; секреты не выводятся. Запустите сервер и по отдельному доверенному каналу передайте новый pin клиентам, в `pin` профилей оболочки и в `replication.upstream_pins` реплик, а новый ключ ответов — каждому агенту mcp-jack: старому он больше не поверит ([mcp-jack.md](./mcp-jack.md#8-ключ-потерян-украден-заменён)). Старые backup сохраняют прежний ключ, поэтому после restore повторите замену. `audit_chain_key` не меняется. Плановой ротации с перекрытием нет. Условия: IMPLEMENTATION_GUIDE.md §5.3 в `client-server-protocol-spec`.
 
 ### Офлайн-команды, запущенные от root или Administrator
 
@@ -508,7 +512,7 @@ shamir-server --config db.ktav replace-server-key --actor <кто заменил
 
 | Команда | С чьими правами | Что нужно учётной записи службы |
 |---|---|---|
-| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key`, `replication-seed-holds` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
+| `doctor`, `access-tree` (без `--connect`), `release-quarantine`, `recover-superuser`, `replace-server-key`, `jack-public-key`, `replication-seed-holds` | владелец `users/` (иначе владелец `data_dir`) | ничего сверх самих данных |
 | `format-migrate` (и `--plan`) | то же | читать снимок `--from-backup` |
 | `logical-export`, `replication-seed-export` | то же | создать `--output` / `--out` |
 | `replication-seed-install` | то же; для ещё не созданного `data_dir` — тот, кто управляет родительским каталогом | читать `--artifact` |
@@ -675,6 +679,8 @@ listeners: [
 `security.query_limits.enforce_result_size` по умолчанию включён. Движок оценивает материализованные байты всего исполнения, включая промежуточные и вложенные результаты, а не размер сериализованного ответа или RSS. Фильтрация и удаление ранее учтённого результата не возвращают расход; вложенные payload не учитываются повторно при сборке контейнера. Превышение приводит к `result_too_large` до решения о commit, но не откатывает уже выполненные нетранзакционные операции. При выключенном enforcement runtime-проверка батчей не выполняется, но сохраняется предварительная резервация полного бюджета ответа. Embedded API и WASM-путь работают с enforcement OFF. Страницы курсоров по-прежнему ограничены размером сериализованного ответа.
 
 Для `Execute` и `TxExecute` сервер отдельно проверяет размер закодированного ответа даже при `enforce_result_size: false`. Превышение лимита даёт `result_too_large`, нехватка бюджета при увеличении резерва — `server_busy`. Записи уже могли примениться: не повторяйте их без сверки.
+
+По TCP, WebSocket, QUIC и локальным сокетам ответ уходит одним кадром, поэтому он не больше 16 MiB, даже если `max_result_size` запроса и `max_result_size_bytes` сервера больше. Ответ длиннее получает `result_too_large` (страница курсора — `cursor_page_too_large`), соединение и другие его запросы работают дальше. Транзакционный батч, результаты которого не помещаются в кадр, отклоняется до фиксации. REST отвечает без кадров, для него действуют только обе настройки.
 
 ### Пишущие батчи: обрыв соединения, отзыв сессии, пределы
 
@@ -997,7 +1003,7 @@ Writer deadline относится к записи frame: 30 секунд плю
   конфигурации отклоняется при старте. При явном `page_size` вне диапазона
   `1..=max_cursor_page_size` возвращается `validation`; такой
   `FetchNext` не закрывает курсор. Если размер закодированной страницы
-  превышает `max_result_size_bytes`, клиент получает `cursor_page_too_large`.
+  превышает `max_result_size_bytes` или не помещается в один кадр с учётом обёртки, клиент получает `cursor_page_too_large`.
   Позиция курсора не меняется: повторите `FetchNext` с меньшим `page_size`.
 
 `CreateCursor` поддерживает только `Latest`, без `with_version` и `explain`.
@@ -4221,7 +4227,7 @@ shamir-server shell --profile prod --secret-prompt -- connect
 shamir-server shell --profile prod --secret-prompt -- ping
 ```
 
-Для SCRAM секрет передаётся только одним источником за запуск: интерактивный скрытый prompt (без эха), `--secret-stdin`, Unix-only `--secret-fd N` или `--secret-env SHAMIR_SHELL_PASSWORD` (принимается только это имя переменной). Batch не спрашивает пароль без явного `--secret-prompt`. `--secret-stdin` читает stdin; TTY нельзя использовать как stdin/fd вместо prompt. `--secret-fd` на Windows отвергается, используйте `--secret-stdin`. Значение env может быть видно процессам того же пользователя. `--password` в argv запрещён. Для `--auth key` нужен только `--key-file PATH` или скрытый prompt; `--secret-stdin`, `--secret-fd` и `--secret-env` дают `key_source_required`, а `--key-file` вместе с prompt — конфликт источников. Секреты не печатаются ни в stdout, ни в stderr; источники ограничены общим пределом чтения.
+Для SCRAM секрет передаётся только одним источником за запуск: интерактивный скрытый prompt (без эха), `--secret-stdin`, Unix-only `--secret-fd N` или `--secret-env SHAMIR_SHELL_PASSWORD` (принимается только это имя переменной). Batch не спрашивает пароль без явного `--secret-prompt`. `--secret-stdin` читает stdin; TTY нельзя использовать как stdin/fd вместо prompt. `--secret-fd` на Windows отвергается, используйте `--secret-stdin`. Значение env может быть видно процессам того же пользователя. `--password` в argv запрещён. Для `--auth key` нужен только `--key-file PATH` или скрытый prompt; `--secret-stdin`, `--secret-fd` и `--secret-env` дают `key_source_required`, а `--key-file` вместе с prompt — конфликт источников. У `key enroll` два разных секрета: `--secret-prompt` спрашивает пароль входа, а новый ключ берётся из `--key-file` самой команды. Секреты не печатаются ни в stdout, ни в stderr; источники ограничены общим пределом чтения.
 
 Для `--auth key` укажите в профиле `username` и `kid`, иначе — `invalid_profile`. Файл `--key-file` содержит ключ: ровно 64 шестнадцатеричных знака (пробелы и перевод строки по краям допустимы). На Unix обычный файл должен принадлежать текущему пользователю или root, без прав группы и остальных; на Windows допустимы текущий пользователь, SYSTEM и Administrators. При небезопасных правах оболочка отказывает до чтения (`insecure_key_file`) и подсказывает в stderr, как исправить права и при необходимости владельца.
 
@@ -4538,7 +4544,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | 7 | Неизвестный исход записи (`outcome_unknown`) или таймаут с неизвестным исходом (`timeout_outcome_unknown` / `head_wall_time`). Повтор небезопасен; `retryable: false`. |
 | 130 | Прерывание. |
 
-При неизвестном исходе записи `outcome_unknown` имеет приоритет над таблицей проводных кодов, кроме `cancelled` (выход 5).
+При неизвестном исходе записи оболочка сообщает `outcome_unknown`, выход 7, и не повторяет запрос. Если она получила серверный ответ-код, для которого SDK может безопасно ограничить значение стабильным `WireFaultCode`, поле `server_code` рядом с `code: outcome_unknown` содержит его метку; неизвестный peer-код не выводится. Сообщение в этом случае говорит, что сервер ответил отказом с возможными частичными эффектами, а не что ответ был потерян. `cancelled` сохраняет собственный код 5.
 
 **Локальные отказы оболочки** (никогда не отправляются на провод):
 
@@ -4551,7 +4557,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | `tx` в пакетном режиме | `interactive_only` | 1 |
 | `tx commit`/`rollback` без открытой транзакции, повторный `begin`, команда другой базы внутри транзакции | `transaction_state` | 1 |
 | Аргумент с секретом до разбора команды или справки: `--key`, `--key-hex`, `--password`, `--old-password`, `--new-password`, `--private-key`, `--seed` (включая форму `=`) | `secret_on_argv_refused` (только stderr) | 6 |
-| Несколько селекторов `--secret-*`; вход SCRAM с `--key-file`; файл ключа вместе с `--secret-prompt` | `secret_source_conflict` | 6 |
+| Несколько селекторов `--secret-*`; вход SCRAM с `--key-file` оболочки; вход по ключу с `--key-file` и `--secret-prompt` сразу | `secret_source_conflict` | 6 |
 | Вход SCRAM: в пакетном режиме не задан источник пароля или выбранный stdin/fd подключён к терминалу | `insecure_secret` | 6 |
 | Windows `--secret-fd` при входе SCRAM (при входе по ключу и `key enroll` раньше срабатывает `key_source_required`) | `secret_fd_windows` | 6 |
 | Unix `--secret-fd` больше `i32::MAX`; переменная окружения, отличная от `SHAMIR_SHELL_PASSWORD` | `usage` | 1 |

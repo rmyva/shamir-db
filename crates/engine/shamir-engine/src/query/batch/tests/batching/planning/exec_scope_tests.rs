@@ -58,6 +58,7 @@ fn authorized_root_clamps_every_field_without_changing_request() {
         read_visibility_timeout_ms: 5000,
         caps: caps.clone(),
         enforce_result_size: true,
+        max_reply_bytes: None,
     });
 
     // This is the actual root-building path shared by both execution entries.

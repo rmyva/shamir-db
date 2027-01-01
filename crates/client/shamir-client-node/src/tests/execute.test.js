@@ -119,6 +119,7 @@ function start(...names) {
 }
 
 const builders = () => import('@shamir/client');
+const refused = (client, call) => call(client).then(() => assert.fail('refused'), error => error);
 const hex = name => requests.get(name).toString('hex');
 const ID1 = '8C2kCzsB2fJy9MiZos1mS';
 const ID2 = 'FP4VQzjM4KcwHiS8cj2Xs';
@@ -1286,13 +1287,25 @@ test('a refused batch that applies operation by operation is unknown, not retrya
     wrapper.isOutcomeUnknown(error) && !error.retryable);
 });
 
+test('a numeric dictionary dump refusal leaves every request known not-applied', async () => {
+  const { Batch, ddl, write } = await builders();
+  const twoWrites = Batch.create('w').add('a', write.insert('items', { age: 1 }))
+    .add('b', write.insert('items', { age: 2 })).build();
+  const index = Batch.create('i').add('i', ddl.createIndex('by_age', 'items', [['age']])).build();
+  for (const batch of [twoWrites, index]) {
+    const error = await refused(start(faultReply(0)), client => client.execute('shop', batch));
+    assert.equal(error.code, 'invalid_request');
+    assert.equal(error.unknownOutcome, false);
+    assert.equal(wrapper.isOutcomeUnknown(error), false);
+  }
+});
+
 test('a refusal is judged by the request it answers', async () => {
   const { Batch, Query, subscribe, write } = await builders();
   const insert = () => Batch.create('w').add('w', write.insert('items', {})).build();
   const beside = { ...Batch.create('w').add('w', write.insert('items', {}))
     .add('s', subscribe({ table: 'items' })).build(), transactional: true };
   const read = Batch.create('r').add('r', Query.from('items')).build();
-  const refused = (client, call) => call(client).then(() => assert.fail('refused'), error => error);
   for (const [batch, code, unknown] of [
     // The write-ahead log does not say whether the write is there.
     [insert(), 17, true],
@@ -1308,10 +1321,11 @@ test('a refusal is judged by the request it answers', async () => {
   }
   const reading = await refused(start(faultReply(10)), client => client.execute('shop', read));
   assert.equal(wrapper.isOutcomeUnknown(reading), false);
-  // The commit before this one may have ended the transaction, and its reply was lost.
-  const commit = await refused(start(faultReply(72)), client => client.txCommit('shop', 7));
-  assert.equal(commit.code, 'tx_not_found');
-  assert.equal(wrapper.isOutcomeUnknown(commit), true);
+  for (const code of [72, 3, 104]) {
+    const error = await refused(start(faultReply(code)), client => client.txCommit('shop', 7));
+    assert.equal(error.unknownOutcome, true, error.code);
+    assert.equal(wrapper.isOutcomeUnknown(error), true, error.code);
+  }
 });
 
 test('a batch with a stored call is not sent again for a stale dictionary', async () => {
@@ -1320,6 +1334,20 @@ test('a batch with a stored call is not sent again for a stale dictionary', asyn
   await assert.rejects(() => client.execute('shop', Batch.create('c').add('c', call('report', [])).build()), error =>
     error.code === 'dictionary_mismatch' && wrapper.isOutcomeUnknown(error));
   assert.equal(sent.length, 1);
+});
+
+test('a marked dictionary fence dumps and retries a batch with a stored call once', async () => {
+  const { Batch, call } = await builders();
+  const client = start(
+    Buffer.from([0x81, 0x0e, 0x82, 0x00, 0x02, 0x02, 0x00]),
+    'dump_named',
+    'ack',
+  );
+  await client.execute('shop', Batch.create('c').add('c', call('report', [])).build());
+  assert.equal(sent.length, 3);
+  assert.equal(sent[1].bytes.toString('hex'), hex('dump'));
+  assert.equal(sent[0].db, 'shop');
+  assert.equal(sent[2].db, 'shop');
 });
 
 test('a schema that was read is set again with the same bytes', async () => {

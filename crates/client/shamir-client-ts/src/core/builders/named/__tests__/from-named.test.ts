@@ -365,6 +365,12 @@ describe('a refusal', () => {
     expect(error.transaction).toEqual({ tx_id: 3n, status: 'aborted', reason: 'tx_conflict', abort_code: 15 });
   });
 
+  it('prints a whole float from a schema with its number primitive', () => {
+    const number = float(5);
+    expect(`${number}`).toBe('5');
+    expect(Number(number)).toBe(5);
+  });
+
   it('of a read about the past has its positions', () => {
     const error = refusalOf({
       kind: 'as_of_visibility_timeout',

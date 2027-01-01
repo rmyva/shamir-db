@@ -46,9 +46,9 @@ pub(super) fn operation(request: &DbRequest) -> &'static str {
 /// only when all its operations are plain reads and writes of records; one that
 /// calls a function, has steps of its own or defines something is not. A
 /// transaction is bound to the repository that is gone, so its batch is not
-/// repeated either. The replies read the code by the same rule:
-/// `Effects::is_before_all` in `shamir-query-named` calls it `not_applied` only
-/// without a call.
+/// repeated either. Its refusal outcome uses `Effects::is_before_all` in
+/// `shamir-query-types::batch::refusal`; spent challenges are separately
+/// covered by `Effects::stays_valid`.
 pub(in crate::engine::server::jack) fn may_repeat(request: &DbRequest) -> bool {
     match request {
         DbRequest::Execute { batch, .. } => batch.queries.values().all(|entry| {

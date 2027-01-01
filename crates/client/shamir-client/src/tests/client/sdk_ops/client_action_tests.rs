@@ -324,24 +324,63 @@ fn what_was_never_sent_has_a_known_outcome() {
 }
 
 #[test]
-fn a_step_before_the_request_leaves_nothing_unknown() {
-    let broken = ClientError::Protocol("a reply of the dictionary".into());
-    assert!(broken.is_outcome_unknown());
-    let broken = broken.before_sending();
-    assert!(matches!(broken, ClientError::NotSent(_)), "{broken:?}");
+fn a_step_before_the_request_keeps_prerequisite_reply_types() {
+    let protocol = ClientError::Protocol("a reply of the dictionary".into()).before_sending();
+    assert!(matches!(&protocol, ClientError::BeforeSending(source)
+        if matches!(source.as_ref(), ClientError::Protocol(_))));
+    assert!(!protocol.is_outcome_unknown());
 
-    // What the caller tells apart keeps its kind.
-    let closed = ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::Unknown);
-    let closed = closed.before_sending();
-    assert!(
-        matches!(closed, ClientError::ConnectionClosed(..)),
-        "{closed:?}"
-    );
-    let refused = db("internal").before_sending();
-    assert!(matches!(refused, ClientError::Db { .. }), "{refused:?}");
-    for error in [closed, refused] {
-        assert!(!error.is_outcome_unknown(), "{error}");
-    }
+    let decode =
+        ClientError::from(rmp_serde::decode::Error::Syntax("bad body".into())).before_sending();
+    assert!(matches!(decode, ClientError::BeforeSending(ref source)
+        if matches!(source.as_ref(), ClientError::Decode(_))));
+    assert!(!decode.is_outcome_unknown());
+
+    let io = ClientError::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "reset",
+    ))
+    .before_sending();
+    assert!(matches!(io, ClientError::BeforeSending(ref source)
+        if matches!(source.as_ref(), ClientError::Io(_))));
+    assert!(!io.is_outcome_unknown());
+
+    let transport = ClientError::transport(
+        "read dictionary",
+        shamir_transport_tcp::framing::FrameError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        )),
+    )
+    .before_sending();
+    assert!(matches!(transport, ClientError::BeforeSending(_)));
+    assert!(!transport.is_outcome_unknown());
+
+    let refresh =
+        ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::Unknown).refresh_failed();
+    assert!(matches!(&refresh, ClientError::RefreshFailed(source)
+        if matches!(source.as_ref(), ClientError::ConnectionClosed(CloseCause::PeerEof, LostOutcome::Unknown))));
+    assert!(refresh
+        .to_string()
+        .starts_with("dictionary refresh failed after refusal:"));
+    assert!(!refresh.is_outcome_unknown());
+
+    let before_sending = ClientError::BeforeSending(Box::new(ClientError::ConnectionClosed(
+        CloseCause::PeerEof,
+        LostOutcome::Unknown,
+    )));
+    assert!(!before_sending.is_outcome_unknown());
+
+    let db_refusal = db("internal").before_sending();
+    assert!(matches!(
+        db_refusal,
+        ClientError::Db {
+            ref code,
+            outcome: LostOutcome::NothingApplied,
+            ..
+        } if code == "internal"
+    ));
+    assert!(!db_refusal.is_outcome_unknown());
 }
 
 #[test]
@@ -369,6 +408,36 @@ fn a_rest_status_answers_as_in_typescript() {
 
 fn refused(request: &DbRequest, code: &str) -> ClientError {
     db(code).of_request(request)
+}
+
+#[test]
+fn requests_without_a_reply_are_unknown_and_refusals_follow_the_common_rule() {
+    let commit = DbRequest::TxCommit {
+        query_version: 1,
+        visibility_wait: None,
+        db: "app".into(),
+        tx_handle: 7,
+    };
+    let begin = DbRequest::TxBegin {
+        query_version: 1,
+        db: "app".into(),
+        repo: "main".into(),
+        isolation: None,
+    };
+    for request in [&commit, &begin] {
+        assert_eq!(LostOutcome::of(request), LostOutcome::Unknown);
+
+        let lost = ClientError::RequestTimeout(Duration::from_secs(1), LostOutcome::Unknown)
+            .of_request(request);
+        assert!(lost.is_outcome_unknown());
+    }
+    // A refused commit may follow one whose reply was lost; a transaction that
+    // did not open leaves nothing.
+    for code in ["unknown_table", "result_too_large"] {
+        assert!(refused(&commit, code).is_outcome_unknown(), "{code}");
+        assert!(!refused(&begin, code).is_outcome_unknown(), "{code}");
+    }
+    assert!(!refused(&commit, "tx_rollback_only").is_outcome_unknown());
 }
 
 #[test]
@@ -479,7 +548,46 @@ fn a_subscription_beside_a_write_can_be_refused_after_the_commit() {
     assert!(!refused(&execute(&mut alone), "unknown_table").is_outcome_unknown());
 }
 
-// Red before: the refusal can come from a request of the function.
+// A function's inner refusal is distinct from the outer dictionary fence.
+#[test]
+fn a_call_dictionary_fence_is_known_but_an_inner_function_refusal_is_not() {
+    fn refusal_for(code: WireFaultCode, marked: bool) -> ClientError {
+        let mut fault = WireFault::code(code);
+        if marked {
+            fault.repo = Some(0);
+        }
+        ClientError::Db {
+            code: code.label().to_owned(),
+            message: String::new(),
+            fault: Some(Box::new(fault)),
+            outcome: LostOutcome::NothingApplied,
+        }
+    }
+
+    let mut call = Batch::new();
+    call.call("c", "f", Vec::<i64>::new());
+    let request = execute(&mut call);
+
+    let unmarked = refusal_for(WireFaultCode::DictionaryMismatch, false).of_request(&request);
+    assert!(unmarked.is_outcome_unknown(), "{unmarked}");
+    assert!(!unmarked.is_retryable(), "{unmarked}");
+
+    let marked = refusal_for(WireFaultCode::DictionaryMismatch, true).of_request(&request);
+    assert!(!marked.is_outcome_unknown(), "{marked}");
+
+    let inner = refusal_for(WireFaultCode::InvalidRequest, false).of_request(&request);
+    assert!(inner.is_outcome_unknown(), "{inner}");
+    assert!(!inner.is_retryable(), "{inner}");
+
+    let mut noncall = Batch::new();
+    noncall.unsubscribe("a", 1);
+    noncall.unsubscribe("b", 2);
+    let noncall = execute(&mut noncall);
+    let unmarked_noncall =
+        refusal_for(WireFaultCode::DictionaryMismatch, false).of_request(&noncall);
+    assert!(!unmarked_noncall.is_outcome_unknown(), "{unmarked_noncall}");
+}
+
 #[test]
 fn a_call_can_be_refused_by_a_dictionary_after_it_wrote() {
     let mut call = Batch::new();
@@ -488,6 +596,7 @@ fn a_call_can_be_refused_by_a_dictionary_after_it_wrote() {
     for code in ["dictionary_mismatch", "timeout"] {
         assert!(refused(&call, code).is_outcome_unknown(), "{code}");
     }
+
     let mut batch = Batch::new();
     batch.unsubscribe("a", 1);
     batch.unsubscribe("b", 2);
@@ -508,8 +617,7 @@ fn a_commit_is_refused_for_certain_only_by_a_code_that_precedes_it() {
     for code in ["tx_rollback_only", "read_only_replica"] {
         assert!(!refused(&commit, code).is_outcome_unknown(), "{code}");
     }
-    // An earlier commit whose reply was lost has ended the transaction too.
-    for code in ["tx_not_found", "access_denied", "timeout"] {
+    for code in ["tx_not_found", "access_denied", "tx_wrong_db", "timeout"] {
         assert!(refused(&commit, code).is_outcome_unknown(), "{code}");
     }
 }
@@ -654,7 +762,14 @@ fn a_transaction_batch_commits_its_administrative_writes_at_once() {
     staged.unsubscribe("a", 1);
     staged.unsubscribe("b", 2);
     let staged = tx_execute(&mut staged);
-    for code in ["tx_conflict", "cancelled"] {
+    // Nothing of it is stored before a commit that did not come.
+    for code in [
+        "tx_conflict",
+        "cancelled",
+        "result_too_large",
+        "wal_durability",
+        "schema_migration_in_doubt",
+    ] {
         assert!(!refused(&staged, code).is_outcome_unknown(), "{code}");
     }
 }
@@ -680,4 +795,37 @@ fn an_unknown_envelope_code_leaves_a_write_in_doubt() {
     for code in ["session_expired", "session_invalidated", "rate_limited"] {
         assert!(!refused(code).is_outcome_unknown(), "{code}");
     }
+}
+
+// Red before: a busy server's refusal of a spent challenge was retryable.
+#[test]
+fn a_spent_proof_is_never_retryable_as_it_is() {
+    let request = DbRequest::AddAuthKey {
+        for_user: None,
+        challenge_id: "c".into(),
+        public_key: vec![1; 32],
+        signature: vec![2; 64],
+    };
+    // Only a repeating action is taken back.
+    for (code, action) in [
+        ("server_busy", None),
+        ("read_only_replica", Some(ClientAction::ConnectToPrimary)),
+    ] {
+        let error = refused(&request, code);
+        assert!(matches!(&error, ClientError::ProofSpent(source)
+            if matches!(source.as_ref(), ClientError::Db { code: actual, .. } if actual == code)));
+        assert!(!error.is_retryable(), "{code}");
+        assert_eq!(error.client_action(), action, "{code}");
+        assert!(!error.is_outcome_unknown(), "{code}");
+    }
+    // A refusal that does not pass stays as it was.
+    assert!(matches!(
+        refused(&request, "validation"),
+        ClientError::Db { .. }
+    ));
+    // Opening the challenge spends nothing.
+    let challenge = DbRequest::ChangePasswordChallenge {
+        client_nonce_cp: vec![3; 32],
+    };
+    assert!(refused(&challenge, "server_busy").is_retryable());
 }

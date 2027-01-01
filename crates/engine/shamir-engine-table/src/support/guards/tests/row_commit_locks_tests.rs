@@ -98,6 +98,19 @@ fn stripes_are_handed_out_in_ascending_order_and_reused() {
     );
 }
 
+/// A direct write and a commit of the same row must meet at one lock.
+#[test]
+fn the_lock_of_one_row_is_the_one_a_commit_takes() {
+    let locks = RowCommitLocks::default();
+    for row in distinct_rows() {
+        let single = Arc::clone(locks.of_row(&row));
+        let of_commit = locks.of_rows([row.as_slice()].into_iter());
+        assert_eq!(of_commit.len(), 1);
+        assert!(Arc::ptr_eq(&single, &of_commit[0]));
+    }
+    assert_eq!(locks.created_stripes(), 2, "a row creates only its stripe");
+}
+
 #[test]
 fn borrowed_stripes_are_the_same_locks_of_rows_returns() {
     let locks = RowCommitLocks::default();

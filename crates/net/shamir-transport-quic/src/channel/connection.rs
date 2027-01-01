@@ -89,4 +89,21 @@ impl QuicConnection {
             b"server shutting down",
         );
     }
+
+    /// Client side, for tests: whether the server has said that it has the whole
+    /// handshake.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn handshake_confirmed(&self) -> bool {
+        self.inner.stats().frame_rx.handshake_done > 0
+    }
+
+    /// For tests: the code with which the peer closes the connection; `None` when
+    /// it ends in another way.
+    #[cfg(any(test, feature = "test-util"))]
+    pub async fn closed_with(&self) -> Option<u64> {
+        match self.inner.closed().await {
+            quinn::ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+            _ => None,
+        }
+    }
 }

@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use super::changed_rows::ChangedRows;
 use super::interner;
-use super::row_locks::{lock_staged_rows, refuse_changed_rows};
+use super::row_locks::{
+    await_replayed_rows, lock_staged_rows, refuse_changed_rows, unreplayed_commit_of_staged_rows,
+};
 use super::unique_revalidation::revalidate_unique_under_uwl_guards;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
@@ -12,6 +14,7 @@ use crate::tx::pre_commit::base_index::rederive_base_index_ops_post_stage;
 use crate::tx::pre_commit::claims::{fire_post_prelock_pre_materialize_test_hook, PreLockResult};
 use crate::tx::pre_commit::index2::rederive_index2_ops_post_stage;
 use crate::tx::pre_commit::stale_value::rederive_stale_value_ops_post_stage;
+use shamir_types::core::own_frame::on_heap;
 
 /// Pre-lock phase of the commit pipeline: runs OUTSIDE `commit_lock`,
 /// concurrent with other committers.
@@ -85,6 +88,155 @@ pub(in crate::tx) async fn pre_commit_prelock(
     // `{overlay_id → base_id}` mapping is correct for every table.
     interner::merge_overlay_partial_phase1(tx, repo).await?;
 
+    // Phase 2.5 and 2.52. Not beside a commit of a staged row that broke off:
+    // the drain applies it later, with the index entries of its value, and this
+    // commit would not have removed them. The drain needs what is locked here,
+    // so the locks go back before the wait.
+    let PreLockResult {
+        uwl_guards,
+        drain_guards,
+    } = loop {
+        let locks = lock_tables_and_rows(tx, repo, cancel).await?;
+        if unreplayed_commit_of_staged_rows(tx, repo).is_none() {
+            break locks;
+        }
+        drop(locks);
+        // Rare, so not in the state of every commit.
+        on_heap(|| await_replayed_rows(tx, repo, cancel)).await?;
+    };
+    refuse_changed_rows(tx, repo).await?;
+
+    // Phase 2.55 (#2196 leak fix): SECOND partial overlay merge, now that
+    // Phase 2.5 holds every touched table's `unique_write_lock` / writer-
+    // drain guard. Moved verbatim into `interner.rs`.
+    interner::merge_overlay_partial_phase2_55(tx, repo).await?;
+
+    // M5: validate before materialization, after acquiring any writer barrier.
+    // A missing token must reject rather than skip; pointer identity rejects a
+    // stale staging store even when DROP + CREATE reused the same name/token.
+    validate_staging_table_identities(tx, repo).await?;
+
+    // P0-2 (#958): base_index (regular + unique) ops-plan re-derivation for
+    // the `IndexManager` family. A tx that staged before a base_index index
+    // was created would otherwise commit with zero ops for it (permanently
+    // missing posting for regular; for unique, additionally unconstrained
+    // duplicate). For unique defs specifically, the rederive records fresh
+    // `UniqueGuard`s (via `tx.record_unique_guard`) so Phase 2.6's
+    // commit-time re-validation — which runs immediately AFTER this step —
+    // covers constraints that did not exist at stage time. Also handles 2c:
+    // retracts staged ops for base_index indexes dropped between stage and
+    // commit.
+    //
+    // #987 (P0 ordering fix): this call MUST run AFTER Phase 2.5's lock
+    // acquisition and BEFORE Phase 2.6's `for g in &tx.unique_guards` loop.
+    // `tx.unique_guards` is consumed ONLY by that loop — recording guards
+    // after it iterates is a dead write, which was the exact #987 bug (a tx
+    // staging a duplicate of a pre-existing committed row before CREATE
+    // UNIQUE INDEX silently committed, and its SetPosting overwrote the
+    // owner's posting at the same deterministic key — index corruption).
+    // A table that gains its first unique index mid-tx is still locked here:
+    // Phase 2.5's `needs_write_barrier()` scan over `tx.write_set` sees
+    // `UNIQUE_INDEX_EXISTS` set the moment `CREATE UNIQUE INDEX` registers
+    // the def, so that table's `unique_write_lock` IS acquired even though
+    // `tx.unique_guards` (built from stage-time guards only) did not yet
+    // know about the constraint. Moving this call earlier keeps that lock
+    // held across both the guard recording and Phase 2.6's re-validation,
+    // preserving the check-then-act atomicity against non-tx unique writers.
+    //
+    // The index2 rederive (`rederive_index2_ops_post_stage`, run later
+    // below) is independent — separate generation counters, separate op
+    // families — and is left in its original position.
+    rederive_base_index_ops_post_stage(tx, repo).await?;
+
+    // #1100: Re-derive posting ops for records whose value changed concurrently.
+    // This closes the gap where DELETE/UPDATE planned from a stale snapshot
+    // never removes the record's CURRENT posting.
+    log::debug!(
+        "rederive_stale_value_ops_post_stage: starting, base_index_stage_gens.len()={}",
+        tx.base_index_stage_gens.len()
+    );
+    let changed = ChangedRows::since_snapshot(tx, repo).await?;
+    rederive_stale_value_ops_post_stage(tx, repo, &changed).await?;
+
+    // Phase 2.6: authoritative unique re-validation under per-table
+    // unique_write_lock (held since Phase 2.5). The full rationale
+    // (#1039/#1074/#1096/#1097/#1100/#1101) and implementation live in
+    // `unique_revalidation.rs`.
+    revalidate_unique_under_uwl_guards(tx, repo).await?;
+
+    // Phase 2.6b (#2196 leak fix): FULL overlay merge — moved here from
+    // Phase 1. Moved verbatim into `interner.rs`.
+    interner::commit_overlay_full_phase2_6b(tx, repo).await?;
+
+    // F-50 (#869, spike) — Phase 2.7: re-derive index2 posting ops for any
+    // backend registered AFTER this tx's stage-time `all_backends()` snapshot.
+    //
+    // This closes #538 Part B's "guaranteed miss": a tx that staged before a
+    // new index2 backend existed (via `create_index_v2`) and commits after it
+    // was registered would otherwise carry zero ops for it in
+    // `tx.index_write_set` (planned stale, at stage time), so Phase 5c would
+    // have nothing to write — the row is permanently absent from the new
+    // index. Part A's commit-time lock serialization (Phase 2.5 above) only
+    // fixed the commit's TIMING; it cannot retroactively add ops to an
+    // already-built plan.
+    //
+    // Placement is load-bearing for crash safety:
+    //   - AFTER Phase 2.5's per-table `unique_write_lock` acquisition, so any
+    //     in-flight `create_index_v2` (which holds that lock across its full
+    //     backfill→register sequence) has finished registering by the time we
+    //     re-derive — the live `backends_newer_than(stage_gen)` snapshot we
+    //     take here includes it.
+    //   - BEFORE Phase 4's WAL `begin_grouped` (which runs later, inside
+    //     `pre_commit_locked_validate`): `wal_ops_from_tx` serializes
+    //     `tx.index_write_set` directly into the WAL entry, so the re-derived
+    //     ops MUST be appended before that serialization or recovery would
+    //     replay the STALE stage-time plan (silently re-opening the exact miss
+    //     this step closes). Re-deriving AFTER the WAL write is forbidden.
+    //   - OUTSIDE `commit_lock` (this whole fn runs pre-lock): the work is
+    //     per-table, async, and has no commit-window dependency, so holding
+    //     the global commit_lock for it would be needless contention.
+    //
+    // The generation gate makes this zero-cost on the common path: a tx that
+    // captured `index2_stage_gens` (populated only by index2-bearing-table
+    // staging) and sees an unchanged generation skips the per-record
+    // re-derivation entirely. See `rederive_index2_ops_post_stage` for the
+    // old-value resolution (insert-vs-update-vs-delete) mechanism.
+    rederive_index2_ops_post_stage(tx, repo, &changed).await?;
+
+    // F-48b test seam: parks strictly AFTER Phase 2.5's flag-check loop
+    // (every table's `needs_write_barrier()` has been read and the writer
+    // has committed to the fast or slow path per table) and BEFORE the
+    // function returns into the commit pipeline's later phases — in
+    // particular before Phase 5c's materialize write (the actual data
+    // store mutation). No-op in every non-test build.
+    fire_post_prelock_pre_materialize_test_hook().await;
+
+    // F-68 (#895) cluster D / task #124 — exit timestamp, paired with the
+    // "enter" log above. If a run hangs, the LAST "enter" without a
+    // matching "exit" for the same tx_id pinpoints that the stall is
+    // somewhere inside this function (most likely the per-table
+    // unique_write_lock loop just above — see task #897).
+    log::debug!(
+        "pre_commit_prelock: exit tx_id={tx_id_for_log} elapsed={:?} \
+         uwl_guards={} drain_guards={}",
+        prelock_started.elapsed(),
+        uwl_guards.len(),
+        drain_guards.len()
+    );
+    Ok(PreLockResult {
+        uwl_guards,
+        drain_guards,
+    })
+}
+
+/// The locks of a commit: the tables it holds whole, the writer-drain guards of
+/// the others, then its rows.
+async fn lock_tables_and_rows(
+    tx: &TxContext,
+    repo: &RepoCore,
+    cancel: Option<&CancelHandle>,
+) -> Result<PreLockResult, TxError> {
+    let tx_id_for_log = tx.tx_id.0;
     // Phase 2.5 (HIGH-A, extended by #538 Part A): acquire each barriered
     // table's `unique_write_lock` and HOLD it across Phase 2.6 → 5c.
     //
@@ -263,8 +415,8 @@ pub(in crate::tx) async fn pre_commit_prelock(
         }
     }
 
-    // Phase 2.52: the rows of the other tables. Held with the table
-    // locks until Phase 5c has written the index entries.
+    // Phase 2.52: the rows of the tables that not all writers lock whole. Held
+    // with the table locks until Phase 5c has written the index entries.
     let row_guards = lock_staged_rows(
         tx,
         repo,
@@ -273,125 +425,6 @@ pub(in crate::tx) async fn pre_commit_prelock(
     )
     .await?;
     uwl_guards.extend(row_guards);
-    refuse_changed_rows(tx, repo).await?;
-
-    // Phase 2.55 (#2196 leak fix): SECOND partial overlay merge, now that
-    // Phase 2.5 holds every touched table's `unique_write_lock` / writer-
-    // drain guard. Moved verbatim into `interner.rs`.
-    interner::merge_overlay_partial_phase2_55(tx, repo).await?;
-
-    // M5: validate before materialization, after acquiring any writer barrier.
-    // A missing token must reject rather than skip; pointer identity rejects a
-    // stale staging store even when DROP + CREATE reused the same name/token.
-    validate_staging_table_identities(tx, repo).await?;
-
-    // P0-2 (#958): base_index (regular + unique) ops-plan re-derivation for
-    // the `IndexManager` family. A tx that staged before a base_index index
-    // was created would otherwise commit with zero ops for it (permanently
-    // missing posting for regular; for unique, additionally unconstrained
-    // duplicate). For unique defs specifically, the rederive records fresh
-    // `UniqueGuard`s (via `tx.record_unique_guard`) so Phase 2.6's
-    // commit-time re-validation — which runs immediately AFTER this step —
-    // covers constraints that did not exist at stage time. Also handles 2c:
-    // retracts staged ops for base_index indexes dropped between stage and
-    // commit.
-    //
-    // #987 (P0 ordering fix): this call MUST run AFTER Phase 2.5's lock
-    // acquisition and BEFORE Phase 2.6's `for g in &tx.unique_guards` loop.
-    // `tx.unique_guards` is consumed ONLY by that loop — recording guards
-    // after it iterates is a dead write, which was the exact #987 bug (a tx
-    // staging a duplicate of a pre-existing committed row before CREATE
-    // UNIQUE INDEX silently committed, and its SetPosting overwrote the
-    // owner's posting at the same deterministic key — index corruption).
-    // A table that gains its first unique index mid-tx is still locked here:
-    // Phase 2.5's `needs_write_barrier()` scan over `tx.write_set` sees
-    // `UNIQUE_INDEX_EXISTS` set the moment `CREATE UNIQUE INDEX` registers
-    // the def, so that table's `unique_write_lock` IS acquired even though
-    // `tx.unique_guards` (built from stage-time guards only) did not yet
-    // know about the constraint. Moving this call earlier keeps that lock
-    // held across both the guard recording and Phase 2.6's re-validation,
-    // preserving the check-then-act atomicity against non-tx unique writers.
-    //
-    // The index2 rederive (`rederive_index2_ops_post_stage`, run later
-    // below) is independent — separate generation counters, separate op
-    // families — and is left in its original position.
-    rederive_base_index_ops_post_stage(tx, repo).await?;
-
-    // #1100: Re-derive posting ops for records whose value changed concurrently.
-    // This closes the gap where DELETE/UPDATE planned from a stale snapshot
-    // never removes the record's CURRENT posting.
-    log::debug!(
-        "rederive_stale_value_ops_post_stage: starting, base_index_stage_gens.len()={}",
-        tx.base_index_stage_gens.len()
-    );
-    let changed = ChangedRows::since_snapshot(tx, repo).await?;
-    rederive_stale_value_ops_post_stage(tx, repo, &changed).await?;
-
-    // Phase 2.6: authoritative unique re-validation under per-table
-    // unique_write_lock (held since Phase 2.5). The full rationale
-    // (#1039/#1074/#1096/#1097/#1100/#1101) and implementation live in
-    // `unique_revalidation.rs`.
-    revalidate_unique_under_uwl_guards(tx, repo).await?;
-
-    // Phase 2.6b (#2196 leak fix): FULL overlay merge — moved here from
-    // Phase 1. Moved verbatim into `interner.rs`.
-    interner::commit_overlay_full_phase2_6b(tx, repo).await?;
-
-    // F-50 (#869, spike) — Phase 2.7: re-derive index2 posting ops for any
-    // backend registered AFTER this tx's stage-time `all_backends()` snapshot.
-    //
-    // This closes #538 Part B's "guaranteed miss": a tx that staged before a
-    // new index2 backend existed (via `create_index_v2`) and commits after it
-    // was registered would otherwise carry zero ops for it in
-    // `tx.index_write_set` (planned stale, at stage time), so Phase 5c would
-    // have nothing to write — the row is permanently absent from the new
-    // index. Part A's commit-time lock serialization (Phase 2.5 above) only
-    // fixed the commit's TIMING; it cannot retroactively add ops to an
-    // already-built plan.
-    //
-    // Placement is load-bearing for crash safety:
-    //   - AFTER Phase 2.5's per-table `unique_write_lock` acquisition, so any
-    //     in-flight `create_index_v2` (which holds that lock across its full
-    //     backfill→register sequence) has finished registering by the time we
-    //     re-derive — the live `backends_newer_than(stage_gen)` snapshot we
-    //     take here includes it.
-    //   - BEFORE Phase 4's WAL `begin_grouped` (which runs later, inside
-    //     `pre_commit_locked_validate`): `wal_ops_from_tx` serializes
-    //     `tx.index_write_set` directly into the WAL entry, so the re-derived
-    //     ops MUST be appended before that serialization or recovery would
-    //     replay the STALE stage-time plan (silently re-opening the exact miss
-    //     this step closes). Re-deriving AFTER the WAL write is forbidden.
-    //   - OUTSIDE `commit_lock` (this whole fn runs pre-lock): the work is
-    //     per-table, async, and has no commit-window dependency, so holding
-    //     the global commit_lock for it would be needless contention.
-    //
-    // The generation gate makes this zero-cost on the common path: a tx that
-    // captured `index2_stage_gens` (populated only by index2-bearing-table
-    // staging) and sees an unchanged generation skips the per-record
-    // re-derivation entirely. See `rederive_index2_ops_post_stage` for the
-    // old-value resolution (insert-vs-update-vs-delete) mechanism.
-    rederive_index2_ops_post_stage(tx, repo, &changed).await?;
-
-    // F-48b test seam: parks strictly AFTER Phase 2.5's flag-check loop
-    // (every table's `needs_write_barrier()` has been read and the writer
-    // has committed to the fast or slow path per table) and BEFORE the
-    // function returns into the commit pipeline's later phases — in
-    // particular before Phase 5c's materialize write (the actual data
-    // store mutation). No-op in every non-test build.
-    fire_post_prelock_pre_materialize_test_hook().await;
-
-    // F-68 (#895) cluster D / task #124 — exit timestamp, paired with the
-    // "enter" log above. If a run hangs, the LAST "enter" without a
-    // matching "exit" for the same tx_id pinpoints that the stall is
-    // somewhere inside this function (most likely the per-table
-    // unique_write_lock loop just above — see task #897).
-    log::debug!(
-        "pre_commit_prelock: exit tx_id={tx_id_for_log} elapsed={:?} \
-         uwl_guards={} drain_guards={}",
-        prelock_started.elapsed(),
-        uwl_guards.len(),
-        drain_guards.len()
-    );
     Ok(PreLockResult {
         uwl_guards,
         drain_guards,

@@ -16,6 +16,7 @@ Two top-level categories:
 - [Quick Start](guide-docs/guide/00-quickstart.md) — run the server and make the first request.
 - [Guided documentation](guide-docs/guide/README.md) — progressive tour from basic queries to operations and interconnection.
 - [Rust client](guide-docs/guide/rust-client.md), [Node client](guide-docs/guide/node-client.md) and the [client matrix](guide-docs/guide/client-matrix.md).
+- [Agents without a connection](guide-docs/guide/mcp-jack.md) — the experimental mcp-jack listener, step by step.
 - [OQL reference](guide-docs/reference/OQL.md) — reading and writing data: every filter, expression, batch and transaction form.
 - [DDL reference](guide-docs/reference/DDL.md) — databases, tables, indexes, schema rules, functions and rights.
 - [Error codes](guide-docs/reference/ERRORS.md) — the codes the server answers with.

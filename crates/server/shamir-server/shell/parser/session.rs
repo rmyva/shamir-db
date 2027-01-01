@@ -292,19 +292,21 @@ pub(super) fn read_password_change(
 }
 
 /// Reads the login private key (key auth): `--key-file PATH` or the hidden
-/// prompt; never stdin, an fd or the environment.
+/// prompt, not both; never stdin, an fd or the environment.
 fn read_credential(
     shell: &ShellArgs,
     mode: Mode,
     ctx: &mut Ctx<'_>,
 ) -> Result<CredentialKey, ShellError> {
+    if shell.key_file.is_some() && shell.secret_prompt {
+        return Err(ShellError::SecretSourceConflict);
+    }
     read_credential_source(shell.key_file.as_deref(), shell, mode, ctx)
 }
 
 /// Shared private-key source policy for key login and `key enroll`: only
 /// `--key-file PATH` or the no-echo prompt is accepted. Any other explicit
-/// secret source is `KeySourceRequired`; a file and an explicit prompt at
-/// once is `SecretSourceConflict`.
+/// secret source is `KeySourceRequired`.
 pub(super) fn read_credential_source(
     key_file: Option<&str>,
     shell: &ShellArgs,
@@ -315,7 +317,9 @@ pub(super) fn read_credential_source(
 }
 
 /// Enrollment opts into exact-length raw seed parsing; key login retains its
-/// existing text/hex-only input behavior.
+/// existing text/hex-only input behavior. The new key is another secret than
+/// that of the login: with a `key_file`, `--secret-prompt` asks for the login
+/// secret only.
 pub(super) fn read_enrollment_credential_source(
     key_file: Option<&str>,
     shell: &ShellArgs,
@@ -337,9 +341,6 @@ fn read_credential_source_inner(
         return Err(ShellError::KeySourceRequired);
     }
     if let Some(path) = key_file {
-        if shell.secret_prompt {
-            return Err(ShellError::SecretSourceConflict);
-        }
         if !valid_key_path(path) {
             return Err(ShellError::Usage);
         }

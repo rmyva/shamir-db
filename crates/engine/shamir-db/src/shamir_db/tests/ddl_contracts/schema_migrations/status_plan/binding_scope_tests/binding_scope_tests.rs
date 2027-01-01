@@ -847,12 +847,7 @@ fn buffered_bindings_are_visible_to_foreign_validator_admission() {
         );
         let (dir, db) = bounded(persistent_db()).await;
         create_with_table(&db, dir.path(), SERVING, "fixture").await;
-        let mut lazy = Batch::new();
-        lazy.op(
-            "lazy",
-            ddl::create_table("lazy_untouched").repo(REPO).build(),
-        );
-        bounded(db.execute(SERVING, &lazy.try_build().unwrap()))
+        bounded(db.add_table(SERVING, REPO, "lazy_untouched", true))
             .await
             .unwrap();
         let serving = db.get_db(SERVING).unwrap();

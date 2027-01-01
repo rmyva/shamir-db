@@ -177,6 +177,9 @@ slow-timeout = { period = "10s", terminate-after = 6 }   # Argon2-bound; kill at
 # measurement, so a passing run prints its output too.
 [[profile.default.overrides]]
 filter = "package(shamir-server) and test(streaming_1gib_variant_meets_budgets_when_enabled)"
+# Reserve all nextest test threads: concurrent disk-heavy tests contend for the
+# same volume and skew this test's measured phase timings.
+threads-required = "num-test-threads"
 slow-timeout = { period = "600s", terminate-after = 10 }  # kill at 100 min.
 success-output = "immediate"
 

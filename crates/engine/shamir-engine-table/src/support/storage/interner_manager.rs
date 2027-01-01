@@ -18,7 +18,7 @@ use shamir_types::core::interner::{
 use shamir_types::types::record_id::RecordId;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
 /// Manages interned keys with lazy loading and persistence.
 ///
@@ -508,6 +508,9 @@ impl InternerManager {
     /// every op; thanks to the monotonic + length-tracking trick, only
     /// the ops that actually intern a new key pay the I/O cost — and
     /// that cost is O(delta), not O(total dictionary size).
+    ///
+    /// cancel-safe: yes — cancellation after the write begins hands the chunk
+    /// to a task on the current runtime, see `persist_delta`.
     pub async fn persist(&self) -> DbResult<()> {
         let interner = self.get().await?;
         // Compare with the persisted publication generation, not the ID
@@ -521,7 +524,20 @@ impl InternerManager {
         // same chunk index. The lock is only acquired on the rare
         // genuinely-new-key path (the fast no-op return above handles
         // every other call).
-        let guard = self.persist_lock.lock().await;
+        let guard = Arc::clone(&self.persist_lock).lock_owned().await;
+        let manager = self.clone();
+        crate::support::guards::owned_write::OwnedWrite::new(async move {
+            manager.persist_delta(guard).await
+        })
+        .await
+    }
+
+    /// The part of [`persist`](Self::persist) under its lock. The caller owns
+    /// this future until cancellation; then its current-runtime task keeps the
+    /// lock so an old write cannot land on the next chunk and take away names
+    /// that count as stored.
+    async fn persist_delta(&self, guard: OwnedMutexGuard<()>) -> DbResult<()> {
+        let interner = self.get().await?;
         // Re-check under the lock — another persist may have raced us
         // and already written the same delta.
         let generation = interner.generation() as usize;

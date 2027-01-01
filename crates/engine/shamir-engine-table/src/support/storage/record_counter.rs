@@ -15,7 +15,6 @@
 //! equals the epoch of this repository open (see `CountSeal`). Otherwise the
 //! counter is not exact and `TableManager::count` counts the table once.
 
-use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
 
@@ -116,12 +115,6 @@ pub(crate) fn decode_count(bytes: &[u8]) -> DbResult<u64> {
         .map_err(|e| DbError::Codec(format!("record counter decode failed: {e}")))
 }
 
-/// What a scan counted, and the version it read the rows at.
-struct CountedAt {
-    version: u64,
-    rows: u64,
-}
-
 /// Manages record count in a table.
 ///
 /// Increments/decrements run lock-free against an in-memory
@@ -162,9 +155,6 @@ pub struct RecordCounter {
     persist_lock: Arc<Mutex<()>>,
     /// Whether the in-memory value is the number of records.
     exact: Arc<AtomicBool>,
-    /// The last count of a table whose number cannot be kept, see
-    /// [`remember`](Self::remember).
-    counted_at: Arc<ArcSwapOption<CountedAt>>,
     /// Whether the stored copy carries the stamp of this open.
     stamped: Arc<AtomicBool>,
     /// S5c-X — the per-repo write-admission domain. Durable flushes
@@ -182,7 +172,6 @@ impl Clone for RecordCounter {
             last_persisted: Arc::clone(&self.last_persisted),
             persist_lock: Arc::clone(&self.persist_lock),
             exact: Arc::clone(&self.exact),
-            counted_at: Arc::clone(&self.counted_at),
             stamped: Arc::clone(&self.stamped),
             write_domain: Arc::clone(&self.write_domain),
         }
@@ -207,7 +196,6 @@ impl RecordCounter {
             last_persisted: Arc::new(AtomicU64::new(0)),
             persist_lock: Arc::new(Mutex::new(())),
             exact: Arc::new(AtomicBool::new(true)),
-            counted_at: Arc::new(ArcSwapOption::empty()),
             stamped: Arc::new(AtomicBool::new(false)),
             write_domain,
         }
@@ -236,22 +224,6 @@ impl RecordCounter {
         Ok(self.exact.load(Ordering::Acquire))
     }
 
-    /// Keep the `rows` that a scan at `version` found, in memory only: the
-    /// number of records as long as no later version is handed out.
-    pub(crate) fn remember(&self, version: u64, rows: u64) {
-        self.counted_at
-            .store(Some(Arc::new(CountedAt { version, rows })));
-    }
-
-    /// The number a scan at exactly `version` found.
-    pub(crate) fn remembered(&self, version: u64) -> Option<u64> {
-        self.counted_at
-            .load()
-            .as_deref()
-            .filter(|counted| counted.version == version)
-            .map(|counted| counted.rows)
-    }
-
     /// Take `count` as exact without writing it: the caller proved it.
     pub(crate) async fn assume_exact(&self, count: u64) -> DbResult<()> {
         let cache = self.ensure_cache().await?;
@@ -263,7 +235,6 @@ impl RecordCounter {
     /// The value can no longer be trusted: a write reached the table past it.
     pub async fn invalidate(&self) -> DbResult<()> {
         self.ensure_cache().await?;
-        self.counted_at.store(None);
         let _guard = self.persist_lock.lock().await;
         self.exact.store(false, Ordering::Release);
         self.remove_stamp().await

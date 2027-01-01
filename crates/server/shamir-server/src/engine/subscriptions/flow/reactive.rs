@@ -2,18 +2,19 @@ use shamir_collections::{new_map, TMap};
 use shamir_db::access::Actor;
 use shamir_db::ShamirDb;
 use shamir_query_types::batch::{
-    bind_event_call, bind_event_sub_batch, BatchOp, BatchRequest, BatchResponse, EventValues,
-    ExecPolicy, QueryEntry, SubBatchOp,
+    bind_event_call, bind_event_sub_batch, BatchError, BatchOp, BatchRequest, BatchResponse,
+    EventValues, ExecPolicy, LimitKind, QueryEntry, SubBatchOp,
 };
 use shamir_query_types::read::query_result::QueryResultValue;
 use shamir_query_types::read::{OpSlot, ScopeTable};
 use shamir_query_types::subscription_wire::{
     encode_subscription_data, SubscriptionData, SubscriptionWireError,
 };
+use shamir_query_types::wire::WireFaultCode;
 use shamir_tx::changefeed::RecordChange;
 use shamir_tx::ChangeOp;
 
-use crate::subscriptions::payload::make_reactive_error_data;
+use crate::subscriptions::payload::{make_error_data, make_reactive_error_data};
 
 /// The repo's live dictionary-incarnation scope fence, built the public way
 /// (`shamir-db/tests/rename_repo_e2e/scope_util.rs`): write admission, then
@@ -44,6 +45,17 @@ fn encode_reactive_success(response: BatchResponse) -> Result<Vec<u8>, Subscript
 
 fn reactive_failure() -> Result<Vec<u8>, SubscriptionWireError> {
     make_reactive_error_data()
+}
+
+/// A result over its bound is told by name, as one that has no room in a frame.
+fn reactive_refusal(error: &BatchError) -> Result<Vec<u8>, SubscriptionWireError> {
+    match error {
+        BatchError::LimitExceeded {
+            kind: LimitKind::ResultBytes,
+            ..
+        } => make_error_data(WireFaultCode::ResultTooLarge),
+        _ => reactive_failure(),
+    }
 }
 
 /// The values of one change's event; `key` is the hex of its raw key.
@@ -127,7 +139,7 @@ pub(crate) async fn execute_reactive_batch(
             .await
         {
             Ok(response) => encode_reactive_success(response),
-            Err(_) => reactive_failure(),
+            Err(error) => reactive_refusal(&error),
         };
     }
     let id = sub_batch.batch.id;
@@ -171,7 +183,7 @@ pub(crate) async fn execute_reactive_batch(
             Ok(inner) => encode_reactive_success(inner),
             Err(_) => reactive_failure(),
         },
-        Err(_) => reactive_failure(),
+        Err(error) => reactive_refusal(&error),
     }
 }
 
@@ -237,6 +249,6 @@ pub(crate) async fn execute_reactive_call(
                 reactive_failure()
             }
         }
-        Err(_) => reactive_failure(),
+        Err(error) => reactive_refusal(&error),
     }
 }

@@ -115,29 +115,47 @@ impl Effects {
     /// After a refusal. Only the static check of the scopes names the operation
     /// it refused. `None` is a code this version does not know.
     pub fn refused(&self, code: Option<Code>, names_operation: bool) -> Outcome {
+        self.refused_with_scope_marker(code, names_operation, false)
+    }
+
+    /// As [`Self::refused`], with positive evidence that a dictionary fence
+    /// came from the outer server scope check. Older servers and inner calls
+    /// do not carry this marker, so they stay conservative.
+    pub fn refused_with_scope_marker(
+        &self,
+        code: Option<Code>,
+        names_operation: bool,
+        outer_scope_fence: bool,
+    ) -> Outcome {
         let Some(code) = code else {
             return self.without_reply();
         };
-        let nothing_left = match (self.reach, code) {
-            (Reach::Nothing, _) => true,
-            // One write is behind it, and all of the request is that write.
-            (Reach::Whole | Reach::Commit, Code::WriteCommittedVisibilityPending)
-                if !self.activates =>
-            {
-                return Outcome::Applied;
+        let nothing_left = if code == Code::DictionaryMismatch && self.calls && !outer_scope_fence {
+            // An older server may forward a function's inner fence verbatim.
+            false
+        } else {
+            match (self.reach, code) {
+                (Reach::Nothing, _) => true,
+                // One write is behind it, and all of the request is that write.
+                (Reach::Whole | Reach::Commit, Code::WriteCommittedVisibilityPending)
+                    if !self.activates =>
+                {
+                    return Outcome::Applied;
+                }
+                (_, Code::WriteCommittedVisibilityPending) => false,
+                (Reach::Held, _) => true,
+                (Reach::Whole, _) => {
+                    !(IN_DOUBT.contains(&code)
+                        || AFTER.contains(&code)
+                        || (self.activates && ACTIVATION.contains(&code)))
+                }
+                (Reach::Commit, _) => BEFORE_COMMIT.contains(&code),
+                (Reach::Alone(op), _) => {
+                    self.is_before_all(code, names_operation, outer_scope_fence)
+                        || precedes(op, code)
+                }
+                (Reach::Steps, _) => self.is_before_all(code, names_operation, outer_scope_fence),
             }
-            (_, Code::WriteCommittedVisibilityPending) => false,
-            (Reach::Held, _) => true,
-            (Reach::Whole, _) => {
-                !(IN_DOUBT.contains(&code)
-                    || AFTER.contains(&code)
-                    || (self.activates && ACTIVATION.contains(&code)))
-            }
-            (Reach::Commit, _) => BEFORE_COMMIT.contains(&code),
-            (Reach::Alone(op), _) => {
-                self.is_before_all(code, names_operation) || precedes(op, code)
-            }
-            (Reach::Steps, _) => self.is_before_all(code, names_operation),
         };
         if nothing_left {
             Outcome::NotApplied
@@ -147,7 +165,7 @@ impl Effects {
     }
 
     /// Whether `code` is only given before the first operation of the batch.
-    fn is_before_all(&self, code: Code, names_operation: bool) -> bool {
+    fn is_before_all(&self, code: Code, names_operation: bool, outer_scope_fence: bool) -> bool {
         match code {
             // Without the operation it comes from one that ran in its turn
             // (`engine/shamir-engine/src/query/batch/control/scope_fence/preflight.rs`).
@@ -158,8 +176,7 @@ impl Effects {
             Code::SchemaMigrationInProgress | Code::SchemaMigrationInDoubt | Code::UnknownDb => {
                 !(self.migrates || self.administers || self.calls)
             }
-            // A request of a function declares dictionaries too.
-            Code::DictionaryMismatch => !self.calls,
+            Code::DictionaryMismatch => outer_scope_fence || !self.calls,
             code => {
                 BEFORE.contains(&code)
                     || (!self.migrates && BEFORE_WITHOUT_MIGRATION.contains(&code))
@@ -190,13 +207,19 @@ impl Effects {
         }
     }
 
+    /// Whether the request carried a proof or challenge that can be used only
+    /// once: as it is, it is never tried again.
+    pub fn spends_challenge(&self) -> bool {
+        matches!(self.reach, Reach::Alone(op) if SPENT_REQUESTS.contains(&op))
+    }
+
     /// Whether the same request can be sent again after `code`, a refusal that
     /// passes, with nothing else done for it.
     pub fn stays_valid(&self, code: Code) -> bool {
         match self.reach {
             // The transaction is over, or the commit is refused again.
             Reach::Commit => false,
-            Reach::Alone(op) if SPENT_REQUESTS.contains(&op) => false,
+            _ if self.spends_challenge() => false,
             // A write may have been staged before the refusal, also when a busy
             // validator gave it. Then the transaction can only be rolled back.
             Reach::Nothing if self.in_tx => code == Code::ServerBusy,

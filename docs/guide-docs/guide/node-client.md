@@ -329,6 +329,8 @@ const next = await client.fetchNext(first.cursor_id, 500); // свой разм�
 await client.cancelCursor(first.cursor_id);
 ```
 
+Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
+
 ## Подписки
 
 ```js

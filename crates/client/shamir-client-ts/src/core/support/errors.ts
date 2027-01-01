@@ -398,6 +398,8 @@ export class ShamirDbError extends Error {
   readonly retryable: boolean;
   /** Required client recovery action, if this code has one (see {@link faultCodeClientAction}). */
   readonly clientAction: FaultClientAction | undefined;
+  /** Repo slot named by an outer dictionary fence, when the reply marks one. */
+  declare readonly repo?: number | bigint;
   /** Per-field refusals of a refused write; empty for any other error. */
   readonly faults: readonly FieldFault[];
   /**
