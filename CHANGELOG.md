@@ -222,6 +222,11 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- `logical-import`: a repetition with the same dump checks what the first run checked. It refuses a target
+  that has got functions, validators, function folders or groups of the imported database or of the whole
+  server, a receipt from a later format than the target, and an owner whose account cannot be read. A dump
+  file that is swapped while it is read is refused with `InputChanged`. `logical-export` no longer refuses a
+  database because another one has functions or validators (#2871).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).

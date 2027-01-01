@@ -26,7 +26,7 @@ pub(crate) struct Receipt {
     /// Effective imported database name (after `--as-db`).
     pub imported_db: String,
     pub schema_only: bool,
-    /// Format epoch stamped into the data directory.
+    /// Format epoch of the data directory at its publication.
     pub format_epoch: u64,
     /// Generator identification for diagnostics.
     pub generator: String,
@@ -59,6 +59,20 @@ impl Receipt {
         serde_json::from_str(&json)
             .map(Some)
             .map_err(|e| receipt_err(format!("{} is corrupt: {e}", path.display())))
+    }
+
+    /// An upgrade may raise the stamp of a published target, nothing lowers it.
+    pub(crate) fn check_publication_epoch(
+        &self,
+        stamp_epoch: u64,
+    ) -> Result<(), LogicalImportError> {
+        if self.format_epoch > stamp_epoch {
+            return Err(receipt_err(format!(
+                "publication at format epoch {} is later than the target's stamp, epoch {stamp_epoch}",
+                self.format_epoch
+            )));
+        }
+        Ok(())
     }
 
     /// Idempotent-retry comparison: digest plus every effective option.

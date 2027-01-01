@@ -403,6 +403,26 @@ fn import_preflight_rejects_valid_different_artifact_swapped_between_passes() {
     fs::copy(&original, &input).unwrap();
     let source = replacement.clone();
     let destination = input.clone();
+    // The other direction: the header of the first pass says schema-only, the
+    // second pass reads records.
+    let reverse = original_dir.path().join("reverse.dump");
+    fs::copy(&replacement, &reverse).unwrap();
+    let (full, reverse_target) = (original.clone(), reverse.clone());
+    let error = preflight_between_passes_for_test(
+        &reverse,
+        &LogicalImportArgs {
+            input: reverse.clone(),
+            target: original_dir.path().join("not-published"),
+            schema_only: true,
+            as_db: None,
+        },
+        &CancellationToken::new(),
+        move || {
+            fs::copy(full, reverse_target).unwrap();
+        },
+    )
+    .expect_err("swap from schema-only to full must be refused");
+    assert!(matches!(error, LogicalImportError::InputChanged), "{error}");
     let error = preflight_between_passes_for_test(
         &input,
         &LogicalImportArgs {
@@ -418,6 +438,50 @@ fn import_preflight_rejects_valid_different_artifact_swapped_between_passes() {
     )
     .expect_err("swap between verifier and inventory must be refused");
     assert!(matches!(error, LogicalImportError::InputChanged), "{error}");
+}
+
+#[test]
+fn import_retry_compares_the_publication_epoch_with_the_target_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    runtime().block_on(fixture(dir.path(), false));
+    let artifact = dir.path().join("dump.mpack");
+    runtime()
+        .block_on(export(
+            dir.path(),
+            &args(&artifact),
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    let target = dir.path().join("imported");
+    let import_args = LogicalImportArgs {
+        input: artifact,
+        target: target.clone(),
+        schema_only: false,
+        as_db: None,
+    };
+    runtime()
+        .block_on(import(import_args.clone(), CancellationToken::new()))
+        .unwrap();
+    let path = target.join(".logical-import-receipt.json");
+    let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let current = receipt["format_epoch"].as_u64().unwrap();
+
+    receipt["format_epoch"] = (current + 1).into();
+    fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let error = runtime()
+        .block_on(import(import_args.clone(), CancellationToken::new()))
+        .expect_err("a publication later than the stamp is refused");
+    assert!(
+        matches!(&error, LogicalImportError::Receipt(m) if m.contains("publication at format epoch")),
+        "{error}"
+    );
+
+    receipt["format_epoch"] = current.saturating_sub(1).into();
+    fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let report = runtime()
+        .block_on(import(import_args, CancellationToken::new()))
+        .expect("an earlier publication epoch is right after an upgrade");
+    assert!(!report.published);
 }
 
 #[test]
@@ -457,6 +521,7 @@ fn import_retry_refuses_matching_receipt_with_newer_stamp() {
     let error = runtime()
         .block_on(import(import_args, CancellationToken::new()))
         .expect_err("retry refuses a matching receipt with a newer format stamp");
+
     let newer = EpochPolicy::compiled().current.saturating_add(1);
     assert!(
         matches!(

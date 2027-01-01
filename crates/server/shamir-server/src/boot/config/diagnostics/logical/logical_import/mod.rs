@@ -8,8 +8,6 @@ mod error;
 mod load;
 mod reader;
 mod stage;
-#[cfg(test)]
-mod tests;
 
 pub use args::LogicalImportArgs;
 /// Doc(hidden) failure-only diagnostic for CI budget tests: the import

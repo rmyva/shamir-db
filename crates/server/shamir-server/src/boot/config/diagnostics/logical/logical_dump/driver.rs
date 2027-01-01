@@ -21,11 +21,12 @@ use shamir_sync::replication_seed::{
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 
-use super::definitions::{unsupported_definition_owner, REFUSED_DEFINITION_FAMILIES};
+use super::super::buffer_settings;
 use super::progress::{byte_counter, ByteCounter, CheckedIo};
 use super::projection::{
     fields, logical_table_refusal, record_value, rename_provenance,
-    repository_has_default_durability, resource, text, Projection, LEFT_OUT, LEFT_OUT_JOURNAL,
+    repository_has_default_durability, resource, text, unsupported_definition_owner, Projection,
+    LEFT_OUT, LEFT_OUT_JOURNAL, REFUSED_DEFINITION_FAMILIES,
 };
 use super::sorting::{
     checkpoint, next_item, spawn_chunk_sorter, ChunkMerger, ChunkQueue, RECORDS_CHUNK_BYTES,
@@ -210,9 +211,6 @@ pub(crate) fn classify_export_failure(
     }
 }
 
-pub(crate) const REFUSED_DEFINITION_FAMILIES: [&'static str; 4] =
-    ["functions", "validators", "function_folders", "groups"];
-
 /// Initial lossless subset: Fjall repositories with default durability, plain
 /// unbound/index-free tables, and unambiguous scalar/map records. Unsupported
 /// definitions or values abort, never omit.
@@ -386,16 +384,8 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
             }
         }
     }
-    for family in [
-        "databases",
-        "repositories",
-        "tables",
-        "settings",
-        "functions",
-        "validators",
-        "function_folders",
-        "groups",
-    ] {
+    let carried = ["databases", "repositories", "tables", "settings"];
+    for family in carried.into_iter().chain(REFUSED_DEFINITION_FAMILIES) {
         let mut rows = reader.catalogue_rows(family).await?;
         while let Some(page) = rows.next_page().await? {
             checkpoint(cancel).await?;

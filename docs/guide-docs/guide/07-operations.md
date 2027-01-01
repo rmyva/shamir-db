@@ -2829,12 +2829,29 @@ shamir-server --config new.ktav logical-import --input /backup/app.dump --target
 shamir-server --config new.ktav logical-import --input /backup/app-schema.dump --target /data/restored --schema-only
 ```
 
-| Logical layer | Preserved as exported | Normalized on import | Excluded | Export refusal |
-|---|---|---|---|---|
-| Repositories and records | Logical records, keys, supported table/repository settings and ownership/modes | Both `fjall` and `fjall_raw` import as `fjall`; reopened repositories use the cached Fjall factory | Physical engine layout and read-cache choice | Non-Fjall engines or non-default durability |
-| Accounts and ACL | Logical owner names and supported owner/mode ACL metadata | Imported identities are disabled and passwordless; after publication, account-state changes do not block a matching retry | Credentials, roles, privilege state, user IDs, groups and grants | Unsupported groups, grants, settings or definition families affecting the selected database |
-| Other database definitions | Only the selected database's supported logical inventory | `--as-db` rewrites the imported database references | Server-global definitions and unrelated database contents | Selected-database or unscoped definitions in `functions`, `validators`, `function_folders` or `groups` |
+| Flag | Meaning |
+|---|---|
+| `--input <path>` | Обязательный. Путь артефакта. |
+| `--target <dir>` | Обязательный. Новый data directory: отсутствующий или пустой. |
+| `--schema-only` | Принимать (и только) schema-only артефакт; несовпадение scope — отказ. |
+| `--as-db <name>` | Переименовать импортируемую базу во всех ссылках: имя `DatabaseItem`, scope записей, ACL resource refs и строки владения в каталоге. |
 
+Что происходит с данными на пути «экспорт — импорт»:
+
+| Судьба | Что сюда относится |
+|---|---|
+| Переносится как есть | Записи и их ключи (кроме `--schema-only`); repositories и таблицы; `enable_indexes`, настройки буфера, retention истории; owner (по имени) и mode базы, repository, таблицы и `root://`, `fn://`, `compiler://`. |
+| Приводится к одному виду | `fjall` и `fjall_raw` импортируются как `fjall`: после повторного открытия у repository есть read cache (дамп логический). Владельцы становятся новыми **disabled** учётными записями без пароля с новыми user ID. |
+| Не входит в дамп | Учётные данные, roles, флаги superuser и replicator, прочие учётные записи; replication profiles/publications/subscriptions; история записей; время создания и identity базы; счётчик group id; журнал миграций схемы (online-экспорт при непустом журнале отказывает); функции и validators других баз. |
+| Экспорт отказывает | Движок не Fjall или durability не по умолчанию; индексы; привязки validator/FK/transform; схема таблицы; group ACL; неизвестная настройка или поле каталога; неразрешимый владелец; `functions` и `validators` этой базы или без определимой базы; любые `function_folders` и `groups` (они общие для сервера). |
+
+Повторный запуск с тем же артефактом и теми же флагами только проверяет готовую
+цель. Изменившееся состояние учётной записи владельца (включена, задан пароль,
+выданы права) не является ошибкой; имя и user ID должны остаться прежними.
+Появившееся в цели определение из строки «Экспорт отказывает» четырёх семейств
+(`functions`, `validators`, `function_folders`, `groups`) — отказ с именем
+семейства. Отказ будет и тогда, когда epoch публикации в receipt больше epoch в
+format stamp цели (меньший — норма после обновления).
 
 Отмена — через процессный сигнал (Ctrl-C), отдельного флага нет: операция
 join'ится, а не отсоединяется; отмена не гарантирует удаления этапа и не

@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::path::Path;
 
 use shamir_connect::common::crypto::StoredKey;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::user_record::UserRecord;
-use shamir_db::access::{principal64, Actor, ResourceMeta};
-use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::access::{principal64, Actor, ResourceMeta, ResourcePath};
 use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{encode_canonical, IdentityKind, PortableItem};
@@ -15,14 +15,18 @@ use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::super::definitions::unsupported_definition_owner;
 use super::super::export;
 use super::super::progress::CheckedIo;
-use super::super::projection::{resource, Projection};
+use super::super::projection::{
+    resource, unsupported_definition_owner, Projection, REFUSED_DEFINITION_FAMILIES,
+};
 use super::super::LogicalExportArgs;
-use super::super::REFUSED_DEFINITION_FAMILIES;
-use crate::logical_import::{import, LogicalImportArgs, LogicalImportError};
+use crate::logical_import::{
+    import, import_with_late_replace, LogicalImportArgs, LogicalImportError,
+};
 
+/// Plain string-keyed system-setting map (projection input is not
+/// field-intered).
 fn setting_map(owner: i64, mode: i64) -> QueryValue {
     let mut map = shamir_types::types::common::new_map();
     map.insert("owner".to_string(), QueryValue::Int(owner));
@@ -127,15 +131,34 @@ fn refused_definition_families_use_real_catalogue_ownership() {
     assert!(unsupported_definition_owner("groups", &function(None), "app", &identities).unwrap());
 }
 
-#[test]
-fn retry_allows_account_state_change_but_refuses_new_global_validator() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(tokio::runtime::Builder::new_current_thread()
+fn run<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(super::offline_tests::fixture(dir.path(), false)));
-    let artifact = dir.path().join("app.dump");
+        .block_on(future)
+}
+
+/// A dump whose database belongs to the account `alice`, so that it carries
+/// one identity, and the arguments of its import.
+fn owned_dump(root: &Path) -> LogicalImportArgs {
+    run(super::offline_tests::fixture(root, false));
+    let users = FjallUserDirectory::open(root.join("users")).unwrap();
+    let alice = users.insert_disabled_import("alice".into(), None).unwrap();
+    drop(users);
+    run(async {
+        let home = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
+            .await
+            .unwrap();
+        home.set_resource_meta(
+            &ResourcePath::database("app"),
+            &ResourceMeta::owned_enforced(Actor::User(principal64(alice))),
+        )
+        .await
+        .unwrap();
+        home.flush_all_waiting().await.unwrap();
+    });
+    let artifact = root.join("app.dump");
     let export_args = LogicalExportArgs {
         db: "app".into(),
         output: artifact.clone(),
@@ -144,70 +167,125 @@ fn retry_allows_account_state_change_but_refuses_new_global_validator() {
         schema_only: false,
         include_artifacts: false,
     };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(export(dir.path(), &export_args, CancellationToken::new()))
-        .unwrap();
-    drop(rt);
-    let target = dir.path().join("target");
-    let args = LogicalImportArgs {
+    run(export(root, &export_args, CancellationToken::new())).unwrap();
+    LogicalImportArgs {
         input: artifact,
-        target: target.clone(),
+        target: root.join("target"),
         schema_only: false,
         as_db: None,
-    };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(import(args.clone(), CancellationToken::new()))
-        .unwrap();
+    }
+}
+
+#[test]
+fn retry_allows_account_state_change_but_refuses_new_global_validator() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = owned_dump(dir.path());
+    let target = args.target.clone();
+    run(import(args.clone(), CancellationToken::new())).unwrap();
     let users = FjallUserDirectory::open(target.join("users")).unwrap();
     users.set_superuser("alice", true, 100).unwrap();
     drop(users);
-    let accepted = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(import(args.clone(), CancellationToken::new()))
-        .unwrap();
+    let accepted = run(import(args.clone(), CancellationToken::new())).unwrap();
     assert!(!accepted.published);
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let home = ShamirDb::init(SystemStoreConfig::Fjall(target.join("shamir_db_meta.redb")))
-                .await
-                .unwrap();
-            let mut validator = shamir_types::types::common::new_map();
-            validator.insert("name".into(), QueryValue::Str("global_validator".into()));
-            home.system_store()
-                .save_validator(
-                    "global_validator",
-                    &QueryValue::Map(validator),
-                    &ResourceMeta::owned_enforced(Actor::System),
-                )
-                .await
-                .unwrap();
-            home.flush_all_waiting().await.unwrap();
-        });
-    let error = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(import(args, CancellationToken::new()))
-        .unwrap_err();
+
+    let open_target = || async {
+        ShamirDb::init(SystemStoreConfig::Fjall(target.join("shamir_db_meta.redb")))
+            .await
+            .unwrap()
+    };
+    run(async {
+        let home = open_target().await;
+        let mut validator = shamir_types::types::common::new_map();
+        validator.insert("name".into(), QueryValue::Str("global_validator".into()));
+        home.system_store()
+            .save_validator(
+                "global_validator",
+                &QueryValue::Map(validator),
+                &ResourceMeta::owned_enforced(Actor::System),
+            )
+            .await
+            .unwrap();
+        home.flush_all_waiting().await.unwrap();
+    });
+    let receipt = target.join(".logical-import-receipt.json");
+    let before = fs::read(&receipt).unwrap();
+    let error = run(import(args.clone(), CancellationToken::new())).unwrap_err();
     assert!(matches!(error, LogicalImportError::Receipt(_)), "{error}");
     assert!(error.to_string().contains("validators"), "{error}");
+    assert_eq!(fs::read(&receipt).unwrap(), before);
+
+    // Nothing else of the target was touched: without the row it is accepted.
+    run(async {
+        let home = open_target().await;
+        home.system_store()
+            .remove_validator("global_validator")
+            .await
+            .unwrap();
+        home.flush_all_waiting().await.unwrap();
+    });
+    run(import(args, CancellationToken::new())).unwrap();
+}
+
+#[test]
+fn retry_names_the_owner_whose_account_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = owned_dump(dir.path());
+    run(import(args.clone(), CancellationToken::new())).unwrap();
+    let db = fjall::Database::builder(args.target.join("users"))
+        .open()
+        .unwrap();
+    let rows = db
+        .keyspace("users_v1", fjall::KeyspaceCreateOptions::default)
+        .unwrap();
+    rows.insert("alice", "not a persisted user").unwrap();
+    db.persist(fjall::PersistMode::SyncAll).unwrap();
+    drop(rows);
+    drop(db);
+    let error = run(import(args, CancellationToken::new())).unwrap_err();
+    assert!(
+        matches!(&error, LogicalImportError::Receipt(m) if m.contains("cannot read identity 'alice'")),
+        "{error}"
+    );
+}
+
+#[test]
+fn first_import_checks_the_staged_owners_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = owned_dump(dir.path());
+    let parent = dir.path().to_owned();
+    let error = run(import_with_late_replace(
+        args.clone(),
+        CancellationToken::new(),
+        Box::new(move || {
+            let stage = fs::read_dir(&parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".logical-import-")
+                })
+                .expect("the stage beside the target");
+            let users = FjallUserDirectory::open(stage.join("users")).unwrap();
+            assert!(users.remove("alice").unwrap());
+        }),
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&error, LogicalImportError::Validation(m) if m.contains("lost identity 'alice'")),
+        "{error}"
+    );
+    assert!(!args.target.exists());
 }
 
 #[test]
 fn identity_projection_contains_names_not_credentials_or_admin_roles() {
     let root = tempfile::tempdir().unwrap();
     let directory = FjallUserDirectory::open(root.path().join("users")).unwrap();
+    // Not an authentication fixture: deliberately recognizable stored bytes.
     let id = directory
         .insert(
             "alice".into(),
@@ -239,6 +317,16 @@ fn identity_projection_contains_names_not_credentials_or_admin_roles() {
     assert_eq!(identity.kind, IdentityKind::User);
     assert!(identity.disabled_on_import);
     let bytes = encode_canonical(&PortableItem::Identity(identity.clone())).unwrap();
+    for secret in [
+        vec![0x61; 16],
+        vec![0x72; 32],
+        vec![0x73; 32],
+        b"kdf_params".to_vec(),
+        b"superuser".to_vec(),
+        b"tickets_invalid_before_ns".to_vec(),
+    ] {
+        assert!(!bytes.windows(secret.len()).any(|part| part == secret));
+    }
     let unresolved: QueryValue = setting_map(999, 0);
     assert!(projection
         .meta(&unresolved, resource("other", None, None, None))

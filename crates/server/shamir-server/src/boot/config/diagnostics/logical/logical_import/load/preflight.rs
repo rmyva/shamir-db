@@ -189,14 +189,14 @@ impl Preflight {
             }
         }
         drop(reader);
+        let artifact_sha256: [u8; 32] = hasher.finalize().into();
+        if artifact_sha256 != verified_sha256 {
+            return Err(LogicalImportError::InputChanged);
+        }
         if report.header.scope.schema_only && records > 0 {
             return Err(LogicalImportError::Preflight(
                 "schema-only artifact carries record items".into(),
             ));
-        }
-        let artifact_sha256: [u8; 32] = hasher.finalize().into();
-        if artifact_sha256 != verified_sha256 {
-            return Err(LogicalImportError::InputChanged);
         }
         inventory.finish(report, record_summaries, artifact_sha256)
     }

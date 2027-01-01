@@ -6,13 +6,15 @@
 //! file is not read here again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use shamir_db::access::{Actor, ResourceMeta};
+use shamir_db::access::{principal64, Actor, ResourceMeta};
 use shamir_db::engine::db_instance::logical_export::{LogicalExport, MaintenanceGate};
 use shamir_db::{DbError, ShamirDb};
 use shamir_query_types::admin::Retention;
+use shamir_server_security::user_directory::{FjallUserDirectory, StoredUserIdentity};
 use shamir_sync::replication_seed::{from_query_value, TableBufferSettings};
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
@@ -87,6 +89,58 @@ pub(crate) async fn run(
         return Err(LogicalImportError::Cancelled);
     }
     checked?;
+    Ok(())
+}
+
+/// The accounts called `names` as the user directory of `data_dir` stores
+/// them, disabled ones included; a login still does not find those.
+fn stored_identities<'a>(
+    data_dir: &Path,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<Vec<StoredUserIdentity>, String> {
+    let directory = FjallUserDirectory::open(data_dir.join("users"))
+        .map_err(|e| format!("cannot open the user directory: {e}"))?;
+    names
+        .map(|name| {
+            directory
+                .stored_identity_by_name(name)
+                .map_err(|e| format!("cannot read identity '{name}': {e}"))?
+                .ok_or_else(|| format!("user directory lost identity '{name}'"))
+        })
+        .collect()
+}
+
+/// Owner ids of a published target. The state of an account is not judged: it
+/// may have changed since the import.
+pub(crate) fn target_owner_ids<'a>(
+    target: &Path,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<BTreeMap<String, u64>, LogicalImportError> {
+    let stored = stored_identities(target, names).map_err(LogicalImportError::Receipt)?;
+    Ok(stored
+        .into_iter()
+        .map(|identity| (identity.username, principal64(identity.user_id)))
+        .collect())
+}
+
+/// After the first load every owner is on disk under its minted id, disabled
+/// and without a password.
+pub(crate) fn validate_stage_identities(
+    stage: &Path,
+    expected: &BTreeMap<String, u64>,
+) -> Result<(), LogicalImportError> {
+    for identity in stored_identities(stage, expected.keys()).map_err(mismatch)? {
+        let name = &identity.username;
+        if expected.get(name) != Some(&principal64(identity.user_id)) {
+            return Err(mismatch(format!("identity '{name}' has another user id")));
+        }
+        if !identity.disabled {
+            return Err(mismatch(format!("identity '{name}' is not disabled")));
+        }
+        if identity.password_chosen {
+            return Err(mismatch(format!("identity '{name}' has a password")));
+        }
+    }
     Ok(())
 }
 
@@ -322,15 +376,14 @@ async fn check_definitions(
         let mut rows = reader.catalogue_rows(family).await?;
         while let Some(page) = rows.next_page().await? {
             for (_, row) in page {
-                let refuses = match unsupported_definition_owner(
+                // A row whose owner cannot be told is refused as well.
+                let refuses = unsupported_definition_owner(
                     family,
                     &row,
                     &expected.db_name,
                     &database_identities,
-                ) {
-                    Ok(refuses) => refuses,
-                    Err(_) => true,
-                };
+                )
+                .unwrap_or(true);
                 if refuses {
                     return Err(mismatch(format!(
                         "unsupported catalogue family '{family}' affects the imported database"

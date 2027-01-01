@@ -4,13 +4,11 @@
 //! observed at phase boundaries and between artifact frames and discards the
 //! stage; after a successful publish it reports success.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
 use sha2::Digest;
 use shamir_db::{database_name_refusal_rule, DbError, ShamirDb, SystemStoreConfig};
-use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::backup::open_source_file;
 use shamir_sync::format_stamp::{inspect, inspect_gate, EpochPolicy, StampOutcome, StampState};
 use std::io::{Read, Write};
@@ -336,6 +334,7 @@ async fn import_into_stage(
         ),
     );
     validated?;
+    validate::validate_stage_identities(stage.path(), &loaded.owner_ids)?;
     drop(reopened);
     // Deterministic close (root-cause fix for the Windows rename): wait until
     // every staged store (shamir_db + users) is lock-free BEFORE the stamp,
@@ -361,6 +360,11 @@ async fn import_into_stage(
             outcome_of(released.as_ref().err())
         ),
     );
+    released?;
+    progress(&format!(
+        "validated against the artifact; server-wide access settings restored: [{}]",
+        access_names(preflight).join(", ")
+    ));
     let epoch = match inspect(stage.path()) {
         StampState::Valid(stamp) => stamp.format_epoch(),
         _ => {
@@ -548,7 +552,17 @@ async fn retry_existing(
             )))
         }
     }
-    let owner_ids = match target_owner_ids(&args.target, &preflight) {
+    let stamp_epoch = match inspect(&args.target) {
+        StampState::Valid(stamp) => stamp.format_epoch(),
+        _ => {
+            return Err(LogicalImportError::Receipt(format!(
+                "target {} has an unreadable format stamp",
+                args.target.display()
+            )))
+        }
+    };
+    receipt.check_publication_epoch(stamp_epoch)?;
+    let owner_ids = match validate::target_owner_ids(&args.target, preflight.identities.keys()) {
         Ok(owner_ids) => owner_ids,
         Err(cause) => return Err(fail_retry(cause, &args.target).await),
     };
@@ -594,14 +608,7 @@ async fn retry_existing(
             outcome_of(released.as_ref().err())
         ),
     );
-    let epoch = match inspect(stage.path()) {
-        StampState::Valid(stamp) => stamp.format_epoch(),
-        _ => {
-            return Err(LogicalImportError::Stage(
-                "staged format stamp is unreadable after load".into(),
-            ))
-        }
-    };
+    released?;
     let hash_started = phase_begin("receipt_hash");
     let hashed = artifact_sha256(&args.input, cancel);
     phase(
@@ -630,32 +637,6 @@ async fn retry_existing(
         peak_staged_bytes: 0,
         peak_unsent_bytes: 0,
     }))
-}
-
-/// The retry re-derives the owner-name → principal64 map from the target's
-/// user directory (`list_all` includes disabled imported identities; the
-/// `lookup_by_name` auth path stays closed by design).
-fn target_owner_ids(
-    target: &Path,
-    preflight: &Preflight,
-) -> Result<BTreeMap<String, u64>, LogicalImportError> {
-    let directory = FjallUserDirectory::open(target.join("users"))
-        .map_err(|e| LogicalImportError::Receipt(format!("cannot read target users: {e}")))?;
-    let listed = directory
-        .list_all()
-        .map_err(|e| LogicalImportError::Receipt(format!("cannot list target users: {e}")))?;
-    let mut by_name: BTreeMap<&str, u64> = BTreeMap::new();
-    for (id, state) in &listed {
-        by_name.insert(state.username.as_str(), *id);
-    }
-    let mut owners = BTreeMap::new();
-    for name in preflight.identities.keys() {
-        let id = by_name.get(name.as_str()).copied().ok_or_else(|| {
-            LogicalImportError::Receipt(format!("target user directory lost identity '{name}'"))
-        })?;
-        owners.insert(name.clone(), id);
-    }
-    Ok(owners)
 }
 
 /// Raw 32-byte SHA-256 over the whole artifact file (streamed, bounded by
