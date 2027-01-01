@@ -57,6 +57,15 @@ impl Ctx<'_> {
         let _ = self.stderr.flush();
     }
 
+    /// Confirms a destructive user drop with one exact, untrimmed line.
+    pub(super) fn confirm_stored_name(&mut self, stored: &str) -> Result<(), ShellError> {
+        match super::input::read_line_bounded(&mut *self.input) {
+            super::input::ReadLine::Line(line) if line == stored => Ok(()),
+            super::input::ReadLine::Line(_) => Err(ShellError::StoredNameMismatch),
+            _ => Err(ShellError::ConfirmationRequired),
+        }
+    }
+
     /// Loads one profile through the injected root (or operator directory).
     pub(super) fn load_profile(&self, name: &str) -> Result<Profile, ShellError> {
         match self.profile_root {
@@ -463,6 +472,10 @@ pub(super) async fn guarded<T>(
         .await
         .map_err(|_| ShellError::Timeout)?
 }
+
+#[cfg(test)]
+#[path = "../tests/commands/maintenance/user_drop_session_tests.rs"]
+mod user_drop_session_tests;
 
 #[cfg(test)]
 #[path = "../tests/commands/maintenance/long_operation_tests.rs"]

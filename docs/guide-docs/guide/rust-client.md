@@ -287,7 +287,7 @@ while let Some(row) = cursor.next().await {
 let record = client.get_record_named("shop", "main", "users", key).await?;
 ```
 
-Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
+Курсор отдаёт все строки запроса. Запрос с `limit`, `offset`, `page` или `after` отклоняется до отправки; чтобы остановиться раньше, вызовите `cursor.close()`. Требования к keyset-чтению и поведение курсоров см. в [Pages](../reference/OQL.md#pages).
 
 ## Подписки
 

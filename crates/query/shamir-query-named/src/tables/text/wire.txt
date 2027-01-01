@@ -52,10 +52,10 @@ enum DbResponse tag=kind
 - 25 cancel_outcome struct | 0 outcome CancelOutcome
 - 26 status struct | 0 status OperatorStatus
 - 27 record struct | 0 record QueryRecord
-- 28 auth_keys_listed struct | 0 keys Vec<AuthKeyView>
-- 29 auth_key_enrollment_challenge struct | 0 challenge_id String | 1 nonce Vec<u8> with=serde_bytes | 2 expires_at_ns u64
-- 30 auth_key_added struct | 0 key AuthKeyView
-- 31 auth_key_revoked struct | 0 kid String
+- 28 auth_keys_listed struct | 0 keys Vec<AuthKeyView> | 1 user Option<String> default;skip=Option::is_none
+- 29 auth_key_enrollment_challenge struct | 0 challenge_id String | 1 nonce Vec<u8> with=serde_bytes | 2 expires_at_ns u64 | 3 user Option<String> default;skip=Option::is_none
+- 30 auth_key_added struct | 0 key AuthKeyView | 1 user Option<String> default;skip=Option::is_none
+- 31 auth_key_revoked struct | 0 kid String | 1 user Option<String> default;skip=Option::is_none
 - 32 sessions_ended newtype | 0 0 SessionsEnded
 - 33 rest_session_opened struct | 0 handle Vec<u8> with=serde_bytes | 1 generation u64 | 2 generation_nonce Vec<u8> with=serde_bytes | 3 certificate_sha256 Vec<u8> with=serde_bytes | 4 expires_at_ns u64 | 5 query_version_min Option<u8> | 6 query_version_max Option<u8>
 - 34 rest_nonces_issued struct | 0 nonces Vec<u8> with=serde_bytes | 1 ttl_ms u32
@@ -127,7 +127,7 @@ enum QueryRecord
 - 23 Projection struct | 0 value TMap<OutputSlot,DVal> | 1 id Option<RecordId> default;skip=Option::is_none
 - 24 Result struct | 0 value DVal | 1 id Option<RecordId> default;skip=Option::is_none
 struct AuthKeyView | 0 kid String | 1 algorithm AuthKeyAlgorithm | 2 public_key Vec<u8> with=serde_bytes | 3 fingerprint String | 4 label String | 5 created_at_ns u64 | 6 revoked_at_ns Option<u64> | 7 credential_version u64
-struct SessionsEnded | 0 count u32
+struct SessionsEnded | 0 count u32 | 1 user Option<String> default;skip=Option::is_none
 struct ReadLogReply | 0 records Vec<LogRecord> | 1 continuation Option<String> default;skip=Option::is_none | 2 ring_id Option<u64> default;skip=Option::is_none | 3 lost u64 | 4 restarted bool | 5 file_change Option<LogFileChange> default;skip=Option::is_none | 6 damaged_lines u64 | 7 too_long_lines u64 | 8 bytes_read u64 | 9 truncated bool
 struct ReadAuditReply | 0 records Vec<AuditRecord> | 1 continuation Option<String> default;skip=Option::is_none | 2 damaged_lines u64 | 3 too_long_lines u64 | 4 damaged_files Vec<String> | 5 unreadable_files Vec<String> | 6 bytes_read u64
 struct ServerMetricsReply | 0 samples Vec<MetricSample> | 1 total u64 | 2 truncated bool

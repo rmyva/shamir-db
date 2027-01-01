@@ -46,7 +46,7 @@ use zeroize::Zeroizing;
 // Fixtures
 // ---------------------------------------------------------------------------
 
-fn fast_kdf() -> KdfParams {
+pub(super) fn fast_kdf() -> KdfParams {
     KdfParams {
         memory_kb: 19_456,
         time: 2,
@@ -55,7 +55,7 @@ fn fast_kdf() -> KdfParams {
     }
 }
 
-fn fixture_record() -> UserRecord {
+pub(super) fn fixture_record() -> UserRecord {
     let salt = [0xa1u8; 16];
     let stored = StoredKey([0xc3u8; 32]);
     let mut server_key = Zeroizing::new([0u8; 32]);
@@ -71,7 +71,7 @@ fn fixture_record() -> UserRecord {
     }
 }
 
-fn root_session() -> Session {
+pub(super) fn root_session() -> Session {
     Session::new(
         [0xAB; 16],
         "root".into(),
@@ -83,7 +83,7 @@ fn root_session() -> Session {
     )
 }
 
-fn session_key(session: &Session) -> [u8; 32] {
+pub(super) fn session_key(session: &Session) -> [u8; 32] {
     canon::derive_session_hmac_key(&session.session_id)
 }
 
@@ -101,7 +101,8 @@ fn expect_error(res: DbResponse) -> (String, String) {
 /// FjallUserDirectory + in-memory ShamirDb. This is the key difference from
 /// `set_superuser_wire.rs`'s `build_handler` — the ports are injected so
 /// the BatchOp-level user-admin handlers route through the real directory.
-async fn build_handler_with_ports() -> (ShamirDbHandler, Arc<FjallUserDirectory>, Arc<ShamirDb>) {
+pub(super) async fn build_handler_with_ports(
+) -> (ShamirDbHandler, Arc<FjallUserDirectory>, Arc<ShamirDb>) {
     let tmp = TempDir::new().unwrap();
     let user_dir = Arc::new(FjallUserDirectory::open(tmp.path().join("u.redb")).unwrap());
     let db = ShamirDb::init_memory().await.expect("init shamir");
@@ -873,4 +874,94 @@ async fn create_user_with_reserved_superuser_role_leaves_no_orphan_account() {
         "frank must NOT be persisted in the directory after create_user \
          is rejected for requesting the reserved 'superuser' role"
     );
+}
+
+/// One signed operation of a superuser in a batch of its own.
+pub(super) async fn exec_signed(handler: &ShamirDbHandler, mut op: BatchOp) -> DbResponse {
+    let session = root_session();
+    canon::sign_batch_op(&session_key(&session), "scratch", &mut op).expect("sign");
+    let mut b = shamir_query_builder::batch::Batch::new();
+    b.id(1);
+    b.op("op", op);
+    let request = b.try_build().expect("batch request encoding");
+    exec_batch_raw(handler, &session, &request).await
+}
+
+const RESERVED: [&str; 2] = ["superuser", "replicator"];
+
+/// Red before (#2840): with `replicator` the user was stored first and stayed,
+/// without a role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_user_with_a_reserved_role_anywhere_in_the_list_leaves_no_user() {
+    let (handler, user_dir, _db) = build_handler_with_ports().await;
+    let user = |roles: &[&str]| {
+        shamir_query_builder::ddl::create_user("frank", "a long enough password")
+            .roles(roles.iter().copied())
+            .hmac("")
+            .build()
+            .expect("build create user")
+    };
+    for reserved in RESERVED {
+        let (code, _) = expect_error(exec_signed(&handler, user(&["reader", reserved])).await);
+        assert_eq!(code, "invalid_request", "{reserved}");
+        assert_eq!(user_dir.user_id("frank"), None, "{reserved}");
+    }
+
+    // The name is free, and the roles arrive with the user.
+    let response = exec_signed(&handler, user(&["reader", "writer"])).await;
+    assert!(
+        matches!(response, DbResponse::Batch { .. }),
+        "got {response:?}"
+    );
+    assert_eq!(
+        user_dir.lookup_roles("frank").unwrap(),
+        Some(vec!["reader".to_owned(), "writer".to_owned()])
+    );
+}
+
+/// Red before (#2840): the roles were a second write, and its failure left the
+/// user of the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_create_user_leaves_no_user_without_its_roles() {
+    let (handler, user_dir, _db) = build_handler_with_ports().await;
+    let op = shamir_query_builder::ddl::create_user("frank", "a long enough password")
+        .roles(["reader"])
+        .hmac("")
+        .build()
+        .expect("build create user");
+    user_dir.inject_commit_fault(true);
+    let response = exec_signed(&handler, op).await;
+    user_dir.inject_commit_fault(false);
+    expect_error(response);
+    assert_eq!(user_dir.user_id("frank"), None);
+}
+
+/// Red before (#2840): granting `replicator` and revoking either name was
+/// answered with a success and changed no right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_name_is_neither_granted_nor_revoked() {
+    let (handler, user_dir, _db) = build_handler_with_ports().await;
+    let uid = user_dir
+        .insert("carol".to_string(), fixture_record())
+        .unwrap();
+    user_dir.set_replicator("carol", true, 1).unwrap();
+    user_dir.set_superuser("carol", true, 2).unwrap();
+    for reserved in RESERVED {
+        for op in [
+            shamir_query_builder::ddl::grant_role(reserved, "carol")
+                .hmac("")
+                .build()
+                .expect("build grant role"),
+            shamir_query_builder::ddl::revoke_role(reserved, "carol")
+                .hmac("")
+                .build()
+                .expect("build revoke role"),
+        ] {
+            let (code, _) = expect_error(exec_signed(&handler, op).await);
+            assert_eq!(code, "invalid_request", "{reserved}");
+        }
+    }
+    let state = user_dir.state_by_user_id(&uid).unwrap();
+    assert!(state.replicator && state.superuser, "the flags stay");
+    assert!(state.roles.is_empty(), "no label: {:?}", state.roles);
 }

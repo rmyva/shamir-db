@@ -25,7 +25,9 @@
 //!
 //! Every `open()` re-derives the `principal64` index from the immutable
 //! `user_id` index and re-encodes any record still carrying the legacy
-//! `"superuser"` role string into the new `superuser: bool` flag. Both
+//! `"superuser"` role string into the new `superuser: bool` flag; a
+//! `"replicator"` role string, which gives no right any more, is dropped with a
+//! warning. Both
 //! steps are idempotent (a pure re-projection / a `contains` check that is
 //! simply false on already-migrated data). The projection step fails
 //! `open()` CLOSED on a zero projection (reserved for `OWNER_SYSTEM`) or a
@@ -44,7 +46,7 @@ mod tests;
 pub use derive_scram_record::{
     derive_scram_record, derive_scram_record_gated, derive_scram_record_in,
 };
-pub use directory::{FjallUserDirectory, SessionFence};
+pub use directory::{is_name_taken, refuse_reserved_roles, FjallUserDirectory, SessionFence};
 pub use jack_key_id::{jack_key_id, JackKeyLookup, JackKeyRecall};
 #[cfg(test)]
 pub(crate) use record::project_user_ids_to_principal64;

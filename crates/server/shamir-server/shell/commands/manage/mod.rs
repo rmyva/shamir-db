@@ -22,4 +22,4 @@ pub(in crate::shell) use migrate::{plan_migration, MigrationStep};
 pub(in crate::shell) use operate::{plan_changes, plan_wait, DdlCli, HoldsCli, ShapesCli};
 pub(in crate::shell) use plan::{Guard, Plan, Refusal, Work};
 pub(in crate::shell) use replication::ReplicationCli;
-pub(in crate::shell) use users::{GroupCli, RoleCli, UserCli};
+pub(in crate::shell) use users::{resolve_drop, GroupCli, RoleCli, UserCli};

@@ -16426,7 +16426,8 @@
             "revoked_at_ns": 9999,
             "credential_version": 4
           }
-        ]
+        ],
+        "user": null
       },
       "hex": "811c8100928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f0704"
     },
@@ -16445,7 +16446,8 @@
         "nonce": {
           "$bin": "BwgJ"
         },
-        "expires_at_ns": 5000
+        "expires_at_ns": 5000,
+        "user": null
       },
       "hex": "811d8300a463682d3101c40307080902cd1388"
     },
@@ -16471,7 +16473,8 @@
           "created_at_ns": 1000,
           "revoked_at_ns": null,
           "credential_version": 4
-        }
+        },
+        "user": null
       },
       "hex": "811e81008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c00704"
     },
@@ -16486,9 +16489,114 @@
       ],
       "named": {
         "kind": "auth_key_revoked",
-        "kid": "k-1"
+        "kid": "k-1",
+        "user": null
       },
       "hex": "811f8100a36b2d31"
+    },
+    {
+      "name": "dbresponse-auth-keys-listed-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "list_auth_keys",
+      "covers": [
+        "DbResponse:auth_keys_listed"
+      ],
+      "named": {
+        "kind": "auth_keys_listed",
+        "keys": [
+          {
+            "kid": "k-1",
+            "algorithm": "ed25519",
+            "public_key": {
+              "$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+            },
+            "fingerprint": "fp",
+            "label": "lab",
+            "created_at_ns": 1000,
+            "revoked_at_ns": null,
+            "credential_version": 4
+          },
+          {
+            "kid": "k-2",
+            "algorithm": "ed25519",
+            "public_key": {
+              "$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+            },
+            "fingerprint": "fp",
+            "label": "lab",
+            "created_at_ns": 1000,
+            "revoked_at_ns": 9999,
+            "credential_version": 4
+          }
+        ],
+        "user": "alice"
+      },
+      "hex": "811c8200928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f070401a5616c696365"
+    },
+    {
+      "name": "dbresponse-auth-key-enrollment-challenge-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "begin_auth_key_enrollment",
+      "covers": [
+        "DbResponse:auth_key_enrollment_challenge"
+      ],
+      "named": {
+        "kind": "auth_key_enrollment_challenge",
+        "challenge_id": "ch-1",
+        "nonce": {
+          "$bin": "BwgJ"
+        },
+        "expires_at_ns": 5000,
+        "user": "alice"
+      },
+      "hex": "811d8400a463682d3101c40307080902cd138803a5616c696365"
+    },
+    {
+      "name": "dbresponse-auth-key-added-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "add_auth_key",
+      "covers": [
+        "DbResponse:auth_key_added"
+      ],
+      "named": {
+        "kind": "auth_key_added",
+        "key": {
+          "kid": "k-1",
+          "algorithm": "ed25519",
+          "public_key": {
+            "$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
+          },
+          "fingerprint": "fp",
+          "label": "lab",
+          "created_at_ns": 1000,
+          "revoked_at_ns": null,
+          "credential_version": 4
+        },
+        "user": "alice"
+      },
+      "hex": "811e82008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c0070401a5616c696365"
+    },
+    {
+      "name": "dbresponse-auth-key-revoked-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "revoke_auth_key",
+      "covers": [
+        "DbResponse:auth_key_revoked"
+      ],
+      "named": {
+        "kind": "auth_key_revoked",
+        "kid": "k-1",
+        "user": "alice"
+      },
+      "hex": "811f8200a36b2d3101a5616c696365"
     },
     {
       "name": "typed-reply-export-start-receipt",
@@ -17312,9 +17420,26 @@
       ],
       "named": {
         "kind": "sessions_ended",
-        "count": 2
+        "count": 2,
+        "user": null
       },
       "hex": "8120810002"
+    },
+    {
+      "name": "dbresponse-sessions-ended-user",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "logout",
+      "covers": [
+        "DbResponse:sessions_ended"
+      ],
+      "named": {
+        "kind": "sessions_ended",
+        "count": 2,
+        "user": "alice"
+      },
+      "hex": "812082000201a5616c696365"
     },
     {
       "name": "dbresponse-rest-session-opened",

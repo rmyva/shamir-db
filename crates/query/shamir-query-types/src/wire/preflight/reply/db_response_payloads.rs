@@ -195,38 +195,67 @@ pub(super) struct __WireCodecDbResponseRecordPayload {
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseAuthKeysListedRef<'__wire_codec> {
     pub(super) keys: &'__wire_codec Vec<AuthKeyView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) user: &'__wire_codec Option<String>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseAuthKeysListedPayload {
     pub(super) keys: Vec<AuthKeyView>,
+    #[serde(default)]
+    pub(super) user: Option<String>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseAuthKeyEnrollmentChallengeRef<'__wire_codec> {
     pub(super) challenge_id: &'__wire_codec String,
     pub(super) nonce: &'__wire_codec serde_bytes::Bytes,
     pub(super) expires_at_ns: &'__wire_codec u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) user: &'__wire_codec Option<String>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseAuthKeyEnrollmentChallengePayload {
     pub(super) challenge_id: String,
     pub(super) nonce: serde_bytes::ByteBuf,
     pub(super) expires_at_ns: u64,
+    #[serde(default)]
+    pub(super) user: Option<String>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseAuthKeyAddedRef<'__wire_codec> {
     pub(super) key: &'__wire_codec AuthKeyView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) user: &'__wire_codec Option<String>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseAuthKeyAddedPayload {
     pub(super) key: AuthKeyView,
+    #[serde(default)]
+    pub(super) user: Option<String>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct __WireCodecDbResponseAuthKeyRevokedRef<'__wire_codec> {
     pub(super) kid: &'__wire_codec String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) user: &'__wire_codec Option<String>,
 }
 #[derive(serde::Deserialize)]
 pub(super) struct __WireCodecDbResponseAuthKeyRevokedPayload {
     pub(super) kid: String,
+    #[serde(default)]
+    pub(super) user: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct __WireCodecDbResponseSessionsEndedRef<'__wire_codec> {
+    pub(super) count: &'__wire_codec u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) user: &'__wire_codec Option<String>,
+}
+#[derive(serde::Deserialize)]
+pub(super) struct __WireCodecDbResponseSessionsEndedPayload {
+    pub(super) count: u32,
+    #[serde(default)]
+    pub(super) user: Option<String>,
 }
 
 #[derive(serde::Serialize)]

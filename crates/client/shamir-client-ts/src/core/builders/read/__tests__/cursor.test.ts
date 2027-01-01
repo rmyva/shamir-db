@@ -2,13 +2,37 @@
  * Cursor request-builder wire-shape tests (FG-5a).
  */
 
+import { readFileSync } from 'node:fs';
+
 import { describe, it, expect } from 'vitest';
 import { createCursor, fetchNext, cancelCursor } from '../cursor.js';
 import { Batch } from '../../write/batch.js';
 import { Query } from '../query.js';
 import { CURRENT_QUERY_LANG_VERSION } from '../../../protocol/scram.js';
 
+const SERVER_TEXT = new URL(
+  '../../../../../../../query/shamir-query-types/src/read/clause/limit.rs',
+  import.meta.url,
+);
+
 describe('createCursor', () => {
+  // Red before (#2839): the server dropped the page and gave all rows.
+  it('refuses a query with a page of its own, in the words of the server', () => {
+    const text = /REFUSED_ON_A_CURSOR: &str =\s*"([^"]+)"/.exec(readFileSync(SERVER_TEXT, 'utf8'))?.[1];
+    expect(text).toMatch(/^a cursor gives all rows/);
+    const byAge = () => Query.from('users').orderByAsc('age');
+    for (const query of [
+      byAge().limit(10),
+      byAge().offset(0),
+      byAge().page(1, 10),
+      byAge().after([1]),
+      byAge().limit(10).build(),
+    ]) {
+      expect(() => createCursor('app', query, 50)).toThrow(new Error(text));
+      expect(() => Batch.createCursor('app', query, 50)).toThrow(new Error(text));
+    }
+  });
+
   it('builds the expected DbRequest::CreateCursor wire shape from a Query builder', () => {
     const req = createCursor('app', Query.from('users'), 50);
     expect(req).toEqual({

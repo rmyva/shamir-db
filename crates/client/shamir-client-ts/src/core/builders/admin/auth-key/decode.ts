@@ -52,6 +52,11 @@ function text(value: unknown, field: string): string {
   return value;
 }
 
+function optionalText(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null;
+  return text(value, field);
+}
+
 function bytes(value: unknown, field: string): Uint8Array {
   if (!(value instanceof Uint8Array)) mismatch(field);
   return value;
@@ -87,7 +92,7 @@ export function decodeAuthKeysListed(value: unknown): AuthKeysListed {
   const source = record(value, 'auth_keys_listed');
   const keys = own(source, 'keys');
   if (!Array.isArray(keys)) mismatch('keys');
-  const result: AuthKeysListed = { keys: [] };
+  const result: AuthKeysListed = { keys: [], user: optionalText(own(source, 'user'), 'user') };
   for (const key of keys) result.keys.push(decodeAuthKeyView(key));
   return result;
 }
@@ -98,15 +103,22 @@ export function decodeAuthKeyEnrollmentChallenge(value: unknown): AuthKeyEnrollm
     challenge_id: text(own(source, 'challenge_id'), 'challenge_id'),
     nonce: bytes(own(source, 'nonce'), 'nonce'),
     expires_at_ns: u64(own(source, 'expires_at_ns'), 'expires_at_ns'),
+    user: optionalText(own(source, 'user'), 'user'),
   };
 }
 
 export function decodeAuthKeyAdded(value: unknown): AuthKeyAdded {
   const source = record(value, 'auth_key_added');
-  return { key: decodeAuthKeyView(own(source, 'key')) };
+  return {
+    key: decodeAuthKeyView(own(source, 'key')),
+    user: optionalText(own(source, 'user'), 'user'),
+  };
 }
 
 export function decodeAuthKeyRevoked(value: unknown): AuthKeyRevoked {
   const source = record(value, 'auth_key_revoked');
-  return { kid: text(own(source, 'kid'), 'kid') };
+  return {
+    kid: text(own(source, 'kid'), 'kid'),
+    user: optionalText(own(source, 'user'), 'user'),
+  };
 }

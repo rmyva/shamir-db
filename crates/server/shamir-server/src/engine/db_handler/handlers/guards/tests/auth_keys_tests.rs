@@ -97,13 +97,17 @@ fn open_env() -> Env {
 
 /// Insert a second user; returns their directory id.
 fn insert_bob(env: &Env) -> [u8; 16] {
+    insert_named_user(env, "bob", 0x43)
+}
+
+fn insert_named_user(env: &Env, username: &str, salt: u8) -> [u8; 16] {
     let kdf = test_kdf();
-    let derived = DerivedKeys::derive(b"pw", &[0x43; 16], &kdf).expect("derive");
+    let derived = DerivedKeys::derive(b"pw", &[salt; 16], &kdf).expect("derive");
     env.user_dir
         .insert_with_scope(
-            "bob".to_string(),
+            username.to_string(),
             UserRecord {
-                salt: [0x43; 16],
+                salt: [salt; 16],
                 stored_key: derived.stored_key,
                 server_key: derived.server_key,
                 kdf_params: kdf,
@@ -111,7 +115,7 @@ fn insert_bob(env: &Env) -> [u8; 16] {
             },
             None,
         )
-        .expect("insert bob")
+        .expect("insert named user")
 }
 
 /// Fresh native (Tcp + TlsExporter) session for `user_id` created `now`.
@@ -209,7 +213,7 @@ async fn enroll(env: &Env, session: &Session, seed: u8) -> String {
     let keypair = Ed25519Keypair::from_seed(&[seed; 32]);
     let (challenge_id, message) = begin_for(env, session, &keypair);
     let signature = keypair.sign(&message).to_vec();
-    let DbResponse::AuthKeyAdded { key } = add_auth_key(
+    let DbResponse::AuthKeyAdded { user, key, .. } = add_auth_key(
         ctx(env, session),
         None,
         None,
@@ -221,6 +225,7 @@ async fn enroll(env: &Env, session: &Session, seed: u8) -> String {
     else {
         panic!("expected AuthKeyAdded");
     };
+    assert_eq!(user.as_deref(), Some("alice"));
     key.kid
 }
 
@@ -251,6 +256,7 @@ fn begin_challenge(env: &Env, session: &Session, keypair: &Ed25519Keypair) -> Be
         "laptop".to_string(),
     );
     let DbResponse::AuthKeyEnrollmentChallenge {
+        user,
         challenge_id,
         nonce,
         expires_at_ns,
@@ -258,6 +264,7 @@ fn begin_challenge(env: &Env, session: &Session, keypair: &Ed25519Keypair) -> Be
     else {
         panic!("expected an enrollment challenge");
     };
+    assert_eq!(user.as_deref(), Some("alice"));
     Begun {
         challenge_id,
         nonce: nonce.try_into().expect("32-byte nonce"),
@@ -300,9 +307,11 @@ fn list_is_empty_for_a_fresh_account() {
     let env = open_env();
     let alice_id = env.user_dir.user_id("alice").expect("alice resolves");
     let session = fresh_session(&env, alice_id, "alice", false);
-    let DbResponse::AuthKeysListed { keys } = list_auth_keys(ctx(&env, &session), None) else {
+    let DbResponse::AuthKeysListed { user, keys } = list_auth_keys(ctx(&env, &session), None)
+    else {
         panic!("expected AuthKeysListed");
     };
+    assert_eq!(user.as_deref(), Some("alice"));
     assert!(keys.is_empty());
 }
 
@@ -323,13 +332,14 @@ fn non_superuser_cannot_list_another_user() {
 fn superuser_can_list_another_user_and_unknown_is_not_found() {
     let env = open_env();
     let alice_id = env.user_dir.user_id("alice").expect("alice resolves");
-    insert_bob(&env);
+    insert_named_user(&env, "bobby", 0x44);
     let session = fresh_session(&env, alice_id, "alice", true);
-    let DbResponse::AuthKeysListed { keys } =
-        list_auth_keys(ctx(&env, &session), Some("bob".to_string()))
+    let DbResponse::AuthKeysListed { user, keys } =
+        list_auth_keys(ctx(&env, &session), Some("BOBBY".to_string()))
     else {
         panic!("expected AuthKeysListed");
     };
+    assert_eq!(user.as_deref(), Some("bobby"));
     assert!(keys.is_empty());
     assert_eq!(
         fault_code_of(list_auth_keys(
@@ -422,9 +432,10 @@ async fn begin_and_add_happy_path() {
         signature,
     )
     .await;
-    let DbResponse::AuthKeyAdded { key } = response else {
+    let DbResponse::AuthKeyAdded { user, key } = response else {
         panic!("expected AuthKeyAdded");
     };
+    assert_eq!(user.as_deref(), Some("alice"));
     assert_eq!(
         key.fingerprint,
         auth_key_fingerprint(AuthKeyAlgorithm::Ed25519, &public_key).expect("fingerprint")
@@ -609,7 +620,7 @@ async fn revoke_roundtrip_and_unknown_kid() {
     let public_key = keypair.public_bytes().to_vec();
     let (challenge_id, message) = begin_for(&env, &session, &keypair);
     let signature = keypair.sign(&message).to_vec();
-    let DbResponse::AuthKeyAdded { key } = add_auth_key(
+    let DbResponse::AuthKeyAdded { key, .. } = add_auth_key(
         ctx(&env, &session),
         None,
         None,
@@ -622,9 +633,10 @@ async fn revoke_roundtrip_and_unknown_kid() {
         panic!("expected AuthKeyAdded");
     };
     let response = revoke_auth_key(ctx(&env, &session), None, None, key.kid.clone()).await;
-    let DbResponse::AuthKeyRevoked { kid } = response else {
+    let DbResponse::AuthKeyRevoked { user, kid } = response else {
         panic!("expected AuthKeyRevoked");
     };
+    assert_eq!(user.as_deref(), Some("alice"));
     assert_eq!(kid, key.kid);
     let keys = env
         .user_dir
@@ -648,7 +660,7 @@ async fn last_recovery_credential_revocation_is_refused() {
     let public_key = keypair.public_bytes().to_vec();
     let (challenge_id, message) = begin_for(&env, &session, &keypair);
     let signature = keypair.sign(&message).to_vec();
-    let DbResponse::AuthKeyAdded { key } = add_auth_key(
+    let DbResponse::AuthKeyAdded { key, .. } = add_auth_key(
         ctx(&env, &session),
         None,
         None,
@@ -870,7 +882,7 @@ fn key_commits_wait_for_a_blocking_thread() {
         ));
         assert!(futures_util::poll!(add.as_mut()).is_pending());
         release.send(()).expect("release");
-        let DbResponse::AuthKeyAdded { key } = add.await else {
+        let DbResponse::AuthKeyAdded { key, .. } = add.await else {
             panic!("expected AuthKeyAdded");
         };
         blocker.await.expect("blocker").expect("released");

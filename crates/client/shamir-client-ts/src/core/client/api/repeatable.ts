@@ -122,7 +122,10 @@ interface Guard {
 
 const GUARDS: readonly Guard[] = [
   {
-    of: ['create_db', 'create_repo', 'create_table', 'create_index', 'create_subscription'],
+    of: [
+      'create_db', 'create_repo', 'create_table', 'create_index', 'create_subscription', 'create_publication',
+      'create_replication_profile',
+    ],
     codes: ['exists'],
   },
   {
@@ -164,7 +167,7 @@ const GUARDS: readonly Guard[] = [
     ],
     codes: ['unsupported_operation'],
   },
-  { of: ['create_scram_user'], codes: ['user_exists', 'invalid_username'] },
+  { of: ['create_scram_user', 'create_user'], codes: ['user_exists', 'invalid_username'] },
   { of: ['change_password_verify', 'add_auth_key', 'revoke_auth_key'], codes: ['validation'] },
   { of: ['add_auth_key'], codes: ['conflicting_binding'] },
   {

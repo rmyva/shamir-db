@@ -340,6 +340,7 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
             28,
             DbResponse::AuthKeysListed {
                 keys: vec![auth_key_view()],
+                user: None,
             },
         ),
         (
@@ -349,6 +350,7 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
                 challenge_id: "ch-1".into(),
                 nonce: vec![7, 8, 9],
                 expires_at_ns: 5000,
+                user: None,
             },
         ),
         (
@@ -356,17 +358,24 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
             30,
             DbResponse::AuthKeyAdded {
                 key: auth_key_view(),
+                user: None,
             },
         ),
         (
             "AuthKeyRevoked",
             31,
-            DbResponse::AuthKeyRevoked { kid: "k-1".into() },
+            DbResponse::AuthKeyRevoked {
+                kid: "k-1".into(),
+                user: None,
+            },
         ),
         (
             "SessionsEnded",
             32,
-            DbResponse::SessionsEnded(SessionsEnded { count: 2 }),
+            DbResponse::SessionsEnded(SessionsEnded {
+                count: 2,
+                user: None,
+            }),
         ),
         (
             "RestSessionOpened",

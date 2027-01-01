@@ -79,6 +79,8 @@ pub(crate) enum ShellError {
     InvalidMode,
     /// The named owner or group does not exist in the observed directory.
     UnknownPrincipal,
+    /// A user-drop confirmation did not exactly match the stored spelling.
+    StoredNameMismatch,
     /// A rights mutation named an owner or group id the server does not
     /// know (`invalid_owner`).
     InvalidOwner,
@@ -296,6 +298,7 @@ impl ShellError {
             ShellError::ConfirmationRequired => "confirmation_required",
             ShellError::InvalidMode => "invalid_mode",
             ShellError::UnknownPrincipal => "unknown_principal",
+            ShellError::StoredNameMismatch => "stored_name_mismatch",
             ShellError::InvalidOwner => "invalid_owner",
             ShellError::HmacMismatch => "hmac_mismatch",
             ShellError::HmacRequired => "hmac_required",
@@ -475,6 +478,9 @@ impl ShellError {
             ShellError::UnknownPrincipal => {
                 "the named owner or group does not exist on this server"
             }
+            ShellError::StoredNameMismatch => {
+                "the user-drop confirmation did not match the exact stored spelling; nothing was dropped"
+            }
             ShellError::InvalidOwner => {
                 "the addressed owner or group does not exist on this server"
             }
@@ -632,6 +638,7 @@ impl ShellError {
             | ShellError::SecretSourceConflict
             | ShellError::RootMutation
             | ShellError::ConfirmationRequired
+            | ShellError::StoredNameMismatch
             | ShellError::ObsoleteProfileField(_)
             | ShellError::InvalidCredential
             | ShellError::KeyFileExposed

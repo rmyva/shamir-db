@@ -12,7 +12,7 @@ use shamir_query_builder::response::BatchResponseExt;
 use shamir_query_builder::select;
 use shamir_query_builder::write::{doc, insert, Insert};
 use shamir_query_types::batch::{BatchOp, SubBatchOp};
-use shamir_query_types::read::{FieldId, QueryRecord};
+use shamir_query_types::read::{FieldId, Pagination, QueryRecord};
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
 use shamir_types::mpack;
@@ -466,6 +466,25 @@ async fn a_cursor_with_a_stale_fence_reopens_with_the_live_one() {
         fake.lock().expect("fake state").log,
         ["dump", "cursor", "dump", "cursor"]
     );
+}
+
+/// Red before (#2839): the request left with the page, and the server dropped it.
+#[tokio::test]
+async fn a_cursor_over_a_query_with_a_page_of_its_own_is_refused_before_it_is_sent() {
+    let (client, fake) = connect(Fake::new(&["name"]));
+
+    let opened = client
+        .open_cursor_named("db", 10, |names| {
+            let users = Query::from("users").with_scope(names.repo("main"));
+            Ok(users.limit(5))
+        })
+        .await;
+
+    let Err(ClientError::NotSent(text)) = opened else {
+        panic!("a page of the query must be refused");
+    };
+    assert!(text.contains(Pagination::REFUSED_ON_A_CURSOR), "{text}");
+    assert!(fake.lock().expect("fake state").log.is_empty());
 }
 
 fn watch_filtered(batch: &mut Batch, names: &NameScopes) -> Result<Handle, NamedBuildError> {

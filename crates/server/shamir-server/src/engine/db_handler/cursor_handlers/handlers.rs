@@ -15,7 +15,7 @@ use crate::cursor_registry::retained_size;
 use crate::cursor_registry::{Cursor, CursorActivity, CursorRegistryError, PaginationMode};
 
 use super::budget::{
-    enforce_page_budget, error_response, reserve_page_budget_upfront, wrap_engine_err,
+    enforce_page_budget, error_response, page_info, reserve_page_budget_upfront, wrap_engine_err,
     wrap_table_lookup_err,
 };
 use super::fetch::resumes_by_id;
@@ -161,6 +161,14 @@ impl ShamirDbHandler {
                 "explain is not supported on a cursor",
             ));
         }
+        // The cursor makes the pages itself and would drop these in silence.
+        if !query.pagination.is_none() {
+            return error_response(&BatchError::query_coded(
+                "",
+                "validation",
+                Pagination::REFUSED_ON_A_CURSOR,
+            ));
+        }
 
         // S5c-X PR8b: quarantine is checked after target-dependent request
         // validation, but before opening a snapshot or resolving a manager.
@@ -278,23 +286,19 @@ impl ShamirDbHandler {
 
         // W-4 (#790, Wave D review): reserve the RI-15 upfront budget slice
         // BEFORE the CR-D2 null probe below, not just before the first-page
-        // read — the probe's own `read_with_encoding` call is the SAME cost
-        // class as the first-page read (full pinned-snapshot scan; see
-        // `order_by_column_contains_null`'s doc comment), so it was
-        // previously running with zero admission-gate protection: a burst of
-        // concurrent `CreateCursor` calls against a keyset-eligible,
-        // null-containing query could all run the probe simultaneously,
-        // unthrottled by the very budget mechanism the first-page read right
-        // after it is subject to. Widening the single upfront reservation to
-        // cover BOTH reads (rather than reserving twice) is safe:
-        // `enforce_page_budget`'s later `shrink_to`/`grow_unchecked` step
-        // only cares about the FINAL measured size of `response`, never
-        // about when the reservation started, so moving the acquire earlier
-        // changes nothing about the eventual shrink/grow math.
+        // read — the count-total read, null probe, and page read are each in
+        // the same cost class (full pinned-snapshot scans). This single
+        // reservation covers all of them; the later `shrink_to`/`grow_unchecked`
+        // step depends only on the final response size, not on read count.
         let Ok(budget_guard) = reserve_page_budget_upfront(self, session).await else {
             return server_busy_response();
         };
 
+        let mut query = query;
+        let count_total_requested = query.count_total;
+        // Select the cursor strategy from the user's query, but clear the
+        // flag before any strategy probe so count_total cannot disable IndexSeek.
+        query.count_total = false;
         // CR-D2 (#783, release blocker): a query's ORDER BY SHAPE alone
         // (`pagination_mode_for_query`) cannot tell whether the column's
         // DATA is actually safe for the keyset boundary-filter scheme — a
@@ -396,7 +400,14 @@ impl ShamirDbHandler {
         // permanent `IndexSeek -> Offset` transition; a page-1 decline here
         // is expected/structural, not a failure signal.
         let mut first_query = query.clone();
-        first_query.pagination = if mode == PaginationMode::IndexSeek {
+        first_query.pagination = if count_total_requested {
+            // The count and first page are one engine read. The cursor keeps
+            // the original page strategy for FetchNext, where count_total is off.
+            Pagination::LimitOffset {
+                limit: Some(internal_limit),
+                offset: 0,
+            }
+        } else if mode == PaginationMode::IndexSeek {
             Pagination::after_with_id(vec![], Some(internal_limit), None)
         } else {
             Pagination::LimitOffset {
@@ -404,6 +415,7 @@ impl ShamirDbHandler {
                 offset: 0,
             }
         };
+        first_query.count_total = count_total_requested;
         first_query.temporal = Temporal::AsOf {
             at: At::Version(pinned_version),
         };
@@ -416,7 +428,8 @@ impl ShamirDbHandler {
             Err(e) => return error_response(&wrap_engine_err(e)),
         };
 
-        if mode == PaginationMode::IndexSeek {
+        let mut total_count = page.pagination.as_ref().and_then(|info| info.total_count);
+        if mode == PaginationMode::IndexSeek && !count_total_requested {
             let took_seek_arm = page
                 .stats
                 .as_ref()
@@ -434,6 +447,7 @@ impl ShamirDbHandler {
                     Ok(p) => p,
                     Err(e) => return error_response(&wrap_engine_err(e)),
                 };
+                total_count = page.pagination.as_ref().and_then(|info| info.total_count);
             }
         }
 
@@ -509,6 +523,7 @@ impl ShamirDbHandler {
             seek_key
         };
         let offset = page.records.len() as u64;
+        page.pagination = page_info(page.pagination.take(), page_size, 0, has_more, total_count);
 
         // CR-D4 (#785, N-4): mint `cursor_id` BEFORE the budget/size check
         // (instead of after, as it was pre-CR-D4) so the FULL `DbResponse`
@@ -599,6 +614,7 @@ impl ShamirDbHandler {
             state.seek_key = seek_key;
             state.tie_skip = tie_skip;
             state.offset = offset;
+            state.total_count = total_count;
             state.exhausted = !has_more;
             state.after_id = after_id;
         }

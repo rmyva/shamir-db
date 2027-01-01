@@ -22,7 +22,7 @@ fn user_record() -> UserRecord {
     }
 }
 
-fn new_verifier() -> Result<UserRecord, QuarantineReleaseError> {
+fn new_verifier(_stored: &str) -> Result<UserRecord, QuarantineReleaseError> {
     Ok(UserRecord {
         salt: [1; 16],
         stored_key: StoredKey([2; 32]),
@@ -102,7 +102,7 @@ fn release_restores_login_surface_and_writes_audit() {
         "alice",
         "operator-1",
         now + 2,
-        || -> Result<UserRecord, QuarantineReleaseError> {
+        |_| -> Result<UserRecord, QuarantineReleaseError> {
             panic!("no password is asked for an account that is not quarantined")
         },
     )
@@ -137,7 +137,7 @@ fn interrupted_release_leaves_the_account_quarantined() {
         "alice",
         "operator-1",
         1_001,
-        || {
+        |_| {
             Err(QuarantineReleaseError::Directory(Error::InvalidPassword(
                 "interrupted",
             )))
@@ -156,4 +156,29 @@ fn interrupted_release_leaves_the_account_quarantined() {
     assert!(metadata.credentials_quarantined);
     assert_eq!(metadata.credential_epoch, 1);
     assert!(directory.lookup_by_name("alice").is_none());
+}
+
+/// The name as an operator types it finds the account a login would use, and
+/// an account from before names were stored in one form by its exact name.
+#[test]
+fn a_release_finds_the_account_under_its_stored_name() {
+    for (stored, typed) in [("alice", "Alice"), ("Bob", "Bob")] {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        quarantined_user(dir.path(), stored, 1_000);
+
+        let mut asked_for = None;
+        let released = release_restored_quarantine(
+            &dir.path().join("users"),
+            typed,
+            "operator-1",
+            1_001,
+            |name| {
+                asked_for = Some(name.to_owned());
+                new_verifier(name)
+            },
+        )
+        .expect("release succeeds");
+        assert!(released, "{typed}");
+        assert_eq!(asked_for.as_deref(), Some(stored));
+    }
 }

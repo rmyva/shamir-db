@@ -184,6 +184,9 @@ for await (const row of db.cursor(db.query('orders').orderByAsc('total'), 500)) 
 }
 ```
 
+The cursor gives all rows, so its query has no `limit`, `offset`, `page` or `after`:
+such a query is refused. Leave the loop to stop earlier.
+
 ## Filters
 
 A filter is a tree of these operators. "Live" says whether a subscription accepts it.

@@ -149,19 +149,18 @@ impl ShamirClient {
     ) -> Result<PromiseRaw<'env, Buffer>> {
         let deadline = self.request_deadline();
         let timeout = self.default_timeout();
-        let user_for_echo = user.clone();
         let state = Arc::clone(&self.inner);
         let mut shutdown = self.shutdown.subscribe();
         env.spawn_future(async move {
             let lost = core::LostOutcome::Unknown;
             let result = run_request(&state, &mut shutdown, deadline, timeout, lost, |client| {
-                Box::pin(async move { client.set_replicator(&user, on).await })
+                Box::pin(async move { client.set_replicator_stored_name(&user, on).await })
             })
             .await?;
             match result {
-                Ok(()) => {
+                Ok(stored_user) => {
                     let resp = DbResponse::ReplicatorSet {
-                        user: user_for_echo,
+                        user: stored_user,
                         on,
                     };
                     let bytes = encode_wire_buffer(&resp, "encode set_replicator response")?;
@@ -323,7 +322,7 @@ impl ShamirClient {
 
 fn encode_sessions_ended(count: u32) -> Result<Buffer> {
     encode_wire_buffer(
-        &DbResponse::SessionsEnded(SessionsEnded { count }),
+        &DbResponse::SessionsEnded(SessionsEnded { user: None, count }),
         "encode sessions_ended response",
     )
 }

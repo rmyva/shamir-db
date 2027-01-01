@@ -450,6 +450,8 @@ export function writeStructPayload(
   /** Per-member write overrides keyed by wire name; routes numeric-grammar
    * overrides (see `./nested.ts`). */
   memberOverrides?: Readonly<Record<string, StructMemberWriteOverride>>,
+  /** Root-specific member omission rule for hand-written serializer behavior. */
+  skipMemberOverride?: (field: RootStructField, raw: unknown) => boolean,
 ): void {
   const declared = new Set(fields.map((field) => field.wire));
   for (const key of Object.keys(value)) {
@@ -474,7 +476,7 @@ export function writeStructPayload(
         throw new WireStrictError('invalid-shape', `named-form value is missing struct field "${field.wire}"`);
       }
     }
-    if (skippedMember(field, raw)) {
+    if (skippedMember(field, raw) || skipMemberOverride?.(field, raw) === true) {
       continue;
     }
     entries.push({ field, raw });
@@ -517,15 +519,23 @@ export function payloadReadersFromTables(
   return readers;
 }
 
+/** Root-specific omission policy; only DbResponse passes these named slots. */
+export type RootSkipNoneMembers = ReadonlySet<string>;
+
 /** Build the payload encoders of a root from its generated field tables. */
 export function payloadEncodersFromTables(
   tables: RootPayloadFieldTables,
   codec?: SliceCodec,
   depth?: number,
+  /** Closed root-specific `None` omissions keyed as `variant.member`. */
+  skipNoneMembers: RootSkipNoneMembers = new Set(),
 ): RootPayloadEncoders {
   const encoders: Record<string, RootPayloadEncoder> = {};
   for (const [wire, fields] of Object.entries(tables)) {
-    encoders[wire] = (writer: WireWriter, value: Record<string, unknown>) => writeStructPayload(writer, fields, value, codec, depth);
+    const skipNone = (field: RootStructField, raw: unknown): boolean =>
+      skipNoneMembers.has(`${wire}.${field.wire}`) && (raw === null || raw === undefined);
+    encoders[wire] = (writer: WireWriter, value: Record<string, unknown>) =>
+      writeStructPayload(writer, fields, value, codec, depth, undefined, skipNone);
   }
   return encoders;
 }

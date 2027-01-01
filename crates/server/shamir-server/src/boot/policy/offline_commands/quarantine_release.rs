@@ -116,7 +116,7 @@ pub fn run(
         &args.user,
         &args.actor,
         now_ns.0,
-        || -> Result<UserRecord, ReleaseError> {
+        |user| -> Result<UserRecord, ReleaseError> {
             let password = read_password()?;
             validate_password(&password).map_err(|e| match e {
                 Error::InvalidPassword(reason) => ReleaseError::NewPassword(reason),
@@ -124,23 +124,23 @@ pub fn run(
             })?;
             let verifier = password_verifier(&password, &kdf).map_err(ReleaseError::Derive)?;
             // Verified before anything changes: a broken history refuses.
-            audit = OfflineAudit::open_in(data_dir)?;
+            audit = OfflineAudit::open_in(data_dir)?.map(|audit| (audit, user.to_owned()));
             match &audit {
-                Some(audit) => {
+                Some((audit, _)) => {
                     let details = ReleaseDetails { actor: &args.actor };
-                    audit.intend("release_quarantine", &args.user, &details, now_ns.0)?;
+                    audit.intend("release_quarantine", user, &details, now_ns.0)?;
                     // Before the release: a crash in between leaves the account
                     // quarantined, never with a password the next boot replaces.
-                    forget_bootstrap_token(audit.meta(), data_dir, &args.user, now_ns.0)?;
+                    forget_bootstrap_token(audit.meta(), data_dir, user, now_ns.0)?;
                 }
                 None => tracing::warn!("release: no server metadata, no server audit entry"),
             }
             Ok(verifier)
         },
     )?;
-    if let Some(audit) = audit.filter(|_| released) {
+    if let Some((audit, user)) = audit.filter(|_| released) {
         let details = ReleaseDetails { actor: &args.actor };
-        audit.append("release_quarantine", &args.user, &details, now_ns.0)?;
+        audit.append("release_quarantine", &user, &details, now_ns.0)?;
     }
     Ok(QuarantineReleaseReport {
         user: args.user.clone(),
