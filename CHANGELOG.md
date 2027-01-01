@@ -222,6 +222,8 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).

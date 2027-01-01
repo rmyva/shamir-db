@@ -499,6 +499,45 @@ async fn drop_during_checkpoint_commit_still_completes_and_publishes() {
     close(repo).await;
 }
 
+// Red before (#2878): the store shows the new bookmark before the rows are
+// published, and the status of the replica took it from there. A caller that
+// waited for the version then read nothing.
+#[tokio::test]
+async fn the_visible_bookmark_waits_for_the_rows() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let name = repo_name("visible-bookmark", temp.path());
+    let repo = open(temp.path(), &name).await;
+    let _lock = checkpoint::checkpoint_test_lock().await;
+    // The checkpoint is committed, then it stops before the publication.
+    checkpoint::set_simulate_checkpoint_uncertain(true);
+    checkpoint::arm_reconcile_park(true);
+    let worker_repo = repo.clone();
+    let events = vec![event(1, 1), event(2, 2)];
+    let caller = tokio::spawn(async move {
+        apply_replicated_batch(&worker_repo.core, &events, 0, ApplyPolicy::Trusted).await
+    });
+    checkpoint::wait_reconcile_park_reached().await;
+
+    let gate = repo.tx_gate().await.unwrap();
+    let durable = repo.replication_bookmark().await.unwrap();
+    let visible = repo.visible_replication_bookmark().await.unwrap();
+    let committed = gate.last_committed();
+
+    checkpoint::arm_reconcile_park(false);
+    checkpoint::set_simulate_checkpoint_uncertain(false);
+    checkpoint::release_reconcile_park();
+    caller.await.unwrap().unwrap();
+    assert_eq!(
+        (durable, committed),
+        (2, 0),
+        "between store and publication"
+    );
+    assert_eq!(visible, 0);
+    assert_eq!(gate.last_committed(), 2);
+    assert_eq!(repo.visible_replication_bookmark().await.unwrap(), 2);
+    close(repo).await;
+}
+
 // Item 2b: aborting the caller while the Uncertain read-back reconcile is
 // parked must still settle — the detached worker finishes the reconcile, and
 // the reconcile branch is observably entered (`checkpoint_reconciles()`
