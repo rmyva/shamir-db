@@ -236,6 +236,12 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
+  repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
+  `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves
+  nothing behind and can be sent again; before, the next open carried it out (#2846).
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).

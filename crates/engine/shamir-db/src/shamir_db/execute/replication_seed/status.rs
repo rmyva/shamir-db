@@ -99,7 +99,7 @@ impl ShamirDb {
                     lineage_id: observed.lineage_id,
                     history_epoch: observed.history_epoch,
                 });
-        let bookmark = repo.replication_bookmark().await?;
+        let bookmark = repo.visible_replication_bookmark().await?;
         let gap = repo.certified_gap_interval().await?;
         let install =
             shamir_engine::repo::SeedInstallState::load(&repo.tx_info_store().await?).await?;

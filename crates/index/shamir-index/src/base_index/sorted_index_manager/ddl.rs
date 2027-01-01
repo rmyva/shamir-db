@@ -634,6 +634,14 @@ impl super::inner::SortedIndexManager {
         Ok(())
     }
 
+    /// The table layer records `InProgress` only after this tombstone is
+    /// durable. Existing direct manager callers still create it below when
+    /// they do not pre-record an operation status.
+    pub async fn begin_rename_sorted(&self, old_id: u64, new_id: u64) -> DbResult<()> {
+        // The tombstone is durable before the engine records InProgress.
+        self.add_to_renaming_sorted(old_id, new_id).await
+    }
+
     /// P0-5b (#962): rekey all posting entries of a sorted index from
     /// `old_id` to `new_id`. MOVED here from the engine crate's free function
     /// `rekey_sorted_prefix` so the open-time recovery path can re-run it
@@ -799,13 +807,26 @@ impl super::inner::SortedIndexManager {
         old_name: Option<&str>,
         new_name: Option<&str>,
     ) -> DbResult<()> {
-        // 1. Durable tombstone BEFORE the definition swap.
-        self.add_to_renaming_sorted(old_id, new_id).await?;
+        // Do not write a second tombstone here: the admitted table path has
+        // already persisted it before recording InProgress. This preserves the
+        // refusal boundary while still allowing direct manager callers to add
+        // a tombstone when they have no DDL status lifecycle.
+        if !self
+            .load_renaming_sorted()
+            .await?
+            .iter()
+            .any(|&(old, new)| old == old_id && new == new_id)
+        {
+            self.add_to_renaming_sorted(old_id, new_id).await?;
+        }
 
         // No read takes either name until the postings have moved. An error
         // or a cancelled call leaves them so, until restart finishes the move.
         self.begin_rekey(old_id, new_id).await;
 
+        // The normal DDL path writes InProgress immediately after the tombstone,
+        // before calling this operation. Direct manager callers have no status
+        // lifecycle, and this existing fallback preserves their recovery path.
         // 2. Swap + persist the definition (carries the mutations epoch too).
         // If this fails AFTER the tombstone was written, the tombstone is left
         // in place — recovery will reconcile on restart (it checks which id the

@@ -27,7 +27,7 @@ use tokio::sync::Notify;
 use crate::record_counter::{
     decode_count, encode_count, RecordCounter, COUNT_MAGIC, COUNT_MAX_BYTES, COUNT_VERSION,
 };
-use shamir_engine_repo::meta::MetaKey;
+use shamir_engine_repo::{meta::MetaKey, RepoWriteDomain};
 use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{RecordKey, Store};
@@ -36,6 +36,10 @@ type TestStream = Pin<Box<dyn Stream<Item = Result<Vec<(RecordKey, Bytes)>, DbEr
 
 fn count_key() -> RecordKey {
     RecordKey::from_slice(MetaKey::Count.as_record_id().as_bytes())
+}
+
+fn count_epoch_key() -> RecordKey {
+    RecordKey::from_slice(MetaKey::CountEpoch.as_record_id().as_bytes())
 }
 
 async fn create_counter() -> RecordCounter {
@@ -88,8 +92,9 @@ impl Store for ErrorOnGetStore {
 struct PausableSetStore {
     inner: Arc<dyn Store>,
     armed: AtomicBool,
-    reached: Notify,
-    resume: Notify,
+    reached: Arc<Notify>,
+    resume: Arc<Notify>,
+    finished: Arc<Notify>,
 }
 
 impl PausableSetStore {
@@ -97,8 +102,9 @@ impl PausableSetStore {
         Self {
             inner,
             armed: AtomicBool::new(false),
-            reached: Notify::new(),
-            resume: Notify::new(),
+            reached: Arc::new(Notify::new()),
+            resume: Arc::new(Notify::new()),
+            finished: Arc::new(Notify::new()),
         }
     }
 
@@ -115,6 +121,11 @@ impl PausableSetStore {
     fn release(&self) {
         self.resume.notify_one();
     }
+
+    /// Test side: wait until the released inner write has committed.
+    async fn wait_until_write_completed(&self) {
+        self.finished.notified().await;
+    }
 }
 
 #[async_trait]
@@ -124,8 +135,21 @@ impl Store for PausableSetStore {
     }
     async fn set(&self, key: RecordKey, value: Bytes) -> shamir_storage::error::DbResult<bool> {
         if self.armed.swap(false, SeqCst) {
-            self.reached.notify_one();
-            self.resume.notified().await;
+            let inner = Arc::clone(&self.inner);
+            let resume = Arc::clone(&self.resume);
+            let reached = Arc::clone(&self.reached);
+            let finished = Arc::clone(&self.finished);
+            let write = tokio::spawn(async move {
+                let resume = resume.notified();
+                reached.notify_one();
+                resume.await;
+                let result = inner.set(key, value).await;
+                finished.notify_one();
+                result
+            });
+            return write
+                .await
+                .map_err(|e| DbError::Internal(format!("paused store write failed: {e}")))?;
         }
         self.inner.set(key, value).await
     }
@@ -319,6 +343,85 @@ async fn corrupt_persisted_blob_propagates_and_does_not_reset_to_zero() {
 // ---------------------------------------------------------------------------
 // Defect 2 — dirty-flag race loses concurrent increments (task-group-14 / #14)
 // ---------------------------------------------------------------------------
+
+/// A stamped, unchanged cache is not safe to skip before acquiring the
+/// persistence lock: a cancelled accepted write may still be committing a
+/// different value and owns that lock until its write-through settles.
+#[tokio::test]
+async fn set_to_waits_for_cancelled_accepted_persist_before_restoring_durable_count() {
+    let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let pausable = Arc::new(PausableSetStore::new(Arc::clone(&inner)));
+    let store: Arc<dyn Store> = pausable.clone();
+    let domain = RepoWriteDomain::new("counter-cancelled-stamped-persist");
+    domain.set_count_epoch([0x5a; 16]);
+    let counter = RecordCounter::new_with_domain(store, domain);
+
+    counter.set(10).await.unwrap();
+    assert_eq!(
+        decode_count(&inner.get(count_key()).await.unwrap()).unwrap(),
+        10
+    );
+    assert_eq!(
+        inner.get(count_epoch_key()).await.unwrap().as_ref(),
+        &[0x5a; 16]
+    );
+    counter.increment(5).await.unwrap();
+    pausable.arm();
+
+    let persisting = counter.clone();
+    let persist_task = tokio::spawn(async move { persisting.persist().await });
+    pausable.wait_until_parked().await;
+    persist_task.abort();
+    assert!(persist_task.await.unwrap_err().is_cancelled());
+
+    // set_to(10) makes the cache match last_persisted while the accepted
+    // persist(15) still owns persist_lock. It must wait for that write, then
+    // persist 10 rather than letting the older accepted write win last.
+    let mut correction = Box::pin(counter.set_to(10));
+    assert!(futures::poll!(correction.as_mut()).is_pending());
+    pausable.release();
+    pausable.wait_until_write_completed().await;
+    correction.await.unwrap();
+
+    let raw = inner.get(count_key()).await.unwrap();
+    assert_eq!(
+        decode_count(&raw).unwrap(),
+        10,
+        "set_to must leave its corrected durable value after the accepted persist settles"
+    );
+}
+
+/// The store's accepted write may outlive the caller's `set()` future. The
+/// worker parks before touching the inner store, then commits when released.
+#[tokio::test]
+async fn cancelled_persist_keeps_ownership_until_its_write_cannot_overwrite_set() {
+    let inner: Arc<dyn Store> = Arc::new(InMemoryStore::new());
+    let pausable = Arc::new(PausableSetStore::new(Arc::clone(&inner)));
+    let store: Arc<dyn Store> = pausable.clone();
+    let counter = RecordCounter::new(store);
+    counter.set(10).await.unwrap();
+    counter.increment(5).await.unwrap();
+    pausable.arm();
+
+    let persisting = counter.clone();
+    let persist_task = tokio::spawn(async move { persisting.persist().await });
+    pausable.wait_until_parked().await;
+    persist_task.abort();
+    assert!(persist_task.await.unwrap_err().is_cancelled());
+
+    let mut correction = Box::pin(counter.set(42));
+    assert!(futures::poll!(correction.as_mut()).is_pending());
+    pausable.release();
+    pausable.wait_until_write_completed().await;
+    correction.await.unwrap();
+
+    let raw = inner.get(count_key()).await.unwrap();
+    assert_eq!(
+        decode_count(&raw).unwrap(),
+        42,
+        "the abandoned older persist must not land after a newer absolute write"
+    );
+}
 
 /// Races a `persist()` call against a concurrent `increment()` landing
 /// deterministically INSIDE `persist()`'s `write_through(..).await`
