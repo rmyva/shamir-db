@@ -60,6 +60,9 @@ pub struct RepoCore {
     /// (`HandoffOnDrop` in `catalog_access.rs`); shutdown drains it before
     /// commit quiescence (`clean_horizon_shutdown_impl.rs`).
     pub(crate) cold_opens: Arc<ColdOpenTasks>,
+    /// The bookmark of the follower before a checkpoint whose rows are not
+    /// visible yet; `u64::MAX` while there is none.
+    pub(crate) bookmark_ceiling: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) wal_segment_bytes: u64,
     /// Name token to the highest version written under it by a table that no
     /// longer holds the name; see [`RepoCore::retire_names`].
@@ -123,6 +126,7 @@ impl RepoCore {
             worker_lifecycle: Some(Arc::new(ForegroundLifecycle::new())),
             replication_armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cold_opens: Arc::new(ColdOpenTasks::new()),
+            bookmark_ceiling: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             wal_segment_bytes,
             retired_names: Arc::new(OnceLock::new()),
             freed_names: Arc::default(),
@@ -173,6 +177,12 @@ impl RepoCore {
 
     pub fn replication_armed(&self) -> &std::sync::atomic::AtomicBool {
         &self.replication_armed
+    }
+
+    /// No status of this follower may name a higher version of the leader.
+    pub fn bookmark_ceiling(&self) -> u64 {
+        self.bookmark_ceiling
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn wal_segment_bytes(&self) -> u64 {

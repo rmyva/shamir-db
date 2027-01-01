@@ -38,10 +38,13 @@ impl TableManager {
     }
 
     /// `Failed` for an index operation that has ended without a final state:
-    /// nothing of it goes on in this process. Open-time recovery can finish
-    /// remaining tombstoned work, but sorted DROP/RENAME recovery does not
-    /// reconcile this status record. The state has no text, only a safe code;
-    /// the text is in the error of the operation.
+    /// nothing of it goes on in this process. At open, unfinished DROP/RENAME
+    /// statuses are reconciled against the recovered catalogue: completed work
+    /// becomes `SucceededViaCrashRecovery`; incomplete work remains Failed.
+    /// Sorted DROP/RENAME `Failed` statuses are promoted only when the catalogue
+    /// proves completion; otherwise they stay `Failed`. Existing terminal states
+    /// and unknown operation kinds are not rewritten. The state has no text,
+    /// only a safe code; the text is in the error of the operation.
     pub async fn end_failed_ddl_op_admitted(
         &self,
         op_id: RecordId,
