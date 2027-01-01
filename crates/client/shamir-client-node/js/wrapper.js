@@ -41,7 +41,8 @@ const { decode } = require('@msgpack/msgpack');
 const native = require('../native/index.js');
 const { errorClasses, typed } = require('./errors.js');
 const {
-  copied, snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric, executorCache,
+  copied, snapshot, publicNumbers, loadSdk, requireSdk, requireNumeric, executorCache,
+  serverRefusals, refused, answered, SPENT_REQUESTS,
 } = require('./numeric.js');
 const { operations } = require('./operations.js');
 const { abortable } = require('./facade/abort.js');
@@ -197,6 +198,9 @@ const FAULT_CODE_NAMES = {
   113: 'table_rename_in_progress',
 };
 
+/** The name of a code; one of a newer server keeps its number. */
+const faultName = (code) => FAULT_CODE_NAMES[code] ?? `unknown_fault(${code})`;
+
 /** Local prose for the typed fault's optional numeric members. */
 function renderFault(fault) {
   let detail = '';
@@ -208,8 +212,9 @@ function renderFault(fault) {
   if (fault[7] !== undefined) detail += ` iteration=${fault[7]}`;
   if (fault[8] !== undefined) detail += ` member=${fault[8]}`;
   if (fault[9] !== undefined) detail += ` limit=${fault[9]}`;
+  if (fault[11] !== undefined) detail += ` outcome=${fault[11]}`;
   if (fault[10] !== undefined) {
-    const leaves = fault[10].map((leaf) => (FAULT_CODE_NAMES[leaf[0]] ?? `unknown_fault(${leaf[0]})`)
+    const leaves = fault[10].map((leaf) => faultName(leaf[0])
       + (leaf[3] === undefined ? '' : ` path=[${leaf[3].join(',')}]`));
     detail += ` leaves=[${leaves.join('; ')}]`;
   }
@@ -224,7 +229,7 @@ function renderFault(fault) {
 function fieldFaults(fault) {
   const leaves = fault[10] ?? (fault[3] === undefined ? [] : [fault]);
   return leaves.map((leaf) => ({
-    code: FAULT_CODE_NAMES[leaf[0]] ?? `unknown_fault(${leaf[0]})`,
+    code: faultName(leaf[0]),
     ...(leaf[2] !== undefined && { repo: leaf[2] }),
     ...(leaf[3] !== undefined && { path: leaf[3] }),
   }));
@@ -275,17 +280,15 @@ class ShamirDbError extends Error {
     this.retryable = isRetryableCode(code);
     this.clientAction = faultCodeClientAction(code);
     this.faults = faults;
-    this.unknownFault = code.startsWith('unknown_fault(');
   }
 }
 
-/** Fault codes after which a write may or may not be applied (as in the TS SDK). */
+/** Codes that leave a write in doubt although it is one transaction (as in the TS SDK). */
 const UNKNOWN_OUTCOME_CODES = new Set([
   'wal_outcome_unknown',
   'wal_durability',
-  'schema_migration_in_doubt',
+  'wal_requires_reopen',
   'internal',
-  'timeout',
   'schema_migration_postcondition_failed',
   'protocol_violation',
   'decode',
@@ -293,7 +296,8 @@ const UNKNOWN_OUTCOME_CODES = new Set([
 
 /**
  * `true` when a write sent with the failed call may have been applied. Such a
- * write must not be repeated before it is reconciled.
+ * write must not be repeated before it is reconciled. A refusal is judged by the
+ * request it answers (`refused`); only an error without one by its code.
  */
 function isOutcomeUnknown(error) {
   if (error === null || typeof error !== 'object') return false;
@@ -372,22 +376,30 @@ function isDbErrorMarker(decoded) {
   );
 }
 
-/** The server's refusals, each with the operation it names. */
-const serverRefusals = new WeakMap();
-
 function decodeOrThrow(buf) {
   const decoded = publicNumbers(decode(buf, { useBigInt64: true }));
   if (isDbErrorMarker(decoded)) {
-    // A code of a newer server keeps its number; retry/outcome policy is the caller's request context.
-    const isUnknown = FAULT_CODE_NAMES[decoded[14][0]] === undefined;
-    const code = FAULT_CODE_NAMES[decoded[14][0]] ?? `unknown_fault(${decoded[14][0]})`;
-    const raw = decoded[14];
-    const detail = FAULT_CODE_NAMES[raw[0]] === undefined
-      ? `unknown fault code ${raw[0]} of a newer server`
-      : renderFault(raw);
-    const error = dbError(code, detail, fieldFaults(raw));
-    if (isUnknown) Object.assign(error, { retryable: false });
-    serverRefusals.set(error, decoded[14][4]);
+    const fault = decoded[14];
+    // A code of a newer server keeps its number.
+    const code = faultName(fault[0]);
+    const detail = FAULT_CODE_NAMES[fault[0]] === undefined
+      ? `unknown fault code ${fault[0]} of a newer server`
+      : renderFault(fault);
+    const error = dbError(code, detail, fieldFaults(fault));
+    if (code === 'dictionary_mismatch' && fault[2] !== undefined) error.repo = fault[2];
+    if (fault[11] === 'unknown' || fault[11] === 'not_applied') {
+      error.unknownOutcome = fault[11] === 'unknown';
+      if (error.unknownOutcome) {
+        error.retryable = false;
+        if (error.clientAction === 'retry_with_backoff' || error.clientAction === 'refresh_or_backoff') {
+          error.clientAction = undefined;
+        }
+      }
+    }
+    serverRefusals.set(error, {
+      op_trace: fault[4],
+      ...(fault[2] === undefined ? {} : { repo: fault[2] }),
+    });
     throw error;
   }
   return decoded;
@@ -404,12 +416,13 @@ function sessionsEnded(buf) {
 // `81 0e` followed by the `WireFault` map (never named fields).
 const ERROR_PREFIX = Buffer.from([0x81, 0x0e]);
 
-async function throwRefusal(buf, request) {
-  if (!buf.subarray(0, ERROR_PREFIX.length).equals(ERROR_PREFIX)) return;
-  try {
-    decodeOrThrow(buf);
-  } catch (error) {
-    if (error instanceof ShamirDbError) throw await refused(error, request);
+function throwIfError(buf) {
+  if (buf.length >= ERROR_PREFIX.length && buf.subarray(0, ERROR_PREFIX.length).equals(ERROR_PREFIX)) {
+    try {
+      decodeOrThrow(buf);
+    } catch (error) {
+      if (error instanceof ShamirDbError) throw error;
+    }
   }
 }
 
@@ -421,7 +434,7 @@ async function throwRefusal(buf, request) {
 function carrier(send) {
   return async (...args) => {
     const reply = await typed(send(...args));
-    await throwRefusal(reply, { op: 'request' });
+    throwIfError(reply);
     return reply;
   };
 }
@@ -460,36 +473,6 @@ async function executeNamed(executorOf, owner, db, batchObj, visibilityWait, sig
   } catch (error) {
     throw await refused(ownError(error), { op: 'execute', db, batch });
   }
-}
-
-/**
- * `error` of a refused `request`, marked unknown where writes may be behind it,
- * by the rule of `@shamir/client`.
- */
-function unknownFaultOutcome(request) {
-  const op = request?.op;
-  if (op === 'execute') {
-    const queries = request.batch?.queries;
-    if (queries === null || typeof queries !== 'object') return 'unknown';
-    const keys = Object.keys(queries);
-    const repeatable = new Set(['from', 'list', 'access_tree', 'describe_function', 'export_function', 'check_function', 'describe_table', 'describe_repo', 'get_table_schema', 'get_buffer_config', 'list_validators', 'changes_since', 'list_activity', 'list_shape_stats', 'backup_status', 'export_status', 'list_publications', 'list_subscriptions', 'replication_status', 'list_journal_holds', 'interner_dump', 'interner_touch', 'cancel_request', 'cancel_tx', 'cancel_cursor_admin', 'read_log', 'read_audit', 'server_metrics']);
-    return keys.length > 0 && keys.every(key => Object.keys(queries[key] || {}).some(name => repeatable.has(name)))
-      ? 'not_applied' : 'unknown';
-  }
-  if (op === 'tx_execute' || op === 'tx_commit') return 'unknown';
-  const reads = new Set(['ping', 'wait_for_visibility', 'status', 'get_record', 'list_auth_keys', 'get_ddl_op_status', 'cancel_cursor', 'tx_rollback', 'repl', 'open_rest_session', 'issue_rest_nonces']);
-  return reads.has(op) ? 'not_applied' : 'unknown';
-}
-
-async function refused(error, request) {
-  if (!serverRefusals.has(error)) return error;
-  if (error.unknownFault) {
-    const outcome = unknownFaultOutcome(request);
-    Object.assign(error, { outcome, unknownOutcome: outcome === 'unknown', retryable: false });
-    return error;
-  }
-  const { refusedRequest } = await loadNumeric();
-  return refusedRequest(error, request, { op_trace: serverRefusals.get(error) });
 }
 
 /** Errors raised by the lowering itself become this package's classes. */
@@ -840,8 +823,9 @@ class ShamirClient extends native.ShamirClient {
    */
   async changePassword(oldPassword, newPassword, activeKeys, options) {
     validateChangePassword(oldPassword, newPassword, activeKeys);
-    const resp = await abortable(options, () => typed(super.changePassword(oldPassword, newPassword, activeKeys)));
-    await throwRefusal(resp, { op: 'change_password' });
+    const resp = await abortable(options,
+      () => typed(super.changePassword(oldPassword, newPassword, activeKeys)));
+    await answered('change_password_verify', () => throwIfError(resp));
   }
 
   /** End the session and close, as `close` of `@shamir/client`. */
@@ -868,7 +852,8 @@ class ShamirClient extends native.ShamirClient {
     try {
       // As in TypeScript: nothing is sent, the client is closed all the same.
       if (signal?.aborted) await this.disconnect();
-      return sessionsEnded(await abortable({ signal }, () => typed(super.logout(otherSessions))));
+      const resp = await abortable({ signal }, () => typed(super.logout(otherSessions)));
+      return await answered('logout', () => sessionsEnded(resp));
     } finally {
       refuseAfterLogout(this);
     }
@@ -882,7 +867,8 @@ class ShamirClient extends native.ShamirClient {
   async kickSessions(user, session, options) {
     if (typeof user !== 'string') throw new TypeError('user must be a string');
     const handle = session == null ? undefined : toU64(session, 'session');
-    return sessionsEnded(await abortable(options, () => typed(super.kickSessions(user, handle))));
+    const resp = await abortable(options, () => typed(super.kickSessions(user, handle)));
+    return answered('kick_sessions', () => sessionsEnded(resp));
   }
 
   /**
@@ -924,7 +910,7 @@ class ShamirClient extends native.ShamirClient {
    */
   async repl(req, options) {
     const resp = await abortable(options, () => typed(super.repl(req)), { repeatable: true });
-    await throwRefusal(resp, { op: 'repl' });
+    await answered('repl', () => throwIfError(resp));
     return resp;
   }
 
@@ -935,7 +921,7 @@ class ShamirClient extends native.ShamirClient {
   async createScramUser(name, password, roles, options) {
     const resp = await abortable(options, () => typed(super.createScramUser(name, password, roles)));
     // A successful user ID is exactly 16 raw bytes, not MessagePack.
-    if (resp.length !== 16) await throwRefusal(resp, { op: 'create_scram_user' });
+    if (resp.length !== 16) await answered('create_scram_user', () => throwIfError(resp));
     return resp;
   }
 
@@ -949,7 +935,7 @@ class ShamirClient extends native.ShamirClient {
    */
   async setReplicator(user, on, options) {
     const resp = await abortable(options, () => typed(super.setReplicator(user, on)));
-    await throwRefusal(resp, { op: 'set_replicator' });
+    await answered('set_replicator', () => throwIfError(resp));
     // Void op — no payload to return.
   }
 
@@ -992,9 +978,8 @@ Object.assign(ShamirClient.prototype, operations({
   native: native.ShamirClient.prototype,
   executorFor,
   ownError,
-  throwRefusal: async (reply, request) => { await throwRefusal(reply, request); },
+  throwIfError,
   faultError,
-  refused,
 }));
 
 module.exports = {
@@ -1009,6 +994,8 @@ module.exports = {
   isOutcomeUnknown,
   isVersionConflict,
   isCursorHandleLost,
+  UNKNOWN_OUTCOME_CODES,
+  SPENT_REQUESTS,
   RETRYABLE_ERROR_CODES,
   faultCodeClientAction,
   executeWithReceipts,

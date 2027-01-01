@@ -1,0 +1,178 @@
+{
+  "version": 1,
+  "unknown_outcome_codes": [
+    "wal_outcome_unknown",
+    "wal_durability",
+    "wal_requires_reopen",
+    "internal",
+    "schema_migration_postcondition_failed",
+    "protocol_violation",
+    "decode"
+  ],
+  "spent_requests": [
+    "change_password_verify",
+    "add_auth_key"
+  ],
+  "cases": [
+    {
+      "name": "read_internal",
+      "request_kind": "ping",
+      "request": {
+        "op": "ping"
+      },
+      "code": "internal",
+      "names_operation": false,
+      "outcome": "not_applied"
+    },
+    {
+      "name": "batch_dictionary_mismatch_before_writes",
+      "request_kind": "execute",
+      "request": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "first": {
+              "insert_into": "users",
+              "values": [{"name": "Ada"}]
+            },
+            "second": {
+              "insert_into": "users",
+              "values": [{"name": "Bob"}]
+            }
+          }
+        }
+      },
+      "code": "dictionary_mismatch",
+      "names_operation": false,
+      "outcome": "not_applied"
+    },
+    {
+      "name": "batch_scope_refusal_after_first_write",
+      "request_kind": "execute",
+      "request": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "first": {
+              "insert_into": "users",
+              "values": [{"name": "Ada"}]
+            },
+            "second": {
+              "insert_into": "users",
+              "values": [{"name": "Bob"}]
+            }
+          }
+        }
+      },
+      "code": "unknown_repo_scope",
+      "names_operation": false,
+      "outcome": "unknown"
+    },
+    {
+      "name": "named_scope_preflight",
+      "request_kind": "execute",
+      "request": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "first": {
+              "insert_into": "users",
+              "values": [{"name": "Ada"}]
+            },
+            "second": {
+              "insert_into": "users",
+              "values": [{"name": "Bob"}]
+            }
+          }
+        }
+      },
+      "code": "unknown_repo_scope",
+      "names_operation": true,
+      "outcome": "not_applied"
+    },
+    {
+      "name": "function_inner_dictionary_fence_is_remapped_after_call",
+      "request_kind": "execute",
+      "request": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "call": {
+              "call": "report",
+              "params": []
+            }
+          }
+        }
+      },
+      "code": "invalid_request",
+      "names_operation": false,
+      "outcome": "unknown"
+    },
+    {
+      "name": "guarded_last_superuser_refusal",
+      "request_kind": "set_superuser",
+      "request": {
+        "op": "set_superuser",
+        "user": "root",
+        "on": false,
+        "hmac": "confirm"
+      },
+      "code": "invalid_owner",
+      "names_operation": false,
+      "outcome": "not_applied"
+    },
+    {
+      "name": "admin_internal_after_dispatch",
+      "request_kind": "set_superuser",
+      "request": {
+        "op": "set_superuser",
+        "user": "root",
+        "on": false,
+        "hmac": "confirm"
+      },
+      "code": "internal",
+      "names_operation": false,
+      "outcome": "unknown"
+    },
+    {
+      "name": "commit_not_found_may_follow_lost_commit",
+      "request_kind": "tx_commit",
+      "request": {
+        "op": "tx_commit",
+        "query_version": 5,
+        "db": "app",
+        "tx_handle": 9
+      },
+      "code": "tx_not_found",
+      "names_operation": false,
+      "outcome": "unknown"
+    },
+    {
+      "name": "spent_password_challenge_refused_before_mutation",
+      "request_kind": "change_password_verify",
+      "request": {
+        "op": "change_password_verify",
+        "client_proof_old": {"$bin": "Ag"},
+        "new_salt": {"$bin": "Aw"},
+        "new_stored_key": {"$bin": "BA"},
+        "new_server_key": {"$bin": "BQ"},
+        "active_keys": "revoke_all"
+      },
+      "code": "server_busy",
+      "names_operation": false,
+      "outcome": "not_applied"
+    }
+  ]
+}

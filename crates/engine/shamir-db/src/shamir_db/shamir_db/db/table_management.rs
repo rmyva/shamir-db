@@ -47,7 +47,7 @@ impl ShamirDb {
         actor: Actor,
     ) -> DbResult<()> {
         let _namespace_guard = self.lock_replication_control_for(db_name, repo_name).await;
-        self.add_table_as_locked(
+        self.add_table_as_locked::<false>(
             db_name,
             repo_name,
             table_name,
@@ -58,7 +58,7 @@ impl ShamirDb {
         .await
     }
 
-    pub(crate) async fn add_table_as_locked(
+    pub(crate) async fn add_table_as_locked<const EAGER_OPEN: bool>(
         &self,
         db_name: &str,
         repo_name: &str,
@@ -139,7 +139,16 @@ impl ShamirDb {
         // The save tail is done: release the shared gate before admission.
         drop(_ownership_gate);
 
-        repo.add_table_admitted(config, &permit).await
+        repo.add_table_admitted(config, &permit).await?;
+        if EAGER_OPEN {
+            if let Err(error) = repo.get_table_admitted(table_name, &permit).await {
+                log::warn!(
+                    "create table '{db_name}/{repo_name}/{table_name}': catalogue row committed, \
+                     eager store open failed; table will retry lazily: {error}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Drop a table from a repo and remove it from the table catalogue.

@@ -26,21 +26,25 @@ impl PinnedRepos {
             return Ok(Self::default());
         };
         let mut repos = Vec::with_capacity(scopes.len());
-        for scope in scopes {
+        for (scope_index, scope) in scopes.iter().enumerate() {
             let live = db.get_repo(&scope.repo).filter(|repo| {
                 repo.write_domain()
                     .current_dictionary_incarnation()
                     .is_some_and(|live| live.as_slice() == scope.incarnation.as_slice())
             });
             let Some(repo) = live else {
-                return Err(BatchError::query_coded(
-                    "",
-                    "dictionary_mismatch",
-                    format!(
+                let mut fault = shamir_query_types::wire::WireFault::code(
+                    shamir_query_types::wire::WireFaultCode::DictionaryMismatch,
+                );
+                fault.repo = Some(scope_index as u64);
+                return Err(BatchError::Rejected {
+                    alias: String::new(),
+                    message: format!(
                         "scope incarnation does not match the live dictionary of repo '{}'",
                         scope.repo
                     ),
-                ));
+                    fault: Box::new(fault),
+                });
             };
             repos.push(repo);
         }

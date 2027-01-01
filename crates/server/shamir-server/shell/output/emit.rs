@@ -51,6 +51,8 @@ struct Envelope<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    server_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     retryable: Option<bool>,
 }
 
@@ -78,6 +80,7 @@ pub(in crate::shell) fn emit(
                 data,
                 code: None,
                 message: None,
+                server_code: None,
                 retryable: None,
             },
             Err(err) => Envelope {
@@ -89,6 +92,7 @@ pub(in crate::shell) fn emit(
                 data: &Json::Null,
                 code: Some(err.code()),
                 message: Some(err.message()),
+                server_code: err.server_code(),
                 retryable: Some(err.retryable()),
             },
         };
@@ -286,7 +290,7 @@ fn write_human_result(stderr: &mut dyn Write, command: &str, data: &Json) {
 /// Stable code plus fixed local message for stderr — never server text,
 /// argv, or peer-supplied strings.
 fn write_human_error(stderr: &mut dyn Write, err: &ShellError) {
-    let body = format!(
+    let mut body = format!(
         "{:<width$}  {}\n{:<width$}  {}\n{:<width$}  {}\n",
         "code",
         err.code(),
@@ -296,10 +300,22 @@ fn write_human_error(stderr: &mut dyn Write, err: &ShellError) {
         err.message(),
         width = 9
     );
+    if let Some(server_code) = err.server_code() {
+        let _ = writeln!(
+            body,
+            "{:<width$}  {}",
+            "server_code",
+            server_code,
+            width = 9
+        );
+    }
     write_human(stderr, "error\n", &body);
 }
 
-/// Human output never changes the exit code; a stderr write error is dropped.
+#[cfg(test)]
+#[path = "tests/error_output_tests.rs"]
+mod error_output_tests;
+
 fn write_human(stderr: &mut dyn Write, head: &str, body: &str) {
     let _ = stderr.write_all(head.as_bytes());
     let _ = stderr.write_all(body.as_bytes());

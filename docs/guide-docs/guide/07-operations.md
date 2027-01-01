@@ -269,6 +269,8 @@ segment size. `replication_serve` принимает `durable` (default) и
 
 После нештатной остановки cold open сверяет persistent journal с сохранившимися WAL: восстанавливает выводимые события и сохраняет GAP для отсутствующих/неоднозначных версий; clean horizon продвигается после flush журнала. Для обычного репозитория пропуск в WAL нельзя отличить от потерянного commit, поэтому GAP консервативен. Для follower известный J из bookmark сертифицирует версии до J, неопределённым остаётся только in-flight batch; без известного J действует консервативная сверка. Во время работы перед удалением запечатанных WAL-сегментов drainer сохраняет recovery floor и checkpoint, затем удаляет только безопасный префикс. При превышении retention cap `refuse_writes` отказывает новым writes. `declare_gap` надёжно фиксирует GAP и clean horizon перед удалением; seed hold может ограничить удаляемый префикс. `Held` означает, что hold сохраняет часть диапазона; нового отказа writes он не вызывает, но и прежний не снимает; `Refused` — безопасное удаление не состоялось, writes отказываются. Ошибки floor/journal/checkpoint также отказывают в eviction. Для in-memory/hybrid без persistent WAL retention не применяется. Runtime checkpoint не отменяет GAP, уже возникший при crash/recovery.
 
+При открытии репозиторий спрашивает у журнала версий каждой таблицы его последнюю версию, чтобы не выдать номер повторно. Если журнал хотя бы одной таблицы не читается, не открывается весь репозиторий, в том числе системный: иначе часть строк осталась бы скрытой, а их версии достались бы другим записям. В логе — строка `repository '…' is not opened: its version log '…' cannot be read` с именем журнала. Не удаляйте данные вручную: устраните причину (права, диск) или, если данные повреждены, восстановите репозиторий из копии.
+
 Follower при чтении через подтверждённый GAP останавливается с `JournalGap`, не применяя сопутствующие события и не продвигая bookmark; supervisor помечает subscription `resync_required`.
 
 Дополнительно identity fence проверяет ответы follower Hello/Pull. Отсутствующая
@@ -3674,8 +3676,8 @@ remains.
 
 After an apply was sent, a transport error, a timeout, a mismatched echo and
 every fault that may follow the run return `MigrationError::UnknownOutcome`:
-`internal`, `timeout`, `result_too_large`, `validation` (it also carries limits
-met during the run), `wal_durability`, `wal_outcome_unknown`,
+`internal`, `timeout`, `result_too_large`, `cancelled`, `validation` (it also
+carries limits met during the run), `wal_durability`, `wal_outcome_unknown`,
 `wal_requires_reopen` and a code the client does not know. A local `AttemptDoesNotMatchSet` is
 returned when resolving an attempt that does not match the set. The opaque
 `UnknownApply` token binds the database, target identity and exact id / ordinal /
@@ -4542,7 +4544,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 | 7 | Неизвестный исход записи (`outcome_unknown`) или таймаут с неизвестным исходом (`timeout_outcome_unknown` / `head_wall_time`). Повтор небезопасен; `retryable: false`. |
 | 130 | Прерывание. |
 
-При неизвестном исходе записи `outcome_unknown` имеет приоритет над таблицей проводных кодов, кроме `cancelled` (выход 5).
+При неизвестном исходе записи оболочка сообщает `outcome_unknown`, выход 7, и не повторяет запрос. Если она получила серверный ответ-код, для которого SDK может безопасно ограничить значение стабильным `WireFaultCode`, поле `server_code` рядом с `code: outcome_unknown` содержит его метку; неизвестный peer-код не выводится. Сообщение в этом случае говорит, что сервер ответил отказом с возможными частичными эффектами, а не что ответ был потерян. `cancelled` сохраняет собственный код 5.
 
 **Локальные отказы оболочки** (никогда не отправляются на провод):
 
@@ -4586,7 +4588,7 @@ shamir-server shell --profile prod --secret-prompt -- validator bind guard main 
 
 При смене пароля подтверждение запрашивается до входа. После входа из stdin читаются две строки: текущий и новый пароли. Для создания пользователя нужна одна строка с новым паролем. Повтор нужен только при скрытом вводе.
 
-**Повторять ли команду.** Ошибка содержит `retryable` (JSON boolean; stderr — `yes|no`) из SDK `is_retryable`; это не автоматический повтор. Отказы до разбора командной строки содержат только код и сообщение. `connection_failed`, `rate_limited`, `server_busy` дают `true`. Для `transaction_aborted` значение зависит от причины отката. Для `login_refused` значение `true` возможно только при отказе до получения запроса сервера на доказательство пароля; при неизвестном исходе записи значение всегда `false`. Поэтому `server_busy` в ответ на пакет из нескольких операций с записью оболочка показывает как `outcome_unknown` (выход 7): сверьте данные, прежде чем повторять.
+**Повторять ли команду.** Ошибка содержит `retryable` (JSON boolean; stderr — `yes|no`) из SDK `is_retryable`; это не автоматический повтор. Отказы до разбора командной строки содержат только код и сообщение. `connection_failed`, `rate_limited`, `server_busy` дают `true`. Для `transaction_aborted` значение зависит от причины отката. Для `login_refused` значение `true` возможно только при отказе до получения запроса сервера на доказательство пароля; при неизвестном исходе записи значение всегда `false`. Поэтому `server_busy` в ответ на пакет из нескольких операций с записью оболочка показывает как `outcome_unknown` (выход 7): сверьте данные, прежде чем повторять. Так же она показывает отказ одной административной команды, если его код не доказывает, что ни один её шаг не выполнен: например, `invalid_request` на создание индекса.
 
 **Проводной код → код оболочки** (код выхода — по коду оболочки, см. первую таблицу):
 

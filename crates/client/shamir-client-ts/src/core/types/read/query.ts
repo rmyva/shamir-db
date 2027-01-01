@@ -58,6 +58,8 @@ export type SelectExpr =
  * One projection item (`SelectItem`, `#[serde(tag = "type",
  * rename_all = "snake_case")]`). `distinct` on Aggregate/AggregateFn and
  * `args` on Function are `#[serde(default)]` WITHOUT skip → always emitted.
+ * `input` of an aggregate is a value per row and takes the place of `field`,
+ * which is then `null`; the input `null` is the value null, not a missing one.
  */
 export type SelectItem =
   | { type: 'all' }
@@ -66,6 +68,7 @@ export type SelectItem =
       type: 'aggregate';
       func: AggFunc;
       field: AggregateField;
+      input?: FilterValue;
       alias?: string;
       distinct: boolean;
     }
@@ -74,6 +77,7 @@ export type SelectItem =
       type: 'aggregate_fn';
       name: string;
       field: AggregateField;
+      input?: FilterValue;
       args: FilterValue[];
       alias?: string;
       distinct: boolean;

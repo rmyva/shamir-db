@@ -49,7 +49,9 @@ pub struct AdminGlue {
 
 /// Create a SCRAM-authenticatable user. Server-side Argon2id is CPU-bound
 /// and is delegated to `tokio::task::spawn_blocking` so the runtime worker
-/// remains free during derivation.
+/// remains free during derivation. Directory writes are delegated there too,
+/// as one tracked continuation so account insertion and role attachment stay
+/// together if the caller is cancelled.
 ///
 /// Authorization + HMAC gate (in this order, mirroring `set_superuser`'s
 /// pattern, task #604):
@@ -67,11 +69,11 @@ pub struct AdminGlue {
 pub(crate) async fn create_scram_user(
     admin: Option<&AdminGlue>,
     session: &Session,
+    maintenance: Option<WriterDrainGuard>,
     name: String,
     password: SecretString,
     roles: Vec<String>,
-    hmac: Option<String>,
-    request_canonical: Option<Vec<u8>>,
+    hmac_and_canonical: (Option<String>, Option<Vec<u8>>),
 ) -> DbResponse {
     // 1. Permission gate FIRST (mirrors `set_superuser`'s ordering — a
     //    non-superuser session gets `permission_denied` regardless of the
@@ -85,6 +87,7 @@ pub(crate) async fn create_scram_user(
 
     // 2. Inline HMAC gate (this op is NOT a BatchOp, so it bypasses
     //    `check_destructive_hmacs`).
+    let (hmac, request_canonical) = hmac_and_canonical;
     let Some(canonical) = request_canonical else {
         return crate::db_handler::db_error_response(
             "hmac_required",
@@ -171,10 +174,42 @@ pub(crate) async fn create_scram_user(
         }
     };
 
-    let user_id = match admin.user_dir.insert(name.clone(), record) {
-        Ok(id) => id,
-        Err(e) => {
-            let msg = e.to_string();
+    // The insert and optional role attachment are one detached continuation:
+    // both directory writes stay off the async worker and a cancelled caller
+    // cannot leave the newly-created account without its requested roles.
+    let user_dir = Arc::clone(&admin.user_dir);
+    let write_name = name.clone();
+    let Some(job) = user_dir
+        .background_jobs()
+        .try_start(JobKind::DirectoryWrite)
+    else {
+        return server_busy_response();
+    };
+    let written = tokio::task::spawn_blocking(job.cover_blocking(move || {
+        let _maintenance = maintenance;
+        let user_id = match user_dir.insert(write_name.clone(), record) {
+            Ok(id) => id,
+            Err(e) => return Err((e.to_string(), false)),
+        };
+        if !roles.is_empty() {
+            // now_ns=0 means "don't bump session validity epoch" — no existing
+            // sessions for a brand-new user.
+            if let Err(e) = user_dir.update_roles(&write_name, roles, 0) {
+                return Err((e.to_string(), true));
+            }
+        }
+        Ok(user_id)
+    }))
+    .await;
+    let user_id = match written {
+        Ok(Ok(id)) => id,
+        Ok(Err((msg, true))) => {
+            return crate::db_handler::db_error_response(
+                "query",
+                format!("user '{name}' was created but role attachment failed: {msg}"),
+            );
+        }
+        Ok(Err((msg, false))) => {
             let code = if msg.contains("exists") {
                 "user_exists"
             } else {
@@ -182,21 +217,13 @@ pub(crate) async fn create_scram_user(
             };
             return crate::db_handler::db_error_response(code, msg);
         }
-    };
-    if !roles.is_empty() {
-        // now_ns=0 means "don't bump session validity epoch" — no existing
-        // sessions for a brand-new user. The reserved-role check above means
-        // this can only fail on a genuine internal directory error, not on
-        // caller input — surface it rather than silently discarding it, since
-        // the user record already exists at this point (not rollback-able)
-        // and the caller needs to know its roles didn't actually attach.
-        if let Err(e) = admin.user_dir.update_roles(&name, roles, 0) {
+        Err(_) => {
             return crate::db_handler::db_error_response(
-                "query",
-                format!("user '{name}' was created but role attachment failed: {e}"),
+                "internal_error",
+                "create_scram_user failed",
             );
         }
-    }
+    };
 
     DbResponse::UserCreated {
         name,

@@ -29,13 +29,14 @@ pub(crate) fn map_response(response: DbResponse) -> Result<DbResponse, ClientErr
             })
         }
         DbResponse::Error { fault } => {
+            let refusal = LostOutcome::of_code(Some(fault.code));
             let (code, message) = render_fault(&fault);
             Err(ClientError::Db {
                 code,
                 message,
                 fault: detailed_fault(fault),
                 // `ClientError::of_request` knows what was sent.
-                outcome: LostOutcome::NothingApplied,
+                outcome: refusal,
             })
         }
         // The two P1/P2 success kinds are accepted BY NAME (not through the

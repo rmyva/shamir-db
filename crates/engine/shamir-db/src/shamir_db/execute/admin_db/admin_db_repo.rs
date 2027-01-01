@@ -460,7 +460,7 @@ impl ShamirAdminExecutor {
         }
 
         self.shamir
-            .add_repo_as_with_durability_locked(
+            .add_repo_as_with_durability_locked::<true>(
                 &self.db_name,
                 config,
                 self.actor.clone(),

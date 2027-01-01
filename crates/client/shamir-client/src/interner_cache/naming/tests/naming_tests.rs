@@ -218,7 +218,7 @@ fn one_query_with_two_label_sets_is_refused() {
     }
     let refused = NamePlan::of(&batch.build(), &scope.0.borrow());
     assert!(
-        matches!(&refused, Err(ClientError::Protocol(m)) if m.contains("different output labels")),
+        matches!(&refused, Err(ClientError::NotSent(m)) if m.contains("different output labels")),
         "{refused:?}"
     );
 }

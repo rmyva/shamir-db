@@ -59,7 +59,8 @@ impl Client {
                     let mut next_absent = u64::MAX;
                     let resolution = self
                         .learn_repo(db, &repo, &names, true, &mut next_absent)
-                        .await?;
+                        .await
+                        .map_err(ClientError::before_sending)?;
                     let mut repos = TFxMap::default();
                     repos.insert(repo.clone(), resolution.clone());
                     let scopes = NameScopes::resolving(repos);
@@ -68,7 +69,7 @@ impl Client {
                 }
             };
             let incarnation = resolution.incarnation.ok_or_else(|| {
-                ClientError::Protocol(format!("no dictionary incarnation for repo '{repo}'"))
+                ClientError::not_sent(format!("no dictionary incarnation for repo '{repo}'"))
             })?;
             let absent: Absent = resolution
                 .absent
@@ -128,9 +129,10 @@ impl Client {
             let mut next_absent = u64::MAX;
             let resolution = self
                 .learn_repo(db, repo, &[], true, &mut next_absent)
-                .await?;
+                .await
+                .map_err(ClientError::before_sending)?;
             let incarnation = resolution.incarnation.ok_or_else(|| {
-                ClientError::Protocol(format!("no dictionary incarnation for repo '{repo}'"))
+                ClientError::not_sent(format!("no dictionary incarnation for repo '{repo}'"))
             })?;
             match self.get_record(db, repo, table, key, incarnation).await {
                 Ok(record) => {

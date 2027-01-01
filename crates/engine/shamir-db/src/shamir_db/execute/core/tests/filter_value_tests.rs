@@ -4,6 +4,7 @@
 use crate::query::admin::{CompareDto, ConstraintsDto, FieldRuleDto};
 use crate::query::batch::{BatchError, CallInputs};
 use crate::query::FilterValue;
+use crate::shamir_db::execute::function_invoker::function_refusal_code;
 use crate::shamir_db::execute::schema_codec::{
     dto_list_from_catalogue, rules_to_rewrite, serialise_rules,
 };
@@ -376,4 +377,17 @@ fn a_mutation_keeps_a_member_map_with_an_unregistered_name() {
 
     let rewritten = serialise_rules(&rules, &interner).expect("serialise rules");
     assert_eq!(rewritten, stored);
+}
+
+#[test]
+fn an_inner_dictionary_fence_does_not_alias_the_outer_fence() {
+    assert_eq!(
+        function_refusal_code(Some("dictionary_mismatch")).as_deref(),
+        Some("invalid_request")
+    );
+    assert_eq!(
+        function_refusal_code(Some("access_denied")).as_deref(),
+        Some("access_denied")
+    );
+    assert_eq!(function_refusal_code(None), None);
 }

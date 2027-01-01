@@ -7,3 +7,5 @@ pub mod mvcc_gc;
 pub mod mvcc_history;
 pub mod retention;
 pub mod version_entry;
+
+pub use history_many::ReadSince;

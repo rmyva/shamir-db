@@ -17,7 +17,7 @@ async fn no_load_when_version_is_not_newer_than_the_snapshot() {
             || version,
             |_version| {
                 loads.set(loads.get() + 1);
-                std::future::ready(Ok(None))
+                std::future::ready(Ok((0, None)))
             },
         )
         .await
@@ -43,7 +43,7 @@ async fn retries_while_the_version_moves_under_the_load() {
             assert_eq!(requested, version.get(), "the newest version is loaded");
             version.set(4);
             loads.set(loads.get() + 1);
-            std::future::ready(Ok(Some(Bytes::from_static(b"row"))))
+            std::future::ready(Ok((version.get(), Some(Bytes::from_static(b"row")))))
         },
     )
     .await
@@ -52,4 +52,20 @@ async fn retries_while_the_version_moves_under_the_load() {
     assert_eq!(found_version, 4);
     assert_eq!(bytes.as_deref(), Some(b"row".as_slice()));
     assert_eq!(loads.get(), 2, "one retry after the version moved");
+}
+
+/// A direct write raises the version of its row before its bytes are there:
+/// the version told is the one of the bytes.
+#[tokio::test]
+async fn the_version_of_the_bytes_is_told() {
+    let (found_version, bytes) = newest_row_via(
+        2,
+        || 4,
+        |_attempted| std::future::ready(Ok((3, Some(Bytes::from_static(b"row"))))),
+    )
+    .await
+    .expect("a steady version cannot fail");
+
+    assert_eq!(found_version, 3);
+    assert_eq!(bytes.as_deref(), Some(b"row".as_slice()));
 }

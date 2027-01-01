@@ -31,27 +31,21 @@ pub(crate) fn decode_db_response(body: &[u8]) -> Result<DbResponse, ClientError>
 /// [`decode_db_response`], keeping the error reply of a newer server: unknown
 /// members are dropped, an unregistered code becomes `unknown_fault(N)`.
 pub(crate) fn decode_reply_of_any_version(body: &[u8]) -> Result<DbResponse, ClientError> {
+    let unknown = |number| {
+        Err(ClientError::Db {
+            code: unknown_fault_label(number),
+            message: format!("fault code {number} of a newer server"),
+            fault: None,
+            // `ClientError::of_request` knows what was sent.
+            outcome: LostOutcome::of_code(None),
+        })
+    };
     match decode_db_response(body) {
-        Ok(DbResponse::Error { fault }) if fault.raw_code.is_some() => {
-            let number = fault.number();
-            Err(ClientError::Db {
-                code: unknown_fault_label(number),
-                message: format!("fault code {number} of a newer server"),
-                fault: None,
-                // The request classifier replaces this provisional outcome.
-                outcome: LostOutcome::NothingApplied,
-            })
-        }
+        Ok(DbResponse::Error { fault }) if fault.raw_code.is_some() => unknown(fault.number()),
         Ok(response) => Ok(response),
         Err(refusal) => match decode_future_fault(body) {
             Some(FutureFault::Known(fault)) => Ok(DbResponse::Error { fault }),
-            Some(FutureFault::Unknown(number)) => Err(ClientError::Db {
-                code: unknown_fault_label(number),
-                message: format!("fault code {number} of a newer server"),
-                fault: None,
-                // The request classifier replaces this provisional outcome.
-                outcome: LostOutcome::NothingApplied,
-            }),
+            Some(FutureFault::Unknown(number)) => unknown(number),
             None => Err(refusal),
         },
     }

@@ -27,6 +27,8 @@ mod admitted_ops;
 pub(crate) mod backfill_record_scan;
 #[path = "table_manager/admission/domain/barrier/identity_migration.rs"]
 mod identity_migration;
+#[path = "table_manager/admission/domain/barrier/index_rename_start.rs"]
+mod index_rename_start;
 #[path = "table_manager/admission/domain/index_admission/open_time_rebuild.rs"]
 mod open_time_rebuild;
 #[path = "table_manager/admission/views/read_only_views.rs"]
@@ -158,7 +160,7 @@ pub struct TableManager {
     /// (no lock). `tokio::sync::Mutex` because the guard lives across
     /// `.await` points.
     pub(super) unique_write_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Row locks of the commits; shared by every clone of this manager.
+    /// Row locks of the writes; shared by every clone of this manager.
     pub(super) row_commit_locks: Arc<RowCommitLocks>,
     /// F-69 (#896, P0): the SINGLE packed atomic backing the whole
     /// write-barrier predicate — see

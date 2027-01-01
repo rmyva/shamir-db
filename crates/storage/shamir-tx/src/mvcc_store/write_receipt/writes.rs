@@ -245,7 +245,8 @@ impl MvccStore {
         .await
     }
 
-    /// Write `value` for `key` without publishing its version.
+    /// Write `value` for `key` without publishing its version. The caller holds
+    /// the row: no other writer of `key` runs until the write is complete.
     ///
     /// cancel-safe: NO — dropped while the append is awaited, it fences the
     /// repository: the storage queues the append before it answers, so the row
@@ -263,7 +264,8 @@ impl MvccStore {
         self.write_single_deferred(key, value).await
     }
 
-    /// Write a tombstone for `key` without publishing its version.
+    /// Write a tombstone for `key` without publishing its version. The caller
+    /// holds the row, as for a set.
     /// cancel-safe: NO, as [`Self::set_versioned_deferred`].
     #[doc(hidden)]
     pub async fn delete_versioned_deferred(&self, key: RecordKey) -> DbResult<DeferredSingleWrite> {
@@ -282,7 +284,7 @@ impl MvccStore {
         let mut guard = self.inner.gate.assign_next_version_guarded();
         guard.visibility_started_without_wal();
         let version = guard.version();
-        self.publish_cell_sync(key.clone(), version, value.is_empty());
+        let replaced = self.publish_cell_sync(key.clone(), version, value.is_empty());
         let ts_ms = self.now_millis();
         let write_ops = vec![
             KvOp::Set(encode_version_key(&key, version).into(), value.clone()),
@@ -301,12 +303,10 @@ impl MvccStore {
         };
         if let Err(error) = self.inner.history.transact(write_ops).await {
             if let Some(guard) = deferred.guard.take() {
-                self.compensate_failed_write(
-                    vec![guard],
-                    std::iter::once(&deferred.key),
-                    &[version],
-                )
-                .await;
+                let key = std::iter::once(&deferred.key);
+                self.compensate_failed_write(vec![guard], key, &[version], &error)
+                    .await?;
+                self.take_back_cell(deferred.key.clone(), version, replaced);
             }
             return Err(error);
         }
@@ -339,7 +339,7 @@ impl MvccStore {
         if let Err(error) = prepared {
             if let Some(mut failed) = deferred.prepared.take() {
                 failed.fail_closed();
-                self.compensate_failed_batch(failed).await;
+                self.compensate_failed_batch(failed, &error).await?;
             }
             return Err(error);
         }
@@ -351,9 +351,10 @@ impl MvccStore {
     pub(in crate::mvcc_store) async fn compensate_failed_batch(
         &self,
         failed: PreparedAppendOnlyBatch,
-    ) {
-        self.compensate_failed_write(failed.guards, &failed.keys, &failed.new_versions)
-            .await;
+        cause: &DbError,
+    ) -> DbResult<()> {
+        self.compensate_failed_write(failed.guards, &failed.keys, &failed.new_versions, cause)
+            .await
     }
 
     /// Phase 1+2 of the append-only batch write: bump-first version

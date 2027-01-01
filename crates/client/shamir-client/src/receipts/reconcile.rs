@@ -45,13 +45,13 @@ where
             continue;
         }
         let repo = receipt.repo.clone().ok_or_else(|| {
-            ClientError::Protocol(format!(
+            ClientError::not_sent(format!(
                 "receipt for alias '{}' has no derivable repository; refusing to guess",
                 receipt.alias
             ))
         })?;
         let version = receipt.transaction.commit_version.ok_or_else(|| {
-            ClientError::Protocol(format!(
+            ClientError::not_sent(format!(
                 "pending receipt for alias '{}' carries no commit_version",
                 receipt.alias
             ))

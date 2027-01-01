@@ -13,7 +13,10 @@ use shamir_types::types::record_id::RecordId;
 
 use crate::mvcc_store::tests::gc::helpers::{count_history_entries, make_mvcc};
 use crate::mvcc_store::tests::gc::test_stores::pausable_store::PausableStore;
-use crate::mvcc_store::{ts_key, MvccStore, Retention};
+use crate::mvcc_store::{
+    commit_time_value, is_older_than_those_below, newest_versions_above, ts_key, MvccStore,
+    Retention,
+};
 use crate::repo_tx_gate::RepoTxGate;
 use crate::version_codec::encode_version_key;
 use shamir_storage::storage_membuffer::{MemBufferConfig, MemBufferStore};
@@ -344,34 +347,57 @@ async fn a_sweep_and_a_purge_wait_for_the_older_overlay_to_drain() {
     }
 }
 
-/// #2822: a process that stops in a direct write leaves its version in the log
-/// and nowhere else. The next open hands out the same number again; until then
-/// the log holds a version nobody knows.
+/// #2836: after a stop the log of a table is the only place that knows the
+/// versions of its direct writes.
 #[tokio::test]
-async fn a_version_left_by_a_stopped_process_is_found_until_it_is_issued() {
+async fn the_newest_versions_are_read_from_the_end_of_a_log() {
     let history: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-    let open = |last| MvccStore::new(Arc::clone(&history), Arc::new(RepoTxGate::new(last, 1)));
-    let write = |mvcc: MvccStore| async move {
+    let newest = |above, journaled: fn(u64) -> bool| {
+        let history = Arc::clone(&history);
+        async move {
+            newest_versions_above(history.as_ref(), above, journaled)
+                .await
+                .unwrap()
+                .map(|newest| (newest.highest, newest.unjournaled))
+        }
+    };
+    assert_eq!(newest(0, |_| false).await, None, "empty log");
+
+    let mvcc = MvccStore::new(Arc::clone(&history), Arc::new(RepoTxGate::fresh()));
+    // More than one batch of commit times.
+    for _ in 0..40 {
         let key = RecordKey::from_slice(RecordId::new().as_bytes());
         mvcc.set_versioned(key, Bytes::from_static(b"row"))
             .await
             .unwrap();
-        mvcc
-    };
-
-    async fn unissued(mvcc: &MvccStore) -> bool {
-        let issued = mvcc.allocated_version();
-        mvcc.holds_version_above(issued).await.unwrap()
     }
+    // A row whose id is no time stands among the commit times.
+    let mut id = [0; 16];
+    id[8] = 39;
+    mvcc.set_versioned(RecordKey::from_slice(&id), Bytes::from_static(b"row"))
+        .await
+        .unwrap();
 
-    let before = open(0);
-    assert!(!unissued(&before).await, "empty log");
-    let before = write(write(before).await).await;
-    assert!(!unissued(&before).await);
-    drop(before);
+    assert_eq!(newest(0, |_| false).await, Some((41, Some(41))));
+    assert_eq!(newest(40, |_| false).await, Some((41, Some(41))));
+    assert_eq!(newest(41, |_| false).await, None);
+    assert_eq!(newest(0, |v| v > 3).await, Some((41, Some(3))));
+    assert_eq!(newest(3, |v| v > 3).await, Some((41, None)));
+    assert_eq!(newest(u64::MAX, |_| false).await, None);
+}
 
-    let after = open(1);
-    assert!(unissued(&after).await);
-    let after = write(after).await;
-    assert!(!unissued(&after).await);
+/// #2836 — an earlier build hid version 8 after a stop and gave 6 and 7 again:
+/// they are newer than 8, which stands above them.
+#[tokio::test]
+async fn a_version_older_than_those_below_it_is_found() {
+    let log = InMemoryStore::new();
+    for (version, millis) in [(5, 500), (6, 900), (7, 910), (8, 510)] {
+        let time = commit_time_value(millis, &[]);
+        log.set(ts_key(version).into(), time).await.unwrap();
+    }
+    let older = |version, below| is_older_than_those_below(&log, version, below);
+    assert!(older(8, 7).await.unwrap());
+    assert!(!older(6, 5).await.unwrap(), "written in this order");
+    assert!(!older(8, 4).await.unwrap(), "nothing below");
+    assert!(!older(9, 7).await.unwrap(), "no such version");
 }

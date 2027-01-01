@@ -14,7 +14,9 @@ use crate::read::vector::filtered_vector::{
 };
 use crate::support::storage::record_cow::RecordCow;
 use crate::table_manager::TableManager;
+use futures::FutureExt;
 use shamir_engine_query::query::filter::eval_context::FilterContext;
+use shamir_engine_query::query::filter::row_versions::RowVersions;
 use shamir_engine_query::query::filter::Filter;
 use shamir_engine_query::query::read::{
     exec, CorruptRecordRef, ExplainPlan, GroupBy, PlanType, QueryResult, QueryStats, ReadQuery,
@@ -49,10 +51,12 @@ pub(crate) type DynBatchStream<'a> = std::pin::Pin<
 // `QueryResult::versions` — a `Vec<u64>` index-aligned with `records`, where
 // `versions[i]` is the canonical committed version of `records[i]`'s row.
 //
-// Source: `MvccStore::version_of(key)` — the SAME accessor SSI read-set
-// validation already uses. Non-MVCC tables have no version authority, so
-// `versions` stays `None` for them even when the client asks (the wire field
-// is documented as opt-in assistance, never a correctness contract).
+// Source: `RowVersions`, which every such read carries in its context: it tells
+// the version of the bytes returned, also when the row is written meanwhile. The
+// read paths report each row they may return to it (`note_versions`). Non-MVCC
+// tables have no version authority, so `versions` stays `None` for them even
+// when the client asks (the wire field is documented as opt-in assistance,
+// never a correctness contract).
 //
 // Helper below is called on read paths where each output row maps 1:1 to
 // exactly one source row whose `RecordId` (and therefore whose version) is
@@ -68,68 +72,59 @@ pub(crate) type DynBatchStream<'a> = std::pin::Pin<
 // reorders), so it is permitted and the ids are threaded through the sort.
 // ============================================================================
 
-/// Build the `QueryResult::versions` array for `ids` when the client asked
-/// for per-record versions. Returns `None` when:
-///   - the client did not ask (`with_version == false`), or
-///   - this table has no MVCC backing store (no version authority).
-///
-/// Otherwise returns `Some(Vec<u64>)` with `version_of(id)` per input id,
-/// in the same order as `ids`.
-pub(crate) fn collect_versions(
-    with_version: bool,
-    mvcc: Option<&std::sync::Arc<shamir_tx::MvccStore>>,
-    ids: &[RecordId],
-) -> Option<Vec<u64>> {
-    if !with_version {
-        return None;
+/// Report rows that the read may return, with the bytes they were read with.
+pub(crate) fn note_versions(ctx: &FilterContext<'_>, rows: &[(RecordId, bytes::Bytes)]) {
+    if let Some(versions) = ctx.row_versions {
+        for (id, bytes) in rows {
+            versions.met(*id, bytes);
+        }
     }
-    let mvcc = mvcc?;
-    Some(
-        ids.iter()
-            .map(|id| mvcc.version_of(id.as_bytes()))
-            .collect(),
-    )
 }
 
-/// Compute the `versions` array from a matched `[(RecordId, Bytes)]` list,
-/// honouring the query's pagination slice and ORDER-BY gate.
-///
-/// Returns `None` when:
-///   - `with_version == false`, or
-///   - no MvccStore, or
-///   - ORDER BY is present (reorder breaks id↔version alignment — documented
-///     exception per the brief).
-///
-/// When pagination is set, replicates `apply_pagination`'s `[skip..skip+take]`
-/// slice on the matched ids so the version array stays aligned with the paged
-/// records.
-pub(crate) fn versions_from_matched(
-    query: &ReadQuery,
-    mvcc: Option<&std::sync::Arc<shamir_tx::MvccStore>>,
-    matched: &[(RecordId, bytes::Bytes)],
-) -> Option<Vec<u64>> {
-    if !query.with_version {
-        return None;
+/// [`note_versions`] of one row of a scan, once it matches.
+pub(crate) fn note_row_version(ctx: &FilterContext<'_>, id: RecordId, row: &RecordCow) {
+    if let Some(versions) = ctx.row_versions {
+        match row {
+            RecordCow::Borrowed(bytes) => versions.met(id, bytes),
+            RecordCow::Owned(record) => versions.met_decoded(id, record),
+        }
     }
-    let mvcc = mvcc?;
-    // ORDER BY reorders rows after projection, breaking id↔version alignment.
-    if query.order_by.is_some() {
-        return None;
+}
+
+/// Build the `QueryResult::versions` array for `ids`, in their order. `None`
+/// when the client did not ask or the table has no MVCC backing store.
+pub(crate) async fn collect_versions(
+    ctx: &FilterContext<'_>,
+    ids: &[RecordId],
+) -> DbResult<Option<Vec<u64>>> {
+    match ctx.row_versions {
+        Some(versions) => versions.of(ids).boxed().await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// [`collect_versions`] of the page of the rows in `matched`.
+///
+/// `None` with ORDER BY: it reorders rows after projection, breaking the
+/// id↔version alignment. When pagination is set, replicates
+/// `apply_pagination`'s `[skip..skip+take]` slice on the matched ids so the
+/// version array stays aligned with the paged records.
+pub(crate) async fn versions_from_matched(
+    query: &ReadQuery,
+    ctx: &FilterContext<'_>,
+    matched: &[(RecordId, bytes::Bytes)],
+) -> DbResult<Option<Vec<u64>>> {
+    if ctx.row_versions.is_none() || query.order_by.is_some() {
+        return Ok(None);
     }
     let (skip, take) = query.pagination.resolve();
-    let skip = skip as usize;
-    let take = take.map(|t| t as usize).unwrap_or(usize::MAX);
     let ids: Vec<RecordId> = matched
         .iter()
-        .skip(skip)
-        .take(take)
+        .skip(skip as usize)
+        .take(take.map_or(usize::MAX, |t| t as usize))
         .map(|(id, _)| *id)
         .collect();
-    Some(
-        ids.iter()
-            .map(|id| mvcc.version_of(id.as_bytes()))
-            .collect(),
-    )
+    collect_versions(ctx, &ids).await
 }
 
 // ============================================================================
@@ -348,6 +343,17 @@ impl TableManager {
             ));
         }
 
+        // From here on, before the first row is read. On the heap: few reads ask
+        // for versions, and each would carry the state.
+        let row_versions = self
+            .mvcc_store_ref()
+            .filter(|_| query.with_version)
+            .map(|store| Box::new(RowVersions::begin_for_tx(store, tx)));
+        let versioned_ctx = row_versions
+            .as_deref()
+            .map(|versions| Box::new(ctx.with_row_versions(versions)));
+        let ctx = versioned_ctx.as_deref().unwrap_or(ctx);
+
         // Latest-state counters/indexes cannot answer a snapshot + staged overlay.
         // Snapshot/Serializable reads pay O(N) scans (and sorting when needed);
         // Vector, text and functional search of a Pessimistic tx go the same
@@ -442,7 +448,7 @@ impl TableManager {
                             // Index is in drain window — fall through to full scan.
                         }
                         Err(e) => return Err(e),
-                        Ok(Some((id, record))) if self.sorted_indexes().is_current(planned) => {
+                        Ok(Some((_, record))) if self.sorted_indexes().is_current(planned) => {
                             let val = shamir_engine_query::query::filter::eval::resolve_field(
                                 &record,
                                 &field_path,
@@ -470,12 +476,7 @@ impl TableManager {
                                     records_returned: 1,
                                     execution_time_us: start.elapsed().as_micros() as u64,
                                 },
-                            )
-                            .with_versions(collect_versions(
-                                query.with_version,
-                                self.mvcc_store_ref(),
-                                std::slice::from_ref(&id),
-                            )));
+                            ));
                         }
                         Ok(_) => {
                             // No entries, no answer a scan would share, or
@@ -732,7 +733,7 @@ impl TableManager {
                             // Index is in drain window — fall through to full scan.
                         }
                         Err(e) => return Err(e),
-                        Ok(Some((id, record))) if self.sorted_indexes().is_current(planned) => {
+                        Ok(Some((_, record))) if self.sorted_indexes().is_current(planned) => {
                             let val = shamir_engine_query::query::filter::eval::resolve_field(
                                 &record,
                                 &field_path,
@@ -763,11 +764,6 @@ impl TableManager {
                                 .set_value(None)
                                 .set_explain(None)
                                 .with_skipped(false)
-                                .with_versions(collect_versions(
-                                    query.with_version,
-                                    self.mvcc_store_ref(),
-                                    std::slice::from_ref(&id),
-                                ))
                                 .with_corrupt_records(Vec::new()));
                         }
                         Ok(_) => {

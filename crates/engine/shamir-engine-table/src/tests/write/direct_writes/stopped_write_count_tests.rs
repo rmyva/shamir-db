@@ -1,5 +1,5 @@
-//! #2822 — the count of a table whose log holds a write that a stopped process
-//! left above the versions issued so far.
+//! The count of a table that a stopped process wrote last: the open takes in
+//! every version of the log.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,6 +11,8 @@ use futures::Stream;
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::storage_in_memory::InMemoryStore;
 use shamir_storage::types::{KvOp, RecordKey, Store};
+
+use shamir_tx::mvcc_store::newest_versions_above;
 
 use super::support::ScoreTable;
 
@@ -50,10 +52,10 @@ impl Store for CountedScans {
     }
 }
 
-/// Red while a count that could not be stored was not kept at all: a table that
-/// was only read after such a stop was scanned by every count.
+/// Red while the open knew only the versions of its marker: the third row was
+/// hidden, and each new version made the table be counted again.
 #[tokio::test]
-async fn a_table_that_is_only_read_is_counted_once() {
+async fn a_table_is_counted_once_after_a_stop() {
     let history = Arc::new(CountedScans::default());
     let before = ScoreTable::new(Arc::clone(&history) as Arc<dyn Store>).await;
     for score in [1, 2, 3] {
@@ -61,19 +63,22 @@ async fn a_table_that_is_only_read_is_counted_once() {
     }
     drop(before);
 
-    // This open knows two versions: the third write was cut off.
-    let after = ScoreTable::open(Arc::clone(&history) as Arc<dyn Store>, 2).await;
+    // The marker was stored after two of them.
+    let last = newest_versions_above(history.as_ref(), 2, |_| false)
+        .await
+        .unwrap()
+        .unwrap()
+        .highest;
+    let after = ScoreTable::open(Arc::clone(&history) as Arc<dyn Store>, last).await;
     let table = &after.table;
     table.counter().invalidate().await.unwrap();
-    assert_eq!(table.count().await.unwrap(), 2);
+    assert_eq!(table.count().await.unwrap(), 3);
+    assert!(table.counter().is_exact().await.unwrap());
+
     let scans = history.scans.load(Ordering::Relaxed);
+    after.insert(4).await;
     for _ in 0..3 {
-        assert_eq!(table.count().await.unwrap(), 2);
+        assert_eq!(table.count().await.unwrap(), 4);
     }
     assert_eq!(history.scans.load(Ordering::Relaxed), scans);
-
-    // The next write takes the number of the third, and both are there.
-    after.insert(4).await;
-    assert_eq!(table.count().await.unwrap(), 4);
-    assert!(table.counter().is_exact().await.unwrap());
 }

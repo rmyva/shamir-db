@@ -1,6 +1,7 @@
 //! Row locks of a commit.
 
 use bytes::Bytes;
+use shamir_tx::repo_tx_gate::VisibleOutcome;
 use shamir_tx::{CancelHandle, TxContext, WaitState};
 use shamir_types::types::record_id::RecordId;
 use tokio::sync::OwnedMutexGuard;
@@ -8,16 +9,22 @@ use tokio::sync::OwnedMutexGuard;
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::TxError;
 
-/// Lock every staged row of an indexed table, so that no other commit of the
-/// row runs between reading its current value and writing its index entries.
+/// Lock every staged row of an indexed table, so that no other write of the
+/// row, a commit or a direct one, runs between reading its current value and
+/// writing its index entries.
 ///
 /// The rows of a table without indexes are locked too, unless all of them are
 /// new: another commit may have to find out whether a row has changed (see
 /// [`refuse_changed_rows`]).
 ///
-/// `locked_tables` (sorted) are held whole by this commit already. Tables and
-/// rows are taken in one order by every commit, after all table locks, and a
-/// commit that holds row locks waits for no table lock: no cycle is possible.
+/// Of the `locked_tables` (sorted), which this commit holds whole, only those
+/// with a unique index need no row locks: all their writers take the table
+/// lock. The others were taken because of a running DDL, and a writer that
+/// began before it or after it holds its row and not the table.
+///
+/// Tables and rows are taken in one order by every commit, after all table
+/// locks, and a commit that holds row locks waits for no table lock; neither
+/// does a direct write, which holds one row: no cycle is possible.
 pub(super) async fn lock_staged_rows(
     tx: &TxContext,
     repo: &RepoCore,
@@ -27,9 +34,7 @@ pub(super) async fn lock_staged_rows(
     let mut tables: Vec<u64> = tx
         .write_set
         .iter()
-        .filter(|(token, staging)| {
-            !staging.is_empty() && locked_tables.binary_search(token).is_err()
-        })
+        .filter(|(_, staging)| !staging.is_empty())
         .map(|(token, _)| *token)
         .collect();
     tables.sort_unstable();
@@ -39,6 +44,12 @@ pub(super) async fn lock_staged_rows(
         let Some(table) = repo.table_by_token_if_live(token).await else {
             continue;
         };
+        // Neither changes while this commit holds the table.
+        if locked_tables.binary_search(&token).is_ok()
+            && table.index_manager_ref().has_unique_indexes()
+        {
+            continue;
+        }
         // A single operation that read no row has only new ones.
         if !table.has_any_index() && tx.implicit && !tx.rows_are_guarded() {
             continue;
@@ -68,6 +79,47 @@ pub(super) async fn lock_staged_rows(
         }
     }
     Ok(guards)
+}
+
+/// The newest commit that broke off after its WAL frame, is not applied yet and
+/// writes a row staged here. Asked under the locks of the rows.
+pub(super) fn unreplayed_commit_of_staged_rows(tx: &TxContext, repo: &RepoCore) -> Option<u64> {
+    let gate = repo.initialized_tx_gate()?;
+    gate.unreplayed_commit_of(|table, row| {
+        tx.write_set
+            .get(&table)
+            .is_some_and(|staging| staging.staged_op(row.as_bytes()).is_some())
+    })
+}
+
+/// Wait until there is none. Without the locks of the commit: the drain needs
+/// them. Also ends when nobody waits for the request any more: one that has
+/// committed before refuses a cancellation, and a server that stops waits for it.
+pub(super) async fn await_replayed_rows(
+    tx: &TxContext,
+    repo: &RepoCore,
+    cancel: Option<&CancelHandle>,
+) -> Result<(), TxError> {
+    let Some(gate) = repo.initialized_tx_gate() else {
+        return Ok(());
+    };
+    let who = format!("a commit in repository '{}'", repo.name());
+    let replayed = gate.await_replayed(who, |_| unreplayed_commit_of_staged_rows(tx, repo));
+    let outcome = match cancel.or_else(|| tx.cancel_handle()) {
+        Some(cancel) => {
+            let _park = cancel.park(WaitState::Lock);
+            tokio::select! {
+                biased;
+                _ = cancel.wait_given_up() => return Err(TxError::Cancelled),
+                outcome = replayed => outcome,
+            }
+        }
+        None => replayed.await,
+    };
+    match outcome {
+        VisibleOutcome::Visible => Ok(()),
+        VisibleOutcome::ReopenRequired => Err(TxError::WalRequiresReopen),
+    }
 }
 
 /// Refuse the commit of a transaction that guards its rows when another commit

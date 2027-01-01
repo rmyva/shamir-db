@@ -8,6 +8,7 @@ use crate::table::fk_reverse_cache::FkReverseCache;
 use crate::table::table_manager::table_token_for;
 use crate::table::{table_store_names, TableManager};
 use crate::tx::commit::cold_open::{ColdOpenRegistration, ColdOpenTasks};
+use futures::FutureExt;
 use shamir_collections::{TFxMap, TFxSet};
 use shamir_storage::error::{DbError, DbResult};
 use shamir_storage::types::{fully_unwrap_store, Repo as _, Store};
@@ -212,12 +213,14 @@ impl RepoCore {
                 "repository shutdown in progress; cold table open refused".into(),
             ));
         }
+        log::debug!("get_table: waiting for repository admission table={table_name}");
         let permit = self
             .durability_handle
             .write_domain
             .admit_for_open(table_name)
             .await
             .map_err(|error| DbError::Internal(error.to_string()))?;
+        log::debug!("get_table: admitted table={table_name}");
         self.rename_fence.check_table_rename_fence(table_name)?;
         if let Some(table) = self.catalog.initialized_table(table_name) {
             return Ok(table);
@@ -422,6 +425,7 @@ impl RepoCore {
         let data_store: Arc<dyn Store> = self.repo.store_get(names.data).await?;
         let info_store: Arc<dyn Store> = self.repo.store_get(names.info).await?;
         let history_store: Arc<dyn Store> = self.repo.store_get(names.history).await?;
+        log::debug!("get_table: stores open table={table_name}");
 
         let gate = self.tx_gate().await?;
 
@@ -449,6 +453,9 @@ impl RepoCore {
         }
 
         let repo_interner = self.repo_interner().await?;
+        // On the heap: its state is that of every recovery an open can need.
+        // `boxed` and not `Box::pin`: the type would be nested in that of every
+        // caller, and the compiler follows it to a limited depth only.
         let tbl = TableManager::open_with_domain_admitted(
             table_name.to_string(),
             data_store,
@@ -458,7 +465,9 @@ impl RepoCore {
             Some(Arc::clone(&mvcc)),
             Some(repo_interner.clone()),
         )
+        .boxed()
         .await?;
+        log::debug!("get_table: manager built table={table_name}");
         let probe = tbl.clone().with_mvcc_store(Arc::clone(&mvcc));
         Box::pin(probe.settle_count_at_open()).await;
         // Before the MVCC attach, so a failed or dropped `prepare` leaves no

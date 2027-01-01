@@ -42,9 +42,13 @@ peers that don't use them see no wire changes.
 }
 ```
 
-- `versions[i]` is the canonical committed version of `records[i]` (sourced
-  from `MvccStore::version_of` — the same accessor SSI read-set validation
-  uses).
+- `versions[i]` is the committed version whose bytes `records[i]` shows, on
+  every way the read can take (scan, index, page, vector search). Snapshot and
+  Serializable transactions report the version visible at their snapshot;
+  Pessimistic transactions report the newest committed version of the bytes
+  read while holding the row lock. A write that replaces the row while the
+  read runs does not lend its version to the old bytes: an update that expects
+  `versions[i]` is then refused.
 - The array is `Some` only when the originating `ReadQuery::with_version ==
   true` AND the table has an MVCC backing store.
 - `with_version` with `GROUP BY`, aggregates, `DISTINCT` or an `AsOf` read is

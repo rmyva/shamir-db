@@ -32,7 +32,7 @@ async fn replace_main(db: &ShamirDb, control: &ReplicationControlGuard<'_>) {
         .remove_repo_locked("testdb", "main", control)
         .await
         .expect("drop repo"));
-    db.add_repo_as_with_durability_locked(
+    db.add_repo_as_with_durability_locked::<false>(
         "testdb",
         main_repo(),
         crate::access::Actor::System,
@@ -56,6 +56,7 @@ async fn main_rows(db: &ShamirDb) -> usize {
 fn code(error: BatchError) -> Option<String> {
     match error {
         BatchError::QueryError { code, .. } => code,
+        BatchError::Rejected { fault, .. } => Some(fault.code.label().to_owned()),
         other => panic!("unexpected refusal: {other}"),
     }
 }
@@ -130,5 +131,9 @@ async fn an_advanced_history_epoch_retires_the_declared_incarnation() {
         .execute("testdb", &batch.build())
         .await
         .expect_err("stale incarnation");
-    assert_eq!(code(error).as_deref(), Some("dictionary_mismatch"));
+    let BatchError::Rejected { fault, .. } = error else {
+        panic!("expected marked scope refusal");
+    };
+    assert_eq!(fault.code.label(), "dictionary_mismatch");
+    assert_eq!(fault.repo, Some(0));
 }

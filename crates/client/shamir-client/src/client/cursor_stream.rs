@@ -136,13 +136,13 @@ async fn open_and_name<'a>(
     // derives the wire scopes from the fence's first (repo, incarnation)
     // pair.
     let Some(fence) = scopes.first() else {
-        return Err(ClientError::Protocol(
-            "scope fence must name at least one repo".to_owned(),
+        return Err(ClientError::not_sent(
+            "scope fence must name at least one repo",
         ));
     };
     let Ok(incarnation) = <[u8; 16]>::try_from(fence.incarnation.as_slice()) else {
-        return Err(ClientError::Protocol(
-            "scope fence incarnation must be 16 bytes".to_owned(),
+        return Err(ClientError::not_sent(
+            "scope fence incarnation must be 16 bytes",
         ));
     };
     let plan = SlotPlan::read(&query, &[])?;

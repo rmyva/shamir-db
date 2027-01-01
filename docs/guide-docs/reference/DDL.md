@@ -249,6 +249,22 @@ refused; rows that were there before are not checked again.
 Only the owner of the table or a superuser may change its rules. The right to write
 data is not enough.
 
+TypeScript and Node schema reads preserve field names and expressions, so rules
+can be sent back as-is. A literal document default has no named-form representation
+and is explicitly refused there. A whole-number float in a schema read is
+`float(n)`: it coerces and prints like its numeric value, but is a wrapper, not
+strictly equal (`===`) to a primitive number.
+
+Rust rules read online as a `SchemaGetReceipt` keep numeric field ids tied to the
+database, repository and dictionary incarnation they came from. They can be set again
+only in that same scope. A cross-database or cross-repository use is refused before
+sending. If the client's refreshed cache already knows that the dictionary was
+replaced, it also refuses locally before sending. If the server first detects a stale
+cached dictionary on the request, it returns `dictionary_mismatch`; `execute_named`
+does not retry a batch carrying typed schema rules. Read the schema again in the
+destination scope and build new typed rules, or use the offline name-based
+request/reply (`NamedReply` parses its reply) instead of typed receipt rules.
+
 A rule names a field, its type and what must hold. Types: `string`, `int` (signed 64
 bit), `f64`, `bool`, `bin`, `list`, `map`, `any`.
 

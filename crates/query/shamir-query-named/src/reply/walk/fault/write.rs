@@ -36,7 +36,11 @@ impl<'w> Walk<'w> {
         reader: &mut Reader<'_>,
         at: &Place<'_>,
     ) -> Result<(), NamedError> {
-        let refusal = Refusal::of(Fault::read(reader, at)?, self.plan.effects());
+        let fault = Fault::read(reader, at)?;
+        let outer_scope_fence = fault.known()
+            == Some(shamir_query_types::wire::WireFaultCode::DictionaryMismatch)
+            && fault.repo.is_some();
+        let refusal = Refusal::of(fault, self.plan.effects(), outer_scope_fence);
         self.fault_object(&refusal.fault, at)?;
         self.meaning(&refusal, at)
     }

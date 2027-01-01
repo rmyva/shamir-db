@@ -237,6 +237,21 @@ function adminReplies(): ReplyCase[] {
     })));
 }
 
+// ── Rules of a schema ───────────────────────────────────────────────
+
+/** `{number: {0: value}}`: a reference, or an expression. */
+const part = (variant: number, value: WireValue): WireValue => map([[variant, map([[0, value]])]]);
+const reference = (...path: number[]): WireValue => part(7, path);
+const calling = (name: string, ...args: WireValue[]): WireValue => part(9, map([[1, map([[0, name], [1, args]])]]));
+
+/** The rule for one field; member 12 is its default. */
+const rule = (id: number, type: string, ...members: readonly Entry[]): WireValue =>
+  map([[0, [id]], [1, type], ...members]);
+
+/** The schema of `users`, for `get_table_schema`. */
+const schemaOf = (...rules: WireValue[]): Uint8Array =>
+  batch(records(map([[18, map([[0, 55], [1, map([[0, 'users'], [1, 'main'], [2, rules], [3, 4]])]])]])));
+
 // ── Rows of data ────────────────────────────────────────────────────
 
 const found = (age: number): WireValue => map([[0, records(whole([[1n, 'x'], [3n, age]]))]]);
@@ -281,6 +296,42 @@ const own: readonly ReplyCase[] = [
     answers: 'read a column named like an expression',
     covers: ['Row:projection'],
     reply: batch(records(columns(['NOW']), columns(['NOW'], RECORD_ID))),
+  },
+  {
+    // The same rules can be set again: a whole float is one, and the names stand inside, too.
+    name: 'reply with the bounds and values of rules',
+    answers: 'get_table_schema',
+    covers: ['TypedReply:18'],
+    reply: schemaOf(
+      rule(14, 'f64', [6, map([[1, { f64: 0 }]])], [7, map([[1, { f64: 0.5 }]])]),
+      rule(3, 'int', [6, map([[0, 0]])], [12, map([[2, 18]])]),
+      rule(5, 'map', [11, [fields([[300n, 'Z'], [70_000n, { f64: 5 }]]), null]], [12, 0]),
+      rule(7, 'any', [11, [{ f64: 5 }, 5, 0.5, 'x', (1n << 64n) - 1n]], [12, map([[3, { f64: 2 }]])]),
+    ),
+  },
+  {
+    name: 'reply with the defaults of rules',
+    answers: 'get_table_schema',
+    covers: ['TypedReply:18'],
+    reply: schemaOf(
+      rule(15, 'int', [12, part(9, map([[0, 'NOW']]))]),
+      rule(7, 'int', [12, calling('math/abs', reference(3))]),
+      rule(4, 'string', [12, reference(5, 300)]),
+      rule(6, 'list', [12, map([[6, [map([[2, 1]]), map([[3, { f64: 2 }]]), reference(5, 300)]]])]),
+      // `age = 18` decides between a text and null.
+      rule(2, 'string', [12, part(11, map([
+        [0, map([[0, map([[0, [3]], [1, map([[2, 18]])]])]])],
+        [1, map([[5, 'adult']])],
+        [2, 0],
+      ]))]),
+    ),
+  },
+  {
+    // A key as an argument: no request can say it, so it is marked.
+    name: 'reply with a default that has no form',
+    answers: 'get_table_schema',
+    covers: ['TypedReply:18'],
+    reply: schemaOf(rule(13, 'bool', [12, calling('has_key', part(13, 300))])),
   },
   {
     // Id 1 is `id` in one repository and `age` in the other.

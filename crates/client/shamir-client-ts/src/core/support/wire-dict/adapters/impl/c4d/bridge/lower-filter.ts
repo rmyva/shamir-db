@@ -169,7 +169,7 @@ function lowerFilterValue(raw: unknown, ctx: BridgeContext, lower: LowerFn): unk
 }
 
 /** Member kinds of one internally tagged `Filter` variant. */
-type MemberKind =
+export type MemberKind =
   | 'field'
   | 'value'
   | 'values'
@@ -192,8 +192,8 @@ type MemberKind =
   | 'ef_search'
   | 'oversample';
 
-/** The closed member table of the 27 `Filter` variants (declaration names). */
-const FILTER_MEMBERS: Readonly<Record<string, readonly (readonly [string, MemberKind])[]>> = Object.freeze({
+/** The closed member table of the 27 `Filter` variants (declaration names); replies are read by it, too. */
+export const FILTER_MEMBERS: Readonly<Record<string, readonly (readonly [string, MemberKind])[]>> = Object.freeze({
   eq: [['field', 'field'], ['value', 'value']],
   ne: [['field', 'field'], ['value', 'value']],
   gt: [['field', 'field'], ['value', 'value']],

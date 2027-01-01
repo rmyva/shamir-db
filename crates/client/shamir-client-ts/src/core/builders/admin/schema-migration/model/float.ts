@@ -33,6 +33,20 @@ export class MigrationFloat {
     return false;
   }
 
+  /** Out of a schema that was read it computes and prints as its number. */
+  valueOf(): number {
+    return this.value;
+  }
+
+  /** Use the numeric value for arithmetic and normal string interpolation. */
+  [Symbol.toPrimitive](_hint: string): number {
+    return this.value;
+  }
+
+  toJSON(): number {
+    return this.value;
+  }
+
   toString(): string {
     // Object.is distinguishes the negative zero for an honest debug string.
     return Object.is(this.value, -0) ? 'MigrationFloat(-0)' : `MigrationFloat(${this.value})`;

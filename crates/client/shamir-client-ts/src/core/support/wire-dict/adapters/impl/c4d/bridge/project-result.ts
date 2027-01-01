@@ -33,6 +33,8 @@ import { fieldFaults } from '../../../../../errors.js';
 import { structTable } from './lower-schema.js';
 import { keepBigInt, pendingPositions, position } from '../../../../../../visibility/positions.js';
 
+const DICTIONARY_FENCE_REPO = Symbol.for('shamir.dictionaryFenceRepo');
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
 }
@@ -155,6 +157,10 @@ export function projectTransactionInfo(value: unknown): unknown {
     } else if (key === 'visibility') {
       out[key] = projectVisibility(item);
     } else if (key === 'reason' || key === 'error') {
+      const reasonRepo = key === 'reason' && isRecord(item) ? item['repo'] : undefined;
+      if (reasonRepo !== undefined) {
+        Object.defineProperty(out, DICTIONARY_FENCE_REPO, { value: reasonRepo });
+      }
       // Numeric `WireFault` objects fold to the stable label string.
       out[key] = wireFaultLabel(item) ?? item;
       const faults = key === 'reason' ? fieldFaults(item) : [];

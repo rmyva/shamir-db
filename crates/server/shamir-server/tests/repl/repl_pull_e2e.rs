@@ -103,11 +103,11 @@ where
         .await
         .expect("send request");
     let resp_bytes = tokio::time::timeout(
-        Duration::from_secs(10),
+        common::timeouts::SERVER_RESPONSE_TIMEOUT,
         read_frame(r, MAX_FRAME_SIZE_DEFAULT),
     )
     .await
-    .expect("response within 10s")
+    .expect("response within 120s")
     .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
     assert_eq!(resp_envelope.request_id, Some(rid), "request_id echoed");

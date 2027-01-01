@@ -3,7 +3,9 @@ use std::sync::Arc;
 use shamir_tx::{CellReservationGuard, IsolationLevel, RepoTxGate, RepoWalManager, TxContext};
 use shamir_wal::WalEntryV2;
 
-use super::claims::{claim_write_set, PreCommit, REPO_INTERNER_SCOPE};
+use super::claims::{
+    claim_write_set, fire_post_claim_pre_version_test_hook, PreCommit, REPO_INTERNER_SCOPE,
+};
 use crate::tx::commit::core::RepoCore;
 use crate::tx::commit::{maybe_crash, wal_ops_from_tx, TxError};
 use crate::tx::preparation::parent_refs::check_parent_refs;
@@ -166,6 +168,7 @@ pub(in crate::tx) async fn pre_commit_locked_validate(
 
     // Crash seam (test-only).
     maybe_crash("pre_commit", repo).await;
+    fire_post_claim_pre_version_test_hook().await;
 
     // Phase 3 (P0c): assign new version AFTER validation, wrapped in a
     // RAII VersionGuard. Deferred to this point so SSI/phantom/empty-tx

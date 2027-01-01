@@ -232,7 +232,7 @@ async fn rv_client_2b10814d_real_touch_count_mismatch_caches_nothing() {
 }
 
 #[tokio::test]
-async fn touch_without_cached_incarnation_is_typed_protocol_error() {
+async fn touch_without_cached_incarnation_is_refused_before_sending() {
     let (c2s_client, _c2s_server) = duplex(64 * 1024);
     let (_s2c_server, c2s_client_reader) = duplex(64 * 1024);
     let (client_reader, _server_write) = split(c2s_client_reader);
@@ -244,7 +244,7 @@ async fn touch_without_cached_incarnation_is_typed_protocol_error() {
     assert!(
         matches!(
             &result,
-            Err(crate::error::ClientError::Protocol(message))
+            Err(crate::error::ClientError::NotSent(message))
                 if message.contains("no dictionary incarnation known")
         ),
         "{result:?}"

@@ -107,6 +107,31 @@ async fn a_page_size_set_on_the_stream_is_asked_for() {
 }
 
 #[tokio::test]
+async fn a_cursor_without_a_usable_fence_is_refused_before_it_is_sent() {
+    let short = shamir_query_types::read::ScopeTable {
+        repo: "main".into(),
+        incarnation: vec![0u8; 15],
+    };
+    for scopes in [Vec::new(), vec![short]] {
+        let (client_io, mut server_io) = tokio::io::duplex(65536);
+        let (reader, writer) = tokio::io::split(client_io);
+        let client = Client::for_test(reader, writer, crate::client::LifecycleHooks::default());
+        let mut stream = client.stream_cursor("db", Query::from("items").unwrap_build(), 2, scopes);
+        let refused = tokio::select! {
+            frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT) => {
+                panic!("a request left: {frame:?}")
+            }
+            item = stream.next() => item,
+        };
+        let Some(Err(error)) = refused else {
+            panic!("the fence must be refused: {refused:?}");
+        };
+        assert!(matches!(error, ClientError::NotSent(_)), "{error:?}");
+        assert!(!error.is_outcome_unknown(), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn smaller_page_retry_after_refusal_does_not_skip_rows() {
     let (client_io, mut server_io) = tokio::io::duplex(65536);
     let (reader, writer) = tokio::io::split(client_io);

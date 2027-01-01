@@ -382,9 +382,8 @@ impl Client {
                 )
             })?,
         };
-        let nonce = <&[u8; 32]>::try_from(challenge.nonce.as_slice()).map_err(|_| {
-            ClientError::Protocol("enrollment challenge nonce must be 32 bytes".into())
-        })?;
+        let nonce = <&[u8; 32]>::try_from(challenge.nonce.as_slice())
+            .map_err(|_| ClientError::not_sent("enrollment challenge nonce must be 32 bytes"))?;
         Ok(build_auth_key_enrollment_transcript(
             &self.pinned_hash,
             &account,

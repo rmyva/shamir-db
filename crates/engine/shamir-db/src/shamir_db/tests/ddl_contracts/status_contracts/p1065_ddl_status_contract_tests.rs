@@ -40,7 +40,7 @@ use shamir_types::types::record_id::RecordId;
 
 use crate::engine::repo::repo_types::BoxRepoFactory;
 use crate::engine::repo::RepoConfig;
-use crate::engine::table::TableConfig;
+use crate::engine::table::{TableConfig, TableManager};
 use crate::ShamirDb;
 
 /// Setup in-memory ShamirDb with testdb/main/items table and a regular index.
@@ -259,6 +259,10 @@ impl FailableSetStore {
             armed: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn arm_next_set(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
@@ -372,6 +376,103 @@ async fn p1065_status_write_failure_not_silently_swallowed() {
          TableManager::verify() (this codebase's established convention \
          for 'mutation partially completed, durable state may be \
          ambiguous'), got: {err_msg}"
+    );
+}
+
+// ============================================================================
+// Test 3.5.2: a DROP handler ends Failed after an error post-begin
+// ============================================================================
+
+/// Build a database whose table info store can inject a one-shot write failure.
+async fn setup_with_failable_info_store() -> (ShamirDb, TableManager, Arc<FailableSetStore>) {
+    let shamir = ShamirDb::init_memory().await.unwrap();
+    shamir.create_db("testdb").await.unwrap();
+    shamir
+        .add_repo(
+            "testdb",
+            RepoConfig::new("main", BoxRepoFactory::in_memory())
+                .add_table(TableConfig::new("items")),
+        )
+        .await
+        .unwrap();
+
+    let db = shamir.get_db("testdb").unwrap();
+    let repo = db.get_repo("main").unwrap();
+    let original = repo.get_table("items").await.unwrap();
+    let faulty = Arc::new(FailableSetStore::new(original.info_store_for_test()));
+    let replacement = shamir_engine::table::TableManager::create_with_domain(
+        "items".to_string(),
+        original.data_store_for_test().clone(),
+        Arc::clone(&faulty) as Arc<dyn Store>,
+        Arc::clone(repo.write_domain()),
+    )
+    .await
+    .unwrap()
+    .with_interner(repo.repo_interner().await.unwrap());
+    repo.install_table_for_test("items", replacement);
+    let table = repo.get_table("items").await.unwrap();
+    table.create_index("idx_city", &["city"]).await.unwrap();
+    (shamir, table, faulty)
+}
+
+#[tokio::test]
+async fn p1065_drop_failure_after_begin_ends_failed() {
+    let (shamir, table, faulty) = setup_with_failable_info_store().await;
+
+    let pause_hook = Arc::new(BackfillPauseHook::new());
+    table
+        .index_manager_ref_for_test()
+        .set_drop_index_post_sweep_hook(Some(Arc::clone(&pause_hook)));
+
+    let op_id = RecordId::new();
+    let mut batch = Batch::new();
+    batch.id(1);
+    batch.drop_index(
+        "d",
+        ddl::drop_index("idx_city", "items")
+            .repo("main")
+            .request_id(op_id)
+            .hmac("test")
+            .build()
+            .expect("build op"),
+    );
+    let request = batch.try_build().expect("batch request encoding");
+    let shamir_c = shamir.clone();
+    let mut drop_task = tokio::spawn(async move { shamir_c.execute("testdb", &request).await });
+
+    tokio::select! {
+        biased;
+        _ = pause_hook.wait_until_parked() => {},
+        result = &mut drop_task => {
+            panic!("DROP handler completed before post-sweep pause: {result:?}");
+        }
+    }
+
+    let status = ddl_op_log::read_op_status(&table.info_store_for_test(), &op_id)
+        .await
+        .unwrap()
+        .expect("the begun DROP must have a durable status while parked");
+    assert!(
+        matches!(status.state, DdlOpState::InProgress),
+        "expected InProgress before injecting the post-begin fault, got {:?}",
+        status.state
+    );
+
+    faulty.arm_next_set();
+    pause_hook.release();
+
+    assert!(
+        drop_task.await.unwrap().is_err(),
+        "the injected mutation error must reach the caller"
+    );
+    let status = ddl_op_log::read_op_status(&table.info_store_for_test(), &op_id)
+        .await
+        .unwrap()
+        .expect("the begun DROP must retain a terminal status");
+    assert!(
+        matches!(status.state, DdlOpState::Failed { .. }),
+        "expected Failed after the handler observed a begun DROP failure, got {:?}",
+        status.state
     );
 }
 

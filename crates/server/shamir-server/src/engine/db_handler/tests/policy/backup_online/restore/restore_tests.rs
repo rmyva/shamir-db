@@ -573,7 +573,7 @@ fn store_contents_above_recorded_point_are_refused_fail_closed_on_restore() {
 
 /// The validation message must be exactly the strict-replay expected-
 /// version mismatch: `strict WAL replay: expected version {v_star}, got
-/// committed {committed}, allocated {allocated}` with `v_star == recorded`
+/// committed {committed}, allocated {allocated}; {why}` with `v_star == recorded`
 /// and the store-opened versions equal to each other and ABOVE `recorded`
 /// (the live store carries the post-seal commit). The committed/allocated
 /// values are parsed from the message, not assumed.
@@ -585,6 +585,10 @@ fn assert_expected_version_mismatch(message: &str, recorded: u64) {
     let (committed, allocated) = rest
         .split_once(", allocated ")
         .unwrap_or_else(|| panic!("missing allocated version: {message:?}"));
+    let (allocated, why) = allocated
+        .split_once("; ")
+        .unwrap_or_else(|| panic!("missing reason: {message:?}"));
+    assert!(why.contains("outside a transaction"), "{message:?}");
     let committed: u64 = committed.parse().expect("committed version");
     let allocated: u64 = allocated.parse().expect("allocated version");
     assert_eq!(

@@ -29,7 +29,7 @@ use crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHoo
 use crate::TableManager;
 
 /// The score of a row whose only selected field it is.
-pub(super) fn score_of(record: &QueryRecord) -> Option<i64> {
+pub(in crate::tests::write) fn score_of(record: &QueryRecord) -> Option<i64> {
     match record {
         QueryRecord::Projection(slots, _) => match slots.get(&OutputSlot(0)) {
             Some(DVal::Int(score)) => Some(*score),
@@ -41,23 +41,32 @@ pub(super) fn score_of(record: &QueryRecord) -> Option<i64> {
     }
 }
 
-pub(super) struct ScoreTable {
-    pub(super) table: TableManager,
-    pub(super) gate: Arc<RepoTxGate>,
+pub(in crate::tests::write) struct ScoreTable {
+    pub(in crate::tests::write) table: TableManager,
+    pub(in crate::tests::write) gate: Arc<RepoTxGate>,
     score: InternerKey,
     /// Interned name of the sorted index.
-    pub(super) by_score: u64,
+    pub(in crate::tests::write) by_score: u64,
 }
 
 impl ScoreTable {
-    pub(super) async fn new(history: Arc<dyn Store>) -> Self {
+    pub(in crate::tests::write) async fn new(history: Arc<dyn Store>) -> Self {
         Self::open(history, 0).await
     }
 
     /// A new table over the rows of `history`, opened at version `last`.
-    pub(super) async fn open(history: Arc<dyn Store>, last: u64) -> Self {
+    pub(in crate::tests::write) async fn open(history: Arc<dyn Store>, last: u64) -> Self {
+        Self::over(history, Arc::new(InMemoryStore::new()), last).await
+    }
+
+    /// As [`open`](Self::open), with counter, index entries and field names in
+    /// `info`.
+    pub(in crate::tests::write) async fn over(
+        history: Arc<dyn Store>,
+        info: Arc<dyn Store>,
+        last: u64,
+    ) -> Self {
         let data: Arc<dyn Store> = Arc::new(InMemoryStore::new());
-        let info: Arc<dyn Store> = Arc::new(InMemoryStore::new());
         let gate = Arc::new(RepoTxGate::new(last, 1));
         let mvcc = Arc::new(MvccStore::new(history, Arc::clone(&gate)));
         // Older versions stay for the AS OF reads.
@@ -83,18 +92,18 @@ impl ScoreTable {
         }
     }
 
-    pub(super) fn row(&self, score: i64) -> InnerValue {
+    pub(in crate::tests::write) fn row(&self, score: i64) -> InnerValue {
         let mut row = new_map();
         row.insert(self.score.clone(), InnerValue::Int(score));
         InnerValue::Map(row)
     }
 
-    pub(super) async fn insert(&self, score: i64) -> RecordId {
+    pub(in crate::tests::write) async fn insert(&self, score: i64) -> RecordId {
         self.table.insert(&self.row(score)).await.unwrap()
     }
 
     /// The rows the sorted index holds under `score`.
-    pub(super) async fn posted(&self, score: i64) -> Vec<RecordId> {
+    pub(in crate::tests::write) async fn posted(&self, score: i64) -> Vec<RecordId> {
         let mut value = Vec::new();
         encode_i64(&mut value, score);
         self.table
@@ -105,7 +114,7 @@ impl ScoreTable {
     }
 
     /// The index range `from..to` as a Serializable transaction records it.
-    pub(super) fn range(&self, from: i64, to: i64) -> PredicateDep {
+    pub(in crate::tests::write) fn range(&self, from: i64, to: i64) -> PredicateDep {
         let bound = |score| {
             let mut key = vec![SORTED_TAG];
             key.extend_from_slice(&self.by_score.to_be_bytes());
@@ -121,7 +130,7 @@ impl ScoreTable {
     }
 
     /// Let the next direct write stop between its two halves.
-    pub(super) fn pause_next_write(&self) -> Arc<DirectWritePostingsPauseHook> {
+    pub(in crate::tests::write) fn pause_next_write(&self) -> Arc<DirectWritePostingsPauseHook> {
         let hook = Arc::new(DirectWritePostingsPauseHook::default());
         self.table
             .set_direct_write_postings_pause_hook(Some(Arc::clone(&hook)));
@@ -130,21 +139,41 @@ impl ScoreTable {
 }
 
 /// Like the Fjall worker queue: the batch lands whether or not somebody still
-/// waits for the answer.
+/// waits for the answer. Can also hold a batch back, and then refuse it.
 #[derive(Default)]
-pub(super) struct LateAnswerStore {
+pub(in crate::tests::write) struct LateAnswerStore {
     inner: InMemoryStore,
     hold_next: AtomicBool,
     landed: Notify,
-    pub(super) answer: Notify,
+    pub(in crate::tests::write) answer: Notify,
+    hold_next_append: AtomicBool,
+    refuse_held_append: AtomicBool,
+    appending: Notify,
 }
 
 impl LateAnswerStore {
-    pub(super) fn hold_next_answer(&self) {
+    pub(in crate::tests::write) fn hold_next_answer(&self) {
         self.hold_next.store(true, Ordering::Release);
     }
 
-    pub(super) async fn wait_until_landed(&self) {
+    /// The next batch waits for `answer` before it lands.
+    pub(in crate::tests::write) fn hold_next_append(&self) {
+        self.hold_next_append.store(true, Ordering::Release);
+    }
+
+    /// The batch that waits fails and leaves nothing behind.
+    pub(in crate::tests::write) fn refuse_held_append(&self) {
+        self.refuse_held_append.store(true, Ordering::Release);
+        self.answer.notify_one();
+    }
+
+    pub(in crate::tests::write) async fn wait_until_appending(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.appending.notified())
+            .await
+            .expect("no batch was on its way to the history log within 30 s");
+    }
+
+    pub(in crate::tests::write) async fn wait_until_landed(&self) {
         tokio::time::timeout(Duration::from_secs(30), self.landed.notified())
             .await
             .expect("no batch reached the history log within 30 s");
@@ -168,6 +197,13 @@ impl Store for LateAnswerStore {
         self.inner.remove(key).await
     }
     async fn transact(&self, ops: Vec<KvOp>) -> DbResult<()> {
+        if self.hold_next_append.swap(false, Ordering::AcqRel) {
+            self.appending.notify_one();
+            self.answer.notified().await;
+            if self.refuse_held_append.swap(false, Ordering::AcqRel) {
+                return Err(DbError::Storage("injected append failure".into()));
+            }
+        }
         self.inner.transact(ops).await?;
         if self.hold_next.swap(false, Ordering::AcqRel) {
             self.landed.notify_one();

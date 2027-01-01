@@ -11,7 +11,7 @@ use shamir_query_builder::dict::{DictError, FieldResolver};
 use shamir_query_builder::query::QueryBuildError;
 use shamir_query_builder::write::BuilderError;
 use shamir_query_types::batch::BatchRequest;
-use shamir_query_types::read::{FieldId, ReadQuery};
+use shamir_query_types::read::{FieldId, ReadQuery, ScopeTable};
 
 use crate::error::ClientError;
 use crate::interner_cache::naming::{Declared, RepoNames};
@@ -37,7 +37,7 @@ pub enum NamedBuildError {
 
 impl From<NamedBuildError> for ClientError {
     fn from(error: NamedBuildError) -> Self {
-        ClientError::Protocol(format!("named batch build: {error}"))
+        ClientError::not_sent(format!("named batch build: {error}"))
     }
 }
 
@@ -261,6 +261,15 @@ impl FieldResolver for RepoScope {
         };
         id.and_then(FieldId::new)
             .ok_or_else(|| DictError::UnknownField(name.to_owned()))
+    }
+
+    /// None: the client declares the repository. It is asked for here, because
+    /// rules out of a schema that was read hold ids and ask for no name.
+    fn scope_tables(&self) -> Vec<ScopeTable> {
+        if let Repos::Probe(probe) = &self.state.repos {
+            probe.require(&self.repo, None);
+        }
+        Vec::new()
     }
 
     fn declare_labels(&self, query: &ReadQuery, labels: &[Option<String>]) {

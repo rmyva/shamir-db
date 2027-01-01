@@ -113,10 +113,6 @@ fn of_fields(faults: &Json, details: &Json) -> Option<String> {
 
 /// The first place where `given` is not what TypeScript has.
 fn difference(expected: &Json, given: &Json, at: &str) -> Option<String> {
-    // The client gives an expression there as its codec read it.
-    if at.ends_with("].default") && at.contains(".schema[") {
-        return None;
-    }
     if let (Some(expected), Some(given)) = (number(expected), number(given)) {
         return (expected != given).then(|| format!("{at}: {given} is not {expected}"));
     }
