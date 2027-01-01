@@ -14,15 +14,13 @@
 //! converted **once** to `QueryValue` and never round-tripped back.
 
 use std::cmp::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use regex::Regex;
 use shamir_collections::TSet;
 use shamir_types::codecs::interned::inner_value_to_query_value;
 use shamir_types::core::interner::InternerKey;
-use shamir_types::record_view::{
-    scalar_ref_cmp_qv, scalar_ref_numeric_eq, Kind, RecordRef, ScalarRef,
-};
+use shamir_types::record_view::{scalar_ref_cmp_qv, scalar_ref_numeric_eq, Kind, RecordRef};
 use shamir_types::types::numeric_key::numeric_eq_values;
 use shamir_types::types::value::QueryValue;
 use smallvec::SmallVec;
@@ -32,24 +30,28 @@ use crate::query::filter::evaluation::semantics::fts::{
     fts_word_matches, fts_word_matches_or, fts_word_matches_vec,
 };
 use crate::query::filter::evaluation::semantics::resolve::{
-    compare_values, is_column_query_ref, resolve_filter_query, resolve_query_ref_column,
+    compare_values, is_column_query_ref, resolve_filter_query,
 };
 mod membership;
 mod text_index;
 
 use self::membership::{
-    contains_all_set_match, set_contains_big_text, set_contains_coercing, set_contains_coercing_qv,
+    contains_all_dynamic_match, contains_all_set_match, contains_any_dynamic_match,
+    contains_any_set_match, membership_values_equal, resolve_ref_column_sets,
+    set_contains_coercing, set_contains_coercing_qv,
 };
+
+pub use membership::RefColumnSet;
 
 // Reexported instead of widening `membership` itself: the module stays
 // private, callers go through `filter_node`.
 pub(crate) use membership::dec_big_positions;
 #[cfg(test)]
 pub(crate) use membership::{exact_numeric_scans, reset_exact_numeric_scans};
+#[cfg(test)]
+pub(crate) use membership::{reset_text_parses, text_parses};
 
 use crate::query::filter::FilterValue;
-
-type RefColumnSet = Option<(Arc<TSet<QueryValue>>, bool)>;
 
 /// Compact field-path representation for `FilterNode` variants.
 /// Inline up to 4 segments (typical: `"name"` → 1, `"address.city"` → 2);
@@ -177,15 +179,14 @@ pub enum FilterNode {
         /// O(records × |list|) `String::clone` / `Vec::clone` allocations.
         pre_resolved: Vec<Option<QueryValue>>,
         /// Lazily pre-resolved column-query-ref membership sets, parallel to
-        /// `values`. `Some((Arc<TSet<QueryValue>>, has_dec_big))` for column refs,
-        /// built once on the first `matches()` call; `None` for other entries.
-        /// `OnceLock` provides lock-free `Sync` interior mutability, and later
-        /// rows reuse the cached sets without allocation.
+        /// actual `All` column refs, including numeric flags and precomputed
+        /// Dec/Big positions; non-reference operands are `None`. Built once
+        /// on the first `matches()` call; later rows reuse the cached sets.
         /// Mirrors how `InSet` carries its set inline.
         ///
         /// **Contention model**: filter evaluation is single-threaded per
         /// scan. `OnceLock::get_or_init` is infallible after the first call.
-        ref_column_sets: OnceLock<Vec<RefColumnSet>>,
+        ref_column_sets: OnceLock<Vec<Option<RefColumnSet>>>,
         negate: bool,
     },
     /// Fast-path for `$in`/`$nin` when ALL values are literals.
@@ -195,13 +196,11 @@ pub enum FilterNode {
         field_path: CompactPath,
         values: TSet<QueryValue>,
         negate: bool,
-        /// Precomputed at compile time: does `values` contain a `Dec`/`Big`
-        /// member? Only then can an Int/F64 probe that missed the hashed
-        /// probes still match via the exact-numeric linear fallback —
-        /// with no Dec/Big member the fallback scan is provably useless
-        /// (every Int/F64 member an Int/F64 probe could equal is already
-        /// covered by the hashed same-type/cross-type probes).
-        has_dec_big: bool,
+        /// Precomputed independent Decimal and Big membership flags. This keeps
+        /// string-to-decimal matching separate from integer parsing while
+        /// gating exact numeric fallback scans on either numeric member kind.
+        has_dec: bool,
+        has_big: bool,
     },
     Like {
         field_path: CompactPath,
@@ -219,6 +218,8 @@ pub enum FilterNode {
     ContainsAny {
         field_path: CompactPath,
         values: Vec<FilterValue>,
+        pre_resolved: Vec<Option<QueryValue>>,
+        ref_column_sets: OnceLock<Vec<Option<RefColumnSet>>>,
     },
     /// Fast-path for `$contains_any` when ALL values are literals.
     /// Each element of the field array is checked via O(1) `TSet::contains`
@@ -226,12 +227,15 @@ pub enum FilterNode {
     ContainsAnySet {
         field_path: CompactPath,
         values: TSet<QueryValue>,
-        /// See `InSet::has_dec_big`.
-        has_dec_big: bool,
+        /// See `InSet` numeric-member flags.
+        has_dec: bool,
+        has_big: bool,
     },
     ContainsAll {
         field_path: CompactPath,
         values: Vec<FilterValue>,
+        pre_resolved: Vec<Option<QueryValue>>,
+        ref_column_sets: OnceLock<Vec<Option<RefColumnSet>>>,
     },
     /// Fast-path for `$contains_all` when ALL values are literals.
     /// Counts how many set members appear in the field array; passes when
@@ -293,12 +297,12 @@ pub enum FilterNode {
         slot: shamir_query_types::read::OutputSlot,
         negated: bool,
     },
-    /// Membership test against an output slot. Values are resolved per row
-    /// via `resolve_filter_query` (they may be `$param`/`$query` refs). A
-    /// missing slot follows `In`'s field-absent contract (`negate`).
+    /// Output-slot membership: hoist literals and lazily cache column refs.
     OutputIn {
         slot: shamir_query_types::read::OutputSlot,
         values: Vec<FilterValue>,
+        pre_resolved: Vec<Option<QueryValue>>,
+        ref_column_sets: OnceLock<Vec<Option<RefColumnSet>>>,
         negate: bool,
     },
 }
@@ -422,7 +426,8 @@ impl FilterNode {
                 field_path,
                 values,
                 negate,
-                has_dec_big,
+                has_dec,
+                has_big,
             } => {
                 // F6: probe via the borrow-based `scalar_at` → `ScalarRef` (zero
                 // clone for scalar fields, the common case) + `set_contains_coercing`
@@ -444,12 +449,12 @@ impl FilterNode {
                 // now the consistent one shared with `In`. See
                 // `inset_against_container_field_*` regression tests.
                 let found = match record.scalar_at(field_path) {
-                    // `*has_dec_big` gates the exact-numeric miss scan: with
+                    // Dec/Big flags gate exact-numeric miss scans: with
                     // no Dec/Big member in the set, a missed Int/F64 probe
                     // cannot be rescued by the linear fallback, so skip it.
-                    Some(v) => set_contains_coercing(values, v, *has_dec_big),
+                    Some(v) => set_contains_coercing(values, v, *has_dec, *has_big),
                     None => match exact_leaf(record, field_path, ctx) {
-                        Some(exact) => values.iter().any(|m| numeric_eq_values(m, &exact)),
+                        Some(exact) => values.iter().any(|m| membership_values_equal(&exact, m)),
                         None => return *negate,
                     },
                 };
@@ -477,47 +482,14 @@ impl FilterNode {
                 }
                 let equals = |literal: &QueryValue| match (field_val, &exact) {
                     (Some(v), _) => scalar_ref_numeric_eq(v, literal),
-                    (None, Some(e)) => numeric_eq_values(e, literal),
+                    (None, Some(e)) => membership_values_equal(e, literal),
                     (None, None) => false,
                 };
 
-                // Pre-resolve each column set and its numeric-member flag
-                // once per scan. Later rows reuse both without rescanning the
-                // set to determine whether an exact numeric fallback applies.
-                let col_sets = ref_column_sets.get_or_init(|| {
-                    values
-                        .iter()
-                        .map(|fv| {
-                            if is_column_query_ref(fv) {
-                                if let FilterValue::QueryRef { reference } = fv {
-                                    // Typed column reference: `NavStep::All`
-                                    // fans out over the referenced result's
-                                    // rows; the remaining steps apply per
-                                    // row. No alias string, no path parsing.
-                                    if let Some(qr) = ctx.resolved_refs.get(&reference.op) {
-                                        let column = resolve_query_ref_column(
-                                            qr,
-                                            &reference.steps,
-                                            ctx.ref_names(&reference.op),
-                                        );
-                                        let set: TSet<QueryValue> = column.into_iter().collect();
-                                        let has_dec_big = set.iter().any(|value| {
-                                            matches!(value, QueryValue::Dec(_) | QueryValue::Big(_))
-                                        });
-                                        return Some((Arc::new(set), has_dec_big));
-                                    }
-                                }
-                            }
-                            None
-                        })
-                        .collect()
-                });
+                let col_sets =
+                    ref_column_sets.get_or_init(|| resolve_ref_column_sets(values, ctx, false));
 
-                // Walk literals and non-literals in the same order as `values`
-                // to preserve any short-circuit semantics; `pre_resolved[i]` is
-                // `Some` exactly when `values[i]` is a literal (no per-record
-                // alloc), `None` otherwise (FieldRef / QueryRef / ... — fall
-                // back to dynamic resolution).
+                // Resolve literal values once at compile time.
                 let mut found = false;
                 for (i, fv) in values.iter().enumerate() {
                     if let Some(pre) = &pre_resolved[i] {
@@ -538,15 +510,15 @@ impl FilterNode {
                         // `index_of_coercing_qv`, closing the gap this
                         // comment previously acknowledged as a known
                         // pre-existing difference.
-                        if let Some((set, has_dec_big)) = &col_sets[i] {
+                        if let Some(column) = &col_sets[i] {
                             let member = match field_val {
-                                Some(v) => {
-                                    set_contains_coercing(set, v, *has_dec_big)
-                                        || (*has_dec_big
-                                            && matches!(v, ScalarRef::Str(text)
-                                                if set_contains_big_text(set, text)))
-                                }
-                                None => set.iter().any(equals),
+                                Some(v) => set_contains_coercing(
+                                    &column.values,
+                                    v,
+                                    column.has_dec,
+                                    column.has_big,
+                                ),
+                                None => column.values.iter().any(equals),
                             };
                             if member {
                                 found = true;
@@ -622,46 +594,21 @@ impl FilterNode {
                     Err(_) => return false,
                 };
                 match &field_qv {
-                    QueryValue::List(list) => {
-                        list.iter().any(|item| numeric_eq_values(item, filter_val))
-                    }
-                    QueryValue::Set(set) => {
-                        set.iter().any(|item| numeric_eq_values(item, filter_val))
-                    }
+                    QueryValue::List(list) => list
+                        .iter()
+                        .any(|item| membership_values_equal(item, filter_val)),
+                    QueryValue::Set(set) => set
+                        .iter()
+                        .any(|item| membership_values_equal(item, filter_val)),
                     _ => false,
                 }
             }
 
-            FilterNode::ContainsAny { field_path, values } => {
-                let field_owned = match record.materialize_at(field_path) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                let field_qv = match inner_value_to_query_value(&field_owned, ctx.interner) {
-                    Ok(qv) => qv,
-                    Err(_) => return false,
-                };
-                values.iter().any(|fv| {
-                    let resolved = match resolve_filter_query(fv, record, ctx) {
-                        Some(v) => v,
-                        None => return false,
-                    };
-                    match &field_qv {
-                        QueryValue::List(list) => {
-                            list.iter().any(|item| numeric_eq_values(item, &resolved))
-                        }
-                        QueryValue::Set(set) => {
-                            set.iter().any(|item| numeric_eq_values(item, &resolved))
-                        }
-                        _ => false,
-                    }
-                })
-            }
-
-            FilterNode::ContainsAnySet {
+            FilterNode::ContainsAny {
                 field_path,
                 values,
-                has_dec_big,
+                pre_resolved,
+                ref_column_sets,
             } => {
                 let field_owned = match record.materialize_at(field_path) {
                     Some(v) => v,
@@ -671,18 +618,22 @@ impl FilterNode {
                     Ok(qv) => qv,
                     Err(_) => return false,
                 };
-                match &field_qv {
-                    QueryValue::List(list) => list
-                        .iter()
-                        .any(|item| set_contains_coercing_qv(values, item, *has_dec_big)),
-                    QueryValue::Set(set) => set
-                        .iter()
-                        .any(|item| set_contains_coercing_qv(values, item, *has_dec_big)),
-                    _ => false,
-                }
+                contains_any_dynamic_match(
+                    &field_qv,
+                    values,
+                    pre_resolved,
+                    ref_column_sets,
+                    record,
+                    ctx,
+                )
             }
 
-            FilterNode::ContainsAll { field_path, values } => {
+            FilterNode::ContainsAnySet {
+                field_path,
+                values,
+                has_dec,
+                has_big,
+            } => {
                 let field_owned = match record.materialize_at(field_path) {
                     Some(v) => v,
                     None => return false,
@@ -691,21 +642,31 @@ impl FilterNode {
                     Ok(qv) => qv,
                     Err(_) => return false,
                 };
-                values.iter().all(|fv| {
-                    let resolved = match resolve_filter_query(fv, record, ctx) {
-                        Some(v) => v,
-                        None => return false,
-                    };
-                    match &field_qv {
-                        QueryValue::List(list) => {
-                            list.iter().any(|item| numeric_eq_values(item, &resolved))
-                        }
-                        QueryValue::Set(set) => {
-                            set.iter().any(|item| numeric_eq_values(item, &resolved))
-                        }
-                        _ => false,
-                    }
-                })
+                contains_any_set_match(&field_qv, values, *has_dec, *has_big)
+            }
+
+            FilterNode::ContainsAll {
+                field_path,
+                values,
+                pre_resolved,
+                ref_column_sets,
+            } => {
+                let field_owned = match record.materialize_at(field_path) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                let field_qv = match inner_value_to_query_value(&field_owned, ctx.interner) {
+                    Ok(qv) => qv,
+                    Err(_) => return false,
+                };
+                contains_all_dynamic_match(
+                    &field_qv,
+                    values,
+                    pre_resolved,
+                    ref_column_sets,
+                    record,
+                    ctx,
+                )
             }
 
             FilterNode::ContainsAllSet {
@@ -721,19 +682,6 @@ impl FilterNode {
                     Ok(qv) => qv,
                     Err(_) => return false,
                 };
-                // Pass only when EVERY required value is genuinely present in
-                // the field's array/set. Counting raw element hits is wrong
-                // here: a field like `["a", "a"]` would let two copies of one
-                // required value numerically stand in for a second, absent
-                // required value (the `$contains_all` slow path `ContainsAll`
-                // already gets this right via per-value membership, so the two
-                // must agree).
-                //
-                // F-21 group: `contains_all_set_match` tracks "found" required
-                // values via an INDEX-based bitmask (see `contains_all_scan`)
-                // instead of the old per-record `values.clone()` + swap_remove
-                // — cloning re-allocated and re-copied every owned
-                // `String`/`Vec<u8>` in the required-values set on EVERY row.
                 contains_all_set_match(&field_qv, values, dec_big_positions)
             }
 
@@ -938,15 +886,31 @@ impl FilterNode {
             FilterNode::OutputIn {
                 slot,
                 values,
+                pre_resolved,
+                ref_column_sets,
                 negate,
             } => {
                 let Some(slot_val) = ctx.slot_values.get(&slot.0) else {
-                    // Missing slot = field absent: `$in` false, `$nin` true.
                     return *negate;
                 };
-                let found = values.iter().any(|fv| {
-                    resolve_filter_query(fv, record, ctx)
-                        .is_some_and(|resolved| numeric_eq_values(slot_val, &resolved))
+                let col_sets =
+                    ref_column_sets.get_or_init(|| resolve_ref_column_sets(values, ctx, false));
+                let found = values.iter().enumerate().any(|(index, fv)| {
+                    if let Some(literal) = &pre_resolved[index] {
+                        membership_values_equal(slot_val, literal)
+                    } else if is_column_query_ref(fv) {
+                        col_sets[index].as_ref().is_some_and(|column| {
+                            set_contains_coercing_qv(
+                                &column.values,
+                                slot_val,
+                                column.has_dec,
+                                column.has_big,
+                            )
+                        })
+                    } else {
+                        resolve_filter_query(fv, record, ctx)
+                            .is_some_and(|resolved| membership_values_equal(slot_val, &resolved))
+                    }
                 });
                 found != *negate
             }
