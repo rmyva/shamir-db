@@ -430,8 +430,10 @@ impl ShamirAdminExecutor {
             .map_err(|e| err_code("tx_conflict", e.to_string()))?;
         self.claim.claim()?;
 
-        // The rename writes the status of `op_id` itself, once it has begun: a
-        // refused one leaves none, and the same request can be sent again.
+        // This status is written once the rename begins. A refused rename has
+        // none; the clean regular-hash ServerBusy rollback removes its matching
+        // InProgress status so that exact request id may be retried. Other
+        // begun failures remain terminal and are returned above.
         table
             .rename_index_admitted(&op.rename_index, &op.to, Some(op_id), &permit)
             .await
