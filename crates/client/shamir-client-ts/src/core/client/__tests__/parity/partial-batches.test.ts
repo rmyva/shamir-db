@@ -211,12 +211,9 @@ describe('a refused batch', () => {
     expect(isOutcomeUnknown(await txRefused(two(), 'permission_denied'))).toBe(false);
     expect(isOutcomeUnknown(await txRefused(one(), 'tx_conflict'))).toBe(false);
     expect(isOutcomeUnknown(await txRefused(one(), 'result_too_large'))).toBe(true);
-    for (const code of ['tx_conflict', 'cancelled']) {
+    // Nothing of it is stored before a commit that did not come.
+    for (const code of ['tx_conflict', 'cancelled', 'result_too_large', 'wal_durability', 'schema_migration_in_doubt']) {
       expect(isOutcomeUnknown(await txRefused(staged(), code)), code).toBe(false);
-    }
-    expect(isOutcomeUnknown(await txRefused(staged(), 'result_too_large'))).toBe(false);
-    for (const code of ['wal_durability', 'schema_migration_in_doubt']) {
-      expect(isOutcomeUnknown(await txRefused(staged(), code)), code).toBe(true);
     }
   });
 

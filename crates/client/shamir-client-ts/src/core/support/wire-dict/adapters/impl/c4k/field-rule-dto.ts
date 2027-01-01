@@ -44,6 +44,7 @@ import { WireStrictError } from '../../../primitives/errors.js';
 import { normalizeInt } from '../../../root/common.js';
 import { sliceCodec } from '../../slice-codec.js';
 import { type StrictReader } from '../../../primitives/reader.js';
+import { REQUEST_DEPTH_BUDGET } from '../../../primitives/slice-depth.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
 import { FILTER_VALUE_ADAPTER, readFilterValueInto } from '../c4e/filter-value.js';
@@ -288,7 +289,8 @@ function readStruct(reader: StrictReader, budget: number, tolerant: boolean): un
         // the `Single<T>` payload map (and the QueryRef `RefStep` map),
         // mirroring the Rust scope at the typed-reply boundary; the strict
         // read stays the default for standalone decode.
-        values.set(key, readOption(reader, () => readFilterValueInto(reader, budget, tolerant)));
+        // An expression nests as far as a request can set it, not as the types do.
+        values.set(key, readOption(reader, () => readFilterValueInto(reader, REQUEST_DEPTH_BUDGET, tolerant)));
         break;
       case ARRAY_OF:
       case SCALAR:

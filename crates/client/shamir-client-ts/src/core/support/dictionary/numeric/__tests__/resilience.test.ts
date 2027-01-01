@@ -341,15 +341,15 @@ describe('a host transport with its own ShamirDbError class', () => {
 describe('member names chosen by the server', () => {
   type Transform = (repo: string, raw: unknown) => Promise<Record<string, unknown>>;
 
-  // `service` and `rule` rebuild server objects member by member; a plain
+  // A service payload and a schema rule are rebuilt member by member; a plain
   // assignment of `__proto__` would replace the prototype of the copy.
   it('__proto__ stays an own member of a service payload and of a schema rule', async () => {
     const namer = new ReplyNamer('app', cacheWith(['age']), async () => {}) as unknown as {
       service: Transform;
-      rule: Transform;
     };
-    for (const method of ['service', 'rule'] as const) {
-      const out = await namer[method]('main', JSON.parse('{"__proto__": {"polluted": true}}'));
+    const hostile = (): unknown => JSON.parse('{"__proto__": {"polluted": true}}');
+    const { schema } = await namer.service('main', { schema: [hostile()] });
+    for (const out of [await namer.service('main', hostile()), (schema as Record<string, unknown>[])[0]!]) {
       expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
       expect(Object.keys(out)).toEqual(['__proto__']);
       expect(out['polluted']).toBeUndefined();

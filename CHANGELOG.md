@@ -220,6 +220,8 @@ What changed for those who built from source before is in
   (`set_table_schema_scoped`). They name no field, so they were refused as sent without their
   dictionary (#2852).
 - TypeScript: the types of `aggregate` and `aggregate_fn` have `input`, a value per row (#2852).
+- TypeScript and Node clients: a table whose schema has a default with a deeply nested condition
+  can be read; `getTableSchema` failed with `nested slice depth budget exceeded` (#2852).
 - A replica could not be seeded from a repository in which one commit had written two or more
   rows of a table: the leader refused with `corrupt history timestamp` (#2861).
 - TypeScript client: `ws` 8.23.4. A hostile server could keep a program in Node busy with crafted
