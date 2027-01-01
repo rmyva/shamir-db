@@ -57,9 +57,13 @@ const REVOKE_DAVE = '811f8200a46461766501a36b2d31';
 const VIEW_ACTIVE = '8800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c00704';
 const VIEW_REVOKED = '8800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f0704';
 const RESP_LISTED = '811c8100928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f0704';
+const RESP_LISTED_WITH_USER = '811c8200928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f070401a5616c696365';
 const RESP_CHALLENGE = '811d8300a463682d3101c40307080902cd1388';
+const RESP_CHALLENGE_WITH_USER = '811d8400a463682d3101c40307080902cd138803a5616c696365';
 const RESP_ADDED = '811e81008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c00704';
+const RESP_ADDED_WITH_USER = '811e82008800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c0070401a5616c696365';
 const RESP_REVOKED = '811f8100a36b2d31';
+const RESP_REVOKED_WITH_USER = '811f8200a36b2d3101a5616c696365';
 
 describe('literal Rust-layout frames (frozen ids 28-31)', () => {
   it('encodes list_auth_keys byte-exactly (id 28)', () => {
@@ -137,13 +141,14 @@ describe('literal Rust-layout frames (frozen ids 28-31)', () => {
   });
 
   it('encodes auth_keys_listed byte-exactly (id 28)', () => {
-    const named = { kind: 'auth_keys_listed', keys: [activeView, revokedView] };
+    const named = { kind: 'auth_keys_listed', keys: [activeView, revokedView], user: null };
     expect(hexOf(encodeDbResponse(named as never))).toBe(RESP_LISTED);
     const decoded = decodeDbResponse(bytesOfHex(RESP_LISTED));
     expect((decoded as { kind: unknown }).kind).toBe('auth_keys_listed');
     expect(hexOf(encodeDbResponse(decoded))).toBe(RESP_LISTED);
     const typed = decodeAuthKeysListed(decoded);
     expect(typed.keys).toHaveLength(2);
+    expect(typed.user).toBeNull();
     for (const view of typed.keys) {
       expect(typeof view.created_at_ns).toBe('bigint');
       expect(Object.keys(view).sort()).toEqual([
@@ -158,8 +163,21 @@ describe('literal Rust-layout frames (frozen ids 28-31)', () => {
     expect(typed.keys[1]!.revoked_at_ns).toBe(9999n);
   });
 
+  it('encodes auth_keys_listed with the appended user slot', () => {
+    const response = { kind: 'auth_keys_listed', keys: [activeView, revokedView], user: 'alice' };
+    expect(hexOf(encodeDbResponse(response as never))).toBe(RESP_LISTED_WITH_USER);
+    const typed = decodeAuthKeysListed(decodeDbResponse(bytesOfHex(RESP_LISTED_WITH_USER)));
+    expect(typed.user).toBe('alice');
+    expect(typed.keys.map((view) => view.kid)).toEqual(['k-1', 'k-2']);
+  });
+
+  it('decodes the legacy auth_keys_listed frame without its appended user slot', () => {
+    const decoded = decodeDbResponse(bytesOfHex('811c8100928800a36b2d31010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806c007048800a36b2d32010002c4200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2003a2667004a36c616205cd03e806cd270f0704'));
+    expect(decodeAuthKeysListed(decoded).user).toBeNull();
+  });
+
   it('encodes auth_key_enrollment_challenge byte-exactly (id 29)', () => {
-    const named = { kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce, expires_at_ns: 5000n };
+    const named = { kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce, expires_at_ns: 5000n, user: null };
     expect(hexOf(encodeDbResponse(named as never))).toBe(RESP_CHALLENGE);
     const decoded = decodeDbResponse(bytesOfHex(RESP_CHALLENGE));
     expect((decoded as { kind: unknown }).kind).toBe('auth_key_enrollment_challenge');
@@ -168,10 +186,17 @@ describe('literal Rust-layout frames (frozen ids 28-31)', () => {
     expect(typed.challenge_id).toBe('ch-1');
     expect(Array.from(typed.nonce)).toEqual([7, 8, 9]);
     expect(typed.expires_at_ns).toBe(5000n);
+    expect(typed.user).toBeNull();
+  });
+
+  it('encodes auth_key_enrollment_challenge with the appended user slot', () => {
+    const response = { kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce, expires_at_ns: 5000n, user: 'alice' };
+    expect(hexOf(encodeDbResponse(response as never))).toBe(RESP_CHALLENGE_WITH_USER);
+    expect(decodeAuthKeyEnrollmentChallenge(decodeDbResponse(bytesOfHex(RESP_CHALLENGE_WITH_USER))).user).toBe('alice');
   });
 
   it('encodes auth_key_added byte-exactly (id 30)', () => {
-    const named = { kind: 'auth_key_added', key: activeView };
+    const named = { kind: 'auth_key_added', key: activeView, user: null };
     expect(hexOf(encodeDbResponse(named as never))).toBe(RESP_ADDED);
     const decoded = decodeDbResponse(bytesOfHex(RESP_ADDED));
     expect((decoded as { kind: unknown }).kind).toBe('auth_key_added');
@@ -181,32 +206,45 @@ describe('literal Rust-layout frames (frozen ids 28-31)', () => {
     expect(typed.key.created_at_ns).toBe(1000n);
     expect(typed.key.credential_version).toBe(4n);
     expect(Array.from(typed.key.public_key)).toEqual(Array.from(pub32));
+    expect(typed.user).toBeNull();
+  });
+
+  it('encodes auth_key_added with the appended user slot', () => {
+    const response = { kind: 'auth_key_added', key: activeView, user: 'alice' };
+    expect(hexOf(encodeDbResponse(response as never))).toBe(RESP_ADDED_WITH_USER);
+    expect(decodeAuthKeyAdded(decodeDbResponse(bytesOfHex(RESP_ADDED_WITH_USER))).user).toBe('alice');
   });
 
   it('encodes auth_key_revoked byte-exactly (id 31)', () => {
-    const named = { kind: 'auth_key_revoked', kid: 'k-1' };
+    const named = { kind: 'auth_key_revoked', kid: 'k-1', user: null };
     expect(hexOf(encodeDbResponse(named as never))).toBe(RESP_REVOKED);
     const decoded = decodeDbResponse(bytesOfHex(RESP_REVOKED));
     expect((decoded as { kind: unknown }).kind).toBe('auth_key_revoked');
     expect(hexOf(encodeDbResponse(decoded))).toBe(RESP_REVOKED);
-    expect(decodeAuthKeyRevoked(decoded)).toStrictEqual({ kid: 'k-1' });
+    expect(decodeAuthKeyRevoked(decoded)).toStrictEqual({ kid: 'k-1', user: null });
+  });
+
+  it('encodes auth_key_revoked with the appended user slot', () => {
+    const response = { kind: 'auth_key_revoked', kid: 'k-1', user: 'alice' };
+    expect(hexOf(encodeDbResponse(response as never))).toBe(RESP_REVOKED_WITH_USER);
+    expect(decodeAuthKeyRevoked(decodeDbResponse(bytesOfHex(RESP_REVOKED_WITH_USER))).user).toBe('alice');
   });
 
   // The same rows are round-tripped by the Rust `vector_tests.rs`.
   it('the shared Rust vectors carry exactly these frames', () => {
     const expected = new Map([
-    ['dbrequest-list-auth-keys-user', LIST_ALICE],
-    ['dbrequest-list-auth-keys-self', LIST_NULL],
-    ['dbrequest-begin-auth-key-enrollment-self', BEGIN_NULL],
-    ['dbrequest-begin-auth-key-enrollment-user', BEGIN_BOB],
-    ['dbrequest-add-auth-key-user', ADD_CAROL],
-    ['dbrequest-add-auth-key-self', ADD_NULL],
-    ['dbrequest-revoke-auth-key-self', REVOKE_NULL],
-    ['dbrequest-revoke-auth-key-user', REVOKE_DAVE],
-    ['dbresponse-auth-keys-listed', RESP_LISTED],
-    ['dbresponse-auth-key-enrollment-challenge', RESP_CHALLENGE],
-    ['dbresponse-auth-key-added', RESP_ADDED],
-    ['dbresponse-auth-key-revoked', RESP_REVOKED],
+      ['dbrequest-list-auth-keys-user', LIST_ALICE],
+      ['dbrequest-list-auth-keys-self', LIST_NULL],
+      ['dbrequest-begin-auth-key-enrollment-self', BEGIN_NULL],
+      ['dbrequest-begin-auth-key-enrollment-user', BEGIN_BOB],
+      ['dbrequest-add-auth-key-user', ADD_CAROL],
+      ['dbrequest-add-auth-key-self', ADD_NULL],
+      ['dbrequest-revoke-auth-key-self', REVOKE_NULL],
+      ['dbrequest-revoke-auth-key-user', REVOKE_DAVE],
+      ['dbresponse-auth-keys-listed', RESP_LISTED],
+      ['dbresponse-auth-key-enrollment-challenge', RESP_CHALLENGE],
+      ['dbresponse-auth-key-added', RESP_ADDED],
+      ['dbresponse-auth-key-revoked', RESP_REVOKED],
     ]);
     const shared = sharedVectors.filter((row) => row.kind === 'accept' && expected.has(row.name));
     expect(shared.map((row) => row.name).sort()).toEqual([...expected.keys()].sort());

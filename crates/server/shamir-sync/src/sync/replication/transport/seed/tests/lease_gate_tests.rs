@@ -5,11 +5,12 @@
 //! the captured leader version (completion, not journal persistence).
 //! Real catalogue flush faults, apply/final-write gates exercise mutators;
 //! paused Tokio time advances B3 retry sleeps. No sleeps or unbounded waits.
-//! T1 fresh subscription; T2 start-barrier flush fault and retry; T3 live-pause
-//! flush fault, invalid lease/system deregistration, and no paused-row restart.
-//! T7r dropped final-write CREATE leaves pending_durable, never started by
-//! reconcile. B3 terminal retry moved to terminal_retry_tests.rs; item-3/4
-//! counterfactuals are in startup_lease_tests.rs and multi_target_exit_tests.rs.
+//! T1 fresh subscription; T3 live-pause flush fault, invalid lease/system deregistration,
+//! and no paused-row restart. Start-barrier and valid-lease deferred-note behavior
+//! lives in `startup_lease_tests.rs`. T7r dropped final-write CREATE leaves
+//! pending_durable, never started by reconcile. B3 terminal retry moved to
+//! terminal_retry_tests.rs; item-3/4 counterfactuals are in startup_lease_tests.rs
+//! and multi_target_exit_tests.rs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

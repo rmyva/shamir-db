@@ -1,6 +1,8 @@
 //! An account has one name, the form a login looks for: both ways of creating
-//! one store it (#2854). A request about an account finds it under any spelling,
-//! and an account an earlier version stored in another form under its exact name.
+//! one store it (#2854). Role and flag requests resolve alternate login
+//! spellings and report the stored name; `DROP USER` requires that exact name.
+//! An account an earlier version stored in another form remains addressable by
+//! its exact stored name.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -173,17 +175,20 @@ fn drop_user(name: &str) -> BatchOp {
         .expect("build drop user")
 }
 
-async fn done(handler: &ShamirDbHandler, op: BatchOp) {
-    let response = exec_signed(handler, op).await;
-    assert!(
-        matches!(response, DbResponse::Batch { .. }),
-        "got {response:?}"
-    );
+fn batch_values(response: DbResponse, description: &str) -> Vec<DVal> {
+    let DbResponse::Batch { response } = response else {
+        panic!("{description} should return a batch reply, got {response:?}");
+    };
+    match response.results[&OpSlot(0)].records.as_slice() {
+        [QueryRecord::Result(DVal::Array(values), _)] => values.clone(),
+        records => panic!("unexpected {description} reply: {records:?}"),
+    }
 }
 
-/// Red before: each of these answered that there is no such user.
+/// Role and flag requests resolve alternate spellings, but `DROP USER` does
+/// not let an alias delete a common-form account. Exact stored spelling works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_request_about_an_account_finds_it_under_any_spelling() {
+async fn roles_and_flags_resolve_aliases_but_drop_requires_exact_stored_name() {
     let (handler, user_dir, _db) = build_handler_with_ports().await;
     let mut ids = Vec::new();
     for name in ["carol", "dave"] {
@@ -195,10 +200,18 @@ async fn a_request_about_an_account_finds_it_under_any_spelling() {
     user_dir.set_superuser("dave", true, 1).expect("superuser");
     let carol = || user_dir.state_by_user_id(&ids[0]);
 
-    done(&handler, grant("analyst", "Carol")).await;
+    let granted = exec_signed(&handler, grant("analyst", "Carol")).await;
+    assert_eq!(
+        batch_values(granted, "grant role"),
+        [DVal::String("analyst".into()), DVal::String("carol".into())]
+    );
     assert_eq!(carol().expect("carol").roles, ["analyst"]);
     let revoked = ddl::revoke_role("analyst", "CAROL").hmac("").build();
-    done(&handler, revoked.expect("build revoke role")).await;
+    let revoked = exec_signed(&handler, revoked.expect("build revoke role")).await;
+    assert_eq!(
+        batch_values(revoked, "revoke role"),
+        [DVal::String("analyst".into()), DVal::String("carol".into())]
+    );
     assert!(carol().expect("carol").roles.is_empty());
 
     let flags = [
@@ -224,19 +237,18 @@ async fn a_request_about_an_account_finds_it_under_any_spelling() {
     let state = carol().expect("carol");
     assert!(state.superuser && state.replicator);
 
-    let dropped = exec_signed(&handler, drop_user("Carol")).await;
-    let DbResponse::Batch { response } = dropped else {
-        panic!("drop Carol should succeed, got {dropped:?}");
-    };
-    let [QueryRecord::Result(DVal::Array(values), _)] =
-        response.results[&OpSlot(0)].records.as_slice()
-    else {
-        panic!(
-            "unexpected drop reply: {:?}",
-            response.results[&OpSlot(0)].records
-        );
-    };
-    assert!(matches!(values.as_slice(), [DVal::String(name), DVal::Bool(true)] if name == "carol"));
+    let alias_drop = exec_signed(&handler, drop_user("Carol")).await;
+    assert!(
+        matches!(&alias_drop, DbResponse::Error { fault } if fault.code == WireFaultCode::NotFound),
+        "DROP USER must refuse an alternate spelling instead of removing `carol`: {alias_drop:?}"
+    );
+    assert!(carol().is_some(), "the alias drop must leave carol intact");
+
+    let dropped = exec_signed(&handler, drop_user("carol")).await;
+    assert_eq!(
+        batch_values(dropped, "drop exact stored carol name"),
+        [DVal::String("carol".into()), DVal::Bool(true)]
+    );
     assert!(carol().is_none());
 }
 
@@ -249,7 +261,11 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
         .insert("Bob".to_owned(), fixture_record())
         .expect("insert");
 
-    done(&handler, grant("analyst", "Bob")).await;
+    let granted = exec_signed(&handler, grant("analyst", "Bob")).await;
+    assert_eq!(
+        batch_values(granted, "grant role to exact legacy name"),
+        [DVal::String("analyst".into()), DVal::String("Bob".into())]
+    );
     assert_eq!(
         user_dir.state_by_user_id(&old).expect("Bob").roles,
         ["analyst"]
@@ -261,18 +277,10 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
     );
 
     let dropped = exec_signed(&handler, drop_user("Bob")).await;
-    let DbResponse::Batch { response } = dropped else {
-        panic!("drop legacy account should succeed, got {dropped:?}");
-    };
-    let [QueryRecord::Result(DVal::Array(values), _)] =
-        response.results[&OpSlot(0)].records.as_slice()
-    else {
-        panic!(
-            "unexpected drop reply: {:?}",
-            response.results[&OpSlot(0)].records
-        );
-    };
-    assert!(matches!(values.as_slice(), [DVal::String(name), DVal::Bool(true)] if name == "Bob"));
+    assert_eq!(
+        batch_values(dropped, "drop exact legacy name"),
+        [DVal::String("Bob".into()), DVal::Bool(true)]
+    );
     assert!(user_dir.state_by_user_id(&old).is_none());
 
     let common_id = user_dir
@@ -302,18 +310,10 @@ async fn an_account_stored_in_another_form_is_found_by_its_exact_name() {
             .expect("build idempotent repeated drop"),
     )
     .await;
-    let DbResponse::Batch { response } = no_op else {
-        panic!("IF EXISTS must answer with a batch reply, got {no_op:?}");
-    };
-    let [QueryRecord::Result(DVal::Array(values), _)] =
-        response.results[&OpSlot(0)].records.as_slice()
-    else {
-        panic!(
-            "unexpected IF EXISTS reply: {:?}",
-            response.results[&OpSlot(0)].records
-        );
-    };
-    assert!(matches!(values.as_slice(), [DVal::String(name), DVal::Bool(false)] if name == "Bob"));
+    assert_eq!(
+        batch_values(no_op, "IF EXISTS repeated legacy drop"),
+        [DVal::String("Bob".into()), DVal::Bool(false)]
+    );
     assert!(user_dir.state_by_user_id(&common_id).is_some());
 }
 

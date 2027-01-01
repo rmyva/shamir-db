@@ -340,7 +340,7 @@ impl Client {
             builder = builder.for_user(user);
         }
         match self.roundtrip(&builder.build()).await? {
-            DbResponse::AuthKeysListed { keys } => Ok(keys),
+            DbResponse::AuthKeysListed { keys, .. } => Ok(keys),
             other => Err(ClientError::Protocol(format!(
                 "expected AuthKeysListed, got {other:?}"
             ))),
@@ -369,6 +369,7 @@ impl Client {
                 challenge_id,
                 nonce,
                 expires_at_ns,
+                ..
             } => Ok(KeyEnrollmentChallenge {
                 challenge_id,
                 nonce,
@@ -433,7 +434,7 @@ impl Client {
             builder = builder.for_user(user);
         }
         match self.roundtrip(&builder.build()).await? {
-            DbResponse::AuthKeyAdded { key } => Ok(key),
+            DbResponse::AuthKeyAdded { key, .. } => Ok(key),
             other => Err(ClientError::Protocol(format!(
                 "expected AuthKeyAdded, got {other:?}"
             ))),
@@ -451,7 +452,7 @@ impl Client {
             builder = builder.for_user(user);
         }
         match self.roundtrip(&builder.build()).await? {
-            DbResponse::AuthKeyRevoked { kid } => Ok(kid),
+            DbResponse::AuthKeyRevoked { kid, .. } => Ok(kid),
             other => Err(ClientError::Protocol(format!(
                 "expected AuthKeyRevoked, got {other:?}"
             ))),

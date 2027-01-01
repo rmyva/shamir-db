@@ -58,6 +58,8 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+- **Reply account names.** Key-administration replies append optional `user` with the stored account name; legacy replies remain accepted.
+
 ### Log, audit log and metrics by request
 - A superuser reads the server log, the audit log and the metrics with ordinary requests:
   `read_log`, `read_audit` and `server_metrics`, in the Rust client under the same names

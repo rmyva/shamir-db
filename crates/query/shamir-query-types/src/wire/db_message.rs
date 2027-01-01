@@ -844,6 +844,7 @@ pub enum DbResponse {
     AuthKeysListed {
         /// The authentication keys (public material only).
         keys: Vec<AuthKeyView>,
+        user: Option<String>,
     },
     /// Reply to [`DbRequest::BeginAuthKeyEnrollment`] — the challenge.
     AuthKeyEnrollmentChallenge {
@@ -853,16 +854,19 @@ pub enum DbResponse {
         nonce: Vec<u8>,
         /// When the challenge expires, ns since the Unix epoch.
         expires_at_ns: u64,
+        user: Option<String>,
     },
     /// Reply to [`DbRequest::AddAuthKey`] — the enrolled key view.
     AuthKeyAdded {
         /// The newly enrolled key.
         key: AuthKeyView,
+        user: Option<String>,
     },
     /// Reply to [`DbRequest::RevokeAuthKey`] — the revoked key id.
     AuthKeyRevoked {
         /// The revoked key identifier.
         kid: String,
+        user: Option<String>,
     },
     /// Reply to [`DbRequest::Logout`] and [`DbRequest::KickSessions`].
     SessionsEnded(SessionsEnded),
@@ -908,10 +912,13 @@ pub enum DbResponse {
 }
 
 /// How many sessions a logout or a kick ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionsEnded {
     /// Number of session families ended.
     pub count: u32,
+    /// Account whose sessions were ended; absent on a legacy server that omits this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 // --- FW-3 (FK1 §A.15): hand-written WireCodec for `DbResponse`. ---

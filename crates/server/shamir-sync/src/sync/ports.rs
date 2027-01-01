@@ -157,7 +157,7 @@ impl PrincipalResolver for DirectoryPorts {
 }
 
 #[cfg(test)]
-#[path = "replication/tests/ports_tests.rs"]
+#[path = "connection/support/tests/auth_ok/ports_tests.rs"]
 mod tests;
 
 #[async_trait::async_trait]

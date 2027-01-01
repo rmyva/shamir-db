@@ -315,8 +315,6 @@ type CreateUserCall = (String, Vec<String>, Option<String>);
 struct RecordingPort {
     calls: Mutex<Vec<CreateUserCall>>,
     drop_calls: Mutex<Vec<String>>,
-    /// Recorded account name for each role mutation.
-    role_calls: Mutex<Vec<(String, String, bool)>>,
     /// Opt-in state for drop-deletion proofs: whether `holder` still exists
     /// in the simulated directory. Default `false`, so every existing test
     /// keeps the old `Ok(false)` behaviour; the deletion test seeds it via
@@ -357,18 +355,10 @@ impl UserAdminPort for RecordingPort {
             Ok(false)
         }
     }
-    async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError> {
-        self.role_calls
-            .lock()
-            .unwrap()
-            .push((user.to_owned(), role.to_owned(), true));
+    async fn grant_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
         Ok(())
     }
-    async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError> {
-        self.role_calls
-            .lock()
-            .unwrap()
-            .push((user.to_owned(), role.to_owned(), false));
+    async fn revoke_role(&self, _user: &str, _role: &str) -> Result<(), PortError> {
         Ok(())
     }
     async fn set_superuser(&self, _user: &str, _on: bool) -> Result<(), PortError> {

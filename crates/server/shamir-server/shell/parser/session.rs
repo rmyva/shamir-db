@@ -473,7 +473,7 @@ pub(super) async fn guarded<T>(
 }
 
 #[cfg(test)]
-#[path = "../tests/user_drop_session_tests.rs"]
+#[path = "../tests/commands/maintenance/user_drop_session_tests.rs"]
 mod user_drop_session_tests;
 
 #[cfg(test)]

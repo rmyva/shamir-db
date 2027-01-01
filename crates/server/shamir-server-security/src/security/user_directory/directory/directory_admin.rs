@@ -53,7 +53,10 @@ impl FjallUserDirectory {
 
         let blob = match self.read_blob(username)? {
             Some(b) => b,
-            None => return Ok(false), // already absent — idempotent no-op
+            None => {
+                self.persist_sync()?;
+                return Ok(false); // already absent — idempotent no-op
+            }
         };
         let user: PersistedUser =
             strict_decode_user(&blob).map_err(|e| Error::Encoding(format!("rmp decode: {e}")))?;

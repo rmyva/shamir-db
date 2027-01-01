@@ -9,7 +9,7 @@ use super::super::common::*;
 use super::super::lifecycle::index_seek_tests::build_handler_with_sorted_index_scores;
 
 #[tokio::test]
-async fn index_seek_count_total_survives_page_size_changes_and_exact_multiple() {
+async fn index_seek_count_total_survives_page_size_changes() {
     let handler = build_handler_with_sorted_index_scores(
         &[0, 10, 20, 30, 40, 50],
         CursorLimitsCap::UNLIMITED,
@@ -30,6 +30,14 @@ async fn index_seek_count_total_survives_page_size_changes_and_exact_multiple() 
             has_more,
         } => {
             assert!(has_more);
+            assert!(
+                !page
+                    .stats
+                    .as_ref()
+                    .and_then(|stats| stats.index_used.as_deref())
+                    .is_some_and(|index| index.ends_with("_asof_keyset")),
+                "the count-total first page uses its combined count/read, not the seek arm"
+            );
             (cursor_id, page.pagination.expect("pagination info"))
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -92,9 +100,12 @@ async fn index_seek_count_total_survives_page_size_changes_and_exact_multiple() 
 }
 
 #[tokio::test]
-async fn index_seek_count_total_exact_page_multiple_has_no_spurious_empty_page() {
-    let handler =
-        build_handler_with_sorted_index_scores(&[0, 10, 20, 30], CursorLimitsCap::UNLIMITED).await;
+async fn index_seek_count_total_changed_page_size_exact_multiple_has_no_empty_page() {
+    let handler = build_handler_with_sorted_index_scores(
+        &[0, 10, 20, 30, 40, 50],
+        CursorLimitsCap::UNLIMITED,
+    )
+    .await;
     let session = alice_session();
     let query = ordered_query(&handler, &["score"]).await.count_total(true);
     let (cursor_id, has_more) = match send(
@@ -109,10 +120,19 @@ async fn index_seek_count_total_exact_page_multiple_has_no_spurious_empty_page()
             page,
             has_more,
         } => {
-            assert_eq!(
-                page.pagination.expect("pagination info").total_count,
-                Some(4)
+            assert!(has_more);
+            assert!(
+                !page
+                    .stats
+                    .as_ref()
+                    .and_then(|stats| stats.index_used.as_deref())
+                    .is_some_and(|index| index.ends_with("_asof_keyset")),
+                "the count-total first page uses its combined count/read, not the seek arm"
             );
+            let info = page.pagination.expect("pagination info");
+            assert_eq!(info.total_count, Some(6));
+            assert_eq!(info.total_pages, Some(3));
+            assert_eq!(info.page_size, Some(2));
             (cursor_id, has_more)
         }
         other => panic!("expected CursorPage, got {other:?}"),
@@ -124,9 +144,9 @@ async fn index_seek_count_total_exact_page_multiple_has_no_spurious_empty_page()
         "count_total must not hide IndexSeek eligibility"
     );
 
-    match send(&handler, &session, fetch_next_req(cursor_id, 2)).await {
+    match send(&handler, &session, fetch_next_req(cursor_id, 4)).await {
         DbResponse::CursorPage { page, has_more, .. } => {
-            assert_eq!(page.records.len(), 2);
+            assert_eq!(page.records.len(), 4);
             assert!(
                 page.stats
                     .as_ref()
@@ -139,8 +159,9 @@ async fn index_seek_count_total_exact_page_multiple_has_no_spurious_empty_page()
                 "an exact multiple must not advertise an empty page"
             );
             let info = page.pagination.expect("pagination info");
-            assert_eq!(info.total_count, Some(4));
+            assert_eq!(info.total_count, Some(6));
             assert_eq!(info.total_pages, Some(2));
+            assert_eq!(info.page_size, Some(4));
             assert!(info.has_prev);
             assert!(!info.has_next);
         }

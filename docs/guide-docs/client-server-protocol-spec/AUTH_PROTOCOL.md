@@ -807,8 +807,10 @@ Response: { "ok": {} }
 ```
 DbRequest::Logout       { other_sessions: bool }
 DbRequest::KickSessions { user: String, session: Option<u64>, hmac: Option<String> }
-Response: DbResponse::SessionsEnded { count: u32 }
+Response: DbResponse::SessionsEnded { count: u32, user: Option<String> }
 ```
+
+The appended `user` is the stored name of the account whose sessions ended, for `KickSessions` and for the caller's own `Logout` alike. It is numeric member `1`; an older server leaves it out, and clients accept such a reply.
 
 - `Logout` завершает собственную сессию, а с `other_sessions: true` — и все остальные сессии того же пользователя. Прав не требует. Ответ приходит до закрытия соединения сервером.
 - `KickSessions` — только superuser, HMAC-тег обязателен (tag `0x0024`; канонические поля: `user`, затем `session` как `0` или `1 || u64`). `session` — `session_handle` из `ListActivity` (`kind: sessions`); без него завершаются все сессии пользователя, включая потерявшие соединение (в списке их не видно). Неизвестный пользователь или `session` — `not_found`.
@@ -878,6 +880,8 @@ The new password, the key choice and its audit record are one atomic write: a fa
 Every client sends this choice as a mandatory argument: `change_password` (Rust SDK), `changePassword` (TypeScript and Node), `password change --active-keys` (admin shell). After `ChangePasswordOk` each of them reports that the session has ended.
 
 Advice: after a suspected break-in choose `revoke_all`, because a key that was added with a stolen session would otherwise survive the new password. For a routine change choose `keep_active` and look at the key list (`ListAuthKeys`, `key list` in the admin shell) for keys you do not recognise.
+
+Authentication-key administration replies (`AuthKeysListed`, `AuthKeyEnrollmentChallenge`, `AuthKeyAdded`, `AuthKeyRevoked`) carry an optional `user` too, the stored name of the account: numeric member `3` in the enrollment challenge and `1` in the others. An older server leaves it out, and clients accept such a reply.
 
 ### 12.5.1. `setSuperuser` (admin)
 

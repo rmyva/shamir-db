@@ -1296,6 +1296,12 @@
        "wire": "keys",
        "type": "Vec<AuthKeyView>",
        "serde": []
+      },
+      {
+       "name": "user",
+       "wire": "user",
+       "type": "Option<String>",
+       "serde": []
       }
      ]
     },
@@ -1328,6 +1334,12 @@
        "wire": "expires_at_ns",
        "type": "u64",
        "serde": []
+      },
+      {
+       "name": "user",
+       "wire": "user",
+       "type": "Option<String>",
+       "serde": []
       }
      ]
     },
@@ -1343,6 +1355,12 @@
        "wire": "key",
        "type": "AuthKeyView",
        "serde": []
+      },
+      {
+       "name": "user",
+       "wire": "user",
+       "type": "Option<String>",
+       "serde": []
       }
      ]
     },
@@ -1357,6 +1375,12 @@
        "name": "kid",
        "wire": "kid",
        "type": "String",
+       "serde": []
+      },
+      {
+       "name": "user",
+       "wire": "user",
+       "type": "Option<String>",
        "serde": []
       }
      ]
@@ -1847,6 +1871,20 @@
      "wire": "count",
      "type": "u32",
      "serde": []
+    },
+    {
+     "name": "user",
+     "wire": "user",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
     }
    ]
   },

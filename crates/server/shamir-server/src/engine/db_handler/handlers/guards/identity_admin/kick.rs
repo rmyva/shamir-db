@@ -97,5 +97,8 @@ pub(super) fn kick_sessions(
             count,
         ));
     }
-    DbResponse::SessionsEnded(SessionsEnded { count })
+    DbResponse::SessionsEnded(SessionsEnded {
+        user: Some(stored),
+        count,
+    })
 }

@@ -177,13 +177,6 @@ pub fn run(
     if args.user.is_empty() || args.actor.is_empty() {
         return Err(RecoveryError::EmptyArgument);
     }
-    // Refuse non-login-form admin spellings before entering or locking data.
-    if args.user.to_lowercase() != args.user
-        || crate::bootstrap::account_name(&args.user)
-            .is_ok_and(|normalized| normalized != args.user)
-    {
-        return Err(RecoveryError::NonLoginFormAdmin(args.user.clone()));
-    }
     // Before the lock: nothing is opened or created until this passes.
     let access = enter(DataUse::Existing(data_dir))?;
     let data_dir = access.path().unwrap_or(data_dir);
@@ -217,14 +210,14 @@ fn reset_access(
         .user_id(user)
         .and_then(|id| directory.state_by_user_id(&id))
         .ok_or_else(unknown)?;
-    if !is_login_form_name(user) && !state.disabled {
-        return Err(RecoveryError::NonLoginFormAdmin(user.to_string()));
-    }
     if !state.superuser {
         return Err(RecoveryError::NotSuperuser(user.to_string()));
     }
     if state.disabled {
         return Err(RecoveryError::Disabled(user.to_string()));
+    }
+    if !is_login_form_name(user) {
+        return Err(RecoveryError::NonLoginFormAdmin(user.to_string()));
     }
     let meta = open_existing(data_dir.join("server_meta"))?;
     // Verified before any record changes: a broken history refuses.

@@ -101,12 +101,18 @@ async fn valid_lease_refusal_persists_its_current_reason_then_clears_on_start() 
         "refusal must not kill the live owner"
     );
 
+    let live_lease = follower
+        .subscription_lease("sub_a")
+        .expect("live lease before supervisor shutdown");
+    assert!(live_lease.valid.load(Ordering::Acquire));
     sup_a.stop_all().await;
-    assert_eq!(
-        follower
-            .subscription_lease("sub_a")
-            .map(|lease| lease.valid.load(std::sync::atomic::Ordering::Acquire)),
-        Some(false)
+    assert!(
+        !live_lease.valid.load(Ordering::Acquire),
+        "shutdown must invalidate the retained live lease"
+    );
+    assert!(
+        follower.subscription_lease("sub_a").is_none(),
+        "shutdown must remove the lease from the registry"
     );
     sup_b.reconcile().await;
     sup_b.wait_for_subscription("sub_a").await;
@@ -159,6 +165,17 @@ async fn a_deferred_note_from_an_old_generation_cannot_replace_current_status() 
         status_note(sub_row(&follower, "sub_a").await).as_deref(),
         Some("start deferred: current reason")
     );
+
+    run_op(
+        &follower,
+        alter_subscription("sub_a")
+            .pause()
+            .build()
+            .expect("build pause subscription"),
+    )
+    .await;
+    sup.reconcile().await;
+    assert_eq!(status_note(sub_row(&follower, "sub_a").await), None);
 }
 
 /// Polls `op` until its quiesce has invalidated the lease (the catalogue reads
@@ -294,12 +311,12 @@ async fn a_failed_start_is_shown_until_a_start_succeeds() {
             note(&follower).await.as_deref(),
             Some("start failed: profile 'prof_a' does not cover bound destination 'app/main'")
         );
+        wait_until_lease_gone(&follower, "sub_a").await;
     }
     assert_eq!(
         sub_state(&follower, "sub_a").await.as_deref(),
         Some("active")
     );
-    wait_until_lease_gone(&follower, "sub_a").await;
 
     run_op(
         &follower,

@@ -500,6 +500,9 @@ function sessionsEnded(r: Record<string, unknown>): number {
   if (r.kind !== 'sessions_ended' || typeof r.count !== 'number') {
     throw new Error(`unexpected DbResponse kind for a session request: ${String(r.kind)}`);
   }
+  if (r.user !== undefined && r.user !== null && typeof r.user !== 'string') {
+    throw new Error('unexpected stored account on a session reply');
+  }
   return r.count;
 }
 

@@ -620,16 +620,13 @@ impl ServerMetaStore {
     pub(crate) fn bootstrap_token_file_record(
         &self,
     ) -> Result<Option<(PathBuf, [u8; 32])>, MetaError> {
-        let Some((path, hash)) = self
-            .read_blob::<PersistedBootstrap>(KEY_BOOTSTRAP)?
-            .and_then(|p| Some((p.bootstrap_token_path?, p.bootstrap_token_hash?)))
-        else {
-            return Ok(None);
-        };
-        let hash = hash.as_slice().try_into().map_err(|_| {
-            MetaError::Encoding("bootstrap token hash must contain exactly 32 bytes".into())
-        })?;
-        Ok(Some((path, hash)))
+        self.read_blob::<PersistedBootstrap>(KEY_BOOTSTRAP)?
+            .and_then(|p| p.bootstrap_token_path.zip(p.bootstrap_token_hash))
+            .map(|(path, hash)| hash.as_slice().try_into().map(|hash| (path, hash)))
+            .transpose()
+            .map_err(|_| {
+                MetaError::Encoding("bootstrap token hash must contain exactly 32 bytes".into())
+            })
     }
 
     /// True iff a bootstrap-token hash is present AND its expiry has

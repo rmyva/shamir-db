@@ -7,7 +7,6 @@ use shamir_connect::common::scram::DerivedKeys;
 use shamir_connect::common::time::UnixNanos;
 use tempfile::TempDir;
 
-use crate::boot::superuser_recovery::{run, RecoveryError, SuperuserRecoveryArgs};
 use crate::bootstrap::{
     ensure_superuser, password_verifier, rotate_bootstrap_credential_to_random, BootstrapOutcome,
     BootstrapPolicy, BOOTSTRAP_TOKEN_FILE, DEFAULT_BOOTSTRAP_NAME,
@@ -467,6 +466,13 @@ fn a_first_superuser_whose_flush_fails_keeps_usable_token_and_record() {
         .expect("existing account");
     let token_password =
         fs::read(&token_path).expect("token survives committed account flush failure");
+    let (recorded_path, recorded_hash) = meta
+        .bootstrap_token_file_record()
+        .expect("read committed token record")
+        .expect("token record survives account flush failure");
+    assert_eq!(recorded_path, token_path);
+    assert_eq!(recorded_hash, sha256(&token_password));
+    assert!(meta.bootstrap_token_active());
     let by_token = DerivedKeys::derive(&token_password, &existing.salt, &existing.kdf_params)
         .expect("derive token");
     assert_eq!(existing.stored_key.0, by_token.stored_key.0);
@@ -523,8 +529,14 @@ fn orphan_token_restart_replaces_only_its_matching_file_and_record() {
         b"operator-owned replacement"
     );
     assert_eq!(meta.bootstrap_username().as_deref(), Some("removed-user"));
-    assert!(user_dir.user_id("replacement-admin").is_none());
+    let tracked = meta
+        .bootstrap_token_file_record()
+        .expect("orphan token record remains readable")
+        .expect("orphan token record remains active");
+    assert_eq!(tracked.0, token_path);
+    assert_eq!(tracked.1, sha256(old_token.as_bytes()));
     assert!(meta.bootstrap_token_active());
+    assert!(user_dir.user_id("replacement-admin").is_none());
 
     // Restoring the exact file proves it belongs to the orphan record. A new
     // token may then replace that file and its lifecycle record as one restart.
@@ -553,6 +565,13 @@ fn orphan_token_restart_replaces_only_its_matching_file_and_record() {
         meta.bootstrap_username().as_deref(),
         Some("replacement-admin")
     );
+    let (recorded_path, recorded_hash) = meta
+        .bootstrap_token_file_record()
+        .expect("read replacement token record")
+        .expect("replacement record is active");
+    assert_eq!(recorded_path, token_path);
+    assert_eq!(recorded_hash, sha256(new_token.as_bytes()));
+    let replacement_record_before = (recorded_path.clone(), recorded_hash);
     assert!(meta.bootstrap_token_active());
     assert!(user_dir.user_id("replacement-admin").is_some());
 
@@ -570,9 +589,13 @@ fn orphan_token_restart_replaces_only_its_matching_file_and_record() {
     );
     assert!(matches!(
         live_refused,
-        Err(crate::bootstrap::BootstrapError::TokenOutstanding(_))
+        Ok(BootstrapOutcome::SuperuserExists { names, .. }) if names == ["replacement-admin"]
     ));
     assert_eq!(fs::read(&token_path).unwrap(), record_before);
+    assert_eq!(
+        meta.bootstrap_token_file_record().unwrap(),
+        Some(replacement_record_before)
+    );
     assert_eq!(
         meta.bootstrap_username().as_deref(),
         Some("replacement-admin")
@@ -757,7 +780,8 @@ fn legacy_superuser_blocks_bootstrap_from_creating_another_right() {
 #[test]
 fn legacy_admin_is_reported_without_creating_a_login_form_account() {
     let dir = TempDir::new().unwrap();
-    let user_dir = FjallUserDirectory::open(dir.path().join("users.redb")).unwrap();
+    let users_path = dir.path().join("users");
+    let user_dir = FjallUserDirectory::open(&users_path).unwrap();
     user_dir
         .insert_superuser(
             "Admin".into(),
@@ -783,8 +807,15 @@ fn legacy_admin_is_reported_without_creating_a_login_form_account() {
             && disabled_names.is_empty()
             && non_login_names == ["Admin"]
     ));
-    assert!(user_dir.user_id("admin").is_none());
+    assert_eq!(user_dir.user_id("admin"), None);
     assert_eq!(user_dir.superuser_names().unwrap(), ["Admin"]);
+    let admin_id = user_dir.user_id("Admin").expect("legacy admin id");
+    let before_state = user_dir
+        .state_by_user_id(&admin_id)
+        .expect("legacy admin state");
+    let before_record = user_dir
+        .lookup_by_name("Admin")
+        .expect("legacy admin record");
 
     let config = KdfConfig {
         memory_kb: fast_kdf().memory_kb,
@@ -792,17 +823,74 @@ fn legacy_admin_is_reported_without_creating_a_login_form_account() {
         parallelism: fast_kdf().parallelism,
         argon2_version: fast_kdf().argon2_version,
     };
-    let missing = TempDir::new().expect("empty target");
-    let recovery_args = SuperuserRecoveryArgs {
+    let recovery_args = crate::boot::superuser_recovery::SuperuserRecoveryArgs {
         user: "Admin".into(),
         actor: "test-operator".into(),
     };
-    let no_side_effects = run(missing.path(), &recovery_args, &config, || true);
+    let meta_path = dir.path().join("server_meta");
+    let meta = ServerMetaStore::open_or_init(&meta_path).unwrap();
+    let before_meta = (
+        meta.created_at_ns(),
+        meta.last_started_at_ns(),
+        meta.bootstrap_token_active(),
+        meta.bootstrap_username(),
+        meta.bootstrap_token_file_record().unwrap(),
+        meta.superuser_ever_existed(),
+    );
+    drop(meta);
+    drop(user_dir);
+
+    let refused =
+        crate::boot::superuser_recovery::run(dir.path(), &recovery_args, &config, || true);
     assert!(matches!(
-        no_side_effects,
-        Err(RecoveryError::NonLoginFormAdmin(_))
+        refused,
+        Err(crate::boot::superuser_recovery::RecoveryError::NonLoginFormAdmin(name)) if name == "Admin"
     ));
-    assert!(missing.path().read_dir().unwrap().next().is_none());
+
+    let reopened_users = FjallUserDirectory::open(&users_path).unwrap();
+    assert_eq!(reopened_users.user_id("Admin"), Some(admin_id));
+    assert_eq!(reopened_users.user_id("admin"), None);
+    assert_eq!(reopened_users.superuser_names().unwrap(), ["Admin"]);
+    let after_state = reopened_users
+        .state_by_user_id(&admin_id)
+        .expect("legacy admin remains");
+    assert_eq!(after_state.username, before_state.username);
+    assert_eq!(after_state.roles, before_state.roles);
+    assert_eq!(after_state.superuser, before_state.superuser);
+    assert_eq!(after_state.replicator, before_state.replicator);
+    assert_eq!(after_state.database, before_state.database);
+    assert_eq!(after_state.credential_epoch, before_state.credential_epoch);
+    assert_eq!(
+        after_state.password_login_disabled,
+        before_state.password_login_disabled
+    );
+    assert_eq!(
+        after_state.credentials_quarantined,
+        before_state.credentials_quarantined
+    );
+    assert_eq!(after_state.disabled, before_state.disabled);
+    assert_eq!(
+        after_state.tickets_invalid_before_ns,
+        before_state.tickets_invalid_before_ns
+    );
+    let after_record = reopened_users
+        .lookup_by_name("Admin")
+        .expect("legacy admin record remains");
+    assert_eq!(after_record.salt, before_record.salt);
+    assert_eq!(after_record.stored_key.0, before_record.stored_key.0);
+    assert_eq!(*after_record.server_key, *before_record.server_key);
+
+    drop(reopened_users);
+    let reopened_meta = crate::server_meta::open_existing(&meta_path).unwrap();
+    assert_eq!(reopened_meta.created_at_ns(), before_meta.0);
+    assert_eq!(reopened_meta.last_started_at_ns(), before_meta.1);
+    assert_eq!(reopened_meta.bootstrap_token_active(), before_meta.2);
+    assert_eq!(reopened_meta.bootstrap_username(), before_meta.3);
+    assert_eq!(
+        reopened_meta.bootstrap_token_file_record().unwrap(),
+        before_meta.4
+    );
+    assert_eq!(reopened_meta.superuser_ever_existed(), before_meta.5);
 }
 
 /// What a start that stopped between two writes left behind in earlier versions:

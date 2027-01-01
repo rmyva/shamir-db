@@ -153,7 +153,17 @@ fn a_privileged_run_resets_the_named_superuser_only() {
     let second = record(temp.path(), "second");
     let reader = record(temp.path(), "reader");
     let old_root = record(temp.path(), "root");
-    std::fs::write(temp.path().join(BOOTSTRAP_TOKEN_FILE), "dead").expect("old token file");
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let old_token = "C".repeat(43);
+    std::fs::write(&token_file, old_token.as_bytes()).expect("tracked token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            "root",
+            shamir_connect::common::crypto::sha256(old_token.as_bytes()),
+            u64::MAX,
+            token_file.clone(),
+        )
+        .expect("tracked token record");
 
     let report = run(temp.path(), &args("root"), &kdf_config(), || true).expect("recovery");
 
@@ -365,6 +375,15 @@ fn recovery_replaces_an_orphaned_token_record_and_only_its_matching_file() {
     assert_eq!(report.user, "root");
     assert_ne!(report.token.as_bytes(), orphan_token.as_bytes());
     assert!(!token_file.exists(), "the matched orphan file is retired");
+    let tracked = meta(temp.path())
+        .bootstrap_token_file_record()
+        .expect("read new token record")
+        .expect("new record is active");
+    assert_eq!(tracked.0, token_file);
+    assert_eq!(
+        tracked.1,
+        shamir_connect::common::crypto::sha256(report.token.as_bytes())
+    );
     assert_eq!(
         meta(temp.path()).bootstrap_username().as_deref(),
         Some("root")
@@ -402,13 +421,43 @@ fn recovery_does_not_delete_unrelated_orphan_token_file() {
 
 #[test]
 fn recovery_refuses_legacy_non_login_admin_without_side_effects() {
-    let empty = TempDir::new().expect("empty target");
-    let refused = run(empty.path(), &args("Admin"), &kdf_config(), || true);
+    let temp = data_dir();
+    let token_before = meta(temp.path())
+        .read_bootstrap_token_state(0)
+        .expect("token state");
+    let legacy = password_verifier(b"legacy password", &kdf_params()).expect("verifier");
+    users(temp.path())
+        .insert_superuser("Admin".into(), legacy)
+        .expect("legacy admin");
+
+    let legacy_before = record(temp.path(), "Admin");
+    let refused = run(temp.path(), &args("Admin"), &kdf_config(), || true);
+
     assert!(matches!(
         refused,
         Err(RecoveryError::NonLoginFormAdmin(name)) if name == "Admin"
     ));
-    assert!(snapshot(empty.path()).is_empty());
+    let legacy_after = record(temp.path(), "Admin");
+    assert_eq!(legacy_after.salt, legacy_before.salt);
+    assert_eq!(legacy_after.stored_key.0, legacy_before.stored_key.0);
+    let directory = users(temp.path());
+    assert_eq!(
+        directory.stored_name("Admin").unwrap().as_deref(),
+        Some("Admin")
+    );
+    assert!(directory.stored_name("admin").unwrap().is_none());
+    assert!(
+        directory
+            .state_by_user_id(&directory.user_id("Admin").expect("legacy ID remains"))
+            .expect("legacy state remains")
+            .superuser
+    );
+    let token_after = meta(temp.path())
+        .read_bootstrap_token_state(0)
+        .expect("token state unchanged");
+    assert_eq!(token_after.active, token_before.active);
+    assert_eq!(token_after.username, token_before.username);
+    assert_eq!(token_after.expired, token_before.expired);
 }
 
 #[test]

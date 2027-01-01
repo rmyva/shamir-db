@@ -322,7 +322,7 @@ impl ShamirClient {
 
 fn encode_sessions_ended(count: u32) -> Result<Buffer> {
     encode_wire_buffer(
-        &DbResponse::SessionsEnded(SessionsEnded { count }),
+        &DbResponse::SessionsEnded(SessionsEnded { user: None, count }),
         "encode sessions_ended response",
     )
 }

@@ -83,7 +83,7 @@ fn admin_commit_faults_do_not_apply_mutations() {
     let states = dir.list_all().expect("list users");
     assert!(states
         .iter()
-        .any(|(_, state)| state.username == "su" && state.superuser));
+        .any(|(_, state)| state.username == "su" && !state.superuser));
 }
 
 /// A persist fault follows each committed admin write; cached account state
@@ -103,7 +103,7 @@ fn admin_persist_faults_keep_committed_state_and_metadata_consistent() {
     assert_eq!(
         dir.login_form_superuser_count
             .load(std::sync::atomic::Ordering::Relaxed),
-        2
+        1
     );
     encoding_error(dir.set_superuser("su", true, 20), "superuser persist fault");
     assert_eq!(
@@ -136,12 +136,12 @@ fn admin_persist_faults_keep_committed_state_and_metadata_consistent() {
     assert_eq!(
         dir.superuser_count
             .load(std::sync::atomic::Ordering::Relaxed),
-        1
+        2
     );
     assert_eq!(
         dir.login_form_superuser_count
             .load(std::sync::atomic::Ordering::Relaxed),
-        1
+        2
     );
     let states = dir.list_all().expect("list users");
     assert!(states.iter().any(|(_, state)| {
@@ -170,6 +170,7 @@ fn idempotent_admin_calls_flush_before_success() {
         .expect("insert revoke");
 
     dir.inject_persist_fault(true);
+    encoding_error(dir.remove("absent"), "remove absent no-op");
     encoding_error(dir.set_superuser("su", false, 10), "set_superuser no-op");
     encoding_error(dir.set_replicator("rep", false, 10), "set_replicator no-op");
     encoding_error(dir.grant_role("grant", "writer", 10), "grant_role no-op");

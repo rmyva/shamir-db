@@ -10,7 +10,7 @@ import { NodePlatform } from '../../../../platform/node.js';
 import { canonicalDbRequest, signCanonical } from '../../../protocol/hmac.js';
 import { LoggedOutError, ShamirDbError } from '../../../support/errors.js';
 import { decodeDbRequest, encodeDbRequest } from '../../../support/wire-dict/root/request.js';
-import { decodeDbResponse } from '../../../support/wire-dict/root/response.js';
+import { decodeDbResponse, encodeDbResponse } from '../../../support/wire-dict/root/response.js';
 import { fixture } from '../../../visibility/__tests__/fixture.js';
 import { kickSessions, logout } from '../admin.js';
 
@@ -40,7 +40,10 @@ describe('session-ending wire frames', () => {
       expect(Array.from(encodeDbRequest(request as never)), name).toEqual(Array.from(vector(name)));
       expect((decodeDbRequest(vector(name)) as { op: string }).op).toBe((request as { op: string }).op);
     }
-    expect(decodeDbResponse(vector('dbresponse-sessions-ended'))).toMatchObject({ kind: 'sessions_ended', count: 2 });
+    const legacy = decodeDbResponse(vector('dbresponse-sessions-ended'));
+    expect(legacy).toMatchObject({ kind: 'sessions_ended', count: 2, user: null });
+    const appended = { kind: 'sessions_ended', count: 2, user: 'alice' };
+    expect(decodeDbResponse(encodeDbResponse(appended as never))).toMatchObject(appended);
   });
 });
 
@@ -52,7 +55,7 @@ describe('ShamirClient.logout', () => {
     const before = await proofOf(state.holder.prove(probe));
     const pending = f.client.logout({ otherSessions: true });
     expect(await f.nextRequest()).toStrictEqual({ op: 'logout', other_sessions: true });
-    f.respond({ kind: 'sessions_ended', count: 3 });
+    f.respond({ kind: 'sessions_ended', count: 3, user: null });
     expect(await pending).toBe(3);
 
     expect(Array.from(f.client.sessionId())).toEqual(new Array(32).fill(0));
@@ -82,7 +85,7 @@ describe('ShamirClient.kickSessions', () => {
       expect(sent).toMatchObject({ op: 'kick_sessions', user: 'bob' });
       expect(BigInt(sent.session as number | bigint)).toBe(9n);
       expect(sent.hmac).toBe(signCanonical(NodePlatform, f.client.sessionId(), canonical));
-      f.respond({ kind: 'sessions_ended', count: 1 });
+      f.respond({ kind: 'sessions_ended', count: 1, user: 'bob' });
       expect(await pending).toBe(1);
     } finally {
       await f.client.close();
@@ -101,7 +104,7 @@ describe('ShamirClient.close', () => {
     (own.client as unknown as { _endsOnClose: boolean })._endsOnClose = true;
     const closing = own.client.close();
     expect(await own.nextRequest()).toStrictEqual({ op: 'logout', other_sessions: false });
-    own.respond({ kind: 'sessions_ended', count: 1 });
+    own.respond({ kind: 'sessions_ended', count: 1, user: null });
     await closing;
   });
 });

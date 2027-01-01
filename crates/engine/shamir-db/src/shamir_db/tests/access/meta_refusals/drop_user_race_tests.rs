@@ -229,7 +229,7 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
         gate: gate.clone(),
         dropped: dropped.clone(),
         victim: alice,
-        calls: drop_calls,
+        calls: drop_calls.clone(),
     });
     let shamir = ShamirDb::init_memory()
         .await
@@ -335,6 +335,11 @@ async fn drop_user_racing_concurrent_object_creation_must_not_leave_an_orphaned_
         "defect: DROP USER was refused even though it held the ownership gate \
                  exclusive across the whole owned-objects check and port drop",
     );
+    assert_eq!(
+        drop_calls.load(Ordering::SeqCst),
+        1,
+        "the exact-name drop must reach the port exactly once"
+    );
 
     // Required outcome 2: the create must be REFUSED with the owner-liveness
     // message. The admin create-table handler maps the inner `DbError` to an
@@ -384,7 +389,7 @@ async fn drop_user_alternate_spelling_resolves_once_under_the_ownership_gate() {
     let ownership_gate = Arc::clone(shamir.ownership_gate());
     let shamir = shamir
         .with_principal_resolver(Arc::new(CountingResolver {
-            dropped: DroppedDirectory::default(),
+            dropped: dropped.clone(),
             ownership_gate,
             name_resolutions: name_resolutions.clone(),
             resolved_under_gate: resolved_under_gate.clone(),

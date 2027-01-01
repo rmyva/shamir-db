@@ -230,12 +230,10 @@ async fn drop_user_of_a_resolvable_principal_still_reaches_the_port() {
         .with_user_admin_port(port.clone() as Arc<dyn UserAdminPort>)
         .with_principal_resolver(Arc::new(KnownNames(BTreeSet::from(["holder"]))));
 
-    let req = one_op(ddl::drop_user("Holder").hmac("dummy").build().unwrap());
-    let error = shamir
+    let req = one_op(ddl::drop_user("holder").hmac("dummy").build().unwrap());
+    shamir
         .execute_as(Actor::System, "testdb", &req)
         .await
-        .expect_err("alternate login-form spelling cannot delete a different stored name");
-    assert_eq!(error.code(), Some("not_found"));
-    assert!(error.to_string().contains("holder"), "{error}");
-    assert!(port.drop_calls().is_empty());
+        .expect("exact stored spelling reaches the port");
+    assert_eq!(port.drop_calls(), ["holder"]);
 }

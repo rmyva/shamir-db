@@ -354,8 +354,9 @@ const PAYLOAD_READERS: RootPayloadReaders = {
   // The `as_of_visibility_timeout` payload carries the same fault map.
   'as_of_visibility_timeout': (reader: StrictReader) => readAsOfVisibilityTimeout(reader),
 };
+const PAYLOAD_SKIP_NONE = new Set(['auth_keys_listed.user', 'auth_key_enrollment_challenge.user', 'auth_key_added.user', 'auth_key_revoked.user']);
 const PAYLOAD_ENCODERS: RootPayloadEncoders = {
-  ...payloadEncodersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET),
+  ...payloadEncodersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET, PAYLOAD_SKIP_NONE),
   ...payloadEnumEncodersFromTables(PAYLOAD_ENUM_TABLES, SLICE_CODEC, DEPTH_BUDGET),
   'error': (writer: WireWriter, value: Record<string, unknown>) => writeWireFault(writer, value),
   'as_of_visibility_timeout': (writer: WireWriter, value: Record<string, unknown>) => writeAsOfVisibilityTimeout(writer, value),
