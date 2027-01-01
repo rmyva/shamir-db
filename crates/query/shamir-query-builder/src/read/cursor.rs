@@ -28,6 +28,32 @@
 use shamir_query_types::read::{ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbRequest, CURRENT_QUERY_LANG_VERSION};
 
+use super::query::QueryBuildError;
+
+/// Refuse a query no cursor can read: one with a `limit`, `offset`, `page` or
+/// `after` of its own. The server refuses it too.
+pub fn check_cursor_query(query: &ReadQuery) -> Result<(), QueryBuildError> {
+    if query.pagination.is_none() {
+        Ok(())
+    } else {
+        Err(QueryBuildError::PageOnCursor)
+    }
+}
+
+/// [`create_cursor`] after [`check_cursor_query`]: a query with a page of its
+/// own is refused here instead of by the server.
+pub fn try_create_cursor(
+    db: impl Into<String>,
+    query: impl Into<ReadQuery>,
+    page_size: u32,
+    repo: &str,
+    incarnation: [u8; 16],
+) -> Result<DbRequest, QueryBuildError> {
+    let query = query.into();
+    check_cursor_query(&query)?;
+    Ok(create_cursor(db, query, page_size, repo, incarnation))
+}
+
 /// Build a [`DbRequest::CreateCursor`] — opens a server-side cursor over
 /// `query` on database `db`, with `page_size` bounding the first (and, by
 /// default, every subsequent) page.
@@ -38,6 +64,9 @@ use shamir_query_types::wire::{CursorId, DbRequest, CURRENT_QUERY_LANG_VERSION};
 /// The §B.6 scope fence is derived locally from `(repo, incarnation)` and
 /// names exactly the read's target repo — the caller does not assemble the
 /// scope list itself.
+///
+/// The query is taken as it is; [`try_create_cursor`] refuses one with a page
+/// of its own.
 pub fn create_cursor(
     db: impl Into<String>,
     query: impl Into<ReadQuery>,

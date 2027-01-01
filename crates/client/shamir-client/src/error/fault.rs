@@ -293,7 +293,11 @@ fn leaf_summary(fault: &shamir_query_types::wire::WireFault) -> String {
 /// The fault of a reply when it says more than its code: a field path, nested
 /// faults or the refused operation.
 pub(crate) fn detailed_fault(fault: Box<WireFault>) -> Option<Box<WireFault>> {
-    (fault.path.is_some() || fault.faults.is_some() || fault.op_trace.is_some()).then_some(fault)
+    (fault.repo.is_some()
+        || fault.path.is_some()
+        || fault.faults.is_some()
+        || fault.op_trace.is_some())
+    .then_some(fault)
 }
 
 /// Typed `WireFault` rendering (FK1 §15): the SDK renders prose locally

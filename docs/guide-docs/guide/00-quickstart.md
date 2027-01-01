@@ -21,12 +21,7 @@ printf '%s\n' "$PW" | ./target/release/shamir-server --config db.ktav --bootstra
 * On first start the server itself creates: the data directory, a self-signed TLS
   certificate, the durable store `default` → repository `main`, and the bootstrap
   admin `admin` with the given password.
-* Without `--bootstrap-password` the server generates a one-time token, writes it to
-  `data_dir/bootstrap_token.txt` (or to `--bootstrap-token-path`) and logs (WARN)
-  only the **path** to the file. After the first login the token stops working — set
-  your password in the same session: an ordinary password change where the "old
-  password" is the token itself ([07 · Operations](07-operations.md)). The token is
-  created only in a directory that has no superuser yet.
+- **Without `--bootstrap-password`,** the server generates a one-time token, writes it to `data_dir/bootstrap_token.txt` (or `--bootstrap-token-path`) and logs only the path at WARN. The token stops working after first login; set a known password in that same token-authenticated session. A failed account flush can leave both the token file and record because the account may already have been durably written. On a later boot, an orphan record can be replaced only if its tracked file is absent or if the file is at the default path and still matches the recorded digest. Changed or unrelated file contents are preserved and make bootstrap refuse. An existing account/token owner is never overwritten.
 
 The TS client connects over WebSocket to the browser profile
 (`/shamir/v1/browser`, `tls_no_export`), so the minimal `db.ktav` for this

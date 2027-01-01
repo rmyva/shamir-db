@@ -3,6 +3,8 @@
 use serde_json::{json, Value};
 use shamir_query_builder::ddl;
 use shamir_query_types::admin::GroupRef;
+use shamir_query_types::read::receipts::UserDirectoryEntry;
+use shamir_server::bootstrap::account_name;
 use zeroize::Zeroizing;
 
 use super::plan::{routing, send, Guard, Plan, Refusal, Reply, Work};
@@ -11,6 +13,10 @@ use crate::shell::output::{self, ShellError};
 
 /// Longest accepted account, role or group name, in bytes.
 const MAX_NAME_BYTES: usize = 255;
+
+#[cfg(test)]
+#[path = "../../tests/commands/access/manage_user_drop_tests.rs"]
+mod user_drop_tests;
 
 /// The state of an account flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -139,6 +145,26 @@ pub(in crate::shell) enum UserWork {
     },
 }
 
+/// Resolve the exact or login-form spelling to the account directory entry.
+fn stored_user_name(users: &[UserDirectoryEntry], requested: &str) -> Option<String> {
+    let exact = users.iter().find(|user| user.name == requested);
+    let login_form = account_name(requested)
+        .ok()
+        .and_then(|normalized| users.iter().find(|user| user.name == normalized));
+    exact.or(login_form).map(|user| user.name.clone())
+}
+
+/// Reads stored spelling before the interactive confirmation. `None` is an
+/// ordinary absent target, retained for `--if-exists` handling.
+pub(in crate::shell) async fn resolve_drop(
+    client: &SessionClient,
+    db: &str,
+    requested: &str,
+) -> Result<Option<String>, ShellError> {
+    let users = client.sdk().list_users(db).await.map_err(request_error)?;
+    Ok(stored_user_name(&users, requested))
+}
+
 fn valid(names: &[&str]) -> Result<(), ShellError> {
     let bad = |name: &&str| {
         name.is_empty() || name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control)
@@ -207,19 +233,17 @@ impl UserCli {
                 yes,
             } => {
                 valid(&[&name])?;
-                let loss = format!(
-                    "the account {name}: its password, login keys and role grants; it can no longer \
-                     log in"
-                );
-                let mut drop = ddl::drop_user(name).hmac(String::new());
-                if if_exists {
-                    drop = drop.if_exists();
-                }
+                let op = ddl::drop_user(name.clone()).hmac(String::new());
+                let op = if if_exists { op.if_exists() } else { op };
                 Plan::admin(
                     id,
                     "DropUser",
-                    Guard::Destroy { yes, loss },
-                    drop.build().map_err(|_| ShellError::Usage)?,
+                    Guard::UserDrop {
+                        yes,
+                        requested: name,
+                        if_exists,
+                    },
+                    op.build().map_err(|_| ShellError::Usage)?,
                     Reply::Fields("drop_user"),
                 )
             }
@@ -391,7 +415,8 @@ impl UserWork {
             } => {
                 let password = password.ok_or(ShellError::InvalidSecret)?;
                 let text = std::str::from_utf8(&password).map_err(|_| ShellError::InvalidSecret)?;
-                let shown = output::sanitize(&name);
+                // The server stores this form.
+                let shown = output::sanitize(account_name(&name).as_ref().unwrap_or(&name));
                 match database {
                     None => {
                         let secret = Zeroizing::new(text.to_owned());
@@ -414,19 +439,25 @@ impl UserWork {
                 }
             }
             Self::Superuser { name, on } => {
-                sdk.set_superuser(&name, on).await.map_err(request_error)?;
-                Ok(json!({ "user": output::sanitize(&name), "superuser": on }))
+                let shown = sdk
+                    .set_superuser_stored_name(&name, on)
+                    .await
+                    .map_err(request_error)?;
+                Ok(json!({ "user": output::sanitize(&shown), "superuser": on }))
             }
             Self::Replicator { name, on } => {
-                sdk.set_replicator(&name, on).await.map_err(request_error)?;
-                Ok(json!({ "user": output::sanitize(&name), "replicator": on }))
+                let shown = sdk
+                    .set_replicator_stored_name(&name, on)
+                    .await
+                    .map_err(request_error)?;
+                Ok(json!({ "user": output::sanitize(&shown), "replicator": on }))
             }
             Self::Member { group, user, add } => {
                 let db = routing(db)?;
                 let users = sdk.list_users(db).await.map_err(request_error)?;
-                let principal = users
-                    .iter()
-                    .find(|entry| entry.name == user)
+                let named = |name: &str| users.iter().find(|entry| entry.name == name);
+                let principal = named(&user)
+                    .or_else(|| named(&account_name(&user).ok()?))
                     .map(|entry| entry.principal64)
                     .ok_or(ShellError::UnknownPrincipal)?;
                 let target = GroupRef::Name {

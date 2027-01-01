@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -134,17 +135,66 @@ impl<'de> Visitor<'de> for FieldIdVisitor {
     }
 }
 
+/// Dictionary incarnation from which a typed field path was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct FieldIdDictionaryOrigin {
+    /// Database of the dictionary.
+    pub database: String,
+    /// Repository of the dictionary.
+    pub repo: String,
+    /// Server-issued dictionary incarnation.
+    pub incarnation: [u8; 16],
+}
+
 /// An ordered, nonempty path of repository-published field identifiers.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub struct IdPath(Vec<FieldId>);
+#[derive(Debug, Clone)]
+pub struct IdPath(
+    Vec<FieldId>,
+    /// Client-side origin metadata for schema rules. It is not encoded and is
+    /// ignored by equality and hashing; clones retain it for safe reuse.
+    Option<Box<FieldIdDictionaryOrigin>>,
+);
+
+impl PartialEq for IdPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for IdPath {}
+
+impl Hash for IdPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl Serialize for IdPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
 
 impl IdPath {
     pub fn new(segments: Vec<FieldId>) -> Option<Self> {
-        (!segments.is_empty()).then_some(Self(segments))
+        (!segments.is_empty()).then_some(Self(segments, None))
     }
 
     pub fn segments(&self) -> &[FieldId] {
         &self.0
+    }
+
+    /// Client-only origin metadata for schema rules. Never serialized.
+    #[doc(hidden)]
+    pub fn dictionary_origin(&self) -> Option<&FieldIdDictionaryOrigin> {
+        self.1.as_deref()
+    }
+
+    /// Attach the dictionary that supplied a typed schema rule.
+    #[doc(hidden)]
+    pub fn set_dictionary_origin(&mut self, origin: FieldIdDictionaryOrigin) {
+        self.1 = Some(Box::new(origin));
     }
 }
 

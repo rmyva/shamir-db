@@ -146,10 +146,24 @@ fn prepare<'a>(
     };
 
     let target = match for_user {
-        None => ResolvedTarget {
-            user_id: ctx.session.user_id,
-            username: ctx.session.username.clone(),
-        },
+        None => {
+            let Some(state) = admin.user_dir.state_by_user_id(&ctx.session.user_id) else {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            };
+            if state.username != ctx.session.username {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            }
+            ResolvedTarget {
+                user_id: ctx.session.user_id,
+                username: state.username,
+            }
+        }
         Some(name) => {
             let normalized = match NormalizedUsername::from_raw(name) {
                 Ok(n) => n,
@@ -160,27 +174,54 @@ fn prepare<'a>(
                     )));
                 }
             };
-            if normalized.as_str() == ctx.session.username {
+            let stored_name = match admin.user_dir.stored_name(name) {
+                Ok(Some(stored_name)) => stored_name,
+                Ok(None) => {
+                    return Err(Box::new(crate::db_handler::db_error_response(
+                        "not_found",
+                        "unknown user",
+                    )));
+                }
+                Err(error) => return Err(Box::new(map_dir_error(&error))),
+            };
+            let Some(user_id) = admin.user_dir.user_id(&stored_name) else {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            };
+            let Some(state) = admin.user_dir.state_by_user_id(&user_id) else {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            };
+            if state.username != stored_name {
+                return Err(Box::new(crate::db_handler::db_error_response(
+                    "not_found",
+                    "unknown user",
+                )));
+            }
+            if normalized.as_str() == ctx.session.username && stored_name == ctx.session.username {
                 ResolvedTarget {
                     user_id: ctx.session.user_id,
-                    username: ctx.session.username.clone(),
+                    username: stored_name,
                 }
             } else {
-                // Refuse non-administrators before the existence probe.
+                // Refuse non-administrators before the existence probe for
+                // every target other than the caller's stored account.
                 if !ctx.session.permissions.is_superuser {
                     return Err(Box::new(denial_response(KeyAdminDenial::NotAdministrator)));
                 }
-                match admin.user_dir.user_id(normalized.as_str()) {
-                    None => {
-                        return Err(Box::new(crate::db_handler::db_error_response(
-                            "not_found",
-                            "unknown user",
-                        )));
-                    }
-                    Some(id) => ResolvedTarget {
-                        user_id: id,
-                        username: normalized.as_str().to_owned(),
-                    },
+                let Some(id) = admin.user_dir.user_id(&stored_name) else {
+                    return Err(Box::new(crate::db_handler::db_error_response(
+                        "not_found",
+                        "unknown user",
+                    )));
+                };
+                ResolvedTarget {
+                    user_id: id,
+                    username: stored_name,
                 }
             }
         }
@@ -211,6 +252,7 @@ pub(crate) fn list_auth_keys(ctx: KeyAdminContext<'_>, for_user: Option<String>)
         .list_auth_keys_by_user_id(&prepared.target.user_id)
     {
         Ok(keys) => DbResponse::AuthKeysListed {
+            user: Some(prepared.target.username),
             keys: keys.iter().map(|k| k.to_view()).collect(),
         },
         Err(e) => map_dir_error(&e),
@@ -288,6 +330,7 @@ pub(crate) fn begin_enrollment(
     );
     match issued {
         Ok(challenge) => DbResponse::AuthKeyEnrollmentChallenge {
+            user: Some(target.username.clone()),
             challenge_id: challenge.challenge_id,
             nonce: challenge.nonce.to_vec(),
             expires_at_ns: challenge.expires_at_ns,
@@ -411,6 +454,9 @@ pub(crate) async fn add_auth_key(
 
     // 5. Commit. The directory rechecks the account and the epoch under its
     //    write lock. Bounded, secret-free actor (no key/signature bytes).
+    // Preserve the directory's stored spelling for the reply after the target
+    // is moved into the blocking write.
+    let stored_user = target.username.clone();
     let actor = actor_string(ctx.session);
     let user_dir = Arc::clone(&admin.user_dir);
     let Some(job) = user_dir
@@ -434,6 +480,7 @@ pub(crate) async fn add_auth_key(
     let error = match committed {
         Ok(Ok(outcome)) => {
             return DbResponse::AuthKeyAdded {
+                user: Some(stored_user),
                 key: outcome.key.to_view(),
             };
         }
@@ -493,6 +540,7 @@ pub(crate) async fn revoke_auth_key(
         Err(e) => return map_dir_error(&e),
     }
 
+    let stored_user = target.username.clone();
     let actor = actor_string(ctx.session);
     let user_dir = Arc::clone(&admin.user_dir);
     let revoked_kid = kid.clone();
@@ -509,7 +557,10 @@ pub(crate) async fn revoke_auth_key(
     .await;
 
     match committed {
-        Ok(Ok(_)) => DbResponse::AuthKeyRevoked { kid },
+        Ok(Ok(_)) => DbResponse::AuthKeyRevoked {
+            user: Some(stored_user),
+            kid,
+        },
         Ok(Err(AuthKeyRevokeError::LastRecoveryCredential)) => {
             crate::db_handler::db_error_response(
                 "validation",

@@ -79,6 +79,8 @@ pub(crate) enum ShellError {
     InvalidMode,
     /// The named owner or group does not exist in the observed directory.
     UnknownPrincipal,
+    /// A user-drop confirmation did not exactly match the stored spelling.
+    StoredNameMismatch,
     /// A rights mutation named an owner or group id the server does not
     /// know (`invalid_owner`).
     InvalidOwner,
@@ -160,7 +162,9 @@ pub(crate) enum ShellError {
     PasswordMismatch,
     /// The new password does not meet the password policy.
     PasswordPolicy,
-    /// A REST request was sent and its reply was lost: it may have applied.
+    /// A server refusal may have partial effects; retain only a known stable code.
+    OutcomeUnknownWithCode(Option<WireFaultCode>),
+    /// The reply was lost and the request outcome is unknown.
     OutcomeUnknown,
     /// A command document is not in the documented form; the reason is
     /// printed on stderr.
@@ -286,12 +290,15 @@ impl ShellError {
             ShellError::SecretTooLong => "secret_too_long",
             ShellError::SecretSourceConflict => "secret_source_conflict",
             ShellError::Timeout => "timeout_outcome_unknown",
-            ShellError::OutcomeUnknown | ShellError::WriteLost => "outcome_unknown",
+            ShellError::OutcomeUnknownWithCode(_)
+            | ShellError::OutcomeUnknown
+            | ShellError::WriteLost => "outcome_unknown",
             ShellError::Interrupted => "interrupted",
             ShellError::RootMutation => "root_mutation_refused",
             ShellError::ConfirmationRequired => "confirmation_required",
             ShellError::InvalidMode => "invalid_mode",
             ShellError::UnknownPrincipal => "unknown_principal",
+            ShellError::StoredNameMismatch => "stored_name_mismatch",
             ShellError::InvalidOwner => "invalid_owner",
             ShellError::HmacMismatch => "hmac_mismatch",
             ShellError::HmacRequired => "hmac_required",
@@ -325,6 +332,15 @@ impl ShellError {
             ShellError::ExportSessionOnly => "export_session_only",
             ShellError::ExportUnavailable => "online_export_unavailable",
             ShellError::ExportNotFound => "online_export_not_found",
+        }
+    }
+
+    /// Whether this refusal has a known server code to place beside `outcome_unknown`.
+    pub(in crate::shell) fn server_code(self) -> Option<&'static str> {
+        match self {
+            ShellError::OutcomeUnknownWithCode(Some(code)) => Some(code.label()),
+            ShellError::OutcomeUnknownWithCode(None) => None,
+            _ => None,
         }
     }
 
@@ -444,7 +460,10 @@ impl ShellError {
                 "the operation timed out after send; its outcome is unknown and it may still be running"
             }
             ShellError::OutcomeUnknown => {
-                "the outcome is unknown: the reply was lost, or the refused request may have been partly applied; it is not resent"
+                "the outcome is unknown: the reply was lost; the request is not resent"
+            }
+            ShellError::OutcomeUnknownWithCode(_) => {
+                "the server replied with a refusal whose effects may be partial; do not resend the request"
             }
             ShellError::Interrupted => "interrupted",
             ShellError::RootMutation => {
@@ -458,6 +477,9 @@ impl ShellError {
             }
             ShellError::UnknownPrincipal => {
                 "the named owner or group does not exist on this server"
+            }
+            ShellError::StoredNameMismatch => {
+                "the user-drop confirmation did not match the exact stored spelling; nothing was dropped"
             }
             ShellError::InvalidOwner => {
                 "the addressed owner or group does not exist on this server"
@@ -616,6 +638,7 @@ impl ShellError {
             | ShellError::SecretSourceConflict
             | ShellError::RootMutation
             | ShellError::ConfirmationRequired
+            | ShellError::StoredNameMismatch
             | ShellError::ObsoleteProfileField(_)
             | ShellError::InvalidCredential
             | ShellError::KeyFileExposed
@@ -630,6 +653,7 @@ impl ShellError {
             ShellError::Timeout
             | ShellError::HeadWallTime
             | ShellError::OutcomeUnknown
+            | ShellError::OutcomeUnknownWithCode(_)
             | ShellError::WriteLost => 7,
             ShellError::Interrupted => 130,
         }

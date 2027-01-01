@@ -1,6 +1,7 @@
 //! How the crate builds a [`ClientError`] from the failures below it.
 
 use super::{ClientError, IdentityFailure, PendingRotation, ServerIdentityChange};
+use crate::LostOutcome;
 
 impl From<rustls::Error> for ClientError {
     fn from(e: rustls::Error) -> Self {
@@ -12,6 +13,44 @@ impl From<rustls::Error> for ClientError {
 }
 
 impl ClientError {
+    /// A request the client refuses before sending it.
+    pub(crate) fn not_sent(message: impl Into<String>) -> Self {
+        ClientError::NotSent(message.into())
+    }
+
+    /// `self` as the failure of a step before the caller's request, which
+    /// therefore was not sent. Keep the prerequisite error typed and chained:
+    /// it can itself name a request that received an authoritative reply.
+    pub(crate) fn before_sending(self) -> Self {
+        match self {
+            error @ (ClientError::Io(_)
+            | ClientError::Transport { .. }
+            | ClientError::Decode(_)) => ClientError::BeforeSending(Box::new(error)),
+            ClientError::BeforeSending(source) => ClientError::BeforeSending(source),
+            mut error => {
+                if let ClientError::ConnectionClosed(_, outcome)
+                | ClientError::RequestTimeout(_, outcome)
+                | ClientError::Server { outcome, .. }
+                | ClientError::Db { outcome, .. } = &mut error
+                {
+                    *outcome = LostOutcome::NothingApplied;
+                }
+                if error.is_outcome_unknown() {
+                    ClientError::BeforeSending(Box::new(error))
+                } else {
+                    error
+                }
+            }
+        }
+    }
+
+    /// A request the caller did not send because refreshing a dictionary
+    /// after a server refusal failed. Keep the refresh failure typed and
+    /// preserve its source chain.
+    pub(crate) fn refresh_failed(self) -> Self {
+        ClientError::RefreshFailed(Box::new(self))
+    }
+
     /// TLS failure with a typed source (rustls, pki-types, config build).
     pub(crate) fn tls(
         context: &'static str,
@@ -123,5 +162,5 @@ impl ClientError {
 /// into a sent request via `try_build` (batch validation must surface, never
 /// silently drop deferred registration errors).
 pub(crate) fn client_batch_error(e: shamir_query_builder::batch::BuildError) -> ClientError {
-    ClientError::Protocol(format!("batch validation: {e}"))
+    ClientError::not_sent(format!("batch validation: {e}"))
 }

@@ -102,7 +102,7 @@ fn tx_begin() -> DbRequest {
 
 fn ended_count(response: DbResponse) -> u32 {
     match response {
-        DbResponse::SessionsEnded(SessionsEnded { count }) => count,
+        DbResponse::SessionsEnded(SessionsEnded { count, .. }) => count,
         other => panic!("expected SessionsEnded, got {other:?}"),
     }
 }

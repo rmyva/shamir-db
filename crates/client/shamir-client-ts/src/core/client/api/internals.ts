@@ -9,6 +9,7 @@ import { DEFAULT_HANDSHAKE_TIMEOUT_MS } from '../../types/connection.js';
 import {
   buildAuthMessageCp,
   computeClientProof,
+  normalizeUsername,
 } from '../../protocol/scram.js';
 import { canonicalDbRequest } from '../../protocol/hmac.js';
 import {
@@ -237,8 +238,10 @@ function hasQueryRef(val: unknown): boolean {
  * Requires a superuser session AND an HMAC confirmation tag — the tag is
  * unconditional (every call signs it), mirroring `setSuperuser`'s gate
  * (task #604). The server runs Argon2id with its KDF defaults and writes
- * the durable user record. `roles: ["superuser"]` grants admin powers;
- * other strings are app-defined.
+ * the durable user record, under the name in lower case and in its common
+ * Unicode form: the reply has the stored name. `roles` are labels of the
+ * application and give no rights; `superuser` and `replicator` are refused
+ * there, use `setSuperuser` and `setReplicator`.
  */
 export async function createScramUser(
   name: string,
@@ -452,7 +455,8 @@ function assertPasswordPolicy(password: string): void {
  *
  * Required by callers of `chown` / `addGroupMember` / `removeGroupMember`,
  * whose wire parameter is a `u64` principal id (never a username string).
- * Throws `Error("no such user: <username>")` when the name is unknown.
+ * Throws `Error("no such user: <username>")` when the name is unknown. The name
+ * is looked for as given, else in the form a login uses.
  *
  * Uses the `"default"` db context like other Root-scoped admin convenience
  * calls on this client — `ListOp::Users` is authorised at
@@ -476,7 +480,8 @@ export async function resolvePrincipal(
       name: string;
       principal64: number | bigint;
     }>) ?? [];
-  const entry = users.find((u) => u.name === username);
+  const entry = users.find((u) => u.name === username)
+    ?? users.find((u) => u.name === normalizeUsername(username));
   if (entry === undefined) {
     throw new Error(`no such user: ${username}`);
   }
@@ -494,6 +499,9 @@ export interface LogoutOptions {
 function sessionsEnded(r: Record<string, unknown>): number {
   if (r.kind !== 'sessions_ended' || typeof r.count !== 'number') {
     throw new Error(`unexpected DbResponse kind for a session request: ${String(r.kind)}`);
+  }
+  if (r.user !== undefined && r.user !== null && typeof r.user !== 'string') {
+    throw new Error('unexpected stored account on a session reply');
   }
   return r.count;
 }

@@ -144,7 +144,7 @@ export function buildAuthKeyEnrollmentTranscript(
   serverPublicKey: Uint8Array,
   account: string | undefined,
   publicKey: Uint8Array,
-  challenge: AuthKeyEnrollmentChallenge,
+  challenge: Omit<AuthKeyEnrollmentChallenge, 'user'>,
 ): Uint8Array {
   if (account === undefined) {
     throw new TypeError('this session has no account name: pass forUser');

@@ -455,7 +455,7 @@ where
     };
     let confirm_bytes = confirm
         .encode()
-        .map_err(|e| ClientError::Protocol(format!("activation confirm encode: {e}")))?;
+        .map_err(|e| ClientError::not_sent(format!("activation confirm encode: {e}")))?;
     write_frame(&mut *w, &confirm_bytes)
         .await
         .map_err(|e| ClientError::transport("send activation confirm", e))?;

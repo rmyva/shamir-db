@@ -99,7 +99,7 @@ async fn alias_without_derivable_repository_is_refused_not_guessed() {
     })
     .await;
     assert!(
-        matches!(&result, Err(ClientError::Protocol(msg)) if msg.contains("no derivable repository")),
+        matches!(&result, Err(ClientError::NotSent(msg)) if msg.contains("no derivable repository")),
         "{result:?}",
     );
 }
@@ -113,7 +113,7 @@ async fn pending_receipt_without_commit_position_is_refused() {
     })
     .await;
     assert!(
-        matches!(&result, Err(ClientError::Protocol(msg)) if msg.contains("commit_version")),
+        matches!(&result, Err(ClientError::NotSent(msg)) if msg.contains("commit_version")),
         "{result:?}",
     );
 }

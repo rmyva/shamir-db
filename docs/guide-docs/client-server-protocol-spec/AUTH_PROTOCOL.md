@@ -619,10 +619,10 @@ Mitigation для этих случаев = generic errors + generic latency + �
 
 ### 11.2. Token issuance
 
-11.2.0. Режимы первого администратора: кроме random-token режима ниже существует **explicit-password boot** — оператор передаёт пароль при первом запуске (`ensure_superuser`, server-side ungated derivation, §8.1). Повторный boot с тем же паролем — no-op; с другим — существующую запись **не** ротирует (ротация пароля — отдельный flow).
+11.2.0. Режимы первого администратора: кроме random-token режима ниже существует **explicit-password boot** — оператор передаёт пароль при первом запуске (`ensure_superuser`, server-side ungated derivation, §8.1). Повторный boot с тем же паролем — no-op; с другим — существующую запись **не** ротирует (ротация пароля — отдельный flow). В обоих режимах имя хранится в форме входа (NFC + UsernameCaseMapped), а учётная запись и её флаг суперпользователя — одна запись на диск. Если учётная запись с этим именем есть, а суперпользователя нет ни одного, сервер ничего не меняет и пишет WARN: выход — один запуск с другим `--bootstrap-user`.
 
 11.2.1. `bootstrap_token = random(32)`, prefix `shbst1_` для git-secret-scanners — это заголовочная форма спецификации; запущенный сервер пишет и использует токен **без префикса**, только base64url (§11.2.3).
-11.2.2. Запущенный сервер сохраняет в `server_meta` (`set_bootstrap_token`, `crates/server/shamir-server/src/engine/server_meta.rs`): `bootstrap_token_hash = SHA256` от **base64url-текста, записанного в файл** (не от сырых 32 байт и не от токена «как такового»), `bootstrap_token_expires_at_ns = now_ns + TTL`, username, для которого выпущен токен, и путь к файлу. Файл токена пишется раньше, запись метаданных — отдельным вызовом после него, поэтому две записи не атомарны, а сбой записи метаданных — только `WARN` (`durable_stores.rs:279-291`): файл токена может существовать без durable-записи TTL и consume-состояния.
+11.2.2. The running server records in `server_meta` (`set_bootstrap_token`, `crates/server/shamir-server/src/engine/server_meta.rs`) the SHA-256 of the base64url text in the token file, its expiry, username and tracked file path. In random-token mode it writes the file first, then commits this lifecycle record, and only then inserts the account; a failed record write removes only the matching token file. If the account write reports a durability failure, the file and record are retained when the token may already be the account's usable password. On a later boot an active record whose account is absent is an orphan: bootstrap may retire it only if the tracked path is the default token path and the file still matches the recorded digest. An unrelated or changed file is left untouched and bootstrap refuses instead of overwriting it.
 
 TTL фиксирован. Поля `bootstrap_token_ttl` в конфигурации сервера нет (grep по `crates/server/` находит только константу): random-token boot прибавляет к `now_ns` константу `BOOTSTRAP_TOKEN_TTL_NS = 24 часа` в наносекундах (`crates/server/shamir-server/src/boot/bootstrap.rs`; `durable_stores.rs:287`). Библиотечный API принимает TTL параметром в наносекундах — `issue_token(ttl_ns, now_ns)` (`crates/net/shamir-connect/src/server/auth/bootstrap.rs`). Диапазона «5 минут … 24 часа» с проверкой в коде нет; 24 часа — значение единственной используемой константы.
 
@@ -730,13 +730,15 @@ Lost admin password: пока есть хоть один superuser, переза
 
 ### 12.1. `createUser` (`create_scram_user`)
 
-Top-level `DbRequest` (не `BatchOp`), отправляется внутри активной auth-сессии superuser'а. Клиент шлёт **пароль-строку**; сервер сам выполняет Argon2id (gated, §8.1) и пишет запись в user directory:
+A `createUser` request is sent by a superuser in an active authentication session. The client sends the password string; the server runs Argon2id and writes the account and roles together. It normalizes the account name to the lower-case common Unicode form used by login, and the reply contains the stored name. The request HMAC confirms the signed session request but does not encrypt it; use TLS. `server_busy` is refused before writing. If storage returns `internal`, check the account list before retrying because the account may already have been stored. Batch `create_user` uses the same name normalization.
 
-Request is encoded on the numeric-only database wire. The variant and fields are defined by [wire-dictionary.json](wire-dictionary.json); these names describe SDK-level concepts, not a named wire body.
+For account requests, the server checks exact stored spelling first, then the normalized login form; replies use the stored spelling. This applies to role grants/revokes, account flags, key administration and session kicking. `drop_user` is the exception: it requires exact stored spelling. Another spelling returns `not_found`, or `existed: false` with `if_exists: true`. In the interactive shell, `user drop` resolves the account and asks for its actual stored name; scripted `user drop NAME --yes` sends only `NAME` and does not resolve aliases locally. Use the spelling shown by `user list` or a startup warning to drop a legacy account.
 
-На транспорте current branch still carries the application body inside the request/response envelope. Its precise outer-header contract is an open question. Status: subject to owner decision, see open questions.
+An account created with a one-time bootstrap token may still use that token as its password. Before promoting it, log in with the token and set a known password, or drop it by its exact stored name and create it again. `recover-superuser` only resets access for an existing, enabled superuser whose stored name is in login form; it does not promote an ordinary account or rename a legacy `Admin`. If an active token record points to a changed or mismatching file, recovery refuses and leaves it and the account untouched. A missing tracked file is not deleted. Recovery may retire an orphan token record whose account no longer exists, and removes an existing file only when it matches the recorded digest. Bootstrap can create a separate account only when no superuser exists and the bootstrap name is free; it does not repair an existing account. If no usable superuser remains, keep a verified offline backup and do not reinitialize the existing data.
 
-HMAC key берётся из текущего session id (`derive_session_hmac_key`); клиент вычисляет tag для канонических байтов запроса. `canonical_db_request` — источник канонического кодирования: для `CreateScramUser` это префикс `shamir-db hmac canonical v2\0`, tag `0x0019` в big-endian, затем `name` и список `roles`; длина `name`, счётчик списка `roles` и длина каждой строки роли кодируются как `u32` big-endian (сам тег — `u16` big-endian). Password и сам `hmac` в канонические байты не входят. Это CONFIRMATION-тег, а не независимая аутентификация запроса: сверх самого session id он аутентификационной силы не добавляет и пароль не покрывает. Тег не шифрует запрос: при передаче по сети используйте TLS. Сервер выбирает свежую соль и `kdf_defaults`, выводит ключи и сохраняет запись. Порядок проверок сервером: superuser permission → HMAC tag (`hmac_required` / `hmac_mismatch`) → normalization → gated derivation (`server_busy`, без мутации) → insert (`user_exists` при коллизии). Старый контракт «клиент шлёт prederived `salt`/`stored_key`/`server_key`» не существует.
+Для запросов об учётной записи сервер сначала проверяет точное сохранённое имя, затем нормализованную форму входа; ответы используют сохранённое написание. Это также относится к выдаче/отзыву ролей, флагам учётной записи, управлению ключами и завершению сессий. Исключение — `drop_user`: требуется точное сохранённое имя. Другое написание даёт `not_found`, либо `existed: false` с `if_exists: true`. В интерактивной оболочке `user drop` сначала находит учётную запись и просит ввести её фактическое сохранённое имя; пакетная команда `user drop NAME --yes` передаёт только `NAME` и не разрешает псевдонимы локально. Для удаления legacy-учётной записи используйте имя из `user list` или предупреждения при запуске.
+
+Учётная запись, созданная с одноразовым bootstrap-токеном, может всё ещё использовать его как пароль. Перед повышением войдите по токену и задайте известный пароль либо удалите учётную запись по точному сохранённому имени и создайте заново. `recover-superuser` сбрасывает доступ только существующему включённому суперпользователю с именем в форме входа; оно не повышает обычную учётную запись и не переименовывает legacy-`Admin`. При изменённом или несовпадающем tracked-файле активного токена восстановление отказывает и не трогает файл и аккаунт; отсутствующий файл оно не удаляет. Осиротевшую запись токена можно убрать, если её владелец удалён; существующий файл удаляется только при совпадении с digest. Bootstrap создаёт отдельную учётную запись лишь если суперпользователя нет и имя свободно; старую запись он не чинит. Если доступного суперпользователя больше нет, сохраните проверенную офлайн-копию и не переинициализируйте данные.
 
 ### 12.2. `rotateServerIdentity`
 
@@ -805,8 +807,10 @@ Response: { "ok": {} }
 ```
 DbRequest::Logout       { other_sessions: bool }
 DbRequest::KickSessions { user: String, session: Option<u64>, hmac: Option<String> }
-Response: DbResponse::SessionsEnded { count: u32 }
+Response: DbResponse::SessionsEnded { count: u32, user: Option<String> }
 ```
+
+The appended `user` is the stored name of the account whose sessions ended, for `KickSessions` and for the caller's own `Logout` alike. It is numeric member `1`; an older server leaves it out, and clients accept such a reply.
 
 - `Logout` завершает собственную сессию, а с `other_sessions: true` — и все остальные сессии того же пользователя. Прав не требует. Ответ приходит до закрытия соединения сервером.
 - `KickSessions` — только superuser, HMAC-тег обязателен (tag `0x0024`; канонические поля: `user`, затем `session` как `0` или `1 || u64`). `session` — `session_handle` из `ListActivity` (`kind: sessions`); без него завершаются все сессии пользователя, включая потерявшие соединение (в списке их не видно). Неизвестный пользователь или `session` — `not_found`.
@@ -877,6 +881,8 @@ Every client sends this choice as a mandatory argument: `change_password` (Rust 
 
 Advice: after a suspected break-in choose `revoke_all`, because a key that was added with a stolen session would otherwise survive the new password. For a routine change choose `keep_active` and look at the key list (`ListAuthKeys`, `key list` in the admin shell) for keys you do not recognise.
 
+Authentication-key administration replies (`AuthKeysListed`, `AuthKeyEnrollmentChallenge`, `AuthKeyAdded`, `AuthKeyRevoked`) carry an optional `user` too, the stored name of the account: numeric member `3` in the enrollment challenge and `1` in the others. An older server leaves it out, and clients accept such a reply.
+
 ### 12.5.1. `setSuperuser` (admin)
 
 ```
@@ -901,8 +907,9 @@ are invalidated via `tickets_invalid_before_ns` so a stale ticket can never
 serve the old privilege state.
 
 **Note (task #557):** the literal `"superuser"` string is RESERVED at the
-directory write boundary — supplying it via `createUser`'s `roles` field
-surfaces a `query`-class error. Use this op (`setSuperuser`) to grant admin
+directory write boundary. In `roles` of `createUser` and `create_user`, in
+`grant_role` and in `revoke_role` it is refused with `invalid_request`, and
+nothing changes. Use this op (`setSuperuser`) to grant and to take away admin
 powers; ordinary role strings are attached via `updateUser` (§12.5) or the
 RBAC `grant_role`/`revoke_role` batch ops ("role" is a plain string label,
 task #549 — there is no "role object" to create/drop/rename/list).
@@ -933,11 +940,10 @@ resting state (unlike zero superusers, which would lock the system out of
 admin), so revoking the last one is never rejected.
 
 **Note (task #621):** the literal `"replicator"` string is RESERVED at the
-same directory write boundary as `"superuser"` — supplying it via
-`createUser`'s `roles` field surfaces a `query`-class error. Use this
-dedicated op (`setReplicator`), not `createUser`'s `roles` array and not the
-RBAC `grant_role`/`revoke_role` batch ops, to grant or revoke replication
-access.
+same directory write boundary as `"superuser"`: `roles`, `grant_role` and
+`revoke_role` refuse it in the same way. To make an account for a replica,
+create the user and then send `setReplicator`; only this op grants and revokes
+replication access.
 
 ### 12.6. Информационные команды
 

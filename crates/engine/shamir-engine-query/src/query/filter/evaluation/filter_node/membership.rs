@@ -1,32 +1,108 @@
 //! Set-membership and FTS-count helpers for the compiled filter tree.
 
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
+use indexmap::Equivalent;
 use num_bigint::BigInt;
+use rust_decimal::Decimal;
 use shamir_collections::TSet;
-use shamir_types::record_view::ScalarRef;
+use shamir_types::record_view::{RecordRef, ScalarRef};
 use shamir_types::types::numeric_key::numeric_eq_values;
 use shamir_types::types::value::QueryValue;
 
-use indexmap::Equivalent;
-use std::hash::{Hash, Hasher};
-
+use crate::query::filter::evaluation::runtime::core::eval_context::FilterContext;
 use crate::query::filter::evaluation::semantics::numeric_cmp::cmp_i64_f64;
+use crate::query::filter::evaluation::semantics::ref_nav::resolve_query_ref_value;
+use crate::query::filter::evaluation::semantics::resolve::{
+    is_column_query_ref, resolve_filter_query, resolve_query_ref_column,
+};
+use crate::query::filter::FilterValue;
+
+pub struct RefColumnSet {
+    pub(super) values: Arc<TSet<QueryValue>>,
+    pub(super) has_dec: bool,
+    pub(super) has_big: bool,
+    pub(super) dec_big_positions: Vec<usize>,
+}
+
+/// The sets of the `All` references among `values`. A row without the value is
+/// left out, as `IN` wants it; with `every_row` such a column has no set, because
+/// a requirement that is not there is not met.
+pub(super) fn resolve_ref_column_sets(
+    values: &[FilterValue],
+    ctx: &FilterContext,
+    every_row: bool,
+) -> Vec<Option<RefColumnSet>> {
+    values
+        .iter()
+        .map(|value| {
+            if !is_column_query_ref(value) {
+                return None;
+            }
+            let FilterValue::QueryRef { reference } = value else {
+                return None;
+            };
+            let qr = ctx.resolved_refs.get(&reference.op)?;
+            let names = ctx.ref_names(&reference.op);
+            let column = if every_row {
+                let QueryValue::List(rows) = resolve_query_ref_value(qr, &reference.steps, names)?
+                else {
+                    return None;
+                };
+                rows
+            } else {
+                resolve_query_ref_column(qr, &reference.steps, names)
+            };
+            let set: TSet<QueryValue> = column.into_iter().collect();
+            let has_dec = set
+                .iter()
+                .any(|member| matches!(member, QueryValue::Dec(_)));
+            let has_big = set
+                .iter()
+                .any(|member| matches!(member, QueryValue::Big(_)));
+            let dec_big_positions = dec_big_positions(&set);
+            Some(RefColumnSet {
+                values: Arc::new(set),
+                has_dec,
+                has_big,
+                dec_big_positions,
+            })
+        })
+        .collect()
+}
+
+/// Whether `text` is the exact decimal value of a `Dec` member. Parse only
+/// when a set has a Dec flag; this helper compares decimal members alone.
+fn set_contains_dec_text(set: &TSet<QueryValue>, text: &str) -> bool {
+    !text.contains('_') && {
+        #[cfg(test)]
+        TEST_TEXT_PARSES.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        Decimal::from_str_exact(text).is_ok_and(|parsed| {
+            set.iter()
+                .any(|member| matches!(member, QueryValue::Dec(value) if *value == parsed))
+        })
+    }
+}
 
 /// Whether `text` is the decimal form of a `Big` member. Parsed once and looked
 /// up by hash; the same rule as `numeric_eq_values` for `Big` and `Str`.
 pub(super) fn set_contains_big_text(set: &TSet<QueryValue>, text: &str) -> bool {
-    !text.contains('_')
-        && text
-            .parse::<BigInt>()
+    !text.contains('_') && {
+        #[cfg(test)]
+        TEST_TEXT_PARSES.with(|c| c.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        text.parse::<BigInt>()
             .is_ok_and(|n| set.contains(&QueryValue::Big(n)))
+    }
 }
 
 #[inline]
 pub(super) fn set_contains_coercing(
     set: &TSet<QueryValue>,
     sr: ScalarRef<'_>,
-    has_dec_big: bool,
+    has_dec: bool,
+    has_big: bool,
 ) -> bool {
     match sr {
         ScalarRef::Int(n) => {
@@ -53,7 +129,7 @@ pub(super) fn set_contains_coercing(
             // Exact fallback: Dec/Big members equal to `n`. Prepartitioned
             // (#2724): with no Dec/Big member compiled into the set the scan
             // is provably useless — skip it entirely on the fast miss.
-            has_dec_big && exact_numeric_scan(set, &QueryValue::Int(n))
+            (has_dec || has_big) && exact_numeric_scan(set, &QueryValue::Int(n))
         }
         ScalarRef::F64(f) => {
             // NaN matches nothing (the ONE rule) — Value::PartialEq would
@@ -84,8 +160,8 @@ pub(super) fn set_contains_coercing(
             }
             // Exact fallback: Dec/Big members with the exact same value;
             // a NaN probe already returned above. Gated on the compiled
-            // `has_dec_big` flag (#2724) — see the `Int` arm.
-            has_dec_big && exact_numeric_scan(set, &QueryValue::F64(f))
+            // Numeric-member flags (#2724) — see the `Int` arm.
+            (has_dec || has_big) && exact_numeric_scan(set, &QueryValue::F64(f))
         }
         ScalarRef::Null => set.contains(&QueryValue::Null),
         ScalarRef::Bool(b) => set.contains(&QueryValue::Bool(b)),
@@ -94,7 +170,11 @@ pub(super) fn set_contains_coercing(
         // `QueryValue::Bin(Vec<u8>)` per row just to hash+compare it once —
         // this was the one allocating arm left in an otherwise zero-copy
         // `scalar_at`-based probe.
-        ScalarRef::Str(s) => set.contains(&StrProbe(s)),
+        ScalarRef::Str(s) => {
+            set.contains(&StrProbe(s))
+                || (has_big && set_contains_big_text(set, s))
+                || (has_dec && set_contains_dec_text(set, s))
+        }
         ScalarRef::Bin(b) => set.contains(&BinProbe(b)),
     }
 }
@@ -175,6 +255,24 @@ fn probe_needs_exact_scan(qv: &QueryValue) -> bool {
         QueryValue::Int(_) | QueryValue::Dec(_) | QueryValue::Big(_) => true,
         _ => false,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TEXT_PARSES: std::sync::atomic::AtomicUsize =
+        const { std::sync::atomic::AtomicUsize::new(0) };
+}
+
+/// Test oracle for parses performed by the Dec/Big text membership probes.
+#[cfg(test)]
+pub(crate) fn reset_text_parses() {
+    TEST_TEXT_PARSES.with(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Number of Dec/Big text parses since the last reset on this thread.
+#[cfg(test)]
+pub(crate) fn text_parses() -> usize {
+    TEST_TEXT_PARSES.with(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -261,36 +359,28 @@ fn exact_i64_equal_to_f64(f: f64) -> Option<i64> {
 pub(super) fn set_contains_coercing_qv(
     set: &TSet<QueryValue>,
     qv: &QueryValue,
-    has_dec_big: bool,
+    has_dec: bool,
+    has_big: bool,
 ) -> bool {
     match qv {
+        QueryValue::List(_) | QueryValue::Map(_) | QueryValue::Set(_) => false,
         QueryValue::Int(n) => {
-            // Same-type probe.
             if set.contains(qv) {
                 return true;
             }
-            // Cross-type F64 probe — only when `*n as f64` round-trips
-            // exactly back to `n` (see `set_contains_coercing`'s `Int` arm
-            // for the full derivation of why this guard is required).
             let f = *n as f64;
             if cmp_i64_f64(*n, f) == Some(Ordering::Equal) && set.contains(&QueryValue::F64(f)) {
                 return true;
             }
-            // Gated fast miss (#2724) — see `set_contains_coercing`.
-            has_dec_big && exact_numeric_scan(set, qv)
+            (has_dec || has_big) && exact_numeric_scan(set, qv)
         }
         QueryValue::F64(f) => {
-            // NaN matches nothing (the ONE rule) — Value::PartialEq would
-            // hash-equate NaNs, so a NaN probe must not reach the hashed
-            // probes at all; the exact scan also skips NaN probes.
             if f.is_nan() {
                 return false;
             }
-            // Same-type probe.
             if set.contains(qv) {
                 return true;
             }
-            // Cross-type Int probe — exact via `exact_i64_equal_to_f64`.
             if f.is_finite() {
                 if let Some(n) = exact_i64_equal_to_f64(*f) {
                     if set.contains(&QueryValue::Int(n)) {
@@ -298,17 +388,19 @@ pub(super) fn set_contains_coercing_qv(
                     }
                 }
             }
-            // Gated fast miss (#2724); a NaN probe already returned above.
-            has_dec_big && exact_numeric_scan(set, qv)
+            (has_dec || has_big) && exact_numeric_scan(set, qv)
         }
         QueryValue::Str(text) => {
-            set.contains(qv) || (has_dec_big && set_contains_big_text(set, text))
+            set.contains(qv)
+                || (has_big && set_contains_big_text(set, text))
+                || (has_dec && set_contains_dec_text(set, text))
         }
-        QueryValue::Dec(_) => set.contains(qv) || exact_numeric_scan(set, qv),
+        QueryValue::Dec(_) => {
+            set.contains(qv) || set.iter().any(|member| membership_values_equal(qv, member))
+        }
         QueryValue::Big(_) => {
             set.contains(qv) || set.iter().any(|member| numeric_eq_values(member, qv))
         }
-        // All other types: exact match (no coercion in scalar_ref_cmp_qv).
         _ => set.contains(qv),
     }
 }
@@ -321,16 +413,44 @@ fn matching_indices(
 ) {
     if matches!(item, QueryValue::Big(_) | QueryValue::Dec(_)) {
         for (index, required) in values.iter().enumerate() {
-            if numeric_eq_values(item, required) {
+            if membership_values_equal(item, required) {
                 mark(index);
             }
         }
         return;
     }
-    if matches!(
-        item,
-        QueryValue::Int(_) | QueryValue::F64(_) | QueryValue::Str(_)
-    ) {
+    if let QueryValue::Str(text) = item {
+        let has_dec = numeric.iter().any(|&index| {
+            values
+                .get_index(index)
+                .is_some_and(|value| matches!(value, QueryValue::Dec(_)))
+        });
+        let has_big = numeric.iter().any(|&index| {
+            values
+                .get_index(index)
+                .is_some_and(|value| matches!(value, QueryValue::Big(_)))
+        });
+        let parsed_dec = (has_dec && !text.contains('_'))
+            .then(|| Decimal::from_str_exact(text).ok())
+            .flatten();
+        let parsed_big = (has_big && !text.contains('_'))
+            .then(|| text.parse::<BigInt>().ok())
+            .flatten();
+        for &index in numeric {
+            let Some(required) = values.get_index(index) else {
+                continue;
+            };
+            let matches = match required {
+                QueryValue::Dec(value) => parsed_dec.is_some_and(|parsed| parsed == *value),
+                QueryValue::Big(value) => parsed_big.as_ref().is_some_and(|parsed| parsed == value),
+                _ => false,
+            };
+            if matches {
+                mark(index);
+            }
+        }
+    }
+    if matches!(item, QueryValue::Int(_) | QueryValue::F64(_)) {
         for &index in numeric {
             if values
                 .get_index(index)
@@ -365,6 +485,98 @@ fn matching_indices(
         QueryValue::List(_) | QueryValue::Set(_) | QueryValue::Map(_) => {}
         _ => {}
     }
+}
+
+fn dec_text_equals(text: &str, required: &QueryValue) -> bool {
+    if text.contains('_') {
+        return false;
+    }
+    let QueryValue::Dec(required) = required else {
+        return false;
+    };
+    Decimal::from_str_exact(text).is_ok_and(|parsed| parsed == *required)
+}
+
+#[inline]
+pub(super) fn membership_values_equal(left: &QueryValue, right: &QueryValue) -> bool {
+    if numeric_eq_values(left, right) {
+        return true;
+    }
+    match (left, right) {
+        (QueryValue::Str(text), QueryValue::Dec(_)) => dec_text_equals(text, right),
+        (QueryValue::Dec(_), QueryValue::Str(text)) => dec_text_equals(text, left),
+        _ => false,
+    }
+}
+
+#[inline]
+pub(super) fn collection_contains_value(field_qv: &QueryValue, value: &QueryValue) -> bool {
+    match field_qv {
+        QueryValue::List(list) => list.iter().any(|item| membership_values_equal(item, value)),
+        QueryValue::Set(set) => set.iter().any(|item| membership_values_equal(item, value)),
+        _ => false,
+    }
+}
+
+#[inline]
+pub(super) fn contains_any_set_match(
+    field_qv: &QueryValue,
+    values: &TSet<QueryValue>,
+    has_dec: bool,
+    has_big: bool,
+) -> bool {
+    let contains = |item: &QueryValue| set_contains_coercing_qv(values, item, has_dec, has_big);
+    match field_qv {
+        QueryValue::List(list) => list.iter().any(contains),
+        QueryValue::Set(set) => set.iter().any(contains),
+        _ => false,
+    }
+}
+
+pub(super) fn contains_any_dynamic_match(
+    field_qv: &QueryValue,
+    values: &[FilterValue],
+    pre_resolved: &[Option<QueryValue>],
+    ref_column_sets: &std::sync::OnceLock<Vec<Option<RefColumnSet>>>,
+    record: &(impl RecordRef + ?Sized),
+    ctx: &FilterContext,
+) -> bool {
+    let columns = ref_column_sets.get_or_init(|| resolve_ref_column_sets(values, ctx, false));
+    values.iter().enumerate().any(|(index, value)| {
+        if is_column_query_ref(value) {
+            return columns[index].as_ref().is_some_and(|column| {
+                contains_any_set_match(field_qv, &column.values, column.has_dec, column.has_big)
+            });
+        }
+        match &pre_resolved[index] {
+            Some(literal) => collection_contains_value(field_qv, literal),
+            None => resolve_filter_query(value, record, ctx)
+                .is_some_and(|resolved| collection_contains_value(field_qv, &resolved)),
+        }
+    })
+}
+
+pub(super) fn contains_all_dynamic_match(
+    field_qv: &QueryValue,
+    values: &[FilterValue],
+    pre_resolved: &[Option<QueryValue>],
+    ref_column_sets: &std::sync::OnceLock<Vec<Option<RefColumnSet>>>,
+    record: &(impl RecordRef + ?Sized),
+    ctx: &FilterContext,
+) -> bool {
+    let columns = ref_column_sets.get_or_init(|| resolve_ref_column_sets(values, ctx, true));
+    values.iter().enumerate().all(|(index, value)| {
+        if is_column_query_ref(value) {
+            return columns[index].as_ref().is_some_and(|column| {
+                contains_all_set_match(field_qv, &column.values, &column.dec_big_positions)
+            });
+        }
+        match &pre_resolved[index] {
+            Some(literal) => collection_contains_value(field_qv, literal),
+            None => resolve_filter_query(value, record, ctx)
+                .is_some_and(|resolved| collection_contains_value(field_qv, &resolved)),
+        }
+    })
 }
 
 #[inline]

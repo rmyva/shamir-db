@@ -627,6 +627,33 @@ Commit errors are mapped to transaction metadata, not necessarily to a top-level
 
 A direct write can also return `table_rename_in_progress` while a table is frozen for rename.
 
+## What a refusal leaves: one rule for all clients
+
+A refused request can have written something. Every client answers it the same way
+(`is_outcome_unknown()` in Rust, `isOutcomeUnknown(error)` in TypeScript and Node), and so does the
+`outcome` of the [named form](../../../crates/query/shamir-query-named/NAMED_FORM.md), section 14. The rule
+and the place in the server that proves each code are in
+`crates/query/shamir-query-types/src/ops/batch/vis/refusal/`; a test compares the copy of the TypeScript
+client. "Nothing was written" needs a proof, "nobody knows" does not:
+
+| What was sent | Nothing was written only if the code is |
+|---|---|
+| A batch that commits operation by operation (not `transactional`, more than one operation, a loop or a `call`) | one from before the first operation: the version, the declared dictionaries, the database, the rights of an administrator, a node that only reads, a migration that runs or is in doubt |
+| One operation on records, or a `transactional` batch of them | any but `wal_outcome_unknown`, `wal_requires_reopen`, `wal_durability`, `internal`, `schema_migration_postcondition_failed`, `cancelled` and `result_too_large` |
+| The same with a `subscribe` beside the write | also not `unknown_table` and `server_busy`: subscriptions start after the commit, so the write is stored |
+| One administrative operation or request | one from before its first step: a missing right, a name that is taken or not there, a wrong schema version. `rename_index` can leave both indexes, `create_scram_user` a user without its roles |
+| An administrative operation in a transaction | as outside of one: it commits on its own, and no rollback undoes it. Such a batch that was aborted is unknown, too |
+| `tx_commit` | `tx_rollback_only`, `read_only_replica`, `visibility_wait_invalid`, `unsupported_query_version`. Not `tx_not_found`: an earlier commit whose reply was lost has ended the transaction |
+
+1. `wal_requires_reopen` as an error of a write is the answer to a commit whose end the server does not know;
+   the refusal before admission has the same code. As `abort_code` of an aborted transaction it is a proof.
+2. `timeout`: the deadline is asked for the last time before the commit. Nothing of one operation on records or
+   of a transaction is left. A batch that commits operation by operation keeps what it did before.
+3. `dictionary_mismatch` proves nothing for a batch with a `call`: a request of the function can be refused with it
+   after the function wrote. The clients fetch the dictionary and send a batch again only when it is a proof.
+4. A request that only reads, opens or repeats something leaves no write, whatever refuses it.
+5. What a client refuses itself was not sent, and the answer is no: in Rust it is `ClientError::NotSent`.
+
 ## Read-only visibility reconciliation (protocol v5)
 
 `WaitForVisibility { query_version: 5, db, repo, version, visibility_wait }`

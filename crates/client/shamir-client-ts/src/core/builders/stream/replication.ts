@@ -74,6 +74,7 @@ export function replStream(
 
 /**
  * Create a named replication-profile template bundling a set of stream rules.
+ * It does not replace: under a taken name the server refuses other streams.
  * Wire shape: `{ create_replication_profile: name, streams: [...] }`.
  */
 export function replicationProfile(
@@ -95,8 +96,9 @@ export function dropReplicationProfile(signer: HmacSigner, name: string): DropRe
 // ── Publication ops ─────────────────────────────────────────────────
 
 /**
- * Declare a publication — a set of `ReplScope`s that downstream subscribers
- * may pull. Wire shape: `{ create_publication: name, scopes: [...] }`.
+ * Declare a publication — the `ReplScope`s a leader advertises. It gives and
+ * limits no access. It does not replace: under a taken name the server refuses
+ * other scopes. Wire shape: `{ create_publication: name, scopes: [...] }`.
  */
 export function publication(
   name: string,

@@ -22,6 +22,37 @@ export interface AliasPlan {
 
 export type BatchPlan = ReadonlyMap<string, AliasPlan>;
 
+/**
+ * A copy of what the caller hands over, taken when it is sent: what is retried
+ * and what a refusal is judged by is what was sent, whatever the caller does
+ * with its own object afterwards. The non-enumerable marks (of an expression)
+ * come along. What is refused when it is lowered stays the same object, and so
+ * stays refused.
+ */
+export function snapshotRequest(value: unknown, copies: Map<object, unknown> = new Map()): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  const done = copies.get(value);
+  if (done !== undefined) return done;
+  if (Array.isArray(value)) {
+    const list: unknown[] = [];
+    copies.set(value, list);
+    for (const item of value) list.push(snapshotRequest(item, copies));
+    return list;
+  }
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  // A `MigrationFloat` has `toJSON` too, and is frozen.
+  if (Object.prototype.toString.call(value) !== '[object Object]'
+    || typeof (value as { toJSON?: unknown }).toJSON === 'function') return value;
+  const copy = Object.create(Object.getPrototypeOf(value) as object | null) as object;
+  copies.set(value, copy);
+  for (const key of Reflect.ownKeys(value)) {
+    const member = Object.getOwnPropertyDescriptor(value, key) as PropertyDescriptor;
+    if ('value' in member) member.value = snapshotRequest(member.value, copies);
+    Object.defineProperty(copy, key, member);
+  }
+  return copy;
+}
+
 const OP_KEYS: ReadonlySet<string> = new Set(BATCH_OP_VARIANTS.map(([wire]) => wire));
 
 function isRec(value: unknown): value is Record<string, unknown> {

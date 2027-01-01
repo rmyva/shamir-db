@@ -16,7 +16,7 @@ use shamir_query_types::batch::{BatchOp, BatchResponse};
 use shamir_query_types::read::query_result::{QueryResult, QueryResultValue};
 use shamir_query_types::read::{FieldId, OpSlot, QueryRecord, TypedReplyDto};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
-use shamir_query_types::wire::{DbRequest, DbResponse};
+use shamir_query_types::wire::{DbRequest, DbResponse, WireFault, WireFaultCode};
 use shamir_query_types::write::DVal;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
 use shamir_types::types::value::QueryValue;
@@ -28,6 +28,7 @@ use crate::{Client, ClientError};
 const DB: &str = "db";
 const REPO: &str = "repo";
 const INC: [u8; 16] = [9; 16];
+const INC2: [u8; 16] = [10; 16];
 const PEER_BUDGET: Duration = Duration::from_secs(10);
 
 async fn await_bounded<F: Future>(future: F) -> F::Output {
@@ -105,11 +106,20 @@ fn call_response(slot: OpSlot, value: DVal) -> DbResponse {
 }
 
 fn dump_response(slot: OpSlot, watermark: u64, entries: &[(u64, &str)]) -> DbResponse {
+    dump_response_with_incarnation(slot, watermark, entries, INC)
+}
+
+fn dump_response_with_incarnation(
+    slot: OpSlot,
+    watermark: u64,
+    entries: &[(u64, &str)],
+    incarnation: [u8; 16],
+) -> DbResponse {
     batch_response(
         slot,
         QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
             TypedReplyDto::DictionaryReceipt(DictionaryReceipt::Dump(DictionaryDumpReceipt {
-                incarnation: INC,
+                incarnation,
                 watermark,
                 entries: entries
                     .iter()
@@ -122,6 +132,82 @@ fn dump_response(slot: OpSlot, watermark: u64, entries: &[(u64, &str)]) -> DbRes
 
 fn field(id: u64) -> FieldId {
     FieldId::new(id).expect("nonzero fixture field id")
+}
+
+#[tokio::test]
+async fn call_does_not_retry_an_inner_dictionary_refusal() {
+    let (client, mut reader, mut writer) = client_for_test();
+    seed_dictionary(&client, &[(1, "city")], 1);
+
+    let peer = tokio::spawn(async move {
+        let (rid, _slot, op) = read_execute(&mut reader).await;
+        assert!(matches!(op, BatchOp::Call(_)));
+        respond(
+            &mut writer,
+            rid,
+            &DbResponse::Error {
+                fault: Box::new(WireFault::code(WireFaultCode::InvalidRequest)),
+            },
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                read_frame(&mut reader, MAX_FRAME_SIZE_DEFAULT),
+            )
+            .await
+            .is_err(),
+            "an inner function refusal must not trigger a retry"
+        );
+    });
+
+    let error = await_bounded(client.call(DB, REPO, "f", Vec::<FilterValue>::new()))
+        .await
+        .expect_err("the inner dictionary refusal has an unknown outcome");
+    peer.await.expect("peer task");
+    assert!(error.is_outcome_unknown(), "{error}");
+    assert!(!error.is_retryable(), "{error}");
+}
+
+#[tokio::test]
+async fn call_retries_an_outer_dictionary_fence_after_a_different_incarnation_is_dumped() {
+    let (client, mut reader, mut writer) = client_for_test();
+    seed_dictionary(&client, &[(1, "city")], 1);
+
+    let peer = tokio::spawn(async move {
+        let (rid, _slot, op) = read_execute(&mut reader).await;
+        assert!(matches!(op, BatchOp::Call(_)));
+        respond(
+            &mut writer,
+            rid,
+            &DbResponse::Error {
+                fault: Box::new(WireFault {
+                    repo: Some(0),
+                    ..WireFault::code(WireFaultCode::DictionaryMismatch)
+                }),
+            },
+        )
+        .await;
+
+        let (rid, slot, op) = read_execute(&mut reader).await;
+        assert!(matches!(op, BatchOp::InternerDump(_)));
+        respond(
+            &mut writer,
+            rid,
+            &dump_response_with_incarnation(slot, 1, &[(1, "city")], INC2),
+        )
+        .await;
+
+        let (rid, slot, op) = read_execute(&mut reader).await;
+        assert!(matches!(op, BatchOp::Call(_)));
+        respond(&mut writer, rid, &call_response(slot, DVal::Null)).await;
+    });
+
+    let value = await_bounded(client.call(DB, REPO, "f", Vec::<FilterValue>::new()))
+        .await
+        .expect("the stale outer fence is refreshed and retried");
+    peer.await.expect("peer task");
+    assert_eq!(value, QueryValue::Null);
 }
 
 #[tokio::test]
