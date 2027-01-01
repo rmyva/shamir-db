@@ -6,6 +6,7 @@
  */
 
 import { soleOpMisuse } from '../../../builders/write/sole-op.js';
+import { mayHaveWritten, mayOutliveAbort } from '../../../client/api/repeatable.js';
 import { lowerDbRequest } from '../../wire-dict/adapters/impl/c4d/bridge/db-bridge.js';
 import type { BridgeDictionary } from '../../wire-dict/adapters/impl/c4d/bridge/lower-schema.js';
 import { decodeSubscriptionData } from '../../wire-dict/adapters/impl/c4k/subscription/data.js';
@@ -13,7 +14,9 @@ import { DictionaryFieldError, type DictionaryCache } from '../dictionary-cache.
 import { dbFaultDetail, ShamirDbError, type FieldFault } from '../../errors.js';
 import { collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
 import { ReplyNamer } from './name-reply.js';
-import { keyedReplyRepos, planBatch, planRead, planSubscribe, type AliasPlan, type BatchPlan } from './request-plan.js';
+import {
+  keyedReplyRepos, planBatch, planRead, planSubscribe, snapshotRequest, type AliasPlan, type BatchPlan,
+} from './request-plan.js';
 
 type Rec = Record<string, unknown>;
 /** Repo -> spellings lowered as matching nothing. */
@@ -116,6 +119,36 @@ function isHistory(plan: AliasPlan): boolean {
   return plan.op === 'from' && plan.labels === undefined && isRec(temporal) && temporal['kind'] === 'history';
 }
 
+/** Every operation of a plan, those of nested bodies too. */
+function operationsOf(plan: BatchPlan): AliasPlan[] {
+  return [...plan.values()].flatMap((alias) => (alias.body ? operationsOf(alias.body) : [alias]));
+}
+
+const TABLE_WRITES: ReadonlySet<string> = new Set(['insert_into', 'update', 'set', 'delete_from']);
+
+/** Repos whose tables a plan writes: no write is sent without their dictionary, whether it names a field or not. */
+function writtenRepos(plan: BatchPlan): Set<string> {
+  return new Set(operationsOf(plan).flatMap(({ op, repo, request }): string[] => {
+    if (TABLE_WRITES.has(op)) return [repo];
+    const reactive = op === 'subscribe' ? planSubscribe(request).reactive : undefined;
+    return reactive === undefined ? [] : [...writtenRepos(planBatch(reactive))];
+  }));
+}
+
+/**
+ * Names under which a batch leaves a repo of its own: one it creates, or another
+ * one than is there now, by renaming it to the name or by creating it anew.
+ */
+function newRepos(plan: BatchPlan): { created: Set<string>; replaced: Set<string> } {
+  const names = (op: string, member: string): string[] => operationsOf(plan)
+    .filter((alias) => alias.op === op && typeof alias.request[member] === 'string')
+    .map((alias) => alias.request[member] as string);
+  const created = new Set(names('create_repo', 'create_repo'));
+  const gone = new Set([...names('drop_repo', 'drop_repo'), ...names('rename_repo', 'rename_repo')]);
+  const replaced = new Set([...names('rename_repo', 'to'), ...[...created].filter((name) => gone.has(name))]);
+  return { created, replaced };
+}
+
 function readsOnly(plan: BatchPlan): boolean {
   return [...plan.values()].every((alias) =>
     alias.op === 'from' || alias.op === 'subscribe' || (alias.body !== undefined && readsOnly(alias.body)));
@@ -152,22 +185,44 @@ function codeOf(error: unknown): string | undefined {
   return shaped?.name === 'ShamirDbError' && typeof shaped.code === 'string' ? shaped.code : undefined;
 }
 
-/** A transaction aborted before anything ran because a dictionary was stale. */
-function abortedByDictionary(reply: Rec): boolean {
-  const transaction = isRec(reply['response']) ? reply['response']['transaction'] : undefined;
-  return isRec(transaction) && transaction['status'] === 'aborted'
-    && transaction['reason'] === 'dictionary_mismatch';
+function dictionaryFenceRepo(value: unknown): number | bigint | undefined {
+  if (!isRec(value)) return undefined;
+  const marker = value['repo'] !== undefined
+    ? value['repo']
+    : (value as Record<symbol, unknown>)[Symbol.for('shamir.dictionaryFenceRepo')];
+  if (typeof marker === 'bigint') return marker >= 0n ? marker : undefined;
+  return typeof marker === 'number' && Number.isSafeInteger(marker) && marker >= 0 ? marker : undefined;
 }
 
-/** Repo -> spellings the request lowers through that repo's dictionary. */
-export function wantedNames(req: object): ReadonlyMap<string, ReadonlySet<string>> {
+/** A transaction aborted for a dictionary mismatch; a repo marker identifies a marked outer fence. */
+function abortedByDictionary(reply: Rec): { repo?: number | bigint } | undefined {
+  const transaction = isRec(reply['response']) ? reply['response']['transaction'] : undefined;
+  if (!isRec(transaction) || transaction['status'] !== 'aborted') return undefined;
+  const reason = transaction['reason'];
+  const marker = isRec(reason)
+    ? reason['repo']
+    : (transaction as Record<symbol, unknown>)[Symbol.for('shamir.dictionaryFenceRepo')];
+  if (!(isRec(reason) ? reason['code'] === 'dictionary_mismatch' : reason === 'dictionary_mismatch')) return undefined;
+  if (marker === undefined) return {};
+  return typeof marker === 'bigint' ? marker >= 0n ? { repo: marker } : undefined
+    : typeof marker === 'number' && Number.isSafeInteger(marker) && marker >= 0 ? { repo: marker } : undefined;
+}
+
+/** Repo -> spellings the request lowers through that repo's dictionary, and whether it can be lowered. */
+function collectNames(req: object): { wanted: ReadonlyMap<string, ReadonlySet<string>>; lowers: boolean } {
   const scopes = new CollectingScopes();
   try {
     lowerDbRequest(req as { op: string }, { dictionary: scopes.get('main'), dictionaries: scopes });
   } catch {
     // The real lowering raises the same refusal.
+    return { wanted: scopes.wanted, lowers: false };
   }
-  return scopes.wanted;
+  return { wanted: scopes.wanted, lowers: true };
+}
+
+/** Repo -> spellings the request lowers through that repo's dictionary. */
+export function wantedNames(req: object): ReadonlyMap<string, ReadonlySet<string>> {
+  return collectNames(req).wanted;
 }
 
 export class NumericSession {
@@ -250,18 +305,27 @@ export class NumericSession {
     try {
       return await op();
     } catch (error) {
-      if (codeOf(error) !== 'permission_denied') throw error;
-      throw new ShamirDbError('access_denied', dbFaultDetail('access_denied'));
+      if (codeOf(error) === 'permission_denied') {
+        throw Object.assign(
+          new ShamirDbError('access_denied', dbFaultDetail('access_denied')),
+          { unknownOutcome: false },
+        );
+      }
+      if (error !== null && typeof error === 'object') {
+        Object.assign(error, { unknownOutcome: false });
+      }
+      throw error;
     }
   }
 
-  /** Repo -> every spelling this request needs (possibly none). */
-  private wanted(req: Rec): Map<string, ReadonlySet<string>> {
+  /** Repo -> every spelling this request needs (possibly none), and whether it can be lowered. */
+  private wanted(req: Rec): { wanted: Map<string, ReadonlySet<string>>; lowers: boolean } {
     const op = req['op'];
     if (typeof req['db'] !== 'string' || (op !== 'execute' && op !== 'tx_execute' && !isFenced(op))) {
-      return new Map();
+      return { wanted: new Map(), lowers: true };
     }
-    const wanted = new Map<string, ReadonlySet<string>>(op === 'get_record' ? [] : wantedNames(req));
+    const collected = op === 'get_record' ? undefined : collectNames(req);
+    const wanted = new Map<string, ReadonlySet<string>>(collected?.wanted ?? []);
     // A fenced read needs the scope of its one repo even without field names.
     const fenced = fencedRepo(req);
     if (fenced !== undefined && !wanted.has(fenced)) wanted.set(fenced, new Set());
@@ -269,7 +333,7 @@ export class NumericSession {
     for (const repo of historyRepos(planBatch(req['batch']))) {
       wanted.set(repo, new Set([...(wanted.get(repo) ?? []), '_version', '_ts']));
     }
-    return wanted;
+    return { wanted, lowers: collected?.lowers ?? true };
   }
 
   /**
@@ -328,7 +392,7 @@ export class NumericSession {
   private pending(req: Rec, declare: boolean): Pending[] {
     const db = req['db'] as string;
     const fenced = fencedRepo(req);
-    const wanted = this.wanted(req);
+    const { wanted, lowers } = this.wanted(req);
     const out: Pending[] = [];
     for (const [repo, names] of wanted) {
       if (names.size === 0 && repo !== fenced) continue;
@@ -336,12 +400,13 @@ export class NumericSession {
       const missing = [...names].filter((name) => map?.getId(name) === undefined).sort();
       if (this.cache.incarnationOf(db, repo) === undefined || missing.length > 0) out.push([repo, missing, false]);
     }
+    const isUndeclared = (repo: string): boolean =>
+      (wanted.get(repo)?.size ?? 0) === 0 && this.cache.incarnationOf(db, repo) === undefined;
+    // A request that is refused when it is lowered needs nothing.
+    const written = lowers ? writtenRepos(planBatch(req['batch'])) : new Set<string>();
+    for (const repo of written) if (isUndeclared(repo)) out.push([repo, [], false]);
     if (declare) {
-      for (const repo of keyedRepos(req)) {
-        if ((wanted.get(repo)?.size ?? 0) === 0 && this.cache.incarnationOf(db, repo) === undefined) {
-          out.push([repo, [], true]);
-        }
-      }
+      for (const repo of keyedRepos(req)) if (isUndeclared(repo) && !written.has(repo)) out.push([repo, [], true]);
     }
     return out;
   }
@@ -352,10 +417,14 @@ export class NumericSession {
    */
   private async learn(db: string, pending: Pending[], plan: BatchPlan, since: number): Promise<AbsentNames> {
     const absent = new Map<string, ReadonlySet<string>>();
-    const created = new Set(
-      [...plan.values()].filter((alias) => alias.op === 'create_repo').map((alias) => alias.request['create_repo']),
-    );
+    const { created, replaced } = newRepos(plan);
     for (const [repo, names, optional] of pending) {
+      if (replaced.has(repo)) {
+        if (optional) continue;
+        // The dictionary that is there now is that of the repository before.
+        throw new ShamirDbError('invalid_request', `repository "${repo}" becomes another one in this batch, `
+          + 'so its field names cannot be lowered yet: send what names them in a later batch');
+      }
       await this.serial(db, repo, async () => {
         if (this.cache.incarnationOf(db, repo) === undefined) {
           try {
@@ -408,7 +477,8 @@ export class NumericSession {
    * it, is re-lowered and sent once more.
    */
   send(req: object, send: Send): Promise<Rec> {
-    const record = req as Rec;
+    // The caller keeps its object and may change it while the request runs.
+    const record = snapshotRequest(req) as Rec;
     // Before a name of the batch is registered.
     const misuse = soleOpMisuse(record['batch'], record['op'] === 'tx_execute');
     if (misuse !== undefined) return Promise.reject(new ShamirDbError('validation', misuse));
@@ -419,8 +489,12 @@ export class NumericSession {
     });
     return this.attempt(record, send, false).then(
       async (reply) => {
-        const mismatch = new ShamirDbError('dictionary_mismatch', dbFaultDetail('dictionary_mismatch'));
-        if (!abortedByDictionary(reply) || !(await this.stale(record, mismatch))) return reply;
+        const mismatch = abortedByDictionary(reply);
+        if (mismatch === undefined || !(await this.stale(
+          record,
+          Object.assign(new ShamirDbError('dictionary_mismatch', dbFaultDetail('dictionary_mismatch')),
+            mismatch.repo === undefined ? {} : { repo: mismatch.repo }),
+        )) || mayOutliveAbort(record)) return reply;
         return again(() => reply);
       },
       async (error: unknown) => {
@@ -456,19 +530,23 @@ export class NumericSession {
   }
 
   /**
-   * Only refusals made before execution qualify: `dictionary_mismatch`, and a
-   * fenced read's scope fence (`invalid_request`) once a dump shows a new Inc.
+   * A marked outer dictionary fence may retry any batch. A legacy unmarked
+   * mismatch may retry only when the batch has no stored call; a fenced read's
+   * `invalid_request` retries only after a dump shows a new incarnation.
    */
   private async stale(req: Rec, error: unknown): Promise<boolean> {
     const code = codeOf(error);
+    const markedDictionaryFence = code === 'dictionary_mismatch' && dictionaryFenceRepo(error) !== undefined;
+    const dictionaryRetry = code === 'dictionary_mismatch'
+      && (markedDictionaryFence || !mayHaveWritten(req, 'dictionary_mismatch'));
     const fence = code === 'invalid_request' && isFenced(req['op']);
-    if (code !== 'dictionary_mismatch' && !fence) return false;
-    // A scope table the caller wrote is not the client's to change.
+    if (!dictionaryRetry && !fence) return false;
+    // A caller-owned scope is not changed after a dictionary refusal.
     if (!fence && callerScopes(req) !== undefined) return false;
     const db = req['db'] as string;
     const keyed = keyedRepos(req);
     let moved = false;
-    for (const repo of new Set([...this.wanted(req).keys(), ...keyed])) {
+    for (const repo of new Set([...this.wanted(req).wanted.keys(), ...keyed])) {
       const before = this.cache.incarnationOf(db, repo);
       if (before === undefined) {
         // Nothing was declared for it: the retry learns it.
@@ -485,7 +563,7 @@ export class NumericSession {
         moved = true;
       }
     }
-    return moved;
+    return moved && (fence || dictionaryRetry);
   }
 
   private attempt(record: Rec, send: Send, declare: boolean): Promise<Rec> {
@@ -498,15 +576,15 @@ export class NumericSession {
     let cursor: AliasPlan | undefined;
     let point: AliasPlan | undefined;
     let retired: [string, string?][] = [];
+    let replaced: ReadonlySet<string> = new Set();
     try {
       if (record['op'] === 'execute' || record['op'] === 'tx_execute') {
         plan = planBatch(record['batch']);
         retired = retiredRepos(db, plan);
-        // A repo this batch creates cannot own what is cached under its name.
-        for (const alias of plan.values()) {
-          const name = alias.request['create_repo'];
-          if (typeof name === 'string') this.cache.forget(db, name);
-        }
+        const repos = newRepos(plan);
+        ({ replaced } = repos);
+        // A repo of this batch cannot own what is cached under its name.
+        for (const name of [...repos.created, ...replaced]) this.cache.forget(db, name);
       } else if (record['op'] === 'create_cursor' && isRec(record['query'])) {
         cursor = planRead(record['query']);
       } else if (record['op'] === 'get_record') {
@@ -524,6 +602,8 @@ export class NumericSession {
     let slots: [string, Uint8Array][] = [];
     // `send` lowers synchronously: what is cached now is what it declares.
     const dispatch = (absent: AbsentNames) => {
+      // Another request may have learned the one that is there now.
+      for (const name of replaced) this.cache.forget(db, name);
       pins ??= this.declared(record, db);
       if (plan !== undefined) {
         if (absent.size > 0) refuseAbsentSubscriptions(db, plan, absent);

@@ -88,7 +88,8 @@ fn require_superuser(session: &Session) -> Result<()> {
 // createUser (spec §12.1)
 // -----------------------------------------------------------------
 
-/// Inputs for [`create_user`].
+/// Inputs for [`create_user`]. A new user has no roles: [`update_user`] gives
+/// them.
 #[derive(Debug, Clone)]
 pub struct CreateUserInput {
     /// New user's username (post-NFC, UsernameCaseMapped — caller validates).
@@ -101,8 +102,6 @@ pub struct CreateUserInput {
     pub server_key: [u8; 32],
     /// KDF parameters used.
     pub kdf_params: KdfParams,
-    /// Roles to assign.
-    pub roles: Vec<String>,
 }
 
 /// Create a new user. Returns the assigned `user_id`.

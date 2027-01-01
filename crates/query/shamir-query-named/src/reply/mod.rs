@@ -13,16 +13,15 @@ mod walk;
 pub(crate) use bytes::{member, Entries, Reader, Token};
 pub(crate) use out::Writer;
 pub(crate) use plan::{
-    BodyPlan, CallerId, Deed, Effects, Labels, OpKind, OpPlan, RequestPlan, RootPlan,
+    effects_of_batch, BodyPlan, CallerId, Labels, OpKind, OpPlan, RequestPlan, RootPlan,
 };
 
 pub use ids::{IdNames, Ids, RepoIds, WantedIds};
-pub use outcome::{Outcome, Rendered};
+pub use outcome::Rendered;
 pub use plan::{passes_later, NamedOperation, ReplyPlan};
+pub use shamir_query_types::batch::refusal::Outcome;
 pub(crate) use walk::value_id;
 pub use walk::{render, wanted_ids};
 
-#[cfg(test)]
-pub(crate) use plan::{effect_lists, guarded};
 #[cfg(test)]
 pub(crate) use walk::named_structs;

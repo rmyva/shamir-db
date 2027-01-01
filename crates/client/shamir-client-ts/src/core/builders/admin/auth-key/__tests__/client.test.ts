@@ -33,10 +33,10 @@ describe('auth-key methods over an allowed (IPC) channel', () => {
     try {
       const pending = f.client.listAuthKeys({ forUser: 'alice' });
       const sent = await f.nextRequest();
-      f.respond({ kind: 'auth_keys_listed', keys: [viewWire] });
+      f.respond({ kind: 'auth_keys_listed', keys: [viewWire], user: 'alice' });
       const result: AuthKeysListed = await pending;
       expect(sent).toStrictEqual({ op: 'list_auth_keys', for_user: 'alice' });
-      expect(result).toStrictEqual({ keys: [typedView] });
+      expect(result).toStrictEqual({ keys: [typedView], user: 'alice' });
       expect(Array.from(result.keys[0]!.public_key)).toEqual(Array.from(pub32));
     } finally {
       await f.client.close();
@@ -49,7 +49,8 @@ describe('auth-key methods over an allowed (IPC) channel', () => {
       const pending = f.client.listAuthKeys();
       const sent = await f.nextRequest();
       f.respond({ kind: 'auth_keys_listed', keys: [] });
-      await pending;
+      const result = await pending;
+      expect(result.user).toBeNull();
       expect(sent).toStrictEqual({ op: 'list_auth_keys', for_user: null });
     } finally {
       await f.client.close();
@@ -61,7 +62,7 @@ describe('auth-key methods over an allowed (IPC) channel', () => {
     try {
       const pending = f.client.beginAuthKeyEnrollment(pub32, 'lab');
       const sent = await f.nextRequest();
-      f.respond({ kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce: Uint8Array.of(7, 8, 9), expires_at_ns: 5000 });
+      f.respond({ kind: 'auth_key_enrollment_challenge', challenge_id: 'ch-1', nonce: Uint8Array.of(7, 8, 9), expires_at_ns: 5000, user: 'alice' });
       const result: AuthKeyEnrollmentChallenge = await pending;
       expect(sent.op).toBe('begin_auth_key_enrollment');
       expect(sent.for_user).toBeNull();
@@ -71,6 +72,7 @@ describe('auth-key methods over an allowed (IPC) channel', () => {
       expect(result.challenge_id).toBe('ch-1');
       expect(Array.from(result.nonce)).toEqual([7, 8, 9]);
       expect(result.expires_at_ns).toBe(5000n);
+      expect(result.user).toBe('alice');
     } finally {
       await f.client.close();
     }
@@ -81,14 +83,14 @@ describe('auth-key methods over an allowed (IPC) channel', () => {
     try {
       const pending = f.client.addAuthKey('ch-1', pub32, sig64);
       const sent = await f.nextRequest();
-      f.respond({ kind: 'auth_key_added', key: viewWire });
+      f.respond({ kind: 'auth_key_added', key: viewWire, user: 'alice' });
       const result: AuthKeyAdded = await pending;
       expect(sent.op).toBe('add_auth_key');
       expect(sent.for_user).toBeNull();
       expect(sent.challenge_id).toBe('ch-1');
       expect(Array.from(sent.public_key as Uint8Array)).toEqual(Array.from(pub32));
       expect(Array.from(sent.signature as Uint8Array)).toEqual(Array.from(sig64));
-      expect(result).toStrictEqual({ key: typedView });
+      expect(result).toStrictEqual({ key: typedView, user: 'alice' });
     } finally {
       await f.client.close();
     }
@@ -99,10 +101,10 @@ describe('auth-key methods over an allowed (IPC) channel', () => {
     try {
       const pending = f.client.revokeAuthKey('k-1');
       const sent = await f.nextRequest();
-      f.respond({ kind: 'auth_key_revoked', kid: 'k-1' });
+      f.respond({ kind: 'auth_key_revoked', kid: 'k-1', user: 'alice' });
       const result: AuthKeyRevoked = await pending;
       expect(sent).toStrictEqual({ op: 'revoke_auth_key', for_user: null, kid: 'k-1' });
-      expect(result).toStrictEqual({ kid: 'k-1' });
+      expect(result).toStrictEqual({ kid: 'k-1', user: 'alice' });
     } finally {
       await f.client.close();
     }

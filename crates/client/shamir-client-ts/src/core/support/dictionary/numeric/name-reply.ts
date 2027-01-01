@@ -10,6 +10,7 @@ import { ShamirDbError } from '../../errors.js';
 import { sliceCodec } from '../../wire-dict/adapters/slice-codec.js';
 import { assignBodySlots } from '../../wire-dict/adapters/impl/c4d/bridge/lower-batch.js';
 import { projectDbReply, projectQueryResult } from '../../wire-dict/adapters/impl/c4d/bridge/project-result.js';
+import { publicRule } from '../../wire-dict/adapters/impl/c4d/public-rule.js';
 import type { SubscriptionData } from '../../wire-dict/adapters/impl/c4k/subscription/data.js';
 import { wireFaultLabel } from '../../wire-dict/primitives/fault-codes.js';
 import { StrictReader, type WireValue } from '../../wire-dict/primitives/reader.js';
@@ -120,13 +121,6 @@ export class ReplyNamer {
     return out;
   }
 
-  private async path(repo: string, ids: unknown): Promise<unknown> {
-    if (!Array.isArray(ids)) return ids;
-    const out: string[] = [];
-    for (const id of ids) out.push(await this.name(repo, BigInt(id as number | bigint)));
-    return out;
-  }
-
   /** Service payload numbers follow the named decode: safe integers as numbers. */
   private async service(repo: string, raw: unknown, member = ''): Promise<unknown> {
     if (typeof raw === 'bigint') {
@@ -135,7 +129,8 @@ export class ReplyNamer {
     if (Array.isArray(raw)) {
       const out: unknown[] = [];
       for (const item of raw) {
-        out.push(member === 'schema' ? await this.rule(repo, item) : await this.service(repo, item));
+        out.push(member === 'schema'
+          ? await publicRule(item, (id) => this.name(repo, id)) : await this.service(repo, item));
       }
       return out;
     }
@@ -145,26 +140,6 @@ export class ReplyNamer {
       // A member the server names: a plain assignment of `__proto__` would
       // replace the prototype of `out` (or silently drop the key).
       setNamed(out, key, await this.service(repo, item, key));
-    }
-    return out;
-  }
-
-  /** One `FieldRuleDto` of a schema receipt. */
-  private async rule(repo: string, raw: unknown): Promise<unknown> {
-    if (!isRec(raw)) return raw;
-    const out: Rec = {};
-    for (const [key, item] of Object.entries(raw)) {
-      if (item === null || item === false && (key === 'keyset_safe' || key.startsWith('auto_now'))) continue;
-      // Same `__proto__` rule as `service`: the keys arrive from the server.
-      if (key === 'path') setNamed(out, key, await this.path(repo, item));
-      else if (key === 'compare' && isRec(item)) setNamed(out, key, { ...item, other: await this.path(repo, item['other']) });
-      else if (key === 'foreign_key' && isRec(item)) {
-        const field = await this.path(repo, item['ref_field']);
-        setNamed(out, key, { ...item, ref_field: Array.isArray(field) && field.length === 1 ? field[0] : field });
-      } else if ((key === 'min' || key === 'max') && isRec(item)) setNamed(out, key, await this.service(repo, item['0']));
-      else if (key === 'default' && isRec(item) && item['variant'] === 'Null') setNamed(out, key, null);
-      else if (key === 'default' && isRec(item) && 'value' in item) setNamed(out, key, item['value']);
-      else setNamed(out, key, await this.service(repo, item));
     }
     return out;
   }

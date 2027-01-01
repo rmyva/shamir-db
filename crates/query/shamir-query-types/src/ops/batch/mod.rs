@@ -21,6 +21,7 @@
 //!   Pure string analysis.
 //! - `alias` — `extract_base_alias`, the shared alias-reference
 //!   normalization used by the planner and (Epic01/B) the query builders.
+//! - `refusal` — what a refused request may have left on the server.
 //! - `edge_kind` — [`EdgeKind`] provenance tag (`Explicit` / `DataFlow` /
 //!   `Both`) recorded per dependency edge in `BatchPlan::edge_provenance`.
 //!
@@ -55,6 +56,7 @@ pub use req::batch_response;
 pub use req::options;
 pub use req::result_encoding;
 pub use req::transaction_info;
+pub use vis::refusal;
 pub use vis::visibility_pending_reason;
 pub use vis::visibility_state;
 pub use vis::visibility_wait;

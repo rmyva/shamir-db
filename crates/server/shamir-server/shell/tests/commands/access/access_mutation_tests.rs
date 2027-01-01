@@ -2,8 +2,10 @@
 //! addressed selector form.
 
 use shamir_query_types::admin::ResourceRef;
+use shamir_query_types::read::receipts::{ListDirectoryReceipt, TypedReplyDto, UserDirectoryEntry};
+use shamir_query_types::read::{QueryRecord, QueryResult};
 
-use super::{mutation_resource, Selector};
+use super::{mutation_resource, user_id, Selector};
 use crate::shell::output::ShellError;
 
 /// The typed mutation target follows the selector FORM: `db:root` is the
@@ -47,4 +49,32 @@ fn mutation_targets_follow_the_selector_form() {
         Ok(ResourceRef::Table { table })
             if table[0] == "billing" && table[1] == "main" && table[2] == "invoices"
     ));
+}
+
+/// The server stores a name in one form, and an operator types another one. An
+/// account an earlier version stored as it was typed comes first.
+#[test]
+fn an_owner_is_found_under_any_spelling_of_its_name() {
+    let users = [("alice", 1), ("Bob", 2), ("bob", 3)].map(|(name, id)| UserDirectoryEntry {
+        name: name.to_owned(),
+        principal64: id,
+        superuser: false,
+        database: None,
+    });
+    let reply = TypedReplyDto::ListDirectory(ListDirectoryReceipt::Users(users.into()));
+    let result =
+        QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(reply))]);
+
+    for (typed, id) in [("alice", 1), ("Alice", 1), ("Bob", 2), ("BOB", 3)] {
+        assert!(
+            matches!(user_id(&result, typed), Ok(found) if found == id),
+            "{typed}"
+        );
+    }
+    for unknown in ["carol", "two words"] {
+        assert!(matches!(
+            user_id(&result, unknown),
+            Err(ShellError::UnknownPrincipal)
+        ));
+    }
 }

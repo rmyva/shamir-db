@@ -241,10 +241,10 @@ export function requirePlainObject(value: unknown, label: string): void {
   let problem: string | undefined;
   if (tag !== '[object Object]') {
     problem = `a ${tag.slice(8, -1)}`;
-  } else if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-    problem = 'an object with toJSON (pass its result)';
   } else if (isCopiedFloat(value as object)) {
     problem = 'a copy of a float (call float after copying)';
+  } else if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    problem = 'an object with toJSON (pass its result)';
   } else {
     const prototype = Object.getPrototypeOf(value) as object | null;
     // Any realm's `Object.prototype` has no prototype of its own.

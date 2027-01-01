@@ -2,10 +2,14 @@ use std::rc::Rc;
 
 use shamir_query_types::read::{FieldId, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbRequest, CURRENT_QUERY_LANG_VERSION};
+use shamir_query_types::write::DVal;
 
-use crate::cursor::{cancel_cursor, create_cursor, create_cursor_with_version, fetch_next};
+use crate::cursor::{
+    cancel_cursor, check_cursor_query, create_cursor, create_cursor_with_version, fetch_next,
+    try_create_cursor,
+};
 use crate::dict::{DictError, FieldResolver};
-use crate::query::Query;
+use crate::query::{Query, QueryBuildError};
 
 // ── dictionary scope ────────────────────────────────────────────────
 
@@ -110,6 +114,30 @@ fn create_cursor_with_version_pins_explicit_version() {
         }
         other => panic!("expected DbRequest::CreateCursor, got {other:?}"),
     }
+}
+
+/// Red before (#2839): the page was sent, and the server dropped it.
+#[test]
+fn a_query_with_a_page_of_its_own_is_refused() {
+    for query in [
+        q("users").limit(10),
+        q("users").offset(0),
+        q("users").page(1, 10),
+        q("users").after(vec![DVal::Int(1)], None),
+    ] {
+        let query = query.build().unwrap();
+        assert_eq!(
+            check_cursor_query(&query),
+            Err(QueryBuildError::PageOnCursor)
+        );
+        let refused = try_create_cursor("app", query, 50, "main", [0x01; 16]);
+        assert_eq!(refused.unwrap_err(), QueryBuildError::PageOnCursor);
+    }
+    let whole = q("users").build().unwrap();
+    assert!(matches!(
+        try_create_cursor("app", whole, 50, "main", [0x01; 16]),
+        Ok(DbRequest::CreateCursor { page_size: 50, .. })
+    ));
 }
 
 #[test]

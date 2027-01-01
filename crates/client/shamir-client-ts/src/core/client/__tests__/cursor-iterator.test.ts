@@ -21,6 +21,16 @@ function page(
 }
 
 describe('CursorIterator', () => {
+  // Red before (#2839): the page was sent, and the server dropped it.
+  it('sends nothing for a query with a page of its own', async () => {
+    const sendRequest: SendCursorRequest = vi.fn(async () => page(1, [], false));
+    const limited = { ...query, pagination: { mode: 'LimitOffset', limit: 5, offset: 0 } } as ReadQuery;
+    const iter = new CursorIterator(sendRequest, 'app', limited, 10);
+    await expect(iter.next()).rejects.toThrow('its query has no limit, offset, page or after');
+    await iter.return();
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
   // -------------------------------------------------------------------
   // R-10: `.next()` serialization — two overlapping calls must not both
   // reach `sendRequest` with `create_cursor` (which would leak the

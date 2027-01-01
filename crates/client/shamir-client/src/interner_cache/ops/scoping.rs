@@ -1,10 +1,12 @@
 //! The dictionaries a read or a subscription declares: the cached incarnations
 //! go out with the request, and a `dictionary_mismatch` fetches them and sends
-//! it once more. Nothing was executed, so the repeat is safe.
+//! it once more, if that refusal proves that nothing was executed.
 
+use shamir_query_types::admin::FieldRuleDto;
+use shamir_query_types::batch::refusal::{Effects, Outcome};
 use shamir_query_types::batch::{
-    addressed_repos, field_id_op, field_id_repos, keyed_reply_repos, BatchRequest,
-    TransactionAbortReason,
+    addressed_repos, field_id_op, field_id_repos, keyed_reply_repos, BatchOp, BatchRequest,
+    BatchTreeVisitor,
 };
 use shamir_query_types::read::ScopeTable;
 use shamir_query_types::wire::{DbRequest, DbResponse, WireFaultCode};
@@ -24,21 +26,77 @@ pub(crate) struct Declaration {
 }
 
 impl Declaration {
-    /// Whether `reply` refused a dictionary the client can declare anew.
-    pub(crate) fn refused(&self, reply: Result<&DbResponse, &ClientError>) -> bool {
-        !self.repos.is_empty()
-            && match reply {
-                Err(ClientError::Db { code, .. }) => code == "dictionary_mismatch",
-                Ok(DbResponse::Batch { response } | DbResponse::TxBatch { response }) => {
-                    response
-                        .transaction
-                        .as_ref()
-                        .and_then(|tx| tx.abort_reason())
-                        == Some(TransactionAbortReason::DictionaryMismatch)
-                }
-                _ => false,
+    /// Whether `reply` refused a dictionary the client can declare anew, and
+    /// `request` stored nothing. A function of the batch can be refused the same
+    /// way, behind a write, and a rollback undoes no administrative operation.
+    pub(crate) fn refused(
+        &self,
+        request: &DbRequest,
+        reply: Result<&DbResponse, &ClientError>,
+    ) -> bool {
+        match reply {
+            Err(error @ ClientError::Db { code, .. }) => {
+                !self.repos.is_empty()
+                    && code == "dictionary_mismatch"
+                    && !error.is_outcome_unknown()
             }
+            Ok(DbResponse::Batch { response } | DbResponse::TxBatch { response }) => {
+                let effects = Effects::of(request);
+                !self.repos.is_empty()
+                    && response.transaction.as_ref().is_some_and(|tx| {
+                        tx.reason.as_ref().is_some_and(|fault| {
+                            fault.code == WireFaultCode::DictionaryMismatch
+                                && effects.refused_with_scope_marker(
+                                    Some(fault.code),
+                                    false,
+                                    fault.repo.is_some(),
+                                ) == Outcome::NotApplied
+                        })
+                    })
+                    && !effects.administers()
+            }
+            _ => false,
+        }
     }
+}
+
+/// Refuse rules of a schema that was read, which hold field ids, outside the
+/// dictionary they came from: another database or repository, or an incarnation
+/// that `current` does not accept for the repository of the operation.
+pub(crate) fn check_rule_origins(
+    db: &str,
+    request: &BatchRequest,
+    current: impl Fn(&str, &[u8; 16]) -> bool,
+) -> Result<(), ClientError> {
+    let check = |repo: &str, rule: &FieldRuleDto| {
+        let Some(origin) = rule.path.dictionary_origin() else {
+            return Ok(());
+        };
+        if origin.database == db && origin.repo == repo && current(repo, &origin.incarnation) {
+            return Ok(());
+        }
+        Err(ClientError::not_sent(format!(
+            "typed schema rule belongs to repo {:?} in db {:?} at dictionary {:?}, not repo {:?} in db {:?}; use that scope or read the schema again",
+            origin.repo, origin.database, origin.incarnation, repo, db
+        )))
+    };
+    for visit in BatchTreeVisitor::new(&request.queries) {
+        match &visit.entry.op {
+            BatchOp::SetTableSchema(op) => {
+                for rule in &op.schema {
+                    check(&op.repo, rule)?;
+                }
+            }
+            BatchOp::CreateTable(op) => {
+                for rule in op.schema.iter().flatten() {
+                    check(&op.repo, rule)?;
+                }
+            }
+            BatchOp::AddSchemaRule(op) => check(&op.repo, &op.rule)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl Client {
@@ -46,13 +104,26 @@ impl Client {
     /// whose dictionary this client holds and the batch does not declare: a
     /// part of it was lowered and its scope was lost (a filter without
     /// `.scoped`, rules added by a plain `Batch` entry). The server would
-    /// refuse it too, or read the ids against another dictionary.
+    /// refuse it too, or read the ids against another dictionary. Rules of a
+    /// schema that was read are held to the dictionary they came from, against
+    /// the declared scope and the cache.
     pub(crate) fn check_declared(&self, request: &DbRequest) -> Result<(), ClientError> {
         let (DbRequest::Execute { db, batch, .. } | DbRequest::TxExecute { db, batch, .. }) =
             request
         else {
             return Ok(());
         };
+        check_rule_origins(db, batch, |repo, incarnation| {
+            batch
+                .scopes
+                .iter()
+                .filter(|scope| scope.repo == repo)
+                .all(|scope| scope.incarnation.as_slice() == incarnation)
+                && self
+                    .dictionary_cache()
+                    .incarnation_of(db, repo)
+                    .is_none_or(|cached| cached == *incarnation)
+        })?;
         let lost = |repo: &str| {
             !batch.scopes.iter().any(|scope| scope.repo == repo)
                 && self.dictionary_cache().incarnation_of(db, repo).is_some()
@@ -138,7 +209,7 @@ impl Client {
         }
         let declared = batch.scopes.len() > declaration.own;
         match failed {
-            Some(error) if !declared => Err(error),
+            Some(error) if !declared => Err(error.refresh_failed()),
             _ => Ok(declared),
         }
     }
@@ -159,7 +230,7 @@ impl Client {
             _ => return self.roundtrip_with_grants(request).await,
         };
         let reply = self.roundtrip_with_grants(request).await;
-        if !declaration.refused(reply.as_ref().map(|(response, _)| response)) {
+        if !declaration.refused(request, reply.as_ref().map(|(response, _)| response)) {
             return reply;
         }
         let (DbRequest::Execute { batch, .. } | DbRequest::TxExecute { batch, .. }) = request

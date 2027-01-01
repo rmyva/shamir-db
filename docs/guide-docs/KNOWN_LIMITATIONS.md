@@ -882,8 +882,9 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   successful pull, so during an outage it does not grow; alert on
   `ShamirReplicationStreamDown` instead.
 - **Publications do not filter what is served.** Pull is authorized by
-  the `replicator` role (or superuser) plus `Read` on the repository; the
-  leader does not consult publications. Deleting a publication stops no
+  the `replicator` flag of the account (or superuser) plus `Read` on the
+  repository; the leader does not consult publications. Deleting a publication
+  stops no
   replica at once; a seeded follower notices only at its next seeded
   validation (Resume/Hello checks).
 - **Unseeded followers cannot take index-based rules.** `unique` and
@@ -975,6 +976,10 @@ See [detailed first-release boundaries](guide/first-release-boundaries.md).
   `create_cursor` and
   `crates/query/shamir-query-types/src/ops/batch/core/batch_error.rs`'s
   `BatchError::CursorTemporalNotSupported`.
+- **A cursor gives all rows of its query.** A query with a `limit`, `offset`,
+  `page` or `after` is refused at `CreateCursor` with `validation`, before
+  anything is read. `page_size` is the size of a page; to stop earlier, close
+  the cursor.
 - **Cursors do not support `with_version: true`.** CR-B5: `CreateCursor`
   rejects `query.with_version == true` outright with
   `cursor_with_version_not_supported`, the same "reject, don't silently

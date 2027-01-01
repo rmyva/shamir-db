@@ -217,11 +217,21 @@ async fn rv_db_0486e3f9_replication_profile_create_flush_failure_propagates() {
             ReplMode::ReadOnly,
         ),
     );
-    let result = shamir
-        .execute("testdb", &b.try_build().expect("batch request encoding"))
-        .await;
+    let request = b.try_build().expect("batch request encoding");
     assert!(
-        result.is_err(),
+        shamir.execute("testdb", &request).await.is_err(),
         "create-replication-profile must surface the flush failure"
     );
+    // The row is there now. A repeat says "done" only after a flush of its own.
+    assert!(
+        shamir.execute("testdb", &request).await.is_err(),
+        "a repeat must not call an unflushed profile a success"
+    );
+    fault
+        .armed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    shamir
+        .execute("testdb", &request)
+        .await
+        .expect("the same content is a success");
 }

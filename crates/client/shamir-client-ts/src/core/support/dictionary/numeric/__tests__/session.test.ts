@@ -242,6 +242,40 @@ describe('NumericSession translating once and remembering refusals', () => {
     expect(ready).toBeDefined();
   });
 
+  it('keeps core outcomes on dictionary dumps and respects a refused request outcome', async () => {
+    for (const code of ['invalid_request', 'internal']) {
+      const session = new NumericSession(new DictionaryCache(), fakeServer());
+      const error = Object.assign(new ShamirDbError(code, 'no'), { unknownOutcome: false });
+      await expect(session.send(execute({ i: { create_index: 'by_age', table: 't', repo: 'main', fields: [['age']], unique: false, sorted: false } }), async () => {
+        throw error;
+      })).rejects.toMatchObject({ code, unknownOutcome: false });
+    }
+
+    const session = new NumericSession(cacheWith(['age']), fakeServer(['age']));
+    const read = execute({ r: Query.from('t').where(filter.eq('age', 1)).build() });
+    let sent = 0;
+    await expect(session.send(read, async () => {
+      sent += 1;
+      throw new ShamirDbError('invalid_request', 'server refusal');
+    })).rejects.toMatchObject({ code: 'invalid_request' });
+    expect(sent).toBe(1);
+  });
+
+  it('a refused dump keeps the not-applied outcome on an operation-by-operation write', async () => {
+    const server = fakeServer();
+    server.dump = async () => {
+      throw Object.assign(new ShamirDbError('invalid_request', 'dump refused'), { unknownOutcome: false });
+    };
+    const session = new NumericSession(new DictionaryCache(), server);
+    const two = execute({
+      a: { create_index: 'by_age', table: 't', repo: 'main', fields: [['age']], unique: false, sorted: false },
+      b: { create_index: 'by_name', table: 't', repo: 'main', fields: [['name']], unique: false, sorted: false },
+    });
+    await expect(session.send(two, batchReply({}))).rejects.toMatchObject({
+      code: 'invalid_request', unknownOutcome: false,
+    });
+  });
+
   it('does not ask again for a refused name until another writer registers it', async () => {
     const server = fakeServer(['age']);
     const register = server.touch.bind(server);

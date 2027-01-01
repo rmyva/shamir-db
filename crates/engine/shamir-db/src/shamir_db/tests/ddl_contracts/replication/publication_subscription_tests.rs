@@ -5,16 +5,20 @@
 
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::ddl::{
-    alter_subscription, drop_publication, drop_subscription, list_publications, list_subscriptions,
-    publication, repl_scope, replication_profile, subscription,
+    alter_subscription, drop_publication, drop_replication_profile, drop_subscription,
+    list_publications, list_subscriptions, publication, repl_scope, replication_profile,
+    subscription,
 };
 use shamir_query_types::admin::{ReplDirection, ReplMode};
+use shamir_query_types::batch::BatchOp;
 use shamir_query_types::read::receipts::{
     ListPublicationsReceipt, ListSubscriptionsReceipt, TypedReplyDto,
 };
 use shamir_query_types::write::DVal;
 
+use crate::query::batch::{BatchError, BatchResponse};
 use crate::shamir_db::dict_scope;
+use crate::ShamirDb;
 
 use super::helpers::{admin_payload, admin_payload_values, list_reply_typed, setup, sub_field};
 
@@ -315,4 +319,111 @@ async fn create_replication_profile_persists_streams() {
     assert_eq!(rec.get("name").and_then(|v| v.as_str()), Some("cluster"));
     let streams = rec.get("streams").and_then(|v| v.as_array()).unwrap();
     assert_eq!(streams.len(), 1);
+}
+
+/// One operation in a batch of its own.
+async fn run(shamir: &ShamirDb, op: BatchOp) -> Result<BatchResponse, BatchError> {
+    let mut b = Batch::new();
+    b.id(1);
+    b.op("op", op);
+    shamir.execute("testdb", &b.try_build().unwrap()).await
+}
+
+/// The repositories the publication `name` lists, in its order.
+async fn published_repos(shamir: &ShamirDb, name: &str) -> Vec<String> {
+    let receipt = list_reply_typed(shamir, 2, list_publications()).await;
+    let TypedReplyDto::ListPublications(ListPublicationsReceipt { publications }) = receipt else {
+        panic!("list_publications must decode to the id-12 receipt, got {receipt:?}")
+    };
+    let found = publications.iter().find(|entry| entry.name == name);
+    found
+        .expect("the publication is listed")
+        .scopes
+        .iter()
+        .map(|scope| scope.repo.clone().flatten().unwrap_or_default())
+        .collect()
+}
+
+fn pub_a(repos: &[&str]) -> BatchOp {
+    publication("pub_a")
+        .scopes(
+            repos
+                .iter()
+                .map(|repo| repl_scope("app").repo(*repo).build()),
+        )
+        .build()
+}
+
+/// Red before (#2842): the second creation replaced the first one in silence,
+/// here with a wider list.
+#[tokio::test]
+async fn a_taken_publication_name_keeps_its_scopes() {
+    let shamir = setup().await;
+    run(&shamir, pub_a(&["main"])).await.unwrap();
+    let again = run(&shamir, pub_a(&["main"])).await.unwrap();
+    assert_eq!(admin_payload(&again, 0), DVal::String("pub_a".to_string()));
+
+    for other in [&["main", "side"][..], &["side"], &[]] {
+        let error = run(&shamir, pub_a(other)).await.unwrap_err();
+        assert_eq!(error.code(), Some("already_exists"), "{other:?}: {error}");
+        assert_eq!(published_repos(&shamir, "pub_a").await, ["main"]);
+    }
+
+    let dropped = drop_publication("pub_a").hmac("dummy").build().unwrap();
+    run(&shamir, dropped).await.unwrap();
+    run(&shamir, pub_a(&["main", "side"])).await.unwrap();
+    assert_eq!(published_repos(&shamir, "pub_a").await, ["main", "side"]);
+}
+
+/// Red before (#2842): both were a success, and the later one stayed. The held
+/// lock brings both requests to the place where they would read the free name:
+/// without the lock they pass it, and with a lock that starts after the read
+/// both are stored.
+#[tokio::test]
+async fn of_two_publications_created_at_one_time_one_is_refused() {
+    let shamir = setup().await;
+    let control = shamir.lock_replication_control().await;
+    let mut main = Box::pin(run(&shamir, pub_a(&["main"])));
+    let mut side = Box::pin(run(&shamir, pub_a(&["side"])));
+    for _ in 0..64 {
+        assert!(futures::poll!(main.as_mut()).is_pending());
+        assert!(futures::poll!(side.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(control);
+    let (main, side) = tokio::join!(main, side);
+    let (stored, refused) = match (main, side) {
+        (Ok(_), Err(refused)) => ("main", refused),
+        (Err(refused), Ok(_)) => ("side", refused),
+        other => panic!("one of the two must be refused: {other:?}"),
+    };
+    assert_eq!(refused.code(), Some("already_exists"), "{refused}");
+    assert_eq!(published_repos(&shamir, "pub_a").await, [stored]);
+}
+
+/// Red before (#2842): the second creation replaced the first one in silence.
+#[tokio::test]
+async fn a_taken_profile_name_keeps_its_streams() {
+    let shamir = setup().await;
+    let profile = |mode| {
+        replication_profile("cluster")
+            .stream(
+                repl_scope("app").repo("main").build(),
+                ReplDirection::Pull,
+                mode,
+            )
+            .build()
+    };
+    run(&shamir, profile(ReplMode::ReadOnly)).await.unwrap();
+    run(&shamir, profile(ReplMode::ReadOnly)).await.unwrap();
+    let error = run(&shamir, profile(ReplMode::ReadWrite))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("already_exists"), "{error}");
+    // The refused content is not stored: the first one is still a success.
+    run(&shamir, profile(ReplMode::ReadOnly)).await.unwrap();
+
+    let dropped = drop_replication_profile("cluster").hmac("dummy").build();
+    run(&shamir, dropped.unwrap()).await.unwrap();
+    run(&shamir, profile(ReplMode::ReadWrite)).await.unwrap();
 }

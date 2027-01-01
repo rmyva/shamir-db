@@ -26,21 +26,25 @@ impl PinnedRepos {
             return Ok(Self::default());
         };
         let mut repos = Vec::with_capacity(scopes.len());
-        for scope in scopes {
+        for (scope_index, scope) in scopes.iter().enumerate() {
             let live = db.get_repo(&scope.repo).filter(|repo| {
                 repo.write_domain()
                     .current_dictionary_incarnation()
                     .is_some_and(|live| live.as_slice() == scope.incarnation.as_slice())
             });
             let Some(repo) = live else {
-                return Err(BatchError::query_coded(
-                    "",
-                    "dictionary_mismatch",
-                    format!(
+                let mut fault = shamir_query_types::wire::WireFault::code(
+                    shamir_query_types::wire::WireFaultCode::DictionaryMismatch,
+                );
+                fault.repo = Some(scope_index as u64);
+                return Err(BatchError::Rejected {
+                    alias: String::new(),
+                    message: format!(
                         "scope incarnation does not match the live dictionary of repo '{}'",
                         scope.repo
                     ),
-                ));
+                    fault: Box::new(fault),
+                });
             };
             repos.push(repo);
         }
@@ -55,6 +59,56 @@ impl PinnedRepos {
             .as_deref()?
             .iter()
             .find(|pinned| pinned.name() == repo)
+    }
+
+    /// Pin the exact repository instances accepted by an interactive
+    /// transaction's binding check. Reuse a scope pin when present; otherwise
+    /// the one lookup that checks `bound_to` is also retained for resolution.
+    pub(crate) fn bind_tx_repos(
+        &self,
+        db: &DbInstance,
+        repo_names: impl IntoIterator<Item = String>,
+        tx: &crate::engine::tx::TxContext,
+    ) -> Result<Self, BatchError> {
+        let mut repos = None;
+        for repo_name in repo_names {
+            if let Some(repo) = self.get(&repo_name) {
+                if !tx.bound_to(repo.per_table_mvcc()) {
+                    return Err(BatchError::query_coded(
+                        "",
+                        "tx_wrong_repo",
+                        format!("Repository '{}' does not match the transaction", repo_name),
+                    ));
+                }
+                continue;
+            }
+
+            let Some(repo) = db
+                .get_repo(&repo_name)
+                .filter(|repo| tx.bound_to(repo.per_table_mvcc()))
+            else {
+                return Err(BatchError::query_coded(
+                    "",
+                    "tx_wrong_repo",
+                    format!("Repository '{}' does not match the transaction", repo_name),
+                ));
+            };
+            repos
+                .get_or_insert_with(|| {
+                    self.repos
+                        .as_deref()
+                        .map(|pinned| pinned.to_vec())
+                        .unwrap_or_default()
+                })
+                .push(repo);
+        }
+
+        Ok(match repos {
+            Some(repos) => Self {
+                repos: Some(Arc::from(repos)),
+            },
+            None => self.clone(),
+        })
     }
 
     /// The instance a request operation on `repo` must use.

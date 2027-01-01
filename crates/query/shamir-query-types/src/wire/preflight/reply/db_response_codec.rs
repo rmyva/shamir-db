@@ -199,8 +199,8 @@ impl serde::Serialize for DbResponse {
                 map.serialize_entry(&ids::RECORD, &payload)?;
                 map.end()
             }
-            Self::AuthKeysListed { keys } => {
-                let payload = __WireCodecDbResponseAuthKeysListedRef { keys };
+            Self::AuthKeysListed { keys, user } => {
+                let payload = __WireCodecDbResponseAuthKeysListedRef { keys, user };
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(&ids::AUTH_KEYS_LISTED, &payload)?;
                 map.end()
@@ -209,18 +209,20 @@ impl serde::Serialize for DbResponse {
                 challenge_id,
                 nonce,
                 expires_at_ns,
+                user,
             } => {
                 let payload = __WireCodecDbResponseAuthKeyEnrollmentChallengeRef {
                     challenge_id,
                     nonce: serde_bytes::Bytes::new(nonce),
                     expires_at_ns,
+                    user,
                 };
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(&ids::AUTH_KEY_ENROLLMENT_CHALLENGE, &payload)?;
                 map.end()
             }
-            Self::AuthKeyAdded { key } => {
-                let payload = __WireCodecDbResponseAuthKeyAddedRef { key };
+            Self::AuthKeyAdded { key, user } => {
+                let payload = __WireCodecDbResponseAuthKeyAddedRef { key, user };
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(&ids::AUTH_KEY_ADDED, &payload)?;
                 map.end()
@@ -256,15 +258,19 @@ impl serde::Serialize for DbResponse {
                 map.serialize_entry(&ids::REST_NONCES_ISSUED, &payload)?;
                 map.end()
             }
-            Self::AuthKeyRevoked { kid } => {
-                let payload = __WireCodecDbResponseAuthKeyRevokedRef { kid };
+            Self::AuthKeyRevoked { kid, user } => {
+                let payload = __WireCodecDbResponseAuthKeyRevokedRef { kid, user };
                 let mut map = serializer.serialize_map(Some(1))?;
                 map.serialize_entry(&ids::AUTH_KEY_REVOKED, &payload)?;
                 map.end()
             }
             Self::SessionsEnded(value) => {
+                let payload = __WireCodecDbResponseSessionsEndedRef {
+                    count: &value.count,
+                    user: &value.user,
+                };
                 let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(&ids::SESSIONS_ENDED, value)?;
+                map.serialize_entry(&ids::SESSIONS_ENDED, &payload)?;
                 map.end()
             }
             Self::ReadLog(value) => {
@@ -560,17 +566,24 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                     }
                     ids::AUTH_KEYS_LISTED => map
                         .next_value::<__WireCodecDbResponseAuthKeysListedPayload>()
-                        .map(|payload| DbResponse::AuthKeysListed { keys: payload.keys }),
+                        .map(|payload| DbResponse::AuthKeysListed {
+                            keys: payload.keys,
+                            user: payload.user,
+                        }),
                     ids::AUTH_KEY_ENROLLMENT_CHALLENGE => map
                         .next_value::<__WireCodecDbResponseAuthKeyEnrollmentChallengePayload>()
                         .map(|payload| DbResponse::AuthKeyEnrollmentChallenge {
                             challenge_id: payload.challenge_id,
                             nonce: payload.nonce.into_vec(),
                             expires_at_ns: payload.expires_at_ns,
+                            user: payload.user,
                         }),
                     ids::AUTH_KEY_ADDED => map
                         .next_value::<__WireCodecDbResponseAuthKeyAddedPayload>()
-                        .map(|payload| DbResponse::AuthKeyAdded { key: payload.key }),
+                        .map(|payload| DbResponse::AuthKeyAdded {
+                            key: payload.key,
+                            user: payload.user,
+                        }),
                     ids::REST_SESSION_OPENED => map
                         .next_value::<__WireCodecDbResponseRestSessionOpenedPayload>()
                         .map(|payload| DbResponse::RestSessionOpened {
@@ -590,8 +603,18 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                         }),
                     ids::AUTH_KEY_REVOKED => map
                         .next_value::<__WireCodecDbResponseAuthKeyRevokedPayload>()
-                        .map(|payload| DbResponse::AuthKeyRevoked { kid: payload.kid }),
-                    ids::SESSIONS_ENDED => map.next_value().map(DbResponse::SessionsEnded),
+                        .map(|payload| DbResponse::AuthKeyRevoked {
+                            kid: payload.kid,
+                            user: payload.user,
+                        }),
+                    ids::SESSIONS_ENDED => map
+                        .next_value::<__WireCodecDbResponseSessionsEndedPayload>()
+                        .map(|payload| {
+                            DbResponse::SessionsEnded(crate::wire::db_message::SessionsEnded {
+                                count: payload.count,
+                                user: payload.user,
+                            })
+                        }),
                     ids::READ_LOG => map.next_value().map(DbResponse::ReadLog),
                     ids::READ_AUDIT => map.next_value().map(DbResponse::ReadAudit),
                     ids::SERVER_METRICS => map.next_value().map(DbResponse::ServerMetrics),

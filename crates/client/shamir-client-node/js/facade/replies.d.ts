@@ -209,6 +209,7 @@ export interface AuthKeyView {
 export interface AuthKeysListed {
   kind: 'auth_keys_listed';
   keys: AuthKeyView[];
+  user: string | null;
 }
 
 export interface AuthKeyEnrollmentChallenge {
@@ -216,6 +217,19 @@ export interface AuthKeyEnrollmentChallenge {
   challenge_id: string;
   nonce: Uint8Array;
   expires_at_ns: U64;
+  user: string | null;
+}
+
+export interface AuthKeyAdded {
+  kind: 'auth_key_added';
+  key: AuthKeyView;
+  user: string | null;
+}
+
+export interface AuthKeyRevoked {
+  kind: 'auth_key_revoked';
+  kid: string;
+  user: string | null;
 }
 
 export type ActivityRow =
@@ -483,11 +497,11 @@ export type NamedReply =
   | ({ kind: 'server_metrics' } & ServerMetricsReply)
   | { kind: 'user_created'; name: string; user_id: Uint8Array }
   | { kind: 'superuser_set' | 'replicator_set'; user: string; on: boolean }
-  | { kind: 'sessions_ended'; count: number }
+  | { kind: 'sessions_ended'; count: number; user: string | null }
   | AuthKeysListed
   | AuthKeyEnrollmentChallenge
-  | { kind: 'auth_key_added'; key: AuthKeyView }
-  | { kind: 'auth_key_revoked'; kid: string }
+  | { kind: 'auth_key_added'; key: AuthKeyView; user: string | null }
+  | { kind: 'auth_key_revoked'; kid: string; user: string | null }
   /** Of clients with a connection; mcp-jack does not carry these. */
   | {
       kind: 'repl' | 'change_password_challenge' | 'rest_session_opened' | 'rest_nonces_issued';

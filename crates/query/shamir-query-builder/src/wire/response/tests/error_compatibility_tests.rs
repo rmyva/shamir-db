@@ -53,6 +53,7 @@ fn query_error_messages_and_sources() {
         (QueryBuildError::HavingWithoutGroupBy, "having() requires a preceding group_by(); a HAVING filter without GROUP BY produces an empty-group query"),
         (QueryBuildError::InvalidPage { page: 7 }, "page() requires a 1-based page number, got 7; the wire Pagination treats page=0 as page=1 (saturating_sub), so 0 is almost always a caller mistake"),
         (QueryBuildError::InvalidPageSize { page_size: 9 }, "page() requires a non-zero page size, got 9; a zero-size page returns no rows"),
+        (QueryBuildError::PageOnCursor, "a cursor gives all rows, page by page: its query has no limit, offset, page or after"),
     ];
     for (error, message) in cases {
         check_no_source(&error, message);

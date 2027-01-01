@@ -6,7 +6,7 @@
 
 const { typed } = require('./errors.js');
 const {
-  snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric,
+  snapshot, publicNumbers, loadNumeric, loadSdk, requireSdk, requireNumeric, refused, answered,
 } = require('./numeric.js');
 const { abortable } = require('./facade/abort.js');
 const { cursorStream } = require('./facade/cursor.js');
@@ -25,40 +25,45 @@ function bytes(value, name) {
 }
 
 /**
- * The methods added to `ShamirClient`. `bridge` is what `wrapper.js` owns: the
- * native methods, the executor of a client, the reply errors and the mark of a
- * refusal that may follow writes.
+ * The methods added to `ShamirClient`. The argument is what `wrapper.js` owns: the
+ * native methods, the executor of a client and the reply errors.
  */
-function operations({ native, executorFor, ownError, throwIfError, faultError, refused }) {
-  /** One executor call with public numbers out and this package's errors. */
-  async function run(client, operation, options) {
+function operations({ native, executorFor, ownError, throwIfError, faultError }) {
+  /**
+   * One executor call with public numbers out and this package's errors. A
+   * refusal is judged by `request`, its named form or only its name as `op`.
+   */
+  async function run(client, operation, options, request) {
     const executor = (await executorFor(client)).withSignal(options?.signal);
     try {
       return publicNumbers(await operation(executor));
     } catch (error) {
-      throw ownError(error);
+      throw await refused(ownError(error), request);
     }
   }
 
   /** One builder request answered by its `DbResponse`. */
   async function send(client, make, options) {
-    const sdk = await loadSdk();
-    return run(client, (executor) => executor.request(make(sdk)), options);
+    const request = make(await loadSdk());
+    return run(client, (executor) => executor.request(request), options, request);
   }
 
   /** One operator call of `@shamir/client`, sent through the executor's `request`. */
   async function operator(client, options, call) {
     const numeric = await loadNumeric();
     const sdk = await loadSdk();
+    let sent;
     // A refusal can follow the operation, as for `execute`.
-    const send = (executor) => async (request) => {
-      try {
-        return await executor.request(request);
-      } catch (error) {
-        throw await refused(error, request);
-      }
+    const send = (executor) => (request) => {
+      sent = request;
+      return executor.request(request);
     };
-    return run(client, (executor) => call(numeric, sdk, send(executor)), options);
+    const executor = (await executorFor(client)).withSignal(options?.signal);
+    try {
+      return publicNumbers(await call(numeric, sdk, send(executor)));
+    } catch (error) {
+      throw await refused(ownError(error), sent);
+    }
   }
 
   /** A cursor of `client`; `query` is copied before anything is awaited. */
@@ -80,10 +85,14 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
     return snapshot(rest);
   }
 
-  /** A native call whose numeric reply carries no names. */
-  async function reply(client, pending) {
+  /** A native call of the one operation `name`, whose numeric reply carries no names. */
+  async function reply(client, name, pending) {
     const buf = await typed(pending);
-    throwIfError(buf);
+    try {
+      throwIfError(buf);
+    } catch (error) {
+      throw await refused(error, { op: 'execute', batch: { queries: { [name]: { [name]: true } } } });
+    }
     const { decodeDbReply } = await loadNumeric();
     return publicNumbers(decodeDbReply(buf));
   }
@@ -93,27 +102,24 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
   return {
     // ── interactive transactions ──────────────────────────────────────
     txBegin(db, repo, isolation, options) {
-      return run(this, (executor) => executor.txBegin(db, repo, isolation), options);
+      return run(this, (executor) => executor.txBegin(db, repo, isolation), options, { op: 'tx_begin' });
     },
     async txExecute(db, txHandle, batch, options) {
       const copy = snapshot(batch);
-      try {
-        return await run(this, (executor) => executor.txExecute(db, txHandle, copy), options);
-      } catch (error) {
-        // As `execute`: administrative writes of the batch may be behind it.
-        throw await refused(error, { op: 'tx_execute', db, tx_handle: txHandle, batch: copy });
-      }
+      // As `execute`: administrative writes of the batch may be behind a refusal.
+      return run(this, (executor) => executor.txExecute(db, txHandle, copy), options, { op: 'tx_execute', batch: copy });
     },
     async txCommit(db, txHandle, visibilityWait, options) {
       const wait = snapshot(visibilityWait);
-      return run(this, (executor) => executor.txCommit(db, txHandle, wait), options);
+      return run(this, (executor) => executor.txCommit(db, txHandle, wait), options, { op: 'tx_commit' });
     },
     txRollback(db, txHandle, options) {
-      return run(this, (executor) => executor.txRollback(db, txHandle), options);
+      return run(this, (executor) => executor.txRollback(db, txHandle), options, { op: 'tx_rollback' });
     },
     async waitForVisibility(db, repo, version, wait, options) {
       const copy = snapshot(wait);
-      return run(this, (executor) => executor.waitForVisibility(db, repo, version, copy), options);
+      const request = { op: 'wait_for_visibility' };
+      return run(this, (executor) => executor.waitForVisibility(db, repo, version, copy), options, request);
     },
 
     // ── the database facade ───────────────────────────────────────────
@@ -150,7 +156,7 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
     /** One raw cursor request of the builders; resolves to its reply. */
     async probeCursorOp(request, options) {
       const copy = snapshot(request);
-      return run(this, (executor) => executor.request(copy), options);
+      return run(this, (executor) => executor.request(copy), options, copy);
     },
     /** One record at a time; leaving a `for await` loop cancels the cursor. */
     async streamCursor(db, query, pageSize, options) {
@@ -192,49 +198,54 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
     /** `id` is the `_id` of a row, or its 16 bytes; a missing record throws `not_found`. */
     async getRecord(db, repo, table, id, options) {
       const key = typeof id === 'string' ? call(this, 'recordIdBytes', id) : Buffer.from(bytes(id, 'id'));
-      return run(this, (executor) => executor.getRecord(db, repo, table, new Uint8Array(key)), options);
+      const request = { op: 'get_record' };
+      return run(this, (executor) => executor.getRecord(db, repo, table, new Uint8Array(key)), options, request);
     },
     operatorStatus(options) {
-      return run(this, (executor) => executor.status(), options);
+      return run(this, (executor) => executor.status(), options, { op: 'status' });
     },
     getDdlOpStatus(db, repo, table, opId, options) {
-      return run(this, (executor) => executor.ddlOpStatus(db, repo, table, opId), options);
+      const request = { op: 'get_ddl_op_status' };
+      return run(this, (executor) => executor.ddlOpStatus(db, repo, table, opId), options, request);
     },
 
     // ── operator calls (superuser) ────────────────────────────────────
     async setSuperuser(user, on, options) {
       requireText(user, 'user');
       if (typeof on !== 'boolean') throw new TypeError('on must be a boolean');
-      throwIfError(await abortable(options, () => typed(call(this, 'setSuperuser', user, on))));
+      const resp = await abortable(options, () => typed(call(this, 'setSuperuser', user, on)));
+      await answered('set_superuser', () => throwIfError(resp));
     },
     async listActivity(db, request, options) {
       const copy = snapshot(request);
       const { activityRequest } = await loadNumeric();
-      return (await run(this, (executor) => executor.request(activityRequest(db, copy)), options)).page;
+      const activity = activityRequest(db, copy);
+      return (await run(this, (executor) => executor.request(activity), options, activity)).page;
     },
     async cancelRequest(db, requestExecId, options) {
       const id = toU64(requestExecId, 'requestExecId');
-      const pending = () => reply(this, call(this, 'cancelRequest', db, id));
+      const pending = () => reply(this, 'cancel_request', call(this, 'cancelRequest', db, id));
       return (await abortable(options, pending, { repeatable: true })).outcome;
     },
     async cancelTx(db, txHandle, options) {
       const handle = toU64(txHandle, 'txHandle');
-      const pending = () => reply(this, call(this, 'cancelTx', db, handle));
+      const pending = () => reply(this, 'cancel_tx', call(this, 'cancelTx', db, handle));
       return (await abortable(options, pending, { repeatable: true })).outcome;
     },
     async cancelCursorAdmin(db, cursorId, options) {
       const id = toU64(cursorId, 'cursorId');
-      const pending = () => reply(this, call(this, 'cancelCursorAdmin', db, id));
+      const pending = () => reply(this, 'cancel_cursor_admin', call(this, 'cancelCursorAdmin', db, id));
       return (await abortable(options, pending, { repeatable: true })).outcome;
     },
     async listShapeStats(db, { repo, limit } = {}, options) {
       requireText(repo, 'repo');
-      const pending = () => reply(this, call(this, 'listShapeStats', db, repo, limit));
+      const pending = () => reply(this, 'list_shape_stats', call(this, 'listShapeStats', db, repo, limit));
       return (await abortable(options, pending, { repeatable: true })).page;
     },
     async resetShapeStats(db, { repo } = {}, options) {
       requireText(repo, 'repo');
-      await abortable(options, () => reply(this, call(this, 'resetShapeStats', db, repo)));
+      const pending = () => reply(this, 'reset_shape_stats', call(this, 'resetShapeStats', db, repo));
+      await abortable(options, pending);
     },
     /** One page of the server's log; to follow it send back the `continuation`. */
     async readLog(db, request, options) {

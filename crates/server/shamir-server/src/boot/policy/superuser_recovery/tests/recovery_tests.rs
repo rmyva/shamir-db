@@ -15,7 +15,7 @@ use shamir_sync::format_stamp::StampError;
 use tempfile::TempDir;
 
 use crate::audit_appender::FjallAuditAppender;
-use crate::bootstrap::{password_verifier, BOOTSTRAP_TOKEN_FILE};
+use crate::bootstrap::{is_token_file_of, password_verifier, BOOTSTRAP_TOKEN_FILE};
 use crate::config::KdfConfig;
 use crate::server::{Cli, Subcmd};
 use crate::server_meta::ServerMetaStore;
@@ -153,7 +153,17 @@ fn a_privileged_run_resets_the_named_superuser_only() {
     let second = record(temp.path(), "second");
     let reader = record(temp.path(), "reader");
     let old_root = record(temp.path(), "root");
-    std::fs::write(temp.path().join(BOOTSTRAP_TOKEN_FILE), "dead").expect("old token file");
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let old_token = "C".repeat(43);
+    std::fs::write(&token_file, old_token.as_bytes()).expect("tracked token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            "root",
+            shamir_connect::common::crypto::sha256(old_token.as_bytes()),
+            u64::MAX,
+            token_file.clone(),
+        )
+        .expect("tracked token record");
 
     let report = run(temp.path(), &args("root"), &kdf_config(), || true).expect("recovery");
 
@@ -310,6 +320,172 @@ fn only_an_existing_enabled_superuser_is_recovered() {
         reader.stored_key.0
     );
     assert!(!meta(temp.path()).bootstrap_token_active());
+}
+
+/// The token record must name the account as the login does: the first login
+/// ends the token by that name.
+#[test]
+fn a_superuser_is_recovered_under_its_stored_name() {
+    let temp = data_dir();
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let old_token = "B".repeat(43);
+    std::fs::write(&token_file, old_token.as_bytes()).expect("token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            "root",
+            shamir_connect::common::crypto::sha256(old_token.as_bytes()),
+            u64::MAX,
+            token_file.clone(),
+        )
+        .expect("token record");
+
+    let report = run(temp.path(), &args("ROOT"), &kdf_config(), || true).expect("recovery");
+
+    assert_eq!(report.user, "root");
+    assert_eq!(
+        meta(temp.path()).bootstrap_username().as_deref(),
+        Some("root")
+    );
+    assert!(
+        !token_file.exists(),
+        "the replaced matching file is removed"
+    );
+    let entries = FjallAuditAppender::read_log_for_verify(temp.path()).expect("audit log");
+    assert!(entries.iter().all(|entry| entry.user == "root"));
+}
+
+#[test]
+fn recovery_replaces_an_orphaned_token_record_and_only_its_matching_file() {
+    let temp = data_dir();
+    let removed_user = "removed-user";
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let orphan_token = "A".repeat(43);
+    std::fs::write(&token_file, orphan_token.as_bytes()).expect("orphan token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            removed_user,
+            shamir_connect::common::crypto::sha256(orphan_token.as_bytes()),
+            1,
+            token_file.clone(),
+        )
+        .expect("orphan record");
+
+    let report = run(temp.path(), &args("root"), &kdf_config(), || true)
+        .expect("recovery replaces orphan token record");
+    assert_eq!(report.user, "root");
+    assert_ne!(report.token.as_bytes(), orphan_token.as_bytes());
+    assert!(!token_file.exists(), "the matched orphan file is retired");
+    let tracked = meta(temp.path())
+        .bootstrap_token_file_record()
+        .expect("read new token record")
+        .expect("new record is active");
+    assert!(is_token_file_of(&tracked.0, temp.path()));
+    assert_eq!(
+        tracked.1,
+        shamir_connect::common::crypto::sha256(report.token.as_bytes())
+    );
+    assert_eq!(
+        meta(temp.path()).bootstrap_username().as_deref(),
+        Some("root")
+    );
+}
+
+/// The server was started with one spelling of the folder and the recovery
+/// gets another one; or the folder was moved since.
+#[test]
+fn a_token_record_with_another_spelling_of_the_folder_is_taken() {
+    let temp = data_dir();
+    std::fs::create_dir(temp.path().join("sub")).expect("a folder to go through");
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let token = "D".repeat(43);
+    let hash = shamir_connect::common::crypto::sha256(token.as_bytes());
+    let spelled = temp
+        .path()
+        .join("sub")
+        .join("..")
+        .join(BOOTSTRAP_TOKEN_FILE);
+    std::fs::write(&token_file, token.as_bytes()).expect("token file");
+    meta(temp.path())
+        .set_bootstrap_token("root", hash, u64::MAX, spelled)
+        .expect("token record");
+    run(temp.path(), &args("root"), &kdf_config(), || true).expect("another spelling");
+    assert!(!token_file.exists(), "the replaced file is removed");
+
+    let moved = temp.path().join("moved-away").join(BOOTSTRAP_TOKEN_FILE);
+    meta(temp.path())
+        .set_bootstrap_token("root", hash, u64::MAX, moved)
+        .expect("token record");
+    run(temp.path(), &args("root"), &kdf_config(), || true).expect("a folder that was moved");
+}
+
+#[test]
+fn recovery_does_not_delete_unrelated_orphan_token_file() {
+    let temp = data_dir();
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let orphan_token = "A".repeat(43);
+    std::fs::write(&token_file, b"operator-owned file").expect("unrelated token file");
+    meta(temp.path())
+        .set_bootstrap_token(
+            "removed-user",
+            shamir_connect::common::crypto::sha256(orphan_token.as_bytes()),
+            1,
+            token_file.clone(),
+        )
+        .expect("orphan record");
+    let root_before = record(temp.path(), "root");
+
+    let refused = run(temp.path(), &args("root"), &kdf_config(), || true);
+    assert!(matches!(refused, Err(RecoveryError::TokenFileMismatch(_))));
+    assert_eq!(std::fs::read(&token_file).unwrap(), b"operator-owned file");
+    assert_eq!(
+        record(temp.path(), "root").stored_key.0,
+        root_before.stored_key.0
+    );
+    assert_eq!(
+        meta(temp.path()).bootstrap_username().as_deref(),
+        Some("removed-user")
+    );
+}
+
+#[test]
+fn recovery_refuses_legacy_non_login_admin_without_side_effects() {
+    let temp = data_dir();
+    let token_before = meta(temp.path())
+        .read_bootstrap_token_state(0)
+        .expect("token state");
+    let legacy = password_verifier(b"legacy password", &kdf_params()).expect("verifier");
+    users(temp.path())
+        .insert_superuser("Admin".into(), legacy)
+        .expect("legacy admin");
+
+    let legacy_before = record(temp.path(), "Admin");
+    let refused = run(temp.path(), &args("Admin"), &kdf_config(), || true);
+
+    assert!(matches!(
+        refused,
+        Err(RecoveryError::NonLoginFormAdmin(name)) if name == "Admin"
+    ));
+    let legacy_after = record(temp.path(), "Admin");
+    assert_eq!(legacy_after.salt, legacy_before.salt);
+    assert_eq!(legacy_after.stored_key.0, legacy_before.stored_key.0);
+    let directory = users(temp.path());
+    assert_eq!(
+        directory.stored_name("Admin").unwrap().as_deref(),
+        Some("Admin")
+    );
+    assert!(directory.stored_name("admin").unwrap().is_none());
+    assert!(
+        directory
+            .state_by_user_id(&directory.user_id("Admin").expect("legacy ID remains"))
+            .expect("legacy state remains")
+            .superuser
+    );
+    let token_after = meta(temp.path())
+        .read_bootstrap_token_state(0)
+        .expect("token state unchanged");
+    assert_eq!(token_after.active, token_before.active);
+    assert_eq!(token_after.username, token_before.username);
+    assert_eq!(token_after.expired, token_before.expired);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Open-time typed validation of the subscription catalogue + the binding
 //! lifecycle guards (S5c-X PR8b-2): destination DROP/RENAME, same-name
 //! subscription overwrite, quarantined-subscription DROP, and the
-//! destination-preserving profile mutation guards. DROP/RENAME is also
+//! destination-preserving SetProfile guard. DROP/RENAME is also
 //! refused while a publication or replication profile names the target, and
 //! DROP/RENAME TABLE while one names that table.
 
@@ -255,8 +255,8 @@ impl ShamirDb {
         }
         Err(DbError::ReplicationDestinationBound {
             detail: format!(
-                "cannot {operation} '{db}/{}': named by {}\nremedy: drop them, or recreate \
-                 them without this scope, first",
+                "cannot {operation} '{db}/{}': named by {}\nremedy: drop them first; \
+                 create them again without this scope if they are still needed",
                 repo.unwrap_or("*"),
                 holders.join(", ")
             ),
@@ -284,8 +284,8 @@ impl ShamirDb {
         }
         Err(DbError::ReplicationDestinationBound {
             detail: format!(
-                "cannot {operation} '{db}/{repo}/{table}': named by {}\nremedy: drop them, or \
-                 recreate them without this scope, first",
+                "cannot {operation} '{db}/{repo}/{table}': named by {}\nremedy: drop \
+                 them first; create them again without this scope if they are still needed",
                 holders.join(", ")
             ),
         })
@@ -520,39 +520,6 @@ impl ShamirDb {
             .into_iter()
             .filter(|key| !other_bound.contains(key))
             .collect())
-    }
-
-    /// Profile-upsert guard: when `profile` already exists and is referenced
-    /// by subscription rows, the proposed streams' Pull destination set must
-    /// equal every referencing row's bound destinations. Rows not
-    /// referencing the profile are unaffected.
-    pub(crate) async fn ensure_profile_binding_unchanged(
-        &self,
-        profile: &str,
-        proposed: &[ReplStream],
-    ) -> DbResult<()> {
-        for row in read_subscription_rows(self).await? {
-            if row.get("profile").and_then(|v| v.as_str()) != Some(profile) {
-                continue;
-            }
-            // Resolve the proposed destination set lazily: only a
-            // referencing row needs it.
-            let destinations = SubscriptionBinding::from_streams(profile, proposed)?;
-            let bound = SubscriptionBinding::from_row(&row)?;
-            if bound.destinations() != destinations.as_slice() {
-                let name = row
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("<unnamed>");
-                return Err(DbError::Validation(format!(
-                    "cannot recreate replication profile '{profile}': subscription '{name}' \
-                     is bound to destinations {:#?} but the proposed profile has Pull \
-                     destinations {destinations:#?}",
-                    bound.destinations()
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// SetProfile guard: the proposed profile's (already resolved) Pull

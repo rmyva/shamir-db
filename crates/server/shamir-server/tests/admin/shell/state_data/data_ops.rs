@@ -64,6 +64,18 @@ fn shell_writes_and_queries_rows() {
     assert_eq!(names(&paged), ["ann", "bob"]);
     assert_eq!(paged["rows_truncated"], false);
 
+    // Red before (#2839): the limit was dropped and both rows came.
+    let limited = document(r#", "order": ["name"], "limit": 1"#);
+    let limited = file(dir.path(), "limited.json", limited);
+    let query = ["data", "query", DB_NAME, "--file", limited.as_str()];
+    assert_eq!(names(&ok(&fixture, &query)), ["ann"]);
+    let refused = run(&fixture, &[&query[..], &["--page-size", "1"]].concat());
+    let record: Value = serde_json::from_slice(&refused.stdout).expect("one JSON record");
+    assert_eq!(
+        (&record["code"], refused.exit_code),
+        (&Value::from("usage"), 1)
+    );
+
     let update = file(
         dir.path(),
         "update.json",

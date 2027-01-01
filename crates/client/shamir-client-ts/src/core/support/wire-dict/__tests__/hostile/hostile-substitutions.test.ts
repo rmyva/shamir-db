@@ -115,16 +115,17 @@ describe('hostile: byte substitutions 00/ff/7f/80 at every offset', () => {
     // rows plus the 3 `queryrecord-reject-{full,projection,result}-unknown-
     // member` rows (canonical re-encode with the unknown member dropped):
     // 1063 (644 / 419). The later lanes brought it to 1088 (658 / 430), the reads
-    // of the server itself (#2831) add 16 accepts.
+    // of the server itself (#2831) add 16 accepts, and five new accepted root
+    // responses bring the current corpus to 1109 (679 / 430).
     expect(
       corpusSize,
-      `corpus size mismatch: expected 1104 vectors, got ${corpusSize}; ` +
+      `corpus size mismatch: expected 1109 vectors, got ${corpusSize}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(1104);
+    ).toBe(1109);
     expect(
       accepts.length,
-      `accept seed count mismatch: expected 674, got ${accepts.length}; ` +
+      `accept seed count mismatch: expected 679, got ${accepts.length}; ` +
         `${diagnostic(meta, input)}`,
-    ).toBe(674);
+    ).toBe(679);
   });
 });

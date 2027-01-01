@@ -28,6 +28,8 @@ pub(super) struct Fake {
     pub(super) names: Vec<String>,
     /// Refuse op 61 like a principal without write permission.
     pub(super) read_only: bool,
+    /// Refuse dictionary dumps when exercising a failed post-refusal refresh.
+    pub(super) refuse_dump: bool,
     pub(super) log: Vec<&'static str>,
     pub(super) batches: Vec<BatchRequest>,
     on_batch: Option<OnBatch>,
@@ -39,6 +41,7 @@ impl Fake {
             incarnation: INC,
             names: names.iter().map(|name| (*name).to_owned()).collect(),
             read_only: false,
+            refuse_dump: false,
             log: Vec::new(),
             batches: Vec::new(),
             on_batch: None,
@@ -50,6 +53,11 @@ impl Fake {
         handler: impl FnMut(&mut Fake, &BatchRequest) -> DbResponse + Send + 'static,
     ) -> Self {
         self.on_batch = Some(Box::new(handler));
+        self
+    }
+
+    pub(super) fn refuse_dump_after_batch(mut self) -> Self {
+        self.refuse_dump = true;
         self
     }
 
@@ -72,6 +80,9 @@ impl Fake {
                 match &first.1.op {
                     BatchOp::InternerDump(op) => {
                         self.log.push("dump");
+                        if self.refuse_dump && !self.batches.is_empty() {
+                            return refusal(WireFaultCode::AccessDenied);
+                        }
                         let since = op.since.unwrap_or(0);
                         let receipt = DictionaryReceipt::Dump(DictionaryDumpReceipt {
                             incarnation: self.incarnation,

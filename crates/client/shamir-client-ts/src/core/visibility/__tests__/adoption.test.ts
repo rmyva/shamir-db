@@ -127,7 +127,20 @@ describe('visibility wire adoption', () => {
     } finally { await f.client.close(); }
   });
 
-  // The refused commit leaves the handle open on the server (code 111).
+  // A raw commit handle carries no attempt history, so this refusal may follow
+  // an earlier commit whose reply was lost.
+  it('marks a raw tx_not_found refusal as unknown', async () => {
+    const f = await fixture();
+    try {
+      const result = f.client.txCommit('db', 7);
+      const rejected = expect(result).rejects.toMatchObject({ code: 'tx_not_found', unknownOutcome: true });
+      await f.nextRequest();
+      f.respondNumeric({ kind: 'error', code: 'tx_not_found' });
+      await rejected;
+      expect(f.requests.map((request) => request.op)).toEqual(['tx_commit']);
+    } finally { await f.client.close(); }
+  });
+
   it('rolls back a transaction whose commit is refused as rollback-only', async () => {
     const f = await fixture();
     try {
@@ -142,6 +155,23 @@ describe('visibility wire adoption', () => {
       expect(await f.nextRequest()).toMatchObject({ op: 'tx_rollback', tx_handle: 7 });
       f.respondNumeric({ kind: 'tx_rolled_back', tx_handle: 7 });
       await rejected;
+    } finally { await f.client.close(); }
+  });
+
+  // runTransaction's single commit attempt proves these handle checks precede it.
+  it.each(['tx_not_found', 'tx_wrong_db', 'access_denied'])('marks the managed transaction refusal known not-applied for %s', async (code) => {
+    const f = await fixture();
+    try {
+      const result = f.client.db('db').tx(async () => 1);
+      const rejected = expect(result).rejects.toMatchObject({ code, unknownOutcome: false });
+      await f.nextRequest();
+      f.respondNumeric({ kind: 'tx_opened', tx_handle: 7, snapshot_version: 1, isolation: 'snapshot' });
+      await f.nextRequest();
+      f.respondNumeric({ kind: 'error', code });
+      expect(await f.nextRequest()).toMatchObject({ op: 'tx_rollback', tx_handle: 7 });
+      f.respondNumeric({ kind: 'tx_rolled_back', tx_handle: 7 });
+      await rejected;
+      expect(f.requests.map((request) => request.op)).toEqual(['tx_begin', 'tx_commit', 'tx_rollback']);
     } finally { await f.client.close(); }
   });
 

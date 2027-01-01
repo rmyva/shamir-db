@@ -53,7 +53,7 @@ async fn enrollment_transcript_binds_session_and_account() {
                 &public_key,
                 &challenge(vec![0x21; length])
             ),
-            Err(ClientError::Protocol(_))
+            Err(ClientError::NotSent(_))
         ));
     }
 }

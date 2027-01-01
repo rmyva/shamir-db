@@ -1,6 +1,5 @@
 //! The `default` of a schema rule: a literal or an expression, in the form the
-//! request writes it. The TypeScript client has no public form of an expression
-//! here and hands on what its codec read.
+//! request writes it (`public-rule.ts` of the TypeScript client).
 
 use crate::json::Place;
 use crate::reply::bytes::{Entries, Reader, Token};

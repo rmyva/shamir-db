@@ -16,7 +16,7 @@ use crate::byte_budget::stash_serialized_response;
 use crate::cursor_registry::{CursorRegistryError, PaginationMode};
 
 use super::budget::{
-    enforce_page_budget, error_response, reserve_page_budget_upfront, wrap_engine_err,
+    enforce_page_budget, error_response, page_info, reserve_page_budget_upfront, wrap_engine_err,
     wrap_table_lookup_err,
 };
 use super::keyset::{
@@ -82,15 +82,10 @@ pub(super) async fn fetch_offset_page(
                 limit: Some(internal_limit),
                 offset: 0,
             };
-            let mut page = table
+            table
                 .read_snapshot_after(&next_query, ctx, after)
                 .await
-                .map_err(wrap_engine_err)?;
-            // The page info speaks of the position in the whole result.
-            if let Some(info) = page.pagination.as_mut() {
-                info.has_prev = offset > 0;
-            }
-            page
+                .map_err(wrap_engine_err)?
         }
         None => table
             .read_with_encoding(&next_query, ctx, Default::default())
@@ -610,7 +605,7 @@ impl ShamirDbHandler {
         };
 
         let (
-            page,
+            mut page,
             new_seek_key,
             new_tie_skip,
             has_more,
@@ -833,6 +828,14 @@ impl ShamirDbHandler {
                 force_offset_mode = false;
             }
         }
+
+        page.pagination = page_info(
+            page.pagination.take(),
+            effective_page_size,
+            state.offset,
+            has_more,
+            state.total_count,
+        );
 
         // CR-D4 (#785, N-4): build the FULL `DbResponse` now — `cursor_id`
         // (function parameter) and `has_more` are both already known at this

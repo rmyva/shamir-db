@@ -853,6 +853,8 @@ pub(super) const EXCLUDED_TYPE_NAMES: &[&str] = &[
     // a future wire DTO references them directly.
     "Decimal",
     "BigInt",
+    // Where the client read an `IdPath`; the codec of the path leaves it out.
+    "FieldIdDictionaryOrigin",
     // Generic parameter of `Value<Key>` inside the QueryValue snapshot
     // entry — a type parameter, not a wire type.
     "Key",

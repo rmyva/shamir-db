@@ -16,7 +16,8 @@ use shamir_sync::format_stamp::{
 
 use crate::audit_appender::FjallAuditAppender;
 use crate::bootstrap::{
-    ensure_superuser, BootstrapOutcome, BootstrapPolicy, DEFAULT_BOOTSTRAP_NAME,
+    account_name, ensure_superuser, ensure_superuser_with_token_record, BootstrapError,
+    BootstrapPolicy, DEFAULT_BOOTSTRAP_NAME,
 };
 use crate::config::{Config, ResolvedSchedule};
 use crate::server::boot_error::BootError;
@@ -271,19 +272,25 @@ pub(super) async fn open(
             };
 
             if rotated_ok {
-                let expired_token_path = meta.bootstrap_token_path();
+                let expired_token_file = meta.bootstrap_token_file_record();
                 if let Err(e) = meta.consume_bootstrap_token() {
                     tracing::warn!(?e, "bootstrap: failed to consume expired token record");
                 }
-                if let Some(path) = expired_token_path {
-                    if let Err(e) = std::fs::remove_file(&path) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!(
-                                ?path,
-                                ?e,
-                                "bootstrap: failed to delete expired token file"
-                            );
-                        }
+                if let Ok(Some((path, recorded_hash))) = expired_token_file {
+                    match crate::bootstrap::remove_matching_bootstrap_token_file(
+                        &path,
+                        &recorded_hash,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => tracing::warn!(
+                            ?path,
+                            "bootstrap: expired token file changed; left untouched"
+                        ),
+                        Err(e) => tracing::warn!(
+                            ?path,
+                            ?e,
+                            "bootstrap: failed to delete verified expired token file"
+                        ),
                     }
                 }
             }
@@ -321,30 +328,20 @@ pub(super) async fn open(
             username,
             token_path,
         } => {
-            let name = username.as_deref().unwrap_or(DEFAULT_BOOTSTRAP_NAME);
+            // The login compares this name with the one of the token record.
+            let name = account_name(username.as_deref().unwrap_or(DEFAULT_BOOTSTRAP_NAME))
+                .map_err(BootstrapError::from)?;
             let now_ns = boot_now_ns()?;
-            let outcome = ensure_superuser(
+            let outcome = ensure_superuser_with_token_record(
                 &user_dir,
                 &config.data_dir,
-                name,
+                &name,
                 BootstrapPolicy::RandomToken(token_path.clone()),
                 &kdf_for_bootstrap,
+                &meta,
+                now_ns,
             )?;
-            if let BootstrapOutcome::Created {
-                token: Some(tok),
-                token_path: Some(path),
-            } = &outcome
-            {
-                if let Err(e) = meta.set_bootstrap_token(
-                    name,
-                    shamir_connect::common::crypto::sha256(tok.as_bytes()),
-                    now_ns.saturating_add(crate::bootstrap::BOOTSTRAP_TOKEN_TTL_NS),
-                    path.clone(),
-                ) {
-                    tracing::warn!(?e, "bootstrap: failed to persist token TTL/consume record");
-                }
-            }
-            log_bootstrap_outcome(name, &outcome);
+            log_bootstrap_outcome(&name, &outcome);
         }
         BootstrapMode::Skip => {
             tracing::debug!("bootstrap: skipped per BootstrapMode::Skip");

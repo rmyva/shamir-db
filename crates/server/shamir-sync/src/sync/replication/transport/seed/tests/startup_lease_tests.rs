@@ -8,17 +8,175 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures_util::poll; // poll! re-export
+use shamir_db::shamir_db::shamir_db::SeedCatalogueFlushFaultForTest;
 use shamir_db::ShamirDb;
-use shamir_query_builder::ddl::{drop_replication_profile, repl_scope, replication_profile};
+use shamir_query_builder::ddl::{
+    alter_subscription, drop_replication_profile, drop_subscription, repl_scope,
+    replication_profile, subscription,
+};
 use shamir_query_types::admin::{ReplDirection, ReplMode};
 use tokio::sync::Notify;
 
 use crate::replication::supervisor::Subscription;
 
 use super::lease_gate_tests::{
-    build_db, create_profile_and_subscription, leader_version, run_op, sub_generation, supervisor,
-    wait_until_lease_gone, write_rows,
+    bookmark, build_db, create_profile_and_subscription, leader_version, run_op, sub_generation,
+    sub_row, sub_state, supervisor, wait_until_lease_gone, write_rows,
 };
+
+fn status_note(row: Option<shamir_db::types::value::QueryValue>) -> Option<String> {
+    row.and_then(|row| {
+        row.get("status_message")
+            .and_then(|value| value.as_str())
+            .map(String::from)
+    })
+}
+
+#[tokio::test]
+async fn failed_catalogue_barrier_persists_its_current_reason() {
+    let leader = build_db().await;
+    write_rows(&leader, 0, 2).await;
+    let version = leader_version(&leader).await;
+    let follower = build_db().await;
+    create_profile_and_subscription(&follower).await;
+    let sup = supervisor(follower.clone(), leader.clone()).with_max_iterations(1);
+    let fault = SeedCatalogueFlushFaultForTest::arm_fail_first(&follower, 1);
+
+    sup.reconcile().await;
+    assert!(!sup.is_running("sub_a"));
+    assert_eq!(
+        sub_state(&follower, "sub_a").await.as_deref(),
+        Some("active")
+    );
+    assert_eq!(fault.failures(), 1);
+    assert_eq!(
+        fault.attempts(),
+        2,
+        "barrier failure, then status-note flush"
+    );
+    let note = status_note(sub_row(&follower, "sub_a").await).expect("deferred reason");
+    assert!(
+        note.contains("start deferred: catalogue flush failed"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("retry") && !note.contains("tried again"),
+        "{note}"
+    );
+    assert_eq!(bookmark(&follower, "main").await, 0);
+    wait_until_lease_gone(&follower, "sub_a").await;
+
+    drop(fault);
+    sup.reconcile().await;
+    sup.wait_for_subscription("sub_a").await;
+    assert!(bookmark(&follower, "main").await >= version);
+    assert_eq!(status_note(sub_row(&follower, "sub_a").await), None);
+}
+
+#[tokio::test]
+async fn valid_lease_refusal_persists_its_current_reason_then_clears_on_start() {
+    let leader = build_db().await;
+    write_rows(&leader, 0, 3).await;
+    let version = leader_version(&leader).await;
+    let follower = build_db().await;
+    create_profile_and_subscription(&follower).await;
+    let sup_a = supervisor(follower.clone(), leader.clone());
+    let sup_b = supervisor(follower.clone(), leader.clone()).with_max_iterations(1);
+
+    sup_a.reconcile().await;
+    assert!(sup_a.is_running("sub_a"));
+    sup_b.reconcile().await;
+    assert_eq!(sup_b.active_count(), 0);
+    let note = status_note(sub_row(&follower, "sub_a").await).expect("lease refusal reason");
+    assert!(
+        note.contains("start deferred: valid subscription lease exists"),
+        "{note}"
+    );
+    assert!(
+        !note.contains("retry") && !note.contains("tried again"),
+        "{note}"
+    );
+    assert!(
+        sup_a.is_running("sub_a"),
+        "refusal must not kill the live owner"
+    );
+
+    let live_lease = follower
+        .subscription_lease("sub_a")
+        .expect("live lease before supervisor shutdown");
+    assert!(live_lease.valid.load(Ordering::Acquire));
+    sup_a.stop_all().await;
+    assert!(
+        !live_lease.valid.load(Ordering::Acquire),
+        "shutdown must invalidate the retained live lease"
+    );
+    assert!(
+        follower.subscription_lease("sub_a").is_none(),
+        "shutdown must remove the lease from the registry"
+    );
+    sup_b.reconcile().await;
+    sup_b.wait_for_subscription("sub_a").await;
+    assert!(bookmark(&follower, "main").await >= version);
+    assert_eq!(status_note(sub_row(&follower, "sub_a").await), None);
+}
+
+#[tokio::test]
+async fn a_deferred_note_from_an_old_generation_cannot_replace_current_status() {
+    let follower = build_db().await;
+    create_profile_and_subscription(&follower).await;
+    let sup = supervisor(follower.clone(), build_db().await);
+    let old_generation = sub_generation(&follower, "sub_a").await;
+    let old_subscription = Subscription {
+        name: "sub_a".into(),
+        upstream: "tcp://leader:9000".into(),
+        publication: "pub_a".into(),
+        profile: "prof_a".into(),
+        state: "active".into(),
+        binding_generation: old_generation,
+        binding_destinations: vec![("app".into(), "main".into())],
+    };
+
+    run_op(
+        &follower,
+        drop_subscription("sub_a")
+            .hmac("direct-db-test")
+            .build()
+            .expect("build subscription drop"),
+    )
+    .await;
+    run_op(
+        &follower,
+        subscription("sub_a", "tcp://leader:9000", "pub_a", "prof_a"),
+    )
+    .await;
+    let mut current = old_subscription.clone();
+    current.binding_generation = sub_generation(&follower, "sub_a").await;
+    assert!(current.binding_generation > old_generation);
+
+    sup.note_start_for_test(&old_subscription, "start deferred: obsolete lease reason")
+        .await;
+    assert_eq!(status_note(sub_row(&follower, "sub_a").await), None);
+
+    // A current note can be written, while an old generation cannot clear it.
+    sup.note_start_for_test(&current, "start deferred: current reason")
+        .await;
+    sup.note_start_for_test(&old_subscription, "").await;
+    assert_eq!(
+        status_note(sub_row(&follower, "sub_a").await).as_deref(),
+        Some("start deferred: current reason")
+    );
+
+    run_op(
+        &follower,
+        alter_subscription("sub_a")
+            .pause()
+            .build()
+            .expect("build pause subscription"),
+    )
+    .await;
+    sup.reconcile().await;
+    assert_eq!(status_note(sub_row(&follower, "sub_a").await), None);
+}
 
 /// Polls `op` until its quiesce has invalidated the lease (the catalogue reads
 /// before that give the worker back), then checks that it stays parked.
@@ -109,6 +267,85 @@ async fn profile_resolution_failure_after_issuance_cleans_the_lease() {
         bookmark_(&follower).await >= version,
         "the repaired reconcile must start the subscription"
     );
+}
+
+async fn note(follower: &ShamirDb) -> Option<String> {
+    let row = sub_row(follower, "sub_a").await.expect("the subscription");
+    let note = row.get("status_message")?;
+    note.as_str().map(String::from)
+}
+
+/// A profile that was dropped and created with another Pull destination no
+/// longer covers the subscription: after a restart it stays `active` and gets
+/// nothing. The row says so, until a start succeeds.
+#[tokio::test]
+async fn a_failed_start_is_shown_until_a_start_succeeds() {
+    let leader = build_db().await;
+    let follower = build_db().await;
+    create_profile_and_subscription(&follower).await;
+    let profile_over = |repo: &str| {
+        replication_profile("prof_a")
+            .stream(
+                repl_scope("app").repo(repo).build(),
+                ReplDirection::Pull,
+                ReplMode::ReadOnly,
+            )
+            .into()
+    };
+    let dropped = || {
+        drop_replication_profile("prof_a")
+            .hmac("direct-db-test")
+            .build()
+            .expect("build drop replication profile")
+    };
+    run_op(&follower, dropped()).await;
+    run_op(&follower, profile_over("other")).await;
+
+    // An accepted failure note describes only the failed attempt; it does not
+    // promise that reconcile has already retried the start.
+    let sup = supervisor(follower.clone(), leader.clone()).with_max_iterations(1);
+    for _ in 0..2 {
+        sup.reconcile().await;
+        assert!(!sup.is_running("sub_a"));
+        assert_eq!(
+            note(&follower).await.as_deref(),
+            Some("start failed: profile 'prof_a' does not cover bound destination 'app/main'")
+        );
+        wait_until_lease_gone(&follower, "sub_a").await;
+    }
+    assert_eq!(
+        sub_state(&follower, "sub_a").await.as_deref(),
+        Some("active")
+    );
+
+    run_op(
+        &follower,
+        alter_subscription("sub_a")
+            .pause()
+            .build()
+            .expect("build pause subscription"),
+    )
+    .await;
+    sup.reconcile().await;
+    assert_eq!(
+        note(&follower).await,
+        None,
+        "pause clears obsolete start failures"
+    );
+    run_op(
+        &follower,
+        alter_subscription("sub_a")
+            .resume()
+            .build()
+            .expect("build resume subscription"),
+    )
+    .await;
+
+    run_op(&follower, dropped()).await;
+    run_op(&follower, profile_over("main")).await;
+    sup.reconcile().await;
+    assert_eq!(note(&follower).await, None);
+    sup.wait_for_subscription("sub_a").await;
 }
 
 /// Follower `app/main` bookmark (local alias to keep the import list tight).

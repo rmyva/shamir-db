@@ -66,7 +66,6 @@ fn create_user_round_trip() {
         stored_key: [0x22u8; 32],
         server_key: [0x33u8; 32],
         kdf_params: fast_kdf(),
-        roles: vec!["read_write".into()],
     };
 
     let uid = create_user(&admin_session, input, &fast_kdf(), &dir, &audit).unwrap();
@@ -94,7 +93,6 @@ fn create_user_rejects_non_superuser() {
         stored_key: [0u8; 32],
         server_key: [0u8; 32],
         kdf_params: fast_kdf(),
-        roles: vec![],
     };
 
     let result = create_user(&normal, input, &fast_kdf(), &dir, &audit);
@@ -115,7 +113,6 @@ fn create_user_rejects_duplicate_username() {
         stored_key: [0u8; 32],
         server_key: [0u8; 32],
         kdf_params: fast_kdf(),
-        roles: vec![],
     };
 
     let result = create_user(&admin, input, &fast_kdf(), &dir, &audit);
@@ -141,7 +138,6 @@ fn create_user_rejects_kdf_below_floor() {
         stored_key: [0u8; 32],
         server_key: [0u8; 32],
         kdf_params: weak,
-        roles: vec![],
     };
 
     let result = create_user(&admin, input, &weak, &dir, &audit);
@@ -163,7 +159,6 @@ fn create_user_rejects_kdf_mismatch_with_current() {
         stored_key: [0u8; 32],
         server_key: [0u8; 32],
         kdf_params: other,
-        roles: vec![],
     };
 
     let result = create_user(&admin, input, &fast_kdf(), &dir, &audit);

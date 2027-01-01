@@ -29,6 +29,7 @@ import {
   ConnectionLostError,
   isOutcomeUnknown,
 } from '../../support/errors.js';
+import { resolvePrincipal } from '../api/internals.js';
 import { ShamirClient } from '../client.js';
 import { SubscriptionHandle } from '../subscription-handle.js';
 import {
@@ -925,5 +926,25 @@ describe('ShamirClient identity and password change', () => {
     pushDbResponse(socket, 2, { kind: 'change_password_ok' });
     await changed;
     await expect(client.ping()).rejects.toThrow(PasswordChangedError);
+  });
+});
+
+describe('resolvePrincipal', () => {
+  it('finds the exact name first, then the form a login uses', async () => {
+    const users = [
+      { name: 'alice', principal64: 1n },
+      { name: 'Bob', principal64: 2n },
+      { name: 'bob', principal64: 3n },
+    ];
+    const execute = async () => ({
+      id: 1,
+      results: { u: { records: [{ users }] } },
+      execution_plan: [],
+      execution_time_us: 0,
+    }) as unknown as BatchResponse;
+    expect(await resolvePrincipal('Alice', execute)).toBe(1n);
+    expect(await resolvePrincipal('Bob', execute)).toBe(2n);
+    expect(await resolvePrincipal('BOB', execute)).toBe(3n);
+    await expect(resolvePrincipal('Carol', execute)).rejects.toThrow('no such user: Carol');
   });
 });

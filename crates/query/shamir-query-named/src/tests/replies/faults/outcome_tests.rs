@@ -3,11 +3,12 @@
 
 use shamir_query_types::wire::WireFaultCode as Code;
 
+use crate::tests::cases::request_of;
+
 use super::refusals::{
     batch, body, check, in_transaction, nested, refusal, transactional, CANCEL, CREATE, INSERT,
     READ, SUBSCRIBE,
 };
-use crate::tests::cases::request_of;
 use crate::tests::replies::support::{named, plan_of};
 use crate::{render, Ids, NamedErrorKind, Outcome};
 
@@ -166,13 +167,19 @@ fn one_operation_that_does_not_apply_as_a_whole() {
         check(request, Code::Validation, Outcome::Unknown, false);
         check(request, Code::PermissionDenied, Outcome::NotApplied, false);
     }
-    // The function gives them too, for a request of its own.
     let call = &batch(&[r#"{"call": "report", "params": []}"#]);
+    // Without the marker this can be a legacy function's inner request.
+    let error = named(call, &refusal(Code::DictionaryMismatch, false)).unwrap();
+    assert_eq!(error["outcome"], "unknown", "{error:#}");
+    // New servers mark the outer scope fence with member 2 (repo slot).
+    let marked = [0x81, 14, 0x82, 0, Code::DictionaryMismatch as u8, 2, 0];
+    let error = named(call, &marked).unwrap();
+    assert_eq!(error["outcome"], "not_applied", "{error:#}");
     for code in [
-        Code::DictionaryMismatch,
         Code::UnknownDb,
         Code::SchemaMigrationInProgress,
         Code::SchemaMigrationInDoubt,
+        Code::InvalidRequest,
     ] {
         check(call, code, Outcome::Unknown, false);
     }

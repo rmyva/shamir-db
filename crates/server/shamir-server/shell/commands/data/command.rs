@@ -38,7 +38,7 @@ pub(in crate::shell) enum DataCli {
         scope: Option<String>,
     },
     /// Query with a filter, order and limit; `--page-size` reads through a
-    /// server cursor.
+    /// server cursor, and the document then has no limit or offset.
     Query {
         database: String,
         #[arg(long, value_name = "PATH")]

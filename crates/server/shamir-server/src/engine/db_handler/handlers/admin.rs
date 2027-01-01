@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use shamir_connect::common::error::Error as ConnectError;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::common::time::UnixNanos;
 use shamir_connect::common::types::limits;
@@ -22,7 +23,8 @@ use shamir_server_security::background::JobKind;
 use crate::tables_registry::TablesRegistry;
 use crate::user_directory::FjallUserDirectory;
 use shamir_server_security::user_directory::{
-    derive_scram_record_gated, ScramDerivationError, ScramDerivationGate,
+    derive_scram_record_gated, is_name_taken, refuse_reserved_roles, ScramDerivationError,
+    ScramDerivationGate,
 };
 
 use crate::db_handler::handler::{session_actor, DbResponse};
@@ -49,9 +51,7 @@ pub struct AdminGlue {
 
 /// Create a SCRAM-authenticatable user. Server-side Argon2id is CPU-bound
 /// and is delegated to `tokio::task::spawn_blocking` so the runtime worker
-/// remains free during derivation. Directory writes are delegated there too,
-/// as one tracked continuation so account insertion and role attachment stay
-/// together if the caller is cancelled.
+/// remains free during derivation.
 ///
 /// Authorization + HMAC gate (in this order, mirroring `set_superuser`'s
 /// pattern, task #604):
@@ -66,6 +66,8 @@ pub struct AdminGlue {
 ///      `check_destructive_hmacs`) because `CreateScramUser` is a top-level
 ///      `DbRequest`, not a `BatchOp` inside a batch.
 ///   3. Handler must be built with `AdminGlue` (`not_supported` otherwise).
+///
+/// `maintenance` is held until the user is on disk.
 pub(crate) async fn create_scram_user(
     admin: Option<&AdminGlue>,
     session: &Session,
@@ -73,7 +75,7 @@ pub(crate) async fn create_scram_user(
     name: String,
     password: SecretString,
     roles: Vec<String>,
-    hmac_and_canonical: (Option<String>, Option<Vec<u8>>),
+    (hmac, request_canonical): (Option<String>, Option<Vec<u8>>),
 ) -> DbResponse {
     // 1. Permission gate FIRST (mirrors `set_superuser`'s ordering — a
     //    non-superuser session gets `permission_denied` regardless of the
@@ -87,7 +89,6 @@ pub(crate) async fn create_scram_user(
 
     // 2. Inline HMAC gate (this op is NOT a BatchOp, so it bypasses
     //    `check_destructive_hmacs`).
-    let (hmac, request_canonical) = hmac_and_canonical;
     let Some(canonical) = request_canonical else {
         return crate::db_handler::db_error_response(
             "hmac_required",
@@ -137,17 +138,10 @@ pub(crate) async fn create_scram_user(
         }
     };
 
-    // Reject the reserved "superuser" role BEFORE persisting anything —
-    // `update_roles` enforces the same check (task #557), but checking it
-    // here too avoids leaving a durably-persisted, roleless orphan account
-    // behind a reported failure (the insert below cannot be rolled back
-    // once committed).
-    if roles.iter().any(|r| r == "superuser") {
-        return crate::db_handler::db_error_response(
-            "query",
-            "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke \
-                      superuser status",
-        );
+    // The directory refuses a reserved name too; asking first spares the
+    // expensive derivation.
+    if let Err(e) = refuse_reserved_roles(&roles) {
+        return crate::db_handler::db_error_response("query", e.to_string());
     }
 
     // Reveal the cleartext only at this last-possible moment — immediately
@@ -174,61 +168,76 @@ pub(crate) async fn create_scram_user(
         }
     };
 
-    // The insert and optional role attachment are one detached continuation:
-    // both directory writes stay off the async worker and a cancelled caller
-    // cannot leave the newly-created account without its requested roles.
+    let stored = name.clone();
+    let written = write_directory(admin, maintenance, move |dir| {
+        dir.insert_with_roles(stored, record, roles, None)
+    })
+    .await;
+    match written {
+        Ok(user_id) => DbResponse::UserCreated {
+            name,
+            user_id: user_id.to_vec(),
+        },
+        Err(refused) => *refused,
+    }
+}
+
+/// Run a write of the user directory on a blocking thread: it fsyncs, and it
+/// ends the sessions it revokes. A dropped request splits neither from it.
+async fn write_directory<T: Send + 'static>(
+    admin: &AdminGlue,
+    maintenance: Option<WriterDrainGuard>,
+    write: impl FnOnce(&FjallUserDirectory) -> Result<T, ConnectError> + Send + 'static,
+) -> Result<T, Box<DbResponse>> {
     let user_dir = Arc::clone(&admin.user_dir);
-    let write_name = name.clone();
-    let Some(job) = user_dir
+    let job = user_dir
         .background_jobs()
         .try_start(JobKind::DirectoryWrite)
-    else {
-        return server_busy_response();
-    };
+        .ok_or_else(|| Box::new(server_busy_response()))?;
     let written = tokio::task::spawn_blocking(job.cover_blocking(move || {
         let _maintenance = maintenance;
-        let user_id = match user_dir.insert(write_name.clone(), record) {
-            Ok(id) => id,
-            Err(e) => return Err((e.to_string(), false)),
-        };
-        if !roles.is_empty() {
-            // now_ns=0 means "don't bump session validity epoch" — no existing
-            // sessions for a brand-new user.
-            if let Err(e) = user_dir.update_roles(&write_name, roles, 0) {
-                return Err((e.to_string(), true));
-            }
-        }
-        Ok(user_id)
+        write(&user_dir)
     }))
     .await;
-    let user_id = match written {
-        Ok(Ok(id)) => id,
-        Ok(Err((msg, true))) => {
-            return crate::db_handler::db_error_response(
-                "query",
-                format!("user '{name}' was created but role attachment failed: {msg}"),
-            );
-        }
-        Ok(Err((msg, false))) => {
-            let code = if msg.contains("exists") {
-                "user_exists"
-            } else {
-                "query"
-            };
-            return crate::db_handler::db_error_response(code, msg);
-        }
-        Err(_) => {
-            return crate::db_handler::db_error_response(
-                "internal_error",
-                "create_scram_user failed",
-            );
-        }
-    };
-
-    DbResponse::UserCreated {
-        name,
-        user_id: user_id.to_vec(),
+    match written {
+        Ok(written) => written.map_err(|error| Box::new(directory_refusal(&error))),
+        Err(_) => Err(Box::new(crate::db_handler::db_error_response(
+            "internal_error",
+            "the write of the user directory failed",
+        ))),
     }
+}
+
+/// The answer to a refused write of the user directory. A storage error can
+/// follow the commit, so it never says that nothing was changed.
+fn directory_refusal(error: &ConnectError) -> DbResponse {
+    let code = match error {
+        ConnectError::UserNotFound => "not_found",
+        ConnectError::InvalidUsername(_) => "invalid_username",
+        taken if is_name_taken(taken) => "user_exists",
+        ConnectError::InvalidInput(why) if why.contains("last remaining superuser") => {
+            "invalid_owner"
+        }
+        ConnectError::InvalidInput(_) => "query",
+        _ => "internal_error",
+    };
+    crate::db_handler::db_error_response(code, error.to_string())
+}
+
+/// [`write_directory`] on the account called `name`, given the name it is
+/// stored under.
+async fn write_account(
+    admin: &AdminGlue,
+    maintenance: Option<WriterDrainGuard>,
+    name: String,
+    write: impl FnOnce(&FjallUserDirectory, &str) -> Result<bool, ConnectError> + Send + 'static,
+) -> Result<String, Box<DbResponse>> {
+    write_directory(admin, maintenance, move |dir| {
+        let stored = dir.stored_name(&name)?.ok_or(ConnectError::UserNotFound)?;
+        write(dir, &stored)?;
+        Ok(stored)
+    })
+    .await
 }
 
 /// `SetSuperuser` wire op (task #557) — grant or revoke superuser status on
@@ -264,9 +273,7 @@ pub(crate) async fn create_scram_user(
 ///     `admin_access.rs`'s `ERR_INVALID_OWNER = "invalid_owner"` used by
 ///     the chown-to-OWNER_SYSTEM refusal — same flavour: a privileged
 ///     mutation refused on system-integrity grounds).
-///   - Any other directory error → `query` (the generic fallback used by
-///     every admin handler for untyped `Error::Encoding` / storage
-///     failures).
+///   - A storage failure → `internal_error`: it can follow the commit.
 pub(crate) async fn set_superuser(
     admin: Option<&AdminGlue>,
     session: &Session,
@@ -324,39 +331,13 @@ pub(crate) async fn set_superuser(
             return crate::db_handler::db_error_response("auth_failed", "authentication failed")
         }
     };
-    // The write fsyncs and ends the sessions it revokes: off the async worker.
-    let user_dir = Arc::clone(&admin.user_dir);
-    let target = user.clone();
-    let Some(job) = user_dir
-        .background_jobs()
-        .try_start(JobKind::DirectoryWrite)
-    else {
-        return server_busy_response();
-    };
-    let written = tokio::task::spawn_blocking(job.cover_blocking(move || {
-        let _maintenance = maintenance;
-        user_dir.set_superuser(&target, on, now_ns)
-    }))
+    let written = write_account(admin, maintenance, user.clone(), move |dir, user| {
+        dir.set_superuser(user, on, now_ns)
+    })
     .await;
-    let Ok(written) = written else {
-        return crate::db_handler::db_error_response("internal_error", "set_superuser failed");
-    };
     match written {
-        Ok(_) => DbResponse::SuperuserSet { user, on },
-        Err(e) => {
-            let msg = e.to_string();
-            // Surface a typed code for the two cases clients most want to
-            // distinguish (target-missing vs last-superuser-refusal); fall
-            // back to `query` for anything else.
-            let code = if msg.contains("not found") {
-                "not_found"
-            } else if msg.contains("last remaining superuser") {
-                "invalid_owner"
-            } else {
-                "query"
-            };
-            crate::db_handler::db_error_response(code, msg)
-        }
+        Ok(user) => DbResponse::SuperuserSet { user, on },
+        Err(refused) => *refused,
     }
 }
 
@@ -364,9 +345,7 @@ pub(crate) async fn set_superuser(
 /// access on an existing SCRAM-directory account. Mirrors `set_superuser`
 /// almost literally (permission gate → HMAC gate → op), but WITHOUT the
 /// last-remaining-account specific error code: `set_replicator` has no
-/// last-remaining guard (zero replicators is a normal state), so its
-/// directory error surface only ever needs `not_found` (target missing) or
-/// the generic `query` fallback.
+/// last-remaining guard (zero replicators is a normal state).
 ///
 /// Authorization + HMAC gate (same order as `set_superuser`):
 ///   1. Caller must hold an already-superuser session (`permission_denied`
@@ -430,33 +409,13 @@ pub(crate) async fn set_replicator(
             return crate::db_handler::db_error_response("auth_failed", "authentication failed")
         }
     };
-    let user_dir = Arc::clone(&admin.user_dir);
-    let target = user.clone();
-    let Some(job) = user_dir
-        .background_jobs()
-        .try_start(JobKind::DirectoryWrite)
-    else {
-        return server_busy_response();
-    };
-    let written = tokio::task::spawn_blocking(job.cover_blocking(move || {
-        let _maintenance = maintenance;
-        user_dir.set_replicator(&target, on, now_ns)
-    }))
+    let written = write_account(admin, maintenance, user.clone(), move |dir, user| {
+        dir.set_replicator(user, on, now_ns)
+    })
     .await;
-    let Ok(written) = written else {
-        return crate::db_handler::db_error_response("internal_error", "set_replicator failed");
-    };
     match written {
-        Ok(_) => DbResponse::ReplicatorSet { user, on },
-        Err(e) => {
-            let msg = e.to_string();
-            let code = if msg.contains("not found") {
-                "not_found"
-            } else {
-                "query"
-            };
-            crate::db_handler::db_error_response(code, msg)
-        }
+        Ok(user) => DbResponse::ReplicatorSet { user, on },
+        Err(refused) => *refused,
     }
 }
 

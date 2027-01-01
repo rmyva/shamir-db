@@ -38,7 +38,7 @@ pub(crate) fn decode_reply_of_any_version(body: &[u8]) -> Result<DbResponse, Cli
             message: format!("fault code {number} of a newer server"),
             fault: None,
             // `ClientError::of_request` knows what was sent.
-            outcome: LostOutcome::NothingApplied,
+            outcome: LostOutcome::of_code(None),
         }),
         None => Err(refusal),
     })

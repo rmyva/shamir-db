@@ -1,6 +1,8 @@
 //! What each operation of a request answers with (`request-plan.ts`).
 
-use super::{Deed, Effects, Labels};
+use shamir_query_types::batch::refusal::{Deed, Effects};
+
+use super::Labels;
 
 /// What a request keeps for its reply.
 #[derive(Debug, Default)]

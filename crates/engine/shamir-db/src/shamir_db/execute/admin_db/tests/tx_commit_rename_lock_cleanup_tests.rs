@@ -17,6 +17,7 @@ use crate::access::Actor;
 use crate::engine::repo::{BoxRepoFactory, RepoConfig};
 use crate::engine::table::TableConfig;
 use crate::shamir_db::dict_scope::{field_scope, RepoScope};
+use crate::shamir_db::execute::{TxCallPause, TX_COMMIT_CALL_PAUSE, TX_EXECUTE_PIN_PAUSE};
 use crate::ShamirDb;
 
 const AWAIT_CAP: Duration = Duration::from_secs(10);
@@ -354,6 +355,141 @@ async fn commit_into_recreated_name_is_refused_and_releases() {
     // The stranded lock was released: a younger pessimistic tx takes the key.
     younger_takes_key(&home, "renamed", "v1", "v3").await;
     assert_eq!(markers(&home, "renamed").await, vec!["v3".to_string()]);
+}
+
+async fn commit_followup_update(home: &ShamirDb, repo: &str, from: &str, to: &str) {
+    let (tx, guard, _) = staged_update_tx(home, repo, from, to).await;
+    home.tx_commit("app", repo, tx)
+        .await
+        .expect("follow-up commit");
+    drop(guard);
+}
+
+async fn dropped_commit_case(rename: bool, poll_once: bool) {
+    let home = fixture().await;
+    seed(&home, "main", "v1").await;
+    let (tx, guard, _) = staged_update_tx(&home, "main", "v1", "v2").await;
+    let target = if rename { "renamed" } else { "main" };
+    let pause = TxCallPause::armed();
+    let mut commit =
+        Box::pin(TX_COMMIT_CALL_PAUSE.scope(pause.clone(), home.tx_commit("app", "main", tx)));
+
+    if poll_once {
+        assert!(futures::poll!(commit.as_mut()).is_pending());
+        pause.reached().await;
+    }
+    if rename {
+        home.rename_repo_as("app", "main", "renamed", Actor::System)
+            .await
+            .expect("rename");
+        home.add_repo(
+            "app",
+            RepoConfig::new("main", BoxRepoFactory::in_memory())
+                .add_table(TableConfig::new("rows")),
+        )
+        .await
+        .expect("recreate main");
+    }
+    drop(commit);
+    drop(guard);
+    if rename {
+        assert!(markers(&home, "main").await.is_empty());
+    }
+    assert_eq!(markers(&home, target).await, vec!["v1"]);
+    commit_followup_update(&home, target, "v1", "v3").await;
+    assert_eq!(markers(&home, target).await, vec!["v3"]);
+}
+
+#[tokio::test]
+async fn dropped_unpolled_commit_releases_locks_with_and_without_rename() {
+    dropped_commit_case(false, false).await;
+    dropped_commit_case(true, false).await;
+}
+
+#[tokio::test]
+async fn dropped_polled_commit_releases_locks_with_and_without_rename() {
+    dropped_commit_case(false, true).await;
+    dropped_commit_case(true, true).await;
+}
+
+#[tokio::test]
+async fn tx_execute_keeps_the_checked_unscoped_repo_across_name_reuse() {
+    let home = fixture().await;
+    let origin_scope = seed(&home, "main", "origin").await;
+    home.add_repo(
+        "app",
+        RepoConfig::new("other", BoxRepoFactory::in_memory()).add_table(TableConfig::new("rows")),
+    )
+    .await
+    .expect("add other repo");
+    seed(&home, "other", "replacement").await;
+
+    let (mut tx, guard, _) = home
+        .tx_begin("app", "main", "pessimistic")
+        .await
+        .expect("begin origin tx");
+    let origin_tx_id = tx.tx_id.0;
+    let (other_tx, other_guard, _) = home
+        .tx_begin("app", "other", "pessimistic")
+        .await
+        .expect("begin empty tx on other repo");
+    drop(other_tx);
+    drop(other_guard);
+
+    let mut read = Batch::new();
+    read.try_query("q", Query::with_repo("main", "rows"))
+        .expect("build unscoped read");
+    let request = read.try_build().expect("build request");
+
+    let pause = TxCallPause::armed();
+    let signal = pause.clone();
+    let execute_home = home.clone();
+    let task = tokio::spawn(TX_EXECUTE_PIN_PAUSE.scope(signal, async move {
+        let response = execute_home.tx_execute("app", &request, &mut tx).await?;
+        execute_home.tx_commit("app", "renamed", tx).await?;
+        drop(guard);
+        Ok::<_, crate::query::batch::BatchError>(response)
+    }));
+    pause.reached().await;
+
+    home.rename_repo_as("app", "main", "renamed", Actor::System)
+        .await
+        .expect("move origin away");
+    home.rename_repo_as("app", "other", "main", Actor::System)
+        .await
+        .expect("move replacement into the name");
+    pause.release();
+    let response = task
+        .await
+        .expect("tx execute task")
+        .expect("the checked origin instance remains pinned");
+    let rows = &response.results[&OpSlot(0)].records;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        marker_str(&rows[0], origin_scope.resolver.as_ref()),
+        Some("origin")
+    );
+    assert_eq!(markers(&home, "main").await, vec!["replacement"]);
+    let (mut competing_tx, competing_guard, _) = home
+        .tx_begin("app", "main", "pessimistic")
+        .await
+        .expect("begin competing tx on replacement repo");
+    let competing_scope = field_scope(&home, "app", "main", &["marker"]).await;
+    assert!(competing_tx.tx_id.0 > origin_tx_id);
+    let request = update_batch(
+        "main",
+        &competing_scope,
+        "replacement",
+        "replacement-updated",
+    );
+    home.tx_execute("app", &request, &mut competing_tx)
+        .await
+        .expect("replacement update");
+    home.tx_commit("app", "main", competing_tx)
+        .await
+        .expect("commit replacement update");
+    drop(competing_guard);
+    assert_eq!(markers(&home, "main").await, vec!["replacement-updated"]);
 }
 
 /// Cancellation regression (#2665 item 3): dropping the commit future while
