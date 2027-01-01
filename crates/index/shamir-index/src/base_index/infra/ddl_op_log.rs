@@ -322,7 +322,7 @@ pub(crate) fn encode_disk_status(status: &DdlOpStatus) -> Result<Vec<u8>, DbErro
     Ok(bytes)
 }
 
-pub(crate) fn decode_op_status(bytes: &Bytes) -> Result<Option<DdlOpStatus>, DbError> {
+pub fn decode_op_status(bytes: &Bytes) -> Result<Option<DdlOpStatus>, DbError> {
     if bytes.is_empty() {
         return Ok(None);
     }

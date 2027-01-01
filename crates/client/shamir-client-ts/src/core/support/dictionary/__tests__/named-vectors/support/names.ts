@@ -97,11 +97,12 @@ export async function sendRegistering(request: object, known: Known = new Map())
   return declared;
 }
 
-/** Why the request is not sent when only `known` exists and nobody may register. */
-async function refusal(request: object, known: Known): Promise<unknown> {
+/** Why the request is not sent when only `known` exists and nobody may register; the refused names go to `denied`. */
+async function refusal(request: object, known: Known, denied: Known): Promise<unknown> {
   const server: DictionaryTransport = {
     dump: async (_db, repo) => snapshotOf(known, repo),
-    touch: async () => {
+    touch: async (_db, repo, names) => {
+      names.forEach((name) => namesIn(denied, repo).add(name));
       throw new ShamirDbError('access_denied', 'nobody may register a name');
     },
   };
@@ -116,8 +117,11 @@ async function refusal(request: object, known: Known): Promise<unknown> {
 export async function namesOfRequest(request: object): Promise<NamesOfRequest> {
   const asked: Known = new Map();
   const declared = await sendRegistering(request, asked);
-  let written: Known = new Map();
-  for (let error = await refusal(request, written); error !== undefined; error = await refusal(request, written)) {
+  const written: Known = new Map();
+  for (;;) {
+    const denied: Known = new Map();
+    const error = await refusal(request, written, denied);
+    if (error === undefined) break;
     if (error instanceof DictionaryFieldError) {
       // Only this name has to exist, as in a subscription of a request that writes nothing.
       const { field } = error;
@@ -128,7 +132,9 @@ export async function namesOfRequest(request: object): Promise<NamesOfRequest> {
       }
       namesIn(written, owner[0]).add(field);
     } else if (error instanceof ShamirDbError && error.code === 'access_denied') {
-      written = asked;
+      // Each operation registers its own names; those that only read may miss theirs.
+      if (denied.size === 0) throw error;
+      denied.forEach((names, repo) => names.forEach((name) => namesIn(written, repo).add(name)));
     } else {
       throw error;
     }

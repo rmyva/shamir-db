@@ -239,6 +239,12 @@ What changed for those who built from source before is in
 - TypeScript: if an early subscription terminal cannot be retained because the pre-registration terminal buffer is full, the client closes the connection rather than leaving the subscription waiting indefinitely (#2866).
 - TypeScript and Node clients: explicit cursor `close()` reports a failed cancellation and can be retried; a cursor the server no longer knows (`cursor_not_found` / `cursor_expired`) or one that is exhausted closes quietly (#2866).
 - Rust client: a `slow_consumer` terminal is preserved when the queue of a registered subscription is full, and delivered once after the buffered pushes, instead of being lost (#2866).
+- Index operations: after a crash every `DROP INDEX` and `RENAME INDEX` gets a final status when the
+  repository is opened, `succeeded_via_crash_recovery` or `failed`, as the indexes show; some stayed
+  `in_progress` for ever. A `RENAME INDEX` that was refused with `server_busy` after it had begun leaves
+  nothing behind and can be sent again; before, the next open carried it out (#2846).
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).
