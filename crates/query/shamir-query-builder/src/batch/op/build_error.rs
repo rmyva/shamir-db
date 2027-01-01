@@ -58,6 +58,14 @@ pub enum BuildError {
         /// The alias of the entry.
         alias: String,
     },
+    /// An operation was lowered through a scope of the other kind of batch: the
+    /// field ids of [`OfflineNames`](super::offline::OfflineNames) are no part
+    /// of a numeric request, and those of a server have no names here.
+    #[error("the field names of repository '{repo}' are of another kind than this batch: the scopes of `OfflineNames` are for a batch of `OfflineNames::batch`, which takes no others")]
+    ForeignNames {
+        /// The repository of the scope.
+        repo: String,
+    },
     /// A msgpack round-trip used by validation, or request encoding, failed.
     /// An entry can hold a value msgpack cannot represent (e.g. a `QueryValue`
     /// carrying a non-finite float, or a map with non-string keys) — surface

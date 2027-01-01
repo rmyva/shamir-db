@@ -85,7 +85,9 @@ enum State<'a> {
 /// snapshot it holds is only reclaimed once the idle-timeout reaper sweeps it
 /// (up to `idle_timeout_secs`, FG-5b default 60s) — rather than being
 /// released immediately, the same way an explicit [`CursorStream::close`]
-/// would release it.
+/// would release it. `cursor_page_too_large` is recoverable: it leaves the
+/// same empty buffered state active so the caller can retry with a smaller
+/// page size.
 ///
 /// Deliberately swallows any error from the cancel round-trip itself (log
 /// only, never propagated) — the ORIGINAL error is what the caller asked
@@ -131,19 +133,19 @@ async fn open_and_name<'a>(
     cursor_cell: Arc<OnceLock<CursorId>>,
     resized: Arc<AtomicU32>,
 ) -> Result<State<'a>, ClientError> {
-    check_cursor_query(&query).map_err(|error| ClientError::Protocol(error.to_string()))?;
+    check_cursor_query(&query).map_err(|error| ClientError::not_sent(error.to_string()))?;
     // The caller supplies the §B.6 scope fence (the client has no
     // independent incarnation source — owner decision pending); the builder
     // derives the wire scopes from the fence's first (repo, incarnation)
     // pair.
     let Some(fence) = scopes.first() else {
-        return Err(ClientError::Protocol(
-            "scope fence must name at least one repo".to_owned(),
+        return Err(ClientError::not_sent(
+            "scope fence must name at least one repo",
         ));
     };
     let Ok(incarnation) = <[u8; 16]>::try_from(fence.incarnation.as_slice()) else {
-        return Err(ClientError::Protocol(
-            "scope fence incarnation must be 16 bytes".to_owned(),
+        return Err(ClientError::not_sent(
+            "scope fence incarnation must be 16 bytes",
         ));
     };
     let plan = SlotPlan::read(&query, &[])?;
@@ -202,10 +204,12 @@ async fn open_and_name<'a>(
 /// were all filtered client-invisible) — until either a record is found or
 /// the cursor genuinely exhausts.
 ///
-/// On any wire-level error (`ClientError` from `roundtrip`, or an
-/// unexpected `DbResponse` variant) the step yields `Err(..)` as the
-/// stream's next (and final) item; the state collapses to `Exhausted` so
-/// the stream ends cleanly afterward instead of retrying or panicking.
+/// On wire-level errors other than `cursor_page_too_large` (`ClientError`
+/// from `roundtrip`, or an unexpected `DbResponse` variant) the step yields
+/// `Err(..)` as the stream's next (and final) item; the state collapses to
+/// `Exhausted` so the stream ends cleanly afterward instead of retrying or
+/// panicking. `cursor_page_too_large` yields its error but keeps the empty
+/// buffered state so a caller can lower the page size and retry.
 async fn step<'a>(
     mut state: State<'a>,
     resized: &AtomicU32,
@@ -265,6 +269,28 @@ async fn step<'a>(
                         "expected CursorPage, got {other:?}"
                     ))),
                     State::Exhausted,
+                ));
+            }
+            Err(e)
+                if matches!(
+                    &e,
+                    ClientError::Db { code, .. } if code == "cursor_page_too_large"
+                ) =>
+            {
+                // The server refused this page size without advancing the
+                // cursor. Keep the same empty buffer and cursor so the caller
+                // can set a smaller page size and retry without skipping rows.
+                return Some((
+                    Err(e),
+                    State::Buffered {
+                        client,
+                        db,
+                        naming,
+                        cursor_id,
+                        page_size,
+                        remaining,
+                        has_more,
+                    },
                 ));
             }
             Err(e) => {

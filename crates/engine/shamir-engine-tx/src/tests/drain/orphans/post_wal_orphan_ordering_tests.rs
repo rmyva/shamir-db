@@ -165,20 +165,25 @@ async fn post_wal_panic_multi_table_counter_underflow_does_not_block_durability(
 
 // Expected red by static inspection, not execution: the orphan's IndexPut
 // is replayed after the later inline replacement, but the later IndexPut
-// is skipped by index_applied. Versioned record history must also keep the
-// later value; the unversioned posting must not regress to the orphan value.
+// is skipped by index_applied. The unversioned posting must not regress to the
+// orphan value. The later writer has another row: one of the same row waits for
+// the replay (`later_write_of_the_row_tests`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_wal_panic_same_record_later_writer_posting_survives_drain() {
-    let (repo, hook) = fixture("post_wal_same_record_posting").await;
+async fn post_wal_panic_same_posting_later_writer_survives_drain() {
+    let (repo, hook) = fixture("post_wal_same_posting").await;
     let table = repo.get_table("a").await.unwrap();
     let gate = repo.tx_gate().await.unwrap();
     let token = table_token_for("a");
-    let key = Bytes::from_static(b"post_wal_same_record_posting");
+    let key = Bytes::from_static(b"post_wal_same_posting");
     let orphan_posting = Bytes::from_static(b"orphan-posting");
     let later_posting = Bytes::from_static(b"later-posting");
 
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     let rid = table
+        .insert_tx(&InnerValue::Str("seed".into()), Some(&mut tx))
+        .await
+        .unwrap();
+    let later_rid = table
         .insert_tx(&InnerValue::Str("seed".into()), Some(&mut tx))
         .await
         .unwrap();
@@ -208,7 +213,7 @@ async fn post_wal_panic_same_record_later_writer_posting_survives_drain() {
     // Start only AFTER panic unwind has completed, and do not drain the orphan.
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
     assert!(table
-        .set_tx(rid, &InnerValue::Str("later".into()), Some(&mut tx))
+        .set_tx(later_rid, &InnerValue::Str("later".into()), Some(&mut tx))
         .await
         .unwrap());
     tx.index_write_set.push((
@@ -227,7 +232,7 @@ async fn post_wal_panic_same_record_later_writer_posting_survives_drain() {
     assert!(gate.is_orphaned_post_wal(orphan_version));
     assert!(repo.drainer().window_entry(orphan_version).is_some());
     assert_eq!(
-        table.get(rid).await.unwrap(),
+        table.get(later_rid).await.unwrap(),
         InnerValue::Str("later".into()),
     );
     assert_eq!(
@@ -243,6 +248,10 @@ async fn post_wal_panic_same_record_later_writer_posting_survives_drain() {
     assert!(!gate.is_orphaned_post_wal(orphan_version));
     assert_eq!(
         table.get(rid).await.unwrap(),
+        InnerValue::Str("orphan".into()),
+    );
+    assert_eq!(
+        table.get(later_rid).await.unwrap(),
         InnerValue::Str("later".into()),
     );
     assert_eq!(
@@ -252,7 +261,7 @@ async fn post_wal_panic_same_record_later_writer_posting_survives_drain() {
     );
     assert_eq!(repo.drainer().drain_all(&repo.core).await.unwrap(), 0);
     assert_eq!(
-        table.get(rid).await.unwrap(),
+        table.get(later_rid).await.unwrap(),
         InnerValue::Str("later".into()),
     );
     assert_eq!(

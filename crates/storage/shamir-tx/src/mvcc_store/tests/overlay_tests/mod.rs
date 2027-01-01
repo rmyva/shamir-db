@@ -3,3 +3,4 @@ pub mod history_tests;
 pub mod overlay_dualwrite_tests;
 pub mod overlay_merge_tests;
 pub mod overlay_ordering_tests;
+pub mod version_of_read_tests;

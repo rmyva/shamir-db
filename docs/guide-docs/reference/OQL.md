@@ -61,7 +61,7 @@ import { connect, filter, select, write, ddl, call, Query } from '@shamir/client
 |---|---|---|
 | read rows that match | `db.query(t).where(f)` | [Reading](#reading) |
 | the first N in order | `.orderByDesc(field).limit(n)` | [Reading](#reading) |
-| the next page, without gaps | `.after(key, limit, id)` | [Pages](#pages) |
+| the next page (needs a sorted index) | `.after(key, limit, id)` | [Pages](#pages) |
 | walk a large result | `db.cursor(query, pageSize)` | [Pages](#pages) |
 | count, sum, average | `select.*`, `.groupBy()` | [Projections and aggregates](#projections-and-aggregates) |
 | add, or change if it exists | `write.insert`, `write.upsert` | [Writing](#writing) |
@@ -136,7 +136,7 @@ for example `history` with `orderBy`, or a vector search inside `or`. The list i
 ### Pages
 
 `offset` reads and drops the skipped rows. For deep pages continue from the last
-row instead:
+row instead. This example assumes a ready sorted index on `orders.total`:
 
 ```ts
 const first = await db.query('orders').orderByAsc('total').limit(50).rows();
@@ -149,6 +149,31 @@ const next = await db.query('orders')
 
 The record id makes rows with an equal key safe. A key is a scalar, one per order
 item. Groups, aggregates and `distinct` have no such continuation.
+
+Outside a transaction, and in a Pessimistic one, `.after` needs a ready sorted index
+on the one `ORDER BY` field, a positive limit, and no `WHERE` or `countTotal()`.
+Otherwise the read is refused.
+
+```ts
+const ordersTotalIndex = ddl.createIndex(
+  'orders_total_sorted',
+  'orders',
+  [['total']],
+  { sorted: true },
+);
+```
+
+What `.after` needs and allows in each kind of read:
+
+| Kind of read | Index needed | `WHERE` allowed | Total allowed |
+|---|---|---|---|
+| Latest state | Yes | No | No |
+| Snapshot or Serializable transaction | No | Yes | Yes |
+| `asOf` | No | No | Yes |
+
+Use cursors for filtered reads or a stable view. Unordered pages resume after the
+last row; eligible one-field sorted-index pages seek by key until the index
+changes, while other pages rescan the pinned snapshot.
 
 A cursor keeps one consistent view of the table on the server and hands it out
 page by page:

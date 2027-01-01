@@ -55,8 +55,8 @@ export function aggregate(
   func: AggFunc,
   field: string | string[] | null,
   opts: { alias?: string; distinct?: boolean } = {},
-): SelectItem {
-  const item: SelectItem = {
+): Extract<SelectItem, { type: 'aggregate' }> {
+  const item: Extract<SelectItem, { type: 'aggregate' }> = {
     type: 'aggregate',
     func,
     field: aggField(field),
@@ -70,7 +70,7 @@ export function aggregate(
 export function count(
   field: string | string[] | null = null,
   opts: { alias?: string; distinct?: boolean } = {},
-): SelectItem {
+): Extract<SelectItem, { type: 'aggregate' }> {
   return aggregate('count', field, opts);
 }
 
@@ -78,7 +78,7 @@ export function count(
 export function sum(
   field: string | string[],
   opts: { alias?: string; distinct?: boolean } = {},
-): SelectItem {
+): Extract<SelectItem, { type: 'aggregate' }> {
   return aggregate('sum', field, opts);
 }
 
@@ -86,7 +86,7 @@ export function sum(
 export function avg(
   field: string | string[],
   opts: { alias?: string; distinct?: boolean } = {},
-): SelectItem {
+): Extract<SelectItem, { type: 'aggregate' }> {
   return aggregate('avg', field, opts);
 }
 
@@ -94,7 +94,7 @@ export function avg(
 export function min(
   field: string | string[],
   opts: { alias?: string; distinct?: boolean } = {},
-): SelectItem {
+): Extract<SelectItem, { type: 'aggregate' }> {
   return aggregate('min', field, opts);
 }
 
@@ -102,7 +102,7 @@ export function min(
 export function max(
   field: string | string[],
   opts: { alias?: string; distinct?: boolean } = {},
-): SelectItem {
+): Extract<SelectItem, { type: 'aggregate' }> {
   return aggregate('max', field, opts);
 }
 
@@ -117,8 +117,8 @@ export function aggregateFn(
   name: string,
   field: string | string[] | null,
   opts: { alias?: string; distinct?: boolean; args?: FilterValue[] } = {},
-): SelectItem {
-  const item: SelectItem = {
+): Extract<SelectItem, { type: 'aggregate_fn' }> {
+  const item: Extract<SelectItem, { type: 'aggregate_fn' }> = {
     type: 'aggregate_fn',
     name,
     field: aggField(field),

@@ -28,6 +28,7 @@ use shamir_query_builder::write::Insert;
 use shamir_query_builder::Query;
 use shamir_query_types::read::receipts::{ListIndexesReceipt, TypedReplyDto};
 use shamir_query_types::read::{OpSlot, QueryRecord, ScopeTable};
+use shamir_query_types::wire::WireFaultCode;
 
 #[path = "support/admin_str.rs"]
 mod admin_str;
@@ -135,8 +136,9 @@ async fn rename_repo_preserves_table_data_and_index() {
     );
     let err = exec_err(&shamir, b.try_build().expect("batch request encoding")).await;
     assert!(
-        matches!(err, BatchError::QueryError { .. }),
-        "expected QueryError for old repo name, got {:?}",
+        matches!(&err, BatchError::Rejected { fault, .. }
+            if fault.code == WireFaultCode::DictionaryMismatch),
+        "expected dictionary_mismatch for the old repo name, got {:?}",
         err
     );
 

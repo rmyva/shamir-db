@@ -9,7 +9,9 @@ mod overrides;
 mod read;
 mod ty;
 
-pub(crate) use model::{EnumDef, EnumForm, Fallback, Field, Shape, Tables, TypeDef, Variant};
+pub(crate) use model::{
+    is_confirmed, EnumDef, EnumForm, Fallback, Field, Shape, Tables, TypeDef, Variant, HMAC,
+};
 pub(crate) use read::tables;
 pub(crate) use ty::Ty;
 

@@ -25,7 +25,9 @@ use shamir_types::types::value::InnerValue;
 
 use crate::read::dispatch::paged::numeric_page;
 use crate::read::execution::candidate_set::index2_shortcut_eligible;
-use crate::read::execution::dispatch::{collect_versions, is_select_simple, DynBatchStream};
+use crate::read::execution::dispatch::{
+    collect_versions, is_select_simple, note_versions, DynBatchStream,
+};
 use crate::read::numeric_row::RowContract;
 use crate::read::vector::filtered_vector::{
     no_vector_index, resolve_oversample, FilteredVectorQuery,
@@ -826,6 +828,7 @@ impl TableManager {
             page.count_total = false;
             let (records, _) = numeric_page(&page, &rows, self.name(), &mut corrupt)?;
             let ids: Vec<RecordId> = rows.iter().map(|(id, _)| *id).collect();
+            note_versions(ctx, &rows);
             let records_returned = records.len() as u64;
             let mut result = QueryResult::with_stats(
                 records,
@@ -836,11 +839,7 @@ impl TableManager {
                     execution_time_us: start.elapsed().as_micros() as u64,
                 },
             )
-            .with_versions(collect_versions(
-                query.with_version,
-                self.mvcc_store_ref(),
-                &ids,
-            ))
+            .with_versions(collect_versions(ctx, &ids).await?)
             .with_corrupt_records(corrupt);
             result.pagination = pagination;
             return Ok(result);

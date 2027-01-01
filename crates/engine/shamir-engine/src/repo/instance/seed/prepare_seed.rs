@@ -3,6 +3,7 @@ use std::time::Duration;
 use futures::StreamExt;
 
 use shamir_storage::error::{DbError, DbResult};
+use shamir_tx::mvcc_store::decode_commit_time;
 
 use crate::repo::RepoInstance;
 
@@ -43,7 +44,7 @@ pub async fn prepare_seed(repo: &RepoInstance) -> DbResult<u64> {
     repo.drainer().drain_all(&repo.core).await?;
     repo.flush_all_history().await?;
     // snapshot_stream skips unrecognised history keys; seed export must instead
-    // reject them. Timestamp entries are the documented 0x00 + u64 namespace.
+    // reject them. Commit times are the documented 0x00 + u64 namespace.
     for name in &names {
         let table = repo.get_table_unfenced(name).await?;
         let mvcc = table
@@ -53,7 +54,7 @@ pub async fn prepare_seed(repo: &RepoInstance) -> DbResult<u64> {
         while let Some(batch) = history.next().await {
             for (key, value) in batch? {
                 if key.as_ref().len() == 9 && key.as_ref()[0] == 0 {
-                    if value.len() != 8 {
+                    if decode_commit_time(&value).is_none() {
                         return Err(DbError::Storage("corrupt history timestamp".into()));
                     }
                 } else {

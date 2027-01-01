@@ -33,6 +33,8 @@ use shamir_server::config::{
 };
 use shamir_server::server::{BootstrapMode, ServerHandle, ServerLauncher};
 
+pub mod timeouts;
+
 #[derive(Deserialize)]
 struct WireChallengeV2 {
     #[serde(with = "serde_bytes")]

@@ -18,7 +18,7 @@
  * - `KEYSET_MIN_NUMERIC` lines 106-112: ids 0, 1, 2, 6 (22 bytes, the
  *   `min` payload is the slice `NumDto` one-entry map `{0: 5}`);
  * - `FULL_NUMERIC` lines 175-199: all 21 ids, `de 00 15` map16 header (82
- *   bytes; `one_of` is an array of raw `QueryValue` values, `default` the
+ *   bytes; `one_of` is an array of `DVal` literals, `default` the
  *   one-entry `FilterValue` payload map `{2: 42}`, `compare` the slice
  *   `CompareDto` `{0: ["b"], 1: ">"}`, `foreign_key` the slice
  *   `ForeignKeyDto` with `on_update: NoAction` skipped).
@@ -28,7 +28,7 @@
  * `bool` flags `keyset_safe`/`auto_now`/`auto_now_add` are skipped when
  * `false` and decode `false`. Nested members resolve through the runtime
  * registry / published slice codec: `NumDto`, `CompareDto`,
- * `ForeignKeyDto` are slice types, `QueryValue` and `FilterValue` are
+ * `ForeignKeyDto` are slice types, `DVal` and `FilterValue` are
  * adapter-owned data terminals.
  *
  * Named-form TS value: an object with ALL 21 snake_case members in
@@ -44,11 +44,11 @@ import { WireStrictError } from '../../../primitives/errors.js';
 import { normalizeInt } from '../../../root/common.js';
 import { sliceCodec } from '../../slice-codec.js';
 import { type StrictReader } from '../../../primitives/reader.js';
+import { REQUEST_DEPTH_BUDGET } from '../../../primitives/slice-depth.js';
 import type { WireWriter } from '../../../primitives/writer.js';
 import type { WireDictAdapter } from '../../adapter.js';
 import { FILTER_VALUE_ADAPTER, readFilterValueInto } from '../c4e/filter-value.js';
-import { isQueryValueMap, QUERY_VALUE_ADAPTER } from '../c4j/query-value.js';
-import { writeGeneralDVal } from '../c4e/dval.js';
+import { readDVal, writeGeneralDVal } from '../c4e/dval.js';
 
 /** Member ids of the flat `FieldRuleWire` wire form (declaration order). */
 const PATH = 0;
@@ -151,11 +151,6 @@ function writeIdPath(writer: WireWriter, value: unknown, what: string): void {
   }
 }
 
-/** Whether a literal holds a map at any depth. */
-function hasMap(value: unknown): boolean {
-  return Array.isArray(value) ? value.some(hasMap) : isQueryValueMap(value);
-}
-
 /** Read one option-slot value, or `null` at the numeric nil. */
 function readOption(reader: StrictReader, readPresent: () => unknown): unknown {
   if (reader.peekByte() === 0xc0) {
@@ -202,11 +197,8 @@ function writeMember(writer: WireWriter, id: number, value: unknown, budget: num
     case ONE_OF: {
       if (!Array.isArray(value)) throw new TypeError('FieldRuleDto: member "one_of" requires an array of QueryValue values');
       writer.writeArrayHeader(value.length);
-      for (const item of value) {
-        // A map is a `DVal` map: BIN field-id keys, names are refused.
-        if (hasMap(item)) writeGeneralDVal(writer, item, 'FieldRuleDto.one_of');
-        else QUERY_VALUE_ADAPTER.write(writer, item, budget);
-      }
+      // A map is a `DVal` map: BIN field-id keys, names are refused.
+      for (const item of value) writeGeneralDVal(writer, item, 'FieldRuleDto.one_of');
       return;
     }
     case DEFAULT:
@@ -287,7 +279,7 @@ function readStruct(reader: StrictReader, budget: number, tolerant: boolean): un
         values.set(key, readOption(reader, () => {
           const n = reader.readArrayHeader();
           const items: unknown[] = [];
-          for (let j = 0; j < n; j += 1) items.push(QUERY_VALUE_ADAPTER.read(reader, budget));
+          for (let j = 0; j < n; j += 1) items.push(readDVal(reader, 'FieldRuleDto.one_of'));
           return items;
         }));
         break;
@@ -297,7 +289,8 @@ function readStruct(reader: StrictReader, budget: number, tolerant: boolean): un
         // the `Single<T>` payload map (and the QueryRef `RefStep` map),
         // mirroring the Rust scope at the typed-reply boundary; the strict
         // read stays the default for standalone decode.
-        values.set(key, readOption(reader, () => readFilterValueInto(reader, budget, tolerant)));
+        // An expression nests as far as a request can set it, not as the types do.
+        values.set(key, readOption(reader, () => readFilterValueInto(reader, REQUEST_DEPTH_BUDGET, tolerant)));
         break;
       case ARRAY_OF:
       case SCALAR:

@@ -1,4 +1,5 @@
 use shamir_query_types::batch::{BatchLimits, ExecPolicy};
+use shamir_sync::connection::reply_room;
 
 /// Per-batch slow-query threshold (in microseconds, matching
 /// `BatchResponse::execution_time_us`). `0` disables the warning.
@@ -76,7 +77,17 @@ impl QueryLimitsCap {
                 max_offset: self.max_offset,
             },
             enforce_result_size: self.enforce_result_size,
+            max_reply_bytes: None,
         }
+    }
+
+    /// Most bytes of an encoded reply: what the operator allows, and what one
+    /// frame of the connection carries. Asked before a reply moves a state or
+    /// is given out. It bounds the reply only, not the work behind it.
+    pub(crate) fn reply_cap(&self) -> usize {
+        reply_room().map_or(self.max_result_size_bytes, |room| {
+            self.max_result_size_bytes.min(room)
+        })
     }
 }
 

@@ -32,8 +32,9 @@ pub enum MigrationError {
     Canonical(#[from] SchemaMigrationCanonicalError),
 
     /// A transport, timeout, connection or decode failure of a READ-ONLY
-    /// call (`status` / `plan` / `resolve_unknown_apply`). No write was
-    /// attempted, so the call may simply be repeated.
+    /// call (`status` / `plan` / `resolve_unknown_apply`), or an apply the
+    /// client could not send. No write was attempted, so the call may simply
+    /// be repeated.
     #[error(transparent)]
     Client(#[from] ClientError),
 
@@ -195,7 +196,8 @@ impl MigrationError {
         checksum.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// Map the error of an ALREADY-SENT apply. A definitive server
+    /// Map the error of an apply. What the client refused before the send left
+    /// nothing. Of an ALREADY-SENT apply a definitive server
     /// rejection keeps its typed code and message; anything else (timeout,
     /// transport, closed connection, decode) leaves the effect UNKNOWN and
     /// carries the attempt token for `resolve_unknown_apply`, and so does a
@@ -211,6 +213,7 @@ impl MigrationError {
                 }
             }
             ClientError::Db { code, message, .. } => Self::from_server(code, message),
+            ClientError::NotSent(_) | ClientError::Encode(_) => Self::Client(e),
             _ => Self::UnknownOutcome {
                 attempt: Box::new(attempt),
                 detail: e.to_string(),
@@ -258,8 +261,8 @@ impl MigrationError {
 }
 
 /// Faults that do not prove the apply changed nothing: a reply replaced after
-/// the run (its size, a failed encoding, a dead worker), a write-ahead log in
-/// doubt, the coarse `validation`, which also carries limits met on the way,
+/// the run (its size, a cancellation, a failed encoding, a dead worker), a
+/// write-ahead log in doubt, the coarse `validation`, which also carries limits met on the way,
 /// and a code this client does not know. The migration codes keep their type.
 fn may_follow_an_applied_step(code: &str) -> bool {
     matches!(
@@ -268,6 +271,7 @@ fn may_follow_an_applied_step(code: &str) -> bool {
             WireFaultCode::Internal
                 | WireFaultCode::Timeout
                 | WireFaultCode::ResultTooLarge
+                | WireFaultCode::Cancelled
                 | WireFaultCode::Validation
                 | WireFaultCode::WalDurability
                 | WireFaultCode::WalOutcomeUnknown

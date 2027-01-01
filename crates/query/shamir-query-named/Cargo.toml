@@ -6,8 +6,15 @@ edition = "2021"
 description = "The named JSON form of a DbRequest and a DbResponse, translated to and from the numeric wire by the tables of the wire dictionary."
 license = "MIT OR Apache-2.0"
 
+[features]
+# The checksums of schema migrations, for a program that applies them.
+crypto = ["shamir-query-builder/crypto"]
+
 [dependencies]
 shamir-query-types = { path = "../shamir-query-types", default-features = false }
+# What a program without a server writes the named form out of. It is light: no
+# client, no runtime.
+shamir-query-builder = { path = "../shamir-query-builder", default-features = false }
 shamir-collections = { path = "../../foundation/shamir-collections" }
 shamir-types = { path = "../../foundation/shamir-types", default-features = false }
 # Single string and number tokens; the structure is walked without recursion.

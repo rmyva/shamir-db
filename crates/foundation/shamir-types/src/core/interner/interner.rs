@@ -436,9 +436,12 @@ impl Interner {
                     return Err(InternerError::IdCollision { id: new_id });
                 }
                 between_publications(new_id);
-                vacant.insert(new_key.clone());
+                // Held over the count: whoever finds the name reads a generation
+                // that has it, and does not take it for one already stored.
+                let published = vacant.insert(new_key.clone());
                 self.current_id.store(new_id, Ordering::Relaxed);
                 self.published_generation.fetch_add(1, Ordering::Release);
+                drop(published);
                 Ok(TouchInd::New(new_key))
             }
         }
@@ -562,9 +565,11 @@ impl Interner {
     }
 
     /// Returns the published generation for cache invalidation. It advances
-    /// exactly once after each successful new automatic or explicit ID is
-    /// visible in both maps; rejected operations and existing-key lookups do
-    /// not advance it. The generation is a change counter, not an entry count.
+    /// exactly once for each successful new automatic or explicit ID, together
+    /// with its entry in the forward map: who finds a name reads a generation
+    /// that has it, and who reads that generation finds the name. Rejected
+    /// operations and existing-key lookups do not advance it. The generation is
+    /// a change counter, not an entry count.
     #[inline]
     pub fn generation(&self) -> u64 {
         self.published_generation.load(Ordering::Acquire)
@@ -839,9 +844,10 @@ impl Interner {
                     return Err(InternerError::IdCollision { id });
                 }
                 between_publications(id);
-                vacant.insert(new_key);
+                let published = vacant.insert(new_key);
                 self.counters.count_unmetered(name_bytes);
                 self.published_generation.fetch_add(1, Ordering::Release);
+                drop(published);
                 loop {
                     let cur = self.current_id.load(Ordering::Relaxed);
                     if cur >= id {

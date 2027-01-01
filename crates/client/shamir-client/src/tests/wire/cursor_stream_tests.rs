@@ -8,10 +8,12 @@ use std::time::Duration;
 use futures::StreamExt;
 use shamir_connect::common::envelope::ResponseEnvelope;
 use shamir_query_builder::query::Query;
-use shamir_query_types::read::{Pagination, QueryResult};
+use shamir_query_types::read::{Pagination, QueryRecord, QueryResult};
 use shamir_query_types::wire::codec::{wire_decode, wire_encode};
-use shamir_query_types::wire::{CursorId, DbRequest, DbResponse};
+use shamir_query_types::wire::{CursorId, DbRequest, DbResponse, WireFault, WireFaultCode};
+use shamir_query_types::write::DVal;
 use shamir_transport_tcp::framing::{read_frame, write_frame, MAX_FRAME_SIZE_DEFAULT};
+use shamir_types::types::value::QueryValue;
 
 use crate::client::TestRequestFrame;
 use crate::{Client, ClientError};
@@ -104,6 +106,161 @@ async fn a_page_size_set_on_the_stream_is_asked_for() {
     }
 }
 
+#[tokio::test]
+async fn a_cursor_without_a_usable_fence_is_refused_before_it_is_sent() {
+    let short = shamir_query_types::read::ScopeTable {
+        repo: "main".into(),
+        incarnation: vec![0u8; 15],
+    };
+    for scopes in [Vec::new(), vec![short]] {
+        let (client_io, mut server_io) = tokio::io::duplex(65536);
+        let (reader, writer) = tokio::io::split(client_io);
+        let client = Client::for_test(reader, writer, crate::client::LifecycleHooks::default());
+        let mut stream = client.stream_cursor("db", Query::from("items").unwrap_build(), 2, scopes);
+        let refused = tokio::select! {
+            frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT) => {
+                panic!("a request left: {frame:?}")
+            }
+            item = stream.next() => item,
+        };
+        let Some(Err(error)) = refused else {
+            panic!("the fence must be refused: {refused:?}");
+        };
+        assert!(matches!(error, ClientError::NotSent(_)), "{error:?}");
+        assert!(!error.is_outcome_unknown(), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn smaller_page_retry_after_refusal_does_not_skip_rows() {
+    let (client_io, mut server_io) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(client_io);
+    let client = Client::for_test(reader, writer, crate::client::LifecycleHooks::default());
+    let mut stream = client.stream_cursor(
+        "db",
+        Query::from("items").unwrap_build(),
+        2,
+        vec![shamir_query_types::read::ScopeTable {
+            repo: "db".into(),
+            incarnation: vec![0u8; 16],
+        }],
+    );
+    let server = tokio::spawn(async move {
+        let create_frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("create");
+        let create = TestRequestFrame::from_msgpack(&create_frame).expect("create envelope");
+        let first_page = DbResponse::CursorPage {
+            cursor_id: CursorId(19),
+            page: Box::new(QueryResult::records_only(vec![])),
+            has_more: true,
+        };
+        let payload = wire_encode(&first_page).expect("first page");
+        let reply = ResponseEnvelope::ok(create.request_id, payload)
+            .to_msgpack()
+            .expect("first reply");
+        write_frame(&mut server_io, &reply)
+            .await
+            .expect("write first reply");
+
+        let fetch_frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("fetch");
+        let fetch = TestRequestFrame::from_msgpack(&fetch_frame).expect("fetch envelope");
+        assert!(matches!(
+            wire_decode::<DbRequest>(&fetch.req).unwrap(),
+            DbRequest::FetchNext {
+                cursor_id: CursorId(19),
+                page_size: Some(2)
+            }
+        ));
+        let refused = DbResponse::Error {
+            fault: Box::new(WireFault::code(WireFaultCode::CursorPageTooLarge)),
+        };
+        let payload = wire_encode(&refused).expect("refusal");
+        let reply = ResponseEnvelope::ok(fetch.request_id, payload)
+            .to_msgpack()
+            .expect("refusal reply");
+        write_frame(&mut server_io, &reply)
+            .await
+            .expect("write refusal");
+
+        let retry_frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("smaller retry");
+        let retry = TestRequestFrame::from_msgpack(&retry_frame).expect("retry envelope");
+        assert!(matches!(
+            wire_decode::<DbRequest>(&retry.req).unwrap(),
+            DbRequest::FetchNext {
+                cursor_id: CursorId(19),
+                page_size: Some(1)
+            }
+        ));
+        let second_page = DbResponse::CursorPage {
+            cursor_id: CursorId(19),
+            page: Box::new(QueryResult::records_only(vec![QueryRecord::Result(
+                DVal::Int(1),
+                None,
+            )])),
+            has_more: true,
+        };
+        let payload = wire_encode(&second_page).expect("second page");
+        let reply = ResponseEnvelope::ok(retry.request_id, payload)
+            .to_msgpack()
+            .expect("second reply");
+        write_frame(&mut server_io, &reply)
+            .await
+            .expect("write second reply");
+
+        let final_fetch_frame = read_frame(&mut server_io, MAX_FRAME_SIZE_DEFAULT)
+            .await
+            .expect("final fetch");
+        let final_fetch =
+            TestRequestFrame::from_msgpack(&final_fetch_frame).expect("final fetch envelope");
+        assert!(matches!(
+            wire_decode::<DbRequest>(&final_fetch.req).unwrap(),
+            DbRequest::FetchNext {
+                cursor_id: CursorId(19),
+                page_size: Some(1)
+            }
+        ));
+        let final_page = DbResponse::CursorPage {
+            cursor_id: CursorId(19),
+            page: Box::new(QueryResult::records_only(vec![QueryRecord::Result(
+                DVal::Int(2),
+                None,
+            )])),
+            has_more: false,
+        };
+        let payload = wire_encode(&final_page).expect("final page");
+        let reply = ResponseEnvelope::ok(final_fetch.request_id, payload)
+            .to_msgpack()
+            .expect("final reply");
+        write_frame(&mut server_io, &reply)
+            .await
+            .expect("write final reply");
+    });
+
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(ClientError::Db { ref code, .. })) if code == "cursor_page_too_large"
+    ));
+    assert_eq!(stream.cursor_id(), Some(CursorId(19)));
+    stream.set_page_size(NonZeroU32::new(1).expect("nonzero"));
+    let first = stream.next().await;
+    assert!(matches!(
+        first,
+        Some(Ok(QueryRecord::Direct(QueryValue::Int(1))))
+    ));
+    let second = stream.next().await;
+    assert!(matches!(
+        second,
+        Some(Ok(QueryRecord::Direct(QueryValue::Int(2))))
+    ));
+    assert!(stream.next().await.is_none());
+    server.await.expect("server task");
+}
+
 /// Red before (#2839): the request left with the page, and the server dropped it.
 #[tokio::test]
 async fn a_query_with_a_page_of_its_own_is_refused_before_it_is_sent() {
@@ -126,7 +283,7 @@ async fn a_query_with_a_page_of_its_own_is_refused_before_it_is_sent() {
         item = stream.next() => item,
     };
     assert!(
-        matches!(&refused, Some(Err(ClientError::Protocol(text)))
+        matches!(&refused, Some(Err(ClientError::NotSent(text)))
             if text == Pagination::REFUSED_ON_A_CURSOR),
         "{refused:?}"
     );

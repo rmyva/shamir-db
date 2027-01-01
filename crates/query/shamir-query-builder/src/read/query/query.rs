@@ -484,7 +484,15 @@ impl Query {
     ///   lowering retried once; builders never mint an ID;
     /// - [`QueryBuildError::HavingWithoutGroupBy`];
     /// - [`QueryBuildError::InvalidPage`] / [`QueryBuildError::InvalidPageSize`].
-    pub fn build(mut self) -> Result<ReadQuery, QueryBuildError> {
+    pub fn build(self) -> Result<ReadQuery, QueryBuildError> {
+        Ok(self.build_labelled()?.0)
+    }
+
+    /// [`Query::build`] and the declared labels of the output columns, one per
+    /// select item: the wire has only their slots.
+    pub(crate) fn build_labelled(
+        mut self,
+    ) -> Result<(ReadQuery, Vec<Option<String>>), QueryBuildError> {
         require_detached(&*self.conds.scope)?;
         self.resolve_pending();
         if let Some(e) = &self.conds.error {
@@ -516,7 +524,7 @@ impl Query {
         if !labels.is_empty() {
             scope.declare_labels(&query, &labels);
         }
-        Ok(query)
+        Ok((query, labels))
     }
 
     /// Backward-compatible alias kept for the many existing infallible call

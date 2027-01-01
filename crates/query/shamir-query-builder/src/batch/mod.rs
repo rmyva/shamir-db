@@ -11,7 +11,7 @@ mod batch;
 mod op;
 pub use op::{build_error, into_batch_op, try_into_batch_op};
 mod runtime;
-pub use runtime::{durability, handle, isolation, subscribe};
+pub use runtime::{durability, handle, isolation, offline, subscribe};
 pub use vis::{index_visibility, visibility};
 mod vis;
 

@@ -1,7 +1,7 @@
 //! What a refusal says of operations that are not confirmed: which, where, and
 //! that it always fits.
 
-use shamir_query_named::parse_with_draft;
+use shamir_query_named::server::parse_with_draft;
 
 use super::super::support::{apply_a_drop, drops_applied, plan_three_drops};
 use crate::engine::server::jack::reply::MAX_REFUSAL_BYTES;

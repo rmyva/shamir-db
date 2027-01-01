@@ -306,6 +306,43 @@ async fn a_long_name_makes_no_long_lines() {
     assert!(longest < Some(2 * LOG_TEXT_BYTES), "{longest:?} bytes");
 }
 
+/// What the server says itself in a line: all of it but the quoted texts.
+fn unquoted(line: &str) -> String {
+    let (mut said, mut inside, mut escaped) = (String::new(), false, false);
+    for ch in line.chars() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if inside => escaped = true,
+            '"' => inside = !inside,
+            _ if inside => {}
+            _ => said.push(ch),
+        }
+    }
+    said
+}
+
+/// Any account can name a database that is not there. Its name must look like no
+/// line and no field of the server: an operator reads keys to pin in the log.
+#[tokio::test]
+async fn a_name_in_a_request_forges_no_line_and_no_field() {
+    let marker = "mcp-jack listener bound";
+    let forged = format!(
+        "{marker} answer_key=evil\n2026-01-01T00:00:00Z  INFO x: {marker}\" answer_key=evil"
+    );
+    let handler = handler(ByteBudget::unbounded(), usize::MAX, THRESHOLD_US + 1).await;
+    let log = Log::default();
+    let refused = execute_in(&forged, &handler, &log).await;
+    assert_ne!(label(&refused), "ok");
+    let text = log.text();
+    // About the refusal, and about the time it took.
+    assert_eq!(text.lines().filter(|line| line.contains(marker)).count(), 2);
+    for line in text.lines() {
+        assert!(!line.starts_with("2026-01-01"), "{line}");
+        let said = unquoted(line);
+        assert!(!said.contains(marker) && !said.contains("evil"), "{line}");
+    }
+}
+
 /// The cause may repeat the request, and a stored function has codes of its own.
 #[test]
 fn the_line_of_a_refusal_is_bounded() {

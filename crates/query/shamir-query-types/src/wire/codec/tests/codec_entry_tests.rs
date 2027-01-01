@@ -1,6 +1,6 @@
 //! The codec entry points against rmp-serde's nesting budget.
 
-use crate::wire::codec::{wire_decode, wire_encode};
+use crate::wire::codec::{wire_decode, wire_encode, wire_encoded_len};
 
 // Depth-budget mirror evidence (rmp-serde 1.3.1 registry source
 // `rmp-serde-1.3.1/src/decode.rs`):
@@ -27,4 +27,14 @@ fn many_sibling_containers_do_not_exhaust_the_nesting_budget() {
     let value: Vec<Vec<u64>> = (0..3000u64).map(|index| vec![index, index + 1]).collect();
     let bytes = wire_encode(&value).unwrap();
     assert_eq!(wire_decode::<Vec<Vec<u64>>>(&bytes).unwrap(), value);
+}
+
+#[test]
+fn the_encoded_length_is_that_of_the_bytes() {
+    let value: Vec<(u64, String)> = [0usize, 31, 256, 70_000]
+        .into_iter()
+        .map(|len| (len as u64, "x".repeat(len)))
+        .collect();
+    let bytes = wire_encode(&value).unwrap();
+    assert_eq!(wire_encoded_len(&value).unwrap(), bytes.len());
 }

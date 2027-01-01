@@ -118,7 +118,7 @@ async fn concurrent_create_table_serializes_duplicate_and_if_not_exists() {
     let mut create = Box::pin(db.execute("testdb", &request));
     assert!(futures::poll!(&mut create).is_pending());
     let table_created = db
-        .add_table_as_locked(
+        .add_table_as_locked::<false>(
             "testdb",
             "main",
             "dupe",
@@ -137,7 +137,7 @@ async fn concurrent_create_table_serializes_duplicate_and_if_not_exists() {
     let namespace_guard = db.lock_replication_control().await;
     let mut create = Box::pin(db.execute("testdb", &request));
     assert!(futures::poll!(&mut create).is_pending());
-    db.add_table_as_locked(
+    db.add_table_as_locked::<false>(
         "testdb",
         "main",
         "dupe_ignore",

@@ -415,62 +415,54 @@ impl MvccStore {
         snapshot_version: u64,
         cur_v: u64,
     ) -> DbResult<Option<Bytes>> {
+        let found = self.resolve_entry(key, snapshot_version, cur_v).await?;
+        Ok(found.map(|(_, val)| val).filter(|val| !val.is_empty()))
+    }
+
+    /// [`resolve_read`](Self::resolve_read) with the version the bytes belong
+    /// to, which can be below `cur_v`; empty bytes are a tombstone.
+    pub(crate) async fn resolve_entry(
+        &self,
+        key: &[u8],
+        snapshot_version: u64,
+        cur_v: u64,
+    ) -> DbResult<Option<(u64, Bytes)>> {
+        let mut ceiling = snapshot_version;
         if cur_v > 0 && cur_v <= snapshot_version {
             // P1b: overlay-probe BEFORE the durable log. The overlay holds the
-            // visible-but-not-yet-drained value for `(key, cur_v)`. A hit
-            // (empty = tombstone → None, non-empty → Some) short-circuits; a
-            // miss falls through to history.
+            // visible-but-not-yet-drained value for `(key, cur_v)`; a miss
+            // falls through to history.
             if let Some(val) = self.inner.overlay.get(key, cur_v) {
-                return Ok(if val.is_empty() { None } else { Some(val) });
+                return Ok(Some((cur_v, val)));
             }
-            return match self
+            match self
                 .inner
                 .history
                 .get(encode_version_key(key, cur_v).into())
                 .await
             {
-                Ok(val) if val.is_empty() => Ok(None),
-                Ok(val) => Ok(Some(val)),
+                Ok(val) => return Ok(Some((cur_v, val))),
                 // RV-TX-2CB455A7: the cell is bumped before the log write, so
                 // `cur_v` is an UPPER BOUND on the committed version — an
-                // exact-version miss means that version was attempted and
-                // aborted. Fall back below it instead of masking the prior
-                // committed value.
-                Err(DbError::NotFound(_)) if cur_v > 0 => {
-                    // Boxed: the fallback can recurse one more level.
-                    Box::pin(self.resolve_read(key, snapshot_version.min(cur_v - 1), 0)).await
-                }
-                Err(DbError::NotFound(_)) => Ok(None),
-                Err(e) => Err(e),
-            };
+                // exact-version miss means that version is still being written
+                // or was aborted. Fall back below it instead of masking the
+                // prior committed value.
+                Err(DbError::NotFound(_)) => ceiling = cur_v - 1,
+                Err(e) => return Err(e),
+            }
         }
-        // Fallback path: newest version ≤ snapshot from EITHER source wins.
+        // Fallback path: newest version ≤ ceiling from EITHER source wins.
         // The overlay holds the newest versions; history holds the durable
         // tail. Take the larger version (versions are globally unique, so no
         // tie). A tombstone winner (newer delete) still beats an older
         // non-tombstone write — the delete is more recent.
-        let overlay_hit = self.inner.overlay.newest_visible(key, snapshot_version);
-        let history_hit = self.scan_history_newest(key, snapshot_version).await?;
-        match (overlay_hit, history_hit) {
-            (Some((ov_ver, ov_val)), Some((h_ver, h_val))) => {
-                if ov_ver >= h_ver {
-                    Ok(if ov_val.is_empty() {
-                        None
-                    } else {
-                        Some(ov_val)
-                    })
-                } else {
-                    Ok(if h_val.is_empty() { None } else { Some(h_val) })
-                }
-            }
-            (Some((_, ov_val)), None) => Ok(if ov_val.is_empty() {
-                None
-            } else {
-                Some(ov_val)
-            }),
-            (None, Some((_, h_val))) => Ok(if h_val.is_empty() { None } else { Some(h_val) }),
-            (None, None) => Ok(None),
-        }
+        let overlay_hit = self.inner.overlay.newest_visible(key, ceiling);
+        let history_hit = self.scan_history_newest(key, ceiling).await?;
+        Ok(match (overlay_hit, history_hit) {
+            (Some(overlay), Some(history)) if history.0 > overlay.0 => Some(history),
+            (Some(overlay), _) => Some(overlay),
+            (None, history) => history,
+        })
     }
 
     /// cancel-safe: NO — multi-step state mutation. The log is the sole
@@ -497,29 +489,42 @@ impl MvccStore {
         self.set_versioned_inner(key, value, false).await
     }
 
+    /// [`ensure_writable`](Self::ensure_writable), before a caller does anything
+    /// of its own for a write.
+    pub fn refuse_unsettled(&self) -> DbResult<()> {
+        self.ensure_writable()
+    }
+
     /// RV-TX-2CB455A7: fail-stop refusal once a failed write's compensating
-    /// cleanup could not settle its versions.
+    /// cleanup could not settle its versions. Asked before a version is taken.
     pub(in crate::mvcc_store) fn ensure_writable(&self) -> DbResult<()> {
         if self.inner.gate.writes_fenced() {
             return Err(DbError::RepoRequiresReopen(
-                "failed-write cleanup left versions unsettled; writes refused".into(),
+                "an earlier write could not be settled, so writes are refused until the \
+                 repository is reopened; nothing of this one was written"
+                    .into(),
             ));
         }
         Ok(())
     }
 
-    /// RV-TX-2CB455A7: compensating cleanup after a failed `history.transact`.
-    /// Removes every attempted version key and ts key BEFORE the guards settle
-    /// as Aborted, so the failed versions cannot resolve as present. If the
-    /// removal itself fails the versions are NOT settled: fail-stop — the
+    /// RV-TX-2CB455A7: compensating cleanup after a failed `history.transact`
+    /// (`cause`). Removes every attempted version key and ts key BEFORE the
+    /// guards settle as Aborted, so the failed versions cannot resolve as
+    /// present: `Ok` says that they are absent.
+    ///
+    /// If the removal itself fails the versions are NOT settled: fail-stop — the
     /// guards are never dropped (the floor stalls below them),
-    /// `requires_reopen` is set and further writes are refused.
+    /// `requires_reopen` is set and further writes are refused. The rows can be
+    /// in the log all the same, and the next open shows them. The error says so,
+    /// for the caller to return in place of `cause`.
     pub(in crate::mvcc_store) async fn compensate_failed_write<'a>(
         &self,
         guards: Vec<VersionGuard>,
         keys: impl IntoIterator<Item = &'a RecordKey>,
         versions: &[u64],
-    ) {
+        cause: &DbError,
+    ) -> DbResult<()> {
         let mut ops: Vec<KvOp> = Vec::with_capacity(versions.len() * 2);
         for (key, &v) in keys.into_iter().zip(versions.iter()) {
             ops.push(KvOp::Remove(encode_version_key(key, v).into()));
@@ -533,14 +538,19 @@ impl MvccStore {
             }
             self.inner.gate.fence_writes();
             log::warn!("failed-write cleanup failed ({e}); store requires reopen");
-        } else {
-            // Not a plain drop: the fail-closed guard of a deferred write would
-            // ask for a reopen although nothing was written.
-            for guard in guards {
-                guard.settle_proven_unwritten();
-            }
-            self.inner.gate.drain_work().notify_one();
+            return Err(DbError::RepoRequiresReopen(format!(
+                "the outcome of this write is unknown: the storage refused it ({cause}) and then \
+                 its removal ({e}). Whether it is there shows once the repository is reopened; \
+                 read before repeating it"
+            )));
         }
+        // Not a plain drop: the fail-closed guard of a deferred write would ask
+        // for a reopen although nothing was written.
+        for guard in guards {
+            guard.settle_proven_unwritten();
+        }
+        self.inner.gate.drain_work().notify_one();
+        Ok(())
     }
 
     async fn set_versioned_inner(&self, key: RecordKey, value: Bytes, wait: bool) -> DbResult<u64> {
@@ -582,8 +592,9 @@ impl MvccStore {
         if let Err(e) = self.inner.history.transact(write_ops).await {
             // RV-TX-2CB455A7: remove the attempted version+ts keys before the
             // guard settles as Aborted, so the failed version is absent.
-            self.compensate_failed_write(vec![guard], std::iter::once(&key_snapshot), &[new_v])
-                .await;
+            let key = std::iter::once(&key_snapshot);
+            self.compensate_failed_write(vec![guard], key, &[new_v], &e)
+                .await?;
             return Err(e);
         }
         // Phase 3: maintain the in-memory ts-index for as-of queries.
@@ -715,12 +726,9 @@ impl MvccStore {
             if let Err(e) = self.inner.history.transact(history_ops).await {
                 // RV-TX-2CB455A7: remove every attempted version+ts key
                 // before the guards settle as Aborted.
-                self.compensate_failed_write(
-                    guards,
-                    items.iter().map(|(key, _)| key),
-                    &new_versions,
-                )
-                .await;
+                let keys = items.iter().map(|(key, _)| key);
+                self.compensate_failed_write(guards, keys, &new_versions, &e)
+                    .await?;
                 return Err(e);
             }
         }
@@ -829,7 +837,7 @@ impl MvccStore {
             .await;
         if let Err(error) = prepared {
             if let Some(failed) = slot {
-                self.compensate_failed_batch(failed).await;
+                self.compensate_failed_batch(failed, &error).await?;
             }
             return Err(error);
         }
@@ -896,8 +904,9 @@ impl MvccStore {
         if let Err(e) = self.inner.history.transact(write_ops).await {
             // RV-TX-2CB455A7: remove the attempted version+ts keys before the
             // guard settles as Aborted.
-            self.compensate_failed_write(vec![guard], std::iter::once(&key), &[new_v])
-                .await;
+            let key = std::iter::once(&key);
+            self.compensate_failed_write(vec![guard], key, &[new_v], &e)
+                .await?;
             return Err(e);
         }
         // Phase 3: maintain the in-memory ts-index for as-of queries.

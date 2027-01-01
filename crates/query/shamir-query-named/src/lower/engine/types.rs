@@ -35,7 +35,7 @@ impl<'j> Lowering<'_, 'j> {
             Ty::FixedBytes(len) => Wire::Bin(scalar::fixed_bytes(json, *len, at)?),
             Ty::ByteArray(len) => scalar::byte_array(json, *len, at)?,
             Ty::Option(inner) => match json {
-                Json::Null => Wire::Nil,
+                Json::Null if !inner.has_null() => Wire::Nil,
                 _ => self.value(inner, json, at, scope)?,
             },
             Ty::List(item) => self.list(item, json, at, scope)?,

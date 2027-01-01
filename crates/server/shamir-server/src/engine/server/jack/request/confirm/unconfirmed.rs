@@ -1,7 +1,7 @@
 //! What a request leaves unconfirmed. The server has a code for it and names no
 //! operation; its texts are for its own log.
 
-use shamir_query_named::{NamedOperation, NamedRequest};
+use shamir_query_named::server::{NamedOperation, NamedRequest};
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationAdminOp, SchemaMigrationOp, SchemaMigrationSubmission,
 };

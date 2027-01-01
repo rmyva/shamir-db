@@ -46,6 +46,16 @@ written afterwards. The reasons are:
 | A repository (a source, or the target of a reactive batch or call) or its database was dropped or renamed | `unknown_table` |
 | Another repository instance took the name in place, or the repository's dictionary was replaced | `dictionary_mismatch` |
 
+A live journal change larger than the repository journal page's 16 MiB byte
+budget normally fails before push delivery: its subscription ends with `closed`
+alone, without a version or reason. Resuming repeats it; a smaller event-count
+limit does not help, and the repository-wide read limit can affect other tables
+and both `records` and `keys`. If the read succeeds but a record is too large
+for a push frame, only that subscription gets versioned `gap`, `result_too_large`,
+then `closed`. A reactive batch/call result over its limit is replaced with
+`ReactiveError(result_too_large)` and the subscription continues; writes may stay,
+though transactional reactive work may refuse before commit.
+
 A repository that is dropped and created again under the name is a drop: the
 reason is `unknown_table`. A renamed table or repository is not followed under
 its new name; subscribe to that name.
@@ -398,7 +408,7 @@ as `{push, sub, seq, data?, gap_at?}`.
 | `slow_consumer` | A required Event, Ready, or Gap frame could not be delivered. Either the reply byte budget had no room for it under the session's share, or the writer queue refused it `SLOW_CONSUMER_THRESHOLD` times (default `100`), with 5 ms delays (495 ms total retry sleep, plus scheduling latency). The subscription closes; no event is silently dropped while it stays open. This notification and the following `closed` are offered until the sink takes them or the connection ends. See `crates/server/shamir-server/src/engine/subscriptions/flow/push.rs` and `crates/server/shamir-server/src/engine/subscriptions/core/bridge.rs`. |
 | `closed`        | Terminal. The subscription is gone server-side; no further pushes will arrive. Consumer SHOULD release local state.   |
 
-`gap` is emitted in two situations:
+`gap` is emitted in three situations:
 
 1. **Journal gap**: the journal itself reports a gap — versions it cannot
    account for. `gap_at` is the position the journal supplies for the gap;
@@ -415,6 +425,16 @@ as `{push, sub, seq, data?, gap_at?}`.
    `gap_at + 1`; resuming at `gap_at` or earlier ends the same way. With an unreadable marker, `gap_at` is the **rejected event's own
    commit version**, not a cutoff: no version bound is known, and the client
    must reconcile the whole range it subscribed to out-of-band.
+3. **A record without room in one frame**: `gap_at` is the commit version of the
+   change. An event `result_too_large` and `closed` follow. Read what this
+   version changed, then resume from `gap_at + 1`; from `gap_at` or earlier the
+   stream ends the same way, except with `keys`. A row of the initial snapshot
+   that is too long has no version: the event and `closed` come without a `gap`.
+
+   A record read from the journal page but too large for one push frame is this
+   third gap case. The page-read failure described in §2 is not a fourth gap case;
+   it ends with `closed` alone. `changes_since` gets the same uncoded error (#2855),
+   and fewer requested events do not help.
 
 The `gap` frame is required, delivered with the same push retry/backoff
 guarantees as event frames; retry exhaustion ends with `slow_consumer`.

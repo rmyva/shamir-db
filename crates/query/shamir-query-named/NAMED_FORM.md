@@ -5,14 +5,15 @@ A named request is the JSON text of one `DbRequest`: the object the TypeScript b
 numeric MessagePack every client sends, which the server checks with `decode_db_request` like any other request.
 
 ```
-parse(bytes)                 the form is checked, by `decode_db_request` too; nothing is resolved yet
+server::parse(bytes)         the form is checked, by `decode_db_request` too; nothing is resolved yet
 NamedRequest::wanted()       the field names per repository, each to read or to register
 NamedRequest::encode(names)  numeric MessagePack, the scope table included
 ```
 
 The crate has no dictionary and no I/O. The caller resolves the names between the two steps. A request the
 decoder of the server refuses never gets that far, so no name is registered for it.
-Sections 1 to 10 describe requests, sections 11 to 16 the replies.
+Sections 1 to 10 describe requests, sections 11 to 16 the replies, section 17 the other half: a program without a
+server that writes the one and reads the other.
 
 ## 1. Shape
 
@@ -44,8 +45,18 @@ Sections 1 to 10 describe requests, sections 11 to 16 the replies.
    2. `query_version` has to be written, and only the version the server takes is accepted: 5.
    3. `direction` in `order_by` may be left out and is `asc` then; the wire always has it.
 
-   `null` is a value only for a member that is an option. An option without a default has to be written,
-   `null` included, where leaving it out would do more:
+   `null` is a value only for a member that is an option, where it says what leaving the member out says. In three
+   places it says something of its own:
+
+   | Member | `null` | Left out |
+   |---|---|---|
+   | `default` of a schema rule | null is stored | there is no default |
+   | `input` of an aggregate | null is read in every row, so that `count` gives 0 | the records or the `field` are read |
+   | `ttl_ms` of `alter_buffer_config` | the time limit is taken away | the time limit stays |
+
+   In a step of a migration the server refuses a rule with the default null.
+
+   An option without a default has to be written, `null` included, where leaving it out would do more:
 
    | Member | `null` |
    |---|---|
@@ -484,25 +495,81 @@ section 9.
 | Here | There | Why |
 |---|---|---|
 | a commit that failed and a batch that was rolled back are `error` | `commit` throws, a batch keeps its kind | a reader of `kind` must not take a failure for a success |
-| `outcome`, for every refusal | `unknownOutcome`, only where it is so | a text has no methods to ask |
-| `unknown` for `wal_requires_reopen`, for a write beside a `subscribe` and for administrative operations and `tx_commit` without a proof | not told | something may have changed |
+| `outcome` with three words | `unknownOutcome`: whether a write may be in effect | `applied` needs no second question |
+| `unknown` also for a request that only opens or repeats something (`tx_begin`, `cancel_request`) | `unknownOutcome` is `false`: no write is behind it | a reader of the text is told of everything the request was to do |
 | `retryable` is `false` for the codes of a node that only reads, in an open transaction and after a commit | `true` by the code alone | the same request is refused again |
-| `unknown` for operations that may be repeated (`cancel_request`), and for a write refused as `cancelled` or `result_too_large` | not told | something may have changed |
-| `not_applied` for a request that only reads, whatever the code | `internal` and `timeout` count as unknown | nothing can be left |
-| `not_applied` for a transaction after `timeout` and `schema_migration_in_doubt` | unknown | both come before the commit |
 | no `clientAction` | what the application should do next | `code`, `message`, `outcome` and `retryable` have to do |
 | `path` of a fault has names | `path` has ids, `fields` the names | a reader of the text has no dictionary |
 | `details` and `message` stand in the reply | an exception has them | a text has no exceptions |
 | every fault has one form, and all of it stands beside its code | some have only the code | a limit or a field would be lost |
 | a refused subscription has `"subscriptionGrant": false` | `true` | it is no grant |
 | `key` and `value` of `changes_since` are named | bytes, which `name_record` of the Rust client names | the ids inside mean nothing to a reader |
-| `{"$unnamed": ...}` in a default | the variant of the codec | a mark no request takes |
-| whole floats have `$f64` | a number | JavaScript does not tell them apart |
+| whole floats have `$f64` | a number; in the rules of a schema `float(n)` | JavaScript does not tell them apart, and a rule has to be set again as it was |
 | a field as a value is its name | a scope and an id | as in the Rust client |
 | no `variant` in the resource of `chmod` | `variant` | the form of the request |
 | `interner_dump` and `interner_touch` have `incarnation` | also the raw members `0` to `3` and `typedReply` | the client keeps them for itself |
 | `details` of an audit record that are no single value are `$bin` | the whole reply cannot be read | the other records are worth reading; `fromNamedReply` gives the bytes, too |
 
-Where `repeatable.ts` and `client_action.rs` differ, the more careful one holds: an error about a time that
-cannot be read (`as_of_future_version`, `resync_required` and their like) in a batch that commits operation by
-operation is `unknown`, as in TypeScript; and so is `write_committed_visibility_pending` there.
+What a refusal leaves is told by one rule, `shamir_query_types::batch::refusal`. This crate and the Rust client
+ask it; the TypeScript client, which the Node package uses, has a copy (`repeatable.ts`), and so has the Go
+client. A test of this crate compares the lists of TypeScript.
+
+## 17. A program without a server
+
+The Rust builders write this form out of an ordinary query, and the reply becomes values again:
+
+```rust
+let names = OfflineNames::new();
+let main = names.repo("main");
+let mut batch = names.batch();
+batch.try_query("adults", Query::from("users").with_scope(main).where_gte("age", 18))?;
+let text = to_named_request(OfflineRequest::execute("app", batch)?, Confirm::No)?;
+// {"op":"execute","query_version":5,"db":"app","batch":{"id":0,"queries":{"adults":{"from":"users", ...
+let reply = NamedReply::parse(&answer)?;
+```
+
+`OfflineNames` stands where a client has a dictionary. The numbers it gives are valid in this program only: a
+batch of it becomes this form and nothing else, a numeric batch refuses its scopes, and the numeric codec refuses
+the numbers themselves. The text is made by the tables of section 10, and `parse` reads it once more before it is
+given, so what the server would refuse for its form is refused here, with the same place and words.
+
+**What is written.** A member that says what it would mean when it is left out is left out, with these exceptions:
+
+| Member | How it is written |
+|---|---|
+| `repo` | always, `main` too: most operations declare only a repository that is named |
+| `return_all` | `true`, unless the batch has `return_flagged()` or `return_only(..)`: a Rust batch returns every result |
+| `hmac` | the word `confirm` with `Confirm::Yes`, for every operation that has the member, in nested bodies too, but not for the steps of a migration. Otherwise it is left out. A tag the builder was given is never written |
+| the names of bindings | `p0`, `p1` and so on: `val::param(0)` has a number, no name |
+| `alias` of a column | where the label differs from the one of section 4. A record id without a label is called `_id` |
+| `id` of a batch | a number, the only form it has in Rust |
+
+**What is refused.** The builders can say more than this form, and it types a path or an ordering by names alone.
+What cannot be written, or would be read as something else, is an error with its place:
+
+| Refused | Instead |
+|---|---|
+| a field from the scope of another repository, or of another `OfflineNames` | the scope of the repository of the operation |
+| a field in `order_by` or `having` that is also the label of a computed or renamed column | another label; the column itself is named by its slot, `FieldTarget::Output` |
+| a step of a reference that reads as a column, as `_id`, `count`, `records` or as an operation of a nested batch | another label or alias |
+| an empty name, or one with `.`, `[` or `]`, in the path of a reference | a column with an ordinary label |
+| `count` of a row | — |
+| a literal key, a path or a document as an argument (`get_path`, `has_key`), a field name as a value | see section 8 |
+| a field of a new record, at any depth, that is named `$ref`, `$query`, `$fn`, `$expr`, `$cond`, `$param` or `$event` | an update or an upsert stores it; the server refuses it in an insert |
+| a body whose aliases are lost: a `BatchRequest`, a raw `SubBatchOp`, the batch of a subscription | `OfflineNames::batch`, `sub_batch` and `for_each` |
+| a projection built elsewhere and added with `op` | `Batch::try_query`, which keeps the labels |
+
+What the codec refuses in any request, such as a reference that counts rows from the end or an output column in
+`where`, is refused with the words of the codec and the place `$`.
+
+**Migrations.** The checksum of a migration is made of the names of its fields. `OfflineNames::migration_dictionaries`
+has them for `SchemaMigrationSet::checksums`, with the feature `crypto` of this crate.
+
+**Exact values.** An `f64` keeps its type: 5.0 is `{"$f64": "5"}`. A 32-bit float, such as a number of a vector,
+is written with the digits it needs. Everything else is the reverse of section 3.
+
+**The reply.** `NamedReply::parse` gives results by alias with the values of section 12, the rows of `read_log`
+and `read_audit` in `records()`, any other member in `get`; or `NamedReplyError`: the refusal of the server with
+its `outcome` and `retryable`, or `Unreadable` for a text that is no reply. The request has run by then, so its
+outcome is `Unknown`. A word of a newer server that this version does not know, in `outcome` or in the status of a
+transaction, is `Unknown`, too, and only what is `NotApplied` may be retried.

@@ -13,6 +13,7 @@ use shamir_db::types::value::QueryValue;
 use shamir_db::{DbResult, SeedRefusal, ShamirDb};
 use shamir_query_types::read::OpSlot;
 use shamir_types::codecs::basic::from_query_value;
+use shamir_types::core::own_frame::on_heap;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -223,7 +224,8 @@ pub(crate) async fn mark_with_retry<F, Fut>(
         {
             return;
         }
-        match mark().await {
+        // On the heap, as in `persist_live_status`.
+        match on_heap(&mut mark).await {
             Ok(()) => return,
             Err(error) => {
                 if attempt == MAX_ATTEMPTS {
@@ -352,8 +354,10 @@ async fn persist_live_status(
     // The "read the note, then replace it" check runs INSIDE `ShamirDb`,
     // under the instance's own replication control lock — no lock shared
     // across independent instances, no full-catalogue pre-read.
+    // On the heap: the follower loop awaits its notes at many places, and each
+    // would add the state of a catalogue write to the loop's stack frame.
     Some(
-        db.set_subscription_status_message_if(name, message, generation, replaces)
+        on_heap(|| db.set_subscription_status_message_if(name, message, generation, replaces))
             .await,
     )
 }

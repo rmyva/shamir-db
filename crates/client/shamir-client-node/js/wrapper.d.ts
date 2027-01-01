@@ -130,7 +130,10 @@ export declare class ShamirDbError extends Error {
   readonly clientAction: FaultClientAction | undefined;
   /** Per-field refusals of a refused write; empty for any other error. */
   readonly faults: readonly FieldFault[];
-  /** `true` where the refused batch may have left writes behind; then not `retryable`. */
+  /**
+   * Of a refusal of the server: whether the request may have left writes behind;
+   * then it is not `retryable`. Without `@shamir/client` only the code tells it.
+   */
   readonly unknownOutcome?: boolean;
   /** The outcome of a `txCommit` that was not committed; a named reply does not tell its `materialized`. */
   readonly transaction?: Omit<TransactionInfo, 'materialized'> & { materialized?: boolean };
@@ -831,10 +834,7 @@ export declare class ShamirClient {
   ): Promise<VisibilityState>;
 
   // ── cursors ──
-  /**
-   * The first page; `query` is a `Query` builder or its `build()`. A cursor gives
-   * all rows: a query with `limit()`, `offset()`, `page()` or `after()` is refused.
-   */
+  /** The first page; `query` is a `Query` builder or its `build()`, without `limit()`, `offset()`, `page()` or `after()`. */
   createCursor(db: string, query: object, pageSize: number, options?: CallOptions): Promise<CursorPageReply>;
   /** The next page; `pageSize` overrides the size of `createCursor`. */
   fetchNext(cursorId: U64, pageSize?: number, options?: CallOptions): Promise<CursorPageReply>;

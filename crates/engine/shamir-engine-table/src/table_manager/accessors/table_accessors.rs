@@ -311,7 +311,7 @@ impl TableManager {
         Arc::clone(&self.unique_write_lock)
     }
 
-    /// Locks that keep two commits of one row apart.
+    /// Locks that keep two writes of one row apart.
     #[doc(hidden)]
     pub fn row_commit_locks(&self) -> &RowCommitLocks {
         &self.row_commit_locks

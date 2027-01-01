@@ -629,9 +629,9 @@ function refuseUndeclared(): never {
 }
 
 /**
- * Stands where no dictionary was given. A client asks for one only when a
- * request names a field, so a record that is refused before its first name has
- * to say why it is refused, not that a dictionary is missing.
+ * Stands where no dictionary was given. A client asks for one only for a request
+ * that can be lowered, so a record that is refused before its first name has to
+ * say why it is refused, not that a dictionary is missing.
  */
 const NO_DICTIONARY: BridgeDictionary = {
   repo: refuseUndeclared,

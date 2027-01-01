@@ -7,13 +7,13 @@
  * taken for a tag or an expression is written `{"$map": ...}`.
  */
 
-import { migrationFloat } from '../../../../builders/admin/schema-migration/model/float.js';
+import { isMigrationFloat, migrationFloat } from '../../../../builders/admin/schema-migration/model/float.js';
 import { EXPRESSION_KEYS, floatTag, needsMapTag } from '../../../../builders/named/marks.js';
 import { ReplyReader } from '../../../../builders/named/reply/reader.js';
 import { scalarTag } from '../../../../builders/named/reply/scalar-tag.js';
 import { isRecord, itemPlace, placeOf, type Place as RequestPlace } from '../../../../builders/named/request/place.js';
 import { Tagger } from '../../../../builders/named/request/tagger.js';
-import { expression } from '../../../../builders/read/expression.js';
+import { expression, isExpression } from '../../../../builders/read/expression.js';
 import { setNamed } from '../../field-map.js';
 
 /** A place of a request, or anywhere in a reply. */
@@ -31,8 +31,14 @@ function isMembers(value: unknown): value is Members {
     && !(value instanceof Uint8Array) && !(value instanceof Set);
 }
 
+/** Of the default of a rule: an expression, or the part of one that has no form. */
+function isRulePart(value: Members): boolean {
+  return isExpression(value) || Object.keys(value).join() === '$unnamed';
+}
+
 /** What the server writes for a value of a reply: floats no request has, else as stored data. */
 function tagReply(value: unknown): unknown {
+  if (isMigrationFloat(value)) return floatTag(value.value);
   if (typeof value === 'number') {
     const isPlain = Number.isInteger(value)
       ? Number.isSafeInteger(value) && !Object.is(value, -0)
@@ -46,7 +52,7 @@ function tagReply(value: unknown): unknown {
   for (const [key, member] of Object.entries(value)) {
     if (member !== undefined) setNamed(out, key, tagReply(member));
   }
-  return needsMapTag(Object.keys(out)) ? { $map: out } : out;
+  return needsMapTag(Object.keys(out)) && !isRulePart(value) ? { $map: out } : out;
 }
 
 /** The JSON of `value`, which stands at `place`. */

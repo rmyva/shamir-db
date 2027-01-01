@@ -1,6 +1,6 @@
 //! Shared fixtures, wire-frame mirrors, SCRAM login helper and request
 //! builders for the `permission_e2e` integration tests.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -31,6 +31,7 @@ use shamir_server::config::{
 };
 use shamir_server::db_handler::{DbRequest, DbResponse};
 use shamir_server::version::CURRENT_QUERY_LANG_VERSION;
+use shamir_test_diag::FlakeGuard;
 
 // --------------------------------------------------------------------------
 // Wire-frame mirrors (same as mvp_e2e.rs)
@@ -51,9 +52,16 @@ pub(crate) struct WireClientProof {
     client_proof: Vec<u8>,
 }
 
-// --------------------------------------------------------------------------
-// Helpers
-// --------------------------------------------------------------------------
+fn directory_count(path: &Path) -> String {
+    match std::fs::read_dir(path) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .count()
+            .to_string(),
+        Err(error) => format!("unavailable: {error}"),
+    }
+}
 
 pub(crate) fn fast_kdf() -> KdfConfig {
     KdfConfig {
@@ -118,20 +126,84 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    tokio::time::timeout(
+        crate::common::timeouts::SERVER_RESPONSE_TIMEOUT,
+        roundtrip_inner(req, sid, next_rid, w, r),
+    )
+    .await
+    .expect("response within 120s")
+}
+
+pub(crate) async fn roundtrip_with_read_diagnostics<R, W>(
+    req: &DbRequest,
+    sid: HeldSession,
+    next_rid: &mut u32,
+    w: &mut W,
+    r: &mut R,
+    guard: &FlakeGuard,
+    data_dir: PathBuf,
+) -> DbResponse
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let keyspaces = data_dir.join("gtest").join("main").join("keyspaces");
+    guard.note(
+        "keyspace subdirectory count before Bob read",
+        directory_count(&keyspaces),
+    );
+    match tokio::time::timeout(
+        crate::common::timeouts::SERVER_RESPONSE_TIMEOUT,
+        roundtrip_inner(req, sid, next_rid, w, r),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => {
+            guard.mark("Bob read response timed out");
+            guard.note(
+                "keyspace subdirectory count at Bob read timeout",
+                directory_count(&keyspaces),
+            );
+            guard.note(
+                "runtime global queue depth at Bob read timeout",
+                tokio::runtime::Handle::current()
+                    .metrics()
+                    .global_queue_depth()
+                    .to_string(),
+            );
+            panic!("Bob's read response within 120s");
+        }
+    }
+}
+
+async fn roundtrip_inner<R, W>(
+    req: &DbRequest,
+    sid: HeldSession,
+    next_rid: &mut u32,
+    w: &mut W,
+    r: &mut R,
+) -> DbResponse
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let bytes = shamir_query_types::wire::codec::wire_encode(req).expect("encode req");
     let rid = *next_rid;
     *next_rid += 1;
     write_frame(w, &sid.request(rid, bytes))
         .await
         .expect("send request");
-    let resp_bytes = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        read_frame(r, MAX_FRAME_SIZE_DEFAULT),
-    )
-    .await
-    .expect("response within 10s")
-    .expect("read response");
+    tracing::debug!(request_id = rid, "permission e2e request written");
+    let resp_bytes = read_frame(r, MAX_FRAME_SIZE_DEFAULT)
+        .await
+        .expect("read response");
     let resp_envelope = ResponseEnvelope::from_msgpack(&resp_bytes).expect("response envelope");
+    tracing::debug!(
+        request_id = ?resp_envelope.request_id,
+        expected_request_id = rid,
+        "permission e2e reply read"
+    );
     assert_eq!(resp_envelope.request_id, Some(rid), "request_id echoed");
     shamir_query_types::wire::codec::wire_decode::<DbResponse>(&resp_envelope.res)
         .expect("decode DbResponse")

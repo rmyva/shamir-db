@@ -27,4 +27,7 @@ pub(crate) struct RecordCell {
     pub(crate) reserved_by: u64,
     /// Whether `version` removed the record, as far as this process wrote it.
     pub(crate) removed: bool,
+    /// A version below `version` arrived after it, so what the cell held before
+    /// `version` is not known to be the newest one below it.
+    pub(crate) overtook: bool,
 }

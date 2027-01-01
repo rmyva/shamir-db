@@ -125,7 +125,7 @@ impl Client {
     /// one this connection names; see [`RestSession::with_trust`].
     pub async fn open_rest_session(&self, authority: &str) -> Result<RestSession, ClientError> {
         let audience = rest_audience_for_authority(authority).ok_or_else(|| {
-            ClientError::Protocol("REST authority must be a lowercase host[:port]".into())
+            ClientError::not_sent("REST authority must be a lowercase host[:port]")
         })?;
         let reply = self.roundtrip(&open_rest_session(authority)).await?;
         let DbResponse::RestSessionOpened {
@@ -247,16 +247,19 @@ impl RestSession {
             &mut body,
             &stamped_query_version(request, self.server_query_version),
         )?;
-        let reply = client.roundtrip(&issue_rest_nonces(1)).await?;
+        // Without a nonce `request` itself is not sent.
+        let reply = client
+            .roundtrip(&issue_rest_nonces(1))
+            .await
+            .map_err(ClientError::before_sending)?;
         let DbResponse::RestNoncesIssued { nonces, .. } = reply else {
-            return Err(ClientError::Protocol(
-                "expected RestNoncesIssued response".into(),
-            ));
+            return Err(ClientError::not_sent("expected RestNoncesIssued response"));
         };
         let nonce = nonces
             .get(..REST_NONCE_BYTES)
-            .ok_or_else(|| ClientError::Protocol("no REST nonce issued".into()))?;
-        let nonce = RestNonce::from_bytes(exact32(nonce, "REST nonce")?);
+            .ok_or_else(|| ClientError::not_sent("no REST nonce issued"))?;
+        let nonce = exact32(nonce, "REST nonce").map_err(ClientError::before_sending)?;
+        let nonce = RestNonce::from_bytes(nonce);
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let fields = RestRequestProofFields {
             handle_digest: self.handle.digest(),
@@ -407,7 +410,7 @@ impl RestSession {
         declaration: &Declaration,
     ) -> Result<DbResponse, ClientError> {
         let reply = self.exchange_request(client, request).await;
-        if declaration.refused(reply.as_ref()) {
+        if declaration.refused(request, reply.as_ref()) {
             if let DbRequest::Execute { batch, .. } = request {
                 if client.redeclare(db, batch, declaration).await? {
                     return self.exchange_request(client, request).await;

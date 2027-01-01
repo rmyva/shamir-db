@@ -241,10 +241,10 @@ export function requirePlainObject(value: unknown, label: string): void {
   let problem: string | undefined;
   if (tag !== '[object Object]') {
     problem = `a ${tag.slice(8, -1)}`;
-  } else if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-    problem = 'an object with toJSON (pass its result)';
   } else if (isCopiedFloat(value as object)) {
     problem = 'a copy of a float (call float after copying)';
+  } else if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
+    problem = 'an object with toJSON (pass its result)';
   } else {
     const prototype = Object.getPrototypeOf(value) as object | null;
     // Any realm's `Object.prototype` has no prototype of its own.
@@ -326,6 +326,15 @@ function variantRow(type: string, wire: string, table: ExtEnumTable): ExtEnumVar
 }
 
 /**
+ * Whether `null` says that this member is absent. For one `FilterValue` it is
+ * the value null: an aggregate over null counts nothing, a rule stores it. Only
+ * the member that is left out is absent there.
+ */
+function nullIsAbsent(field: RootStructField): boolean {
+  return field.option && (field.type !== 'FilterValue' || field.vec === true);
+}
+
+/**
  * Lower the member map of one variant into the adapter's discriminated
  * object `{variant, ...members}`. Members are matched by their declared wire
  * name — the builder's serde form — and an undeclared member is refused.
@@ -350,7 +359,7 @@ export function lowerVariantMembers(
     if (!(field.wire in members)) continue;
     const raw = members[field.wire];
     if (raw === undefined) continue;
-    if (raw === null && field.option) {
+    if (raw === null && nullIsAbsent(field)) {
       out[field.wire] = null;
       continue;
     }
@@ -398,7 +407,7 @@ export function lowerStructValue(
       shapeError(`${type} has undeclared field "${key}"`);
     }
     if (raw === undefined) continue;
-    if (raw === null && field.option) {
+    if (raw === null && nullIsAbsent(field)) {
       out[key] = null;
       continue;
     }

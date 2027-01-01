@@ -478,14 +478,13 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
                 retryable: error.is_retryable(),
             }
         }
+        // The next run of the command asks for a new challenge.
+        ClientError::ProofSpent(refusal) => request_error(*refusal),
         // Sent and no response within the deadline: outcome unknown (§6).
         ClientError::RequestTimeout(..) => ShellError::Timeout,
-        // A bad password or proof makes the SERVER close the wire without
-        // any error frame (server handshake: the proof-rejection path runs
-        // its bounded close/shutdown and returns), so the client observes a
-        // typed peer EOF/close at the `read auth_ok` phase. That typed EOF
-        // IS the credentials outcome — Authentication, not a transport
-        // outage. Any other transport phase stays a connection failure.
+        // A bad-password proof is the one SCRAM rejection without a server
+        // code in a reply. The shell treats the typed peer-close at this phase
+        // as an authentication failure; other server replies keep their code.
         // A REST request left and no reply arrived: never resent.
         ClientError::RestOutcomeUnknown { .. } => ShellError::OutcomeUnknown,
         // The REST listener refused: only the status class is classified.
@@ -548,13 +547,16 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         // never fires for it — classify the variant directly (the typed
         // `resync_required` outcome, exit 5).
         ClientError::ResyncRequired { .. } => ShellError::ResyncRequired,
-        // A refusal behind which writes may have run: its code alone would
-        // invite a repeat. `cancelled` says so itself.
+        // A refused write with a reply that may follow earlier effects keeps
+        // only its stable, known server code beside the outcome; arbitrary and
+        // unknown peer strings stay redacted. `cancelled` has its own code 5.
         ClientError::Db {
             ref code,
             outcome: LostOutcome::Unknown,
             ..
-        } if code != "cancelled" => ShellError::OutcomeUnknown,
+        } if code != "cancelled" => {
+            ShellError::OutcomeUnknownWithCode(WireFaultCode::from_label(code))
+        }
         // Envelope or DB error: only the allowlisted stable codes are
         // classified; the code/message strings are never carried onward.
         ClientError::Server { code, .. } | ClientError::Db { code, .. } => server_code(&code),
@@ -571,7 +573,9 @@ pub(in crate::shell) fn request_error(error: ClientError) -> ShellError {
         },
         // Local request-construction failures: server-side classification
         // (exit 5), no detail forwarded.
-        ClientError::Protocol(_)
+        ClientError::BeforeSending(_)
+        | ClientError::Protocol(_)
+        | ClientError::NotSent(_)
         | ClientError::Encode(_)
         | ClientError::Decode(_)
         | ClientError::RequestIdMismatch { .. }

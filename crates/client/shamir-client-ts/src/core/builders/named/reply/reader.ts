@@ -1,12 +1,14 @@
 /**
  * One walk from the JSON of a named reply to its values: tags become `bigint`,
  * bytes and floats. The server tags every map of a user that looks like a tag,
- * so no place has to be known here.
+ * so no place has to be known here, but for the rules of a schema: a whole
+ * float of theirs stays one, or the rule could not be set again.
  *
  * PLATFORM-AGNOSTIC.
  */
 
 import { setNamed } from '../../../support/dictionary/field-map.js';
+import { migrationFloat } from '../../admin/schema-migration/model/float.js';
 import { expression } from '../../read/expression.js';
 import { NamedFormError, placeText, type Step } from '../error.js';
 import { scalarTag } from './scalar-tag.js';
@@ -19,12 +21,16 @@ const MAX_NESTING = 256;
 /** The one expression a reply can hold: the `default` of a schema rule. */
 const RULE_EXPRESSIONS: ReadonlySet<string> = new Set(['$fn', '$ref', '$expr', '$cond']);
 
+/** The member that names the table in a record with the rules of its schema. */
+const RULED = ['get_table_schema', 'describe_table'] as const;
+
 export function isMembers(value: unknown): value is Members {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Uint8Array);
 }
 
 export class ReplyReader {
   private readonly path: Step[] = [];
+  private isRule = false;
 
   read(json: unknown): unknown {
     if (typeof json !== 'object' || json === null) return json;
@@ -56,12 +62,18 @@ export class ReplyReader {
     if (name === '$unnamed') return { $unnamed: content };
     const scalar = scalarTag(name, content, (reason) => this.refusal(reason));
     if (scalar === undefined) throw this.refusal(`${JSON.stringify(name)} is no tag of a reply`);
-    return scalar.value;
+    const isWhole = name === '$f64' && Number.isInteger(scalar.value);
+    return isWhole && this.isRule ? migrationFloat(scalar.value as number) : scalar.value;
   }
 
   private members(members: Members): Members {
     const out: Members = {};
-    for (const [name, value] of Object.entries(members)) setNamed(out, name, this.at(name, value));
+    for (const [name, value] of Object.entries(members)) {
+      const outer = this.isRule;
+      this.isRule ||= name === 'schema' && RULED.some((op) => typeof members[op] === 'string');
+      setNamed(out, name, this.at(name, value));
+      this.isRule = outer;
+    }
     return out;
   }
 

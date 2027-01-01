@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use super::{BodyPlan, Effects, RequestPlan, RootPlan};
+use shamir_query_types::batch::refusal::Effects;
+
+use super::{BodyPlan, RequestPlan, RootPlan};
 
 /// What the reply to one request is named by: the labels of its columns, its
 /// nested bodies, the repositories of its operations and the dictionaries it
@@ -28,7 +30,7 @@ impl ReplyPlan {
     /// `fetch_next` has none: it is in the plan of the request that opened the
     /// cursor.
     ///
-    /// [`WantedIds`]: crate::WantedIds
+    /// [`WantedIds`]: crate::server::WantedIds
     pub fn db(&self) -> Option<&str> {
         self.request.db.as_deref()
     }

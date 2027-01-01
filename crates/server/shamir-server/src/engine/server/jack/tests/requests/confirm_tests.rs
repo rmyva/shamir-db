@@ -5,7 +5,7 @@ use serde_json::Value;
 use shamir_collections::TMap;
 use shamir_db::access::{principal64, Actor};
 use shamir_query_builder::ddl;
-use shamir_query_named::{parse_with_draft, requests_with_hmac};
+use shamir_query_named::server::{parse_with_draft, requests_with_hmac};
 use shamir_query_types::admin::types::schema_migration::{
     SchemaMigrationAdminOp, SchemaMigrationOp,
 };

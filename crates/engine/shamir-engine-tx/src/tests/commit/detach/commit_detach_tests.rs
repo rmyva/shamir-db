@@ -15,6 +15,7 @@ use shamir_tx::{CancelHandle, WaitState};
 use shamir_tx::{CommitVisibility, IsolationLevel, SnapshotGuard, TxContext};
 use shamir_types::codecs::interned::codec::query_value_to_inner;
 use shamir_types::types::common::new_map;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::{InnerValue, QueryValue};
 use tokio::sync::{broadcast::error::TryRecvError, Notify};
 
@@ -25,6 +26,7 @@ use crate::tx::commit::{
     AsyncIndexTailHook, PostWalPrePublishHook, TEST_ASYNC_INDEX_TAIL_HOOK,
     TEST_POST_WAL_PRE_PUBLISH_HOOK,
 };
+use crate::tx::tests::recovery::snapshot_gc::snapshot_visibility_park_tests::stage_apart_from;
 use crate::tx::{CommitError, MaterializationState};
 
 /// A hang detector, not a latency assertion: the disk of a CI runner can stall.
@@ -88,13 +90,14 @@ async fn record(tbl: &TableManager, email: &str) -> InnerValue {
     query_value_to_inner(&QueryValue::Map(m), interner).unwrap()
 }
 
-async fn staged(repo: &RepoInstance, value: &str) -> (TxContext, SnapshotGuard) {
+async fn staged(repo: &RepoInstance, value: &str) -> (TxContext, SnapshotGuard, RecordId) {
     let tbl = repo.get_table("t").await.unwrap();
     let (mut tx, snapshot) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
-    tbl.insert_tx(&InnerValue::Str(value.into()), Some(&mut tx))
+    let id = tbl
+        .insert_tx(&InnerValue::Str(value.into()), Some(&mut tx))
         .await
         .unwrap();
-    (tx, snapshot)
+    (tx, snapshot, id)
 }
 
 #[tokio::test]
@@ -283,7 +286,7 @@ async fn async_index_background_tail_blocks_quiescence_after_outcome_returns() {
         armed: AtomicBool::new(true),
     });
     assert!(TEST_ASYNC_INDEX_TAIL_HOOK.set(hook.clone()).is_ok());
-    let (mut tx, _snapshot) = staged(&repo, "async index").await;
+    let (mut tx, _snapshot, _) = staged(&repo, "async index").await;
     tx.set_visibility(CommitVisibility::AsyncIndex);
     let mut outcome = within(repo.commit_tx(tx)).await.unwrap();
     within(hook.reached.notified()).await;
@@ -305,14 +308,17 @@ async fn async_index_background_tail_blocks_quiescence_after_outcome_returns() {
 async fn quiescence_counts_inline_and_detached_tails() {
     let guard = FlakeGuard::new("quiescence_counts_inline_and_detached_tails");
     let (repo, hook) = fixture("detach_barrier").await;
-    let (inline_tx, _inline_snapshot) = staged(&repo, "inline").await;
+    let (inline_tx, _inline_snapshot, inline_id) = staged(&repo, "inline").await;
     hook.armed.store(true, Ordering::Release);
     let mut inline = Box::pin(repo.commit_tx(inline_tx));
     park(inline.as_mut(), &hook.reached).await;
     guard.mark("inline-parked");
     // Inline alone must prevent quiescence before any detached tx exists.
     assert!(repo.quiesce_commits(Duration::ZERO).await.is_err());
-    let (detached_tx, _detached_snapshot) = staged(&repo, "detached").await;
+    // The parked commit holds the lock of its row.
+    let tbl = repo.get_table("t").await.unwrap();
+    let (detached_tx, _detached_snapshot, _) =
+        stage_apart_from(&repo, &tbl, "detached", inline_id).await;
     hook.armed.store(true, Ordering::Release);
     let mut detached = Box::pin(repo.commit_tx(detached_tx));
     park(detached.as_mut(), &hook.reached).await;

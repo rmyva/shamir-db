@@ -34,6 +34,7 @@ use shamir_storage::types::Store;
 
 use super::TableManager;
 use super::WriteBarrierGuard;
+use shamir_types::core::own_frame::on_heap;
 
 const INDEX_BUILD_BITS: u8 =
     REGULAR_INDEX_CREATE | UNIQUE_INDEX_CREATE | SORTED_INDEX_CREATE | INDEX2_CREATE;
@@ -510,7 +511,7 @@ impl TableManager {
                         continue;
                     }
                     // All backfill errors propagate except the actionable ngram budget failure.
-                    match mgr.backfill_index2_backend(backend.as_ref()).await {
+                    match on_heap(|| mgr.backfill_index2_backend(backend.as_ref())).await {
                         Ok(()) => {}
                         Err(shamir_index::IndexError::TokenBudgetExceeded { .. }) => {
                             let reason = format!(
@@ -633,8 +634,12 @@ impl TableManager {
         // (already debug-checked above) — recover_hash_renames takes the
         // per-table write barrier internally. No re-admit: the domain mutex
         // is non-reentrant.
+        //
+        // On the heap, as `ensure_base_identity_current` below: hardly any open
+        // has something to recover, and each would carry the state of an index
+        // build on the stack.
         let open_permit = permit;
-        mgr.recover_index2_drops().await?;
+        on_heap(|| mgr.recover_index2_drops()).await?;
 
         // #1066: recover any index2 RENAME operations interrupted by a
         // crash. Runs immediately AFTER `recover_index2_drops` — both touch
@@ -645,7 +650,7 @@ impl TableManager {
         // Also BEFORE the `restore_on_open` loop, same reasoning as the drop
         // recovery above. See `recover_index2_renames`'s doc for the full
         // recovery semantics.
-        mgr.recover_index2_renames().await?;
+        on_heap(|| mgr.recover_index2_renames()).await?;
 
         // #997: recover any RENAME INDEX operations on the base_index
         // regular/unique (hash) families interrupted by a crash. Runs AFTER
@@ -657,7 +662,7 @@ impl TableManager {
         // from nothing — essential for the unique path, which drops the OLD
         // definition FIRST. See `recover_hash_renames`'s doc for the full
         // crash-state matrix.
-        mgr.recover_hash_renames_admitted(open_permit).await?;
+        on_heap(|| mgr.recover_hash_renames_admitted(open_permit)).await?;
 
         mgr.restore_index2_identity_failures().await?;
         // Restore in-memory state from persisted data.
@@ -759,7 +764,7 @@ impl TableManager {
         // `idv > 2` is a typed, fail-closed open error; tables without base
         // indexes only move markers.
         // Backfill streams regular definitions and materializes the shared unique snapshot.
-        mgr.ensure_base_identity_current(open_permit).await?;
+        on_heap(|| mgr.ensure_base_identity_current(open_permit)).await?;
 
         // #1068: catch up the DDL op-log FIFO retention sweep at open time.
         // The throttled trigger in `ddl_op_log::write_op_status` lives behind

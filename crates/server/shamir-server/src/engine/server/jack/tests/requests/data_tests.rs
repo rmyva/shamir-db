@@ -6,7 +6,8 @@ use std::sync::Arc;
 use futures_util::FutureExt as _;
 use serde_json::json;
 use shamir_db::access::{principal64, Actor};
-use shamir_query_named::{parse_with_draft, render, Ids, Names, Outcome};
+use shamir_query_named::server::{parse_with_draft, render, Ids, Names};
+use shamir_query_named::Outcome;
 use shamir_query_types::wire::preflight::encode_reply;
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 use shamir_types::access::{ResourceMeta, ResourcePath};
@@ -314,7 +315,8 @@ async fn a_dictionary_that_keeps_moving_is_not_tried_a_third_time() {
 }
 
 /// A function can have written before its own request found a dictionary that
-/// moved, and its code is the same. So a batch with a call runs at most once.
+/// moved, and its code is the same. So the server runs a batch with a call at
+/// most once. Here the fence of the batch refused it, and the refusal says so.
 #[tokio::test]
 async fn a_batch_with_a_call_is_never_sent_twice() {
     let server = JackServer::start().await;
@@ -337,8 +339,8 @@ async fn a_batch_with_a_call_is_never_sent_twice() {
         )
         .await;
     assert_eq!(reply["code"], "dictionary_mismatch", "{reply}");
-    // The reply cannot know either whether the function was the one refused.
-    assert_eq!(reply["outcome"], "unknown", "{reply}");
+    assert_eq!(reply["fault"]["repo"], "main", "{reply}");
+    assert_eq!(reply["outcome"], "not_applied", "{reply}");
     assert_eq!(given.load(Ordering::SeqCst), 1);
     server.stop().await;
 }

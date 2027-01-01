@@ -1,8 +1,10 @@
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use shamir_engine_table::index2_backfill_hook::BackfillPauseHook;
+use shamir_index::base_index::backfill_pause_hook::BackfillPauseHook as RebuildPauseHook;
 use shamir_index::IndexState;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_tx::IsolationLevel;
@@ -86,6 +88,12 @@ async fn ready_online_index_contains_v11_while_v10_on_other_table_is_parked() {
     drop((lower_pin, higher_pin));
 }
 
+async fn parked(what: &str, reached: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(30), reached)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not reach its pause"));
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Build {
     Regular,
@@ -160,9 +168,7 @@ async fn rows_staged_during_a_build_and_committed_after_it_are_in_the_index() {
         build.pause(&table, Some(Arc::clone(&hook)));
         let owner = table.clone();
         let create = tokio::spawn(async move { build.create(&owner).await });
-        tokio::time::timeout(Duration::from_secs(30), hook.wait_until_parked())
-            .await
-            .unwrap_or_else(|_| panic!("{build:?}: the build did not reach its pause"));
+        parked(&format!("{build:?}"), hook.wait_until_parked()).await;
 
         let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
         let inserted = table.insert_tx(&row(3), Some(&mut tx)).await.unwrap();
@@ -190,4 +196,63 @@ async fn rows_staged_during_a_build_and_committed_after_it_are_in_the_index() {
             );
         }
     }
+}
+
+/// An online build is stopped half way and `repair()` finishes it. A
+/// transaction stages a row meanwhile and commits after it.
+///
+/// Red while the change to ready at the end of the rebuild gave no new
+/// generation: the stopped build still captures, so staging planned no entry,
+/// and the commit saw no reason to.
+#[tokio::test]
+async fn a_row_staged_during_a_repair_and_committed_after_it_is_in_the_index() {
+    let repo = RepoInstance::new(
+        "staged_during_repair".into(),
+        BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
+        vec![TableConfig::new("t")],
+    );
+    let table = repo.get_table("t").await.unwrap();
+    let interner = table.interner().get().await.unwrap();
+    let n: InternerKey = interner.touch_ind("n").unwrap().into_key();
+    let index = interner.touch_ind("by_n").unwrap().into_key().id();
+    table.interner().persist().await.unwrap();
+    let row = |value: i64| {
+        let mut row = new_map();
+        row.insert(n.clone(), InnerValue::Int(value));
+        InnerValue::Map(row)
+    };
+    let changed = table.insert(&row(1)).await.unwrap();
+
+    let pause = Arc::new(BackfillPauseHook::new());
+    table.set_phase_c_pause_hook(Some(Arc::clone(&pause)));
+    let owner = table.clone();
+    let build = tokio::spawn(async move { owner.create_index("by_n", &["n"]).await });
+    parked("the build", pause.wait_until_parked()).await;
+    build.abort();
+    assert!(build.await.unwrap_err().is_cancelled());
+    table.set_phase_c_pause_hook(None);
+
+    let manager = table.index_manager_ref();
+    let pause = Arc::new(RebuildPauseHook::new());
+    manager.set_create_index_backfill_hook(Some(Arc::clone(&pause)));
+    let owner = table.clone();
+    let repair = tokio::spawn(async move { owner.repair().await });
+    parked("the repair", pause.wait_until_parked()).await;
+
+    let (mut tx, _pin) = repo.begin_tx(IsolationLevel::Snapshot).await.unwrap();
+    let inserted = table.insert_tx(&row(3), Some(&mut tx)).await.unwrap();
+    assert!(table
+        .update_tx(changed, &row(4), Some(&mut tx))
+        .await
+        .unwrap());
+
+    manager.set_create_index_backfill_hook(None);
+    pause.release();
+    repair.await.unwrap().unwrap();
+    repo.commit_tx(tx).await.unwrap();
+
+    let posted = |n| Build::Regular.posted(&table, index, n);
+    assert_eq!(posted(3).await, [inserted]);
+    assert_eq!(posted(4).await, [changed]);
+    assert!(posted(1).await.is_empty());
 }
