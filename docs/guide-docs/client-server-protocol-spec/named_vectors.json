@@ -8343,6 +8343,104 @@
       }
     },
     {
+      "name": "read grouped city keys under distinct aliases",
+      "kind": "request",
+      "db": "app",
+      "dictionary": "empty",
+      "covers": [
+        "BatchOp:from",
+        "FilterValue:QueryRef",
+        "NavStep:All",
+        "NavStep:ProjectedColumn"
+      ],
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "grouped": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "field",
+                    "path": [
+                      "home",
+                      "city"
+                    ],
+                    "alias": "home_city"
+                  },
+                  {
+                    "type": "field",
+                    "path": [
+                      "work",
+                      "city"
+                    ],
+                    "alias": "work_city"
+                  },
+                  {
+                    "type": "count_all"
+                  }
+                ],
+                "distinct": false
+              },
+              "group_by": {
+                "fields": [
+                  [
+                    "home",
+                    "city"
+                  ],
+                  [
+                    "work",
+                    "city"
+                  ]
+                ]
+              }
+            },
+            "home": {
+              "from": "users",
+              "where": {
+                "op": "eq",
+                "field": [
+                  "city"
+                ],
+                "value": {
+                  "$query": "grouped",
+                  "path": "[].home_city"
+                }
+              }
+            },
+            "work": {
+              "from": "users",
+              "where": {
+                "op": "eq",
+                "field": [
+                  "city"
+                ],
+                "value": {
+                  "$query": "grouped",
+                  "path": "[].work_city"
+                }
+              }
+            }
+          }
+        }
+      },
+      "hex": "810283000501a36170700286000102c2078300820081008300a57573657273018200938101820092cffffffffffffffffecfffffffffffffffff01008101820092cffffffffffffffffdcfffffffffffffffff0101810381000201c20382009292cffffffffffffffffecfffffffffffffffff92cffffffffffffffffdcfffffffffffffffff0292000101c301820081008300a57573657273018200910001c2028100820091cfffffffffffffffff01810882000001920281040001c302820081008300a57573657273018200910001c2028100820091cfffffffffffffffff01810882000001920281040101c308c20a8a0032010a021e03ce00a00000040405cd03e806cd271007ce000f424008ce000186a009ce000f42400d9192a46d61696ec41003030303030303030303030303030303",
+      "names": {
+        "main": {
+          "read": [
+            "city",
+            "home",
+            "work"
+          ],
+          "write": []
+        }
+      }
+    },
+    {
       "name": "read $query of a field of a row",
       "kind": "request",
       "db": "app",
@@ -20516,6 +20614,48 @@
       "hex": "81038100840001018100810191811881009292a36f6e65a374776fa8746865207265706f029191000405"
     },
     {
+      "name": "reply grouped aliases",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "empty",
+      "request": "read grouped city keys under distinct aliases",
+      "covers": [
+        "Row:projection"
+      ],
+      "named": {
+        "kind": "batch",
+        "response": {
+          "id": 1,
+          "results": {
+            "grouped": {
+              "records": [
+                {
+                  "home_city": "Paris",
+                  "work_city": "Rome",
+                  "count": 3
+                }
+              ]
+            },
+            "home": {
+              "records": []
+            },
+            "work": {
+              "records": []
+            }
+          },
+          "execution_plan": [
+            [
+              "grouped",
+              "home",
+              "work"
+            ]
+          ],
+          "execution_time_us": 5
+        }
+      },
+      "hex": "81038100840001018300810191811781008300a5506172697301a4526f6d65020301810190028101900291930001020405"
+    },
+    {
       "name": "reply with every kind of value",
       "kind": "reply",
       "db": "app",
@@ -22204,6 +22344,83 @@
         }
       },
       "place": "$.batch.queries.a.select.items[1]"
+    },
+    {
+      "name": "refused grouping keys with the same implicit label",
+      "kind": "refused",
+      "db": "app",
+      "dictionary": "full",
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "count_all"
+                  }
+                ],
+                "distinct": false
+              },
+              "group_by": {
+                "fields": [
+                  [
+                    "home",
+                    "city"
+                  ],
+                  [
+                    "work",
+                    "city"
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      },
+      "place": "$.batch.queries.a.group_by.fields[1]"
+    },
+    {
+      "name": "refused grouping key named like the count",
+      "kind": "refused",
+      "db": "app",
+      "dictionary": "full",
+      "named": {
+        "op": "execute",
+        "query_version": 5,
+        "db": "app",
+        "batch": {
+          "id": 1,
+          "queries": {
+            "a": {
+              "from": "users",
+              "select": {
+                "items": [
+                  {
+                    "type": "count_all",
+                    "alias": "city"
+                  }
+                ],
+                "distinct": false
+              },
+              "group_by": {
+                "fields": [
+                  [
+                    "address",
+                    "city"
+                  ]
+                ]
+              }
+            }
+          }
+        }
+      },
+      "place": "$.batch.queries.a.group_by.fields[0]"
     },
     {
       "name": "refused number for a column label",
