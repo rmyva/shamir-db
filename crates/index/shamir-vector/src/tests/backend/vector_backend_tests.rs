@@ -15,6 +15,7 @@ use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use smallvec::SmallVec;
 use std::sync::Arc;
+use std::time::Duration;
 
 fn intern(i: &Interner, s: &str) -> u64 {
     match i.touch_ind(s).unwrap() {
@@ -187,7 +188,10 @@ async fn vectorless_update_removes_previous_vector() {
         .search(&[1.0, 0.0, 0.0], 1, crate::SearchOpts::default(), None)
         .await
         .unwrap();
-    assert!(hits.is_empty(), "vectorless update left the old vector searchable");
+    assert!(
+        hits.is_empty(),
+        "vectorless update left the old vector searchable"
+    );
 }
 
 #[tokio::test]
@@ -219,14 +223,8 @@ async fn delete_then_insert_in_one_promotion_keeps_replacement_searchable() {
 
 #[tokio::test]
 async fn concurrent_delete_then_reinsert_keeps_new_mapping_live() {
-    use std::time::Duration;
-
     let rid = RecordId::new();
-    let adapter = Arc::new(HnswAdapter::new(
-        3,
-        VectorMetric::L2,
-        HnswConfig::default(),
-    ));
+    let adapter = Arc::new(HnswAdapter::new(3, VectorMetric::L2, HnswConfig::default()));
     adapter.upsert(rid, &[1.0, 0.0, 0.0]).await.unwrap();
 
     // Pause delete after its atomic RID-map removal. The reinsert then claims

@@ -71,6 +71,25 @@ impl VectorBackend {
         self.rebuild(data_store).await
     }
 
+    /// Test seam: one whole compaction with its cutover, inline.
+    #[doc(hidden)]
+    pub async fn compact_now(&self, info_store: &Arc<dyn Store>) -> Result<(), String> {
+        crate::vector_backend::maintenance::run_background_compaction(
+            &self.adapter,
+            &self.published,
+            info_store,
+            &self.snapshot_keyspace(),
+            &self.delta_count,
+            &self.prune_boundary(),
+            &self.snapshot_in_flight,
+            #[cfg(test)]
+            &self.fail_next_backfill,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
     /// Admit one mutation. Parks on `published` while the current slot is
     /// sealed, then retries on the freshly published slot. Registration
     /// happens BEFORE the seal check (`enable`) so the coordinator's

@@ -336,19 +336,8 @@ impl TableManager {
             }
             .await;
             drop(guards);
-            let settled = table.settle_pending_vector_deltas(&[]).await;
-            match written {
-                Ok(value) => {
-                    settled?;
-                    Ok(value)
-                }
-                Err(error) => {
-                    if let Err(settle_error) = settled {
-                        log::warn!("table '{}': pending vector delta settlement failed after insert error: {settle_error}", table.name());
-                    }
-                    Err(error)
-                }
-            }
+            table.settle_pending_vector_deltas().await;
+            written
         })
         .await
     }
@@ -381,22 +370,8 @@ impl TableManager {
             .await;
             drop(row_guard);
             drop(guards);
-            let settled = table.settle_pending_vector_deltas(&[]).await;
-            match written {
-                Ok(value) => {
-                    settled?;
-                    Ok(value)
-                }
-                Err(error) => {
-                    if let Err(settle_error) = settled {
-                        log::warn!(
-                            "table '{}': pending vector delta settlement failed after row error: {settle_error}",
-                            table.name()
-                        );
-                    }
-                    Err(error)
-                }
-            }
+            table.settle_pending_vector_deltas().await;
+            written
         })
         .await
     }
@@ -448,22 +423,8 @@ impl TableManager {
             .await;
             drop(row_guard);
             drop(guards);
-            let settled = table.settle_pending_vector_deltas(&[]).await;
-            match written {
-                Ok(value) => {
-                    settled?;
-                    Ok(value)
-                }
-                Err(error) => {
-                    if let Err(settle_error) = settled {
-                        log::warn!(
-                            "table '{}': pending vector delta settlement failed after row error: {settle_error}",
-                            table.name()
-                        );
-                    }
-                    Err(error)
-                }
-            }
+            table.settle_pending_vector_deltas().await;
+            written
         })
         .await
     }

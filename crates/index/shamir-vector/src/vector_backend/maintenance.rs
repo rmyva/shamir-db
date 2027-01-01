@@ -9,7 +9,7 @@ use crate::hnsw_adapter::HnswAdapter;
 use crate::snapshot::{self, SnapshotError, SnapshotManifest};
 use crate::vector_backend::backend::VectorBackend;
 use crate::vector_backend::cutover::{disarm_publish, publish_slot, seal_and_drain};
-use shamir_index_core::backend::IndexError;
+use shamir_index_core::backend::{IndexBackend, IndexError};
 
 #[cfg(test)]
 use crate::vector_backend::cutover::CompactionHooks;
@@ -216,24 +216,20 @@ pub(super) async fn run_background_snapshot(
 }
 
 impl VectorBackend {
-    pub(super) fn abandon_reserved_vector_delta(&self, idx: u64, ids: &[RecordId]) {
-        self.abandoned_delta_rows.remove_sync(&idx);
-        let _ = self
-            .abandoned_delta_rows
-            .insert_sync(idx, Arc::new(ids.to_vec()));
-    }
-
-    /// Returned abandoned chunks are only acked after reconciliation is complete.
+    /// P0 delta-prune (brief 164): acknowledge delta chunk `idx` as applied
+    /// to the live graph and advance the contiguous applied prefix across
+    /// the acknowledged run. Out-of-order acknowledgements park in
+    /// `applied_set` until the prefix reaches them; a chunk never
+    /// acknowledged stays un-pruned and replayable — the boundary stays
+    /// below it.
+    /// Lock-free: `scc::TreeIndex` + a `fetch_update`-style CAS loop on the
+    /// prefix (no mutex on this hot path).
     pub(super) fn ack_delta_applied(&self, idx: u64) {
-        self.unclaimed_delta_rows.remove_sync(&idx);
-        self.ticket_delta_rows.remove_sync(&idx);
         self.abandoned_delta_rows.remove_sync(&idx);
-        if idx >= self.applied_prefix.load(Ordering::Acquire) {
-            let _ = self.applied_set.insert_sync(idx, ());
-        }
         if idx < self.applied_prefix.load(Ordering::Acquire) {
             return; // already inside the contiguous prefix
         }
+        let _ = self.applied_set.insert_sync(idx, ());
         loop {
             let p = self.applied_prefix.load(Ordering::Acquire);
             if !self.applied_set.contains(&p) {
@@ -848,22 +844,38 @@ impl VectorBackend {
     }
 }
 
-/// `append_vector_delta` reserves `idx` with a `fetch_add` then awaits
-/// storage. Cancellation/error records its RID set as abandoned and
-/// releases the turn hole; success transfers IDs to the promote ticket.
+/// Append-local drop guard for a reserved delta chunk index (RV finding 1).
+///
+/// `append_vector_delta` reserves `idx` with a `fetch_add` and then AWAITS
+/// the store write. If the append future is DROPPED mid-await (commit
+/// cancelled) the ticket is never minted — without this guard the reserved
+/// index is never released into the turnstile and every later chunk waits
+/// forever. Armed immediately after the `fetch_add`, disarmed at both
+/// explicit exits (failed write: mark-applied + release + Err; success: the
+/// engine's ticket owns the turn from there). Dropping while still armed
+/// releases the TURN for `idx` (so later chunks proceed) and does NOT mark
+/// the chunk applied — a cancelled write may or may not have landed, so its
+/// rows are left to `pending_vector_deltas`.
 pub(super) struct DeltaReservationGuard<'a> {
     backend: &'a VectorBackend,
     idx: u64,
-    ids: Vec<RecordId>,
+    vecs: &'a [(RecordId, Vec<f32>)],
+    deleted: &'a [RecordId],
     disarmed: bool,
 }
 
 impl<'a> DeltaReservationGuard<'a> {
-    pub(super) fn arm(backend: &'a VectorBackend, idx: u64, ids: Vec<RecordId>) -> Self {
+    pub(super) fn arm(
+        backend: &'a VectorBackend,
+        idx: u64,
+        vecs: &'a [(RecordId, Vec<f32>)],
+        deleted: &'a [RecordId],
+    ) -> Self {
         Self {
             backend,
             idx,
-            ids,
+            vecs,
+            deleted,
             disarmed: false,
         }
     }
@@ -876,7 +888,13 @@ impl<'a> DeltaReservationGuard<'a> {
 impl Drop for DeltaReservationGuard<'_> {
     fn drop(&mut self) {
         if !self.disarmed {
-            self.backend.abandon_reserved_vector_delta(self.idx, &self.ids);
+            let ids: Vec<RecordId> = self
+                .vecs
+                .iter()
+                .map(|(rid, _)| *rid)
+                .chain(self.deleted.iter().copied())
+                .collect();
+            self.backend.abandon_vector_delta(self.idx, &ids);
             self.backend.turn_release(self.idx);
         }
     }

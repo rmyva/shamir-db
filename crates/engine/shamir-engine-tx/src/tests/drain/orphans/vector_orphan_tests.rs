@@ -119,30 +119,56 @@ async fn parked_orphan_repairs_vector_prefix_and_direct_reinsert_survives_reopen
     drop(pin);
     assert_eq!(chunks(&table).await, 0);
 
+    // A predecessor that never takes its turn: the chunk before the orphan's,
+    // held to the end. A removal of no row, so a replay of it changes nothing.
+    let backends = table.index2_registry().all_backends().await;
+    let (parked_chunk, parked) = shamir_index::append_ticket(
+        backends[0].clone(),
+        table.info_store(),
+        &[],
+        &[RecordId::new()],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     let gate = repo.tx_gate().await.unwrap();
     assert!(gate.is_orphaned_post_wal(version));
-    assert_eq!(repo.drainer().drain_all(&repo.core).await.unwrap(), 1);
+    // A deadline against a hang only: the pass must not wait for `parked`.
+    let drained = tokio::time::timeout(
+        Duration::from_secs(45),
+        repo.drainer().drain_all(&repo.core),
+    )
+    .await
+    .expect("the orphan promotion waited for its predecessor");
+    assert_eq!(drained.unwrap(), 1);
     assert!(!gate.is_orphaned_post_wal(version));
     assert_eq!(gate.durable_watermark(), version);
-    assert_eq!(chunks(&table).await, 1);
+    assert_eq!(chunks(&table).await, 2);
     assert_eq!(hits(&table).await.len(), 2);
 
-    let backends = table.index2_registry().all_backends().await;
-    let vector = backends[0].as_any().downcast_ref::<VectorBackend>().unwrap();
-    assert_eq!(vector.applied_prefix(), 1);
-    assert!(table.delete(gone).await.unwrap());
+    let vector = backends[0]
+        .as_any()
+        .downcast_ref::<VectorBackend>()
+        .unwrap();
+    assert_eq!(vector.applied_prefix(), parked_chunk);
+    parked.release_turn();
+    backends[0].mark_delta_applied(parked_chunk);
+    drop(parked);
     assert_eq!(vector.applied_prefix(), 2);
-    assert_eq!(chunks(&table).await, 2);
+    assert!(table.delete(gone).await.unwrap());
+    assert_eq!(vector.applied_prefix(), 3);
+    assert_eq!(chunks(&table).await, 3);
     assert_eq!(hits(&table).await, vec![kept]);
 
     assert!(table.set(gone, &row(0.0, 0.0, 1.0)).await.unwrap());
-    assert_eq!(vector.applied_prefix(), 3);
-    assert_eq!(chunks(&table).await, 3);
+    assert_eq!(vector.applied_prefix(), 4);
+    assert_eq!(chunks(&table).await, 4);
     assert_eq!(hits(&table).await.len(), 2);
 
     // A late graph-only tombstone older than the orphan cannot erase its survivor.
     table
-        .put_row_vectors(&backends[0], version - 1, &[], &[kept], None)
+        .put_row_vectors(&backends[0], version - 1, &[], &[kept])
         .await
         .unwrap();
     assert_eq!(hits(&table).await.len(), 2);

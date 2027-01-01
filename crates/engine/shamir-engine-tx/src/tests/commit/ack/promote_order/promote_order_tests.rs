@@ -1,12 +1,42 @@
 //! P0 stage L3b — p0-index-promote-order regression tests.
 //!
 //! Vector promotes of DIFFERENT transactions touching the same rid are
-//! ordered by the per-backend promote turnstile. Without it, a later publish
-//! can promote first and an earlier stale mutation overwrites the newer row.
-//! Scenarios cover same-rid updates/reinsert and cross-table ordering.
-//! Oracle: per-rid cosine distance is tie-immune; each live vector is checked
-//! independently. Hooks park one publish until the competing turn is observed.
-//! All test-task waits are bounded by `within`.
+//! ordered by the per-backend promote turnstile (`promote_turn` +
+//! `turn_finished` + `turn_notify`, tickets created in the Phase 5d DELTA
+//! half, awaited before `enter_write`, released before the next wait or on
+//! `Drop`). Without it, transaction B (published later, chunk idx+1) can
+//! promote BEFORE transaction A (chunk idx, parked between publish and
+//! promote) and A's stale mutation overwrites B's.
+//!
+//! Shapes exercised here:
+//! - SEEDED-ROW UPDATES: a row is committed FIRST (own tx, hooks unarmed);
+//!   transactions A and B are two `update_tx` calls on the SAME rid. Rids
+//!   are allocator-assigned (`insert_tx` allocates `RecordId::new()`), so
+//!   same-rid ordering can only be exercised on an existing row.
+//! - RE-INSERT VIA UPDATE-OF-DELETED: B "re-inserts" a deleted rid with
+//!   `update_tx` — the update path reads NotFound and stages an INSERT at
+//!   the SAME allocator-assigned rid (`tx_update.rs`: `old = None` →
+//!   `plan_insert_ops(id, ...)`). A fresh `insert_tx` would allocate a NEW
+//!   rid and prove nothing about same-rid ordering.
+//! - TWO-TABLE GLOBAL ORDER: because `create_index_v2` admits at most ONE
+//!   vector index per table (Validation), a single
+//!   `apply_vector_graph_batch` call can never own two vector tickets for
+//!   one table; the cross-table scenario uses two tables and pins the
+//!   merged ascending-token reservation order.
+//!
+//! Oracle: `distance_of(backend, q, rid)` reads the cosine DISTANCE (0 = identical) of ONE
+//! specific rid — tie-immune, unlike a top-hit `match_score` (which the
+//! graph may legitimately answer with EITHER the seed vector or B's own
+//! vector at distance 0 when both vectors are live).
+//!
+//! Determinism: transaction A is parked at the pre-broadcast test hook
+//! (fires AFTER publish, BEFORE `promote_vectors`); transaction B's promote
+//! must WAIT at the turnstile — observed via the backend's one-shot
+//! `arm_promote_turn_wait_hook_for_test` — before A is resumed. The hooks
+//! are armed only AFTER the seed transaction has committed (arming the
+//! journal hook earlier would park the seed forever). No sleeps; every DIRECT
+//! await on the test's own task is bounded by `within`; awaits inside the
+//! spawned tasks are bounded by the outer `within(join)`.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,7 +44,6 @@ use std::time::Duration;
 
 use shamir_query_types::admin::CreateIndexOp;
 use shamir_query_types::read::{FieldId, IdPath};
-use shamir_storage::error::DbError;
 use shamir_storage::storage_in_memory::InMemoryRepo;
 use shamir_storage::types::Store;
 use shamir_tx::IsolationLevel;
@@ -42,7 +71,7 @@ pub(super) async fn within<T>(future: impl std::future::Future<Output = T>) -> T
         .expect("promote-order test stalled — the turnstile leaked a turn")
 }
 
-fn make_repo() -> RepoInstance {
+pub(super) fn make_repo() -> RepoInstance {
     let repo = Arc::new(InMemoryRepo::new());
     RepoInstance::new("promote_order".into(), BoxRepo::InMemory(repo), Vec::new())
 }
@@ -140,7 +169,7 @@ pub(super) async fn hits_contain(backend: &VectorBackend, q: &[f64], rid: &Recor
     }
 }
 
-fn park_hook() -> Arc<JournalPublishHook> {
+pub(super) fn park_hook() -> Arc<JournalPublishHook> {
     let hook = Arc::new(JournalPublishHook::default());
     hook.broadcast_armed.store(true, Ordering::Release);
     hook
@@ -181,113 +210,6 @@ pub(super) async fn restarted_backend(
 pub(super) async fn join_tail(outcome: &mut crate::tx::tx_outcome::TxOutcome) {
     if let Some(tail) = outcome.take_background() {
         within(tail.join()).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_set_after_release_wins_over_parked_promote() {
-    direct_after_release(false, Some(true)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_delete_after_release_prevents_resurrection() {
-    direct_after_release(false, None).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn direct_reinsert_after_parked_delete() {
-    direct_after_release(true, Some(true)).await;
-    direct_after_release(true, Some(false)).await;
-}
-
-// None deletes, Some sets a row with or without an embedding.
-async fn direct_after_release(tx_delete: bool, set_vector: Option<bool>) {
-    let repo = make_repo();
-    repo.add_table_for_test(TableConfig::new("vecs"));
-    let tbl = within(repo.get_table("vecs")).await.unwrap();
-    let emb = within(field_id(&tbl, "embedding")).await;
-    within(tbl.create_index_v2(&vector_index_op("vecs", "vec_idx", emb)))
-        .await
-        .unwrap();
-    let backends = within(tbl.index2_registry().all_backends()).await;
-    let backend = as_vector(&backends);
-    let old = [0.0, 1.0, 0.0];
-    let new = [0.0, 0.0, 1.0];
-    let control = [1.0, 0.0, 0.0];
-    let seed = within(tbl.insert(&vec_record(emb, &old))).await.unwrap();
-    let info = tbl.info_store_for_test();
-    within(backend.snapshot_now(&info)).await.unwrap();
-    let prefix = backend.applied_prefix();
-    let (mut tx, _pin) = within(repo.begin_tx(IsolationLevel::Snapshot))
-        .await
-        .unwrap();
-    let rid = if tx_delete {
-        within(tbl.delete_tx(seed, Some(&mut tx))).await.unwrap();
-        seed
-    } else {
-        within(tbl.insert_tx(&vec_record(emb, &old), Some(&mut tx)))
-            .await
-            .unwrap()
-    };
-    let other = within(tbl.insert_tx(&vec_record(emb, &control), Some(&mut tx)))
-        .await
-        .unwrap();
-    let park = park_hook();
-    repo.core.journal_publish_hook.store(Some(park.clone()));
-    let repo_a = repo.clone();
-    let commit = tokio::spawn(async move { repo_a.commit_tx(tx).await });
-    within(park.reached.notified()).await;
-    // The direct write finishes before the older promote can run.
-    let replacement = set_vector.map(|has_vector| {
-        if has_vector {
-            vec_record(emb, &new)
-        } else {
-            InnerValue::Map(new_map_wc(0))
-        }
-    });
-    if let Some(row) = &replacement {
-        assert_eq!(within(tbl.set(rid, row)).await.unwrap(), tx_delete);
-    } else {
-        assert!(within(tbl.delete(rid)).await.unwrap());
-    }
-    assert_eq!(backend.applied_prefix(), prefix);
-    park.resume.notify_one();
-    let mut outcome = within(commit).await.unwrap().unwrap();
-    assert_eq!(outcome.materialization, MaterializationState::Complete);
-    join_tail(&mut outcome).await;
-    let expected_prefix = if tx_delete && set_vector == Some(false) {
-        prefix + 1
-    } else {
-        prefix + 2
-    };
-    assert_eq!(
-        backend.applied_prefix(),
-        expected_prefix,
-        "tx vector chunk plus any direct vector mutation are acked once"
-    );
-    if let Some(row) = replacement {
-        assert_eq!(within(tbl.get(rid)).await.unwrap(), row);
-    } else {
-        assert!(matches!(
-            within(tbl.get(rid)).await,
-            Err(DbError::NotFound(_))
-        ));
-    }
-    let reopened = within(restarted_backend(
-        backend,
-        emb,
-        &info,
-        tbl.data_store_for_test(),
-    ))
-    .await;
-    for graph in [backend, &reopened] {
-        assert!(within(distance_of(graph, &control, &other)).await < 0.1);
-        if set_vector != Some(true) {
-            assert!(!within(hits_contain(graph, &old, &rid)).await);
-        } else {
-            assert!(within(distance_of(graph, &new, &rid)).await < 0.1);
-            assert!(within(distance_of(graph, &old, &rid)).await > 0.9);
-        }
     }
 }
 
@@ -694,7 +616,11 @@ async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
 
     // A's failed chunk is reconciled from the current row image after B's
     // chunk is applied. The seed + reconciled A + B must form prefix 3.
-    assert_eq!(backend.applied_prefix(), 3, "B reconciles A before the prefix advances");
+    assert_eq!(
+        backend.applied_prefix(),
+        3,
+        "B reconciles A before the prefix advances"
+    );
     drop((pin_a, pin_b));
 }
 

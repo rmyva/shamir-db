@@ -57,7 +57,9 @@ impl Drainer {
 
     /// cancel-safe: NO — replay, durability and WAL finalization span awaits.
     pub(super) async fn replay_locked(
-        &self, repo: &RepoCore, sync_wal: bool,
+        &self,
+        repo: &RepoCore,
+        sync_wal: bool,
         promotions: &mut Vec<orphan_repair::Promotion>,
     ) -> DbResult<usize> {
         let gate = repo.tx_gate().await?;
@@ -875,12 +877,8 @@ impl Drainer {
                     // Failed metrics are settled too; never retry them forever.
                     self.mark_counter_applied(*v, *table_id_interned);
                 }
-                // Match commit ticket order across tables and backends. Drop
-                // unacknowledged tickets if any part of settlement fails.
                 let mut pending = Vec::new();
-                let mut batches: Vec<_> = table_batches.iter().collect();
-                batches.sort_unstable_by_key(|(token, _)| **token);
-                for (table_id, pass) in batches {
+                for (table_id, pass) in &table_batches {
                     let Some(orphan_pass) = pass.last().filter(|(version, _)| version == v) else {
                         continue;
                     };

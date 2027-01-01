@@ -59,15 +59,24 @@ async fn pending_vector_deltas_exposes_only_abandoned_unacked_tickets() {
     .await
     .unwrap()
     .unwrap();
-    assert!(backend.pending_vector_deltas().iter().all(|(idx, _)| *idx != acked_idx));
+    assert!(backend
+        .pending_vector_deltas()
+        .iter()
+        .all(|(idx, _)| *idx != acked_idx));
     acked_ticket.release_turn();
     assert!(
-        backend.pending_vector_deltas().iter().all(|(idx, _)| *idx != acked_idx),
+        backend
+            .pending_vector_deltas()
+            .iter()
+            .all(|(idx, _)| *idx != acked_idx),
         "release alone must not expose an active ticket"
     );
     backend.mark_delta_applied(acked_idx);
     drop(acked_ticket);
-    assert!(backend.pending_vector_deltas().iter().all(|(idx, _)| *idx != acked_idx));
+    assert!(backend
+        .pending_vector_deltas()
+        .iter()
+        .all(|(idx, _)| *idx != acked_idx));
 }
 
 /// (e) a dropped/cancelled ticket releases the turn: a ticket that never

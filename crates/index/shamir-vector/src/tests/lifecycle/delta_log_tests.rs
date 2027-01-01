@@ -495,70 +495,14 @@ async fn crash_between_flip_and_prune_leaves_orphans_but_load_is_correct() {
         "rid(100) (absorbed into gen 1) must surface"
     );
 
-    // A subsequent snapshot run prunes the orphans idempotently. We model
-    // this by calling `flip_generation` with old_gen=1 (the active gen) and
-    // delta_applied_upto=2 (covers the orphan chunks 0/1).
-    let adapter3 = build_adapter(DIM, VectorMetric::L2);
-    for k in 0..5usize {
-        adapter3
-            .upsert(rid(k), &lcg_vec(DIM as usize, k as u64))
-            .await
-            .unwrap();
+    // No later flip would remove them: a flip starts at the boundary it
+    // finds. The open does.
+    for idx in 0..2u64 {
+        let orphan = info_store
+            .get(bytes::Bytes::from(format!("{}.delta.{:010}", keyspace, idx)).into())
+            .await;
+        assert!(orphan.is_err(), "the open must remove orphan chunk {idx}");
     }
-    adapter3
-        .upsert(rid(100), &lcg_vec(DIM as usize, 100))
-        .await
-        .unwrap();
-    adapter3
-        .upsert(rid(101), &lcg_vec(DIM as usize, 101))
-        .await
-        .unwrap();
-    let current = snapshot::read_manifest(&info_store, &keyspace)
-        .await
-        .unwrap();
-    assert_eq!(current.gen, 1);
-    snapshot::dump_snapshot_with_gen(&adapter3, &info_store, &keyspace, current.gen + 1)
-        .await
-        .unwrap();
-    let written2: SnapshotManifest = snapshot::read_manifest(&info_store, &keyspace)
-        .await
-        .unwrap();
-    let final_manifest = SnapshotManifest {
-        format_version: written2.format_version,
-        gen: 2,
-        graph_chunks: written2.graph_chunks,
-        data_chunks: written2.data_chunks,
-        qgraph_chunks: written2.qgraph_chunks,
-        qdata_chunks: written2.qdata_chunks,
-        basename: written2.basename,
-        qbasename: written2.qbasename.clone(),
-        delta_applied_upto: 2, // covers the orphan chunks 0/1
-    };
-    snapshot::flip_generation(
-        &info_store,
-        &keyspace,
-        1,
-        snapshot::OldGenerationChunks {
-            graph: written.graph_chunks,
-            data: written.data_chunks,
-            qgraph: written.qgraph_chunks,
-            qdata: written.qdata_chunks,
-        },
-        final_manifest,
-        2,
-        current.delta_applied_upto,
-    )
-    .await
-    .unwrap();
-
-    // The orphans must now be pruned.
-    let orphan0_after = info_store
-        .get(bytes::Bytes::from(format!("{}.delta.{:010}", keyspace, 0u64)).into())
-        .await;
-    assert!(
-        orphan0_after.is_err(),
-        "orphan delta chunk 0 must be pruned by the subsequent flip"
-    );
 }
 
 // ----------------------------------------------------------------------------

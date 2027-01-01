@@ -64,7 +64,7 @@ async fn race(async_index: bool, delete: bool) {
     let (_, hook) = TEST_PRE_VECTOR_DELTA.get_or_init(|| {
         (
             "direct_delta_window",
-            crate::tx::commit_phases::PreVisibilityPublishHook::new(),
+            crate::tx::materialize::PreVisibilityPublishHook::new(),
         )
     });
     hook.armed.store(true, Ordering::Release);

@@ -17,7 +17,9 @@ use std::sync::Arc;
 pub(in crate::tx::drain::drainer) struct Promotion {
     backend: Arc<dyn shamir_index::IndexBackend>,
     chunk: Option<u64>,
-    turn: Option<shamir_tx::VectorPromoteTicket>,
+    /// Its turn is given back already; dropped before the acknowledgement,
+    /// it leaves the chunk to be settled from the rows.
+    ticket: Option<shamir_tx::VectorPromoteTicket>,
     table: TableManager,
     version: u64,
     vecs: Vec<(RecordId, Vec<f32>)>,
@@ -25,33 +27,17 @@ pub(in crate::tx::drain::drainer) struct Promotion {
 }
 
 impl Promotion {
-    // Reconcile through the table while the original promote turn is held.
-    // A failure drops the ticket, registering the unacknowledged chunk before
-    // the next writer can acquire its turn.
+    // Waits for no turn: `put_row_vectors` looks at the rows after it changed
+    // the graph, so an earlier chunk still at work corrects nothing backwards.
     pub(in crate::tx::drain::drainer) async fn apply(self) -> DbResult<()> {
-        if let Some(turn) = &self.turn {
-            turn.wait_turn().await;
-        }
-        let applied = self
-            .table
-            .put_row_vectors(
-                &self.backend,
-                self.version,
-                &self.vecs,
-                &self.deleted,
-                None,
-            )
-            .await;
-        applied?;
+        self.table
+            .put_row_vectors(&self.backend, self.version, &self.vecs, &self.deleted)
+            .await?;
         if let Some(idx) = self.chunk {
             self.backend.mark_delta_applied(idx);
         }
-        if let Some(turn) = &self.turn {
-            turn.release_turn();
-        }
-        self.table
-            .settle_orphan_vector_deltas(&self.backend, &[])
-            .await
+        drop(self.ticket);
+        self.table.settle_orphan_vector_deltas(&self.backend).await
     }
 }
 
@@ -111,8 +97,7 @@ pub(in crate::tx::drain::drainer) async fn prepare_vectors(
             .await?;
         record_vector_rows(store, version, rows.keys().copied()).await?;
     }
-    // Reserve the orphan's turn before any later writer can enter. The
-    // ticket stays owned until graph reconciliation and acknowledgement.
+    // The chunks take their place in the log here, before any later writer.
     backends.sort_by_key(|backend| backend.descriptor().id);
     for backend in backends {
         let mut vecs = Vec::new();
@@ -123,22 +108,22 @@ pub(in crate::tx::drain::drainer) async fn prepare_vectors(
                 None => deleted.push(id),
             }
         }
-        let (chunk, turn) = match shamir_index::append_ticket(
-            backend.clone(),
-            store,
-            &vecs,
-            &deleted,
-        )
-        .await
-        .map_err(DbError::from)?
-        {
-            Some((idx, ticket)) => (Some(idx), Some(ticket)),
-            None => (None, None),
-        };
+        let (chunk, ticket) =
+            match shamir_index::append_ticket(backend.clone(), store, &vecs, &deleted)
+                .await
+                .map_err(DbError::from)?
+            {
+                // Released at once: no commit waits for the rest of the pass.
+                Some((idx, ticket)) => {
+                    ticket.release_turn();
+                    (Some(idx), Some(ticket))
+                }
+                None => (None, None),
+            };
         pending.push(Promotion {
             backend,
             chunk,
-            turn,
+            ticket,
             table: table.clone(),
             version,
             vecs,

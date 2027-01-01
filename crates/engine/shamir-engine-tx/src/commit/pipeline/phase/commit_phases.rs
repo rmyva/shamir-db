@@ -566,16 +566,9 @@ pub(crate) async fn promote_vectors(tx: &TxContext, repo: &RepoCore, commit_vers
             .remove_sync(&token)
             .map(|(_, t)| t)
             .unwrap_or_default();
-        let res = apply_vector_graph_batch(
-            repo,
-            token,
-            vecs,
-            &deleted,
-            tx_id,
-            commit_version,
-            tickets,
-        )
-        .await;
+        let res =
+            apply_vector_graph_batch(repo, token, vecs, &deleted, tx_id, commit_version, tickets)
+                .await;
         if res.is_ok() {
             // P0 delta-prune: the chunk's mutations are in the live graph;
             // acknowledge them so the backend's applied prefix advances and

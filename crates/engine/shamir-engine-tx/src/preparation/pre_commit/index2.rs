@@ -178,6 +178,12 @@ pub(super) async fn rederive_index2_ops_post_stage(
             // The staged vectors of an older backend are complete already.
             let restage_vectors: shamir_collections::TFxSet<_> =
                 new_backends.iter().map(|b| b.descriptor().id).collect();
+            // The sidecars are per table, and a table has one vector index:
+            // with a new one they hold embeddings of the dropped one.
+            if new_backends.iter().any(is_vector_backend) {
+                tx.staged_vectors.remove(&table_token);
+                tx.staged_vector_deletes.remove(&table_token);
+            }
             if rows_changed {
                 // Planned from values that are gone. All entries of the family
                 // are planned anew from the current ones: `BumpFtsStats` adds

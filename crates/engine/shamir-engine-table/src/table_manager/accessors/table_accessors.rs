@@ -212,6 +212,13 @@ impl TableManager {
         Arc::clone(&self.info_store)
     }
 
+    /// The rows an index is restored from at open.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn index_rows_for_test(&self) -> Arc<dyn Store> {
+        self.index_rebuild_rows()
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn set_info_store_for_test(&mut self, store: Arc<dyn Store>) {

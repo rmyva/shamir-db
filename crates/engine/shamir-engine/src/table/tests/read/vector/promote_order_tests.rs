@@ -27,13 +27,13 @@ use shamir_index::vector::vector_backend::VectorBackend;
 const DIM: usize = 3;
 const WAIT: Duration = Duration::from_secs(45);
 
-async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+pub(super) async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(WAIT, future)
         .await
         .expect("vector promote-order schedule stalled")
 }
 
-fn make_repo() -> RepoInstance {
+pub(super) fn make_repo() -> RepoInstance {
     RepoInstance::new(
         "vector_order_engine_tests".into(),
         BoxRepo::InMemory(Arc::new(InMemoryRepo::new())),
@@ -41,7 +41,7 @@ fn make_repo() -> RepoInstance {
     )
 }
 
-async fn field_id(table: &TableManager, name: &str) -> u64 {
+pub(super) async fn field_id(table: &TableManager, name: &str) -> u64 {
     table
         .interner()
         .get()
@@ -53,7 +53,7 @@ async fn field_id(table: &TableManager, name: &str) -> u64 {
         .id()
 }
 
-fn index_op(table: &str, name: &str, field: u64) -> CreateIndexOp {
+pub(super) fn index_op(table: &str, name: &str, field: u64) -> CreateIndexOp {
     CreateIndexOp {
         create_index: name.into(),
         table: table.into(),
@@ -74,7 +74,7 @@ fn index_op(table: &str, name: &str, field: u64) -> CreateIndexOp {
     }
 }
 
-fn row(field: u64, vector: &[f64; DIM], label_field: u64, label: i64) -> InnerValue {
+pub(super) fn row(field: u64, vector: &[f64; DIM], label_field: u64, label: i64) -> InnerValue {
     let mut map = new_map_wc(2);
     map.insert(
         InternerKey::new(field),
@@ -84,7 +84,7 @@ fn row(field: u64, vector: &[f64; DIM], label_field: u64, label: i64) -> InnerVa
     InnerValue::Map(map)
 }
 
-async fn vector_table(repo: &RepoInstance, name: &str) -> (TableManager, u64, u64) {
+pub(super) async fn vector_table(repo: &RepoInstance, name: &str) -> (TableManager, u64, u64) {
     repo.add_table_for_test(TableConfig::new(name));
     let table = repo.get_table(name).await.unwrap();
     let embedding = field_id(&table, "embedding").await;
@@ -96,14 +96,14 @@ async fn vector_table(repo: &RepoInstance, name: &str) -> (TableManager, u64, u6
     (table, embedding, label)
 }
 
-fn vector_backend(backends: &[Arc<dyn IndexBackend>]) -> &VectorBackend {
+pub(super) fn vector_backend(backends: &[Arc<dyn IndexBackend>]) -> &VectorBackend {
     backends
         .iter()
         .find_map(|backend| backend.as_any().downcast_ref::<VectorBackend>())
         .expect("registered vector index has a VectorBackend")
 }
 
-async fn distance(backend: &VectorBackend, query: &[f64; DIM], id: RecordId) -> f32 {
+pub(super) async fn distance(backend: &VectorBackend, query: &[f64; DIM], id: RecordId) -> f32 {
     let query: Vec<f32> = query.iter().map(|value| *value as f32).collect();
     match IndexBackend::lookup(
         backend,
@@ -125,36 +125,40 @@ async fn distance(backend: &VectorBackend, query: &[f64; DIM], id: RecordId) -> 
     }
 }
 
-fn parked_publish() -> Arc<JournalPublishHook> {
+pub(super) fn parked_publish() -> Arc<JournalPublishHook> {
     let hook = Arc::new(JournalPublishHook::default());
     hook.broadcast_armed.store(true, Ordering::Release);
     hook
 }
 
-async fn join_tail(outcome: &mut TxOutcome) {
+pub(super) async fn join_tail(outcome: &mut TxOutcome) {
     if let Some(tail) = outcome.take_background() {
         within(tail.join()).await;
     }
 }
 
-async fn reopen(
+pub(super) async fn reopen(
     backend: &VectorBackend,
     field: u64,
     info: &Arc<dyn Store>,
     data: &Arc<dyn Store>,
 ) -> VectorBackend {
     let descriptor = IndexBackend::descriptor(backend).clone();
-    let adapter: Arc<dyn shamir_index::vector::adapter::VectorAdapter> = Arc::new(
-        shamir_index::vector::hnsw_adapter::HnswAdapter::new(
+    let adapter: Arc<dyn shamir_index::vector::adapter::VectorAdapter> =
+        Arc::new(shamir_index::vector::hnsw_adapter::HnswAdapter::new(
             DIM as u32,
             shamir_index::kind::VectorMetric::Cosine,
             shamir_index::vector::hnsw_adapter::HnswConfig::default(),
-        ),
-    );
+        ));
     let backend = VectorBackend::new(descriptor, vec![field], adapter, None);
     IndexBackend::restore_on_open(&backend, Arc::clone(info), Arc::clone(data))
         .await
         .unwrap();
+    assert_eq!(
+        IndexBackend::rebuild_count(&backend),
+        0,
+        "the reopen must replay deltas over the base snapshot"
+    );
     backend
 }
 
@@ -170,6 +174,8 @@ async fn direct_reinsert_during_parked_delete_survives_reopen() {
     let rid = within(table.insert(&row(field, &initial, label, 1)))
         .await
         .unwrap();
+    let info = table.info_store_for_test();
+    within(backend.snapshot_now(&info)).await.unwrap();
     let (mut tx, _snapshot) = within(repo.begin_tx(IsolationLevel::Snapshot))
         .await
         .unwrap();
@@ -190,9 +196,7 @@ async fn direct_reinsert_during_parked_delete_survives_reopen() {
     assert!(within(distance(backend, &replacement, rid)).await < 0.1);
     assert!(within(distance(backend, &initial, rid)).await > 0.9);
 
-    let info = table.info_store_for_test();
-    within(backend.snapshot_now(&info)).await.unwrap();
-    let data = table.data_store_for_test().clone();
+    let data = table.index_rows_for_test();
     let reopened = within(reopen(backend, field, &info, &data)).await;
     assert!(within(distance(&reopened, &replacement, rid)).await < 0.1);
     assert!(within(distance(&reopened, &initial, rid)).await > 0.9);
@@ -234,7 +238,7 @@ async fn unchanged_vector_commit_keeps_direct_other_field_update() {
     assert_eq!(within(table.get(rid)).await.unwrap(), direct_row);
     assert!(within(distance(backend, &vector, rid)).await < 0.1);
     assert!(within(distance(backend, &initial, rid)).await > 0.9);
-    let data = table.data_store_for_test().clone();
+    let data = table.index_rows_for_test();
     let reopened = within(reopen(backend, field, &info, &data)).await;
     assert!(within(distance(&reopened, &vector, rid)).await < 0.1);
     assert!(within(distance(&reopened, &initial, rid)).await > 0.9);
@@ -273,11 +277,14 @@ async fn snapshot_label_write_overrides_direct_vector_set_or_delete() {
         let mut outcome = within(repo.commit_tx(tx)).await.unwrap();
         assert_eq!(outcome.materialization, MaterializationState::Complete);
         join_tail(&mut outcome).await;
-        assert_eq!(within(table.get(rid)).await.unwrap(), row(field, &vector_a, label, 2));
+        assert_eq!(
+            within(table.get(rid)).await.unwrap(),
+            row(field, &vector_a, label, 2)
+        );
         assert!(within(distance(backend, &vector_a, rid)).await < 0.1);
         assert!(within(distance(backend, &vector_b, rid)).await > 0.9);
 
-        let data = table.data_store_for_test().clone();
+        let data = table.index_rows_for_test();
         let reopened = within(reopen(backend, field, &info, &data)).await;
         assert!(within(distance(&reopened, &vector_a, rid)).await < 0.1);
         assert!(within(distance(&reopened, &vector_b, rid)).await > 0.9);
@@ -314,8 +321,9 @@ async fn direct_set_returning_version_wins_after_parked_vector_put() {
     within(reached.notified()).await;
 
     let direct_row = row(field, &direct, label, 3);
-    let (created, direct_version) =
-        within(table.set_returning_version(rid, &direct_row)).await.unwrap();
+    let (created, direct_version) = within(table.set_returning_version(rid, &direct_row))
+        .await
+        .unwrap();
     assert!(!created);
     assert_eq!(within(table.get(rid)).await.unwrap(), direct_row);
     resume.notify_one();
@@ -325,7 +333,7 @@ async fn direct_set_returning_version_wins_after_parked_vector_put() {
     assert_eq!(within(table.get(rid)).await.unwrap(), direct_row);
     assert!(within(distance(backend, &direct, rid)).await < 0.1);
     assert!(within(distance(backend, &staged, rid)).await > 0.9);
-    let data = table.data_store_for_test().clone();
+    let data = table.index_rows_for_test();
     let reopened = within(reopen(backend, field, &info, &data)).await;
     assert!(within(distance(&reopened, &direct, rid)).await < 0.1);
     assert!(within(distance(&reopened, &staged, rid)).await > 0.9);
@@ -437,14 +445,20 @@ async fn direct_append_store_refusal_keeps_row_and_reopens_snapshot() {
     let backend = vector_backend(&backends);
     let initial = [1.0, 0.0, 0.0];
     let replacement = [0.0, 0.0, 1.0];
+    let logged_vector = [0.0, 1.0, 0.0];
     let rid = within(table.insert(&row(field, &initial, label, 1)))
         .await
         .unwrap();
     let info = table.info_store_for_test();
     within(backend.snapshot_now(&info)).await.unwrap();
+    let logged = within(table.insert(&row(field, &logged_vector, label, 3)))
+        .await
+        .unwrap();
 
     let mut writable_table = table.clone();
-    let failing = Arc::new(FailNextVectorDeltaSet::new(writable_table.info_store_for_test()));
+    let failing = Arc::new(FailNextVectorDeltaSet::new(
+        writable_table.info_store_for_test(),
+    ));
     writable_table.set_info_store_for_test(failing.clone());
     failing.arm();
     let result = within(writable_table.set(rid, &row(field, &replacement, label, 2))).await;
@@ -456,10 +470,11 @@ async fn direct_append_store_refusal_keeps_row_and_reopens_snapshot() {
     assert!(within(distance(backend, &replacement, rid)).await < 0.1);
 
     let info = writable_table.info_store_for_test();
-    let data = writable_table.data_store_for_test().clone();
+    let data = writable_table.index_rows_for_test();
     let reopened = within(reopen(backend, field, &info, &data)).await;
     assert!(within(distance(&reopened, &initial, rid)).await < 0.1);
     assert!(within(distance(&reopened, &replacement, rid)).await > 0.9);
+    assert!(within(distance(&reopened, &logged_vector, logged)).await < 0.1);
 }
 
 struct ResetVectorDeltaFailure;
@@ -486,6 +501,8 @@ async fn failed_commit_delta_then_direct_set_b_wins_after_reopen() {
     let rid = within(table.insert(&row(field, &initial, label, 1)))
         .await
         .unwrap();
+    let info = table.info_store_for_test();
+    within(backend.snapshot_now(&info)).await.unwrap();
     let (mut tx, _snapshot) = within(repo.begin_tx(IsolationLevel::Snapshot))
         .await
         .unwrap();
@@ -499,15 +516,20 @@ async fn failed_commit_delta_then_direct_set_b_wins_after_reopen() {
     let mut outcome = result.unwrap();
     assert_eq!(outcome.materialization, MaterializationState::Deferred);
     join_tail(&mut outcome).await;
-    assert_eq!(within(table.get(rid)).await.unwrap(), row(field, &staged, label, 2));
+    assert_eq!(
+        within(table.get(rid)).await.unwrap(),
+        row(field, &staged, label, 2)
+    );
+    // No later write has repaired anything yet.
+    assert!(within(distance(backend, &staged, rid)).await < 0.1);
+    assert!(within(distance(backend, &initial, rid)).await > 0.9);
 
     let direct_row = row(field, &direct, label, 3);
     assert!(!within(table.set(rid, &direct_row)).await.unwrap());
     assert_eq!(within(table.get(rid)).await.unwrap(), direct_row);
     assert!(within(distance(backend, &direct, rid)).await < 0.1);
     assert!(within(distance(backend, &staged, rid)).await > 0.9);
-    let info = table.info_store_for_test();
-    let data = table.data_store_for_test().clone();
+    let data = table.index_rows_for_test();
     let reopened = within(reopen(backend, field, &info, &data)).await;
     assert!(within(distance(&reopened, &direct, rid)).await < 0.1);
     assert!(within(distance(&reopened, &initial, rid)).await > 0.9);

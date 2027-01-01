@@ -892,6 +892,47 @@ pub async fn flip_generation(
     Ok(())
 }
 
+/// At open: remove the delta chunks the manifest counts as absorbed. A flip
+/// removes only what it absorbed itself, so chunks a publication left behind
+/// (interrupted, or one without prune) end here. A failure is logged only:
+/// replay skips these chunks.
+pub(crate) async fn prune_absorbed_deltas(
+    store: &Arc<dyn Store>,
+    keyspace: &str,
+    manifest: Option<&SnapshotManifest>,
+) {
+    let upto = manifest.map_or(0, |m| m.delta_applied_upto);
+    if upto == 0 {
+        return;
+    }
+    let removed = async {
+        let prefix = delta_scan_prefix(keyspace);
+        let mut stream = store.scan_prefix_stream(prefix.into(), MAINT_SCAN_BATCH);
+        let mut ops = Vec::new();
+        while let Some(batch) = stream.next().await {
+            for (key, _) in batch? {
+                let idx = std::str::from_utf8(key.as_ref())
+                    .ok()
+                    .and_then(|key| key.rsplit('.').next())
+                    .and_then(|idx| idx.parse::<u64>().ok());
+                if idx.is_some_and(|idx| idx < upto) {
+                    ops.push(KvOp::Remove(key));
+                }
+            }
+        }
+        drop(stream);
+        while !ops.is_empty() {
+            let rest = ops.split_off(ops.len().min(MAINT_SCAN_BATCH));
+            store.transact(std::mem::replace(&mut ops, rest)).await?;
+        }
+        Ok::<(), SnapshotError>(())
+    }
+    .await;
+    if let Err(e) = removed {
+        log::warn!("absorbed delta chunks of {keyspace} left in place: {e}");
+    }
+}
+
 /// Publish an absorption boundary and its companion without deleting any keys.
 pub(crate) async fn publish_manifest_without_prune(
     store: &Arc<dyn Store>,

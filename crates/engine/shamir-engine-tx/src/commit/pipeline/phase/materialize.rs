@@ -576,10 +576,30 @@ pub(crate) async fn apply_vector_graph_batch(
         )));
     }
 
+    // P0 index promote order: with the per-backend tickets of the DELTA half,
+    // the graph changes in turn — wait_turn BEFORE the backend's
+    // `enter_write`, the turn released ONLY after the bounded retry loop
+    // finishes. Without a ticket (the append failed, or the index is newer
+    // than the delta half) the change runs all the same: `put_row_vectors`
+    // looks at every row after it changed the graph.
+    //
+    // DEADLOCK-FREEDOM INDUCTION ARGUMENT (round-2 finding 2). One global
+    // total order on every (table token, backend descriptor id) pair:
+    // `apply_vector_delta_phase` reserves in it and `promote_vectors`
+    // promotes in it. RESERVATIONS DO BLOCK: an unreleased reserved index
+    // keeps the backend's turn below every LATER index. Only commits wait
+    // (direct writes and orphan promotions release without waiting), each
+    // visits its pairs in the same order and releases a pair's turn before
+    // it waits for the next, so a cycle of waits cannot form. Nobody holds a
+    // row lock here, and `put_row_vectors` takes none.
+    //
+    // A FAILED attempt must NEVER release the ticket before the retry loop
+    // ends (round-2 finding 1): a released turn lets a later chunk pass a
+    // change that is still to be retried.
     if let Some(tbl) = repo.table_by_token(token).await? {
         let mut backends = tbl.index2_registry().all_backends().await;
         backends.sort_by_key(|backend| backend.descriptor().id);
-        let mut tickets_by_backend: std::collections::BTreeMap<_, _> = tickets
+        let mut tickets: std::collections::BTreeMap<_, _> = tickets
             .into_iter()
             .map(|ticket| (ticket.backend_id(), ticket))
             .collect();
@@ -587,55 +607,50 @@ pub(crate) async fn apply_vector_graph_batch(
             if !matches!(backend.descriptor().kind, IndexKind::Vector(_)) {
                 continue;
             }
-            if let Some(ticket) = tickets_by_backend.remove(&backend.descriptor().id) {
+            let ticket = tickets.remove(&backend.descriptor().id);
+            if let Some(ticket) = &ticket {
                 ticket.wait_turn().await;
-                let mut applied = Err(DbError::Internal(
-                    "hnsw ordered promote: no attempt run".into(),
-                ));
-                for _ in 0..MATERIALIZE_ATTEMPTS.max(1) {
-                    #[cfg(any(test, feature = "test-util"))]
-                    if _tx_id != 0
-                        && FAIL_VECTOR_PROMOTE_ONCE_TX_ID.load(std::sync::atomic::Ordering::SeqCst)
-                            == _tx_id
-                        && FAIL_VECTOR_PROMOTE_ONCE_REMAINING
-                            .fetch_update(
-                                std::sync::atomic::Ordering::SeqCst,
-                                std::sync::atomic::Ordering::SeqCst,
-                                |remaining| remaining.checked_sub(1),
-                            )
-                            .is_ok()
-                    {
-                        applied = Err(DbError::Internal(format!(
-                            "injected TRANSIENT Phase 5d (hnsw graph promote) failure for tx {_tx_id}"
-                        )));
-                        continue;
-                    }
-                    applied = tbl
-                        .put_row_vectors(&backend, commit_version, vecs, deleted, None)
-                        .await;
-                    if applied.is_ok() {
-                        break;
-                    }
+            }
+            let mut applied = Err(DbError::Internal(
+                "hnsw ordered promote: no attempt run".into(),
+            ));
+            for _ in 0..MATERIALIZE_ATTEMPTS.max(1) {
+                // Round-2 finding 1 test injection: fail an attempt at the
+                // APPLY level, inside the retry loop while the turn is still
+                // HELD, so only the armed tx's first attempts fail.
+                #[cfg(any(test, feature = "test-util"))]
+                if _tx_id != 0
+                    && FAIL_VECTOR_PROMOTE_ONCE_TX_ID.load(std::sync::atomic::Ordering::SeqCst)
+                        == _tx_id
+                    && FAIL_VECTOR_PROMOTE_ONCE_REMAINING
+                        .fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |remaining| remaining.checked_sub(1),
+                        )
+                        .is_ok()
+                {
+                    applied = Err(DbError::Internal(format!(
+                        "injected TRANSIENT Phase 5d (hnsw graph promote) failure for tx {_tx_id}"
+                    )));
+                    continue;
                 }
+                applied = tbl
+                    .put_row_vectors(&backend, commit_version, vecs, deleted)
+                    .await;
                 if applied.is_ok() {
-                    if let Some(idx) = ticket.delta_idx() {
-                        backend.mark_delta_applied(idx);
-                    }
-                    ticket.release_turn();
-                    tbl.settle_orphan_vector_deltas(&backend, &[]).await?;
-                } else {
-                    // Drop records the unacknowledged rows before it releases
-                    // this turn, so the next ticket cannot pass unregistered work.
-                    drop(ticket);
+                    break;
                 }
-                applied?;
-            } else if !vecs.is_empty() || !deleted.is_empty() {
-                // Never apply a vector mutation without its pre-publish turn;
-                // another writer may already own a later reservation.
-                return Err(DbError::Internal(format!(
-                    "vector graph has no promote ticket for table {token}, backend {}",
-                    backend.descriptor().id
-                )));
+            }
+            // On failure the ticket drops here: its rows are on record before
+            // its turn is released.
+            applied?;
+            if let Some(idx) = ticket.as_ref().and_then(|ticket| ticket.delta_idx()) {
+                backend.mark_delta_applied(idx);
+            }
+            drop(ticket);
+            if let Err(e) = tbl.settle_orphan_vector_deltas(&backend).await {
+                log::warn!("abandoned vector delta of table {token} not settled: {e}");
             }
         }
     }

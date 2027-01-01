@@ -98,15 +98,14 @@ impl TableManager {
         // Reserve durability before planning. A failed append is reported only
         // after the graph planner has had its chance to apply the row image.
         let delta = if is_vector {
-            self.direct_delta(backend, rid, before, after, version).await
+            self.direct_delta(backend, rid, before, after, version)
+                .await
         } else {
             Ok(None)
         };
         let ops = match (before, after) {
             (None, Some(after)) => backend.plan_insert_tx(rid, after, None).await,
-            (Some(before), Some(after)) => {
-                backend.plan_update_tx(rid, before, after, None).await
-            }
+            (Some(before), Some(after)) => backend.plan_update_tx(rid, before, after, None).await,
             (Some(before), None) => backend.plan_delete_tx(rid, before, None).await,
             (None, None) => return Ok(()),
         };
@@ -117,25 +116,25 @@ impl TableManager {
             Err(error) => Err(Self::io_err(error)),
         };
 
-        match delta {
-            Ok(Some((idx, ticket))) => {
-                if let Err(error) = applied {
-                    ticket.release_turn();
-                    return Err(error);
-                }
-                backend.mark_delta_applied(idx);
-                ticket.release_turn();
-                backend.trigger_snapshot_check(&self.info_store);
-                Ok(())
-            }
-            Ok(None) => applied,
-            Err(error) => {
-                applied?;
-                Err(error)
-            }
+        // A ticket dropped before its acknowledgement leaves its chunk to
+        // `settle_pending_vector_deltas`.
+        applied?;
+        if let Some((idx, ticket)) = delta? {
+            backend.mark_delta_applied(idx);
+            drop(ticket);
+            backend.trigger_snapshot_check(&self.info_store);
         }
+        Ok(())
     }
 
+    /// Batched sibling of `index2_on_insert` —
+    /// takes a pre-fetched backend snapshot instead of calling
+    /// `all_backends()` itself. Lets a per-record loop hoist the
+    /// `all_backends()` walk (an `scc::HashMap` iteration) ABOVE the loop
+    /// and reuse the same list for every record, instead of re-walking the
+    /// registry once per record for a backend set that cannot change
+    /// mid-batch (no DDL can mutate the index2 registry concurrently with
+    /// an in-flight batch insert on the same table).
     async fn index2_on_insert_with_backends(
         &self,
         backends: &[Arc<dyn IndexBackend>],
@@ -429,6 +428,11 @@ impl TableManager {
             self.sorted_indexes
                 .apply_planned_ops(&sorted_ops, batch_version)
                 .await?;
+            // Hoist the `all_backends()` walk out of the per-record loop below —
+            // see `index2_on_insert_with_backends`'s doc: the backend set is
+            // stable for the duration of this batch, so re-walking the registry
+            // once per record (O(records × backends)) is pure waste versus
+            // walking it once and reusing the list (O(backends)).
             let index2_backends = self.index2_registry.all_backends().await;
             for (id, value) in pairs_iter() {
                 self.index2_on_insert_with_backends(&index2_backends, id, value, batch_version)
