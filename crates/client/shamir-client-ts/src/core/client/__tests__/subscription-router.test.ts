@@ -123,26 +123,114 @@ describe('SubscriptionRouter', () => {
     expect(received[0].kind).toBe('closed');
   });
 
-  it('caps earlyBuffer at 256 entries per sub (drop NEW)', () => {
+  it('caps earlyBuffer at 256 entries per sub and reports overflow after the prefix', async () => {
     const router = new SubscriptionRouter();
-    // Silence the console.warn the drop path emits.
-    const origWarn = console.warn;
-    console.warn = () => {};
-    try {
-      for (let i = 0; i < 257; i++) {
-        router.route({ push: 'event', sub: 99, seq: i });
-      }
-    } finally {
-      console.warn = origWarn;
+    for (let i = 0; i < 257; i++) {
+      router.route({ push: 'event', sub: 99, seq: i });
     }
+    const sent: unknown[] = [];
+    const client = {
+      executeWithTouch: async (_db: string, batch: object) => {
+        sent.push(batch);
+        return { results: {} };
+      },
+    } as unknown as import('../client.js').ShamirClient;
+    const handle = new SubscriptionHandle(99, router, client, 'shop', undefined, 512);
 
-    const received: SubscriptionEvent[] = [];
-    router.register(99, (ev) => received.push(ev));
+    // The early buffer retained the prefix; its dropped tail closes the handle
+    // with overflow only after all retained events have been yielded.
+    expect(handle.maxQueuedEvents).toBe(512);
+    expect(router.has(99)).toBe(false);
+    for (let seq = 0; seq < 256; seq += 1) {
+      await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq } });
+    }
+    await expect(handle.next()).rejects.toMatchObject({
+      name: 'SubscriptionOverflowError',
+      maxQueuedEvents: 512,
+    });
+    expect((router as unknown as { earlyOverflowSubs: Set<SubId> }).earlyOverflowSubs.size).toBe(0);
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
 
-    // 256 retained; the 257th (seq=256) was dropped on arrival.
-    expect(received).toHaveLength(256);
-    expect(received[0].seq).toBe(0);
-    expect(received[255].seq).toBe(255);
+    // Nothing after the gap is delivered, but the server-owned id can still
+    // be explicitly unsubscribed after this local overflow close.
+    router.route({ push: 'event', sub: 99, seq: 257 });
+    await handle.unsubscribe();
+    expect(router.has(99)).toBe(false);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('reports aggregate early overflow after the retained per-id prefix', async () => {
+    const router = new SubscriptionRouter();
+    for (let seq = 0; seq < 200; seq += 1) {
+      router.route({ push: 'event', sub: 4, seq });
+    }
+    // 200 + 4 * 206 fills the aggregate cap while each individual buffer
+    // remains below its per-sub cap; the next sub-4 frame is the lost tail.
+    for (let sub = 0; sub < 4; sub += 1) {
+      for (let seq = 0; seq < 206; seq += 1) {
+        router.route({ push: 'event', sub, seq });
+      }
+    }
+    router.route({ push: 'event', sub: 4, seq: 200 });
+    const handle = new SubscriptionHandle(4, router, undefined, undefined, undefined, 512);
+
+    for (let seq = 0; seq < 200; seq += 1) {
+      await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq } });
+    }
+    await expect(handle.next()).rejects.toMatchObject({
+      name: 'SubscriptionOverflowError',
+      maxQueuedEvents: 512,
+    });
+    router.route({ push: 'event', sub: 4, seq: 201 });
+    await expect(handle.next()).resolves.toMatchObject({ done: true });
+    expect(router.has(4)).toBe(false);
+  });
+
+  it('reports early byte-budget overflow to the later handle', async () => {
+    const router = new SubscriptionRouter();
+    const half = new Uint8Array(16 * 1024 * 1024);
+    router.route({ push: 'event', sub: 60, seq: 0, data: half });
+    router.route({ push: 'event', sub: 61, seq: 0, data: half });
+    router.route({ push: 'event', sub: 62, seq: 0, data: new Uint8Array(1) });
+    const handle = new SubscriptionHandle(62, router, undefined, undefined, undefined, 512);
+
+    await expect(handle.next()).rejects.toMatchObject({
+      name: 'SubscriptionOverflowError',
+      maxQueuedEvents: 512,
+    });
+    expect(router.has(62)).toBe(false);
+    expect((router as unknown as { earlyBytes: number }).earlyBytes).toBe(32 * 1024 * 1024);
+  });
+
+  it('drops early overflow marks on end and preserves retained prefix then detach', async () => {
+    const router = new SubscriptionRouter();
+    router.route({ push: 'event', sub: 102, seq: 0 });
+    for (let seq = 1; seq <= 256; seq += 1) {
+      router.route({ push: 'event', sub: 102, seq });
+    }
+    const lost = new Error('connection lost');
+    router.end(lost);
+    const handle = new SubscriptionHandle(102, router, undefined, undefined, undefined, 512);
+    for (let seq = 0; seq <= 255; seq += 1) {
+      await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq } });
+    }
+    await expect(handle.next()).rejects.toMatchObject({
+      name: 'SubscriptionOverflowError',
+      maxQueuedEvents: 512,
+    });
+    expect((router as unknown as { earlyOverflowSubs: Set<SubId> }).earlyOverflowSubs.size).toBe(0);
+  });
+
+  it('clear() removes overflow marks and ends a later registered handle quietly', async () => {
+    const router = new SubscriptionRouter();
+    for (let seq = 0; seq <= 256; seq += 1) {
+      router.route({ push: 'event', sub: 101, seq });
+    }
+    router.clear();
+    const handle = new SubscriptionHandle(101, router, undefined, undefined, undefined, 512);
+    router.route({ push: 'event', sub: 101, seq: 257 });
+    await expect(handle.next()).resolves.toMatchObject({ done: false, value: { seq: 257 } });
+    expect((router as unknown as { earlyOverflowSubs: Set<SubId> }).earlyOverflowSubs.size).toBe(0);
   });
 
   it('clear() wipes all state', () => {
@@ -214,7 +302,7 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
     expect(received[203].seq).toBe(203);
   });
 
-  it('delivers the queued Gap before the terminal and never resurrects the sub', async () => {
+  it('delivers the queued Gap before server Closed rejects and never resurrects the sub', async () => {
     const router = new SubscriptionRouter();
     // Gap then Closed buffered before registration (report 451 §3).
     router.route(pushFromLiteral(GAP_HEX)); // sub 1 seq100 gap_at50
@@ -227,14 +315,16 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
     // The first registration flushes the queue into the handle; a SECOND
     // registration of the same sub afterwards must not resurrect it.
     router.register(1, (ev) => seen.push('router:' + ev.kind));
-    await consumer;
-    // The terminal Closed is NOT delivered as an event; the queued Gap
-    // was delivered first (not erased), then the stream ended.
+    await expect(consumer).rejects.toMatchObject({
+      name: 'SubscriptionEndedError',
+      reason: { kind: 'closed', seq: 100 },
+    });
+    // The terminal Closed is NOT delivered as an event; the queued Gap was delivered first.
     expect(seen).toEqual(['gap']);
-    expect(await handle.next().then((r) => r.done)).toBe(true);
+    expect(await handle.next()).toEqual({ value: undefined, done: true });
   });
 
-  it('retains one early terminal beyond the per-id frame cap', async () => {
+  it('retains early Closed beyond the per-id frame cap, then rejects after draining', async () => {
     const router = new SubscriptionRouter();
     for (let seq = 0; seq < 256; seq += 1) router.route({ push: 'event', sub: 8000, seq });
     router.route({ push: 'closed', sub: 8000, seq: 256 });
@@ -244,7 +334,10 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
       const step = await handle.next();
       expect(step).toMatchObject({ done: false, value: { seq, kind: 'event' } });
     }
-    expect(await handle.next()).toEqual({ value: undefined, done: true });
+    await expect(handle.next()).rejects.toMatchObject({
+      name: 'SubscriptionEndedError',
+      reason: { kind: 'closed', seq: 256 },
+    });
     expect((router as unknown as { earlyFrames: number }).earlyFrames).toBe(0);
     expect((router as unknown as { earlyBytes: number }).earlyBytes).toBe(0);
   });
@@ -344,8 +437,9 @@ describe('SubscriptionRouter, late events and the early budget', () => {
     expect(sizeOf(router)).toBe(2);
     router.register(1, () => {});
     router.route({ push: 'event', sub: 3, seq: 1, data: new Uint8Array(1) });
+    router.route({ push: 'event', sub: 4, seq: 0, data: new Uint8Array(1) });
     expect(sizeOf(router)).toBe(2);
-    expect(router.earlyDropped).toBe(1);
+    expect(router.earlyDropped).toBe(2);
   });
 });
 

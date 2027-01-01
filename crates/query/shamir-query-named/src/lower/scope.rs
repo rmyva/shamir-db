@@ -12,6 +12,8 @@ use crate::{NamedError, NamedErrorKind};
 pub(super) struct Scope<'s> {
     /// The repository whose dictionary the field names belong to.
     pub(super) repo: &'s str,
+    /// Whether an unknown name matches nothing or has to exist; every operation
+    /// of a batch sets it.
     pub(super) usage: NameUse,
     /// Inside a subscription: it lives on, so its names have to exist.
     pub(super) subscription: bool,
@@ -44,10 +46,10 @@ pub(super) enum Operand {
 }
 
 impl<'s> Scope<'s> {
-    pub(super) fn root(usage: NameUse) -> Self {
+    pub(super) fn root() -> Self {
         Self {
             repo: MAIN,
-            usage,
+            usage: NameUse::Read,
             subscription: false,
             comparison: false,
             operand: Operand::Outside,

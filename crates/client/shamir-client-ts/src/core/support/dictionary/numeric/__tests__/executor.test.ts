@@ -4,14 +4,16 @@ import { describe, expect, it } from 'vitest';
 import { createNumericExecutor, decodeReplResponse, encodeReplRequest } from '../../../../../numeric.js';
 import { migrationFloat as float } from '../../../../builders/admin/schema-migration/model/float.js';
 import { filter } from '../../../../builders/read/filter.js';
+import { Batch } from '../../../../builders/write/batch.js';
 import { Query } from '../../../../builders/read/query.js';
+import * as select from '../../../../builders/read/select.js';
 import { insert, upsert } from '../../../../builders/write/write.js';
 import { sliceCodec } from '../../../wire-dict/adapters/slice-codec.js';
 import { StrictReader } from '../../../wire-dict/primitives/reader.js';
 import { WireWriter } from '../../../wire-dict/primitives/writer.js';
 import { REQUEST_DEPTH_BUDGET } from '../../../wire-dict/primitives/slice-depth.js';
 import { encodeDbResponse } from '../../../wire-dict/root/response.js';
-import { INC } from './fixtures.js';
+import { INC, cacheWith } from './fixtures.js';
 
 const response = (records: unknown[]) => encodeDbResponse({
   kind: 'batch',
@@ -39,6 +41,21 @@ describe('createNumericExecutor', () => {
     expect(seen).toEqual(['interner_dump', 'from']);
     expect(reply.id).toBe('mine');
     expect(reply.results['r']?.records).toEqual([{ age: 30 }]);
+  });
+
+  it('refuses a grouping label collision without sending the batch', async () => {
+    let sent = 0;
+    const executor = createNumericExecutor({
+      async execute() {
+        sent += 1;
+        return response([]);
+      },
+    }, cacheWith(['address', 'city']));
+    const query = Query.from('users').select([select.countAll('city')]).groupBy(['address', 'city']).build();
+    await expect(executor.execute('app', Batch.create().add('grouped', query).build())).rejects.toMatchObject({
+      name: 'WireStrictError', kind: 'invalid-shape',
+    });
+    expect(sent).toBe(0);
   });
 
   it('an error reply is thrown with its code', async () => {

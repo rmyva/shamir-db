@@ -217,12 +217,16 @@ export declare class ShamirClient {
   /**
    * Take the pushes of subscription `subId`, granted by an `execute` of
    * this client, the ones that arrived before included. At most 256 wait;
-   * a further one is dropped and the connection keeps being read.
+   * a further one is dropped and the connection keeps being read. With
+   * `strict: true`, losing a push ends this subscription after its retained
+   * prefix drains; `strict: false` or omitted keeps the lossy stream open.
    */
-  openSubscription(subId: bigint): void
+  openSubscription(subId: bigint, strict?: boolean | undefined | null): void
   /**
    * The next push of an open subscription, or `null` once it was closed
-   * here. Rejects when the connection ended under it.
+   * here. In strict mode, a local overflow frame (`kind: 'overflow'`,
+   * `seq: 0n`) follows the retained prefix when a push was lost. Rejects
+   * when the connection ended under it.
    */
   nextPush(subId: bigint): Promise<PushFrame | null>
   /**
@@ -608,11 +612,11 @@ export interface ConnectWsBrowserOptions {
 
 /** One push of a subscription; `data` is the numeric `SubscriptionData`. */
 export interface PushFrame {
-  /** `'event'`, `'gap'`, `'slow_consumer'`, `'ready'` or `'closed'`. */
+  /** `'event'`, `'gap'`, `'slow_consumer'`, `'ready'`, `'closed'` or `'overflow'`. */
   kind: string
   /** Position in the subscription; a jump means pushes were dropped here. */
   seq: bigint
-  /** Payload of an `event` push. */
+  /** Payload of an `event` push; absent for `overflow`. */
   data?: Buffer
   /** First version missed, on a `gap` push. */
   gapAt?: bigint

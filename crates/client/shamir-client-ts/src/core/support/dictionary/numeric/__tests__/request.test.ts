@@ -8,6 +8,8 @@ import { Query } from '../../../../builders/read/query.js';
 import { filter } from '../../../../builders/read/filter.js';
 import * as select from '../../../../builders/read/select.js';
 import { wantedNames } from '../session.js';
+import { shapeReadQuery } from '../select-slots.js';
+import { planRead } from '../request-plan.js';
 import { cacheWith, encode, execute, wire } from './fixtures.js';
 
 const RUST = '../../../../../../../../query/shamir-query-types/src/';
@@ -44,9 +46,49 @@ describe('select output slots', () => {
     expect(Number(query.group_by.having.field['0'])).toBe(1);
   });
 
-  it('a duplicate public label is refused locally', () => {
+  it('duplicate selected field labels still report a select refusal', () => {
     const twice = Query.from('t').select([select.field('a'), select.field(['b', 'a'])]).build();
     expect(() => wire(execute({ g: twice }), cacheWith(['a', 'b']))).toThrow(/duplicate output label/);
+  });
+
+  it('two colliding group keys are refused at the later key', () => {
+    const repeated = Query.from('users').select([select.countAll()])
+      .groupBy(['home', 'city'], ['work', 'city']).build();
+    expect(() => planRead({ ...repeated })).toThrow(/group_by\.fields\[1\]: another column has the label/);
+    expect(() => wire(execute({ g: repeated }), cacheWith(['home', 'city', 'work'])))
+      .toThrow(/another column has the label/);
+
+    const selected = Query.from('users').select([select.countAll('city')]).groupBy(['address', 'city']).build();
+    expect(() => planRead({ ...selected })).toThrow(/group_by\.fields\[0\]/);
+    expect(() => wire(execute({ g: selected }), cacheWith(['address', 'city'])))
+      .toThrow(/select the key as a field/);
+  });
+
+  it('indexes complete selected paths once, first slot wins, and dots are path-sensitive', () => {
+    const query = Query.from('users').select([
+      select.field(['a.b'], 'literal_dot'), select.field(['a', 'b'], 'first'), select.field(['a', 'b'], 'again'),
+    ]).groupBy(['a', 'b'], ['c', 'd']).build();
+    expect(shapeReadQuery({ ...query }).query['group_by']).toMatchObject({ output_slots: [1, 3] });
+    const repeated = Query.from('users').select([
+      select.field(['a', 'b'], 'first'), select.field(['a', 'b'], 'second'),
+    ]).groupBy(['a', 'b']).build();
+    expect(shapeReadQuery({ ...repeated }).query['group_by']).toMatchObject({ output_slots: [0] });
+  });
+
+  it('slot aliases keep the two group-by values separately addressable', () => {
+    const grouped = Query.from('users').select([
+      select.field(['home', 'city'], 'home_city'),
+      select.field(['work', 'city'], 'work_city'),
+      select.countAll(),
+    ]).groupBy(['home', 'city'], ['work', 'city']).build();
+    const queries = wire(execute({
+      grouped,
+      home: Query.from('users').where(filter.eq('city', filter.queryRef('grouped', '[].home_city'))).build(),
+      work: Query.from('users').where(filter.eq('city', filter.queryRef('grouped', '[].work_city'))).build(),
+    }), cacheWith(['home', 'city', 'work']))['batch'].queries;
+    expect(queries['0'].op.group_by.output_slots.map(Number)).toEqual([0, 1]);
+    expect(queries['1'].op.where.value.steps).toEqual(['all', { projectedColumn: 0n }]);
+    expect(queries['2'].op.where.value.steps).toEqual(['all', { projectedColumn: 1n }]);
   });
 });
 
