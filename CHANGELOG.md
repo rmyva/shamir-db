@@ -227,6 +227,8 @@ What changed for those who built from source before is in
   server, a receipt from a later format than the target, and an owner whose account cannot be read. A dump
   file that is swapped while it is read is refused with `InputChanged`. `logical-export` no longer refuses a
   database because another one has functions or validators (#2871).
+- Replication: the status of a replica names a version of the leader only when its rows can be read.
+  It was a moment ahead, so a program that waited for a version could then read old rows (#2878).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).
