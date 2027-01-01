@@ -1,6 +1,5 @@
-//! The repositories of a request and whether it only reads, from its JSON: a
-//! port of `collectReposDeep` (`dictionary-execute.ts`), `readsOnly` and
-//! `fencedRepo` (`numeric/session.ts`).
+//! The repositories of a request, from its JSON: a port of `collectReposDeep`
+//! (`dictionary-execute.ts`) and `fencedRepo` (`numeric/session.ts`).
 
 use shamir_collections::TSet;
 
@@ -111,30 +110,4 @@ fn addressed(members: Members<'_>) -> Option<&str> {
             .any(|op| members.get(op).is_some())
             .then_some(MAIN)
     })
-}
-
-/// Whether a request writes nothing at any depth. Only then may a name nobody
-/// has written stay unknown; a subscription has its own rule.
-pub(super) fn reads_only(root: &Json) -> Result<bool, NamedError> {
-    match root.get("batch").and_then(|batch| batch.get("queries")) {
-        Some(queries) => all_read(queries, &Place::ROOT),
-        None => Ok(true),
-    }
-}
-
-fn all_read(queries: &Json, at: &Place<'_>) -> Result<bool, NamedError> {
-    for (alias, entry) in queries.members().into_iter().flat_map(Members::iter) {
-        let nested = entry.get("batch").or_else(|| entry.get("for_each"));
-        let reads = match nested {
-            Some(body) => match body.get("queries") {
-                Some(queries) => all_read(queries, &at.key(alias)?)?,
-                None => true,
-            },
-            None => entry.get("from").is_some() || entry.get("subscribe").is_some(),
-        };
-        if !reads {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }

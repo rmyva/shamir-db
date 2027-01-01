@@ -89,6 +89,16 @@ const entries: readonly RefusedCase[] = [
     from: 'users',
     select: { items: [{ type: 'field', path: ['name'] }, { type: 'field', path: ['address', 'name'] }], distinct: false },
   }, '.select.items[1]'),
+  entry('grouping keys with the same implicit label', {
+    from: 'users',
+    select: { items: [{ type: 'count_all' }], distinct: false },
+    group_by: { fields: [['home', 'city'], ['work', 'city']] },
+  }, '.group_by.fields[1]'),
+  entry('grouping key named like the count', {
+    from: 'users',
+    select: { items: [{ type: 'count_all', alias: 'city' }], distinct: false },
+    group_by: { fields: [['address', 'city']] },
+  }, '.group_by.fields[0]'),
   passed(entry('number for a column label', {
     from: 'users', select: { items: [{ type: 'count_all', alias: 0 }], distinct: false },
   }, '.select.items[0].alias')),

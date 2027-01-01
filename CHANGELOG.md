@@ -60,6 +60,12 @@ What changed for those who built from source before is in
 
 - **Reply account names.** Key-administration replies append optional `user` with the stored account name; legacy replies remain accepted.
 
+### Grouped-read output labels
+- TypeScript and Node now reject duplicate grouping labels, as Rust already did. Select the keys with distinct aliases instead. (#2865)
+- mcp-jack: a read beside a write in one request no longer registers the field names it only reads, and
+  needs no right to write for them; a name nobody has written matches nothing there, as in a request that
+  only reads and as in the TypeScript client (#2865).
+
 ### mcp-jack: guide, specification and live tests
 - The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
   experimental listener on to the first request of an agent with the least rights, and tells what
@@ -249,6 +255,11 @@ What changed for those who built from source before is in
   against, also when a rename gives the name to another one in between; before, it could leave
   a record lock in the other repository for ever. A COMMIT whose future is dropped before its
   first poll releases the locks of the transaction (#2868).
+- Filters: a decimal stored in a record is compared with a whole column of an earlier result as with
+  one value of it. `IN` did not find `1.50` in a column with `1.5`, and `NOT IN` gave the row (#2864).
+  The same for `contains_any`, `contains_all` and lists. In both `contains` filters a column
+  (`[].field`) now stands for its values, not for one list; `contains_all` is not met when a row of the
+  column lacks the field.
 - Plain `CREATE TABLE` and `CREATE REPO … TABLES (…)` open their table stores before answering, under repository write admission, so the first read does not incur the cold open. A store-open failure after catalog persistence is logged and leaves the normal lazy retry path available (#2859).
 - A `dictionary_mismatch` retry follows each client's refusal rules; a marker
   is not needed for every safe retry. For a batch containing a `call`, only the

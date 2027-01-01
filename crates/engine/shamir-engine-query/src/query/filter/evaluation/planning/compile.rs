@@ -253,19 +253,11 @@ fn compile_non_pattern(filter: &Filter) -> Result<FilterNode, String> {
         },
         Filter::In { field, values } => match compile_leaf_target(field)? {
             LeafTarget::Source(field_path) => compile_in_node(field_path, values, false),
-            LeafTarget::Output(slot) => FilterNode::OutputIn {
-                slot,
-                values: values.to_vec(),
-                negate: false,
-            },
+            LeafTarget::Output(slot) => compile_output_in_node(slot, values, false),
         },
         Filter::NotIn { field, values } => match compile_leaf_target(field)? {
             LeafTarget::Source(field_path) => compile_in_node(field_path, values, true),
-            LeafTarget::Output(slot) => FilterNode::OutputIn {
-                slot,
-                values: values.to_vec(),
-                negate: true,
-            },
+            LeafTarget::Output(slot) => compile_output_in_node(slot, values, true),
         },
         Filter::Contains { field, value } => FilterNode::Contains {
             field_path: compile_source_keys(field)?,
@@ -410,6 +402,22 @@ fn build_index_expr(
     })
 }
 
+/// Build an output-slot `$in` / `$nin` node. Literals are hoisted and
+/// `All` column references reuse a lazy set just like source-field `In`.
+fn compile_output_in_node(
+    slot: shamir_query_types::read::OutputSlot,
+    values: &[FilterValue],
+    negate: bool,
+) -> FilterNode {
+    FilterNode::OutputIn {
+        slot,
+        values: values.to_vec(),
+        pre_resolved: values.iter().map(filter_value_to_query).collect(),
+        ref_column_sets: std::sync::OnceLock::new(),
+        negate,
+    }
+}
+
 /// Build a compiled `$in` / `$nin` node.
 ///
 /// If ALL `values` are literals (Null/Bool/Int/Float/String/Binary) we
@@ -425,18 +433,16 @@ fn compile_in_node(path: CompactPath, values: &[FilterValue], negate: bool) -> F
     if resolved.iter().all(Option::is_some) {
         // Fast path: all literals → HashSet.
         let set: TSet<QueryValue> = resolved.into_iter().flatten().collect();
-        // Prepartition once (#2724): does the set contain a Dec/Big member?
-        // Only then can a missed Int/F64 probe still match via the exact
-        // numeric fallback at eval time; without one the fallback scan is
-        // skipped on every fast miss.
-        let has_dec_big = set
-            .iter()
-            .any(|v| matches!(v, QueryValue::Dec(_) | QueryValue::Big(_)));
+        // Prepartition Dec and Big independently: text/Dec needs exact decimal
+        // parsing, while Int/F64 exact fallback can use either numeric type.
+        let has_dec = set.iter().any(|v| matches!(v, QueryValue::Dec(_)));
+        let has_big = set.iter().any(|v| matches!(v, QueryValue::Big(_)));
         FilterNode::InSet {
             field_path: path,
             values: set,
             negate,
-            has_dec_big,
+            has_dec,
+            has_big,
         }
     } else {
         // Fallback: mixed literals + dynamic values → linear scan.
@@ -460,18 +466,20 @@ fn compile_contains_any_node(path: CompactPath, values: &[FilterValue]) -> Filte
     if resolved.iter().all(Option::is_some) {
         let set: TSet<QueryValue> = resolved.into_iter().flatten().collect();
         // Prepartition once (#2724) — see `compile_in_node`.
-        let has_dec_big = set
-            .iter()
-            .any(|v| matches!(v, QueryValue::Dec(_) | QueryValue::Big(_)));
+        let has_dec = set.iter().any(|value| matches!(value, QueryValue::Dec(_)));
+        let has_big = set.iter().any(|value| matches!(value, QueryValue::Big(_)));
         FilterNode::ContainsAnySet {
             field_path: path,
             values: set,
-            has_dec_big,
+            has_dec,
+            has_big,
         }
     } else {
         FilterNode::ContainsAny {
             field_path: path,
             values: values.to_vec(),
+            pre_resolved: resolved,
+            ref_column_sets: std::sync::OnceLock::new(),
         }
     }
 }
@@ -485,9 +493,7 @@ fn compile_contains_all_node(path: CompactPath, values: &[FilterValue]) -> Filte
     let resolved: Vec<Option<QueryValue>> = values.iter().map(filter_value_to_query).collect();
     if resolved.iter().all(Option::is_some) {
         let set: TSet<QueryValue> = resolved.into_iter().flatten().collect();
-        // Prepartition once (#2724): hoist the Dec/Big member positions out
-        // of the per-record scan — `contains_all_scan` used to rebuild them
-        // from all M requirements on every row.
+        // Prepartition once (#2724): hoist Dec/Big positions out of each row.
         let dec_big_positions = dec_big_members(&set);
         FilterNode::ContainsAllSet {
             field_path: path,
@@ -498,6 +504,8 @@ fn compile_contains_all_node(path: CompactPath, values: &[FilterValue]) -> Filte
         FilterNode::ContainsAll {
             field_path: path,
             values: values.to_vec(),
+            pre_resolved: resolved,
+            ref_column_sets: std::sync::OnceLock::new(),
         }
     }
 }

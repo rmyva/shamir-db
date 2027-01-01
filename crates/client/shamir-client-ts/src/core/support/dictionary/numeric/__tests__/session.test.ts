@@ -426,8 +426,9 @@ describe('NumericSession translating once and remembering refusals', () => {
     });
     expect(server.log).toEqual(['dump main']);
     expect(absent).toEqual(new Set(['source_only', 'unprojected']));
+    // Unknown names count down in their order: `source_only` has the first id.
     expect(lowered?.batch.queries['1'].op.batch.queries['0'].op.where.field)
-      .toEqual([NEVER_ISSUED_FIELD_ID]);
+      .toEqual([NEVER_ISSUED_FIELD_ID - 1n]);
     expect(cache.fieldMap('app', 'main')?.getId('source_only')).toBeUndefined();
     expect(cache.fieldMap('app', 'main')?.getId('unprojected')).toBeUndefined();
   });

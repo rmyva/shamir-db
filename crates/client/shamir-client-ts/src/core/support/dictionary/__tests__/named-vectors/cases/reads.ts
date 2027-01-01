@@ -113,6 +113,19 @@ const reference = (name: string, steps: readonly string[], source: () => Query, 
 const inner = (): Batch => Batch.create().add('found', users().where(filter.gte('age', filter.param('least'))));
 
 const references: readonly NamedCase[] = [
+  {
+    name: 'read grouped city keys under distinct aliases',
+    covers: ['BatchOp:from', 'FilterValue:QueryRef', 'NavStep:All', 'NavStep:ProjectedColumn'],
+    dictionary: 'empty',
+    request: () => executing(Batch.create()
+      .add('grouped', users().select([
+        select.field(['home', 'city'], 'home_city'),
+        select.field(['work', 'city'], 'work_city'),
+        select.countAll(),
+      ]).groupBy(['home', 'city'], ['work', 'city']))
+      .add('home', users().where(filter.eq('city', filter.queryRef('grouped', '[].home_city'))))
+      .add('work', users().where(filter.eq('city', filter.queryRef('grouped', '[].work_city'))))),
+  },
   reference('of a field of a row', ['Index', 'Field'], users, '[0].age'),
   reference('of a column', ['All', 'ProjectedColumn'], () => users().select([select.field('age', 'years')]), '[].years'),
   reference('of the record ids', ['All', 'Identity'], users, '[]._id'),

@@ -214,13 +214,13 @@ is less, while `ne` and `not_in` find it. Smaller numbers are compared with a pl
 
 `wanted()` lists, per repository, every field name and its use.
 
-1. `Read`: the whole request only reads. A name without an id becomes a reserved id no dictionary issues, one
-   for each name of a repository, so it matches nothing.
-2. `Write`: something in the request writes, so all of its names count as written, as the clients do it. The
-   caller registers the missing ones under the rights of the user. A name that still has no id is refused by
-   `encode` with its place. A name no dictionary takes is refused by `parse`: an empty one, `*`, one with a
-   NUL or with more than 256 bytes. How many names one request may register is for the caller to decide; here
-   only the limits of section 2 bound them.
+1. `Read`: only operations that read, or a condition `when`, have the name. A name without an id becomes a
+   reserved id no dictionary issues, one for each name of a repository, so it matches nothing.
+2. `Write`: an operation that writes has the name. An operation that reads beside it does not register its own
+   names, as in the TypeScript client. The caller registers the missing ones under the rights of the user. A
+   name that still has no id is refused by `encode` with its place. A name no dictionary takes is refused by
+   `parse`: an empty one, `*`, one with a NUL or with more than 256 bytes. How many names one request may
+   register is for the caller to decide; here only the limits of section 2 bound them.
 3. Names in a subscription are always `Write`: it is compiled once and would never match a name registered
    later.
 4. A read of the full history asks for `_version` and `_ts` too: the server adds these members only when they
