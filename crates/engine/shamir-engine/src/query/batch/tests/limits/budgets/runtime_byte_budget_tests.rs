@@ -114,9 +114,9 @@ fn estimator_exact_scalars_containers_and_binary_records() {
     // + empty corrupt-records list shell 24.
     assert_eq!(ResultSize::result(&QueryResult::default()), 80);
     let large_typed = QueryRecord::TypedReply(Box::new(TypedReplyDto::ChangesSinceResponse(
-        ChangesSinceResponse {
-            changes_since: u64::MAX,
-            events: vec![ChangesSinceEvent {
+        ChangesSinceResponse::new(
+            u64::MAX,
+            vec![ChangesSinceEvent {
                 repo: "r".repeat(2048),
                 commit_version: u64::MAX,
                 tx_id: u64::MAX,
@@ -130,11 +130,11 @@ fn estimator_exact_scalars_containers_and_binary_records() {
                     value: Some(vec![2; 16_384]),
                 }],
             }],
-            gap_at: Some(u64::MAX),
-            visible_through: Some(u64::MAX),
-            lineage_id: None,
-            history_epoch: None,
-        },
+            Some(u64::MAX),
+            Some(u64::MAX),
+            None,
+            None,
+        ),
     )));
     let typed_result = QueryResult::records_only(vec![large_typed.clone()]);
     let encoded_size = rmp_serde::to_vec_named(&large_typed).unwrap().len() as u64;

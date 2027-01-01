@@ -54,6 +54,9 @@ function replay(what) {
   assert.ok(next !== undefined, `unexpected native ${what}`);
   if (next instanceof Error) throw next;
   if (typeof next === 'function') return next();
+  if (next === 'grant_identity') {
+    return Buffer.from('8103810084000001810081019191168200d920303031313232333334343535363637373838393961616262636364646565666605cfffffffffffffffff02900400', 'hex');
+  }
   return Buffer.from(typeof next === 'string' ? replies.get(next) : next);
 }
 class NativeClient {
@@ -150,6 +153,21 @@ test('the documented quick start lowers to the committed request bytes', async (
   );
   assert.equal(resp.id, 'r');
   assert.deepStrictEqual(resp.results.r.records, [{ _id: ID1, id: 'a', qty: 1 }]);
+});
+
+test('projects optional subscription grant identity without losing u64 precision', async () => {
+  const { Batch, subscribe } = await builders();
+  const client = start('grant_identity');
+  const response = await client.execute('shop', Batch.create('identity')
+    .add('sub', subscribe({ table: 'items' }))
+    .build());
+  assert.deepStrictEqual(response.results.sub.value, {
+    subscriptionGrant: true,
+    sourcesCount: 1n,
+    sub: 7,
+    lineageId: '00112233445566778899aabbccddeeff',
+    historyEpoch: MAX_U64,
+  });
 });
 
 test('replies come back with names: rows with ids, projection, grant', async () => {
@@ -834,11 +852,12 @@ test('a signal ends a call as in TypeScript', async () => {
   const { Batch, ddl } = await builders();
   const write = () => Batch.create('mk').add('mk', ddl.createDb('shop')).build();
   const early = new AbortController();
-  early.abort('too late');
+  const reason = { marker: 'abort reason identity' };
+  early.abort(reason);
   const client = await connected(() => new Promise(() => {}));
   const aborted = error => error instanceof wrapper.ShamirAbortError && error.name === 'AbortError';
   await assert.rejects(client.execute('default', write(), undefined, { signal: early.signal }),
-    error => aborted(error) && error.reason === 'too late' && !error.unknownOutcome);
+    error => aborted(error) && error.reason === reason && !error.unknownOutcome);
   await assert.rejects(client.cancelTx('shop', 1, { signal: early.signal }), aborted);
   assert.equal(sent.length, 0);
 

@@ -9,13 +9,17 @@ use tokio::io::{AsyncReadExt, DuplexStream};
 use crate::client::{LifecycleHooks, TestRequestFrame};
 use crate::{Client, IsolationLevel, Transaction, TxOpened};
 
-const OPENED: TxOpened = TxOpened {
-    tx_handle: 41,
-    snapshot_version: 1,
-    isolation: IsolationLevel::Snapshot,
-    idle_timeout_secs: Some(30),
-    lifetime_secs: Some(300),
-};
+#[test]
+fn tx_opened_constructor_preserves_every_reply_field() {
+    let opened = TxOpened::new(41, 7, IsolationLevel::Serializable, Some(30), Some(300));
+    assert_eq!(opened.tx_handle, 41);
+    assert_eq!(opened.snapshot_version, 7);
+    assert_eq!(opened.isolation, IsolationLevel::Serializable);
+    assert_eq!(opened.idle_timeout_secs, Some(30));
+    assert_eq!(opened.lifetime_secs, Some(300));
+}
+
+const OPENED: TxOpened = TxOpened::new(41, 1, IsolationLevel::Snapshot, Some(30), Some(300));
 
 struct Peer {
     requests: DuplexStream,
@@ -100,13 +104,7 @@ async fn tx_begin_preserves_advertised_timing_for_opened_and_scoped_transactions
         assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
         peer.reply(
             rid,
-            DbResponse::TxOpened {
-                tx_handle: 41,
-                snapshot_version: 1,
-                isolation: "snapshot".into(),
-                idle_timeout_secs: Some(30),
-                lifetime_secs: Some(300),
-            },
+            DbResponse::tx_opened(41, 1, "snapshot", Some(30), Some(300)),
         )
         .await;
         peer.expect_rollback().await;
@@ -115,13 +113,7 @@ async fn tx_begin_preserves_advertised_timing_for_opened_and_scoped_transactions
         assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
         peer.reply(
             rid,
-            DbResponse::TxOpened {
-                tx_handle: 41,
-                snapshot_version: 1,
-                isolation: "snapshot".into(),
-                idle_timeout_secs: Some(30),
-                lifetime_secs: Some(300),
-            },
+            DbResponse::tx_opened(41, 1, "snapshot", Some(30), Some(300)),
         )
         .await;
         peer.expect_rollback().await;
@@ -154,32 +146,14 @@ async fn legacy_tx_opened_keeps_optional_timing_absent_for_opened_and_scoped_tra
     let server = async {
         let (rid, request) = peer.request().await;
         assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
-        peer.reply(
-            rid,
-            DbResponse::TxOpened {
-                tx_handle: 41,
-                snapshot_version: 1,
-                isolation: "snapshot".into(),
-                idle_timeout_secs: None,
-                lifetime_secs: None,
-            },
-        )
-        .await;
+        peer.reply(rid, DbResponse::tx_opened(41, 1, "snapshot", None, None))
+            .await;
         peer.expect_rollback().await;
 
         let (rid, request) = peer.request().await;
         assert!(matches!(request, DbRequest::TxBegin { .. }), "{request:?}");
-        peer.reply(
-            rid,
-            DbResponse::TxOpened {
-                tx_handle: 41,
-                snapshot_version: 1,
-                isolation: "snapshot".into(),
-                idle_timeout_secs: None,
-                lifetime_secs: None,
-            },
-        )
-        .await;
+        peer.reply(rid, DbResponse::tx_opened(41, 1, "snapshot", None, None))
+            .await;
         peer.expect_rollback().await;
         peer.expect_ping().await;
     };

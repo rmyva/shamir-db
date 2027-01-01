@@ -448,7 +448,8 @@ mod disk_crash {
     /// in-memory `clean_then_rearm_survives_mode_switch`): an Armed record
     /// survives a switch to `durable` serving, and an UNCLEAN restart under
     /// the new durable mode STILL bumps the epoch (exactly old+1, lineage
-    /// unchanged) — the served tail is gone regardless of the current mode.
+    /// stable for this non-restore operation) — the served tail is gone
+    /// regardless of the current mode.
     /// A second unclean reopen bumps again (+2): the obligation persists
     /// until a clean shutdown.
     #[test]
@@ -481,7 +482,7 @@ mod disk_crash {
             let identity = repo.repo_identity().await.unwrap();
             assert_eq!(
                 identity.lineage_id, before.lineage_id,
-                "the bump must NEVER change the lineage"
+                "a non-restore epoch bump must preserve lineage"
             );
             assert_eq!(
                 identity.history_epoch,
@@ -508,8 +509,8 @@ mod disk_crash {
 
     /// CRASH BOUNDARY (i): crash between arming and the first serve. The
     /// Armed record survives the reopen; each fresh repo instance bumps
-    /// exactly once (counter == 1 on every reopened instance) and the
-    /// lineage is identical across all three opens.
+    /// exactly once (counter == 1 on every open) and the lineage remains
+    /// stable because these are non-restore bumps.
     #[test]
     fn crash_after_arm_before_first_serve_bumps_per_reopen() {
         SKIP_BUMP_FLUSH_FOR_TEST.store(false, Ordering::Release);

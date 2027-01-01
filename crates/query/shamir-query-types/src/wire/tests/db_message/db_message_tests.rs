@@ -306,14 +306,28 @@ fn visibility_commit_override_roundtrip_and_legacy_version() {
 }
 
 #[test]
-fn tx_opened_response_roundtrip_and_tag() {
-    let resp = DbResponse::TxOpened {
-        tx_handle: 99,
-        snapshot_version: 1234,
-        isolation: "snapshot".into(),
-        idle_timeout_secs: Some(30),
-        lifetime_secs: Some(300),
+fn tx_opened_constructor_preserves_every_reply_field() {
+    let response = DbResponse::tx_opened(99, 1234, "serializable", Some(30), Some(300));
+    let DbResponse::TxOpened {
+        tx_handle,
+        snapshot_version,
+        isolation,
+        idle_timeout_secs,
+        lifetime_secs,
+    } = response
+    else {
+        panic!("constructor returns TxOpened");
     };
+    assert_eq!(tx_handle, 99);
+    assert_eq!(snapshot_version, 1234);
+    assert_eq!(isolation, "serializable");
+    assert_eq!(idle_timeout_secs, Some(30));
+    assert_eq!(lifetime_secs, Some(300));
+}
+
+#[test]
+fn tx_opened_response_roundtrip_and_tag() {
+    let resp = DbResponse::tx_opened(99, 1234, "snapshot", Some(30), Some(300));
     let (id, payload) = numeric_variant(&resp);
     assert_eq!(id, 15);
     assert_eq!(number(&payload, 0), Some(99));
@@ -323,14 +337,8 @@ fn tx_opened_response_roundtrip_and_tag() {
     assert_eq!(number(&payload, 4), Some(300));
 
     assert_eq!(
-        wire_encode(&DbResponse::TxOpened {
-            tx_handle: 99,
-            snapshot_version: 1234,
-            isolation: "snapshot".into(),
-            idle_timeout_secs: None,
-            lifetime_secs: None,
-        })
-        .expect("numeric encode"),
+        wire_encode(&DbResponse::tx_opened(99, 1234, "snapshot", None, None))
+            .expect("numeric encode"),
         hex("810f83006301cd04d202a8736e617073686f74"),
         "absent timing is omitted to retain the legacy wire shape",
     );

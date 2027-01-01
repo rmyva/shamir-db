@@ -120,7 +120,7 @@ function parseSnapshot(raw: unknown, index: number): DictionarySnapshot {
     }
     names.add(name);
   }
-  return { database, repo: repo as string, incarnation: incarnation as Uint8Array, watermark: watermark as bigint, complete: complete as boolean, entries: list };
+  return { database, repo: repo as string, incarnation, watermark, complete, entries: list };
 }
 
 /** The snapshots a host's own transport was delivered, as msgpack. */

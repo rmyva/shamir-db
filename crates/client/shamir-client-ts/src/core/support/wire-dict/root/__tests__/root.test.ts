@@ -11,7 +11,7 @@ import {
   DB_RESPONSE_PAYLOAD_FIELDS,
 } from '../../ids/generated/ids.gen.js';
 import { decodeDbRequest, encodeDbRequest } from '../request.js';
-import { decodeDbResponse, encodeDbResponse } from '../response.js';
+import { decodeDbResponse, encodeDbResponse, decodeFutureFault } from '../response.js';
 import { WIRE_FAULT_CODE_LABELS } from '../../primitives/fault-codes.js';
 import { WireWriter } from '../../primitives/writer.js';
 
@@ -555,6 +555,26 @@ describe('root codec slice: struct payload members (Rust parity)', () => {
     const id = (RESPONSE_TABLE.shape_stats_page as RootVariantEntry).id;
     const bytes = new Uint8Array([0x81, id, 0x81, 0x00, 0x00]);
     expect(strictKindOf(() => decodeDbResponse(bytes))).toBe('decode');
+  });
+
+  it('all present nested codes are retained under a future root code 65535', () => {
+    const bytes = bytesOfHex('810e8200cdffff7f01');
+    expect(decodeFutureFault(bytes)).toEqual({ kind: 'error', code: 'unknown_fault(65535)' });
+  });
+
+  it('reads and writes an unknown fault without losing its future numeric code', () => {
+    const bytes = bytesOfHex('810e8100cdffff');
+    const decoded = decodeFutureFault(bytes);
+    expect(decoded).toEqual({ kind: 'error', code: 'unknown_fault(65535)' });
+    expect(encodeDbResponse(decoded!)).toEqual(bytes);
+  });
+
+  it('preserves a future code in transaction abort reason decode', () => {
+    const bytes = bytesOfHex('811181008400010101028100cdffff07c2');
+    expect(decodeFutureFault(bytes)).toMatchObject({
+      kind: 'tx_committed',
+      transaction: { status: 'aborted', reason: { code: 'unknown_fault(65535)' }, materialized: false },
+    });
   });
 
   it('every shared fault-code label round-trips an error reply', () => {

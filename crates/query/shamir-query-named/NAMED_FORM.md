@@ -331,21 +331,21 @@ names an operation was about. The caller reads the names between the two steps f
    3. `null` in the others.
 7. Members this version does not know are passed over; a variant it does not know is refused.
 
+The `SubscribeGrant` in a successful named subscribe result may include optional `lineage_id` and `history_epoch`; compare both before trusting the stream. Refused grants have no identity. A per-alias refusal does not undo other operations, and later reactive push faults describe the push, not the original request outcome.
+
 ## 12. Values in replies
 
-The tags are those of section 3, from the same table, and what `render` writes `parse` reads back to the
-same value.
+The tags are those of section 3, from the same table, and what `render` writes `parse` reads back to the same value.
 
 1. An integer beyond +-(2^53-1) has the tag `$i64`, above the range of `i64` the tag `$u64`. A float with a
    fraction is a plain number, a whole one is `{"$f64": "5"}`, so that it does not come back as an integer.
 2. A map that would read as a tag or as an expression stands in `$map`, by the rule of section 3. It holds
    for everything whose names the user chose: rows, maps in them, aliases.
 3. The wire has no decimals and no sets, so `$dec`, `$big` and `$set` are never written.
-4. In `changes_since` the `key` of a change is the text rows have as `_id`, and `value` is the record with its
-   field names. Only what is no record stays `$bin`. `events` of a `repl` pull stay `$bin` too: they are a
-   packed journal for a follower, which reads it with the dictionary of each event.
-5. A value of a function that is the name of a field is that name.
-6. A document as the `default` of a schema rule is written with `$map`, but no request takes it there. A part
+4. `changes_since` changes name their `_id` as text and record values with field names. Non-record values and `repl` pull events stay `$bin`; the latter is a packed journal that a follower reads with each event's dictionary.
+5. A changed `lineage_id` or `history_epoch` in `changes_since` means the repository history differs: reread/resynchronize tables rather than using the old cursor. `visible_through` is only a settlement sample and can be ahead while the recoverability clamp omits a buffered commit's event. Successful subscribe results may include this pair; compare it before trusting the stream.
+6. A value of a function that is the name of a field is that name.
+7. A document as the `default` of a schema rule is written with `$map`, but no request takes it there. A part
    of a default that has no named form is `{"$unnamed": "key"}`: the literal keys and paths of `has_key`,
    `pick`, `omit`, `exists`, `get_path` and `value_nav` (`key`, `path`), and references that mean nothing
    outside of a request (`query`, `param`, `event`). A request with this mark is refused, so such a rule is
@@ -413,12 +413,14 @@ A request that was refused, and a transaction that was not committed, is an `err
 
    | `outcome` | Meaning | What to do |
    |---|---|---|
-   | `not_applied` | nothing of it: the server gives this answer before the first change, or a transaction undid all of it | send it again when `retryable` is `true`; otherwise correct what `code` names first |
+   | `not_applied` | nothing of it: the server gives this answer before the first change, a transaction undid all of it, or the request only reads | send it again only when `retryable` is `true`; otherwise correct what `code` names first |
    | `applied` | all of it was written, only a later step failed | go on as after a success, and do not send it again |
    | `unknown` | some, all or nothing of it is in effect | read what it was to change, and send only what is missing |
 
-   `not_applied` needs a proof, `unknown` does not. Where the server gives a code before the first change and
-   also later, the outcome is `unknown`:
+   Read-only requests are `not_applied` for every code. An unknown code on a write is non-retryable and
+   does not prove non-application; request effects determine the outcome. An unknown abort code does not
+   change an aborted transaction's disposition. The cases below specify when a known code may be given
+   before the first change and later, making the outcome `unknown`:
 
    1. A batch that is not transactional commits operation by operation, yet one error answers it all. Only the
       codes from before the first operation are `not_applied`: the version, the declared dictionaries, the
@@ -441,7 +443,10 @@ A request that was refused, and a transaction that was not committed, is an `err
    5. `tx_commit` is `unknown` for `tx_not_found`: it may be the second try of a commit whose reply was lost.
 
    The outcome is that of the request that was answered. `already_exists` can be the work of an earlier try
-   whose reply was lost.
+   whose reply was lost. A per-alias subscription refusal reports only that subscription's refusal; other
+   operations keep their own effects. A reactive fault in a subscription push concerns that push, not the
+   original request's outcome.
+
 3. `retryable` says that the same request can succeed later without anything else being done: at once or after
    a pause. It is `false` when a write may be in effect; operations that do no more when they run twice, such
    as `cancel_request`, are no writes here. It is also `false`
@@ -458,7 +463,7 @@ A request that was refused, and a transaction that was not committed, is an `err
    inwards, `column` as a label, `row_index`, `iteration_index`, `grammar_member`, `numeric_limit`, `faults`.
 6. What cannot be named keeps its number under another member: `repo_slot`, `op_slots`, `column_slot`. A path
    with an unknown field has `null` in its place, and `path_ids` has the ids of the whole path.
-7. The code of a newer server is `unknown_fault(N)`, without its other members.
+7. Unknown numeric codes are written as `unknown_fault(N)` without unknown member details. They stay non-retryable; reads are `not_applied`, writes follow request effects, and an unknown abort code does not make an aborted transaction's outcome unknown.
 
 These replies refuse something and are no `error`:
 
@@ -470,7 +475,7 @@ These replies refuse something and are no `error`:
 | `kind` `ddl_op_status`, and `ddl_status` of a result | `state` or the member is `{"failed": {"fault": ...}}` |
 | the replies of migrations | `error`, and `in_doubt_reason` in `in_flight` |
 | `export_status`, `backup_status` | `failure`; `last_error` and `failed_stage` |
-| `kind` `visibility_observed`, `visibility` of a transaction | `state` `pending`: committed, and not to be read yet |
+|| `not_found` for a known revoked key id after a lost revoke response | the revoke is complete; trimmed keys remain unusable, and internal audit ids have no operator API |
 | a committed transaction with a warning | `error` and `fault` in the transaction or in the `receipt` of a result |
 | an operation whose `when` did not hold | `"skipped": true` |
 

@@ -992,6 +992,6 @@ export declare class ShamirClient {
    * session.
    */
   close(): Promise<void>;
-  /** Closes the connection; the session remains governed by server limits. */
+  /** Disconnect closes the connection; server-side session limits still apply. */
   disconnect(): Promise<void>;
 }

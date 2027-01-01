@@ -291,6 +291,7 @@ fn applied_fields(
         ) && event.evidence.is_some())
         .then_some(shamir_query_types::wire::WireFault {
             code: shamir_query_types::wire::WireFaultCode::Internal,
+            raw_code: None,
             repo: None,
             path: None,
             op_trace: None,

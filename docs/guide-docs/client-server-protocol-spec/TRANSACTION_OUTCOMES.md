@@ -615,6 +615,8 @@ budgets; strict is not represented by zero. Execution/call budgets are sampled
 at the observation seam after asynchronous prerequisites.
 Commit acknowledgements default to Strict and support explicit Strict or Bounded waits as above; Bounded returns committed receipts.
 
+`tx_begin` returns effective idle and absolute transaction timing as optional exact fields. Timers start on actual open, not while a request waits to start. In-flight work suspends idle expiration until it completes, but absolute lifetime continues. Older servers may omit these fields.
+
 ## `changes_since` and the sampled settled prefix
 
 The admin read `changes_since { repo, cursor, limit }` returns `events`,
@@ -626,11 +628,7 @@ old payloads and old clients are unaffected.
 
 Semantics:
 
-- Events are bounded by the settled prefix exactly as before; `visible_through`
-  never extends the returned range, it only reports the sample. It is a
-  settlement sample, not a coverage certificate: journal confirmation may lag
-  it and events stay subject to the cursor, `limit`, gaps and retention, so do
-  not advance your event cursor to `visible_through` from this field alone.
+- The `visible_through` value is sampled before the journal read and is not a coverage certificate. After a buffered commit, the sample can include the committed version while the recoverability clamp omits that event from the returned page. Never infer event delivery from the sample or advance the event cursor to it.
 - An EMPTY event list is **not** proof that a pending write aborted or
   vanished: if `visible_through` is below your write's commit version, the
   write is committed-but-pending — reconcile with `WaitForVisibility` and do
@@ -646,19 +644,11 @@ Semantics:
   the 16 bytes of the table it was written to. It is absent for journal entries
   written by an earlier build, and a server that does not know the request member
   refuses the request.
-- `gap_at` / retention truncation still require a full resynchronisation;
-  `changes_since` is not the primary reconciliation API and its sample is not
-  a visibility receipt.
-- Supported SDKs decode the payload with a typed DTO
-  (`shamir_query_types::admin::ChangesSinceResponse`; TS
-  `client.changesSince` returns `{ changes_since, events, gap_at,
-  visible_through }`). Clients decode u64 positions exactly (`u64` DTO
-  fields accepting every `QueryValue` form, including the decimal-string
-  `Big` encoding above `i64::MAX`; `bigint` in TS; the cursor accepts
-  `number | bigint`). CAVEAT: the server currently SAMPLES and CASTS these
-  positions through `i64`, so values above `i64::MAX` are not producible
-  by the server today — the lossless decode is a client-side guarantee,
-  not an end-to-end wire property yet.
+- Every `changes_since` page may carry `lineage_id` and `history_epoch`; compare the pair before using events or advancing a cursor. A mismatch means reread/resynchronize tables; missing fields from an older server mean identity unknown.
+- Successful `SubscribeGrant` replies can carry the same optional pair as members 4 and 5. Compare it with local identity before trusting pushes; reread tables on mismatch. Refused grants carry neither field.
+- After dropping a replication subscription, the replica may become writable without changing local identity. Readers of the old leader see a mismatch and start over; readers of the replica continue on the same identity.
+- Unknown numeric faults are readable as `unknown_fault(N)` and never retryable. Reads are `not_applied`; write outcomes follow request effects; an aborted transaction stays `not_applied` even if its abort code is unknown.
+
 
 For operators: the acknowledgement side of the same mechanism is exported as
 the `shamir_visibility_*` metrics with structured, rate-limited expiry logs

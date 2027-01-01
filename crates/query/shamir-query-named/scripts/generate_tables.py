@@ -14,7 +14,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 SOURCE = REPO / "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"
 TARGET = Path(__file__).resolve().parents[1] / "src/tables/text/wire.txt"
-ROOTS = ["DbRequest", "DbResponse", "TypedReplyDto"]
+ROOTS = ["DbRequest", "DbResponse", "TypedReplyDto", "SubscriptionResultValue"]
 # Serde facts the tables need; the others do not change the shape.
 FACTS = {"default": "default", "skip_serializing_if": "skip", "with": "with"}
 

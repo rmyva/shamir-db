@@ -741,6 +741,7 @@ pub enum DbResponse {
     // --- Phase B: interactive (multi-call) transactions ---
     /// Reply to [`DbRequest::TxBegin`] — the minted handle + the snapshot
     /// version the transaction reads at.
+    #[non_exhaustive]
     TxOpened {
         /// Opaque handle for subsequent `TxExecute`/`TxCommit`/`TxRollback`.
         tx_handle: u64,
@@ -910,6 +911,25 @@ pub enum DbResponse {
     ReadAudit(ReadAuditReply),
     /// Reply to [`crate::batch::BatchOp::ServerMetrics`].
     ServerMetrics(ServerMetricsReply),
+}
+
+impl DbResponse {
+    /// Build the successful reply to [`DbRequest::TxBegin`].
+    pub fn tx_opened(
+        tx_handle: u64,
+        snapshot_version: u64,
+        isolation: impl Into<String>,
+        idle_timeout_secs: Option<u64>,
+        lifetime_secs: Option<u64>,
+    ) -> Self {
+        Self::TxOpened {
+            tx_handle,
+            snapshot_version,
+            isolation: isolation.into(),
+            idle_timeout_secs,
+            lifetime_secs,
+        }
+    }
 }
 
 /// How many sessions a logout or a kick ended.

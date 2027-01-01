@@ -210,14 +210,7 @@ fn typed_export_records_use_numeric_golden_envelopes_and_roundtrip() {
         ),
         (
             QueryRecord::TypedReply(Box::new(TypedReplyDto::ChangesSinceResponse(
-                ChangesSinceResponse {
-                    changes_since: 7,
-                    events: Vec::new(),
-                    gap_at: None,
-                    visible_through: Some(8),
-                    lineage_id: None,
-                    history_epoch: None,
-                },
+                ChangesSinceResponse::new(7, Vec::new(), None, Some(8), None, None),
             ))),
             vec![
                 0x81, 0x04, 0x84, 0x00, 0x07, 0x01, 0x90, 0x02, 0xc0, 0x03, 0x08,
@@ -233,9 +226,9 @@ fn typed_export_records_use_numeric_golden_envelopes_and_roundtrip() {
 
 #[test]
 fn typed_changes_since_reply_roundtrips_u64_max_and_binary_changes() {
-    let value = ChangesSinceResponse {
-        changes_since: u64::MAX,
-        events: vec![ChangesSinceEvent {
+    let value = ChangesSinceResponse::new(
+        u64::MAX,
+        vec![ChangesSinceEvent {
             repo: "repo".to_string(),
             commit_version: u64::MAX,
             tx_id: u64::MAX - 1,
@@ -258,11 +251,11 @@ fn typed_changes_since_reply_roundtrips_u64_max_and_binary_changes() {
                 },
             ],
         }],
-        gap_at: Some(u64::MAX - 3),
-        visible_through: Some(u64::MAX - 4),
-        lineage_id: None,
-        history_epoch: None,
-    };
+        Some(u64::MAX - 3),
+        Some(u64::MAX - 4),
+        None,
+        None,
+    );
     let record = QueryRecord::TypedReply(Box::new(TypedReplyDto::ChangesSinceResponse(value)));
     let bytes = wire_encode(&record).unwrap();
     assert_eq!(&bytes[..2], &[0x81, 0x04]);

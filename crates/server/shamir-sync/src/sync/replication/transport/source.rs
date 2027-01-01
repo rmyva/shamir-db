@@ -19,12 +19,12 @@
 
 use async_trait::async_trait;
 use shamir_db::DbError;
-use shamir_query_types::wire::codec::wire_encode;
+use shamir_query_types::wire::codec::{wire_encode, wire_encoded_len};
 use shamir_query_types::wire::repl::{
     ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER, REPL_CAP_IDENTITY_FENCE,
 };
 use shamir_query_types::wire::replicated::ReplicatedEvent as WireReplicatedEvent;
-use shamir_query_types::wire::WireFaultCode;
+use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT;
 
 #[path = "seed/mod.rs"]
@@ -128,6 +128,37 @@ pub(crate) fn hello_request(node_id: &str) -> ReplRequest {
 
 /// Longest `events` payload of one Pull reply: a frame less room for the envelope.
 pub const PULL_EVENTS_BYTES: usize = MAX_FRAME_SIZE_DEFAULT - 64 * 1024;
+
+/// Bound a Hello by the complete typed response length, including its envelope.
+pub(crate) fn bound_hello_reply(reply: ReplResponse, room: usize) -> ReplResponse {
+    let (leader_epoch, repos) = match reply {
+        ReplResponse::Hello {
+            leader_epoch,
+            repos,
+        } => (leader_epoch, repos),
+        other => return other,
+    };
+    let Ok(encoded_len) = wire_encoded_len(&DbResponse::Repl(ReplResponse::Hello {
+        leader_epoch,
+        repos: repos.clone(),
+    })) else {
+        return ReplResponse::Error {
+            leader_epoch,
+            fault_code: WireFaultCode::Internal,
+        };
+    };
+    if encoded_len > room {
+        ReplResponse::Error {
+            leader_epoch,
+            fault_code: WireFaultCode::ResultTooLarge,
+        }
+    } else {
+        ReplResponse::Hello {
+            leader_epoch,
+            repos,
+        }
+    }
+}
 
 /// Length of the MessagePack array header rmp writes for `count` elements:
 /// fixarray (1 byte) up to 15, array 16 (3 bytes) up to 65535, array 32

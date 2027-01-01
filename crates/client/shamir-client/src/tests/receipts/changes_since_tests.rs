@@ -118,14 +118,7 @@ fn batch_response(payload: QueryValue) -> shamir_query_types::batch::BatchRespon
 
 #[test]
 fn decode_reads_visible_through_when_present() {
-    let typed = ChangesSinceResponse {
-        changes_since: 41,
-        events: Vec::new(),
-        gap_at: None,
-        visible_through: Some(BIG),
-        lineage_id: None,
-        history_epoch: None,
-    };
+    let typed = ChangesSinceResponse::new(41, Vec::new(), None, Some(BIG), None, None);
     let decoded = decode_changes_since(&typed_batch_response(&typed), OpSlot(0)).unwrap();
     assert_eq!(decoded, typed);
 }
@@ -134,14 +127,7 @@ fn decode_reads_visible_through_when_present() {
 fn decode_refuses_a_wrong_slot_response() {
     // Results are keyed by the builder-assigned numeric slot; a response that
     // parks the record anywhere else must be refused, not silently accepted.
-    let typed = ChangesSinceResponse {
-        changes_since: 41,
-        events: Vec::new(),
-        gap_at: None,
-        visible_through: Some(BIG),
-        lineage_id: None,
-        history_epoch: None,
-    };
+    let typed = ChangesSinceResponse::new(41, Vec::new(), None, Some(BIG), None, None);
     let wrong_slot = OpSlot(7);
     let result = decode_changes_since(&typed_batch_response(&typed), wrong_slot);
     assert!(matches!(
@@ -155,14 +141,7 @@ fn decode_refuses_a_wrong_slot_response() {
 
 #[test]
 fn numeric_changes_since_refuses_direct_payload() {
-    let typed = ChangesSinceResponse {
-        changes_since: 41,
-        events: Vec::new(),
-        gap_at: None,
-        visible_through: None,
-        lineage_id: None,
-        history_epoch: None,
-    };
+    let typed = ChangesSinceResponse::new(41, Vec::new(), None, None, None, None);
     let result = decode_changes_since(&batch_response(payload(&typed)), OpSlot(0));
     assert!(matches!(
         result,

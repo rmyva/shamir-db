@@ -25,6 +25,7 @@ ChangesSinceRecordChange.field.key	with
 ChangesSinceRecordChange.field.value	with
 ChangesSinceResponse.field.changes_since	deserialize_with
 ChangesSinceResponse.field.gap_at	deserialize_with
+ChangesSinceResponse.field.history_epoch	deserialize_with
 ChangesSinceResponse.field.visible_through	deserialize_with
 ConstraintsDto.field.one_of	deserialize_with
 ConstraintsDto.field.one_of	serialize_with

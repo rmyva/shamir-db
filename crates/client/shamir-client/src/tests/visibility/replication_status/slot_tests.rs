@@ -111,14 +111,16 @@ fn numeric_slot_refuses_a_direct_substitute_and_other_typed_ids() {
     let wrong_id = batch_response(vec![(
         OpSlot(0),
         vec![QueryRecord::TypedReply(Box::new(
-            TypedReplyDto::ChangesSinceResponse(shamir_query_types::admin::ChangesSinceResponse {
-                changes_since: 41,
-                events: Vec::new(),
-                gap_at: None,
-                visible_through: None,
-                lineage_id: None,
-                history_epoch: None,
-            }),
+            TypedReplyDto::ChangesSinceResponse(
+                shamir_query_types::admin::ChangesSinceResponse::new(
+                    41,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ),
         ))],
     )]);
     let result = decode_replication_status(&wrong_id, OpSlot(0), ALIAS);

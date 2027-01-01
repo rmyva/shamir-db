@@ -400,6 +400,43 @@ async fn epoch_mismatch_on_pull_stops_before_applying() {
     assert_eq!(journal_len(&follower).await, journal_before);
 }
 
+#[tokio::test]
+async fn restore_lineage_mismatch_on_pull_stops_before_applying() {
+    let leader = build_memory().await;
+    write_rows(&leader, 0, 2).await;
+    let caught_up = leader.current_commit_version("app", "main").await.unwrap();
+    let follower = build_memory().await;
+    catch_up(&follower, &leader, caught_up).await;
+
+    // The old Hello still identifies the pre-restore history; Pull observes
+    // the restore-derived lineage and must fence before applying any rows.
+    let hello_before = InProcessReplSource::new(leader.clone())
+        .hello("probe")
+        .await
+        .expect("hello before restore");
+    repo(&leader)
+        .apply_restore_operation([0x5a; 16])
+        .await
+        .unwrap();
+    write_rows(&leader, 2, 1).await;
+
+    let source = Arc::new(StaticHelloSource {
+        hello: hello_before,
+        inner: Arc::new(InProcessReplSource::new(leader.clone())),
+        pulls: AtomicUsize::new(0),
+    });
+    let journal_before = journal_len(&follower).await;
+    let local_before = repo(&follower).current_commit_version().await.unwrap();
+    let error = run_bounded(&follower, source, 5).await.unwrap_err();
+    assert_eq!(
+        repo(&follower).current_commit_version().await.unwrap(),
+        local_before
+    );
+    assert_identity_mismatch(&error, SeedRefusal::WrongIdentity);
+    assert_eq!(bookmark_of(&follower).await, caught_up);
+    assert_eq!(journal_len(&follower).await, journal_before);
+}
+
 // ---------------------------------------------------------------------------
 // 5 — lineage mismatch on the HELLO stops before any pull
 // ---------------------------------------------------------------------------

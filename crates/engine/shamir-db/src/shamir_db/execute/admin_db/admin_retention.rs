@@ -14,6 +14,19 @@ use shamir_types::mpack;
 use super::admin_dispatch::ShamirAdminExecutor;
 use super::helpers::{admin_result, apply_table_retention, db_error_to_batch, resolve_table_mvcc};
 use super::scope_pin::NameHeld;
+use crate::shamir_db::execute::skip_read_quarantine_for_test;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ChangesSincePause {
+    pub(super) after_visibility: tokio::sync::Notify,
+    pub(super) continue_journal: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static CHANGES_SINCE_PAUSE: std::sync::Arc<ChangesSincePause>;
+}
 
 #[cfg(test)]
 tokio::task_local! {
@@ -301,77 +314,88 @@ impl ShamirAdminExecutor {
             .checked_add(1)
             .ok_or_else(|| err("changes_since cursor overflow".to_string()))?;
         let limit = op.limit.unwrap_or(1000) as usize;
-        // VIS-4c: sample the settled prefix W BEFORE the journal read. It is a
-        // settlement sample, not journal coverage (confirmation may lag W).
-        // An empty list with `visible_through` below the caller's write
-        // position means the write is still PENDING, not that it aborted or
-        // vanished. Gaps (`gap_at`) and retention still require resync;
-        // `WaitForVisibility` stays the primary reconciliation operation.
-        let repo = self
-            .shamir
-            .get_db(&self.db_name)
-            .and_then(|db| db.get_repo(&op.repo));
-        let visible_through =
-            super::visibility_sample::changes_since_visible_through(repo.as_ref());
-        let jr = match self
-            .shamir
-            .read_changelog_bounded(&self.db_name, &op.repo, from_version, limit)
-            .await
-        {
-            // S5c-X PR8b: `read_changelog_bounded` refuses a quarantined
-            // destination with `DbError::ResyncRequired`; surfaced as a batch
-            // error (admin op, not a replication serve path).
-            Ok(Some(page)) => page.read,
-            Ok(None) => {
-                return Err(err(format!(
-                    "Repository '{}.{}' not found",
-                    self.db_name, op.repo
-                )))
-            }
-            // S5c-X PR8b (P2#8): surface the typed quarantine refusal with
-            // its wire code intact instead of folding it into a codeless
-            // QueryError.
-            Err(shamir_storage::error::DbError::ResyncRequired(info)) => {
+        // One repo handle anchors all three observations. Resolving the
+        // journal again by name could cross a drop/recreate boundary between
+        // the visibility sample and identity read (especially without scopes).
+        let db = self.shamir.get_db(&self.db_name);
+        let repo = db.as_ref().and_then(|db| self.pinned.resolve(db, &op.repo));
+        let Some(repo) = repo else {
+            return Err(err(format!(
+                "Repository '{}.{}' not found",
+                self.db_name, op.repo
+            )));
+        };
+        let visible_through = super::visibility_sample::changes_since_visible_through(Some(&repo));
+        #[cfg(test)]
+        if let Ok(pause) = CHANGES_SINCE_PAUSE.try_with(std::sync::Arc::clone) {
+            pause.after_visibility.notify_one();
+            pause.continue_journal.notified().await;
+        }
+        // Use the same replication journal path as Pull: durable mode clamps
+        // to R, while `completed_reseed` retains its explicitly armed policy.
+        if !skip_read_quarantine_for_test() {
+            if let Some(reason) = self.shamir.quarantined_read_reason(&self.db_name, &op.repo) {
                 return Err(BatchError::query_coded(
+                    "",
+                    "resync_required",
+                    format!(
+                        "repository {}/{} is quarantined: {}",
+                        self.db_name, op.repo, reason
+                    ),
+                ));
+            }
+        }
+        let (events, gap_at) = repo
+            .read_changelog_for_replication(from_version, limit)
+            .await
+            .map_err(|error| match error {
+                shamir_storage::error::DbError::ResyncRequired(info) => BatchError::query_coded(
                     "",
                     "resync_required",
                     format!(
                         "repository {}/{} is quarantined: {}",
                         info.db, info.repo, info.reason
                     ),
+                ),
+                other => err(format!(
+                    "changes_since read refused for '{}.{}': {other}",
+                    self.db_name, op.repo
+                )),
+            })?;
+        let identity = repo
+            .repo_identity()
+            .await
+            .map_err(|error| err(error.to_string()))?;
+        let lineage_id = Some(hex_lineage(&identity.lineage_id));
+        let history_epoch = Some(identity.history_epoch);
+        // Pull rechecks after its page read because quarantine can be installed
+        // while the recoverability clamp waits.
+        if !skip_read_quarantine_for_test() {
+            if let Some(reason) = self.shamir.quarantined_read_reason(&self.db_name, &op.repo) {
+                return Err(BatchError::query_coded(
+                    "",
+                    "resync_required",
+                    format!(
+                        "repository {}/{} is quarantined: {}",
+                        self.db_name, op.repo, reason
+                    ),
                 ));
             }
-            Err(e) => {
-                return Err(err(format!(
-                    "changes_since read refused for '{}.{}': {e}",
-                    self.db_name, op.repo
-                )))
-            }
-        };
-        // The journal is read by name: it must be the declared repo's. Its
-        // identity accompanies the cursor so clients can fence history changes.
-        self.pinned
-            .require_live(self.shamir.get_db(&self.db_name).as_ref(), &op.repo)?;
-        let identity = match repo.as_ref() {
-            Some(repo) => Some(repo.repo_identity().await.map_err(|e| err(e.to_string()))?),
-            None => None,
-        };
-        let lineage_id = identity
-            .as_ref()
-            .map(|identity| hex_lineage(&identity.lineage_id));
-        let history_epoch = identity.map(|identity| identity.history_epoch);
-        let response = ChangesSinceResponse {
-            changes_since: op.changes_since,
-            events: jr
-                .events
+        }
+        // The page, visibility sample and identity all came from the selected
+        // repository handle. Retain the scoped replacement fence.
+        self.pinned.require_live(db.as_ref(), &op.repo)?;
+        let response = ChangesSinceResponse::new(
+            op.changes_since,
+            events
                 .iter()
-                .map(|event| changes_event_from_source(event, op.incarnations))
+                .map(|event| changes_event_from_source(&event.event, op.incarnations))
                 .collect(),
-            gap_at: jr.gap_at,
+            gap_at,
             visible_through,
             lineage_id,
             history_epoch,
-        };
+        );
         Ok(
             QueryResult::default().with_records(vec![QueryRecord::TypedReply(Box::new(
                 shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(response),

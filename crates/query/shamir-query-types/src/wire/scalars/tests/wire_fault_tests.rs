@@ -35,6 +35,10 @@ fn member_ten_leaf_faults_are_exact_bounded_and_non_recursive() {
         0x82, 0x00, 0x0a, 0x0a, 0x91, 0x82, 0x00, 0x06, 0x0a, 0x91, 0x81, 0x00, 0x0a,
     ];
     assert!(wire_decode::<WireFault>(&nested).is_err());
+    let unknown_code_nested = [
+        0x82, 0x00, 0x0a, 0x0a, 0x91, 0x82, 0x00, 0xcc, 0xfe, 0x0a, 0x91, 0x81, 0x00, 0x06,
+    ];
+    assert!(wire_decode::<WireFault>(&unknown_code_nested).is_err());
 }
 
 #[test]
@@ -50,8 +54,6 @@ fn member_ten_and_fault_maps_refuse_invalid_forms() {
         &[0x82, 0x00, 0x0a, 0x00, 0x0e, 0xc0][..],
         &[0x82, 0x00, 0x0a, 0x00, 0x00, 0x06][..],
         &[0x81, 0x00, 0x0a, 0x00][..],
-        // first unassigned fault code (FK1 §15 pins the closed namespace)
-        &[0x81, 0x00, 114][..],
         &[0x82, 0x00, 0x0a, 0x0a, 0x90][..],
     ] {
         assert!(wire_decode::<WireFault>(bytes).is_err(), "{bytes:02x?}");
@@ -59,8 +61,54 @@ fn member_ten_and_fault_maps_refuse_invalid_forms() {
 }
 
 #[test]
-fn future_fault_codes_remain_outside_the_registered_namespace() {
-    assert_eq!(WireFaultCode::from_number(114), None);
+fn unknown_codes_and_optional_members_round_trip_at_both_fault_levels() {
+    let bytes = [0x82, 0x00, 0xcd, 0xff, 0xff, 0x0b, 0x01];
+    let fault = wire_decode::<WireFault>(&bytes).unwrap();
+    assert_eq!(fault.code, WireFaultCode::Internal);
+    assert_eq!(fault.number(), 65535);
+    assert_eq!(fault.readable_label(), "unknown_fault(65535)");
+    assert_eq!(wire_encode(&fault).unwrap(), [0x81, 0x00, 0xcd, 0xff, 0xff]);
+    assert_eq!(
+        wire_decode::<WireFault>(&wire_encode(&fault).unwrap()).unwrap(),
+        fault
+    );
+}
+
+#[test]
+fn a_nested_unknown_leaf_code_is_preserved_losslessly() {
+    let bytes = [0x82, 0x00, 0x0a, 0x0a, 0x91, 0x81, 0x00, 0xcc, 0xfe];
+    let fault = wire_decode::<WireFault>(&bytes).unwrap();
+    let leaf = &fault.faults.as_ref().unwrap()[0];
+    assert_eq!(leaf.number(), 254);
+    assert_eq!(leaf.code, WireFaultCode::Internal);
+    assert_eq!(leaf.readable_label(), "unknown_fault(254)");
+    assert_eq!(wire_encode(&fault).unwrap(), bytes);
+}
+
+#[test]
+fn unknown_wirefault_code_does_not_weaken_known_member_validation() {
+    let malformed_known_member = [0x82, 0x00, 0xcd, 0xff, 0xff, 0x02, 0xc0];
+    assert!(wire_decode::<WireFault>(&malformed_known_member).is_err());
+    let future_optional = [0x82, 0x00, 0x0a, 0x0b, 0x82, 0x01, 0x91, 0x01];
+    assert_eq!(
+        wire_decode::<WireFault>(&future_optional).unwrap(),
+        WireFault::code(WireFaultCode::Internal)
+    );
+}
+
+#[test]
+fn an_unregistered_fault_number_stays_lossless_without_widening_the_code_lookup() {
+    let fault = wire_decode::<WireFault>(&[0x81, 0x00, 0xcd, 0xff, 0xff]).unwrap();
+    assert_eq!(fault.number(), 65535);
+    assert_eq!(fault.code, WireFaultCode::Internal);
+    assert_eq!(fault.readable_label(), "unknown_fault(65535)");
+    assert_eq!(WireFaultCode::from_number(65535), None);
+}
+
+#[test]
+fn the_registered_fault_code_lookup_remains_closed() {
+    assert!(wire_decode::<WireFaultCode>(&[0xcd, 0xff, 0xff]).is_err());
+    assert_eq!(WireFaultCode::from_number(65535), None);
     assert_eq!(WireFaultCode::from_number(22), None);
     assert_eq!(WireFaultCode::from_number(51), None);
     assert_eq!(WireFaultCode::from_number(52), None);
@@ -398,9 +446,11 @@ fn every_code_round_trips_number_label_and_serde() {
     }
     // Retired numbers (FK1 §15: never reused) and the first unassigned
     // code name nothing.
-    for retired in [22u64, 51, 52, 53, 114] {
+    for retired in [22u64, 51, 52, 53] {
         assert_eq!(WireFaultCode::from_number(retired), None);
-        assert!(wire_decode::<WireFault>(&[0x81, 0x00, retired as u8]).is_err());
+        let fault = wire_decode::<WireFault>(&[0x81, 0x00, retired as u8]).unwrap();
+        assert_eq!(fault.number(), retired);
+        assert_eq!(fault.code, WireFaultCode::Internal);
     }
     assert_eq!(WireFaultCode::all().count(), TABLE.len());
 }
@@ -411,10 +461,9 @@ fn every_code_round_trips_number_label_and_serde() {
 fn retired_migration_codes_name_no_code() {
     for n in [22u64, 51, 52, 53] {
         assert_eq!(WireFaultCode::from_number(n), None, "code {n}");
-        assert!(
-            wire_decode::<WireFault>(&[0x81, 0x00, n as u8]).is_err(),
-            "{n}"
-        );
+        let fault = wire_decode::<WireFault>(&[0x81, 0x00, n as u8]).unwrap();
+        assert_eq!(fault.number(), n, "code {n}");
+        assert_eq!(fault.code, WireFaultCode::Internal, "code {n}");
     }
     assert_eq!(WireFaultCode::from_label("table_migrating"), None);
     assert_eq!(

@@ -15,8 +15,9 @@ import { describe, expect, it } from 'vitest';
 import { decodeActivityPage } from '../../../../../../../builders/admin/activity/decode.js';
 import type { WireValue } from '../../../../../primitives/reader.js';
 import { WireWriter } from '../../../../../primitives/writer.js';
+import { decodePush } from '../../../c4k/subscription/push.js';
+import { decodeSubscriptionData } from '../../../c4k/subscription/data.js';
 import { decodeDbReply, deriveGrantExpectations, takeCheckedGrants } from '../db-bridge.js';
-import { projectDbReply, projectExternalEnum, projectTransactionInfo } from '../project-result.js';
 
 function bytesOf(value: WireValue): Uint8Array {
   const writer = new WireWriter();
@@ -286,6 +287,32 @@ describe('numeric dial bridge: reply projection', () => {
       grant: { subscriptionGrant: true, sourcesCount: 1n, sub: 7 },
       sub: 7,
     });
+  });
+
+  it('a_designated_grant_slot_projects_repository_identity_and_keeps_bigint', () => {
+    const grant: WireValue = {
+      entries: [
+        { key: 9, value: { entries: [
+          { key: 0, value: true },
+          { key: 1, value: 1 },
+          { key: 2, value: 7 },
+          { key: 4, value: 'opaque-lineage' },
+          { key: 5, value: 9007199254740993n },
+        ] } },
+      ],
+    };
+    const reply = batchRoot({ 0: resultCarrier([], grant) });
+    const decoded = decodeDbReply(reply, deriveGrantExpectations({ queries: { a: { subscribe: [{}] } } }));
+    const response = decoded['response'] as { results: Record<string, { value?: unknown }> };
+    expect(response.results['a']?.value).toEqual({
+      subscriptionGrant: true,
+      sourcesCount: 1n,
+      sub: 7,
+      lineageId: 'opaque-lineage',
+      historyEpoch: 9007199254740993n,
+    });
+    const value = response.results['a']?.value as Record<string, unknown>;
+    expect((value as Record<symbol, unknown>)[Symbol.for('shamir.bigintMembers')]).toEqual(['historyEpoch']);
   });
 
   it('a_sources_count_mismatch_refuses_the_reply', () => {
@@ -647,8 +674,18 @@ describe('future replies', () => {
     'utf8',
   ).split('\n').filter((line) => line !== '' && !line.startsWith('#'));
 
+  it('unknown top-level future fault keeps its wire number', () => {
+    const [, hex, code] = vectors.find((line) => line.startsWith('unknown_code\t'))!.trim().split('\t');
+    const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    expect(decodeDbReply(body)).toEqual({ kind: 'error', code });
+    expect(code).toBe('unknown_fault(65535)');
+  });
+
+  it('known error codes keep malformed optional members as decode failures', () => {
+    expect(() => decodeDbReply(Uint8Array.from([0x81, 0x0e, 0x82, 0x00, 0x0a, 0x02, 0xc2]))).toThrow();
+  });
   it('keeps the code of every future error reply', () => {
-    for (const line of vectors.filter((row) => !row.split('\t')[2]?.startsWith('success:'))) {
+    for (const line of vectors.filter((row) => !row.split('\t')[2]?.startsWith('success:') && !row.split('\t')[2]?.startsWith('push:'))) {
       const [name, hex, code] = line.trim().split('\t');
       const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
       expect(decodeDbReply(body)).toMatchObject({ kind: 'error', code });
@@ -666,6 +703,45 @@ describe('future replies', () => {
       isolation: 'snapshot',
       idle_timeout_secs: 30n,
       lifetime_secs: 300n,
+    });
+  });
+  it('future_subscribe_grant_keeps_identity_and_skips_unknown_fields', () => {
+    const [, hex] = vectors.find((line) => line.startsWith('future_subscribe_grant\t'))!.trim().split('\t');
+    const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    const decoded = decodeDbReply(body, deriveGrantExpectations({ queries: { a: { subscribe: [{}] } } }));
+    const results = (decoded['response'] as { results: Record<string, { value: unknown }> }).results;
+    expect(results['a']?.value).toEqual({
+      subscriptionGrant: true,
+      sourcesCount: 1n,
+      sub: 7,
+      lineageId: '00112233445566778899aabbccddeeff',
+      historyEpoch: 9n,
+    });
+  });
+
+  it('future_tx_committed_preserves_unknown_abort_fault', () => {
+    const [, hex] = vectors.find((line) => line.startsWith('future_tx_aborted_unknown_fault\t'))!.trim().split('\t');
+    const body = Uint8Array.from(hex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    expect(decodeDbReply(body)).toMatchObject({
+      kind: 'tx_committed',
+      transaction: { status: 'aborted', reason: { code: 'unknown_fault(65535)' } },
+    });
+  });
+  it('future_subscription_fault_vectors_preserve_unknown_code_and_number', () => {
+    const [, grantHex] = vectors.find((line) => line.startsWith('future_subscribe_refused_unknown_fault\t'))!.trim().split('\t');
+    const grantBody = Uint8Array.from(grantHex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    const refused = decodeDbReply(grantBody, deriveGrantExpectations({ queries: { a: { subscribe: [{}] } } }));
+    const grants = (refused['response'] as { results: Record<string, { value: { error: { code: unknown } } }> }).results;
+    expect(grants['a']?.value.error.code).toBe('unknown_fault(65535)');
+
+    const [, pushHex] = vectors.find((line) => line.startsWith('future_push_unknown_fault\t'))!.trim().split('\t');
+    const pushBody = Uint8Array.from(pushHex!.match(/../g)!, (pair) => Number.parseInt(pair, 16));
+    const push = decodePush(pushBody);
+    expect(push.kind).toBe('event');
+    const inner = decodeSubscriptionData(push.data!);
+    expect(inner).toMatchObject({
+      variant: 'reactive-error',
+      error: { code: 10, faults: [{ code: 'unknown_fault(65535)' }] },
     });
   });
 

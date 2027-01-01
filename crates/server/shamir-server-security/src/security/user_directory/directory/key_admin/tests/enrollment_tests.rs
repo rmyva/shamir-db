@@ -18,7 +18,7 @@ use crate::auth_keys::{
 use crate::user_directory::FjallUserDirectory;
 
 use super::support::{
-    audit_len, enroll, keypair, new_directory, seed_revocation_audit_records,
+    audit_len, enroll, keypair, new_directory, new_password, seed_revocation_audit_records,
     seed_revoked_legacy_records, seed_user,
 };
 
@@ -144,14 +144,17 @@ fn enroll_is_idempotent_under_retry() {
 }
 
 #[test]
-fn key_list_actual_numeric_encoding_matches_maximum_and_stays_under_frame_limit() {
+fn auth_key_list_transport_body_max_is_87_867_bytes() {
     assert_eq!(MAX_ACTIVE_AUTH_KEYS_PER_USER, 8);
-    assert_eq!(MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER, 32);
-    assert_eq!(MAX_AUTH_KEY_LIST_ENTRIES_PER_USER, 40);
+    assert_eq!(
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER, 256,
+        "revoked-key history remains 256 regardless of current active admission"
+    );
+    assert_eq!(MAX_AUTH_KEY_LIST_ENTRIES_PER_USER, 264);
 
     let (_tmp, directory) = new_directory();
     seed_user(&directory, "u");
-    for seed in 80..88u8 {
+    for seed in 10_080..10_088u64 {
         enroll(&directory, "u", seed, "active", 10_000);
     }
     let legacy =
@@ -163,7 +166,11 @@ fn key_list_actual_numeric_encoding_matches_maximum_and_stays_under_frame_limit(
         &legacy,
     );
     let listed = directory.list_auth_keys("u").expect("bounded key list");
-    assert_eq!(listed.len(), MAX_AUTH_KEY_LIST_ENTRIES_PER_USER);
+    assert_eq!(
+        listed.len(),
+        MAX_AUTH_KEY_LIST_ENTRIES_PER_USER,
+        "256 revoked + 8 active entries fit the normal response cap"
+    );
     assert_eq!(
         audit_len(&directory),
         8 + MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 8
@@ -218,12 +225,12 @@ fn key_list_actual_numeric_encoding_matches_maximum_and_stays_under_frame_limit(
     assert_eq!(
         frame.len(),
         MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES,
-        "actual response envelope size is part of the frame budget"
+        "bin32 envelope budget includes u32 request id"
     );
     assert_eq!(
         frame.len(),
-        13_273,
-        "encoded maximum transport frame body is an explicit contract"
+        87_867,
+        "full auth-key listing wire and bin32 envelope maximum"
     );
     assert!(
         frame.len() <= shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT,
@@ -231,17 +238,55 @@ fn key_list_actual_numeric_encoding_matches_maximum_and_stays_under_frame_limit(
         frame.len(),
         shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT
     );
+    assert_eq!(MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES, 87_867);
     assert_eq!(
-        MAX_AUTH_KEY_LIST_ENCODED_BYTES, 13_263,
-        "encoded maximum auth-list body is an explicit contract"
+        MAX_AUTH_KEY_LIST_ENCODED_BYTES, 87_855,
+        "array16 count and bin32 payload sizing are part of the wire budget"
     );
 }
 
 #[test]
-fn enroll_enforces_cap_of_eight_active_keys() {
+fn password_change_audit_records_revoked_key_ids() {
     let (_tmp, directory) = new_directory();
     seed_user(&directory, "u");
-    for seed in 1..=8u8 {
+    let keys = [
+        enroll(&directory, "u", 1, "a", 1),
+        enroll(&directory, "u", 2, "b", 2),
+    ];
+    directory
+        .update_credentials(
+            "u",
+            new_password(),
+            shamir_connect::server::admin::ActiveKeys::Revoke,
+            3,
+        )
+        .expect("revoke keys in password change");
+    let audit = directory.list_auth_key_audit_records().expect("audit");
+    let account = audit.last().expect("account audit");
+    assert_eq!(
+        account.revoked_keys,
+        Some(u64::try_from(keys.len()).expect("count of revoked key ids"))
+    );
+    let archived_audit = encode_auth_key_audit(&account).expect("audit encoding round-trip");
+    assert_eq!(
+        decode_auth_key_audit(&archived_audit).expect("decode new audit"),
+        account
+    );
+    let actual: std::collections::BTreeSet<_> = account
+        .revoked_kids
+        .clone()
+        .expect("revoked ID set")
+        .into_iter()
+        .collect();
+    let expected = std::collections::BTreeSet::from([keys[0].kid.clone(), keys[1].kid.clone()]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn enrollment_preserves_legacy_active_count_but_refuses_ninth_new_key() {
+    let (_tmp, directory) = new_directory();
+    seed_user(&directory, "u");
+    for seed in 1..=8u64 {
         let outcome = directory
             .enroll_auth_key(
                 "u",
@@ -289,13 +334,94 @@ fn enroll_enforces_cap_of_eight_active_keys() {
     assert_eq!(audit_len(&directory), 10);
 }
 
-/// Bounded listing and atomic cleanup of legacy revoked records, ordered by
-/// revocation time while preserving active keys and append-only audit records.
+/// A failed enrollment batch cannot persist the old revoked-key deletions.
 #[test]
-fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
+fn failed_enrollment_commit_preserves_all_legacy_history() {
     let (_tmp, directory) = new_directory();
     let user_id = seed_user(&directory, "u");
-    let active = enroll(&directory, "u", 250, "active", 10_000);
+    let active = enroll(&directory, "u", 10_000, "active", 20_000);
+    let legacy = seed_revoked_legacy_records(&directory, "u", 257);
+    seed_revocation_audit_records(&directory, user_id, "u", &legacy);
+    let audit_before = audit_len(&directory);
+
+    directory.inject_commit_fault(true);
+    let failed = directory.enroll_auth_key(
+        "u",
+        AuthKeyAlgorithm::Ed25519,
+        &keypair(20_001).public_bytes(),
+        "new",
+        "actor",
+        30_000,
+    );
+    assert!(matches!(failed, Err(Error::Encoding(_))));
+    directory.inject_commit_fault(false);
+
+    assert!(directory
+        .lookup_auth_key(&user_id, &active.kid)
+        .expect("active lookup")
+        .is_some());
+    assert_eq!(
+        directory
+            .list_auth_keys("u")
+            .expect("list")
+            .iter()
+            .filter(|key| key.is_active())
+            .count(),
+        1
+    );
+    assert_eq!(audit_len(&directory), audit_before);
+    assert_eq!(
+        directory.list_auth_keys("u").expect("list").len(),
+        MAX_AUTH_KEY_LIST_ENTRIES_PER_USER + 1,
+        "a failed commit leaves all 257 legacy revokes plus the active key visible"
+    );
+}
+
+#[test]
+fn backwards_wall_clock_cannot_trim_the_just_revoked_key() {
+    let (_tmp, directory) = new_directory();
+    let user_id = seed_user(&directory, "u");
+    let active = enroll(&directory, "u", 10_000, "active", 20_000);
+    let legacy = seed_revoked_legacy_records(&directory, "u", 257);
+    seed_revocation_audit_records(&directory, user_id, "u", &legacy);
+
+    let oldest_before = directory
+        .lookup_auth_key(&user_id, &legacy[0].kid)
+        .expect("find oldest legacy revoke before trim")
+        .expect("legacy revoked key");
+    assert!(!oldest_before.is_active(), "legacy record is revoked");
+    assert_eq!(oldest_before.revoked_at_ns, Some(100));
+    let revoked = directory
+        .revoke_auth_key("u", &active.kid, "actor", 1)
+        .expect("revoke with a backwards clock");
+    assert_eq!(revoked.key.revoked_at_ns, Some(357));
+    assert_eq!(
+        directory
+            .lookup_auth_key(&user_id, &active.kid)
+            .expect("new revoke survives trim")
+            .and_then(|record| record.revoked_at_ns),
+        Some(357)
+    );
+    assert_eq!(
+        directory
+            .list_auth_keys("u")
+            .expect("list")
+            .iter()
+            .filter(|key| !key.is_active())
+            .count(),
+        MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER
+    );
+    assert!(directory
+        .lookup_auth_key(&user_id, &legacy[0].kid)
+        .expect("oldest key lookup")
+        .is_none());
+}
+
+#[test]
+fn revoked_history_is_bounded_by_revocation_time_and_keeps_legacy_audits() {
+    let (_tmp, directory) = new_directory();
+    let user_id = seed_user(&directory, "u");
+    let active = enroll(&directory, "u", 10_250, "active", 10_000);
     let legacy =
         seed_revoked_legacy_records(&directory, "u", MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER + 3);
     seed_revocation_audit_records(&directory, user_id, "u", &legacy);
@@ -329,7 +455,7 @@ fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
         .enroll_auth_key(
             "u",
             AuthKeyAlgorithm::Ed25519,
-            &keypair(253).public_bytes(),
+            &keypair(20_253).public_bytes(),
             "new active",
             "actor",
             20_000,
@@ -337,7 +463,7 @@ fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
         .expect("enroll and trim legacy history");
     let listed = directory
         .list_auth_keys("u")
-        .expect("bounded persisted list");
+        .expect("list trimmed history after enrollment");
     assert_eq!(listed.len(), 34);
     assert!(listed
         .iter()
@@ -366,10 +492,8 @@ fn enrollment_bounds_legacy_history_without_losing_active_keys_or_audit() {
     );
 }
 
-/// A lifecycle write trims persisted records outside the newest revoked-key
-/// window while retaining the newest legacy key.
 #[test]
-fn revoke_order_uses_revocation_time_not_enrollment_time() {
+fn enrollment_can_trim_oldest_legacy_revocation_by_time() {
     let (_tmp, directory) = new_directory();
     let user_id = seed_user(&directory, "u");
     let legacy =
@@ -382,7 +506,7 @@ fn revoke_order_uses_revocation_time_not_enrollment_time() {
         .enroll_auth_key(
             "u",
             AuthKeyAlgorithm::Ed25519,
-            &keypair(254).public_bytes(),
+            &keypair(20_254).public_bytes(),
             "new active",
             "actor",
             20_000,

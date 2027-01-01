@@ -114,12 +114,31 @@ impl RepoIdentity {
             .history_epoch
             .checked_add(1)
             .ok_or_else(|| DbError::Storage("repository history epoch overflow".into()))?;
+        if let Some(operation) = operation {
+            identity.lineage_id = Self::restore_lineage_id(identity.lineage_id, operation);
+        }
         // Negative-control seam (see `SKIP_BUMP_FLUSH_FOR_TEST`): constant-true
         // in production, branch elided unless `test`/`test-util` is on.
         let flush = !(cfg!(any(test, feature = "test-util"))
             && SKIP_BUMP_FLUSH_FOR_TEST.load(std::sync::atomic::Ordering::Acquire));
         Self::save_record_inner(store, identity, operation.or(receipt), flush).await?;
         Ok(identity)
+    }
+
+    /// A restore begins a distinct history even when it installs the same
+    /// backup again. The receipt short-circuit above keeps marker retries on
+    /// the first derived identity. Interpret operation ids and lineage ids as
+    /// big-endian integers so wrapping addition is deterministic. Zero is a
+    /// valid operation id, but must still move the lineage.
+    fn restore_lineage_id(previous: [u8; 16], operation: [u8; 16]) -> [u8; 16] {
+        let previous = u128::from_be_bytes(previous);
+        let operation = u128::from_be_bytes(operation);
+        let next = previous.wrapping_add(operation);
+        if next == previous {
+            previous.wrapping_add(1).to_be_bytes()
+        } else {
+            next.to_be_bytes()
+        }
     }
 
     /// `flush_existing` flushes only when a record already existed (the

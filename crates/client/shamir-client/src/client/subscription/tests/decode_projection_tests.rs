@@ -116,6 +116,33 @@ fn granted_and_refusal_project_the_typed_values() {
     );
 }
 
+#[test]
+fn optional_repository_identity_is_preserved_in_the_checked_client_projection() {
+    let body = batch_body(
+        "81008300c30101020704d920313231323132313231323132313231323132313231323132313231313205cfffffffffffffffff",
+    );
+    let (response, slots) = decode(&body, &subscribe_request(&["s"]))
+        .unwrap_or_else(|error| panic!("identity grant: {error} (body={})", hex(&body)));
+    assert_eq!(slots.len(), 1);
+    let crate::client::subscription::CheckedGrant::Subscribe(grant) = &slots[0].grant else {
+        panic!("expected subscribe grant");
+    };
+    assert_eq!(
+        grant.lineage_id.as_deref(),
+        Some("12121212121212121212121212121212")
+    );
+    assert_eq!(grant.history_epoch, Some(u64::MAX));
+    let shamir_query_types::wire::DbResponse::Batch { response } = response else {
+        panic!("expected batch response");
+    };
+    assert_eq!(
+        response.results[&OpSlot(0)].value,
+        Some(QueryResultValue::Grant(SubscriptionResultValue::Subscribe(
+            SubscribeGrant::granted(1, 7).with_identity([0x12; 16], u64::MAX)
+        )))
+    );
+}
+
 /// The unsubscribe grant echoes the ORIGINAL unsigned id (u64::MAX) —
 /// the typed projection keeps the exact u64, and the checked grant
 /// preserves it too.

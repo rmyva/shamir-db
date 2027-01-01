@@ -251,6 +251,8 @@ await client.waitForVisibility('shop', 'main', receipt.commit_version, { mode: '
 
 `tx_id` транзакции — всегда `bigint`, и для малых значений (сравнивайте с `7n`; `JSON.stringify` без своего преобразования на нём падает). `abort_code` — всегда `number`. `snapshot_version`, `commit_version` и `commitVersion` пуша подписки — тоже всегда `bigint` (сравнивайте с `9n`, не с `9`), как и `visible_through` и `blocking_version` состояния `pending`. Квитанции внутри сырого `value` под-батча или `forEach` не преобразуются: там те же поля могут быть `number`.
 
+`txBegin` returns the effective `idle_timeout_secs` and `lifetime_secs` as optional bigint values; older servers may omit them. Timers start when the transaction actually opens, not while a request waits to start. An in-flight request suspends idle expiry until it finishes; the absolute lifetime continues.
+
 `txCommit` делает одну попытку и разрешается только для закоммиченной транзакции: `aborted` и `indeterminate` — `ShamirDbError` с исходом в `error.transaction`. Если ответа нет (`RequestTimeoutError`, `ConnectionClosedError`), исход неизвестен: повторять вслепую нельзя.
 
 ## Объект базы `db(name)`
@@ -330,6 +332,8 @@ for await (const push of subscription) {
 - Выход из `for await` отписывается на сервере; то же делает `subscription.unsubscribe()`. Локальный `close()` или функция остановки `on()` серверную подписку не заканчивают: последующий `unsubscribe()` отправляет операцию отписки, одновременные вызовы объединяются в один запрос. После серверного конца (`closed`, `slow_consumer`) или подтверждённой отписки `unsubscribe()` ничего не отправляет; отказавший запрос (в том числе на потерянном соединении) отклоняется и его можно повторить.
 - Таблицу источника, репозиторий или базу удалили либо переименовали: последнее событие несёт `push.data.variant === 'reactive-error'` и `push.data.code === 'unknown_table'`, затем цикл заканчивается. Ещё не доставленные изменения удалённой или переименованной таблицы получает только суперпользователь, остальные источники подписки дочитываются. `dictionary_mismatch` там же — под именем репозитория другой экземпляр. Правила общие для всех клиентов: `SUBSCRIPTIONS.md`, §1.
 - `push.kind`: `ready` (живая доставка началась), `event`, `gap` (сервер пропустил версии начиная с `gapAt`), `slow_consumer` (сервер закрыл подписку, цикл заканчивается).
+- Успешный `SubscribeGrant` может содержать `lineage_id` и `history_epoch`. Сверяйте пару с локальной идентичностью репозитория; при различии остановите использование старого потока и перечитайте таблицы.
+- Репликация: drop subscription может сделать реплику writable без смены её локальной identity. Читатель, всё ещё направленный на бывший лидер, обнаружит иную пару и начнёт заново; читатель реплики продолжает на той же локальной identity.
 - **Медленный читатель.** Пуши ждут в клиенте, не больше 256 на подписку. Дальше новый пуш отбрасывается, а соединение продолжает читаться, поэтому сервер этого не замечает. Следующий доставленный пуш сообщает в `missed`, сколько потеряно: перечитайте данные или подпишитесь заново с `fromVersion`.
 - Разрыв соединения — отклонённый `next()` с `ConnectionClosedError`. То же у подписок `db(name).runLive`; `close`, `disconnect` и `logout` заканчивают их цикл без ошибки.
 
@@ -393,6 +397,8 @@ await client.revokeAuthKey(kid);
 
 `{ forUser }` у каждого вызова — чужая учётная запись (superuser).
 
+Список содержит все активные ключи и до 256 последних отозванных (около 85 КиБ при максимальных полях); записи старше лимита исключаются, но ключи остаются отозванными. Внутренний журнал хранит их key id, операторского API для этих id нет. Если ответ на отзыв потерян, а позднее известный `kid` отвечает `not_found`, отзыв завершён: ключ не числится и непригоден.
+
 ## Подсказки входа
 
 `client.rotationInProgress()` — идущая смена ключа сервера, о которой сообщил успешный вход (`previousPub`, `transitionUntilNs`), или `null`; `client.kdfUpgradeRequired()` — сервер просит сменить пароль ради усиления KDF; `client.serverQueryVersion()` — согласованная при соединении мажорная версия языка запросов: наибольший общий мажор из диапазона `[min, max]`, который сервер объявил в grant. Если диапазоны не пересекаются или сервер диапазона не объявил, соединение не открывается: ошибка `QueryVersionIncompatibleError` (код `query_version_incompatible`) приходит до первого запроса и называет оба диапазона.
@@ -405,7 +411,7 @@ const tagged = await client.changesSince('shop', 'main', 0n, 100, true);   // с
 const principal = await client.resolvePrincipal('bob');                    // bigint для chown и групп
 ```
 
-Позиции в ответе `changesSince` — точные `bigint`; `key` и `value` — байты записи.
+После `changesSince` сверяйте `lineage_id` и `history_epoch` на каждой странице до использования событий или продвижения курсора; при различии перечитайте таблицы и начните историю заново. Успешная подписка тоже может дать эту пару — проверьте её до доверия потоку. Если сервер старый и поля нет, идентичность неизвестна. `visible_through` — только sample: buffered commit может быть внутри префикса, но его событие не попасть в страницу из-за recoverability clamp.
 
 ## Копии и экспорт (superuser)
 

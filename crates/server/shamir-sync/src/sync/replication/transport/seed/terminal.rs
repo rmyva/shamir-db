@@ -132,7 +132,7 @@ pub(crate) async fn note_stopped_target(
 ) {
     if matches!(
         error,
-        ReplError::Seed(_) | ReplError::IdentityMismatch { .. }
+        ReplError::Seed(_) | ReplError::IdentityMismatch { .. } | ReplError::ReplyTooLarge
     ) {
         return;
     }

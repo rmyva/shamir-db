@@ -13,14 +13,34 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use shamir_client::Client;
+use shamir_client::{Client, ClientError};
 use shamir_query_types::wire::repl::{
     ReplRequest, ReplResponse, REPL_CAP_FOLLOWER_PREFIX, REPL_CAP_IDENTITY_FENCE,
     REPL_CAP_SEED_HOLD_PREFIX,
 };
+use shamir_query_types::wire::WireFaultCode;
 
 use super::source::{hello_request, PullClaim, ReplSource};
 use crate::replication::error::ReplError;
+
+fn is_result_too_large(code: &str) -> bool {
+    code == WireFaultCode::ResultTooLarge.label()
+}
+
+/// The generic handler may emit a `DbResponse::Error` before constructing a
+/// replication reply, so translate this final frame refusal to a transient
+/// replication result and retain the client's live session.
+pub(crate) fn map_hello_result(
+    response: Result<ReplResponse, ClientError>,
+) -> Result<ReplResponse, ReplError> {
+    match response {
+        Err(ClientError::Db { code, .. }) if is_result_too_large(&code) => {
+            Err(ReplError::ReplyTooLarge)
+        }
+        Err(error) => Err(ReplError::Transport(error.to_string())),
+        Ok(reply) => Ok(reply),
+    }
+}
 
 /// [`ReplSource`] backed by one authenticated `Client`. The client internally
 /// serializes individual writes; no source-level lock is held during a long
@@ -43,10 +63,8 @@ impl WireReplSource {
 #[async_trait]
 impl ReplSource for WireReplSource {
     async fn hello(&self, node_id: &str) -> Result<ReplResponse, ReplError> {
-        self.client
-            .repl(hello_request(node_id))
-            .await
-            .map_err(|e| ReplError::Transport(e.to_string()))
+        let response = self.client.repl(hello_request(node_id)).await;
+        map_hello_result(response)
     }
 
     async fn pull(

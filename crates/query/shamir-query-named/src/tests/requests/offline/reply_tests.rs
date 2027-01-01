@@ -335,6 +335,16 @@ fn nothing_is_repeated_without_a_proof() {
         assert_eq!(refusal.outcome, Outcome::Unknown, "{members}");
         assert!(!refusal.retryable, "{members}");
     }
+    let unknown_write = refused(
+        r#"{"kind":"error","code":"unknown_fault(65535)","message":"Unknown server fault; the request outcome is not stated","outcome":"unknown","retryable":true}"#,
+    );
+    assert_eq!(unknown_write.outcome, Outcome::Unknown);
+    assert!(!unknown_write.retryable);
+    let unknown_read = refused(
+        r#"{"kind":"error","code":"unknown_fault(65535)","message":"Unknown server fault; the request outcome is not stated","outcome":"not_applied","retryable":true}"#,
+    );
+    assert_eq!(unknown_read.outcome, Outcome::NotApplied);
+    assert!(!unknown_read.retryable);
     let known = refusal(
         r#", "outcome": "not_applied", "retryable": true, "transaction": {"status": "aborted"}"#,
     );

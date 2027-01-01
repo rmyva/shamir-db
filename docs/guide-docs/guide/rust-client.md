@@ -311,15 +311,9 @@ while let Some(push) = subscription.next().await {
 }
 ```
 
-Подписка держится за таблицу, а не за имя. Если её удалили или переименовали
-(или удалили репозиторий либо базу), приходит `NamedPushData::ReactiveError` с
-`unknown_table`, затем поток заканчивается. Ещё не доставленные изменения
-удалённой или переименованной таблицы получает только суперпользователь,
-остальные источники подписки дочитываются. `dictionary_mismatch` в этом месте означает, что под
-именем репозитория оказался другой экземпляр. `Subscribe::...incarnations()` добавляет в `change.incarnation`
-16 байт инкарнации таблицы, а `client.changes_since_with_incarnations` — то же
-поле в записи журнала; по нему видно, что после повторной подписки или чтения
-журнала под прежним именем оказалась другая таблица.
+Подписка относится к истории репозитория. Успешный grant может вернуть optional `lineage_id` и `history_epoch`; сравните обе части с локальной identity до доверия потоку. При различии прекратите использовать старую историю и перечитайте таблицы. Старый сервер может не прислать эти поля, тогда identity неизвестна. `Subscribe::...incarnations()` добавляет 16-байтовый `change.incarnation`, различая таблицы, удалённые и созданные заново под одним именем.
+
+Позиции `changes_since` — точные `u64`; ответ может включать `lineage_id` и `history_epoch`. Проверяйте пару на каждой странице до использования событий и продвижения сохранённого курсора. При различии перечитайте таблицы и начните историю заново. Отсутствующая пара у старого сервера означает неизвестную идентичность. `visible_through` — sample завершённого префикса, не coverage certificate: buffered commit может входить в sample, хотя recoverability clamp опустит его событие.
 
 `client.name_record(db, repo, dictionary, bytes)` называет поля в сырых записях (`value` событий `changes_since`, репликация). `dictionary` — инкарнация словаря, под которым запись сделана: поле `dictionary` события репликации или значение, которое возвращает `client.changes_since_with_dictionary`. Запись называется только этим словарём; если репозиторий с тех пор заменён, это ошибка, а не чужие имена. `None` (старый сервер) называет запись по закэшированному словарю.
 
@@ -372,8 +366,11 @@ let CommitResult::Committed { visibility, .. } = tx.commit(None).await?;
 
 - `transaction` возвращает `Transaction`: `execute`, `commit`, `rollback`, `handle`, `snapshot_version`, `isolation`. `?` из `execute` уронит область, и транзакция откатится.
 - То же по «сырому» номеру: `tx_begin`, `tx_execute`, `tx_commit`, `tx_rollback`. Номер действует только в своей сессии. Переподключённый клиент (`reconnect`) — та же сессия и может продолжить по номеру.
-- В сессии не больше одной открытой транзакции.
-- Отклонённый пакет, успевший что-то накопить (запись, индекс, резерв уникальности), оставляет транзакции только откат: следующие `execute` и `commit` отвечают `tx_rollback_only` (не повторяемо, действие `rollback_and_restart`) — откатите и начните заново. Пакет, отклонённый до накопления, транзакцию не портит.
+`transaction` returns `Transaction`: `execute`, `commit`, `rollback`, `handle`, `snapshot_version`, `isolation`. `?` from `execute` exits the scope and rolls the transaction back.
+
+`tx_begin` may return `idle_timeout_secs` and `lifetime_secs` as optional `u64`; older servers may omit them. Timing starts when the transaction actually opens, not while a request waits to start. An in-flight `tx_execute` pauses only idle-TTL until that request completes; absolute lifetime continues.
+
+`tx_begin` can open a transaction only after it was actually sent; time waiting to start it is not counted. An in-flight execution suspends idle reaping until it completes, but does not extend absolute lifetime.
 
 ### Откат при `drop`
 
@@ -388,6 +385,8 @@ let CommitResult::Committed { visibility, .. } = tx.commit(None).await?;
 | лимиты и предельное время выполнения | `limits` пакета, переданного в `execute` |
 | таймаут одного запроса (очередь к писателю, отправка и ожидание ответа — один бюджет) | `ConnectOptions::request_timeout` (по умолчанию 35 с, у долгой операции — нет; `Some(Duration::ZERO)` — без ограничения) |
 | `durability` | поля у интерактивной транзакции в протоколе нет: значение `durability` пакета внутри неё сервер не применяет; действует настройка репозитория |
+
+В сессии не больше одной открытой транзакции. Отклонённый пакет, успевший что-то накопить (запись, индекс, резерв уникальности), оставляет транзакции только откат: следующие `execute` и `commit` отвечают `tx_rollback_only` (не повторяемо, действие `rollback_and_restart`) — откатите и начните заново. Пакет, отклонённый до накопления, транзакцию не портит.
 
 Транзакция из одного пакета без интерактивности — `execute_transactional`.
 

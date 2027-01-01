@@ -14,9 +14,9 @@ use shamir_query_types::auth::auth_key::{AuthKeyAlgorithm, AuthKeyView};
 /// value is at most 463 bytes in named MessagePack (64-byte kid, 32-byte
 /// public key, 64-byte fingerprint, 128-byte label, version 1 and maximum-
 /// width timestamps/epoch); including its 16-byte user id and up-to-64-byte
-/// kid key, one stored entry is at most 543 bytes. Thus 8 active + 32 retained
-/// revoked entries account for at most 21,720 bytes in this keyspace after
-/// history trimming, excluding the separate append-only audit keyspace.
+/// kid key, one stored entry is at most 543 bytes. Thus the ordinary 8 active
+/// + 256 revoked records account for at most 143,352 bytes in this keyspace
+/// after history trimming, excluding the separate append-only audit keyspace.
 /// `encode_auth_key` only serializes: callers must enforce the constraints
 /// behind this derived maximum.
 pub(crate) const AUTH_KEYS_KEYSPACE: &str = "auth_keys_v1";
@@ -27,9 +27,9 @@ pub(crate) const AUTH_KEY_AUDIT_KEYSPACE: &str = "auth_key_audit_v1";
 pub const AUTH_KEY_RECORD_VERSION: u32 = 1;
 /// Maximum active (non-revoked) authentication keys per user.
 pub const MAX_ACTIVE_AUTH_KEYS_PER_USER: usize = 8;
-/// Maximum retained revoked-key history per user. This bounds key listings
-/// without pruning the separate append-only audit history.
-pub const MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER: usize = 32;
+/// Maximum retained revoked-key history per user. This maintains ordinary
+/// listing capacity for a 256-key history without trimming append-only audit.
+pub const MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER: usize = 256;
 /// Maximum UTF-8 byte length of an authentication-key label.
 pub const MAX_AUTH_KEY_LABEL_BYTES: usize = 128;
 /// Maximum UTF-8 byte length of an authentication-key identifier.
@@ -60,19 +60,21 @@ pub const MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES: usize = 1
 /// encode it as a one-byte nil marker.
 pub const MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES: usize =
     MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES + 8;
-/// Maximum record count returned in one key listing (8 active + 32 revoked).
+/// Maximum record count returned in one ordinary key listing: eight active
+/// entries plus a 256-record revoked-history window.
 pub const MAX_AUTH_KEY_LIST_ENTRIES_PER_USER: usize =
     MAX_ACTIVE_AUTH_KEYS_PER_USER + MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER;
 /// Maximum encoded numeric MessagePack size of `DbResponse::AuthKeysListed`
-/// at the key-count and per-field limits above. The seven envelope bytes are
-/// `{28: {0: <array16>}}`: outer map+variant id, payload map+field id, and
-/// the three-byte `array16` header for 40 records.
-pub const MAX_AUTH_KEY_LIST_ENCODED_BYTES: usize = 7
+/// for the ordinary key-count and per-field limits above. The array16 header
+/// is three bytes because the 264-record count exceeds 255; the surrounding
+/// maps and variant/field ids add four bytes.
+pub const MAX_AUTH_KEY_LIST_ENCODED_BYTES: usize = 4
+    + 3
     + MAX_ACTIVE_AUTH_KEYS_PER_USER * MAX_ACTIVE_AUTH_KEY_VIEW_ENCODED_BYTES
     + MAX_REVOKED_AUTH_KEY_HISTORY_PER_USER * MAX_REVOKED_AUTH_KEY_VIEW_ENCODED_BYTES;
-/// Maximum encoded transport response body, including the positional
-/// `ResponseEnvelope` with a full-width request id and bin16 payload header.
-pub const MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES: usize = MAX_AUTH_KEY_LIST_ENCODED_BYTES + 10;
+/// Maximum encoded transport response body: the application payload is nested
+/// in the positional envelope as bin32, with a full-width optional request id.
+pub const MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES: usize = MAX_AUTH_KEY_LIST_ENCODED_BYTES + 12;
 
 const _: () = assert!(
     MAX_AUTH_KEY_LIST_RESPONSE_FRAME_BODY_BYTES <= shamir_transport_tcp::MAX_FRAME_SIZE_DEFAULT

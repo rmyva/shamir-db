@@ -39,6 +39,7 @@ use super::record_change::{ChangeOpKind, ChangesSinceRecordChange};
 /// The decode half is hand-written (#2618): unknown members are skipped and
 /// a repeated member, known or unknown, is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct ChangesSinceResponse {
     /// Echoed cursor: events carry `commit_version` strictly greater.
     #[serde(deserialize_with = "super::u64_wire::deserialize")]
@@ -55,7 +56,7 @@ pub struct ChangesSinceResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub visible_through: Option<u64>,
-    /// Durable repository lineage as 32 lowercase hexadecimal characters; absent on older servers.
+    /// Durable repository lineage identifier as opaque text; absent on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_id: Option<String>,
     /// Durable repository history epoch; absent on old servers.
@@ -199,10 +200,7 @@ impl<'de> Deserialize<'de> for ChangesSinceResponse {
                             if lineage_id.is_some() {
                                 return Err(de::Error::duplicate_field("lineage_id"));
                             }
-                            lineage_id = Some(
-                                validate_lineage_id(map.next_value::<Option<String>>()?)
-                                    .map_err(de::Error::custom)?,
-                            );
+                            lineage_id = Some(map.next_value::<Option<String>>()?);
                         }
                         ResponseKey::HistoryEpoch => {
                             if history_epoch.is_some() {
@@ -256,6 +254,25 @@ impl<'de> Deserialize<'de> for ChangesSinceResponse {
 }
 
 impl ChangesSinceResponse {
+    /// Create a typed response to the `changes_since` admin operation.
+    pub fn new(
+        changes_since: u64,
+        events: Vec<ChangesSinceEvent>,
+        gap_at: Option<u64>,
+        visible_through: Option<u64>,
+        lineage_id: Option<String>,
+        history_epoch: Option<u64>,
+    ) -> Self {
+        Self {
+            changes_since,
+            events,
+            gap_at,
+            visible_through,
+            lineage_id,
+            history_epoch,
+        }
+    }
+
     /// Decode the admin payload as the client receives it: the
     /// `QueryResult` record is the payload `QueryValue` the server built.
     pub fn from_query_value(value: &QueryValue) -> Result<Self, String> {
@@ -323,23 +340,8 @@ fn parse_u64(value: &QueryValue) -> Result<u64, String> {
 fn parse_optional_lineage_id(value: Option<&QueryValue>) -> Result<Option<String>, String> {
     match value {
         None | Some(QueryValue::Null) => Ok(None),
-        Some(QueryValue::Str(value)) => validate_lineage_id(Some(value.clone())),
+        Some(QueryValue::Str(value)) => Ok(Some(value.clone())),
         Some(other) => Err(format!("lineage_id must be a string, got {other:?}")),
-    }
-}
-
-fn validate_lineage_id(value: Option<String>) -> Result<Option<String>, String> {
-    match value {
-        None => Ok(None),
-        Some(value)
-            if value.len() == 32
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
-        {
-            Ok(Some(value))
-        }
-        Some(_) => Err("lineage_id must be 32 lowercase hexadecimal characters".into()),
     }
 }
 

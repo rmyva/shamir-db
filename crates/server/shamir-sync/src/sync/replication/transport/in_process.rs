@@ -54,7 +54,8 @@ async fn pause_before_retry_page() {
 }
 
 use super::source::{
-    encode_pull_page, pull_gap_range, pull_read_fault, PullClaim, ReplSource, PULL_EVENTS_BYTES,
+    bound_hello_reply, encode_pull_page, pull_gap_range, pull_read_fault, PullClaim, ReplSource,
+    HELLO_REPLY_BYTES, PULL_EVENTS_BYTES,
 };
 use crate::replication::{error::ReplError, LeaderStreamMetrics};
 pub const MAX_PULL_EVENTS: u32 = 1024;
@@ -206,10 +207,13 @@ impl ReplSource for InProcessReplSource {
                 });
             }
         }
-        Ok(ReplResponse::Hello {
-            leader_epoch: self.epoch(),
-            repos,
-        })
+        bound_hello_reply(
+            ReplResponse::Hello {
+                leader_epoch: self.epoch(),
+                repos,
+            },
+            HELLO_REPLY_BYTES,
+        )
     }
 
     async fn pull(

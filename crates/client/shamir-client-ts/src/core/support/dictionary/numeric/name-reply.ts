@@ -233,7 +233,8 @@ export class ReplyNamer {
   /** One decoded push payload of the subscription `plan` describes. */
   async push(data: SubscriptionData, plan: PushPlan): Promise<Rec> {
     if (data.variant === 'reactive-error') {
-      return { variant: data.variant, code: wireFaultLabel(data.error) ?? String(data.error.code) };
+      const code = wireFaultLabel(data.error) ?? String(data.error.code);
+      return { variant: data.variant, code };
     }
     if (data.variant === 'reactive-success') {
       const response = projectDbReply({ kind: 'batch', response: data.response })['response'] as Rec;

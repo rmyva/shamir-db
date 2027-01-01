@@ -110,59 +110,27 @@ Replies:
 
 28. **Tags.** In an enum with `tagged`, member 0 stands first in the map. The tags of `SchemaReceiptDto` and `DictionaryReceipt` are the numbers of the operations in `BatchOp`, those of `ListDirectoryReceipt` the numbers in `ListOp`. `ListIndexesReceipt.target` is always 3, the number of `ListOp::Indexes`.
 29. **Transactions.** A committed `TransactionInfo` has `visibility` and no `reason`; if it is `Pending`, `blocking_version` is `visible_through` + 1. An aborted one has no `visibility`. An indeterminate one has `commit_version`, and neither `visibility` nor `reason`.
-30. **Faults.** In a `WireFault`, `path` needs `repo`. `op_trace` stands only with the codes `AmbiguousOutput` and `UnknownRepoScope`. `AmbiguousOutput` needs `op_trace` and `column` and has no `path`; no other code has a `column`. `faults` has 1 to 32 faults, which have no `faults` of their own.
-31. **Grants.** `subscription_grant` and `unsubscribe_grant` are always `true`. A `SubscribeGrant` has exactly one of `sub` and `error`.
+30. **Faults.** In a `WireFault`, `path` needs `repo`. `op_trace` stands only with the codes `AmbiguousOutput` and `UnknownRepoScope`. `AmbiguousOutput` needs `op_trace` and `column` and has no `path`; no other code has a `column`. `faults` has 1 to 32 faults, which have no `faults` of their own. An unrecognized numeric code stays readable as `unknown_fault(N)` and never retryable; its outcome follows request context.
+31. **Grants.** `subscription_grant` and `unsubscribe_grant` are always `true`. A `SubscribeGrant` has exactly one of `sub` and `error`; a refused grant has no repository identity, while a granted stream may include optional identity fields at members 4 and 5.
 32. **Pushes.** A `SubscriptionPush` of the kind `Event` has `data` and no `gap_at`; a `Gap` has no `data` and may have `gap_at`; the other kinds have neither. The content of `data` is one `SubscriptionData`. `events` of `ReplResponse::Pull` is an array of `ReplicatedEvent`.
 
 ## What may change without a new query version
 
 * Numbers are only appended. A removed member or variant keeps its number in
-  `reserved`; a numbered list that is removed entirely is recorded with all its
-  numbers (live and already-reserved) in the dictionary's top-level `removed`
-  register, whose rows are kept forever. CI compares the dictionary with the
-  merge base: a number that disappears without `reserved` or a `removed` row,
-  a row that does not match the base exactly, and any reuse or freeing of a
-  registered number all fail.
-* A server may add a fault code or a fault member. A client reads an unknown
-  member as absent and an unknown code as `unknown_fault(N)`: not retryable,
-  and a write may have been applied. The error replies this covers are
-  `DbResponse::Error`; a fault nested in another reply is still read strictly.
-  [future-replies.txt](future-replies.txt) holds the common vectors.
-* Within one query-version major, a success reply tolerates additions: an
-  unknown optional member is ignored, with everything nested inside it, and
-  is neither returned to the caller nor written back in any later request.
-  Everything else in a reply stays strict: a duplicate member (known or
-  unknown), a missing required member, a member of the wrong type, an
-  unknown variant, trailing bytes and a body past the depth cap are
-  refused. A server may add an optional reply member at any time, also to
-  replies to existing requests; only a NEW reply variant is sent in
-  response to a new request variant or option. Requests are strict: an
-  unknown request key is refused, and an optional request key is carried
-  only when its feature is used; a change of the request grammar that an
-  older server must name takes a new `query_version`.
+  `reserved`; a numbered list removed entirely is recorded with all its numbers
+  (live and already-reserved) in the dictionary's top-level `removed` register,
+  whose rows are kept forever. CI compares the dictionary with the merge base:
+  disappearance without `reserved` or a `removed` row, changed rows, and reuse or
+  freeing of a registered number all fail.
+* A server may add a fault code or member. Unknown codes are readable `unknown_fault(N)` and never retryable. Read-only request outcomes are `not_applied`; a write with an unknown code may have applied; an aborted transaction remains `not_applied` even when its abort code is unknown. Unknown faults in nested transaction metadata, subscription grants or pushes do not make malformed enclosing reply structure acceptable.
+* A query-version major tolerates unknown optional success-reply members: the
+  decoder skips them, including nested values, and does not return or copy them
+  into later requests. Duplicates, missing required fields, wrong types,
+  unknown variants, trailing bytes and excessive depth remain errors. Requests
+  stay strict: unknown request fields are refused, optional fields travel only
+  when used, and an unnameable grammar change requires a new `query_version`.
 * `unsupported_query_version` carries the lowest supported version in fault
   member 8 and the highest in member 9.
-
-## Success replies within one query-version major (compatibility contract)
-
-This is the normative compatibility contract for EVERY success reply of the
-numeric protocol, in every client (Rust, TypeScript, Node), for the whole
-query-version major.
-
-A success reply is read leniently toward additions and strictly toward
-corruption. Leniently: an unknown optional member is skipped — including
-values nested inside a skipped member — and is neither returned to the
-caller nor written back in any later request. Strictly, and refused: a
-duplicate member id (known or unknown), a missing required member, a member
-of the wrong type, an unknown variant, trailing bytes and a body past the
-depth cap.
-
-Requests stay strict: an unknown request member is refused, and an optional
-request member travels only when its feature is used. An optional reply
-member may be added at any time, also to replies to existing requests; only
-a new reply variant is sent in response to a new request variant or option.
-A duplicate member id remains invalid. A schema change an older peer cannot name
-still takes a new `query_version`.
 
 ## Function and validator artifacts
 
@@ -223,6 +191,10 @@ for reading as much as for writing.
   are closed. **Open subscriptions** end with one `Event` carrying
   `ReactiveError{dictionary_mismatch}` followed by `Closed`; no event of the
   replacement repository is delivered.
+
+## Change-feed and subscription identity
+
+The `changes_since` reply includes optional `lineage_id` and `history_epoch`; compare both on every page before using events or advancing the cursor. A successful `SubscribeGrant` may carry the same identity at members 4 and 5; compare before trusting pushes. On a difference reread/resynchronize tables, and treat missing fields from an older server as identity unknown. `visible_through` is only a settlement sample: after a buffered commit it can include the committed version while the recoverability clamp omits that event. `gap_at` requires resynchronization.
 
 ## Replication events
 

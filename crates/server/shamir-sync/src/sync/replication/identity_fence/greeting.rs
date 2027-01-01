@@ -7,11 +7,13 @@
 //!
 //! | Hello outcome                    | class                             |
 //! |----------------------------------|-----------------------------------|
-//! | `ReplError::Transport`           | retried                           |
-//! | `ReplError::UpstreamKeyMismatch` | retried; shown in status at once  |
-//! | error reply, any fault code      | retried; no pull before a Hello   |
-//! | reply that omits the repository  | retried; no pull before a Hello   |
-//! | error reply with an older epoch  | terminal (`StaleLeaderEpoch`)     |
+//! | `ReplError::Transport`            | retried                           |
+//! | `ReplError::UpstreamKeyMismatch`   | retried; shown in status at once  |
+//! | `ReplResponse::Error(ResultTooLarge)` | retried; session stays open    |
+//! | `ReplError::ReplyTooLarge`         | retried; session stays open       |
+//! | other error reply code             | retried; no pull before a Hello  |
+//! | reply that omits the repository     | retried; no pull before a Hello  |
+//! | error reply with an older epoch     | terminal (`StaleLeaderEpoch`)    |
 //!
 //! The codes a leader sends are `AccessDenied` (the `replicator` capability is
 //! not granted), `Internal`, `Validation` and `UnsupportedOperation` (the
@@ -116,10 +118,15 @@ impl Greeting<'_> {
         };
         let reply = match reply {
             Ok(reply) => reply,
-            // A hello that already trips fencing is fatal.
             Err(e @ ReplError::StaleLeaderEpoch { .. })
             | Err(e @ ReplError::Seed(_))
             | Err(e @ ReplError::IdentityMismatch { .. }) => return Err(e),
+            // The wire adapter has preserved the final refusal without losing the session.
+            Err(e @ ReplError::ReplyTooLarge) => {
+                self.required = true;
+                self.failed(e.to_string());
+                return Ok(());
+            }
             Err(e) => {
                 self.key_mismatch = matches!(e, ReplError::UpstreamKeyMismatch { .. })
                     .then(|| format!("{KEY_NOTE}{e}"));
@@ -205,6 +212,10 @@ impl Greeting<'_> {
     /// Why this reply says nothing about the repository's identity.
     fn refusal(&self, reply: &ReplResponse) -> Option<String> {
         match reply {
+            ReplResponse::Error {
+                fault_code: WireFaultCode::ResultTooLarge,
+                ..
+            } => Some("hello: leader refused the listing because it is too large to send".into()),
             ReplResponse::Error { fault_code, .. } => {
                 Some(format!("hello: leader fault code {fault_code:?}"))
             }

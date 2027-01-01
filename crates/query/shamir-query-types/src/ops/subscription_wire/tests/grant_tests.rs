@@ -25,6 +25,8 @@ const NAMED_GRANT_HEX: &str = concat!(
 const GRANT_INCOMPLETE_HEX: &str = "81098200c30101";
 /// §2 row "active (n=1, sub=7)": `{9: {0: true, 1: 1, 2: 7}}`.
 const GRANT_ACTIVE_HEX: &str = "81098300c301010207";
+/// Vector includes both optional repository identity members.
+const GRANT_IDENTITY_HEX: &str = "81098500c30101020704a17305cfffffffffffffffff";
 const GRANT_CAP_PREFIX_HEX: &str = "81098300c3010103";
 /// §2 committed `subresultvalue-grant-cap-refusal` vector:
 /// `{9: {0: true, 1: 1, 3: {0: 10}}}` — numeric WireFault, code 10
@@ -58,6 +60,8 @@ fn incomplete_grant_marker_is_refused() {
         sources_count: 1,
         sub: None,
         error: None,
+        lineage_id: None,
+        history_epoch: None,
     };
     assert!(encode_grant(&SubscriptionResultValue::Subscribe(incomplete.clone())).is_err());
     assert!(rmp_serde::to_vec(&incomplete).is_err());
@@ -149,6 +153,23 @@ fn canonical_encoding_reproduces_the_corpus() {
     let decoded_max_refusal: SubscribeGrant =
         rmp_serde::from_slice(&max_refusal_bytes).expect("decode max count refusal");
     assert_eq!(decoded_max_refusal.sources_count, u64::MAX);
+    let identity_grant = SubscribeGrant::granted(1, 7)
+        .with_lineage_id("s")
+        .with_history_epoch(u64::MAX);
+    let identity_grant_value = SubscriptionResultValue::Subscribe(identity_grant.clone());
+    let identity_bytes = encode_grant(&identity_grant_value).expect("identity grant encode");
+    assert_eq!(identity_bytes, hex(GRANT_IDENTITY_HEX));
+    assert_eq!(
+        decode_grant(&identity_bytes).expect("identity grant decode"),
+        identity_grant_value
+    );
+    assert_eq!(identity_grant.lineage_id.as_deref(), Some("s"));
+    assert_eq!(identity_grant.history_epoch, Some(u64::MAX));
+
+    let legacy_active: SubscribeGrant =
+        rmp_serde::from_slice(&hex(GRANT_ACTIVE_HEX)).expect("legacy grant remains readable");
+    assert_eq!(legacy_active, SubscribeGrant::granted(1, 7));
+
     let max = encode_grant(&SubscriptionResultValue::Unsubscribe(
         UnsubscribeGrant::new(u64::MAX),
     ))

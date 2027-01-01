@@ -107,13 +107,13 @@ function readOptionalU64(reader: StrictReader): bigint | null {
   return reader.readU64();
 }
 
-/** `Option<WireFault>`: nil is None, else the flat numeric WireFault map. */
+/** An optional fault is nil or a numeric WireFault; reply decoding is future-aware. */
 function readOptionalWireFault(reader: StrictReader): GrantWireFault | null {
   if (reader.peekByte() === 0xc0) {
     reader.readNil();
     return null;
   }
-  return readWireFault(reader, 0);
+  return readWireFault(reader, 0, true);
 }
 
 /** The numeric `TransactionStatus` ids (transaction_info.rs lines 15-44). */

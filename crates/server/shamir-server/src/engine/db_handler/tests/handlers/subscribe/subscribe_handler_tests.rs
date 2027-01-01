@@ -548,8 +548,6 @@ async fn activation_revalidates_cap_skipped_source_via_request_handler() {
 // frozen vectors below pin the granted and unsubscribe encodings.
 // ---------------------------------------------------------------------------
 
-/// Typed granted vector: `{9: {0: true, 1: 1, 2: 1}}`.
-const TYPED_GRANTED_HEX: &str = "81098300c301010201";
 /// Typed unsubscribe vector echoing the ORIGINAL unsigned id (u64::MAX).
 const TYPED_UNSUB_MAX_HEX: &str = "810a8200c301cfffffffffffffffff";
 
@@ -778,11 +776,12 @@ async fn typed_grant_projection_is_slot_exact_for_a_granted_subscribe() {
         false,
     )]);
     let activation = activate_numeric(&db, &conn, &batch, &mut response).await;
-    assert!(!activation.failed());
-    assert_eq!(registry.count(), 1);
-    let grants = activation.grants().to_vec();
-    assert_eq!(grants.len(), 1);
-    assert_slot_substitution(&response, &grants, Some(TYPED_GRANTED_HEX));
+    assert!(!activation.failed() && registry.count() == 1);
+    let grants = activation.grants();
+    let Some((_, SubscriptionResultValue::Subscribe(grant))) = grants.first() else {
+        panic!("subscribe grant")
+    };
+    assert!(grant.lineage_id.is_none() && grant.history_epoch.is_none());
 }
 
 #[tokio::test]

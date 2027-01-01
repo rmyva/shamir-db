@@ -70,12 +70,5 @@ pub(super) fn response_from_source(
     gap_at: Option<u64>,
     visible_through: Option<u64>,
 ) -> ChangesSinceResponse {
-    ChangesSinceResponse {
-        changes_since,
-        events,
-        gap_at,
-        visible_through,
-        lineage_id: None,
-        history_epoch: None,
-    }
+    ChangesSinceResponse::new(changes_since, events, gap_at, visible_through, None, None)
 }

@@ -40,6 +40,7 @@ async fn legacy_reopen_and_recreation_identity() {
 async fn cloned_handles_serialize_create_and_bump() {
     let backing = Arc::new(InMemoryRepo::new());
     let repo = handle(&backing);
+    let before = repo.repo_identity().await.unwrap();
     let barrier = Arc::new(Barrier::new(3));
     let mut tasks = Vec::new();
     for _ in 0..2 {
@@ -53,7 +54,8 @@ async fn cloned_handles_serialize_create_and_bump() {
     barrier.wait().await;
     let first = tasks.remove(0).await.unwrap();
     let second = tasks.remove(0).await.unwrap();
-    assert_eq!(first.lineage_id, second.lineage_id);
+    assert_eq!(first.lineage_id, before.lineage_id);
+    assert_eq!(second.lineage_id, before.lineage_id);
     assert_eq!(repo.repo_identity().await.unwrap().history_epoch, 2);
 }
 
@@ -102,22 +104,36 @@ async fn restore_receipt_survives_reopen_and_new_operation_bumps() {
     let backing = Arc::new(InMemoryRepo::new());
     let repo = handle(&backing);
     let original = repo.repo_identity().await.unwrap();
+
     let bumped = repo.apply_restore_operation([1; 16]).await.unwrap();
     assert_eq!(bumped.history_epoch, 1);
-    assert_eq!(bumped.lineage_id, original.lineage_id);
+    assert_ne!(bumped.lineage_id, original.lineage_id);
     drop(repo);
     let reopened = handle(&backing);
     assert_eq!(
         reopened.apply_restore_operation([1; 16]).await.unwrap(),
         bumped
     );
+    let next = reopened.apply_restore_operation([2; 16]).await.unwrap();
+    assert_eq!(next.history_epoch, 2);
+    assert_ne!(next.lineage_id, bumped.lineage_id);
+}
+
+#[tokio::test]
+async fn zero_restore_operation_changes_lineage_and_is_idempotent() {
+    let backing = Arc::new(InMemoryRepo::new());
+    let repo = handle(&backing);
+    let original = repo.repo_identity().await.unwrap();
+
+    let bumped = repo.apply_restore_operation([0; 16]).await.unwrap();
+    assert_eq!(bumped.history_epoch, original.history_epoch + 1);
+    assert_ne!(bumped.lineage_id, original.lineage_id);
+    drop(repo);
+
+    let reopened = handle(&backing);
     assert_eq!(
-        reopened
-            .apply_restore_operation([2; 16])
-            .await
-            .unwrap()
-            .history_epoch,
-        2
+        reopened.apply_restore_operation([0; 16]).await.unwrap(),
+        bumped
     );
 }
 
@@ -220,7 +236,8 @@ async fn identity_version_length_and_receipt_roundtrip_validation() {
 /// Switching a repo with an ARMED lifecycle record to `durable` serving must
 /// NOT erase the obligation (no Clean certificate is written under durable
 /// mode), and the next open under `completed_reseed` serving then costs the
-/// history-epoch bump exactly once — lineage unchanged.
+/// history-epoch bump exactly once — lineage unchanged for this
+/// non-restore operation.
 #[cfg(feature = "fjall")]
 #[test]
 fn armed_record_survives_mode_switch_and_forces_bump_on_next_fast_open() {
@@ -288,7 +305,7 @@ fn armed_record_survives_mode_switch_and_forces_bump_on_next_fast_open() {
         let identity = reopened.repo_identity().await.unwrap();
         assert_eq!(
             identity.lineage_id, before.lineage_id,
-            "the bump must NEVER change the lineage"
+            "a non-restore epoch bump must preserve lineage"
         );
         assert_eq!(identity.history_epoch, before.history_epoch + 1);
     });

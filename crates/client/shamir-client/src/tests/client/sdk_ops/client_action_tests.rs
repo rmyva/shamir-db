@@ -144,7 +144,7 @@ fn every_wire_code_follows_the_typescript_tables() {
         assert!(!words.is_empty(), "{} has no fault words", code.label());
         assert_ne!(
             words,
-            "an unknown server fault occurred; the request outcome is unknown",
+            "an unknown server fault occurred; the request outcome is not stated",
             "{} must have dedicated fault words",
             code.label()
         );
@@ -194,9 +194,9 @@ fn a_write_with_an_unknown_outcome_is_not_retryable() {
             code: "future_fault_name".into(),
             message: "new fault".into(),
             fault: None,
-            outcome: LostOutcome::NothingApplied,
+            outcome: LostOutcome::Unknown,
         },
-        db("unknown_fault(114)"),
+        db("unknown_fault(65535)"),
         ClientError::Server {
             code: "future_envelope_code".into(),
             outcome: LostOutcome::Unknown,
@@ -213,6 +213,33 @@ fn a_write_with_an_unknown_outcome_is_not_retryable() {
         assert!(error.is_outcome_unknown(), "{error}");
         assert!(!error.is_retryable(), "{error}");
     }
+
+    let mut read = Batch::new();
+    read.query("r", Query::from("items").unwrap_build());
+    let read = execute(&mut read);
+    let read_unknown_fault = db("unknown_fault(65535)").of_request(&read);
+    assert!(
+        !read_unknown_fault.is_outcome_unknown(),
+        "{read_unknown_fault}"
+    );
+    assert!(!read_unknown_fault.is_retryable(), "{read_unknown_fault}");
+
+    let mut batch = Batch::new();
+    batch.create_db("d", ddl::create_db("shop"));
+    let request = execute(&mut batch);
+    let write_unknown_fault = db("unknown_fault(65535)").of_request(&request);
+    assert!(
+        write_unknown_fault.is_outcome_unknown(),
+        "{write_unknown_fault}"
+    );
+    assert!(!write_unknown_fault.is_retryable(), "{write_unknown_fault}");
+}
+
+#[test]
+fn a_ping_refusal_with_an_unknown_code_is_not_applied() {
+    let ping = db("unknown_fault(65535)").of_request(&DbRequest::Ping);
+    assert!(!ping.is_outcome_unknown(), "{ping}");
+    assert!(!ping.is_retryable(), "{ping}");
 }
 
 #[test]
@@ -315,8 +342,11 @@ fn a_read_that_lost_its_reply_leaves_nothing_unknown() {
     // As in TypeScript, only the timeout of a read is retryable.
     let [timeout, closed, envelope] = lost().map(|error| error.of_request(&DbRequest::Ping));
     assert!(timeout.is_retryable());
+    assert!(!timeout.is_outcome_unknown());
     assert!(!closed.is_retryable());
+    assert!(!closed.is_outcome_unknown());
     assert!(!envelope.is_retryable());
+    assert!(!envelope.is_outcome_unknown());
 }
 
 #[test]

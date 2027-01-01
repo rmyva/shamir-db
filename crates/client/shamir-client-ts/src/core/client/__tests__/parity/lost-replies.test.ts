@@ -251,11 +251,11 @@ describe('AbortSignal', () => {
   it('a signal already aborted sends nothing', async () => {
     const s = await session();
     const controller = new AbortController();
-    controller.abort('too late');
+    controller.abort('abort reason identity');
     const error = await failureOf(s.client.execute('app', insertBatch(), undefined, { signal: controller.signal }));
     expect(error).toBeInstanceOf(ShamirAbortError);
     expect(error.name).toBe('AbortError');
-    expect(error.reason).toBe('too late');
+    expect(error.reason).toBe('abort reason identity');
     expect(error.unknownOutcome).toBe(false);
     // The send chain is asynchronous: give a frame the time to leave.
     await new Promise((resolve) => setTimeout(resolve, 20));

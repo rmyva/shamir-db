@@ -81,9 +81,9 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
   }
 
   /** A native call whose numeric reply carries no names. */
-  async function reply(client, pending) {
+  async function reply(client, pending, request = { op: 'request' }) {
     const buf = await typed(pending);
-    throwIfError(buf);
+    await throwIfError(buf, request);
     const { decodeDbReply } = await loadNumeric();
     return publicNumbers(decodeDbReply(buf));
   }
@@ -205,7 +205,7 @@ function operations({ native, executorFor, ownError, throwIfError, faultError, r
     async setSuperuser(user, on, options) {
       requireText(user, 'user');
       if (typeof on !== 'boolean') throw new TypeError('on must be a boolean');
-      throwIfError(await abortable(options, () => typed(call(this, 'setSuperuser', user, on))));
+      throwIfError(await abortable(options, () => typed(call(this, 'setSuperuser', user, on))), { op: 'set_superuser' });
     },
     async listActivity(db, request, options) {
       const copy = snapshot(request);

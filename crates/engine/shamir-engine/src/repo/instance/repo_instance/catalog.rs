@@ -346,7 +346,8 @@ impl RepoInstance {
 
     /// Retry-safe even when a previous open bumped before marker removal.
     ///
-    /// Apply an idempotent restore operation to the history epoch.
+    /// Advance the history epoch and derive a new lineage for this restore
+    /// operation. Repeating the same operation returns its persisted receipt.
     pub async fn apply_restore_operation(&self, operation: [u8; 16]) -> DbResult<RepoIdentity> {
         let permit = self
             .core

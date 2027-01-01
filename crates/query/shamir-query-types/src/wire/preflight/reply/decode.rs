@@ -59,7 +59,7 @@ pub fn decode_db_response(body: &[u8]) -> Result<DbResponse, ReplyDecodeError> {
     if text_keyed {
         return Err(ReplyDecodeError::NotNumeric);
     }
-    wire_decode::<DbResponse>(body).map_err(|error| {
+    let response = wire_decode::<DbResponse>(body).map_err(|error| {
         ReplyDecodeError::NumericDecode(match error {
             // Replace parser text from untrusted bytes with a fixed generic
             // diagnostic; typed variants carry no body text.
@@ -68,5 +68,17 @@ pub fn decode_db_response(body: &[u8]) -> Result<DbResponse, ReplyDecodeError> {
             )),
             typed => typed,
         })
-    })
+    })?;
+    // WireFault itself retains unknown numeric codes (including when nested
+    // in a reply). The top-level future classifier consumes the raw body to
+    // recover its readable future-code label.
+    if matches!(
+        &response,
+        DbResponse::Error { fault } if fault.raw_code.is_some()
+    ) {
+        return Err(ReplyDecodeError::NumericDecode(StrictIdsError::Decode(
+            rmp_serde::decode::Error::Syntax("numeric reply decode failed".to_owned()),
+        )));
+    }
+    Ok(response)
 }

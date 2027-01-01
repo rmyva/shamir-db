@@ -37,23 +37,21 @@ const MAX_ACTOR_BYTES: usize = 128;
 const KID_MINT_ATTEMPTS: u32 = 16;
 
 impl FjallUserDirectory {
-    /// List the active keys and up to 32 most recently revoked keys for
+    /// List the active keys and up to 256 most recently revoked keys for
     /// `username`, in fjall key order. Unknown user is `UserNotFound`.
     pub fn list_auth_keys(&self, username: &str) -> Result<Vec<AuthKeyRecord>> {
-        let _guard = self.write_lock.lock();
         let (user_id, _) = self.load_user_for_auth_key_op(username)?;
         self.list_auth_key_records(&user_id)
     }
 
-    /// List the active keys and up to 32 most recently revoked keys for
-    /// `user_id`, in fjall key order.
+    /// List every active key and up to 256 most recently revoked keys for
+    /// `user_id`, in fjall key order. Legacy directories may contain more than
+    /// the current enrollment limit of eight active keys.
     ///
-    /// The active-key admission guard is 8 and this selector retains 32
-    /// revoked records, so the reply has at most 40 views. The full transport
-    /// response (with maximum-size fields and request id) is 13,273 bytes;
-    /// the test asserts actual codec output and compile-time checks the frame.
+    /// For ordinary state (8 active + 256 revoked), the full transport response
+    /// with maximum-size fields and request id is 87,867 bytes; the test asserts
+    /// actual codec output and compile-time checks the frame.
     pub fn list_auth_keys_by_user_id(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
-        let _guard = self.write_lock.lock();
         self.list_auth_key_records(user_id)
     }
 
@@ -198,16 +196,15 @@ impl FjallUserDirectory {
         now_ns: u64,
     ) -> std::result::Result<AuthKeyRevocationOutcome, AuthKeyRevokeError> {
         self.validate_actor(actor)?;
-
         let mut fence = self.fence_after_write();
         let _guard = self.write_lock.lock();
         let (user_id, user) = self.load_user_for_auth_key_op(username)?;
-        let Some(mut record) = self.read_auth_key_record(&user_id, kid)? else {
-            return Err(Error::InvalidInput("unknown authentication key").into());
-        };
         if user.credentials_quarantined {
             return Err(Error::InvalidInput("credentials are quarantined").into());
         }
+        let Some(mut record) = self.read_auth_key_record(&user_id, kid)? else {
+            return Err(Error::InvalidInput("unknown authentication key").into());
+        };
         if record.revoked_at_ns.is_some() {
             return Ok(AuthKeyRevocationOutcome {
                 key: record,
@@ -223,7 +220,8 @@ impl FjallUserDirectory {
             return Err(AuthKeyRevokeError::LastRecoveryCredential);
         }
 
-        record.revoked_at_ns = Some(now_ns);
+        record.revoked_at_ns = Some(self.next_revoked_at_ns(&user_id, now_ns)?);
+        let revoked_at_ns = record.revoked_at_ns.expect("just assigned revocation time");
         fence.account(user_id);
         let value = encode_auth_key(&record)?;
         let key = encode_auth_key_key(&user_id, kid);
@@ -237,7 +235,7 @@ impl FjallUserDirectory {
         );
         let mut batch = self.db.batch();
         batch.insert(&self.auth_keys, key.as_slice(), value.as_slice());
-        let newly_revoked = [(record.kid.as_str(), now_ns)];
+        let newly_revoked = [(record.kid.as_str(), revoked_at_ns)];
         self.stage_revoked_history_trim(&mut batch, &user_id, &newly_revoked)?;
         self.stage_audit(&mut batch, &audit)?;
         self.commit_batch(batch)?;
@@ -377,15 +375,17 @@ impl FjallUserDirectory {
             }
             let bytes = rmp_serde::to_vec_named(&user)
                 .map_err(|e| Error::Encoding(format!("auth quarantine: rmp encode: {e}")))?;
-            let audit = self.account_audit(
+            let mut audit = self.account_audit(
                 &user_id,
                 &username,
                 actor,
                 now_ns,
                 AuthKeyAuditAction::QuarantineCredentials,
             );
+            let (revoked, revoked_kids) = self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
+            audit.revoked_keys = Some(revoked as u64);
+            audit.revoked_kids = Some(revoked_kids);
             batch.insert(&self.users, name.as_ref(), bytes.as_slice());
-            self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
             self.stage_audit(&mut batch, &audit)?;
             cache_updates.push((user_id, user.tickets_invalid_before_ns));
             fence.account(user_id);
@@ -431,12 +431,12 @@ impl FjallUserDirectory {
             user.tickets_invalid_before_ns = now_ns;
         }
         let action = AuthKeyAuditAction::ReleaseQuarantine;
-        let audit = self.account_audit(&user_id, username, actor, now_ns, action);
-        fence.account(user_id);
         let mut batch = self.db.batch();
-        // The same epoch on both sides: the keys are revoked, never moved.
         self.stage_account(&mut batch, username, &user, user.credential_epoch)?;
-        self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
+        let (revoked, revoked_kids) = self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
+        let mut audit = self.account_audit(&user_id, username, actor, now_ns, action);
+        audit.revoked_keys = Some(revoked as u64);
+        audit.revoked_kids = Some(revoked_kids);
         self.stage_audit(&mut batch, &audit)?;
         self.commit_batch(batch)?;
         self.update_cache(&user_id, user.tickets_invalid_before_ns);
@@ -472,12 +472,12 @@ impl FjallUserDirectory {
         }
         fence.account(user_id);
         let mut batch = self.db.batch();
-        // The same epoch on both sides: the keys are revoked, never moved.
         self.stage_account(&mut batch, username, &user, user.credential_epoch)?;
-        let revoked = self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
+        let (revoked, revoked_kids) = self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
         let action = AuthKeyAuditAction::RecoverSuperuser;
         let mut audit = self.account_audit(&user_id, username, actor, now_ns, action);
         audit.revoked_keys = Some(revoked as u64);
+        audit.revoked_kids = Some(revoked_kids);
         self.stage_audit(&mut batch, &audit)?;
         self.commit_batch(batch)?;
         self.update_cache(&user_id, user.tickets_invalid_before_ns);
@@ -530,7 +530,7 @@ impl FjallUserDirectory {
         }
         fence.account(user_id);
         let mut batch = self.db.batch();
-        let (action, revoked_keys) = match active_keys {
+        let (action, revoked_keys, revoked_kids) = match active_keys {
             ActiveKeys::Keep => {
                 self.stage_account(&mut batch, username, &user, old_epoch)?;
                 let action = if initial {
@@ -538,22 +538,24 @@ impl FjallUserDirectory {
                 } else {
                     AuthKeyAuditAction::ChangePasswordKeptKeys
                 };
-                (action, None)
+                (action, None, None)
             }
             ActiveKeys::Revoke => {
                 // The same epoch on both sides: the keys are revoked, never moved.
                 self.stage_account(&mut batch, username, &user, user.credential_epoch)?;
-                let revoked = self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
+                let (revoked, revoked_kids) =
+                    self.stage_revoked_keys(&mut batch, &user_id, now_ns)?;
                 let action = if initial {
                     AuthKeyAuditAction::SetInitialPasswordRevokedKeys
                 } else {
                     AuthKeyAuditAction::ChangePasswordRevokedKeys
                 };
-                (action, Some(revoked as u64))
+                (action, Some(revoked as u64), Some(revoked_kids))
             }
         };
         let mut audit = self.account_audit(&user_id, username, username, now_ns, action);
         audit.revoked_keys = revoked_keys;
+        audit.revoked_kids = revoked_kids;
         self.stage_audit(&mut batch, &audit)?;
         self.commit_batch(batch)?;
         self.update_cache(&user_id, user.tickets_invalid_before_ns);
@@ -646,10 +648,11 @@ impl FjallUserDirectory {
         entry.map(|v| decode_auth_key(kid, v.as_ref())).transpose()
     }
 
-    /// Return all active keys and at most the 32 newest revoked records, in
+    /// Return all active keys and at most the 256 newest revoked records, in
     /// key-id order. Fail closed on undecodable data without deleting legacy
-    /// records during the read.
-    fn list_auth_key_records(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
+    /// records during the read. Active legacy records are not rejected here;
+    /// only new enrollment is subject to the current limit of eight.
+    pub(super) fn list_auth_key_records(&self, user_id: &[u8; 16]) -> Result<Vec<AuthKeyRecord>> {
         let mut active = Vec::new();
         let mut retained: BTreeMap<(u64, String), AuthKeyRecord> = BTreeMap::new();
         for guard in self.auth_keys.prefix(&user_id[..]) {
@@ -664,11 +667,6 @@ impl FjallUserDirectory {
             .map_err(|_| Error::Encoding("auth keys: malformed key".to_string()))?;
             let record = decode_auth_key(kid, value.as_ref())?;
             let Some(revoked_at) = record.revoked_at_ns else {
-                if active.len() == MAX_ACTIVE_AUTH_KEYS_PER_USER {
-                    return Err(Error::Encoding(
-                        "auth keys: stored active-key count exceeds admission limit".to_string(),
-                    ));
-                }
                 active.push(record);
                 continue;
             };
@@ -758,6 +756,24 @@ impl FjallUserDirectory {
         Err(Error::Encoding(
             "auth key kid mint: exhausted retry budget".to_string(),
         ))
+    }
+
+    /// Find a revocation timestamp strictly newer than all persisted revoked
+    /// keys. A backwards wall clock cannot make a just-revoked key eligible
+    /// for history trimming. If the persisted clock is exhausted, fail closed.
+    fn next_revoked_at_ns(&self, user_id: &[u8; 16], now_ns: u64) -> Result<u64> {
+        let records = self.list_auth_key_records(user_id)?;
+        let newest = records
+            .iter()
+            .filter_map(|record| record.revoked_at_ns)
+            .max();
+        let after_newest = newest
+            .map(|at| {
+                at.checked_add(1)
+                    .ok_or_else(|| Error::Encoding("auth keys: revocation time exhausted".into()))
+            })
+            .transpose()?;
+        Ok(after_newest.map_or(now_ns, |at| now_ns.max(at)))
     }
 
     /// Audit record of an account-wide change, with a reserved sequence.

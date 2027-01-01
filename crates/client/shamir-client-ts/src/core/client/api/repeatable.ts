@@ -113,6 +113,13 @@ function singleOperation(batch: unknown, inTx: boolean): boolean {
 function mayHaveWritten(request: Rec, code: string, reply: Rec): boolean {
   const inTx = request['op'] === 'tx_execute';
   const isBatch = inTx || request['op'] === 'execute';
+  if (code.startsWith('unknown_fault(')) {
+    if (request['op'] === 'tx_commit') return false;
+    if (!isBatch) return !isRepeatable(request);
+    if (isRepeatable(request)) return false;
+    if (inTx && !someEntry(request['batch'], writesOutsideTransaction)) return false;
+    return true;
+  }
   if (!isBatch) return !isRepeatable(request) && AFTER_OPS.has(code);
   if (isRepeatable(request)) return false;
   const batch = request['batch'];

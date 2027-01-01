@@ -122,12 +122,7 @@ async fn bridge_codec_pair(_fill_numeric_first: bool, deliver: DeliverMode, db_n
         OpSlot(0),
         shamir_query_types::read::QueryResult::with_value(QueryResultValue::Grant(
             shamir_query_types::subscription_wire::SubscriptionResultValue::Subscribe(
-                shamir_query_types::subscription_wire::SubscribeGrant {
-                    subscription_grant: true,
-                    sources_count: 1,
-                    sub: None,
-                    error: None,
-                },
+                shamir_query_types::subscription_wire::SubscribeGrant::granted(1, 0),
             ),
         )),
     );

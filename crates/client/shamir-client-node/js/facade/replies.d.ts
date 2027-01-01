@@ -10,8 +10,68 @@
 
 import type { CancelOutcome, FieldFault } from '../wrapper.js';
 
-/** A `u64`: `number` while exact, else `bigint`. */
+export interface GrantWireFault {
+  /** Exact code or its retained unknown-fault label. */
+  readonly code: number | `unknown_fault(${string})`;
+  /** Exact `u64` repository scope. */
+  readonly repo?: U64;
+  /** Fault context remains arrays of exact u64 members. */
+  readonly path?: readonly U64[];
+  /** Exact `u64` op slots are always `bigint` here. */
+  readonly opTrace?: readonly bigint[];
+  /** Row index supports the whole u64 range. */
+  readonly rowIndex?: U64;
+  /** Column number supports the whole u64 range. */
+  readonly column?: U64;
+  /** Iteration index supports the whole u64 range. */
+  readonly iterationIndex?: U64;
+  /** Grammar member supports the whole u64 range. */
+  readonly grammarMember?: U64;
+  /** Numeric limit supports the whole u64 range. */
+  readonly numericLimit?: U64;
+  /** `WireFault` leaf lists stop at one level. */
+  readonly faults?: readonly GrantWireFault[];
+}
+
+export interface SubscribeGrant {
+  readonly subscriptionGrant: true;
+  /** This `u64` source count remains bigint, even when small. */
+  readonly sourcesCount: bigint;
+  /** `sub` is present on success and absent on a refusal. */
+  readonly sub?: U64;
+  /** Exact returned fault for a refused subscribe. */
+  readonly error?: GrantWireFault;
+  /** Optional `lineage_id` and `history_epoch` identify the repository. */
+  readonly lineageId?: string;
+  /** Optional epoch paired with `lineageId`; always `bigint` here. */
+  readonly historyEpoch?: bigint;
+}
+
+export interface UnsubscribeGrant {
+  readonly unsubscribeGrant: true;
+  readonly subId: U64;
+}
+
+export interface NamedSubscribeGrant {
+  /** Node-named grants use the same identity members as SubscribeGrant. */
+  readonly subscriptionGrant: boolean;
+  readonly sourcesCount: U64;
+  readonly sub?: U64;
+  readonly error?: unknown;
+  /** Optional identity fields use the wire's snake-case names here. */
+  readonly lineage_id?: string;
+  /** Epoch is exact and remains `bigint` in named reply values. */
+  readonly history_epoch?: bigint;
+}
+
+export type SubscriptionGrantValue = SubscribeGrant | UnsubscribeGrant;
+
+export type { GrantWireFault, SubscribeGrant, SubscriptionGrantValue, UnsubscribeGrant, NamedSubscribeGrant };
+
 export type U64 = bigint | number;
+
+/** A value tree returned by a query or stored call, never a grant. */
+export type WireValue = null | boolean | number | bigint | string | Uint8Array | WireValue[] | { [key: string]: WireValue };
 
 /** One record by field names; `_id` is the server's, where the row has one. */
 export interface Row {
@@ -123,8 +183,7 @@ export interface QueryResult {
   records: Row[];
   stats?: QueryStats;
   pagination?: PaginationInfo;
-  /** A scalar or array answer (a stored function, a sub-batch, a grant). */
-  value?: unknown;
+  value?: WireValue | SubscriptionGrantValue | NamedSubscribeGrant;
   explain?: ExplainPlan;
   /** Set when `when` (or a skipped dependency) stopped the operation. */
   skipped?: boolean;
@@ -140,7 +199,7 @@ export interface QueryResult {
 export interface BatchResponse {
   /** The id of the request. */
   id: unknown;
-  /** By alias. */
+  /** Batch responses carry results under the public operation aliases. */
   results: Record<string, QueryResult>;
   execution_plan: string[][];
   edge_provenance?: Record<string, Record<string, 'explicit' | 'data_flow' | 'both'>>;
@@ -173,7 +232,7 @@ export type PushData =
       table: string;
       op: 'put' | 'delete';
       key: unknown;
-      value?: unknown;
+      value?: WireValue;
       commitVersion: bigint;
       sourceOrdinal: U64;
       incarnation?: Uint8Array;

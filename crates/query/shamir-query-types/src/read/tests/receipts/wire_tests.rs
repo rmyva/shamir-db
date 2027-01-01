@@ -281,14 +281,14 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
     // Under the old contract discussion this named encoding was already
     // open, so this test pins the SKIP behaviour the numeric forms now
     // share (red only while a deny attr existed on numeric DTOs).
-    let mut named = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse {
-        changes_since: 7,
-        events: vec![],
-        gap_at: None,
-        visible_through: Some(9),
-        lineage_id: None,
-        history_epoch: None,
-    })
+    let mut named = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse::new(
+        7,
+        vec![],
+        None,
+        Some(9),
+        None,
+        None,
+    ))
     .expect("named encode");
     // The named form has four members in this fixture; grow fixmap(4) to
     // fixmap(5) for the appended unknown entry.
@@ -305,14 +305,14 @@ fn changes_since_response_named_form_skips_unknown_member_with_nested_value() {
     assert_eq!(decoded.visible_through, Some(9));
     // A duplicated UNKNOWN key is refused too (symmetry with the numeric
     // wire): the fixmap 0x84 grows to 0x86 and "extra" appears twice.
-    let mut duplicate = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse {
-        changes_since: 7,
-        events: vec![],
-        gap_at: None,
-        visible_through: Some(9),
-        lineage_id: None,
-        history_epoch: None,
-    })
+    let mut duplicate = rmp_serde::to_vec_named(&crate::admin::ChangesSinceResponse::new(
+        7,
+        vec![],
+        None,
+        Some(9),
+        None,
+        None,
+    ))
     .expect("named encode");
     duplicate[0] += 2;
     duplicate.extend_from_slice(&[

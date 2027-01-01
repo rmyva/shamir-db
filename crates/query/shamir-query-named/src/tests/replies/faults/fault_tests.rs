@@ -3,7 +3,12 @@
 
 use std::fs::read_to_string;
 
-use shamir_query_types::read::{FieldId, IdPath, OpSlot, OutputSlot};
+use shamir_query_types::admin::types::ChangesSinceResponse;
+use shamir_query_types::read::{
+    FieldId, IdPath, OpSlot, OutputSlot, QueryRecord, QueryResultValue, QueryResultValueKind,
+    TypedReplyDto,
+};
+use shamir_query_types::subscription_wire::SubscriptionResultValue;
 use shamir_query_types::wire::{DbResponse, WireFault, WireFaultCode};
 
 use crate::tests::cases::{request_of, MAIN_NAMES, SECOND_NAMES};
@@ -231,41 +236,132 @@ fn codes_and_members_of_a_newer_server() {
             panic!("another shape: {row}");
         };
         if let Some(kind) = code.strip_prefix("success:") {
-            let request = match kind {
-                "tx_opened" => r#"{"op":"tx_begin","query_version":5,"db":"app","repo":"main"}"#,
-                "changes_since" => {
-                    r#"{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"return_all":true,"queries":{"a":{"changes_since":7,"repo":"main"}}}}"#
+            let response = shamir_query_types::wire::preflight::decode_db_response(&unhex(hex))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            match (kind, response) {
+                (
+                    "tx_opened",
+                    shamir_query_types::wire::DbResponse::TxOpened {
+                        tx_handle,
+                        snapshot_version,
+                        isolation,
+                        idle_timeout_secs,
+                        lifetime_secs,
+                        ..
+                    },
+                ) => {
+                    assert_eq!((tx_handle, snapshot_version), (5, 9), "{name}");
+                    assert_eq!(isolation, "snapshot", "{name}");
+                    assert_eq!(idle_timeout_secs, Some(30), "{name}");
+                    assert_eq!(lifetime_secs, Some(300), "{name}");
                 }
-                unexpected => panic!("{name}: unexpected success kind {unexpected}"),
-            };
-            let decoded =
-                named(request, &unhex(hex)).unwrap_or_else(|error| panic!("{name}: {error}"));
-            match kind {
-                "tx_opened" => {
-                    assert_eq!(decoded["kind"], "tx_opened", "{name}");
-                    assert_eq!(decoded["tx_handle"], 5, "{name}");
-                    assert_eq!(decoded["snapshot_version"], 9, "{name}");
-                    assert_eq!(decoded["isolation"], "snapshot", "{name}");
-                    assert_eq!(decoded["idle_timeout_secs"], 30, "{name}");
-                    assert_eq!(decoded["lifetime_secs"], 300, "{name}");
-                    assert!(decoded.get("future").is_none(), "{name}: {decoded:#}");
+                ("changes_since", shamir_query_types::wire::DbResponse::Batch { response }) => {
+                    let QueryRecord::TypedReply(reply) = &response.results[&OpSlot(0)].records[0]
+                    else {
+                        panic!("{name}: expected typed changes-since reply");
+                    };
+                    let expected = ChangesSinceResponse::new(
+                        7,
+                        Vec::new(),
+                        None,
+                        Some(8),
+                        Some("00112233445566778899aabbccddeeff".to_owned()),
+                        Some(9),
+                    );
+                    assert!(
+                        matches!(reply.as_ref(), TypedReplyDto::ChangesSinceResponse(actual) if actual == &expected),
+                        "{name}: {reply:?}"
+                    );
                 }
-                "changes_since" => {
-                    let changes = &decoded["response"]["results"]["a"]["records"][0];
-                    assert_eq!(changes["typedReply"], 4, "{name}");
-                    assert_eq!(changes["changes_since"], 7, "{name}");
-                    assert_eq!(changes["events"], object("[]"), "{name}");
-                    assert_eq!(changes["gap_at"], serde_json::Value::Null, "{name}");
-                    assert_eq!(changes["visible_through"], 8, "{name}");
+                ("subscribe_grant", shamir_query_types::wire::DbResponse::Batch { response }) => {
+                    let QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) =
+                        response.results[&OpSlot(0)]
+                            .value
+                            .clone()
+                            .expect("grant value")
+                            .resolve(QueryResultValueKind::Grant)
+                            .expect("typed grant")
+                    else {
+                        panic!("{name}: expected subscribe grant");
+                    };
+                    assert_eq!(grant.subscription_grant, true, "{name}");
+                    assert_eq!(grant.sources_count, 1, "{name}");
+                    assert_eq!(grant.sub, Some(7), "{name}");
                     assert_eq!(
-                        changes["lineage_id"], "00112233445566778899aabbccddeeff",
+                        grant.lineage_id.as_deref(),
+                        Some("00112233445566778899aabbccddeeff"),
                         "{name}"
                     );
-                    assert_eq!(changes["history_epoch"], 9, "{name}");
-                    assert!(changes.get("future").is_none(), "{name}: {changes:#}");
+                    assert_eq!(grant.history_epoch, Some(9), "{name}");
                 }
-                _ => unreachable!(),
+                (
+                    "tx_committed",
+                    shamir_query_types::wire::DbResponse::TxCommitted { transaction },
+                ) => {
+                    assert_eq!(
+                        transaction.status,
+                        shamir_query_types::batch::TransactionStatus::Aborted,
+                        "{name}"
+                    );
+                    assert_eq!(transaction.abort_code, Some(65535), "{name}");
+                    assert_eq!(
+                        transaction.reason.as_ref().map(WireFault::number),
+                        Some(65535),
+                        "{name}"
+                    );
+                }
+                (
+                    "subscribe_grant_refused",
+                    shamir_query_types::wire::DbResponse::Batch { response },
+                ) => {
+                    let QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) =
+                        response.results[&OpSlot(0)]
+                            .value
+                            .clone()
+                            .expect("grant value")
+                            .resolve(QueryResultValueKind::Grant)
+                            .expect("typed grant")
+                    else {
+                        panic!("{name}: expected refused subscribe grant");
+                    };
+                    assert_eq!(grant.subscription_grant, true, "{name}");
+                    assert_eq!(grant.sub, None, "{name}");
+                    assert_eq!(
+                        grant.error.as_ref().map(WireFault::number),
+                        Some(65535),
+                        "{name}"
+                    );
+                    assert!(
+                        grant.lineage_id.is_none() && grant.history_epoch.is_none(),
+                        "{name}"
+                    );
+                }
+                (unexpected, response) => {
+                    panic!("{name}: unexpected {unexpected} reply: {response:?}")
+                }
             }
+            continue;
+        }
+        if let Some(kind) = code.strip_prefix("push:") {
+            assert_eq!(kind, "reactive_error", "{name}");
+            let push = shamir_query_types::subscription_wire::decode_push(&unhex(hex))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                push.kind,
+                shamir_query_types::subscription_wire::PushKind::Event,
+                "{name}"
+            );
+            let data = shamir_query_types::subscription_wire::decode_subscription_data(
+                push.data.as_deref().expect("Event push carries data"),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let shamir_query_types::subscription_wire::SubscriptionData::ReactiveError(error) =
+                data
+            else {
+                panic!("{name}: expected reactive error");
+            };
+            assert_eq!(error.error.code, WireFaultCode::Internal, "{name}");
+            assert_eq!(error.error.number(), 65535, "{name}");
             continue;
         }
         let named = named(r#"{"op": "ping"}"#, &unhex(hex)).unwrap();
@@ -280,17 +376,21 @@ fn codes_and_members_of_a_newer_server() {
 /// Of an unknown code no member is read: it may have another type.
 #[test]
 fn members_of_an_unknown_code() {
-    // {14: {0: 114, 3: "x"}}, and {14: {0: 6, 10: [{3: "x", 0: 114}]}}
+    // {14: {0: 65535, 3: "x"}}, and {14: {0: 6, 10: [{3: "x", 0: 65535}]}}
     let ping = r#"{"op": "ping"}"#;
-    let error = named(ping, &unhex("810e82007203a178")).unwrap();
-    assert_eq!(error["fault"], object(r#"{"code": "unknown_fault(114)"}"#));
+    let named_reply = named(ping, &unhex("810e8200cdffff03a178")).unwrap();
     assert_eq!(
-        error["message"],
-        "Unknown server fault; request outcome is unknown"
+        named_reply["fault"],
+        object(r#"{"code": "unknown_fault(65535)"}"#),
     );
-    assert_eq!(error["retryable"], false);
-    assert_eq!(error["outcome"], "unknown");
-    let leaf = named(ping, &unhex("810e8200060a918203a1780072")).unwrap();
+    assert_eq!(
+        named_reply["message"],
+        "Unknown server fault; the request outcome is not stated"
+    );
+    let retryable = named_reply["retryable"].as_bool().unwrap();
+    assert!(!retryable);
+    assert_eq!(named_reply["outcome"], "not_applied");
+    let leaf = named(ping, &unhex("810e8200060a918100cdffff")).unwrap();
     assert_eq!(leaf["fault"], object(r#"{"code": "validation"}"#));
 }
 

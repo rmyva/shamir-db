@@ -1,8 +1,12 @@
-# Reply vectors of a newer server, read by Rust, TypeScript and Node consumers.
-# name<TAB>hex of the reply body<TAB>code the client reports, or success:<reply kind>
-# Success vectors end with an unknown optional member after all known fields.
-unknown_code	810e8200720ba56c61746572	unknown_fault(114)
+# Reply vectors from a newer server, shared by Rust, TypeScript and Node consumers.
+# name<TAB>hex of the reply body/frame<TAB>fault code or typed success/push prefix
+# Keep the first three columns; success and push kinds select distinct payload checks.
+unknown_code	810e8200cdffff0ba56c61746572	unknown_fault(65535)
 unknown_member	810e82000a0b01	internal
-unknown_leaf	810e8200060a928100708200060b01	validation
+unknown_leaf	810e8200060a918100cdffff	validation
 future_tx_opened	810f860005010902a8736e617073686f74031e04cd012c0591a6667574757265	success:tx_opened
 future_changes_since	810381008400010181008101918104870007019002c0030804d92030303131323233333434353536363737383839396161626263636464656566660509069180029191000405	success:changes_since
+future_subscribe_grant	810381008400070181008201900481098500c30101020704d9203030313132323333343435353636373738383939616162626363646465656666050902900405	success:subscribe_grant
+future_tx_aborted_unknown_fault	811181008500020101028100cdffff03cdffff07c3	success:tx_committed
+future_subscribe_refused_unknown_fault	810381008400070181008201900481098300c30101038200cdffff0ba56c6174657202900405	success:subscribe_grant_refused
+future_push_unknown_fault	8400000107020103c406810381008100cdffff	push:reactive_error

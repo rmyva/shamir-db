@@ -252,6 +252,20 @@ pub(super) fn grants() -> Vec<Answer> {
             }"#,
         ),
         answer(
+            "a subscription with repository lineage",
+            subscribe,
+            SubscriptionResultValue::Subscribe(
+                SubscribeGrant::granted(1, 7).with_identity([0x12; 16], u64::MAX),
+            ),
+            r#"{
+                "subscriptionGrant": true,
+                "sourcesCount": 1,
+                "sub": 7,
+                "lineage_id": "12121212121212121212121212121212",
+                "history_epoch": {"$u64": "18446744073709551615"}
+            }"#,
+        ),
+        answer(
             "a subscription that is refused",
             subscribe,
             SubscriptionResultValue::Subscribe(SubscribeGrant::refused(1, refusal)),

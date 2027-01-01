@@ -347,7 +347,7 @@ pub fn db_fault_label(fault: &WireFault) -> String {
         WireFaultCode::UnsupportedQueryVersion => "unsupported_query_version".to_string(),
         WireFaultCode::TransactionAborted => "transaction_aborted".to_string(),
         WireFaultCode::TxRollbackOnly => "tx_rollback_only".to_string(),
-        _ => format!("unknown_fault({})", fault.code.label()),
+        _ => fault.code.label().to_string(),
     }
 }
 

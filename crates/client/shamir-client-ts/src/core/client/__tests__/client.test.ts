@@ -369,18 +369,30 @@ describe('ShamirClient — typed DbResponse::Error surface (Finding 2.1)', () =>
     expect(err.message).not.toContain('unknown alias');
   });
 
-  it('keeps an unknown numeric fault readable, non-retryable and unknown', async () => {
+  it('keeps an unknown numeric fault non-retryable and preserves request-aware outcome', async () => {
     const { client, socket } = await resumeV2Client();
-    socket.pushFrame(numericResponseEnvelope(1, Uint8Array.of(0x81, 0x0e, 0x81, 0x00, 0x72)));
-
-    const error: unknown = await client.execute('mydb', { id: 1, queries: {} })
+    const unknownReply = Uint8Array.of(0x81, 0x0e, 0x81, 0x00, 0xcd, 0xff, 0xff);
+    socket.pushFrame(numericResponseEnvelope(1, unknownReply));
+    const write: unknown = await client.execute('mydb', { id: 1, queries: {} })
       .then(() => null, (e: unknown) => e);
-    expect(error).toMatchObject({
-      code: 'unknown_fault(114)',
+    expect(write).toMatchObject({
+      code: 'unknown_fault(65535)',
       retryable: false,
       unknownOutcome: true,
     });
-    expect(isOutcomeUnknown(error)).toBe(true);
+    expect(isOutcomeUnknown(write)).toBe(true);
+
+    const { client: readClient, socket: readSocket } = await resumeV2Client();
+    readSocket.pushFrame(numericResponseEnvelope(1, unknownReply));
+    const read: unknown = await readClient.execute('mydb', { id: 1, queries: { read: { from: 'items' } } })
+      .then(() => null, (e: unknown) => e);
+    expect(read).toMatchObject({
+      code: 'unknown_fault(65535)',
+      retryable: false,
+      outcome: 'not_applied',
+      unknownOutcome: false,
+    });
+    expect(isOutcomeUnknown(read)).toBe(false);
   });
 
   it('renders invalid_request prose locally from the numeric fault code', async () => {

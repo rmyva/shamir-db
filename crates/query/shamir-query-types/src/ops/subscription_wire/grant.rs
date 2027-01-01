@@ -62,11 +62,14 @@ impl From<StrictIdsError<rmp_serde::decode::Error>> for SubscriptionWireError {
 
 /// Typed subscribe grant carried in `results[alias].value`.
 ///
-/// Numeric form `{0: true, 1: sources_count, 2: sub?, 3: error?}`.
+/// Numeric form `{0: true, 1: sources_count, 2: sub?, 3: error?, 4: lineage_id?, 5: history_epoch?}`.
 /// Validity rules enforced on decode: the marker must be `true`; exactly
 /// one of `sub` (granted stream id) and `error` (per-alias cap refusal)
 /// is required. A whole-request refusal is a DB error, never a grant.
+/// Optional identity is emitted only when known (and never on a refusal);
+/// legacy four-member payloads remain accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SubscribeGrant {
     /// Always `true` on the wire; the value's presence marks a grant slot.
     pub subscription_grant: bool,
@@ -77,6 +80,10 @@ pub struct SubscribeGrant {
     pub sub: Option<u64>,
     /// Typed per-source refusal; never contains a diagnostic string.
     pub error: Option<WireFault>,
+    /// Optional opaque repository lineage identifier; absent on older servers.
+    pub lineage_id: Option<String>,
+    /// Optional repository history epoch.
+    pub history_epoch: Option<u64>,
 }
 
 impl SubscribeGrant {
@@ -87,7 +94,32 @@ impl SubscribeGrant {
             sources_count,
             sub: Some(sub),
             error: None,
+            lineage_id: None,
+            history_epoch: None,
         }
+    }
+
+    /// Attach the subscribed repository identity to a granted stream.
+    pub fn with_identity(self, lineage_id: [u8; 16], history_epoch: u64) -> Self {
+        self.with_lineage_id(
+            lineage_id
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
+        .with_history_epoch(history_epoch)
+    }
+
+    /// Set the optional repository lineage id.
+    pub fn with_lineage_id(mut self, lineage_id: impl Into<String>) -> Self {
+        self.lineage_id = Some(lineage_id.into());
+        self
+    }
+
+    /// Set the optional repository history epoch.
+    pub fn with_history_epoch(mut self, history_epoch: u64) -> Self {
+        self.history_epoch = Some(history_epoch);
+        self
     }
 
     /// Per-alias cap-refusal constructor: marker `true`, no id.
@@ -97,6 +129,8 @@ impl SubscribeGrant {
             sources_count,
             sub: None,
             error: Some(error),
+            lineage_id: None,
+            history_epoch: None,
         }
     }
 
@@ -104,6 +138,11 @@ impl SubscribeGrant {
         if !self.subscription_grant {
             return Err(SubscriptionWireError::InvalidValue(
                 "subscription_grant marker must be true",
+            ));
+        }
+        if self.error.is_some() && (self.lineage_id.is_some() || self.history_epoch.is_some()) {
+            return Err(SubscriptionWireError::InvalidValue(
+                "a refused grant cannot carry repository identity",
             ));
         }
         match (&self.sub, &self.error) {
@@ -122,7 +161,10 @@ impl Serialize for SubscribeGrant {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.validate().map_err(serde::ser::Error::custom)?;
         let mut map = serializer.serialize_map(Some(
-            2 + usize::from(self.sub.is_some()) + usize::from(self.error.is_some()),
+            2 + usize::from(self.sub.is_some())
+                + usize::from(self.error.is_some())
+                + usize::from(self.lineage_id.is_some())
+                + usize::from(self.history_epoch.is_some()),
         ))?;
         map.serialize_entry(&0u64, &self.subscription_grant)?;
         map.serialize_entry(&1u64, &self.sources_count)?;
@@ -131,6 +173,12 @@ impl Serialize for SubscribeGrant {
         }
         if let Some(error) = &self.error {
             map.serialize_entry(&3u64, error)?;
+        }
+        if let Some(lineage_id) = &self.lineage_id {
+            map.serialize_entry(&4u64, lineage_id)?;
+        }
+        if let Some(history_epoch) = self.history_epoch {
+            map.serialize_entry(&5u64, &history_epoch)?;
         }
         map.end()
     }
@@ -147,7 +195,7 @@ impl<'de> Visitor<'de> for SubscribeGrantVisitor {
     type Value = SubscribeGrant;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a numeric-keyed subscribe grant map (ids 0..=3)")
+        f.write_str("a numeric-keyed subscribe grant map (ids 0..=5)")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -155,6 +203,8 @@ impl<'de> Visitor<'de> for SubscribeGrantVisitor {
         let mut sources_count: Option<u64> = None;
         let mut sub: Option<u64> = None;
         let mut error: Option<WireFault> = None;
+        let mut lineage_id: Option<String> = None;
+        let mut history_epoch: Option<u64> = None;
         let mut seen = BTreeSet::new();
         while let Some(id) = map.next_key::<StrictU64>()? {
             let id = id.0;
@@ -168,6 +218,8 @@ impl<'de> Visitor<'de> for SubscribeGrantVisitor {
                 1 => sources_count = Some(map.next_value::<StrictU64>()?.0),
                 2 => sub = Some(map.next_value::<StrictU64>()?.0),
                 3 => error = Some(map.next_value()?),
+                4 => lineage_id = Some(map.next_value()?),
+                5 => history_epoch = Some(map.next_value::<StrictU64>()?.0),
                 _ => {
                     return Err(de::Error::custom(format!(
                         "unknown subscription grant field id {id}"
@@ -184,6 +236,8 @@ impl<'de> Visitor<'de> for SubscribeGrantVisitor {
             sources_count,
             sub,
             error,
+            lineage_id,
+            history_epoch,
         };
         grant.validate().map_err(de::Error::custom)?;
         Ok(grant)

@@ -3,6 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::super::super::tx_handlers::effective_tx_timing_secs;
+
 use shamir_connect::server::conn_services::ConnectionServices;
 use shamir_connect::server::dispatch::RequestHandler;
 use shamir_query_builder::write::{doc, insert};
@@ -162,6 +164,21 @@ fn read_from_repo(repo: &str) -> BatchRequest {
 }
 
 #[test]
+fn effective_tx_timing_secs_rounds_fractional_seconds_up_and_omits_zero() {
+    assert_eq!(effective_tx_timing_secs(Duration::ZERO), None);
+    assert_eq!(effective_tx_timing_secs(Duration::from_nanos(1)), Some(1));
+    assert_eq!(effective_tx_timing_secs(Duration::from_secs(1)), Some(1));
+    assert_eq!(
+        effective_tx_timing_secs(Duration::from_secs(1) + Duration::from_nanos(1)),
+        Some(2)
+    );
+    assert_eq!(
+        effective_tx_timing_secs(Duration::new(u64::MAX, 1)),
+        Some(u64::MAX)
+    );
+}
+
+#[test]
 fn tx_begin_returns_effective_interactive_transaction_limits() {
     on_big_stack(|| async {
         let (handler, session, handle) = fixture(Duration::from_secs(300)).await;
@@ -180,11 +197,15 @@ fn tx_begin_returns_effective_interactive_transaction_limits() {
         };
         assert_eq!(
             idle_timeout_secs,
-            Some(crate::tx_registry::DEFAULT_INTERACTIVE_TX_IDLE_TTL.as_secs())
+            super::super::super::tx_handlers::effective_tx_timing_secs(
+                crate::tx_registry::DEFAULT_INTERACTIVE_TX_IDLE_TTL
+            )
         );
         assert_eq!(
             lifetime_secs,
-            Some(crate::db_handler::handler::INTERACTIVE_TX_MAX_LIFETIME.as_secs())
+            super::super::super::tx_handlers::effective_tx_timing_secs(
+                crate::db_handler::handler::INTERACTIVE_TX_MAX_LIFETIME
+            )
         );
         handler.tx_rollback(&session, "app", tx_handle).await;
         assert!(handler
@@ -194,6 +215,7 @@ fn tx_begin_returns_effective_interactive_transaction_limits() {
     });
 }
 
+/// Catches explicit distinct_repos refusal leaving its handle parked: before this fix
 /// that branch returned tx_wrong_repo but a subsequent TxExecute on the same handle succeeded.
 #[test]
 fn tx_execute_explicit_wrong_existing_repo_consumes_handle() {

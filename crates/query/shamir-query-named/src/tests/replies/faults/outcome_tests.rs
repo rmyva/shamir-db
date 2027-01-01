@@ -293,19 +293,40 @@ fn a_batch_that_can_be_repeated() {
 }
 
 #[test]
-fn a_code_of_a_newer_server() {
-    let reply = [0x81, 14, 0x81, 0, 114];
+fn a_code_of_a_newer_server_is_request_aware() {
+    let reply = [0x81, 14, 0x81, 0, 0xcd, 0xff, 0xff];
     for (request, expected) in [
         (batch(&[INSERT]), "unknown"),
         (batch(&[READ]), "not_applied"),
+        (r#"{"op": "ping"}"#.to_owned(), "not_applied"),
     ] {
-        let error = named(&request, &reply).unwrap();
-        assert_eq!(error["outcome"], expected, "{error:#}");
-        assert_eq!(error["retryable"], false, "{error:#}");
+        let raw_error = named(&request, &reply).unwrap();
+        assert_eq!(raw_error["outcome"], expected, "{raw_error:#}");
+        assert_eq!(raw_error["retryable"], false, "{raw_error:#}");
+        if expected == "not_applied" {
+            assert_eq!(
+                raw_error["message"],
+                "Unknown server fault; the request outcome is not stated"
+            );
+        }
     }
 }
 
-/// A read of the past that waited too long, behind a write in the same batch.
+#[test]
+fn an_unknown_fault_in_an_aborted_commit_is_not_applied() {
+    // TxCommitted { tx_id: 2, status: Aborted, reason: WireFault { code: 65535 } }.
+    let reply = [
+        0x81, 17, 0x81, 0, 0x83, 0, 2, 1, 1, 2, 0x81, 0, 0xcd, 0xff, 0xff,
+    ];
+    let named_abort = named(COMMIT, &reply).unwrap();
+    assert_eq!(named_abort["code"], "unknown_fault(65535)");
+    assert_eq!(named_abort["outcome"], "not_applied");
+    assert_eq!(named_abort["retryable"], false);
+    let commit_plan = plan_of(COMMIT);
+    let rendered = render(&commit_plan, &reply, &Ids::new(), 0);
+    assert_eq!(rendered.outcome, Outcome::NotApplied);
+}
+
 #[test]
 fn a_timeout_with_a_form_of_its_own() {
     // {2: {0: {0: 33}, 1: 9, 2: 7, 3: 8}}

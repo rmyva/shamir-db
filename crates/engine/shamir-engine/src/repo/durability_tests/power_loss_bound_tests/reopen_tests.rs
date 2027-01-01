@@ -354,9 +354,9 @@ async fn arm_serve_and_lose_speculative_tail(
 }
 
 /// Reopening after losing the unsynced tail under `CompletedReseed` serving
-/// bumps the history epoch exactly +1 (lineage stable), leaves the record
-/// Armed (the obligation persists), counts the bump in the durability
-/// metrics, and fences any follower bookmark recorded against the old epoch.
+/// bumps the history epoch exactly +1 (lineage stable for this non-restore
+/// bump), leaves the record Armed (the obligation persists), counts the bump
+/// in the durability metrics, and fences any follower bookmark recorded against the old epoch.
 #[tokio::test(start_paused = true)]
 async fn completed_reseed_speculative_tail_loss_bumps_epoch_and_fences_old_bookmark() {
     let (before, backing, _dir) = arm_serve_and_lose_speculative_tail("spec-tail").await;
@@ -378,7 +378,7 @@ async fn completed_reseed_speculative_tail_loss_bumps_epoch_and_fences_old_bookm
     let identity = reopened.repo_identity().await.unwrap();
     assert_eq!(
         identity.lineage_id, before.lineage_id,
-        "the bump must NEVER change the lineage"
+        "a non-restore epoch bump must preserve lineage"
     );
     assert_eq!(identity.history_epoch, before.history_epoch + 1);
     // The armed obligation persists until the next clean shutdown.
@@ -448,7 +448,7 @@ async fn durable_reopen_after_fast_period_loss_bumps_epoch_armed_survives_config
     let identity = reopened.repo_identity().await.unwrap();
     assert_eq!(
         identity.lineage_id, before.lineage_id,
-        "the bump must NEVER change the lineage"
+        "a non-restore epoch bump must preserve lineage"
     );
     assert_eq!(
         identity.history_epoch,

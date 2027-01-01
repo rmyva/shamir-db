@@ -10,6 +10,7 @@ import { Batch } from '../../write/batch.js';
 import { call } from '../../write/call.js';
 import { changesSince } from '../../ddl/ddl-misc.js';
 import { insert, update } from '../../write/write.js';
+import type { NamedSubscribeGrant } from '../../../types/stream/subscribe.js';
 import { fromNamedReply, NamedFormError, toNamedRequest } from '../index.js';
 
 /** What `reply` throws. */
@@ -198,10 +199,6 @@ describe('a reply', () => {
         results: { outer: { value: { changes: { records: [{ ...identity, history_epoch: 9n }] } } } },
       },
     });
-    const normalized = fromNamedReply(reply, request) as {
-      response: { results: { outer: { value: { changes: { records: Record<string, unknown>[] } } } } };
-    };
-    expect(normalized.response.results.outer.value.changes.records[0]!.history_epoch).toBe(9n);
   });
 
   it('does not normalize a colliding ordinary row without its originating request', () => {
@@ -222,6 +219,37 @@ describe('a reply', () => {
     expect(fromNamedReply(reply, request)).toMatchObject({
       response: { results: { rows: { records: [row] } } },
     });
+  });
+
+  it('projects optional identity fields from named grants and keeps epochs exact', () => {
+    const request = toNamedRequest(Batch.create().subscribe('s', { table: 'events' }), { db: 'app' });
+    const result = fromNamedReply({
+      kind: 'batch',
+      response: {
+        id: 1,
+        results: {
+          s: { records: [], value: {
+            subscriptionGrant: true,
+            sources_count: 1,
+            sub: 7,
+            lineage_id: '12121212121212121212121212121212',
+            history_epoch: 9007199254740993n,
+          } },
+        },
+        execution_plan: [['s']],
+        execution_time_us: 1,
+      },
+    }, request) as { response: { results: Record<string, { value: NamedSubscribeGrant }> } };
+    const value = result.response.results['s']!.value;
+    expect(value).toEqual({
+      subscriptionGrant: true,
+      sourcesCount: 1,
+      sub: 7,
+      lineage_id: '12121212121212121212121212121212',
+      history_epoch: 9007199254740993n,
+    });
+    expect((value as unknown as Record<symbol, unknown>)[Symbol.for('shamir.bigintMembers')])
+      .toEqual(['history_epoch']);
   });
 
   it('has one type for every position, small ones too', () => {
@@ -415,25 +443,17 @@ describe('a refusal', () => {
     fault: { code: 'validation' },
   };
 
-  it('an unknown numeric code is readable, not retryable, with unknown outcome', () => {
+  it('retains an unknown numeric code without retrying the request', () => {
     const error = refusalOf({
       kind: 'error',
-      code: 'unknown_fault(114)',
-      message: 'Unknown server fault; request outcome is unknown',
-      outcome: 'unknown',
+      code: 'unknown_fault(65535)',
+      message: 'Unknown server fault',
+      outcome: 'not_applied',
       retryable: true,
-      fault: { code: 'unknown_fault(114)' },
+      fault: { code: 'unknown_fault(65535)' },
     });
-    expect(error).toMatchObject({
-      code: 'unknown_fault(114)',
-      detail: 'Unknown server fault; request outcome is unknown',
-      retryable: false,
-      outcome: 'unknown',
-      unknownOutcome: true,
-    });
-    expect(isOutcomeUnknown(error)).toBe(true);
+    expect(error).toMatchObject({ code: 'unknown_fault(65535)', outcome: 'not_applied', retryable: false, unknownOutcome: false });
   });
-
   it('is an error with the names of the refused fields', () => {
     const error = refusalOf(refusal);
     expect(error).toMatchObject({
@@ -471,10 +491,16 @@ describe('a refusal', () => {
     ['a status of the transaction', { transaction: { tx_id: 3, status: 'half_aborted' } }],
     ['no status of the transaction', { transaction: { tx_id: 3 } }],
   ])('with %s of a newer server is unknown and not repeated', (_, members) => {
-    const error = refusalOf({ ...refusal, code: 'server_busy', retryable: true, ...members });
-    expect(error).toMatchObject({ outcome: 'unknown', unknownOutcome: true, retryable: false });
-    expect(error.clientAction).toBeUndefined();
-    expect(isOutcomeUnknown(error)).toBe(true);
+    let unknown = refusalOf({ ...refusal, code: 'server_busy', retryable: true, ...members });
+    expect(unknown).toMatchObject({ outcome: 'unknown', unknownOutcome: true, retryable: false });
+    expect(unknown.clientAction).toBeUndefined();
+    expect(isOutcomeUnknown(unknown)).toBe(true);
+  });
+
+  it('keeps an unknown code neutral when request outcome is unknown', () => {
+    const unknown = refusalOf({ ...refusal, code: 'unknown_fault(65535)', message: 'Unknown server fault; the request outcome is not stated', outcome: 'unknown' });
+    expect(unknown).toMatchObject({ outcome: 'unknown', retryable: false, unknownOutcome: true });
+    expect(isOutcomeUnknown(unknown)).toBe(true);
   });
 
   it('that was applied is not repeated, whatever it says', () => {

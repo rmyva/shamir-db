@@ -52,7 +52,7 @@ use zeroize::Zeroizing;
 
 use super::replication_config::UpstreamPins;
 use super::source::{PullClaim, ReplSource};
-use super::wire_source::WireReplSource;
+use super::wire_source::{map_hello_result, WireReplSource};
 use crate::replication::error::ReplError;
 use crate::replication::supervisor::{ReplSourceFactory, Subscription};
 use crate::sync::replication::transport::replicator_password::ReplicatorPassword;
@@ -291,6 +291,13 @@ impl LazyWireSource {
     }
 }
 
+/// Whether a request failure requires discarding its authenticated source.
+pub(crate) fn should_drop_session(reply: &Result<ReplResponse, ReplError>) -> bool {
+    reply
+        .as_ref()
+        .is_err_and(|error| !matches!(error, ReplError::ReplyTooLarge))
+}
+
 impl LazyWireSource {
     /// Gives up the session a request failed on, unless another pull target
     /// has replaced it already.
@@ -299,7 +306,7 @@ impl LazyWireSource {
         used: &Arc<WireReplSource>,
         reply: Result<ReplResponse, ReplError>,
     ) -> Result<ReplResponse, ReplError> {
-        if reply.is_err() {
+        if should_drop_session(&reply) {
             let mut guard = self.inner.lock().await;
             if guard.as_ref().is_some_and(|live| Arc::ptr_eq(live, used)) {
                 *guard = None;
@@ -314,7 +321,7 @@ impl LazyWireSource {
 impl ReplSource for LazyWireSource {
     async fn hello(&self, node_id: &str) -> Result<ReplResponse, ReplError> {
         let session = self.connected().await?;
-        let reply = session.hello(node_id).await;
+        let reply = map_hello_result(session.hello(node_id).await);
         self.settle(&session, reply).await
     }
 

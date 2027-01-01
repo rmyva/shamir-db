@@ -6,7 +6,8 @@
  * `crates/query/shamir-query-types/src/ops/subscription_wire/tests/`):
  * a one-entry map `{tag: payload}` at the designated result-value slot
  * ONLY — tag 9 `SubscribeGrant` `{0: subscription_grant:true,
- * 1: sources_count:u64, 2?: sub:u64, 3?: error:str}` and tag 10
+ * 1: sources_count:u64, 2?: sub:u64, 3?: error:WireFault,
+ * 4?: lineage_id:str, 5?: history_epoch:u64}` and tag 10
  * `UnsubscribeGrant` `{0: unsubscribe_grant:true, 1: sub_id:u64}`.
  * Field ids ride plain derived struct maps: unsigned keys in any legal
  * width, duplicates refused, unknown field refused (strict DTO), no
@@ -37,6 +38,8 @@ const GRANT_MARKER = 0;
 const GRANT_SOURCES_COUNT = 1;
 const GRANT_SUB = 2;
 const GRANT_ERROR = 3;
+const GRANT_LINEAGE_ID = 4;
+const GRANT_HISTORY_EPOCH = 5;
 
 /** Field ids of the `UnsubscribeGrant` payload (declaration order). */
 const UNSUB_MARKER = 0;
@@ -44,6 +47,15 @@ const UNSUB_SUB_ID = 1;
 
 function decodeError(message: string): WireStrictError {
   return new WireStrictError('decode', `subscription grant: ${message}`);
+}
+
+function unknownFaultNumber(label: string): bigint | undefined {
+  const match = /^unknown_fault\((0|[1-9][0-9]*)\)$/.exec(label);
+  if (match === null) return undefined;
+  const code = BigInt(match[1]!);
+  if (code > U64_MAX) return undefined;
+  if (code <= BigInt(Number.MAX_SAFE_INTEGER) && wireFaultLabelFromCode(Number(code)) !== undefined) return undefined;
+  return code;
 }
 
 function readU64Field(reader: StrictReader, what: string): bigint {
@@ -61,16 +73,17 @@ function readU64Field(reader: StrictReader, what: string): bigint {
  * (0..=59) plus optional context members; ids 1 and nested member-10
  * faults inside `faults` are forbidden. */
 export interface GrantWireFault {
-  readonly code: number;
+  /** Exact registered u64 fault code or a future `unknown_fault(N)` label. */
+  readonly code: number | `unknown_fault(${string})`;
   readonly repo?: bigint;
   readonly path?: readonly (number | bigint)[];
-  readonly opTrace?: bigint[];
+  readonly opTrace?: readonly bigint[];
   readonly rowIndex?: bigint;
   readonly column?: bigint;
   readonly iterationIndex?: bigint;
   readonly grammarMember?: bigint;
   readonly numericLimit?: bigint;
-  readonly faults?: GrantWireFault[];
+  readonly faults?: readonly GrantWireFault[];
 }
 
 // `MAX_LEAF_FAULTS` (wire/scalars/wire_fault.rs 195): member 10 carries
@@ -78,17 +91,12 @@ export interface GrantWireFault {
 const MAX_LEAF_FAULTS = 32;
 const MAX_FAULT_DEPTH = 1;
 
-/** Decode one numeric `WireFault` map (`0 code`, `2 repo`, `3 path`,
- * `4 op_trace`, `5 row_index`, `6 column`, `7 iteration_index`,
- * `8 grammar_member`, `9 numeric_limit`, `10 faults`; id 1 is skipped
- * by the Rust serializer and refused here). Path and leaf-count rules
- * (`FieldId::new`/`IdPath::new`, read/core/field_path.rs 65 and 120-121;
- * `MAX_LEAF_FAULTS`, wire/scalars/wire_fault.rs 195) and the
- * `WireFault::validate` post-checks (wire/scalars/wire_fault.rs 411-437)
- * mirror the Rust decoder exactly, leaf visitor included. */
-export function readWireFault(reader: StrictReader, depth: number): GrantWireFault {
+/** Numeric `WireFault` map with future codes retained on reply decoding. */
+export function readWireFault(reader: StrictReader, depth: number, future = false): GrantWireFault {
   const count = reader.readMapHeader();
-  const seen = new Map<number, unknown>();
+  const seen = new Set<bigint>();
+  const fields = new Map<number, unknown>();
+  let unknownCode = false;
   for (let i = 0; i < count; i += 1) {
     // Rust `UnsignedKey` visitor (wire/scalars/wire_fault.rs 150-300): only
     // unsigned markers are member keys; a complete signed/string/bin key is
@@ -100,53 +108,64 @@ export function readWireFault(reader: StrictReader, depth: number): GrantWireFau
       throw decodeError('WireFault member key must use an unsigned integer');
     }
     const rawId = reader.readU64();
-    const id = rawId <= 10n ? Number(rawId) : -1;
-    if (id < 0 || id === 1) {
+    const index = rawId <= 10n ? Number(rawId) : -1;
+    const duplicateKey = index < 0 ? rawId : BigInt(index);
+    if (seen.has(duplicateKey)) throw decodeError(`duplicate WireFault field id ${rawId}`);
+    seen.add(duplicateKey);
+    if (index === 1) throw decodeError(`WireFault has no field id ${rawId}`);
+    if (index === 10 && depth >= MAX_FAULT_DEPTH && !unknownCode) throw decodeError('WireFault nesting exceeds one level');
+    if (index < 0) {
+      if (future) {
+        reader.skipUnknownValue(MAX_SKIP_DEPTH, 'WireFault unknown member');
+        continue;
+      }
       throw decodeError(`WireFault has no field id ${rawId}`);
     }
-    if (seen.has(id)) throw decodeError(`duplicate WireFault field id ${id}`);
-    if (id === 0) {
+    if (index === 0) {
       const code = readU64Field(reader, 'WireFault code');
-      if (wireFaultLabelFromCode(Number(code)) === undefined) {
-        throw decodeError(`${code} is not a registered fault code`);
-      }
-      seen.set(id, Number(code));
-    } else if (id === 2 || id === 5 || id === 6 || id === 7 || id === 8 || id === 9) {
-      seen.set(id, readU64Field(reader, `WireFault field ${id}`));
-    } else if (id === 3 || id === 4) {
+      const label = code <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? wireFaultLabelFromCode(Number(code))
+        : undefined;
+      if (label === undefined && !future) throw decodeError(`${code} is not a registered fault code`);
+      unknownCode = label === undefined;
+      fields.set(0, label === undefined ? `unknown_fault(${code})` : Number(code));
+      continue;
+    }
+    if (unknownCode && future) {
+      reader.skipUnknownValue(MAX_SKIP_DEPTH, 'WireFault unknown member');
+      continue;
+    }
+    if (unknownCode) throw decodeError('unknown fault code');
+    if (index === 2 || index === 5 || index === 6 || index === 7 || index === 8 || index === 9) {
+      fields.set(index, readU64Field(reader, `WireFault field ${index}`));
+    } else if (index === 3 || index === 4) {
       const length = reader.readArrayHeader();
-      if (id === 3 && length === 0) {
-        // `IdPath::new` refuses an empty path (read/core/field_path.rs 120-121).
-        throw decodeError('fault path must not be empty');
-      }
+      if (index === 3 && length === 0) throw decodeError('fault path must not be empty');
       const items: bigint[] = [];
       for (let e = 0; e < length; e += 1) {
-        const item = readU64Field(reader, `WireFault field ${id}`);
-        if (id === 3 && item === 0n) {
-          // `FieldId::new` refuses zero (read/core/field_path.rs 65).
-          throw decodeError('WireFault path field id must be nonzero');
-        }
+        const item = readU64Field(reader, `WireFault field ${index}`);
+        if (index === 3 && item === 0n) throw decodeError('WireFault path field id must be nonzero');
         items.push(item);
       }
-      seen.set(id, items);
+      fields.set(index, items);
     } else {
-      if (depth >= MAX_FAULT_DEPTH) throw decodeError('WireFault nesting exceeds one level');
       const length = reader.readArrayHeader();
       if (length === 0) throw decodeError('leaf WireFault list must not be empty');
       if (length > MAX_LEAF_FAULTS) throw decodeError('invalid leaf fault count');
       const leaves: GrantWireFault[] = [];
-      for (let e = 0; e < length; e += 1) leaves.push(readWireFault(reader, depth + 1));
-      seen.set(id, leaves);
+      for (let e = 0; e < length; e += 1) leaves.push(readWireFault(reader, depth + 1, future));
+      fields.set(index, leaves);
     }
   }
-  if (!seen.has(0)) throw decodeError('WireFault requires field 0 (code)');
-  // Rust `WireFault::validate` (wire/scalars/wire_fault.rs 411-437): every
-  // violation below is the `decode` class, root and leaf faults alike
-  // (the Rust leaf visitor validates too, wire_fault.rs 333).
-  if (seen.has(3) && !seen.has(2)) throw decodeError('fault path requires repo scope');
-  const faultCode = seen.get(0) as number;
-  const hasTrace = seen.has(4);
-  const hasColumn = seen.has(6);
+  if (!fields.has(0)) throw decodeError('WireFault requires field 0 (code)');
+  const faultCode = fields.get(0) as GrantWireFault['code'];
+  if (typeof faultCode === 'string') {
+    if (!future) throw decodeError('unknown fault code');
+    return { code: faultCode };
+  }
+  if (fields.has(3) && !fields.has(2)) throw decodeError('fault path requires repo scope');
+  const hasTrace = fields.has(4);
+  const hasColumn = fields.has(6);
   if (faultCode === 13 && (!hasTrace || !hasColumn)) {
     throw decodeError('ambiguous output requires op trace and column');
   }
@@ -154,18 +173,18 @@ export function readWireFault(reader: StrictReader, depth: number): GrantWireFau
   if (!namesAnOperation(faultCode) && hasTrace) {
     throw decodeError('op trace is only valid where the fault names an operation');
   }
-  if (faultCode === 13 && seen.has(3)) throw decodeError('ambiguous output has no field path');
+  if (faultCode === 13 && fields.has(3)) throw decodeError('ambiguous output has no field path');
   return {
-    code: seen.get(0) as number,
-    ...(seen.has(2) ? { repo: seen.get(2) as bigint } : {}),
-    ...(seen.has(3) ? { path: seen.get(3) as bigint[] } : {}),
-    ...(seen.has(4) ? { opTrace: seen.get(4) as bigint[] } : {}),
-    ...(seen.has(5) ? { rowIndex: seen.get(5) as bigint } : {}),
-    ...(seen.has(6) ? { column: seen.get(6) as bigint } : {}),
-    ...(seen.has(7) ? { iterationIndex: seen.get(7) as bigint } : {}),
-    ...(seen.has(8) ? { grammarMember: seen.get(8) as bigint } : {}),
-    ...(seen.has(9) ? { numericLimit: seen.get(9) as bigint } : {}),
-    ...(seen.has(10) ? { faults: seen.get(10) as GrantWireFault[] } : {}),
+    code: faultCode,
+    ...(fields.has(2) ? { repo: fields.get(2) as bigint } : {}),
+    ...(fields.has(3) ? { path: fields.get(3) as bigint[] } : {}),
+    ...(fields.has(4) ? { opTrace: fields.get(4) as bigint[] } : {}),
+    ...(fields.has(5) ? { rowIndex: fields.get(5) as bigint } : {}),
+    ...(fields.has(6) ? { column: fields.get(6) as bigint } : {}),
+    ...(fields.has(7) ? { iterationIndex: fields.get(7) as bigint } : {}),
+    ...(fields.has(8) ? { grammarMember: fields.get(8) as bigint } : {}),
+    ...(fields.has(9) ? { numericLimit: fields.get(9) as bigint } : {}),
+    ...(fields.has(10) ? { faults: fields.get(10) as GrantWireFault[] } : {}),
   };
 }
 
@@ -173,43 +192,50 @@ export function readWireFault(reader: StrictReader, depth: number): GrantWireFau
  * skipped; validates like Rust `Serialize for WireFault`,
  * wire/scalars/wire_fault.rs 440-442). */
 export function writeWireFault(writer: WireWriter, fault: GrantWireFault, depth: number): void {
-  if (typeof fault !== 'object' || fault === null || typeof fault.code !== 'number'
-    || wireFaultLabelFromCode(fault.code) === undefined) {
-    throw new TypeError(`GrantWireFault requires a registered numeric fault code`);
+  const code = typeof fault.code === 'number' ? BigInt(fault.code) : unknownFaultNumber(fault.code);
+  if (code === undefined || (typeof fault.code === 'number' && wireFaultLabelFromCode(fault.code) === undefined)) {
+    throw new TypeError('GrantWireFault requires a registered code or unknown_fault(N) label');
   }
-  // `WireFault::validate` (wire/scalars/wire_fault.rs 411-437) plus the
-  // path rules (`FieldId::new`/`IdPath::new`, read/core/field_path.rs 65
-  // and 120-121), before anything is emitted.
-  if (fault.path !== undefined) {
-    if (!Array.isArray(fault.path) || fault.path.length === 0) {
-      throw new TypeError('fault path must not be empty');
+  if (typeof fault.code === 'string') {
+    if (unknownFaultNumber(fault.code) === undefined
+      || Object.entries(fault).some(([key, item]) => key !== 'code' && item !== undefined)) {
+      throw new TypeError('unknown fault cannot carry decoded context');
     }
-    if (fault.path.some((segment) => {
-      if (typeof segment === 'bigint') return segment <= 0n;
-      return typeof segment !== 'number' || !Number.isSafeInteger(segment) || segment <= 0;
-    })) {
-      throw new TypeError('WireFault path field id must be nonzero');
+  } else {
+    if (fault.path !== undefined) {
+      if (!Array.isArray(fault.path) || fault.path.length === 0) {
+        throw new TypeError('fault path must not be empty');
+      }
+      if (fault.path.some((segment) => {
+        if (typeof segment === 'bigint') return segment <= 0n;
+        return typeof segment !== 'number' || !Number.isSafeInteger(segment) || segment <= 0;
+      })) {
+        throw new TypeError('WireFault path field id must be nonzero');
+      }
+      if (fault.repo === undefined) throw new TypeError('fault path requires repo scope');
     }
-    if (fault.repo === undefined) throw new TypeError('fault path requires repo scope');
-  }
-  if (fault.code === 13 && (fault.opTrace === undefined || fault.column === undefined)) {
-    throw new TypeError('ambiguous output requires op trace and column');
-  }
-  if (fault.code !== 13 && fault.column !== undefined) {
-    throw new TypeError('column is only valid for ambiguous output');
-  }
-  if (!namesAnOperation(fault.code) && fault.opTrace !== undefined) {
-    throw new TypeError('op trace is only valid where the fault names an operation');
-  }
-  if (fault.code === 13 && fault.path !== undefined) {
-    throw new TypeError('ambiguous output has no field path');
+    if (fault.code === 13 && (fault.opTrace === undefined || fault.column === undefined)) {
+      throw new TypeError('ambiguous output requires op trace and column');
+    }
+    if (fault.code !== 13 && fault.column !== undefined) {
+      throw new TypeError('column is only valid for ambiguous output');
+    }
+    if (!namesAnOperation(fault.code) && fault.opTrace !== undefined) {
+      throw new TypeError('op trace is only valid where the fault names an operation');
+    }
+    if (fault.code === 13 && fault.path !== undefined) {
+      throw new TypeError('ambiguous output has no field path');
+    }
+    if (fault.faults !== undefined) {
+      if (depth >= MAX_FAULT_DEPTH) throw new TypeError('WireFault nesting exceeds one level');
+      if (!Array.isArray(fault.faults) || fault.faults.length === 0 || fault.faults.length > MAX_LEAF_FAULTS) {
+        throw new TypeError('invalid leaf fault count');
+      }
+    }
   }
   const members: { id: number; write: () => void }[] = [];
-  members.push({ id: 0, write: () => writer.writeUnsigned(BigInt(fault.code)) });
-  if (fault.repo !== undefined) {
-    const repo = fault.repo;
-    members.push({ id: 2, write: () => writer.writeUnsigned(repo) });
-  }
+  members.push({ id: 0, write: () => writer.writeUnsigned(code) });
+  if (fault.repo !== undefined) members.push({ id: 2, write: () => writer.writeUnsigned(fault.repo!) });
   if (fault.path !== undefined) {
     members.push({ id: 3, write: () => {
       writer.writeArrayHeader(fault.path!.length);
@@ -228,10 +254,6 @@ export function writeWireFault(writer: WireWriter, fault: GrantWireFault, depth:
   if (fault.grammarMember !== undefined) members.push({ id: 8, write: () => writer.writeUnsigned(fault.grammarMember!) });
   if (fault.numericLimit !== undefined) members.push({ id: 9, write: () => writer.writeUnsigned(fault.numericLimit!) });
   if (fault.faults !== undefined) {
-    if (depth >= MAX_FAULT_DEPTH) throw new TypeError('WireFault nesting exceeds one level');
-    if (!Array.isArray(fault.faults) || fault.faults.length === 0) throw new TypeError('leaf WireFault list must not be empty');
-    // `MAX_LEAF_FAULTS` (wire/scalars/wire_fault.rs 195, validate 412-419).
-    if (fault.faults.length > MAX_LEAF_FAULTS) throw new TypeError('invalid leaf fault count');
     members.push({ id: 10, write: () => {
       writer.writeArrayHeader(fault.faults!.length);
       for (const leaf of fault.faults!) writeWireFault(writer, leaf, depth + 1);
@@ -244,12 +266,16 @@ export function writeWireFault(writer: WireWriter, fault: GrantWireFault, depth:
   }
 }
 
-/** Typed subscribe grant: marker true, sources count, optional id, optional refusal. */
+/** Typed grant includes the exact source count and optional repository identity. */
 export interface SubscribeGrant {
   readonly subscriptionGrant: true;
   readonly sourcesCount: bigint;
   readonly sub?: SubId;
   readonly error?: GrantWireFault;
+  /** Optional exact repository lineage identifier, omitted by older servers. */
+  readonly lineageId?: string;
+  /** Repository history epoch, kept as an exact bigint. */
+  readonly historyEpoch?: bigint;
 }
 
 /** Typed unsubscribe grant: marker true plus the ORIGINAL unsigned id. */
@@ -319,8 +345,10 @@ export function decodeGrantReader(reader: StrictReader): SubscriptionResultValue
       if (id === GRANT_MARKER) return reader.readBool();
       if (id === GRANT_SOURCES_COUNT) return readU64Field(reader, 'sources_count');
       if (id === GRANT_SUB) return readU64Field(reader, 'sub');
-      return readWireFault(reader, 0);
-    }, GRANT_ERROR, 'SubscribeGrant');
+      if (id === GRANT_ERROR) return readWireFault(reader, 0, true);
+      if (id === GRANT_LINEAGE_ID) return reader.readStr();
+      return readU64Field(reader, 'history_epoch');
+    }, GRANT_HISTORY_EPOCH, 'SubscribeGrant');
     if (!fields.has(GRANT_MARKER)) throw decodeError('SubscribeGrant requires field 0 (marker)');
     if (fields.has(GRANT_SUB) && fields.has(GRANT_ERROR)) {
       throw decodeError('SubscribeGrant must not carry both sub and error');
@@ -339,6 +367,11 @@ export function decodeGrantReader(reader: StrictReader): SubscriptionResultValue
     const sourcesCount = fields.get(GRANT_SOURCES_COUNT) as bigint;
     const rawSub = fields.get(GRANT_SUB);
     const error = fields.get(GRANT_ERROR) as GrantWireFault | undefined;
+    const lineageId = fields.get(GRANT_LINEAGE_ID) as string | undefined;
+    const historyEpoch = fields.get(GRANT_HISTORY_EPOCH) as bigint | undefined;
+    if (error !== undefined && (lineageId !== undefined || historyEpoch !== undefined)) {
+      throw decodeError('a refused grant cannot carry repository identity');
+    }
     const sub = rawSub !== undefined ? normalizeU64(rawSub as bigint) : undefined;
     return {
       tag,
@@ -347,6 +380,8 @@ export function decodeGrantReader(reader: StrictReader): SubscriptionResultValue
         sourcesCount,
         ...(sub !== undefined ? { sub } : {}),
         ...(error !== undefined ? { error } : {}),
+        ...(lineageId !== undefined ? { lineageId } : {}),
+        ...(historyEpoch !== undefined ? { historyEpoch } : {}),
       },
     };
   }
@@ -369,6 +404,11 @@ export function encodeGrant(value: SubscriptionResultValue): Uint8Array {
     let emitted = 2;
     if (g.sub !== undefined) emitted += 1;
     if (g.error !== undefined) emitted += 1;
+    if (g.lineageId !== undefined) emitted += 1;
+    if (g.historyEpoch !== undefined) emitted += 1;
+    if (g.error !== undefined && (g.lineageId !== undefined || g.historyEpoch !== undefined)) {
+      throw new TypeError('a refused grant cannot carry repository identity');
+    }
     writer.writeMapHeader(1);
     writer.writeUnsigned(SUBSCRIBE_GRANT_TAG);
     writer.writeMapHeader(emitted);
@@ -383,6 +423,14 @@ export function encodeGrant(value: SubscriptionResultValue): Uint8Array {
     if (g.error !== undefined) {
       writer.writeUnsigned(GRANT_ERROR);
       writeWireFault(writer, g.error, 0);
+    }
+    if (g.lineageId !== undefined) {
+      writer.writeUnsigned(GRANT_LINEAGE_ID);
+      writer.writeStr(g.lineageId);
+    }
+    if (g.historyEpoch !== undefined) {
+      writer.writeUnsigned(GRANT_HISTORY_EPOCH);
+      writer.writeUnsigned(g.historyEpoch);
     }
   } else {
     writer.writeMapHeader(1);

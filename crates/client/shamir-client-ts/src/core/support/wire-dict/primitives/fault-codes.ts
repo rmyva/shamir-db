@@ -103,7 +103,16 @@ export function wireFaultLabelFromCode(code: number): string | undefined {
 export function wireFaultLabel(fault: unknown): string | undefined {
   if (typeof fault !== 'object' || fault === null) return undefined;
   const code = (fault as { code?: unknown }).code;
-  return typeof code === 'number' ? wireFaultLabelFromCode(code) : undefined;
+  if (typeof code === 'number') return wireFaultLabelFromCode(code);
+  if (typeof code !== 'string') return undefined;
+  const match = /^unknown_fault\((0|[1-9][0-9]*)\)$/.exec(code);
+  if (match === null) return undefined;
+  const numeric = BigInt(match[1]!);
+  if (numeric > 0xffff_ffff_ffff_ffffn) return undefined;
+  if (numeric <= BigInt(Number.MAX_SAFE_INTEGER) && wireFaultLabelFromCode(Number(numeric)) !== undefined) {
+    return undefined;
+  }
+  return code;
 }
 
 /** Legacy input labels accepted where a fault label is an input; outward labels stay canonical. */

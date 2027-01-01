@@ -51,8 +51,50 @@ describe('subscription grant union (tags 9/10)', () => {
     expect(value.grant.sourcesCount).toBe(1n);
     expect(value.grant.sub).toBe(7);
     expect(value.grant.error).toBeUndefined();
+    expect(value.grant.lineageId).toBeUndefined();
+    expect(value.grant.historyEpoch).toBeUndefined();
     // Canonical re-encode reproduces the frozen literal exactly.
     expect(encodeGrant(value)).toEqual(hex(GRANT_ACTIVE_HEX));
+  });
+
+  it('round-trips optional lineage and full-width history epoch', () => {
+    const lineageId = 's';
+    const identity = {
+      tag: 9 as const,
+      grant: {
+        subscriptionGrant: true as const,
+        sourcesCount: 1n,
+        sub: 7,
+        lineageId,
+        historyEpoch: 0xffff_ffff_ffff_ffffn,
+      },
+    };
+    const bytes = encodeGrant(identity);
+    expect(decodeGrant(bytes)).toEqual(identity);
+    expect(encodeGrant(decodeGrant(bytes))).toEqual(bytes);
+    expect(encodeGrant(identity)).toEqual(hex('81098500c30101020704a17305cfffffffffffffffff'));
+
+    const lineageOnly = encodeGrant({
+      tag: 9,
+      grant: { subscriptionGrant: true, sourcesCount: 1n, sub: 7, lineageId },
+    });
+    const decodedLineageOnly = decodeGrant(lineageOnly);
+    if (decodedLineageOnly.tag !== 9) throw new Error('expected subscribe grant');
+    expect(decodedLineageOnly.grant.lineageId).toBe(lineageId);
+    expect(decodedLineageOnly.grant).not.toHaveProperty('historyEpoch');
+
+    const epochOnly = encodeGrant({
+      tag: 9,
+      grant: { subscriptionGrant: true, sourcesCount: 1n, sub: 7, historyEpoch: 9007199254740993n },
+    });
+    const decodedEpochOnly = decodeGrant(epochOnly);
+    if (decodedEpochOnly.tag !== 9) throw new Error('expected subscribe grant');
+    expect(decodedEpochOnly.grant.historyEpoch).toBe(9007199254740993n);
+    expect(decodedEpochOnly.grant).not.toHaveProperty('lineageId');
+    expect(() => encodeGrant({
+      tag: 9,
+      grant: { subscriptionGrant: true, sourcesCount: 1n, error: { code: 10 }, lineageId },
+    })).toThrow(/refused grant/);
   });
 
   it('grant_cap_refusal_decodes (grant_tests.rs)', () => {
@@ -61,6 +103,8 @@ describe('subscription grant union (tags 9/10)', () => {
     expect(value.grant.sourcesCount).toBe(1n);
     expect(value.grant.sub).toBeUndefined();
     expect(value.grant.error).toEqual(CAP_FAULT);
+    expect(value.grant).not.toHaveProperty('lineageId');
+    expect(value.grant).not.toHaveProperty('historyEpoch');
     expect(encodeGrant(value)).toEqual(hex(GRANT_CAP_FAULT_HEX));
   });
 
@@ -172,6 +216,27 @@ describe('subscription grant union (tags 9/10)', () => {
     }
     for (const byte of ['16', '33', '34', '35', '72']) {
       expect(() => decodeGrant(hex(`81098300c30101038100${byte}`))).toThrow();
+    }
+  });
+
+  it('reads a future fault code nested inside a refused subscription grant', () => {
+    const bytes = hex('81098300c30101038100cdffff');
+    const value = decodeGrant(bytes);
+    if (value.tag !== 9) throw new Error('expected subscribe grant');
+    expect(value.grant.error).toEqual({ code: 'unknown_fault(65535)' });
+    const writer = new WireWriter();
+    writeWireFault(writer, value.grant.error!, 0);
+    expect(writer.finish()).toEqual(hex('8100cdffff'));
+  });
+
+  it('future unknown faults may place the code before or after ignored context', () => {
+    for (const bytes of [
+      hex('8200cdffff0201'),
+      hex('8202010000cdffff'),
+    ]) {
+      const reader = new StrictReader(bytes);
+      expect(readWireFault(reader, 0, true)).toEqual({ code: 'unknown_fault(65535)' });
+      reader.finish();
     }
   });
 

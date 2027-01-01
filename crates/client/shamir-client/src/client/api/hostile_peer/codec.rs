@@ -4,12 +4,14 @@ use shamir_collections::new_map;
 use shamir_query_builder::batch::Batch;
 use shamir_query_types::admin::types::ChangesSinceResponse;
 use shamir_query_types::batch::{BatchRequest, BatchResponse};
+use shamir_query_types::read::query_result::{QueryResultValue, QueryResultValueKind};
 use shamir_query_types::read::{
     FieldTarget, OpSlot, QueryRecord, QueryResult, ReadQuery, Select, TypedReplyDto,
 };
+use shamir_query_types::subscription_wire::SubscriptionResultValue;
 use shamir_query_types::wire::codec::wire_encode;
 use shamir_query_types::wire::preflight::encode_future_fault;
-use shamir_query_types::wire::DbResponse;
+use shamir_query_types::wire::{DbResponse, WireFaultCode};
 use shamir_query_types::write::DVal;
 
 use super::super::codec::validate_records_for_ops;
@@ -59,17 +61,35 @@ fn read_ops_accept_scalar_tag_24_rows() {
 }
 
 #[test]
-fn a_numeric_fault_unknown_to_this_client_is_readable_not_retryable_and_unknown() {
-    let body = encode_future_fault(114).expect("encode future fault");
+fn unknown_numeric_wire_fault_keeps_its_number_in_the_client_error() {
+    let mut fault = shamir_query_types::wire::WireFault::code(WireFaultCode::Internal);
+    fault.raw_code = Some(65_535);
+    let body = wire_encode(&DbResponse::Error {
+        fault: Box::new(fault),
+    })
+    .expect("unknown fault encodes");
+    let error = crate::client::api::codec::decode_reply_of_any_version(&body)
+        .expect_err("unknown numeric code remains an error");
+    assert!(!error.is_outcome_unknown());
+    let ClientError::Db { code, message, .. } = error else {
+        panic!("expected typed database error");
+    };
+    assert_eq!(code, "unknown_fault(65535)");
+    assert_eq!(message, "fault code 65535 of a newer server");
+}
+
+#[test]
+fn unknown_numeric_fault_from_future_server_keeps_request_outcome_known() {
+    let body = encode_future_fault(65535).expect("encode future fault");
     let response = crate::client::api::codec::decode_reply_of_any_version(&body)
         .expect_err("unknown fault is surfaced as an error");
-    assert!(response.is_outcome_unknown());
+    assert!(!response.is_outcome_unknown());
     assert!(!response.is_retryable());
     let ClientError::Db { code, message, .. } = response else {
         panic!("expected typed database error");
     };
-    assert_eq!(code, "unknown_fault(114)");
-    assert_eq!(message, "fault code 114 of a newer server");
+    assert_eq!(code, "unknown_fault(65535)");
+    assert_eq!(message, "fault code 65535 of a newer server");
 }
 
 fn reply_with_raw_records(records: &[u8]) -> Vec<u8> {
@@ -120,8 +140,8 @@ fn replies_from_the_future_keep_their_code_and_skip_success_fields() {
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
             .collect();
         if let Some(kind) = code.strip_prefix("success:") {
-            let response =
-                decode_db_response(&body).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let response = crate::client::api::codec::decode_reply_of_any_version(&body)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
             match (kind, response) {
                 (
                     "tx_opened",
@@ -131,6 +151,7 @@ fn replies_from_the_future_keep_their_code_and_skip_success_fields() {
                         isolation,
                         idle_timeout_secs,
                         lifetime_secs,
+                        ..
                     },
                 ) => {
                     assert_eq!((tx_handle, snapshot_version), (5, 9), "{name}");
@@ -143,14 +164,14 @@ fn replies_from_the_future_keep_their_code_and_skip_success_fields() {
                     let QueryRecord::TypedReply(reply) = record else {
                         panic!("{name}: expected typed reply, got {record:?}");
                     };
-                    let changes = ChangesSinceResponse {
-                        changes_since: 7,
-                        events: Vec::new(),
-                        gap_at: None,
-                        visible_through: Some(8),
-                        lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
-                        history_epoch: Some(9),
-                    };
+                    let changes = ChangesSinceResponse::new(
+                        7,
+                        Vec::new(),
+                        None,
+                        Some(8),
+                        Some("00112233445566778899aabbccddeeff".to_owned()),
+                        Some(9),
+                    );
                     assert!(
                         matches!(
                             reply.as_ref(),
@@ -159,10 +180,95 @@ fn replies_from_the_future_keep_their_code_and_skip_success_fields() {
                         "{name}: {reply:?}"
                     );
                 }
+                ("subscribe_grant", DbResponse::Batch { response }) => {
+                    let value = response.results[&OpSlot(0)]
+                        .value
+                        .clone()
+                        .expect("grant value")
+                        .resolve(QueryResultValueKind::Grant)
+                        .expect("typed grant value");
+                    let QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) = value
+                    else {
+                        panic!("{name}: expected subscribe grant");
+                    };
+                    assert_eq!(
+                        grant.lineage_id.as_deref(),
+                        Some("00112233445566778899aabbccddeeff"),
+                        "{name}"
+                    );
+                    assert_eq!(grant.history_epoch, Some(9), "{name}");
+                    assert_eq!(grant.sub, Some(7), "{name}");
+                }
+                ("tx_committed", DbResponse::TxCommitted { transaction }) => {
+                    assert_eq!(
+                        transaction.abort_code,
+                        Some(65535),
+                        "{name}: future abort code retained"
+                    );
+                    assert_eq!(
+                        transaction.reason.as_ref().map(|fault| fault.number()),
+                        Some(65535),
+                        "{name}: future abort fault retained"
+                    );
+                    assert_eq!(
+                        transaction.status,
+                        shamir_query_types::batch::TransactionStatus::Aborted,
+                        "{name}"
+                    );
+                }
+                ("subscribe_grant_refused", DbResponse::Batch { response }) => {
+                    let value = response.results[&OpSlot(0)]
+                        .value
+                        .clone()
+                        .expect("grant value")
+                        .resolve(QueryResultValueKind::Grant)
+                        .expect("typed refused grant value");
+                    let QueryResultValue::Grant(SubscriptionResultValue::Subscribe(grant)) = value
+                    else {
+                        panic!("{name}: expected refused subscribe grant");
+                    };
+                    let fault = grant.error.as_ref().expect("refusal fault");
+                    assert_eq!(fault.code, WireFaultCode::Internal, "{name}");
+                    assert_eq!(
+                        fault.number(),
+                        65535,
+                        "{name}: future refusal code retained"
+                    );
+                    assert!(
+                        grant.lineage_id.is_none() && grant.history_epoch.is_none(),
+                        "{name}: refusal has no identity"
+                    );
+                }
                 (unexpected, response) => {
                     panic!("{name}: unexpected {unexpected} reply: {response:?}")
                 }
             }
+            continue;
+        }
+        if let Some(kind) = code.strip_prefix("push:") {
+            assert_eq!(kind, "reactive_error", "{name}");
+            let push = shamir_query_types::subscription_wire::decode_push(&body)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                push.kind,
+                shamir_query_types::subscription_wire::PushKind::Event,
+                "{name}"
+            );
+            let data = shamir_query_types::subscription_wire::decode_subscription_data(
+                push.data.as_deref().expect("event carries data"),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let shamir_query_types::subscription_wire::SubscriptionData::ReactiveError(error) =
+                data
+            else {
+                panic!("{name}: expected reactive error");
+            };
+            assert_eq!(error.error.code, WireFaultCode::Internal, "{name}");
+            assert_eq!(
+                error.error.number(),
+                65535,
+                "{name}: future reactive fault number retained"
+            );
             continue;
         }
         let error = crate::client::api::codec::decode_reply_of_any_version(&body)

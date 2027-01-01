@@ -2,6 +2,8 @@
 //! password-login gating, quarantine lifecycle, and credential-epoch
 //! advancement across every account-wide change.
 
+use std::collections::BTreeSet;
+
 use serde::Serialize;
 use shamir_connect::common::crypto::StoredKey;
 use shamir_connect::common::error::Error;
@@ -11,9 +13,7 @@ use shamir_connect::server::user_record::UserRecord;
 use shamir_query_types::auth::auth_key::AuthKeyAlgorithm;
 use zeroize::Zeroizing;
 
-use crate::auth_keys::AuthCredentialMetadata;
-use crate::auth_keys::AuthKeyAuditAction;
-use crate::auth_keys::AuthKeyRevokeError;
+use crate::auth_keys::{AuthCredentialMetadata, AuthKeyAuditAction, AuthKeyRevokeError};
 use crate::user_directory::record::{
     strict_decode_user, PersistedKdfParams, PersistedUser, USERS_KEYSPACE,
 };
@@ -203,12 +203,40 @@ fn disable_password_login_requires_active_key() {
 }
 
 #[test]
+fn superuser_recovery_audits_revoked_ids() {
+    let (_tmp, directory) = new_directory();
+    seed_user(&directory, "root");
+    directory
+        .set_superuser("root", true, 10)
+        .expect("superuser");
+    let first = enroll(&directory, "root", 1, "first", 100);
+    let second = enroll(&directory, "root", 2, "second", 100);
+
+    let revoked = directory
+        .reset_superuser_access("root", &new_verifier(), "operator", 500)
+        .expect("recover");
+    assert_eq!(revoked, 2);
+    let audit = directory.list_auth_key_audit_records().expect("audit");
+    let last = audit.last().expect("recovery record");
+    assert_eq!(last.action, AuthKeyAuditAction::RecoverSuperuser);
+    assert_eq!(last.revoked_keys, Some(2));
+    let actual: std::collections::BTreeSet<_> = last
+        .revoked_kids
+        .clone()
+        .expect("recovery key IDs")
+        .into_iter()
+        .collect();
+    let expected = BTreeSet::from([first.kid, second.kid]);
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn restore_quarantine_blocks_until_audited_release() {
     let (_tmp, directory) = new_directory();
     let alice_id = seed_user(&directory, "alice");
     let bob_id = seed_user(&directory, "bob");
-    enroll(&directory, "alice", 1, "key", 100);
-    enroll(&directory, "bob", 2, "key", 100);
+    let alice_key = enroll(&directory, "alice", 1, "key", 100);
+    let bob_key = enroll(&directory, "bob", 2, "key", 100);
 
     assert_eq!(
         directory
@@ -238,6 +266,23 @@ fn restore_quarantine_blocks_until_audited_release() {
     assert!(directory.lookup_by_name("alice").is_none());
     assert!(directory.lookup_by_name("bob").is_none());
     assert_eq!(audit_len(&directory), 4);
+    let quarantine_audits: Vec<_> = directory
+        .list_auth_key_audit_records()
+        .expect("quarantine audits")
+        .into_iter()
+        .filter(|entry| entry.action == AuthKeyAuditAction::QuarantineCredentials)
+        .collect();
+    assert_eq!(quarantine_audits.len(), 2);
+    assert!(quarantine_audits.iter().any(|entry| {
+        entry.target_username == "alice"
+            && entry.revoked_keys == Some(1)
+            && entry.revoked_kids == Some(vec![alice_key.kid.clone()])
+    }));
+    assert!(quarantine_audits.iter().any(|entry| {
+        entry.target_username == "bob"
+            && entry.revoked_keys == Some(1)
+            && entry.revoked_kids == Some(vec![bob_key.kid.clone()])
+    }));
 
     assert_eq!(
         directory
@@ -297,6 +342,31 @@ fn restore_quarantine_blocks_until_audited_release() {
     let audit = directory.list_auth_key_audit_records().expect("audit");
     assert_eq!(audit.len(), 5);
     assert_eq!(audit[4].action, AuthKeyAuditAction::ReleaseQuarantine);
+    assert_eq!(audit[4].revoked_keys, Some(0));
+    assert_eq!(audit[4].revoked_kids, Some(Vec::new()));
+    assert_eq!(audit[2].revoked_kids, Some(vec![alice_key.kid.clone()]));
+    assert_eq!(audit[3].revoked_kids, Some(vec![bob_key.kid.clone()]));
+
+    for entry in audit
+        .iter()
+        .filter(|entry| entry.action == AuthKeyAuditAction::QuarantineCredentials)
+    {
+        let stored = directory
+            .list_auth_keys(&entry.target_username)
+            .expect("key list");
+        let expected_ids: std::collections::BTreeSet<_> = stored
+            .iter()
+            .filter(|key| !key.is_active())
+            .map(|key| key.kid.clone())
+            .collect();
+        let recorded_ids: std::collections::BTreeSet<_> = entry
+            .revoked_kids
+            .clone()
+            .expect("quarantine key ids")
+            .into_iter()
+            .collect();
+        assert_eq!(recorded_ids, expected_ids);
+    }
 
     assert!(
         !directory
@@ -494,21 +564,30 @@ fn replacing_the_verifier_moves_neither_epoch_nor_floor() {
 fn quarantine_revokes_keys_and_release_keeps_them_revoked() {
     let (_tmp, directory) = new_directory();
     seed_user(&directory, "u");
-    for seed in 1..=8 {
+    for seed in 1..=8u64 {
         enroll(&directory, "u", seed, "key", 1);
     }
     directory
         .quarantine_all_credentials("restore", 10)
         .expect("quarantine");
     let keys = directory.list_auth_keys("u").expect("list");
-    assert!(keys.iter().all(|k| k.revoked_at_ns == Some(10)));
+    let revoked_at: BTreeSet<_> = keys.iter().filter_map(|key| key.revoked_at_ns).collect();
+    assert_eq!(revoked_at.len(), 8);
+    assert!(revoked_at.iter().all(|at| *at >= 10));
 
     directory
         .release_credential_quarantine("u", &new_verifier(), "operator", 20)
         .expect("release");
     let keys = directory.list_auth_keys("u").expect("list");
     assert_eq!(keys.len(), 8);
-    assert!(keys.iter().all(|k| !k.is_active()));
+    assert!(keys.iter().all(|key| !key.is_active()));
+    assert_eq!(
+        keys.iter()
+            .filter_map(|key| key.revoked_at_ns)
+            .collect::<BTreeSet<_>>(),
+        revoked_at,
+        "release keeps the existing revocation times intact"
+    );
     // Revoked keys do not count against the cap of eight.
     enroll(&directory, "u", 9, "again", 30);
 }

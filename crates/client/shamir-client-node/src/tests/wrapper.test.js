@@ -113,21 +113,26 @@ const PIN = Buffer.alloc(32, 1);
 const SEED = Buffer.concat([SECRET_BYTES, Buffer.alloc(32 - SECRET_BYTES.length, 7)]);
 const KEY = { username: 'u', kid: 'k', privateKey: SEED, trustedPin: PIN };
 // DbResponse::Error with numeric-key markers: {14: {0: faultCode, ...}}, as the Rust encoder emits them.
-const errorBuf = (code, extra = {}) => {
+function errorBuf(code, extra = {}) {
   const members = { 0: code, ...extra };
   const faultKeys = Object.keys(members).sort((a, b) => a - b);
-  const fault = Buffer.concat(faultKeys.map(k =>
-    Buffer.from([Number(k), members[k]])));
+  const fault = Buffer.concat(faultKeys.map((k) => {
+    const key = Number(k);
+    const value = members[k];
+    return key === 0 && value >= 128
+      ? Buffer.from([key, 0xcd, value >> 8, value & 0xff])
+      : Buffer.from([key, value]);
+  }));
   return Buffer.concat([Buffer.from([0x81, 0x0e, 0x80 + faultKeys.length]), fault]);
-};
-test('unknown numeric fault codes are not swallowed and keep unknown outcome', async () => {
-  response = Buffer.from([0x81, 0x0e, 0x82, 0x00, 114, 0x04, 0x91, 0x00]);
+}
+test('unknown numeric fault codes are retained as unknown and are not retryable', async () => {
+  response = Buffer.from([0x81, 0x0e, 0x81, 0x00, 0xcd, 0xff, 0xff]);
   await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), error => {
     assert.ok(error instanceof wrapper.ShamirDbError);
-    assert.equal(error.code, 'unknown_fault(114)');
-    assert.equal(error.detail, 'unknown fault code 114 of a newer server');
+    assert.equal(error.code, 'unknown_fault(65535)');
+    assert.equal(error.detail, 'unknown fault code 65535 of a newer server');
     assert.equal(error.retryable, false);
-    assert.equal(wrapper.isOutcomeUnknown(error), true);
+    assert.equal(error.outcome, 'unknown');
     assert.equal(error.unknownOutcome, true);
     return true;
   });
@@ -135,22 +140,34 @@ test('unknown numeric fault codes are not swallowed and keep unknown outcome', a
 test('an unknown named fault keeps unknown outcome and is not retryable', async () => {
   await assert.rejects(() => wrapper.fromNamedReply({
     kind: 'error',
-    code: 'unknown_fault(114)',
+    code: 'unknown_fault(65535)',
     message: 'unknown server fault',
     outcome: 'not_applied',
     retryable: true,
-    fault: { code: 'unknown_fault(114)' },
+    fault: { code: 'unknown_fault(65535)' },
   }), error => {
     assert.ok(error instanceof wrapper.ShamirDbError);
-    assert.equal(error.code, 'unknown_fault(114)');
+    assert.equal(error.code, 'unknown_fault(65535)');
     assert.equal(error.retryable, false);
-    assert.equal(error.outcome, 'unknown');
-    assert.equal(error.unknownOutcome, true);
-    assert.equal(wrapper.isOutcomeUnknown(error), true);
+    assert.equal(error.outcome, 'not_applied');
+    assert.equal(error.unknownOutcome, false);
     return true;
   });
 });
 
+test('a future numeric code from a server fault is retained as unknown(65535)', async () => {
+  response = errorBuf(65535);
+  await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0)), error =>
+    error instanceof wrapper.ShamirDbError && error.code === 'unknown_fault(65535)' &&
+    error.retryable === false && error.unknownOutcome === true && error.outcome === 'unknown');
+});
+test('repl preserves abort reason identity before dispatch', async () => {
+  const reason = { marker: 'abort reason identity' };
+  const controller = new AbortController();
+  controller.abort(reason);
+  await assert.rejects(() => new wrapper.ShamirClient().repl(Buffer.alloc(0), { signal: controller.signal }),
+    error => error instanceof wrapper.ShamirAbortError && error.reason === reason && !error.unknownOutcome);
+});
 test('a nesting refusal keeps its limit and is not retryable', async () => {
   response = errorBuf(85, { 9: 64 });
   const batch = { id: 'n', queries: {} };
@@ -701,7 +718,7 @@ test('a transient REST status that may follow a forwarded write is not retryable
 });
 
 // The native side sends a code of a newer server as `{14: {0: N}}`.
-test('a fault code of a newer server keeps its number', async () => {
+test('unknown future fault keeps its number', async () => {
   const [, hex, code] = fs.readFileSync(path.join(__dirname,
     '../../../../../docs/guide-docs/client-server-protocol-spec/future-replies.txt'), 'utf8')
     .split(/\r?\n/).find((line) => line.startsWith('unknown_code\t')).split('\t');
@@ -725,7 +742,6 @@ test('future tx_opened reply skips trailing fields and keeps known values', asyn
     idle_timeout_secs: 30n, lifetime_secs: 300n,
   });
 });
-
 test('future changes_since reply skips trailing fields and keeps known values', async () => {
   const { decodeDbReply } = await import('@shamir/client/numeric');
   const [, hex] = fs.readFileSync(path.join(__dirname,

@@ -8,6 +8,7 @@
 import { setNamed } from '../../../support/dictionary/field-map.js';
 import type { VisibilityState } from '../../../visibility/types.js';
 import { keepBigInt, normalizeVisibility, position } from '../../../visibility/positions.js';
+import type { NamedSubscribeGrant } from '../../../types/stream/subscribe.js';
 import { decodeActivityPage } from '../../admin/activity/decode.js';
 import {
   decodeAuthKeyAdded,
@@ -83,6 +84,13 @@ function committed(raw: unknown, path: readonly Step[]): Members {
   );
 }
 
+function subscribeGrant(raw: unknown): NamedSubscribeGrant | unknown {
+  if (!isMembers(raw) || typeof raw['subscriptionGrant'] !== 'boolean') return raw;
+  const historyEpoch = raw['history_epoch'];
+  if (historyEpoch == null) return raw as unknown as NamedSubscribeGrant;
+  return keepBigInt({ ...raw, history_epoch: position(historyEpoch) }, ['history_epoch']) as unknown as NamedSubscribeGrant;
+}
+
 /** The operations of `batch`, a body of the request, by the aliases of the reply. */
 function operationsOf(batch: unknown): ReadonlyMap<string, unknown> {
   const queries = isMembers(batch) && isMembers(batch['queries']) ? batch['queries'] : {};
@@ -106,7 +114,9 @@ function queryResult(raw: unknown, operation: unknown, path: readonly Step[]): u
   if (!isMembers(operation)) return result;
   const { value } = raw;
   const within = [...path, 'value'];
-  if (isMembers(operation['batch']) && isMembers(value)) {
+  if (isMembers(operation) && Array.isArray(operation['subscribe'])) {
+    result['value'] = subscribeGrant(value);
+  } else if (isMembers(operation['batch']) && isMembers(value)) {
     result['value'] = resultsOf(value, operation['batch'], within);
   } else if (isMembers(operation['for_each']) && Array.isArray(value)) {
     result['value'] = value.map((turn, index) => resultsOf(turn, operation['for_each'], [...within, index]));

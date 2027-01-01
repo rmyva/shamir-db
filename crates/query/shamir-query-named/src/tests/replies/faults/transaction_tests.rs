@@ -164,7 +164,23 @@ fn an_abort_without_its_reason() {
     }
 }
 
-/// A batch is the whole transaction and can be sent again. A commit is only its
+#[test]
+fn an_aborted_transaction_with_an_unknown_fault_is_not_applied() {
+    let mut transaction = TransactionInfo::aborted(2, WireFault::code(WireFaultCode::TxConflict));
+    transaction.reason = None;
+    transaction.abort_code = Some(65535);
+    let transaction_error = named(COMMIT, &committed(transaction)).unwrap();
+    let unknown_code = transaction_error["code"] == "unknown_fault(65535)";
+    assert!(unknown_code);
+    assert_eq!(
+        transaction_error["message"],
+        "Unknown server fault; the request outcome is not stated"
+    );
+    let is_not_applied = transaction_error["outcome"] == "not_applied";
+    assert!(is_not_applied);
+    assert_eq!(transaction_error["retryable"], false);
+}
+
 /// end, and the transaction is over.
 #[test]
 fn what_can_be_sent_again_after_a_conflict() {

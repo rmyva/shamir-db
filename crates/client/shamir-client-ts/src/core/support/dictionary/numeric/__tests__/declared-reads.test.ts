@@ -112,6 +112,12 @@ describe('ids of a replaced dictionary', () => {
     await expect(decode(data)).rejects.toMatchObject({ code: 'decode' });
   });
 
+  it.each(['records', 'keys'])('a %s subscription retains an unknown closing reason code', async (deliver) => {
+    const reason = Uint8Array.from([0x81, 0x03, 0x81, 0x00, 0x81, 0x00, 0xcd, 0xff, 0xff]);
+    await expect(decoderOf(cacheWith(['a']), { deliver })(reason))
+      .resolves.toEqual({ variant: 'reactive-error', code: 'unknown_fault(65535)' });
+  });
+
   it.each(['records', 'keys'])('a %s subscription accepts the closing reason', async (deliver) => {
     const reason = encodeSubscriptionData({ variant: 'reactive-error', error: { code: 2 } } as never);
     await expect(decoderOf(cacheWith(['a']), { deliver })(reason))

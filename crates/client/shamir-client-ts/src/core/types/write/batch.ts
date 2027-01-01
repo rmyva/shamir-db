@@ -26,6 +26,7 @@
 
 import type { ListActivityOp } from '../../builders/admin/activity/model.js';
 import type { VisibilityWait, VisibilityState } from '../../visibility/types.js';
+import type { SubscriptionGrantValue, NamedSubscribeGrant } from '../stream/subscribe.js';
 import type { FieldFault } from '../../support/errors.js';
 import type { WireValue } from './write.js';
 import type { ReadQuery, ExplainPlan } from '../read/query.js';
@@ -180,6 +181,12 @@ export interface BatchRequest {
 
 // ── Response types ──────────────────────────────────────────────────
 
+/** Public query-result grant values and generic MessagePack data. */
+export type QueryValue =
+  | WireValue
+  | SubscriptionGrantValue
+  | NamedSubscribeGrant;
+
 /** Query execution statistics. */
 export interface QueryStats {
   index_used: string | null;
@@ -222,7 +229,7 @@ export interface QueryResult {
   records: Array<Record<string, WireValue>>;
   stats?: QueryStats;
   pagination?: PaginationInfo;
-  value?: WireValue;
+  value?: QueryValue;
   /**
    * EXPLAIN plan preview — present only when the source `ReadQuery` set
    * `explain: true`. Mirrors `query_result.rs::QueryResult.explain`

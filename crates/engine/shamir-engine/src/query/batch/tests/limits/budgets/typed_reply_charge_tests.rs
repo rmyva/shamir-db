@@ -32,9 +32,9 @@ impl Serialize for ChargeProbe<'_> {
 /// One changes-since reply with a `repo_bytes`-long repo name and one event
 /// carrying a `payload_bytes`-long record value.
 fn changes_since(repo_bytes: usize, payload_bytes: usize) -> ChangesSinceResponse {
-    ChangesSinceResponse {
-        changes_since: u64::MAX,
-        events: vec![ChangesSinceEvent {
+    ChangesSinceResponse::new(
+        u64::MAX,
+        vec![ChangesSinceEvent {
             repo: "r".repeat(repo_bytes),
             commit_version: u64::MAX,
             tx_id: u64::MAX,
@@ -48,11 +48,11 @@ fn changes_since(repo_bytes: usize, payload_bytes: usize) -> ChangesSinceRespons
                 value: Some(vec![2; payload_bytes]),
             }],
         }],
-        gap_at: Some(u64::MAX),
-        visible_through: Some(u64::MAX),
-        lineage_id: None,
-        history_epoch: None,
-    }
+        Some(u64::MAX),
+        Some(u64::MAX),
+        None,
+        None,
+    )
 }
 
 fn typed_result(response: ChangesSinceResponse) -> QueryResult {

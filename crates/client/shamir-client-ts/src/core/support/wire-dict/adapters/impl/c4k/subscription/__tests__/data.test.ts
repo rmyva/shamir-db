@@ -151,6 +151,15 @@ describe('inner SubscriptionData union', () => {
     expect(encodeSubscriptionData(err)).toEqual(vectorBytes('subdata-reactive-error'));
   });
 
+  it('reactive failure keeps a future numeric fault code (65535)', () => {
+    const bytes = hex('810381008100cdffff');
+    const err = decodeSubscriptionData(bytes);
+    expect(err.variant).toBe('reactive-error');
+    if (err.variant !== 'reactive-error') return;
+    expect(err.error).toEqual({ code: 'unknown_fault(65535)' });
+    expect(encodeSubscriptionData(err)).toEqual(bytes);
+  });
+
   it('reactive failure accepts the full optional-member frame (wire_fault.rs 486-545)', () => {
     // {3: {0: {0: 10, 2: 5}}} — WireFault(Internal) with repo scope 5;
     // the Rust decoder accepts optional members 2..=10, so the widened

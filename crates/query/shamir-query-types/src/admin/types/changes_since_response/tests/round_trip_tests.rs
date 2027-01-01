@@ -42,17 +42,57 @@ fn decode(bytes: &[u8]) -> ChangesSinceResponse {
 }
 
 #[test]
+fn constructor_preserves_all_changes_since_reply_fields() {
+    let response = ChangesSinceResponse::new(
+        41,
+        Vec::new(),
+        Some(38),
+        Some(40),
+        Some("lineage-x".into()),
+        Some(7),
+    );
+    assert_eq!(response.changes_since, 41);
+    assert!(response.events.is_empty());
+    assert_eq!(response.gap_at, Some(38));
+    assert_eq!(response.visible_through, Some(40));
+    assert_eq!(response.lineage_id.as_deref(), Some("lineage-x"));
+    assert_eq!(response.history_epoch, Some(7));
+}
+
+#[test]
 fn optional_identity_and_visibility_default_when_absent() {
-    let fresh = ChangesSinceResponse {
-        changes_since: 41,
-        events: vec![sample_event(BIG)],
-        gap_at: None,
-        visible_through: Some(40),
-        lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
-        history_epoch: Some(7),
-    };
-    let bytes = rmp_serde::to_vec_named(&fresh).unwrap();
-    assert_eq!(decode(&bytes), fresh);
+    let response = ChangesSinceResponse::new(
+        41,
+        vec![sample_event(BIG)],
+        None,
+        Some(40),
+        Some("00112233445566778899aabbccddeeff".to_owned()),
+        Some(7),
+    );
+    assert_eq!(
+        response,
+        ChangesSinceResponse::new(
+            41,
+            vec![sample_event(BIG)],
+            None,
+            Some(40),
+            Some("00112233445566778899aabbccddeeff".to_owned()),
+            Some(7),
+        )
+    );
+    let bytes = rmp_serde::to_vec_named(&response).unwrap();
+    assert_eq!(decode(&bytes), response);
+
+    let opaque = ChangesSinceResponse::new(
+        response.changes_since,
+        response.events.clone(),
+        response.gap_at,
+        response.visible_through,
+        Some("s".to_owned()),
+        response.history_epoch,
+    );
+    let bytes = rmp_serde::to_vec_named(&opaque).unwrap();
+    assert_eq!(decode(&bytes), opaque);
 
     let old = PreVis4cMirror {
         changes_since: 41,
@@ -66,19 +106,19 @@ fn optional_identity_and_visibility_default_when_absent() {
     assert_eq!(decoded.history_epoch, None);
     assert_eq!(decoded.gap_at, Some(38));
     assert_eq!(decoded.changes_since, 41);
-    assert_eq!(decoded.events, fresh.events);
+    assert_eq!(decoded.events, response.events);
 }
 
 #[test]
 fn u64_positions_survive_native_msgpack_exactly() {
-    let response = ChangesSinceResponse {
-        changes_since: BIG,
-        events: vec![sample_event(u64::MAX)],
-        gap_at: Some(u64::MAX),
-        visible_through: Some(BIG),
-        lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
-        history_epoch: Some(u64::MAX),
-    };
+    let response = ChangesSinceResponse::new(
+        BIG,
+        vec![sample_event(u64::MAX)],
+        Some(u64::MAX),
+        Some(BIG),
+        Some("00112233445566778899aabbccddeeff".to_owned()),
+        Some(u64::MAX),
+    );
     let bytes = rmp_serde::to_vec_named(&response).unwrap();
     assert_eq!(decode(&bytes), response);
 }
@@ -172,7 +212,8 @@ fn from_query_value_accepts_decimal_string_positions_above_i64_max() {
     );
     payload.insert("lineage_id".to_string(), QueryValue::Null);
     payload.insert("history_epoch".to_string(), QueryValue::Null);
-    let decoded = ChangesSinceResponse::from_query_value(&QueryValue::Map(payload.clone())).unwrap();
+    let decoded =
+        ChangesSinceResponse::from_query_value(&QueryValue::Map(payload.clone())).unwrap();
     assert_eq!(decoded.changes_since, high);
     assert_eq!(decoded.visible_through, Some(high));
     assert_eq!(decoded.gap_at, None);
@@ -180,23 +221,18 @@ fn from_query_value_accepts_decimal_string_positions_above_i64_max() {
     assert_eq!(decoded.history_epoch, None);
     payload.insert(
         "lineage_id".to_string(),
-        QueryValue::Str("not-a-16-byte-lineage".to_string()),
+        QueryValue::Str("opaque-future-lineage".to_string()),
     );
-    assert!(ChangesSinceResponse::from_query_value(&QueryValue::Map(payload)).is_err());
+    let decoded = ChangesSinceResponse::from_query_value(&QueryValue::Map(payload)).unwrap();
+    assert_eq!(decoded.lineage_id.as_deref(), Some("opaque-future-lineage"));
 }
 
 #[test]
 fn from_query_value_decodes_the_server_payload() {
     // The server builds the payload via msgpack(QueryValue) round-trip;
     // mirror that pipeline here: typed -> QueryValue -> from_query_value.
-    let response = ChangesSinceResponse {
-        changes_since: 41,
-        events: vec![sample_event(BIG)],
-        gap_at: None,
-        visible_through: Some(40),
-        lineage_id: None,
-        history_epoch: None,
-    };
+    let response =
+        ChangesSinceResponse::new(41, vec![sample_event(BIG)], None, Some(40), None, None);
     let bytes = rmp_serde::to_vec_named(&response).unwrap();
     let payload: shamir_types::types::value::QueryValue = rmp_serde::from_slice(&bytes).unwrap();
     assert_eq!(

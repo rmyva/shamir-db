@@ -15,6 +15,21 @@ use crate::auth_keys::record::{
 };
 use crate::auth_keys::AuthCredentialMetadata;
 
+#[derive(serde::Serialize)]
+struct LegacyAudit<'a> {
+    record_version: u32,
+    seq: u64,
+    at_ns: u64,
+    actor: &'a str,
+    action: AuthKeyAuditAction,
+    target_user_id: [u8; 16],
+    target_username: &'a str,
+    kid: Option<&'a str>,
+    fingerprint: Option<&'a str>,
+    result: &'a str,
+    revoked_keys: Option<u64>,
+}
+
 fn sample_record() -> AuthKeyRecord {
     AuthKeyRecord {
         record_version: AUTH_KEY_RECORD_VERSION,
@@ -109,6 +124,28 @@ fn auth_key_record_round_trips_and_validates() {
     let decoded_audit = decode_auth_key_audit(&audit_bytes).expect("decode audit");
     assert_eq!(decoded_audit.seq, 7);
     assert_eq!(decoded_audit.seq, audit.seq);
+    assert_eq!(decoded_audit.revoked_kids, None);
+    assert_eq!(decoded_audit.revoked_keys, None);
+
+    // Old persisted records omit the newly optional revoked-key id field.
+    let legacy_audit = rmp_serde::to_vec_named(&LegacyAudit {
+        record_version: audit.record_version,
+        seq: audit.seq,
+        at_ns: audit.at_ns,
+        actor: &audit.actor,
+        action: audit.action,
+        target_user_id: audit.target_user_id,
+        target_username: &audit.target_username,
+        kid: audit.kid.as_deref(),
+        fingerprint: audit.fingerprint.as_deref(),
+        result: &audit.result,
+        revoked_keys: audit.revoked_keys,
+    })
+    .expect("encode legacy audit shape");
+    let decoded_legacy = decode_auth_key_audit(&legacy_audit).expect("legacy decode");
+    assert_eq!(decoded_legacy.revoked_kids, None);
+    assert_eq!(decoded_legacy.revoked_keys, None);
+    assert_eq!(decoded_legacy.seq, audit.seq);
 
     // The view projection carries every public field.
     let view = record.to_view();

@@ -1,5 +1,5 @@
 //! Numeric-only fault contract for row 15.
-use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeSet;
@@ -125,26 +125,20 @@ pub enum WireFaultCode {
 }
 
 impl WireFaultCode {
-    /// Highest registered number.
     pub const MAX_NUMBER: u64 = 113;
 
-    /// Whether member 4 (`op_trace`) may name the refused operation: the
-    /// ambiguous output, and the operation whose repository has no scope.
     pub const fn names_an_operation(self) -> bool {
         matches!(self, Self::AmbiguousOutput | Self::UnknownRepoScope)
     }
 
-    /// Every registered code, in number order.
     pub fn all() -> impl Iterator<Item = Self> {
         (0..=Self::MAX_NUMBER).filter_map(Self::from_number)
     }
 
-    /// The code a stable label names.
     pub fn from_label(label: &str) -> Option<Self> {
         Self::all().find(|code| code.label() == label)
     }
 
-    /// The variant for a numeric code; `None` for an unregistered number.
     pub const fn from_number(n: u64) -> Option<Self> {
         match n {
             0 => Some(Self::InvalidRequest),
@@ -261,7 +255,6 @@ impl WireFaultCode {
         }
     }
 
-    /// Stable snake-case label of the code (the batch-error string form).
     pub fn label(self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
@@ -383,30 +376,30 @@ impl Serialize for WireFaultCode {
         s.serialize_u64(*self as u64)
     }
 }
-impl<'de> Deserialize<'de> for WireFaultCode {
+struct RawFaultCode(u64);
+impl<'de> Deserialize<'de> for RawFaultCode {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = WireFaultCode;
+        impl Visitor<'_> for V {
+            type Value = RawFaultCode;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a registered fault code")
+                f.write_str("an unsigned integer fault code")
             }
             fn visit_u64<E: de::Error>(self, n: u64) -> Result<Self::Value, E> {
-                WireFaultCode::from_number(n).ok_or_else(|| E::custom("unknown fault code"))
+                Ok(RawFaultCode(n))
             }
         }
-        // `deserialize_u64` keeps exact MessagePack marker provenance under
-        // rmp-serde (`any_num` dispatches signed markers to `visit_i*`), and
-        // is the varint path postcard (the persisted DDL-op-status codec)
-        // supports; `deserialize_any` is a postcard `WontImplement`.
         d.deserialize_u64(V)
     }
 }
+impl<'de> Deserialize<'de> for WireFaultCode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let RawFaultCode(n) = RawFaultCode::deserialize(d)?;
+        WireFaultCode::from_number(n).ok_or_else(|| de::Error::custom("unknown fault code"))
+    }
+}
 
-/// Text before the bound in every server nesting refusal.
 pub const NESTING_LIMIT_MARKER: &str = "nesting limit ";
-
-/// The bound a server nesting refusal names (WireFault member 9); digits only.
 pub fn nesting_limit_in(message: &str) -> Option<u64> {
     let start = message.rfind(NESTING_LIMIT_MARKER)? + NESTING_LIMIT_MARKER.len();
     let rest = &message[start..];
@@ -415,18 +408,9 @@ pub fn nesting_limit_in(message: &str) -> Option<u64> {
         .unwrap_or(rest.len());
     rest[..end].parse().ok()
 }
-
-/// Maximum leaf faults in WireFault member 10.
 const MAX_LEAF_FAULTS: usize = 32;
-
 struct LeafFault(WireFault);
-
-/// WireFault map keys must use unsigned integer markers (FK1 §15);
-/// `deserialize_u64` drives this seed through rmp-serde's `any_num` so a
-/// signed marker is observed as such and refused even when its value is
-/// nonnegative, while staying postcard-compatible (varint keys).
 struct UnsignedKey;
-
 impl<'de> Visitor<'de> for UnsignedKey {
     type Value = u64;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -491,7 +475,6 @@ impl<'de> Visitor<'de> for UnsignedKey {
         ))
     }
 }
-
 impl<'de> DeserializeSeed<'de> for UnsignedKey {
     type Value = u64;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
@@ -501,15 +484,15 @@ impl<'de> DeserializeSeed<'de> for UnsignedKey {
 
 impl<'de> Deserialize<'de> for LeafFault {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct LeafVisitor;
-        impl<'de> Visitor<'de> for LeafVisitor {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = LeafFault;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a numeric leaf WireFault map")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
                 let (
-                    mut code,
+                    mut raw_code,
                     mut repo,
                     mut path,
                     mut op_trace,
@@ -524,8 +507,17 @@ impl<'de> Deserialize<'de> for LeafFault {
                     if !seen.insert(k) {
                         return Err(de::Error::custom("duplicate WireFault member"));
                     }
+                    let unknown = raw_code.is_some_and(|n| WireFaultCode::from_number(n).is_none());
                     match k {
-                        0 => code = Some(m.next_value()?),
+                        0 => raw_code = Some(m.next_value::<RawFaultCode>()?.0),
+                        10 => {
+                            return Err(de::Error::custom(
+                                "nested WireFault member 10 is forbidden",
+                            ))
+                        }
+                        _ if unknown => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
                         1 => return Err(de::Error::custom("WireFault member 1 is forbidden")),
                         2 => repo = Some(m.next_value()?),
                         3 => path = Some(m.next_value()?),
@@ -535,16 +527,16 @@ impl<'de> Deserialize<'de> for LeafFault {
                         7 => iteration_index = Some(m.next_value()?),
                         8 => grammar_member = Some(m.next_value()?),
                         9 => numeric_limit = Some(m.next_value()?),
-                        10 => {
-                            return Err(de::Error::custom(
-                                "nested WireFault member 10 is forbidden",
-                            ))
+                        _ => {
+                            m.next_value::<IgnoredAny>()?;
                         }
-                        _ => return Err(de::Error::custom("unknown WireFault member")),
                     }
                 }
+                let raw_code = raw_code.ok_or_else(|| de::Error::missing_field("code"))?;
+                let known = WireFaultCode::from_number(raw_code);
                 let fault = WireFault {
-                    code: code.ok_or_else(|| de::Error::missing_field("code"))?,
+                    code: known.unwrap_or(WireFaultCode::Internal),
+                    raw_code: known.is_none().then_some(raw_code),
                     repo,
                     path,
                     op_trace,
@@ -559,25 +551,22 @@ impl<'de> Deserialize<'de> for LeafFault {
                 Ok(LeafFault(fault))
             }
         }
-        d.deserialize_map(LeafVisitor)
+        d.deserialize_map(V)
     }
 }
 
 struct RefuseExtraLeaf;
-
 impl<'de> DeserializeSeed<'de> for RefuseExtraLeaf {
     type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, _d: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, _d: D) -> Result<(), D::Error> {
         Err(de::Error::custom("too many leaf WireFaults"))
     }
 }
-
 struct LeafFaults(Vec<WireFault>);
-
 impl<'de> Deserialize<'de> for LeafFaults {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct LeavesVisitor;
-        impl<'de> Visitor<'de> for LeavesVisitor {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = LeafFaults;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a non-empty sequence of at most 32 leaf WireFault maps")
@@ -599,13 +588,14 @@ impl<'de> Deserialize<'de> for LeafFaults {
                 Ok(LeafFaults(leaves))
             }
         }
-        d.deserialize_seq(LeavesVisitor)
+        d.deserialize_seq(V)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireFault {
     pub code: WireFaultCode,
+    pub raw_code: Option<u64>,
     pub repo: Option<u64>,
     pub path: Option<IdPath>,
     pub op_trace: Option<Vec<OpSlot>>,
@@ -614,14 +604,25 @@ pub struct WireFault {
     pub iteration_index: Option<u64>,
     pub grammar_member: Option<u64>,
     pub numeric_limit: Option<u64>,
-    /// Bounded leaf faults; nested member-10 faults are forbidden.
     pub faults: Option<Vec<WireFault>>,
 }
-
 impl WireFault {
+    pub const fn number(&self) -> u64 {
+        match self.raw_code {
+            Some(number) => number,
+            None => self.code as u64,
+        }
+    }
+    pub fn readable_label(&self) -> String {
+        match self.raw_code {
+            Some(number) => format!("unknown_fault({number})"),
+            None => self.code.label().to_owned(),
+        }
+    }
     pub fn code(code: WireFaultCode) -> Self {
         Self {
             code,
+            raw_code: None,
             repo: None,
             path: None,
             op_trace: None,
@@ -633,7 +634,6 @@ impl WireFault {
             faults: None,
         }
     }
-    /// `leaves`, at most as many as member 10 carries, under `code`.
     pub fn nested(code: WireFaultCode, mut leaves: Vec<WireFault>) -> Self {
         leaves.truncate(MAX_LEAF_FAULTS);
         Self {
@@ -653,24 +653,25 @@ impl WireFault {
         if self.path.is_some() && self.repo.is_none() {
             return Err("fault path requires repo scope");
         }
-        if self.code == WireFaultCode::AmbiguousOutput
-            && (self.op_trace.is_none() || self.column.is_none())
-        {
-            return Err("ambiguous output requires op trace and column");
-        }
-        if self.code != WireFaultCode::AmbiguousOutput && self.column.is_some() {
-            return Err("column is only valid for ambiguous output");
-        }
-        if !self.code.names_an_operation() && self.op_trace.is_some() {
-            return Err("op trace is only valid where the fault names an operation");
-        }
-        if self.code == WireFaultCode::AmbiguousOutput && self.path.is_some() {
-            return Err("ambiguous output has no field path");
+        if self.raw_code.is_none() {
+            if self.code == WireFaultCode::AmbiguousOutput
+                && (self.op_trace.is_none() || self.column.is_none())
+            {
+                return Err("ambiguous output requires op trace and column");
+            }
+            if self.code != WireFaultCode::AmbiguousOutput && self.column.is_some() {
+                return Err("column is only valid for ambiguous output");
+            }
+            if !self.code.names_an_operation() && self.op_trace.is_some() {
+                return Err("op trace is only valid where the fault names an operation");
+            }
+            if self.code == WireFaultCode::AmbiguousOutput && self.path.is_some() {
+                return Err("ambiguous output has no field path");
+            }
         }
         Ok(())
     }
 }
-
 impl Serialize for WireFault {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         self.validate().map_err(serde::ser::Error::custom)?;
@@ -685,7 +686,7 @@ impl Serialize for WireFault {
             + usize::from(self.numeric_limit.is_some())
             + usize::from(self.faults.is_some());
         let mut m = s.serialize_map(Some(len))?;
-        m.serialize_entry(&0u64, &self.code)?;
+        m.serialize_entry(&0u64, &self.number())?;
         if let Some(v) = self.repo {
             m.serialize_entry(&2u64, &v)?;
         }
@@ -716,7 +717,6 @@ impl Serialize for WireFault {
         m.end()
     }
 }
-
 impl<'de> Deserialize<'de> for WireFault {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
@@ -727,7 +727,6 @@ impl<'de> Deserialize<'de> for WireFault {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
                 let (
-                    mut code,
                     mut repo,
                     mut path,
                     mut op_trace,
@@ -737,14 +736,20 @@ impl<'de> Deserialize<'de> for WireFault {
                     mut grammar_member,
                     mut numeric_limit,
                     mut faults,
-                ) = (None, None, None, None, None, None, None, None, None, None);
+                ) = (None, None, None, None, None, None, None, None, None);
                 let mut seen = BTreeSet::new();
+                let mut raw_code: Option<u64> = None;
                 while let Some(k) = m.next_key_seed(UnsignedKey)? {
                     if !seen.insert(k) {
                         return Err(de::Error::custom("duplicate WireFault member"));
                     }
+                    let unknown = raw_code.is_some_and(|n| WireFaultCode::from_number(n).is_none());
                     match k {
-                        0 => code = Some(m.next_value()?),
+                        0 => raw_code = Some(m.next_value::<RawFaultCode>()?.0),
+                        10 => faults = Some(m.next_value::<LeafFaults>()?.0),
+                        _ if unknown => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
                         1 => return Err(de::Error::custom("WireFault member 1 is forbidden")),
                         2 => repo = Some(m.next_value()?),
                         3 => path = Some(m.next_value()?),
@@ -754,12 +759,16 @@ impl<'de> Deserialize<'de> for WireFault {
                         7 => iteration_index = Some(m.next_value()?),
                         8 => grammar_member = Some(m.next_value()?),
                         9 => numeric_limit = Some(m.next_value()?),
-                        10 => faults = Some(m.next_value::<LeafFaults>()?.0),
-                        _ => return Err(de::Error::custom("unknown WireFault member")),
+                        _ => {
+                            m.next_value::<IgnoredAny>()?;
+                        }
                     }
                 }
+                let raw_code = raw_code.ok_or_else(|| de::Error::missing_field("code"))?;
+                let known = WireFaultCode::from_number(raw_code);
                 let fault = WireFault {
-                    code: code.ok_or_else(|| de::Error::missing_field("code"))?,
+                    code: known.unwrap_or(WireFaultCode::Internal),
+                    raw_code: known.is_none().then_some(raw_code),
                     repo,
                     path,
                     op_trace,
@@ -778,7 +787,6 @@ impl<'de> Deserialize<'de> for WireFault {
     }
 }
 
-/// Constructor for a field-scoped fault.
 pub fn field_fault(
     code: WireFaultCode,
     repo: u64,

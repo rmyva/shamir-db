@@ -172,6 +172,8 @@ function grantUnionWireValue(value: SubscriptionResultValue): WireMap {
     ];
     if (grant.sub !== undefined) entries.push({ key: 2, value: grant.sub });
     if (grant.error !== undefined) entries.push({ key: 3, value: faultWireValue(grant.error) });
+    if (grant.lineageId !== undefined) entries.push({ key: 4, value: grant.lineageId });
+    if (grant.historyEpoch !== undefined) entries.push({ key: 5, value: grant.historyEpoch });
     return { entries };
   }
   return {

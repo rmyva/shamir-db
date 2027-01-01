@@ -65,8 +65,11 @@ pub struct AuthKeyAuditRecord {
     pub fingerprint: Option<String>,
     /// Outcome marker.
     pub result: String,
-    /// How many keys a password change or a superuser recovery revoked; `None`
-    /// for other actions.
+    /// Revoked key ids, when an account-wide change revoked keys. Missing on
+    /// pre-extension audit records for backward-compatible decoding.
+    #[serde(default)]
+    pub revoked_kids: Option<Vec<String>>,
+    /// Count of keys an account-wide change revoked; `None` for other actions.
     pub revoked_keys: Option<u64>,
 }
 
@@ -95,6 +98,7 @@ impl AuthKeyAuditRecord {
             kid,
             fingerprint,
             result: "ok".to_string(),
+            revoked_kids: None,
             revoked_keys: None,
         }
     }

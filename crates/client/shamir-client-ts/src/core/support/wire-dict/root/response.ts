@@ -74,13 +74,25 @@ function faultSmall(value: number | bigint): number {
 }
 
 function readFaultCode(reader: StrictReader, future: boolean): string {
-  const code = faultSmall(readFaultUnsigned(reader, 'WireFault code'));
-  const label = FAULT_CODE_LABELS[code] ?? (future ? `unknown_fault(${code})` : undefined);
-  if (label === undefined) decodeFail('unknown fault code');
-  return label;
+  const raw = readFaultUnsigned(reader, 'WireFault code');
+  const code = typeof raw === 'bigint' ? raw : BigInt(raw);
+  const label = code <= BigInt(Number.MAX_SAFE_INTEGER)
+    ? FAULT_CODE_LABELS[Number(code)]
+    : undefined;
+  if (label !== undefined) return label;
+  if (future) return `unknown_fault(${code})`;
+  decodeFail('unknown fault code');
 }
 
-/** Field-id segment: nonzero unsigned (`FieldId::new` refuses zero). */
+function unknownFaultNumber(label: string): bigint | undefined {
+  const match = /^unknown_fault\((0|[1-9][0-9]*)\)$/.exec(label);
+  if (match === null) return undefined;
+  const number = BigInt(match[1]!);
+  if (number > 0xffff_ffff_ffff_ffffn) return undefined;
+  if (number <= BigInt(Number.MAX_SAFE_INTEGER) && FAULT_CODE_LABELS[Number(number)] !== undefined) return undefined;
+  return number;
+}
+
 function readFieldId(reader: StrictReader): number | bigint {
   const value = readFaultUnsigned(reader, 'WireFault path field id');
   if (value === 0 || value === 0n) decodeFail('WireFault path field id must be nonzero');
@@ -103,25 +115,40 @@ function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): 
     }
     throw error;
   }
-  const seen = new Set<number>();
+  const seen = new Set<bigint>();
   const members = new Map<number, unknown>();
   for (let i = 0; i < count; i += 1) {
-    const index = faultSmall(readFaultUnsigned(reader, 'WireFault member key'));
-    if (seen.has(index)) decodeFail('duplicate WireFault member');
-    seen.add(index);
+    const raw = readFaultUnsigned(reader, 'WireFault member key');
+    const rawId = typeof raw === 'bigint' ? raw : BigInt(raw);
+    const index = rawId <= 10n ? Number(rawId) : -1;
+    const duplicateKey = index < 0 ? rawId : BigInt(index);
+    if (seen.has(duplicateKey)) decodeFail(`duplicate WireFault member ${rawId}`);
+    seen.add(duplicateKey);
     if (index === 1) decodeFail('WireFault member 1 is forbidden');
     if (index === 10 && leaf) decodeFail('nested WireFault member 10 is forbidden');
     const slot = FAULT_MEMBER_SLOTS[index];
-    const code = members.get(0) as string | undefined;
-    // Of an unknown code no member is read: its meaning may differ.
-    if (future && (slot === undefined || (index !== 0 && code?.startsWith('unknown_fault(')))) {
+    if (slot === undefined) {
+      if (future) {
+        reader.skipUnknownValue('WireFault unknown member');
+        continue;
+      }
+      decodeFail('unknown WireFault member');
+    }
+    if (slot === 'code') {
+      const rawCode = readFaultUnsigned(reader, 'WireFault code');
+      const numeric = typeof rawCode === 'bigint' ? rawCode : BigInt(rawCode);
+      const label = numeric <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? FAULT_CODE_LABELS[Number(numeric)]
+        : undefined;
+      if (label === undefined && !future) decodeFail(`${numeric} is not a registered fault code`);
+      members.set(0, label === undefined ? `unknown_fault(${numeric})` : label);
+      continue;
+    }
+    if (future && typeof members.get(0) === 'string') {
       reader.skipUnknownValue('WireFault unknown member');
       continue;
     }
-    if (slot === undefined) decodeFail('unknown WireFault member');
-    if (slot === 'code') {
-      members.set(0, readFaultCode(reader, future));
-    } else if (slot === 'path' || slot === 'op_trace') {
+    if (slot === 'path' || slot === 'op_trace') {
       const length = reader.readArrayHeader();
       if (slot === 'path' && length === 0) decodeFail('fault path must not be empty');
       const items: Array<number | bigint> = [];
@@ -134,9 +161,7 @@ function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): 
       if (length === 0 || length > MAX_LEAF_FAULTS) decodeFail('invalid leaf fault count');
       const leaves: FaultValue[] = [];
       for (let s = 0; s < length; s += 1) leaves.push(readFaultMembers(reader, true, future));
-      // A leaf of an unregistered code is left out.
-      const known = leaves.filter((item) => !(item['code'] as string).startsWith('unknown_fault('));
-      if (known.length > 0) members.set(10, known);
+      members.set(10, leaves);
     } else {
       members.set(index, readFaultUnsigned(reader, `WireFault ${slot}`));
     }
@@ -144,6 +169,10 @@ function readFaultMembers(reader: StrictReader, leaf: boolean, future = false): 
   const code = members.get(0);
   if (code === undefined) decodeFail('WireFault requires member 0 (code)');
   const out: FaultValue = { code: code as string };
+  if (typeof code === 'string' && code.startsWith('unknown_fault(')) {
+    if (!future) decodeFail('unknown fault code');
+    return out;
+  }
   for (const index of [2, 3, 4, 5, 6, 7, 8, 9, 10]) {
     const value = members.get(index);
     if (value !== undefined) out[FAULT_MEMBER_SLOTS[index]!] = value;
@@ -157,6 +186,11 @@ function faultCodeOf(value: FaultValue): number {
 
 /** Rust `WireFault::validate` — every violation is the `decode` class here. */
 function validateFault(value: FaultValue, leaf = false): void {
+  const raw = value['code'];
+  if (typeof raw === 'string' && unknownFaultNumber(raw) !== undefined) return;
+  const code = faultCodeOf(value);
+  // Unknown faults have no known optional-member semantics.
+  if (code < 0) return;
   const faults = value['faults'];
   if (faults !== undefined) {
     const children = faults as FaultValue[];
@@ -165,7 +199,6 @@ function validateFault(value: FaultValue, leaf = false): void {
   }
   if (leaf && faults !== undefined) decodeFail('nested WireFault member 10 is forbidden');
   if (value['path'] !== undefined && value['repo'] === undefined) decodeFail('fault path requires repo scope');
-  const code = faultCodeOf(value);
   const hasTrace = value['op_trace'] !== undefined;
   const hasColumn = value['column'] !== undefined;
   if (code === 13 && (!hasTrace || !hasColumn)) decodeFail('ambiguous output requires op trace and column');
@@ -174,10 +207,14 @@ function validateFault(value: FaultValue, leaf = false): void {
   if (code === 13 && value['path'] !== undefined) decodeFail('ambiguous output has no field path');
 }
 
-function readWireFault(reader: StrictReader): FaultValue {
-  const out = readFaultMembers(reader, false);
-  validateFault(out);
-  return out;
+function readWireFault(reader: StrictReader, future = false): FaultValue {
+  const fault = readFaultMembers(reader, false, future);
+  if (future) {
+    const code = fault['code'];
+    if (typeof code === 'string' && unknownFaultNumber(code) !== undefined) return fault;
+  }
+  validateFault(fault);
+  return fault;
 }
 
 function faultUnsignedOf(value: FaultValue, wire: string): number | bigint {
@@ -203,6 +240,15 @@ function writeFaultUnsigneds(writer: WireWriter, value: FaultValue, wire: string
   writer.writeUnsigned(faultUnsignedOf(value, wire));
 }
 
+function writeFaultCode(label: unknown): number | bigint {
+  if (typeof label !== 'string') throw new TypeError('WireFault code requires a fault-code label string');
+  const code = wireFaultCodeFromLabel(label);
+  if (code !== undefined) return code;
+  const future = unknownFaultNumber(label);
+  if (future === undefined) shapeFail(`unknown fault code label "${label}"`);
+  return future;
+}
+
 function writeLeafFault(writer: WireWriter, value: unknown): void {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new TypeError('WireFault requires an object named-form value');
@@ -214,8 +260,16 @@ function writeLeafFault(writer: WireWriter, value: unknown): void {
     }
   }
   const rawCode = fault['code'];
-  const code = typeof rawCode === 'string' ? wireFaultCodeFromLabel(rawCode) : undefined;
-  if (code === undefined) shapeFail('WireFault leaf requires a known fault-code label');
+  const code = writeFaultCode(rawCode);
+  if (typeof rawCode === 'string' && unknownFaultNumber(rawCode) !== undefined) {
+    if (Object.keys(fault).some((key) => key !== 'code')) {
+      shapeFail('unknown WireFault code cannot carry context');
+    }
+    writer.writeMapHeader(1);
+    writer.writeUnsigned(0);
+    writer.writeUnsigned(code);
+    return;
+  }
   if (fault['faults'] !== undefined) shapeFail('nested WireFault member 10 is forbidden');
   validateFault(fault, true);
   const present = FAULT_MEMBERS.filter((wire) => wire !== 'faults' && fault[wire] !== undefined);
@@ -232,14 +286,20 @@ function writeWireFault(writer: WireWriter, value: unknown): void {
     throw new TypeError('WireFault requires an object named-form value');
   }
   const fault = value as FaultValue;
-  const code = fault['code'];
-  if (typeof code !== 'string') throw new TypeError('WireFault code requires a fault-code label string');
-  const codeNumber = wireFaultCodeFromLabel(code);
-  if (codeNumber === undefined) shapeFail(`unknown fault code label "${code}"`);
+  const code = writeFaultCode(fault['code']);
   for (const wire of Object.keys(fault)) {
     if (!FAULT_MEMBERS.includes(wire as (typeof FAULT_MEMBERS)[number])) {
       shapeFail(`WireFault refuses the unknown member "${wire}"`);
     }
+  }
+  if (typeof fault['code'] === 'string' && unknownFaultNumber(fault['code']) !== undefined) {
+    if (Object.keys(fault).some((key) => key !== 'code')) {
+      shapeFail('unknown WireFault code cannot carry context');
+    }
+    writer.writeMapHeader(1);
+    writer.writeUnsigned(0);
+    writer.writeUnsigned(code);
+    return;
   }
   if (fault['path'] !== undefined && fault['repo'] === undefined) {
     shapeFail('fault path requires repo scope');
@@ -253,7 +313,7 @@ function writeWireFault(writer: WireWriter, value: unknown): void {
   writer.writeMapHeader(present.length);
   for (const wire of present) {
     writer.writeUnsigned(faultSlotOf(wire));
-    if (wire === 'code') writer.writeUnsigned(codeNumber);
+    if (wire === 'code') writer.writeUnsigned(code);
     else if (wire === 'faults') {
       writer.writeArrayHeader((faults as FaultValue[]).length);
       for (const leaf of faults as FaultValue[]) writeLeafFault(writer, leaf);
@@ -290,7 +350,7 @@ function readAsOfVisibilityTimeout(reader: StrictReader): Record<string, unknown
     if (seen.has(index)) decodeFail(`duplicate as_of_visibility_timeout member index ${index}`);
     seen.add(index);
     if (index === 0) {
-      members.set(0, readWireFault(reader));
+      members.set(0, readWireFault(reader, true));
     } else {
       const member = AS_OF_UNSIGNED_MEMBERS.find(([slot]) => slot === index);
       if (member === undefined) {
@@ -349,7 +409,7 @@ const PAYLOAD_READERS: RootPayloadReaders = {
   // DurabilityOverride in the status reply) inherits the tolerance.
   ...payloadReadersFromTables(PAYLOAD_TABLES, SLICE_CODEC, DEPTH_BUDGET, true),
   ...payloadEnumReadersFromTables(PAYLOAD_ENUM_TABLES, SLICE_CODEC, DEPTH_BUDGET, true),
-  // The `error` payload is the Rust `WireFault` map itself.
+  // This public root is strict; the caller's request and reply decoder decide the future-code policy.
   'error': (reader: StrictReader) => readWireFault(reader),
   // The `as_of_visibility_timeout` payload carries the same fault map.
   'as_of_visibility_timeout': (reader: StrictReader) => readAsOfVisibilityTimeout(reader),
@@ -380,10 +440,18 @@ export function decodeFutureFault(bytes: Uint8Array): DbResponseValue | undefine
   try {
     const reader = new StrictReader(bytes);
     if (reader.readStructHeader() !== 1) return undefined;
-    if (Number(reader.readIdentifier('reply')) !== TABLE['error']!.id) return undefined;
-    const fault = readFaultMembers(reader, false, true);
+    const rootId = Number(reader.readIdentifier('reply'));
+    if (rootId === TABLE['error']!.id) {
+      const fault = readWireFault(reader, true);
+      reader.finish();
+      return { kind: 'error', ...fault };
+    }
+    const variant = Object.entries(TABLE).find(([, entry]) => entry.id === rootId)?.[0];
+    const payload = PAYLOAD_READERS[variant ?? ''];
+    if (variant === undefined || payload === undefined) return undefined;
+    const decoded = payload(reader) as Record<string, unknown>;
     reader.finish();
-    return { kind: 'error', ...fault };
+    return { kind: variant, ...decoded };
   } catch {
     return undefined;
   }

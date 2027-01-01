@@ -3,7 +3,7 @@
  * `crates/query/shamir-query-types/src/subscribe/`.
  *
  * Pure type declarations; the constructor code that assembles these
- * shapes lives in `../../builders/subscribe.ts`.
+ * shapes lives in `../../builders/subscribe.js`.
  *
  * PLATFORM-AGNOSTIC.
  */
@@ -33,22 +33,14 @@ export interface SubscriptionSource {
 
 // ── DeliverMode ─────────────────────────────────────────────────────
 
-/**
- * Externally-tagged enum (serde default). Unit variants serialize as
- * bare strings; newtype variants as `{ "variant": data }`.
- */
+/** Externally-tagged enum (serde default). */
 export type DeliverMode =
   | 'records'
   | 'keys'
   | { batch: { batch: BatchRequest; bind?: Record<string, FilterValue> } }
   | { call: CallOp };
 
-/**
- * A u64 subscription id / sequence / version at the JS boundary: a safe
- * non-negative number, or a bigint for values past 2^53 (never a lossy
- * `Number` projection; normalized identically in both routers, the
- * handle, `unsubscribe` and `from_version`).
- */
+/** A u64 subscription id / sequence / version at the JS boundary. */
 export type SubId = number | bigint;
 
 // ── SubscribeOp ─────────────────────────────────────────────────────
@@ -70,7 +62,55 @@ export interface UnsubscribeOp {
   unsubscribe: SubId;
 }
 
-// ── Push envelope (server → client) ────────────────────────────────
+/** One flat typed fault carried by a refused subscribe grant. */
+export interface GrantWireFault {
+  readonly code: number | `unknown_fault(${string})`;
+  readonly repo?: bigint;
+  readonly path?: readonly (number | bigint)[];
+  readonly opTrace?: readonly bigint[];
+  readonly rowIndex?: bigint;
+  readonly column?: bigint;
+  readonly iterationIndex?: bigint;
+  readonly grammarMember?: bigint;
+  readonly numericLimit?: bigint;
+  readonly faults?: readonly GrantWireFault[];
+}
+
+/** A successful or per-alias-refused subscription grant value. */
+export interface SubscribeGrant {
+  readonly subscriptionGrant: true;
+  readonly sourcesCount: bigint;
+  readonly sub?: SubId;
+  readonly error?: GrantWireFault;
+  /** Opaque repository lineage identifier; absent on older servers. */
+  readonly lineageId?: string;
+  /** Exact repository history epoch; absent on older servers. */
+  readonly historyEpoch?: bigint;
+}
+
+/** An unsubscribe grant echoes the original unsigned subscription id. */
+export interface UnsubscribeGrant {
+  readonly unsubscribeGrant: true;
+  readonly subId: SubId;
+}
+
+/** A grant returned by the legacy named-reply projection. */
+export interface NamedSubscribeGrant {
+  readonly subscriptionGrant: boolean;
+  readonly sourcesCount: number | bigint;
+  readonly sub?: number | bigint;
+  readonly error?: unknown;
+  readonly lineage_id?: string;
+  readonly history_epoch?: bigint;
+}
+
+/** Grant value as publicly projected in a numeric result slot. */
+export type SubscriptionGrantValue = SubscribeGrant | UnsubscribeGrant;
+
+/** Numeric union decoded at a designated result value slot. */
+export type NumericSubscriptionResultValue =
+  | { readonly tag: 9; readonly grant: SubscribeGrant }
+  | { readonly tag: 10; readonly grant: UnsubscribeGrant };
 
 /** Kind of push message from the server. */
 export type PushKind = 'event' | 'gap' | 'slow_consumer' | 'ready' | 'closed';

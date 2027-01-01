@@ -239,13 +239,7 @@ fn samples() -> Vec<(&'static str, u8, DbResponse)> {
         (
             "TxOpened",
             15,
-            DbResponse::TxOpened {
-                tx_handle: 9,
-                snapshot_version: 41,
-                isolation: "snapshot".into(),
-                idle_timeout_secs: None,
-                lifetime_secs: None,
-            },
+            DbResponse::tx_opened(9, 41, "snapshot", None, None),
         ),
         (
             "TxBatch",

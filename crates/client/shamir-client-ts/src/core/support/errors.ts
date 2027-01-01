@@ -21,8 +21,8 @@ import { wireFaultLabelFromCode } from './wire-dict/primitives/fault-codes.js';
  * numeric members (code, field path, nested faults) — the design forbids free
  * text on the wire (`wire/scalars/wire_fault.rs` has no `message`). The SDK renders
  * readable prose LOCALLY from this single code -> text table. Unknown numeric
- * fault codes keep `unknown_fault(N)`, are not retryable and always have
- * `unknownOutcome: true`; their meaning cannot prove that a write did not apply.
+ * fault codes keep `unknown_fault(N)`, are not retryable and have no outcome
+ * claim unless the request context can supply one.
  */
 export const FAULT_CODE_TEXT: Readonly<Record<string, string>> = Object.freeze({
   invalid_request: 'Invalid request',
@@ -140,7 +140,7 @@ export const FAULT_CODE_TEXT: Readonly<Record<string, string>> = Object.freeze({
 /** Local prose for a wire fault code; unknown labels render verbatim.
  * `limit` is the fault's `numeric_limit` member, when the server named one. */
 export function dbFaultDetail(code: string, limit?: unknown): string {
-  const text = FAULT_CODE_TEXT[code] ?? code;
+  const text = FAULT_CODE_TEXT[code] ?? (code.startsWith('unknown_fault(') ? 'Unknown server fault; the request outcome is not stated' : code);
   return typeof limit === 'number' || typeof limit === 'bigint' ? `${text} (limit ${limit})` : text;
 }
 
@@ -363,8 +363,10 @@ export function fieldFaults(fault: unknown): readonly FieldFault[] {
   const leaves = Array.isArray(faults) ? faults : path === undefined ? [] : [fault];
   return (leaves as Record<string, unknown>[]).map((leaf) => ({
     code: typeof leaf['code'] === 'number'
-      ? wireFaultLabelFromCode(leaf['code']) ?? 'unknown'
-      : String(leaf['code']),
+      ? wireFaultLabelFromCode(leaf['code']) ?? `unknown_fault(${leaf['code']})`
+      : typeof leaf['code'] === 'string' && /^unknown_fault\([0-9]+\)$/.test(leaf['code'])
+        ? leaf['code']
+        : String(leaf['code']),
     ...(leaf['repo'] !== undefined && { repo: leaf['repo'] as number | bigint }),
     ...(leaf['path'] !== undefined && { path: leaf['path'] as (number | bigint)[] }),
   }));
@@ -570,8 +572,7 @@ export function isOutcomeUnknown(error: unknown): boolean {
   const shaped = error as { unknownOutcome?: unknown; transaction?: { status?: unknown } };
   if (typeof shaped.unknownOutcome === 'boolean') return shaped.unknownOutcome;
   if (shaped.transaction !== undefined) return shaped.transaction.status === 'indeterminate';
-  return error instanceof ShamirDbError
-    && (UNKNOWN_OUTCOME_CODES.has(error.code) || error.code.startsWith('unknown_fault('));
+  return error instanceof ShamirDbError && UNKNOWN_OUTCOME_CODES.has(error.code);
 }
 
 /**

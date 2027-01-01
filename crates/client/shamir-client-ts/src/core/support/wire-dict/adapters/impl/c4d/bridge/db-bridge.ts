@@ -21,12 +21,14 @@
  * - `takeCheckedGrants(response)` — the checked grants of that reply, keyed
  *   by the designated alias (out of band, never through the projection).
  * - `deriveGrantExpectations(batch)` — the immutable per-request grant
- *   expectation, derived BEFORE the send.
+ *   expectation, derived BEFORE the send; successful subscribe grants may
+ *   include optional repository `lineageId` and exact `historyEpoch`.
  *
  * Consumers (the Rust-, TS- and napi-facing B2 work) keep names: a row is
  * `{field: value}`, a grant is the typed numeric grant
- * (`{subscriptionGrant: true, sourcesCount, sub?, error?}` or
- * `{unsubscribeGrant: true, subId}`), and no number ever reaches a public API.
+ * (`{subscriptionGrant: true, sourcesCount, sub?, error?, lineageId?,
+ * historyEpoch?}` or `{unsubscribeGrant: true, subId}`); grant identity keeps
+ * its exact u64 epoch.
  *
  * ## Why the lowering is type-driven
  *
@@ -49,8 +51,8 @@ import {
 import type { RootStructField } from '../../../../root/common.js';
 import { WireStrictError } from '../../../../primitives/errors.js';
 import { normalizeSubId, type SubId } from '../../c4k/subscription/ids.js';
-import type { CheckedGrant, GrantExpectation } from '../../c4k/subscription/grant-slot.js';
-import { bindBatchGrantSlots, clearBatchGrantSlots } from '../../c4l/batch-response.js';
+import type { GrantExpectation, CheckedGrant } from '../../c4k/subscription/grant-slot.js';
+import { keepBigInt } from '../../../../../visibility/positions.js';
 import {
   BridgeUnsupportedError,
   createTypeLowering,
@@ -151,12 +153,14 @@ function grantValue(grant: CheckedGrant): Record<string, unknown> {
   if (grant.kind === 'unsubscribe') {
     return { unsubscribeGrant: true, subId: grant.subId };
   }
-  const { sourcesCount, sub, error } = grant.grant;
+  const { sourcesCount, sub, error, lineageId, historyEpoch } = grant.grant;
   return {
     subscriptionGrant: true,
     sourcesCount,
     ...(sub !== undefined ? { sub } : {}),
     ...(error !== undefined ? { error } : {}),
+    ...(lineageId !== undefined ? { lineageId } : {}),
+    ...(historyEpoch !== undefined ? { historyEpoch } : {}),
   };
 }
 

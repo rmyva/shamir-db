@@ -146,6 +146,12 @@ pub enum ReplError {
     #[error("no session with the leader: a Hello opens one")]
     NoSession,
 
+    /// The server refused this reply because it exceeds the request's frame
+    /// room. The refusal itself arrived on the live session, so the source
+    /// retries without dialing a replacement connection.
+    #[error("replication reply exceeds the frame budget")]
+    ReplyTooLarge,
+
     /// Transport-level failure (connection drop, decode error, wire error
     /// envelope). Transient — the loop backs off and retries.
     #[error("replication transport error: {0}")]

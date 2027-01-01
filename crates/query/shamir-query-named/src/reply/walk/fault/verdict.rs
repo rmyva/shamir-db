@@ -44,11 +44,8 @@ impl Verdict<'_> {
 
 impl Refusal {
     pub(super) fn of(fault: Fault, effects: &Effects) -> Self {
-        let outcome = if fault.known().is_none() {
-            Outcome::Unknown
-        } else {
-            effects.refused(fault.known(), fault.op_trace.is_some())
-        };
+        let code = fault.known();
+        let outcome = effects.refused(code, fault.op_trace.is_some());
         Self::with_outcome(fault, outcome, effects)
     }
 
@@ -125,11 +122,7 @@ impl Walk<'_> {
                 Some(mut code) => WireFaultCode::from_number(code.number(at)?),
                 None => None,
             };
-            outcome = if code.is_none() {
-                Outcome::Unknown
-            } else {
-                self.plan.effects().refused(code, false)
-            };
+            outcome = self.plan.effects().refused(code, false);
         }
         Ok(Verdict {
             outcome,

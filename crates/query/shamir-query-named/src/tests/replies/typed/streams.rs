@@ -120,9 +120,9 @@ pub(super) fn changes() -> Vec<Typed> {
         written(
             "changes with their records",
             r#"{"changes_since": 1}"#,
-            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
-                changes_since: 1,
-                events: vec![ChangesSinceEvent {
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse::new(
+                1,
+                vec![ChangesSinceEvent {
                     repo: text("main"),
                     commit_version: 2,
                     tx_id: 3,
@@ -143,11 +143,11 @@ pub(super) fn changes() -> Vec<Typed> {
                         put(&[0x82, 0xc4, 1, 2, 1]),
                     ],
                 }],
-                gap_at: None,
-                visible_through: Some(2),
-                lineage_id: Some("00112233445566778899aabbccddeeff".to_string()),
-                history_epoch: Some(9),
-            }),
+                None,
+                Some(2),
+                Some("00112233445566778899aabbccddeeff".to_string()),
+                Some(9),
+            )),
             r#"{
                 "typedReply": 4,
                 "changes_since": 1,
@@ -207,9 +207,9 @@ pub(super) fn changes() -> Vec<Typed> {
         written(
             "changes with the incarnation of the table",
             r#"{"changes_since": 1, "incarnations": true}"#,
-            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
-                changes_since: 1,
-                events: vec![ChangesSinceEvent {
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse::new(
+                1,
+                vec![ChangesSinceEvent {
                     repo: text("main"),
                     commit_version: 2,
                     tx_id: 3,
@@ -223,11 +223,11 @@ pub(super) fn changes() -> Vec<Typed> {
                         incarnation: Some([9; 16]),
                     }],
                 }],
-                gap_at: Some(2),
-                visible_through: None,
-                lineage_id: Some("00112233445566778899aabbccddeeff".to_string()),
-                history_epoch: Some(9),
-            }),
+                Some(2),
+                None,
+                Some("00112233445566778899aabbccddeeff".to_string()),
+                Some(9),
+            )),
             r#"{
                 "typedReply": 4,
                 "changes_since": 1,
@@ -258,14 +258,14 @@ pub(super) fn changes() -> Vec<Typed> {
         written(
             "changes since with lineage and no history epoch",
             r#"{"changes_since": 1}"#,
-            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
-                changes_since: 1,
-                events: vec![],
-                gap_at: None,
-                visible_through: None,
-                lineage_id: Some("00112233445566778899aabbccddeeff".to_string()),
-                history_epoch: None,
-            }),
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse::new(
+                1,
+                vec![],
+                None,
+                None,
+                Some("00112233445566778899aabbccddeeff".to_string()),
+                None,
+            )),
             r#"{
                 "typedReply": 4,
                 "changes_since": 1,
@@ -278,14 +278,14 @@ pub(super) fn changes() -> Vec<Typed> {
         written(
             "changes since with history epoch and no lineage",
             r#"{"changes_since": 1}"#,
-            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
-                changes_since: 1,
-                events: vec![],
-                gap_at: None,
-                visible_through: None,
-                lineage_id: None,
-                history_epoch: Some(9),
-            }),
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse::new(
+                1,
+                vec![],
+                None,
+                None,
+                None,
+                Some(9),
+            )),
             r#"{
                 "typedReply": 4,
                 "changes_since": 1,
@@ -298,14 +298,14 @@ pub(super) fn changes() -> Vec<Typed> {
         written(
             "changes since without optional lineage identity",
             r#"{"changes_since": 1}"#,
-            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse {
-                changes_since: 1,
-                events: vec![],
-                gap_at: None,
-                visible_through: None,
-                lineage_id: None,
-                history_epoch: None,
-            }),
+            TypedReplyDto::ChangesSinceResponse(ChangesSinceResponse::new(
+                1,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+            )),
             r#"{
                 "typedReply": 4,
                 "changes_since": 1,

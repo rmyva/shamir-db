@@ -53,8 +53,12 @@ describe('a refused request outside a batch', () => {
       expect(isOutcomeUnknown(error), code).toBe(false);
     }
 
-    const read = refusedRequest(new ShamirDbError('result_too_large', 'read'), { op: 'ping' }, {});
-    expect(isOutcomeUnknown(read)).toBe(false);
+    const error = await refusedWith(two(), 'unknown_fault(65535)');
+    expect(isOutcomeUnknown(error)).toBe(true);
+    expect(error.retryable).toBe(false);
+    const readError = await refusedWith(one(), 'unknown_fault(65535)');
+    expect(isOutcomeUnknown(readError)).toBe(false);
+    expect(readError.retryable).toBe(false);
   });
 });
 
@@ -67,6 +71,15 @@ describe('a refused batch', () => {
       expect(error.retryable, code).toBe(false);
       expect(error.clientAction === 'retry_with_backoff', code).toBe(false);
     }
+  });
+
+  it('unknown-code is not retryable; request classification decides unknown outcome', async () => {
+    const repeatedRead = refusedRequest(new ShamirDbError('unknown_fault(65535)', 'unknown'), { op: 'ping' }, {});
+    expect(repeatedRead.retryable).toBe(false);
+    expect(isOutcomeUnknown(repeatedRead)).toBe(false);
+    const write = refusedRequest(new ShamirDbError('unknown_fault(65535)', 'unknown'), { op: 'tx_commit' }, {});
+    expect(write.retryable).toBe(false);
+    expect(isOutcomeUnknown(write)).toBe(true);
   });
 
   it('keeps a code given only before anything ran', async () => {

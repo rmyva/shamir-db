@@ -334,13 +334,40 @@ pub(crate) async fn activate_subscriptions(
                     Arc::clone(&request_activation_gate),
                 ));
                 registry.attach_handle(sub_id, handle);
-                grants.push((
-                    *slot,
-                    SubscriptionResultValue::Subscribe(SubscribeGrant::granted(
-                        op.subscribe.len() as u64,
-                        sub_id,
-                    )),
-                ));
+                let lineage_identity = op
+                    .subscribe
+                    .first()
+                    .filter(|first| {
+                        op.subscribe
+                            .iter()
+                            .all(|source| source.table.repo == first.table.repo)
+                    })
+                    .and_then(|first| {
+                        db.get_db(db_name)
+                            .and_then(|repo_db| repo_db.get_repo(&first.table.repo))
+                    });
+                let grant = SubscribeGrant::granted(op.subscribe.len() as u64, sub_id);
+                let grant = if matches!(&actor, shamir_db::access::Actor::User(_)) {
+                    if let Some(repo) = lineage_identity {
+                        match repo.repo_identity().await {
+                            Ok(identity) => {
+                                grant.with_identity(identity.lineage_id, identity.history_epoch)
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    "subscription identity unavailable; grant remains legacy-compatible"
+                                );
+                                grant
+                            }
+                        }
+                    } else {
+                        grant
+                    }
+                } else {
+                    grant
+                };
+                grants.push((*slot, SubscriptionResultValue::Subscribe(grant)));
                 tracing::debug!(
                     sub_id,
                     from_version = ?op.from_version,

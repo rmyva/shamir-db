@@ -48,14 +48,16 @@ pub(crate) fn seed_user(directory: &FjallUserDirectory, name: &str) -> [u8; 16] 
         .expect("insert user")
 }
 
-pub(crate) fn keypair(seed: u8) -> Ed25519Keypair {
-    Ed25519Keypair::from_seed(&[seed; 32])
+pub(crate) fn keypair(seed: u64) -> Ed25519Keypair {
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    Ed25519Keypair::from_seed(&seed_bytes)
 }
 
 pub(crate) fn enroll(
     directory: &FjallUserDirectory,
     username: &str,
-    seed: u8,
+    seed: u64,
     label: &str,
     now: u64,
 ) -> AuthKeyRecord {
@@ -88,18 +90,22 @@ pub(crate) fn seed_revoked_legacy_records(
     let user_id = directory.user_id(username).expect("user id");
     let mut records = Vec::with_capacity(count);
     let mut batch = directory.db.batch();
+    let mut seen_fingerprints = std::collections::BTreeSet::new();
     for index in 0..count {
-        let public_key =
-            keypair(u8::try_from(index).expect("test fixture key seed fits in u8")).public_bytes();
+        let seed = u64::try_from(index).expect("test fixture seed fits in u64");
+        let public_key = keypair(seed).public_bytes();
+        let fingerprint =
+            crate::auth_keys::record::auth_key_fingerprint(AuthKeyAlgorithm::Ed25519, &public_key)
+                .expect("fingerprint");
+        assert!(
+            seen_fingerprints.insert(fingerprint.clone()),
+            "test fixture produced duplicate public keys"
+        );
         let record = AuthKeyRecord {
             record_version: crate::auth_keys::record::AUTH_KEY_RECORD_VERSION,
             kid: format!("legacy-{index:04}"),
             algorithm: AuthKeyAlgorithm::Ed25519,
-            fingerprint: crate::auth_keys::record::auth_key_fingerprint(
-                AuthKeyAlgorithm::Ed25519,
-                &public_key,
-            )
-            .expect("fingerprint"),
+            fingerprint,
             public_key: public_key.to_vec(),
             label: "legacy".to_string(),
             created_at_ns: u64::try_from(count - index).expect("test fixture time fits in u64"),
@@ -117,6 +123,28 @@ pub(crate) fn seed_revoked_legacy_records(
         .db
         .persist(PersistMode::SyncAll)
         .expect("persist legacy keys");
+    records
+}
+
+pub(crate) fn seed_legacy_active_records(
+    directory: &FjallUserDirectory,
+    username: &str,
+    count: usize,
+) -> Vec<AuthKeyRecord> {
+    let user_id = directory.user_id(username).expect("user id");
+    let mut records = seed_revoked_legacy_records(directory, username, count);
+    let mut batch = directory.db.batch();
+    for record in &mut records {
+        record.revoked_at_ns = None;
+        let key = crate::auth_keys::record::encode_auth_key_key(&user_id, &record.kid);
+        let value = crate::auth_keys::record::encode_auth_key(record).expect("encode active key");
+        batch.insert(&directory.auth_keys, key.as_slice(), value.as_slice());
+    }
+    batch.commit().expect("commit legacy active keys");
+    directory
+        .db
+        .persist(PersistMode::SyncAll)
+        .expect("persist legacy active keys");
     records
 }
 

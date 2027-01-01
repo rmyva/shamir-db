@@ -48,25 +48,49 @@ impl FjallUserDirectory {
         batch: &mut OwnedWriteBatch,
         user_id: &[u8; 16],
         now_ns: u64,
-    ) -> Result<usize> {
-        let mut newly_revoked_kids = Vec::new();
-        let staged = self.stage_active_keys(batch, user_id, |key| {
+    ) -> Result<(usize, Vec<String>)> {
+        let records = self.list_auth_key_records(user_id)?;
+        let active_count = records.iter().filter(|record| record.is_active()).count();
+        let newest_revocation = records
+            .iter()
+            .filter_map(|record| record.revoked_at_ns)
+            .max();
+        let first_revocation = if active_count == 0 {
+            now_ns
+        } else {
+            newest_revocation
+                .map(|at| {
+                    at.checked_add(1).ok_or_else(|| {
+                        Error::Encoding("auth keys: revocation time exhausted".into())
+                    })
+                })
+                .transpose()?
+                .map_or(now_ns, |at| now_ns.max(at))
+        };
+        first_revocation
+            .checked_add(active_count.saturating_sub(1) as u64)
+            .ok_or_else(|| Error::Encoding("auth keys: revocation time exhausted".into()))?;
+        let mut next_revocation = first_revocation;
+        let mut newly_revoked_kids = Vec::with_capacity(active_count);
+        self.stage_active_keys(batch, user_id, |key| {
             newly_revoked_kids.push(key.kid.clone());
-            key.revoked_at_ns = Some(now_ns);
+            key.revoked_at_ns = Some(next_revocation);
+            next_revocation = next_revocation.saturating_add(1);
             true
         })?;
         let newly_revoked: Vec<(&str, u64)> = newly_revoked_kids
             .iter()
-            .map(|kid| (kid.as_str(), now_ns))
+            .enumerate()
+            .map(|(index, kid)| (kid.as_str(), first_revocation.saturating_add(index as u64)))
             .collect();
         self.stage_revoked_history_trim(batch, user_id, &newly_revoked)?;
-        Ok(staged)
+        Ok((newly_revoked_kids.len(), newly_revoked_kids))
     }
 
     /// Rewrite the active keys `change` accepts and count them. An undecodable
     /// record cannot authenticate, so it is left alone rather than blocking the
     /// change.
-    fn stage_active_keys(
+    pub(super) fn stage_active_keys(
         &self,
         batch: &mut OwnedWriteBatch,
         user_id: &[u8; 16],

@@ -217,11 +217,7 @@ impl Effects {
     /// it refused. `None` is a code this version does not know.
     pub(in crate::reply) fn refused(&self, code: Option<Code>, names_operation: bool) -> Outcome {
         let Some(code) = code else {
-            return if self.reach == Reach::Nothing {
-                Outcome::NotApplied
-            } else {
-                Outcome::Unknown
-            };
+            return self.without_reply();
         };
         let nothing_left = match (self.reach, code) {
             (Reach::Nothing, _) => true,

@@ -18635,7 +18635,7 @@
    "kind": "struct",
    "impl": "hand_written",
    "verdict": "indexed",
-   "reason": "hand-written strict numeric codec (grant.rs), the same rules when it writes and when it reads: the marker is true, and exactly one of sub (the id of the granted stream) and error (why there is none) is there",
+   "reason": "hand-written strict numeric codec (grant.rs), the marker is true and exactly one of sub/error is present; successful grants may carry opaque lineage_id and history_epoch, refused grants carry neither identity field",
    "serde": [],
    "fields": [
     {
@@ -18668,6 +18668,34 @@
      "name": "error",
      "wire": "error",
      "type": "Option<WireFault>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "lineage_id",
+     "wire": "lineage_id",
+     "type": "Option<String>",
+     "serde": [
+      {
+       "name": "default"
+      },
+      {
+       "name": "skip_serializing_if",
+       "value": "Option::is_none"
+      }
+     ]
+    },
+    {
+     "name": "history_epoch",
+     "wire": "history_epoch",
+     "type": "Option<u64>",
      "serde": [
       {
        "name": "default"

@@ -493,12 +493,14 @@ impl<'de> serde::Deserialize<'de> for DbResponse {
                         .map(|fault| DbResponse::Error { fault }),
                     ids::TX_OPENED => map
                         .next_value::<__WireCodecDbResponseTxOpenedPayload>()
-                        .map(|payload| DbResponse::TxOpened {
-                            tx_handle: payload.tx_handle,
-                            snapshot_version: payload.snapshot_version,
-                            isolation: payload.isolation,
-                            idle_timeout_secs: payload.idle_timeout_secs,
-                            lifetime_secs: payload.lifetime_secs,
+                        .map(|payload| {
+                            DbResponse::tx_opened(
+                                payload.tx_handle,
+                                payload.snapshot_version,
+                                payload.isolation,
+                                payload.idle_timeout_secs,
+                                payload.lifetime_secs,
+                            )
                         }),
                     ids::TX_BATCH => {
                         map.next_value::<__WireCodecDbResponseTxBatchPayload>()

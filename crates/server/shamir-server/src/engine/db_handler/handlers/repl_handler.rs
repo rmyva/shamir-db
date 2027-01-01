@@ -50,7 +50,7 @@ use shamir_connect::server::session::Session;
 use shamir_db::access::{Action, ResourcePath};
 use shamir_db::engine::repo::{RepoInstance, SeedFollower};
 use shamir_query_types::admin::CreatePublicationOp;
-use shamir_query_types::wire::preflight::encode_reply;
+use shamir_query_types::wire::codec::wire_encoded_len;
 use shamir_query_types::wire::repl::{
     follower_of, seed_hold_of, ReplRepoInfo, ReplRequest, ReplResponse, CURRENT_REPL_PROTO_VER,
     REPL_CAP_IDENTITY_FENCE,
@@ -69,8 +69,8 @@ use crate::replication::in_process::{
     MAX_PULL_EVENTS, PULL_FALLBACK_STEP, PULL_LAG_BURST, PULL_MIN_PARK_DWELL,
 };
 use crate::replication::source::{
-    advertised_tables, authorized_publications, encode_pull_page, live_schema, pull_gap_range,
-    pull_read_fault, PULL_EVENTS_BYTES,
+    advertised_tables, authorized_publications, bound_hello_reply, encode_pull_page, live_schema,
+    pull_gap_range, pull_read_fault, PULL_EVENTS_BYTES,
 };
 
 use crate::db_handler::handler::{session_actor, ShamirDbHandler};
@@ -80,7 +80,7 @@ use crate::db_handler::handler::{session_actor, ShamirDbHandler};
 /// `replication_serve = completed_reseed` — such a repo must never be served
 /// to a follower that has not advertised [`REPL_CAP_IDENTITY_FENCE`]
 /// (a legacy follower cannot hold a completed-reseed lineage).
-fn fence_required(mut modes: impl Iterator<Item = ReplicationServe>) -> bool {
+pub(crate) fn fence_required(mut modes: impl Iterator<Item = ReplicationServe>) -> bool {
     modes.any(|mode| mode == ReplicationServe::CompletedReseed)
 }
 
@@ -89,13 +89,10 @@ fn advertises_identity_fence(capabilities: Option<&[String]>) -> bool {
     capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == REPL_CAP_IDENTITY_FENCE))
 }
 
-/// Add the independent per-repository encoded lengths. This is a lower bound
-/// on the final reply, so exceeding its available room can stop collection
-/// early without repeatedly serializing an ever-growing repository vector.
+/// Add independent encoded lengths as a cheap early cutoff before the full
+/// Hello is assembled. The final bound is checked on the complete response.
 fn encoded_repo_lower_bound(info: &ReplRepoInfo) -> Result<usize, WireFaultCode> {
-    encode_reply(info)
-        .map(|bytes| bytes.len())
-        .map_err(|_| WireFaultCode::Internal)
+    wire_encoded_len(info).map_err(|_| WireFaultCode::Internal)
 }
 
 impl ShamirDbHandler {
@@ -226,20 +223,17 @@ impl ShamirDbHandler {
                 .await
             {
                 Ok(Some(info)) => {
-                    if let Some(room) = frame_room {
-                        let candidate_bytes = match encoded_repo_lower_bound(&info) {
-                            Ok(bytes) => bytes,
-                            Err(fault_code) => {
-                                return ReplResponse::Error {
-                                    leader_epoch: self.leader_epoch,
-                                    fault_code,
-                                }
+                    let candidate_bytes = match encoded_repo_lower_bound(&info) {
+                        Ok(bytes) => bytes,
+                        Err(fault_code) => {
+                            return ReplResponse::Error {
+                                leader_epoch: self.leader_epoch,
+                                fault_code,
                             }
-                        };
+                        }
+                    };
+                    if let Some(room) = frame_room {
                         encoded_repo_bytes = encoded_repo_bytes.saturating_add(candidate_bytes);
-                        // Independent entries alone exceeding the reply room
-                        // proves that the complete Hello cannot fit. Exact
-                        // enforcement is shared with every other reply.
                         if encoded_repo_bytes > room {
                             return ReplResponse::Error {
                                 leader_epoch: self.leader_epoch,
@@ -259,9 +253,13 @@ impl ShamirDbHandler {
             }
         }
 
-        ReplResponse::Hello {
+        let reply = ReplResponse::Hello {
             leader_epoch: self.leader_epoch,
             repos,
+        };
+        match frame_room {
+            Some(room) => bound_hello_reply(reply, room),
+            None => reply,
         }
     }
 
@@ -639,36 +637,5 @@ impl ShamirDbHandler {
             gap_at: jr.1,
             current_version,
         }
-    }
-}
-
-#[cfg(test)]
-mod fence_required_tests {
-    use super::*;
-
-    /// No advertised repos at all → nothing to fence.
-    #[test]
-    fn empty_modes_do_not_require_fencing() {
-        assert!(!fence_required(std::iter::empty()));
-    }
-
-    /// Default durable (or push/both-mode) repos never demand the fence.
-    #[test]
-    fn durable_only_does_not_require_fencing() {
-        assert!(!fence_required(
-            [ReplicationServe::Durable, ReplicationServe::Durable,].into_iter()
-        ));
-    }
-
-    /// Any `completed_reseed` repo among the advertised set demands the
-    /// fence — fail closed even if other repos are durable.
-    #[test]
-    fn any_completed_reseed_requires_fencing() {
-        assert!(fence_required(
-            [ReplicationServe::Durable, ReplicationServe::CompletedReseed].into_iter()
-        ));
-        assert!(fence_required(std::iter::once(
-            ReplicationServe::CompletedReseed
-        )));
     }
 }

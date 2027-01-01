@@ -78,14 +78,7 @@ async fn a_record_without_a_dictionary_is_named_by_the_cached_one() {
 #[tokio::test]
 async fn changes_since_reports_the_dictionary_it_declared() {
     let (client, _fake) = connect(Fake::new(&["name"]).on_batch(|_, _| {
-        let reply = ChangesSinceResponse {
-            changes_since: 0,
-            events: Vec::new(),
-            gap_at: None,
-            visible_through: None,
-            lineage_id: None,
-            history_epoch: None,
-        };
+        let reply = ChangesSinceResponse::new(0, Vec::new(), None, None, None, None);
         let reply = TypedReplyDto::ChangesSinceResponse(reply);
         rows(vec![(0, vec![QueryRecord::TypedReply(Box::new(reply))])])
     }));

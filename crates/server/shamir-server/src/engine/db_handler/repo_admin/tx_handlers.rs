@@ -24,6 +24,15 @@ use super::scope_fence;
 
 use crate::db_handler::config::NodeMode;
 
+pub(super) fn effective_tx_timing_secs(duration: std::time::Duration) -> Option<u64> {
+    if duration.is_zero() {
+        return None;
+    }
+
+    let fractional_second = if duration.subsec_nanos() == 0 { 0 } else { 1 };
+    Some(duration.as_secs().saturating_add(fractional_second))
+}
+
 impl ShamirDbHandler {
     /// The releaser a newly parked [`InteractiveTx`] must carry: it is bound to
     /// the repository RESOLVED for this handle, so a `RenameDb`/`RenameRepo`
@@ -176,13 +185,13 @@ impl ShamirDbHandler {
                 drop(self.tx_registry.remove_for_session(&session.session_id));
                 crate::db_handler::db_error_response("access_denied", "the session ended")
             }
-            Ok(_) => DbResponse::TxOpened {
-                tx_handle: handle,
+            Ok(_) => DbResponse::tx_opened(
+                handle,
                 snapshot_version,
-                isolation: iso.as_str().to_string(),
-                idle_timeout_secs: Some(DEFAULT_INTERACTIVE_TX_IDLE_TTL.as_secs()),
-                lifetime_secs: Some(INTERACTIVE_TX_MAX_LIFETIME.as_secs()),
-            },
+                iso.as_str(),
+                effective_tx_timing_secs(DEFAULT_INTERACTIVE_TX_IDLE_TTL),
+                effective_tx_timing_secs(INTERACTIVE_TX_MAX_LIFETIME),
+            ),
         }
     }
 

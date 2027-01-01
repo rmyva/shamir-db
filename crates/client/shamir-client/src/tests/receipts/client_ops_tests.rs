@@ -269,14 +269,14 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
                     shamir_query_types::read::QueryResult::default().with_records(vec![
                         shamir_query_types::read::QueryRecord::TypedReply(Box::new(
                             shamir_query_types::read::TypedReplyDto::ChangesSinceResponse(
-                                crate::ChangesSinceResponse {
-                                    changes_since: 41,
-                                    events: Vec::new(),
-                                    gap_at: None,
-                                    visible_through: Some(40),
-                                    lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
-                                    history_epoch: Some(7),
-                                },
+                                crate::ChangesSinceResponse::new(
+                                    41,
+                                    Vec::new(),
+                                    None,
+                                    Some(40),
+                                    Some("00112233445566778899aabbccddeeff".to_owned()),
+                                    Some(7),
+                                ),
                             ),
                         )),
                     ]),
@@ -334,14 +334,14 @@ async fn changes_since_sends_the_built_execute_request_and_decodes() {
     );
     assert_eq!(
         decoded,
-        crate::ChangesSinceResponse {
-            changes_since: 41,
-            events: Vec::new(),
-            gap_at: None,
-            visible_through: Some(40),
-            lineage_id: Some("00112233445566778899aabbccddeeff".to_owned()),
-            history_epoch: Some(7),
-        }
+        crate::ChangesSinceResponse::new(
+            41,
+            Vec::new(),
+            None,
+            Some(40),
+            Some("00112233445566778899aabbccddeeff".to_owned()),
+            Some(7),
+        )
     );
 }
 

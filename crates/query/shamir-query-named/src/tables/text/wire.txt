@@ -83,6 +83,9 @@ enum TypedReplyDto
 - 25 DescribeTable newtype | 0 0 DescribeTableReceipt
 - 26 ListDirectory newtype | 0 0 ListDirectoryReceipt
 - 27 BackupReceipt newtype | 0 0 BackupReceiptDto
+enum SubscriptionResultValue
+- 9 Subscribe newtype | 0 0 SubscribeGrant
+- 10 Unsubscribe newtype | 0 0 UnsubscribeGrant
 enum VisibilityWait tag=mode
 - 0 strict unit
 - 1 bounded struct | 0 timeout_ms u64
@@ -168,6 +171,8 @@ enum BackupReceiptDto
 - 0 Start newtype | 0 0 StartBackupReceipt
 - 1 Status newtype | 0 0 Box<StatusBackupReceipt>
 - 2 Cancel newtype | 0 0 CancelBackupReceipt
+struct SubscribeGrant | 0 subscription_grant bool | 1 sources_count u64 | 2 sub Option<u64> default;skip=Option::is_none | 3 error Option<WireFault> default;skip=Option::is_none | 4 lineage_id Option<String> default;skip=Option::is_none | 5 history_epoch Option<u64> default;skip=Option::is_none
+struct UnsubscribeGrant | 0 unsubscribe_grant bool | 1 sub_id u64
 enum RequestDurability
 - 0 buffered unit
 - 1 synced unit

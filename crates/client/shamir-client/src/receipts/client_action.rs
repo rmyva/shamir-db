@@ -199,7 +199,15 @@ impl Refusal {
                 ..
             } => {
                 let named = fault.as_ref().is_some_and(|f| f.op_trace.is_some());
-                if self.may_have_written(WireFaultCode::from_label(code), named) {
+                let unknown_numeric =
+                    shamir_query_types::wire::preflight::unknown_fault_number(code).is_some();
+                if unknown_numeric {
+                    *outcome = if self.writes {
+                        LostOutcome::Unknown
+                    } else {
+                        LostOutcome::NothingApplied
+                    };
+                } else if self.may_have_written(WireFaultCode::from_label(code), named) {
                     *outcome = LostOutcome::Unknown;
                 }
             }
@@ -321,8 +329,8 @@ impl ClientAction {
     }
 }
 
-/// `(retryable, action)` of a code this client recognizes. This namespace is
-/// non-exhaustive; callers classify unknown numeric codes as unknown outcome.
+/// `(retryable, action)` of a code this client recognizes. Unknown numeric codes
+/// receive a request-derived outcome instead of a global outcome override.
 const fn fault_policy(code: WireFaultCode) -> (bool, Option<ClientAction>) {
     match code {
         WireFaultCode::InvalidRequest
@@ -555,7 +563,6 @@ impl ClientError {
             Self::TransactionOutcome(info) => info.status == TransactionStatus::Indeterminate,
             Self::Db { code, outcome, .. } => {
                 *outcome == LostOutcome::Unknown
-                    || WireFaultCode::from_label(code).is_none()
                     || matches!(
                         WireFaultCode::from_label(code),
                         Some(

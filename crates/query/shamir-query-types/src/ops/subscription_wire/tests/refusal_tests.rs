@@ -2,7 +2,8 @@
 //! the wire reason; a refusal must never decode into a typed value.
 
 use crate::ops::subscription_wire::{
-    decode_grant, decode_push, decode_subscription_data, SubscriptionWireError,
+    decode_grant, decode_push, decode_subscription_data, encode_grant, SubscribeGrant,
+    SubscriptionResultValue, SubscriptionWireError,
 };
 
 fn hex(s: &str) -> Vec<u8> {
@@ -136,6 +137,31 @@ fn grant_tag_rules_are_enforced() {
     assert_refused(decode_grant(&hex("810b8200c30107")));
     assert_refused(decode_grant(&hex("82098200c301010a8200c30107")));
     assert_refused(decode_grant(&hex("81090285")));
+}
+
+#[test]
+fn grant_identity_fields_round_trip_opaque_text_and_refusals_stay_legacy_shaped() {
+    let identity_grant = SubscribeGrant::granted(1, 7)
+        .with_lineage_id("s")
+        .with_history_epoch(u64::MAX);
+    let identity_value = SubscriptionResultValue::Subscribe(identity_grant);
+    let identity_bytes = encode_grant(&identity_value).expect("identity grant");
+    assert_eq!(
+        identity_bytes,
+        hex("81098500c30101020704a17305cfffffffffffffffff")
+    );
+    assert_eq!(
+        decode_grant(&identity_bytes).expect("opaque identity grant"),
+        identity_value
+    );
+    let malformed_epoch = hex("81098500c30101020704a17305d0ffffffff");
+    assert_refused(decode_grant(&malformed_epoch));
+    let refused = SubscribeGrant::refused(
+        1,
+        crate::wire::WireFault::code(crate::wire::WireFaultCode::Internal),
+    )
+    .with_history_epoch(7);
+    assert!(encode_grant(&SubscriptionResultValue::Subscribe(refused)).is_err());
 }
 
 /// Grant payloads: false marker, both `sub` and `error`, a missing
