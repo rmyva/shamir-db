@@ -9,10 +9,9 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
-import type { ShamirClient, BatchResponse, WireValue } from '../../index.js';
+import type { ShamirClient, WireValue } from '../../index.js';
 import {
   Query,
-  Batch,
   filter,
   write,
   ddl,
@@ -23,7 +22,6 @@ import {
   HOST,
   startServer,
   connectAdmin,
-  br,
   uniqueDbName,
   setupDb,
   seed,

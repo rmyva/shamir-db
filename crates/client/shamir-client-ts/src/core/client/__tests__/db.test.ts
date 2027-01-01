@@ -7,7 +7,6 @@
 import { describe, it, expect } from 'vitest';
 
 import { Db } from '../db.js';
-import type { ExecCtx } from '../../support/exec-ctx.js';
 import type { BatchResponse, QueryResult } from '../../types/write/batch.js';
 import type { WireValue as PublicWireValue } from '../../types/write/write.js';
 import type { WireValue } from '../../support/wire-dict/primitives/reader.js';
@@ -15,7 +14,6 @@ import { Query } from '../../builders/read/query.js';
 import { Batch } from '../../builders/write/batch.js';
 import { filter } from '../../builders/read/filter.js';
 import { write } from '../../builders/write/write.js';
-import * as ddl from '../../builders/ddl/index.js';
 import { SubscriptionRouter } from '../subscription-router.js';
 import { SubscriptionEndedError } from '../../support/errors.js';
 import type { GrantWireFault } from '../../support/wire-dict/adapters/impl/c4k/subscription/grant.js';
@@ -402,7 +400,7 @@ describe('Db handle (unit)', () => {
             { key: 4, value: 5 },
           ] },
         }] },
-      }] }],
+      }],
     } as WireValue);
     return decodeDbReply(writer.finish(), deriveGrantExpectations(request))['response'] as BatchResponse;
   }

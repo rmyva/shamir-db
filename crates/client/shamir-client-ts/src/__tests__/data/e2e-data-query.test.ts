@@ -9,24 +9,21 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
-import type { ShamirClient, BatchResponse, WireValue } from '../../index.js';
+import type { ShamirClient } from '../../index.js';
 import {
   Query,
   Batch,
   filter,
   select,
   write,
-  ddl,
   atVersion,
 } from '../../index.js';
 import {
-  SERVER_BIN,
   SERVER_AVAILABLE,
   HOST,
   startServer,
   connectAdmin,
   br,
-  uniqueDbName,
   setupDb,
   seed,
 } from '../e2e-harness.js';

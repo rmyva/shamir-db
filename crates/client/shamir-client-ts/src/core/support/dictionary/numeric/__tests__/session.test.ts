@@ -410,10 +410,10 @@ describe('NumericSession translating once and remembering refusals', () => {
     const inner = Batch.create('inner').add('read',
       Query.from('items').where(filter.eq('unprojected', filter.param('row'))));
     if (shape === 'for-each') {
-      batch.forEach('nested', batch.handle('source').column('unprojected'), 'row', inner);
+      batch.forEach('nested', batch.handle('source').column('source_only'), 'row', inner);
     } else {
       batch.subBatch('nested', inner, {
-        bind: { row: batch.handle('source').first().field('unprojected') },
+        bind: { row: batch.handle('source').first().field('source_only') },
       });
     }
 
@@ -425,12 +425,14 @@ describe('NumericSession translating once and remembering refusals', () => {
       return { kind: 'batch', response: { results: {} } };
     });
     expect(server.log).toEqual(['dump main']);
-    expect(absent).toEqual(new Set(['unprojected']));
+    expect(absent).toEqual(new Set(['source_only', 'unprojected']));
     expect(lowered?.batch.queries['1'].op.batch.queries['0'].op.where.field)
       .toEqual([NEVER_ISSUED_FIELD_ID]);
+    expect(cache.fieldMap('app', 'main')?.getId('source_only')).toBeUndefined();
     expect(cache.fieldMap('app', 'main')?.getId('unprojected')).toBeUndefined();
   });
 
+  it('subscription fields are not touched beside a writer', async () => {
     const server = fakeServer(['age']);
     const cache = cacheWith(['age']);
     const session = new NumericSession(cache, server);
@@ -482,7 +484,7 @@ describe('NumericSession translating once and remembering refusals', () => {
     expect(cache.fieldMap('app', 'main')?.getId('brand_new')).toBe(2n);
     expect(cache.fieldMap('app', 'main')?.getId('missing_projection')).toBeUndefined();
   });
-  it('does not refresh again for an absent read name until another writer registers it', async () => {
+  it('reads the dictionary once per request for an absent name, until another writer registers it', async () => {
     const server = fakeServer(['age']);
     const register = server.touch.bind(server);
     server.touch = async (_db, repo, names) => {
