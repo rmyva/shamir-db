@@ -202,6 +202,10 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- Embedded API: a request of an interactive transaction uses the repository it was checked
+  against, also when a rename gives the name to another one in between; before, it could leave
+  a record lock in the other repository for ever. A COMMIT whose future is dropped before its
+  first poll releases the locks of the transaction (#2868).
 - Plain `CREATE TABLE` and `CREATE REPO … TABLES (…)` open their table stores before answering, under repository write admission, so the first read does not incur the cold open. A store-open failure after catalog persistence is logged and leaves the normal lazy retry path available (#2859).
 - A `dictionary_mismatch` retry follows each client's refusal rules; a marker
   is not needed for every safe retry. For a batch containing a `call`, only the
