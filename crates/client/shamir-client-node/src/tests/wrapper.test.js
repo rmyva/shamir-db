@@ -745,6 +745,69 @@ test('the Node cursor wrapper retries a definite open refusal', async () => {
   assert.equal(requestCount, 2);
 });
 
+test('the Node cursor wrapper quiets a server-unknown cursor on both closes', async () => {
+  const { CursorIterator, Query } = await import('@shamir/client');
+  const { cursorStream } = require('../../js/facade/cursor.js');
+  for (const code of ['cursor_not_found', 'cursor_expired']) {
+    let cancels = 0;
+    const cursor = cursorStream({
+      CursorIterator,
+      executor: Promise.resolve({
+        withSignal() { return this; },
+        async request(request) {
+          if (request.op === 'create_cursor') { return { kind: 'cursor_page', cursor_id: 8, page: { records: [{ id: 'row' }] }, has_more: true }; }
+          if (request.op === 'cancel_cursor') { cancels += 1; throw new wrapper.ShamirDbError(code, 'Cursor not found'); }
+          throw new Error(`unexpected op: ${request.op}`);
+        },
+      }),
+      ownError: error => error,
+      db: 'db', query: Query.from('items'), pageSize: 1,
+    });
+    const warn = console.warn; let warned = false;
+    console.warn = () => { warned = true; };
+    try {
+      await cursor.next();
+      // The implicit close of the iterator protocol stays quiet; the explicit
+      // close then finds nothing left to cancel.
+      assert.deepEqual(await cursor.return(), { done: true, value: undefined });
+      await assert.doesNotReject(cursor.close()); await assert.doesNotReject(cursor.close());
+      assert.ok(!warned && cancels === 1);
+    } finally {
+      console.warn = warn;
+    }
+  }
+});
+
+test('the Node cursor wrapper reports explicit cancel failure and retries close', async () => {
+  const { CursorIterator, Query } = await import('@shamir/client');
+  const { cursorStream } = require('../../js/facade/cursor.js');
+  let cancels = 0;
+  const cursor = cursorStream({
+    CursorIterator,
+    executor: Promise.resolve({
+      withSignal() { return this; },
+      async request(request) {
+        if (request.op === 'create_cursor') {
+          return { kind: 'cursor_page', cursor_id: 8, page: { records: [{ id: 'row' }] }, has_more: true };
+        }
+        if (request.op === 'cancel_cursor') {
+          cancels += 1;
+          if (cancels === 1) throw new Error('cancel failed');
+          return { kind: 'cursor_closed' };
+        }
+        throw new Error(`unexpected op: ${request.op}`);
+      },
+    }),
+    ownError: error => error,
+    db: 'db', query: Query.from('items'), pageSize: 1,
+  });
+
+  await cursor.next();
+  await assert.rejects(cursor.close(), /cancel failed/);
+  await assert.doesNotReject(cursor.close()); await assert.doesNotReject(cursor.close());
+  assert.equal(cancels, 2);
+});
+
 test('the questions about an error have the TypeScript meaning', async () => {
   const db = code => new wrapper.ShamirDbError(code, '');
   assert.ok(wrapper.isOutcomeUnknown(new wrapper.ConnectionClosedError('peer eof')));

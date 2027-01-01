@@ -25,6 +25,7 @@ import {
   waitFor,
   type FakePeerSocket,
 } from './session-wire/session-peer.js';
+import { SubscriptionHandle } from '../../core/client/subscription-handle.js';
 import type { ServerSessionFrame } from '../../session-wire/session.js';
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -338,5 +339,35 @@ describe('ShamirClient rid-demux (unit)', () => {
     expect(handlerCalled).toBe(1);
     client.subscriptions.unregister(1);
     await client.close();
+  });
+
+  // The 1025th DISTINCT early terminal (`closed` with no handler yet) cannot
+  // be retained by the router's bounded reservation budget: `route` returns
+  // false, and the actual channel read loop treats that as terminal — the
+  // connection tears down and the pending subscription waiter is rejected.
+  it('the 1025th distinct early terminal ends the connection and rejects the pending subscription waiter', async () => {
+    const { client, socket } = await openFakeSessionClient({ requestTimeoutMs: 0 });
+
+    // A registered subscription with a pending reader — the waiter that must
+    // be woken when the connection is lost.
+    const handle = new SubscriptionHandle(0, client.subscriptions);
+    const pending = handle.next();
+    await waitFor(() => client.subscriptions.has(0), 30_000, 'handle registration');
+
+    // 1025 distinct unregistered sub ids, each getting an early `closed`
+    // terminal. The first 1024 fit the reservation budget; the 1025th does
+    // not, and the reader loop must fail the channel.
+    for (let sub = 1; sub <= 1025; sub += 1) {
+      socket.pushFrame(numericPushEnvelope('closed', sub, 1));
+    }
+
+    await expect(pending).rejects.toThrow('terminal reservation budget exhausted before registration');
+    expect(socket.closed).toBe(true);
+
+    // A late reader — a handle registered AFTER the loss — is detached as it
+    // registers and its first `next()` rejects with the same loss.
+    const late = new SubscriptionHandle(0, client.subscriptions);
+    await expect(late.next()).rejects.toThrow('terminal reservation budget exhausted before registration');
+    await client.close().catch(() => undefined);
   });
 });

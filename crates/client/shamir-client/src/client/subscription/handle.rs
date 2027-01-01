@@ -37,10 +37,10 @@ pub struct SubscriptionHandle {
     registry: SubsMap,
     /// Typed termination channel: resolved by `Lifecycle::shutdown` (or
     /// pre-resolved when the handle was created on a closed client), or by
-    /// the registry when a server `closed` frame hit a full queue.
+    /// the registry when a terminal frame hit a full queue.
     term_rx: Option<oneshot::Receiver<SubEnd>>,
-    /// The preserved `closed` frame, delivered by `next()` after the queue
-    /// drained, exactly once.
+    /// The preserved terminal frame, delivered by `next()` after the queue
+    /// drains, exactly once.
     pending_closed: Option<PushEnvelope>,
     /// Cached connection cause once observed.
     terminal: Option<CloseCause>,
@@ -53,8 +53,8 @@ pub struct SubscriptionHandle {
 pub(crate) enum SubEnd {
     /// The whole connection reached its terminal state.
     Connection(CloseCause),
-    /// The server ended this subscription; the frame is the received
-    /// `closed` push, preserved when the queue was full.
+    /// The server ended this subscription; its `closed` or `slow_consumer`
+    /// frame is preserved when the queue was full.
     ServerClosed(PushEnvelope),
     /// A strict consumer lost a push to the bounded queue.
     Overflow,
@@ -82,9 +82,8 @@ impl SubscriptionHandle {
     }
 
     /// Receive the next push envelope, or `None` once the subscription
-    /// stream ended. A `closed` frame preserved by the registry after a
-    /// full queue is delivered last, exactly once, after every buffered
-    /// envelope.
+    /// stream ended. A terminal frame preserved by the registry after a full
+    /// queue is delivered last, exactly once, after every buffered envelope.
     pub async fn next(&mut self) -> Option<PushEnvelope> {
         if let Some(env) = self.rx.recv().await {
             return Some(env);

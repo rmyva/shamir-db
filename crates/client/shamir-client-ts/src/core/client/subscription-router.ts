@@ -200,8 +200,7 @@ export class SubscriptionRouter {
     }
     if (this.closedSubs.has(sub) || this.earlyTerminals.has(sub)) return true;
     if (ev.kind === 'closed' || ev.kind === 'slow_consumer') {
-      this.rememberTerminal(sub, ev);
-      return true;
+      return this.rememberTerminal(sub, ev);
     }
     // Buffer early pushes (server may push before the handler registers).
     // The limits are checked before an entry is created.
@@ -263,8 +262,11 @@ export class SubscriptionRouter {
     return terminal;
   }
 
-  private rememberTerminal(id: SubId, event: SubscriptionEvent): void {
+  private rememberTerminal(id: SubId, event: SubscriptionEvent): boolean {
     const hasEarly = this.earlyBuffer.has(id);
+    if (!hasEarly && !this.terminalOnlySubs.has(id) && this.terminalOnlySubs.size >= CLOSED_MARKS_CAP) {
+      return false;
+    }
     const dataBytes = event.data?.length ?? 0;
     const terminal: SubscriptionEvent = this.earlyBytes + dataBytes <= EARLY_BUFFER_BYTES_CAP
       ? event
@@ -273,12 +275,8 @@ export class SubscriptionRouter {
     if (terminal.data !== undefined) this.earlyBytes += dataBytes;
     if (!hasEarly && !this.terminalOnlySubs.has(id)) {
       this.terminalOnlySubs.add(id);
-      if (this.terminalOnlySubs.size > CLOSED_MARKS_CAP) {
-        const oldest = this.terminalOnlySubs.values().next().value!;
-        this.terminalOnlySubs.delete(oldest);
-        this.takeTerminal(oldest);
-      }
     }
+    return true;
   }
 
   private deliver(handler: SubscriptionHandler, ev: SubscriptionEvent): void {

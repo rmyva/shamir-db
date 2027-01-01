@@ -240,13 +240,12 @@ impl SubscriptionRegistry {
         }
     }
 
-    /// Route one push to a live route. Returns eviction info when the route
-    /// was ended here by a `Closed` frame: the route is retired regardless of
-    /// queue room (with room the frame flows through the channel; when full
-    /// it is preserved on the terminal channel — the app sees it after the
-    /// buffered events), the sender is dropped so the stream ends after the
-    /// drain instead of waiting for ever, and the shared reader never waits
-    /// for room.
+    /// Route one push to a live route. A terminal `Closed` frame retires the
+    /// route regardless of queue room (with room the frame flows through the
+    /// channel; when full it is preserved on the terminal channel), so the
+    /// reader never waits for room. A `SlowConsumer` frame retires the route
+    /// only when the queue is full — with room it is an ordinary ordered
+    /// push and the route stays live until the connection ends.
     fn send_live(
         &self,
         id: u64,
@@ -261,7 +260,7 @@ impl SubscriptionRegistry {
         else {
             return None;
         };
-        if *strict && env.push != PushKind::Closed {
+        if *strict && env.push != PushKind::Closed && env.push != PushKind::SlowConsumer {
             match sender.try_send(env) {
                 Ok(()) => return None,
                 Err(mpsc::error::TrySendError::Closed(_)) => return None,
@@ -275,25 +274,23 @@ impl SubscriptionRegistry {
                 }
             }
         }
-        // Closed is always handled by the preserved terminal path below,
-        // including for strict registrations with a full queue.
-        if env.push != PushKind::Closed {
+        if env.push != PushKind::Closed && env.push != PushKind::SlowConsumer {
             self.send(sender, env);
             return None;
         }
+        let is_closed = env.push == PushKind::Closed;
         let preserved = match sender.try_send(env) {
             // The frame flows through the channel; retiring the route drops
             // the registry's strong sender, so the stream ends right behind
             // the delivered frame (`next()` → `None`).
-            Ok(()) => None,
+            Ok(()) if is_closed => None,
+            // `SlowConsumer` with room was delivered in order; the route
+            // stays live (the stream ends on connection close instead).
+            Ok(()) => return None,
             // Consumer dropped: the handle is gone, nothing to preserve.
-            Err(mpsc::error::TrySendError::Closed(_)) => None,
-            // The queue could not take the terminal frame. The frame is
-            // final: no further pushes of this subscription follow it, so
-            // instead of dropping it (the app would wait for ever on a
-            // drained queue) it is preserved on the terminal channel. This
-            // local overflow is independent of the server-side
-            // `slow_consumer` push.
+            Err(mpsc::error::TrySendError::Closed(_)) if is_closed => None,
+            // `SlowConsumer` with a dropped receiver: the handle is gone.
+            Err(mpsc::error::TrySendError::Closed(_)) => return None,
             Err(mpsc::error::TrySendError::Full(env)) => Some(env),
         };
         let (dummy, _) = oneshot::channel();
@@ -301,17 +298,16 @@ impl SubscriptionRegistry {
         if let Some(env) = preserved {
             let _ = terminal.send(SubEnd::ServerClosed(env));
         }
-        // Claim the mark slot while the entry guard is still held (same
-        // protocol as `remove_owned` without a cause).
+        // Claim the mark slot while the entry guard is still held; the
+        // preserved terminal follows any buffered channel prefix.
         let slot = self.mark_cursor.fetch_add(1, Ordering::Relaxed) % CLOSED_MARKS_CAP;
         let evicted = self.marks[slot].swap(id, Ordering::AcqRel);
         Some((slot, evicted))
     }
 
-    /// Route one push: to the live sender, or into the early buffer when the
-    /// subscription has not registered yet. `false`: the end of a
-    /// subscription could not be kept, so the connection must be closed
-    /// instead of leaving its stream without an end.
+    /// Route one push: to a live route or into the early buffer when the
+    /// subscription is not registered yet. `false` means a terminal could
+    /// not be kept and the connection must close rather than strand a reader.
     pub(crate) fn route(&self, env: PushEnvelope) -> bool {
         if !self.route_precheck() {
             return true;

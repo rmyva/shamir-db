@@ -342,10 +342,19 @@ describe('SubscriptionRouter — numeric routing and bounds (report 451 §3)', (
     expect((router as unknown as { earlyBytes: number }).earlyBytes).toBe(0);
   });
 
+  it('caps terminal-only ids: duplicates are accepted at the limit, new ids are rejected', () => {
+    const router = new SubscriptionRouter();
+    for (let sub = 0; sub < 1024; sub += 1) {
+      expect(router.route({ push: 'closed', sub, seq: 0 })).toBe(true);
+    }
+    expect(router.route({ push: 'closed', sub: 0, seq: 1 })).toBe(true);
+    expect(router.route({ push: 'closed', sub: 1024, seq: 0 })).toBe(false);
+  });
+
   it('retains a terminal past the aggregate cap and bounds terminal-only ids', () => {
     const router = new SubscriptionRouter();
     for (let sub = 0; sub < 1024; sub += 1) router.route({ push: 'event', sub, seq: 0 });
-    for (let sub = 10_000; sub < 11_024; sub += 1) router.route({ push: 'closed', sub, seq: 0 });
+    for (let sub = 10_000; sub < 11_023; sub += 1) router.route({ push: 'closed', sub, seq: 0 });
     router.route({ push: 'closed', sub: 5000, seq: 1 });
     const got: SubscriptionEvent[] = [];
     router.register(5000, ev => got.push(ev));

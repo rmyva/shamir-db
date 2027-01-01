@@ -181,6 +181,72 @@ describe('CursorIterator', () => {
     expect(operations).toEqual(['create_cursor', 'cancel_cursor']);
   });
 
+  it('explicit close reports cancel failure and can retry', async () => {
+    let cancelCalls = 0;
+    const sendRequest: SendCursorRequest = vi.fn(async (req: object) => {
+      const op = (req as { op: string }).op;
+      if (op === 'create_cursor') return page(7, [{ id: 'a' }], true);
+      if (op === 'cancel_cursor') {
+        cancelCalls += 1;
+        if (cancelCalls === 1) throw new Error('cancel failed');
+        return { kind: 'cursor_closed' };
+      }
+      throw new Error(`unexpected op in test: ${op}`);
+    });
+    const iter = new CursorIterator(sendRequest, 'app', query, 10);
+    await expect(iter.next()).resolves.toMatchObject({ done: false });
+
+    await expect(iter.close()).rejects.toThrow('cancel failed');
+    await expect(iter.close()).resolves.toBeUndefined();
+    expect(cancelCalls).toBe(2);
+  });
+
+  // Both "the server does not know this cursor" codes must end the close
+  // story the same way: the confirmed absence resolves the ambiguity of the
+  // earlier lost reply, so a repeated close sends nothing and warns nothing.
+  it.each(['cursor_not_found', 'cursor_expired'])(
+    'after a lost fetch, close sends one cancel; a server-unknown cursor (%s) closes quietly and idempotently',
+    async (code) => {
+      const lostFetch = new ShamirTimeoutError('request', 100, true);
+      let cancelCalls = 0;
+      const sendRequest: SendCursorRequest = vi.fn(async (req: object) => {
+        const op = (req as { op: string }).op;
+        if (op === 'create_cursor') return page(7, [], true);
+        if (op === 'fetch_next') throw lostFetch;
+        if (op === 'cancel_cursor') {
+          cancelCalls += 1;
+          throw new ShamirDbError(code, 'the server does not know this cursor');
+        }
+        throw new Error(`unexpected op in test: ${op}`);
+      });
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const iter = new CursorIterator(sendRequest, 'app', query, 10);
+
+        // Open the cursor; the empty first page (has_more) makes this same
+        // next() issue the follow-up fetch, whose reply is lost (unknown
+        // outcome): the server position is unknown from here on.
+        await expect(iter.next()).rejects.toBe(lostFetch);
+        expect(lostFetch.unknownOutcome).toBe(true);
+
+        // The cursor id is still known, so the first close cancels it once;
+        // the server answers that it does not know the cursor, which settles
+        // the iterator without throwing.
+        await expect(iter.close()).resolves.toBeUndefined();
+        expect(cancelCalls).toBe(1);
+
+        // A repeated close is quiet and idempotent: no second cancel, no
+        // warning, no rethrow of the remembered lost reply.
+        await expect(iter.close()).resolves.toBeUndefined();
+        expect(cancelCalls).toBe(1);
+        expect(warnSpy).not.toHaveBeenCalled();
+        expect(sendRequest).toHaveBeenCalledTimes(3);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
   it('terminate() ignores a late held fetch page', async () => {
     let resolveFetch!: (response: Record<string, unknown>) => void;
     const operations: string[] = [];
@@ -231,14 +297,16 @@ describe('CursorIterator', () => {
   // -------------------------------------------------------------------
 
   it('return() does not throw on an unexpected cancel_cursor response kind', async () => {
+    let cancelCalls = 0;
     const sendRequest: SendCursorRequest = vi.fn(async (req: object) => {
       const r = req as { op: string };
       if (r.op === 'create_cursor') {
         return page(7, [{ id: 'a' }], true);
       }
       if (r.op === 'cancel_cursor') {
-        // Malformed/unexpected response kind.
-        return { kind: 'something_else' };
+        cancelCalls += 1;
+        // First cancel: malformed/unexpected response kind; the retry succeeds.
+        return cancelCalls === 1 ? { kind: 'something_else' } : { kind: 'cursor_closed' };
       }
       throw new Error(`unexpected op in test: ${r.op}`);
     });
@@ -252,6 +320,16 @@ describe('CursorIterator', () => {
 
       expect(result).toEqual({ done: true, value: undefined });
       expect(warnSpy).toHaveBeenCalled();
+      // The implicit path retained the retry flag: the explicit close retries
+      // the cancel, succeeds, and no further requests are sent afterwards.
+      await expect(iter.close()).resolves.toBeUndefined();
+      expect(cancelCalls).toBe(2);
+      const cancelRequests = (sendRequest as ReturnType<typeof vi.fn>).mock.calls.filter(
+        (call: unknown[]) => (call[0] as { op: string }).op === 'cancel_cursor',
+      );
+      expect(cancelRequests.length).toBe(2);
+      await expect(iter.close()).resolves.toBeUndefined();
+      expect(cancelCalls).toBe(2);
     } finally {
       warnSpy.mockRestore();
     }

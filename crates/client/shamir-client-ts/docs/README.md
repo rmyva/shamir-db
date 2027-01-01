@@ -1018,7 +1018,14 @@ The cursor gives all rows of the query. A query with `limit()`, `offset()`, `pag
 or `after()` is refused before anything is sent; leave the loop to stop earlier.
 
 A fetch whose reply was lost (timeout, abort, closed connection) is not sent
-again: the cursor keeps failing with that error, and `close()` releases it.
+again: the cursor keeps failing with that error. A lost fetch of a cursor whose
+id is already known leaves the id known, so `close()` can still cancel the
+cursor on the server. A lost `create_cursor` reply leaves no cursor id; `close()`
+reports that unknown outcome and cannot cancel anything. If `next()` rejects,
+call `close()` in `finally`; on a known cursor, explicit `close()` rejects if
+`cancel_cursor` fails and may be retried. A cursor the server does not know any
+more (`cursor_not_found` / `cursor_expired`) or an exhausted cursor closes
+quietly.
 
 ## Live queries
 

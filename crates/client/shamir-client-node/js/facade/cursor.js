@@ -12,7 +12,19 @@ const { publicNumbers } = require('../numeric.js');
 function cursorStream({ CursorIterator, executor, ownError, db, query, pageSize, signal }) {
   const cursor = new CursorIterator(async (request) => {
     const plain = await executor;
-    return (request.op === 'cancel_cursor' ? plain : plain.withSignal(signal)).request(request);
+    // The signal ends the page fetches, never the closing `cancel_cursor`.
+    const client = request.op === 'cancel_cursor' ? plain : plain.withSignal(signal);
+    try {
+      return await client.request(request);
+    } catch (error) {
+      // A cancel against a cursor the server no longer knows is a confirmed
+      // close, not a failure: hand the shared iterator the reply it expects.
+      if (request.op === 'cancel_cursor'
+          && (error?.code === 'cursor_not_found' || error?.code === 'cursor_expired')) {
+        return { kind: 'cursor_closed' };
+      }
+      throw error;
+    }
   }, db, query, pageSize);
   return {
     get cursorId() {

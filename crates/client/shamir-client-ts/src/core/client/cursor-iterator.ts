@@ -91,6 +91,8 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
   private done = false;
   /** A fetch or open whose reply was lost: the server position is unknown. */
   private lost: Error | undefined;
+  /** Whether an explicit close may retry a failed cancellation. */
+  private retryCancel = false;
   /**
    * CR-C1 (R-10): internal serialization chain for `next()`. Two overlapping
    * calls to `next()` (before the first resolves — e.g. a caller that
@@ -219,11 +221,16 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
     }
   }
 
-  /** Drop a server-invalidated cursor handle; the error still propagates. */
+  /** Drop a server-invalidated cursor handle; the error still propagates.
+   *  The server has confirmed it does not know the cursor any more, so the
+   *  ambiguity of an earlier lost reply is resolved: nothing is pending on
+   *  the server side and `lost` is cleared. */
   private discard(): void {
     this.done = true;
     this.hasMore = false;
     this._cursorId = undefined;
+    this.retryCancel = false;
+    this.lost = undefined;
     this.buffer = [];
     this.position = 0;
   }
@@ -247,6 +254,7 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
     // re-indexing the whole array on every record).
     this.position = 0;
     this.hasMore = page.has_more;
+    this.retryCancel = false;
   }
 
   /**
@@ -260,11 +268,10 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
    * async-iterator protocol — INCLUDING as part of unwinding an exception
    * thrown from inside the loop body (JS's `IteratorClose` calls `.return()`
    * during exception propagation, not just on a clean `break`). An
-   * unexpected `cancel_cursor` response kind is therefore swallowed (logged,
-   * not thrown): throwing here would REPLACE/mask whatever exception the
-   * loop body itself threw, which is almost always the wrong debugging
-   * experience for a caller chasing down their own bug, not a cursor
-   * protocol mismatch.
+   * unexpected `cancel_cursor` response kind is thrown into the shared
+   * catch even on the implicit path: there it is only logged (`console.warn`)
+   * and the retry flag is retained, so the original loop error still
+   * propagates while an explicit close can re-cancel afterwards.
    *
    * N-9 (CR-D5, #786): a manual driver (calling `.next()` and `.return()`
    * directly rather than via `for await...of`, which always awaits each
@@ -283,36 +290,45 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
    */
   async return(): Promise<IteratorResult<CursorRecord>> {
     const result = this.pending.then(
-      () => this.doReturn(),
-      () => this.doReturn(),
+      () => this.doReturn(false),
+      () => this.doReturn(false),
     );
     this.pending = result;
     return result;
   }
 
-  private async doReturn(): Promise<IteratorResult<CursorRecord>> {
+  private async doReturn(explicit: boolean): Promise<IteratorResult<CursorRecord>> {
     if (this._cursorId === undefined && this.lost !== undefined) {
       // The server may have created a cursor before its reply was lost. The
       // caller must be told that close could not establish or cancel it.
       throw this.lost;
     }
-    if (!this.done && this._cursorId !== undefined) {
-      this.done = true;
+    if ((!this.done || this.retryCancel) && this._cursorId !== undefined) {
       try {
         const resp = await this.sendRequest(cancelCursor(this._cursorId));
         if (resp.kind !== 'cursor_closed') {
-          // eslint-disable-next-line no-console
-          console.warn(
+          // Throw even on the implicit path: the catch below warns and keeps
+          // the retry flag, so an explicit close can re-cancel afterwards.
+          throw new Error(
             `CursorIterator: unexpected DbResponse kind for cancel_cursor: ${
               (resp.kind as string) ?? 'missing'
             }`,
           );
         }
+        this.retryCancel = false;
       } catch (err) {
-        // Same rationale: a cancel-cursor failure during IteratorClose must
-        // not mask whatever the loop body/original iteration was doing.
-        // eslint-disable-next-line no-console
-        console.warn('CursorIterator: cancel_cursor request failed during return()', err);
+        if (isCursorHandleLost(err)) {
+          this.discard();
+        } else {
+          this.done = true;
+          this.buffer = [];
+          this.position = 0;
+          this.retryCancel = true;
+          if (explicit) throw err;
+          // Implicit IteratorClose must preserve the original loop error.
+          // eslint-disable-next-line no-console
+          console.warn('CursorIterator: cancel_cursor request failed during return()', err);
+        }
       }
     }
     this.done = true;
@@ -322,14 +338,25 @@ export class CursorIterator implements AsyncIterableIterator<CursorRecord> {
   }
 
   /** Force-close locally after the underlying transport terminates. Buffered data is discarded. */
-  terminate(): void { this.done = true; this.hasMore = false; this.buffer = []; this.position = 0; }
+  terminate(): void {
+    this.done = true;
+    this.hasMore = false;
+    this.retryCancel = false;
+    this.buffer = [];
+    this.position = 0;
+  }
 
   /**
-   * Explicit alias for {@link CursorIterator.return}, for callers driving
-   * the iterator manually outside a `for await` loop (no implicit
-   * `IteratorClose` call applies there).
+   * Explicit alias for `return()` for manual drivers. Unlike implicit
+   * `IteratorClose`, it reports cancellation failures and keeps a known cursor
+   * available for retry.
    */
   async close(): Promise<void> {
-    await this.return();
+    const result = this.pending.then(
+      () => this.doReturn(true),
+      () => this.doReturn(true),
+    );
+    this.pending = result;
+    await result;
   }
 }

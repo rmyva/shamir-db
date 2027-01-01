@@ -397,9 +397,14 @@ export class RequestChannel {
         // started `void`-ed, and a rejection of it crashes Node.
         const envelope = toPushEnvelope(frame.push);
         try {
-          this.router.route(envelope);
+          // The router's false result is reserved for a terminal that could not
+          // be retained. Ordinary handler failures remain local to the handler.
+          if (!this.router.route(envelope)) {
+            this.fail(new ConnectionLostError('terminal reservation budget exhausted before registration', false));
+            return;
+          }
         } catch {
-          // The handler's error stays with the handler; the session keeps reading.
+          // A throwing subscription handler must not escape the reader loop.
         }
         continue;
       }

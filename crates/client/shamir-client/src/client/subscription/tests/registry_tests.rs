@@ -734,6 +734,16 @@ fn closed_envelope(id: u64) -> PushEnvelope {
     }
 }
 
+fn slow_consumer_envelope(id: u64) -> PushEnvelope {
+    PushEnvelope {
+        push: PushKind::SlowConsumer,
+        sub: id,
+        seq: 0,
+        data: None,
+        gap_at: None,
+    }
+}
+
 /// b14/c8: a `closed` frame routed into a FULL subscription queue must not
 /// be dropped like an ordinary push. The buffered events drain first, then
 /// the actual preserved `closed` frame is delivered exactly once, and only
@@ -782,6 +792,41 @@ async fn closed_frame_on_full_queue_ends_the_stream_after_the_drain() {
     // The connection did not end: no connection cause is recorded.
     assert_eq!(first.termination(), None);
     assert_eq!(first.next().await, None);
+}
+
+/// A server `slow_consumer` frame on a full queue is preserved in order; a
+/// following `closed` frame must not replace that terminal reason.
+#[tokio::test]
+async fn slow_consumer_on_full_queue_is_preserved_once_before_closed() {
+    let state = Lifecycle::new();
+    // Capacity 1, prefilled before registration: the terminal route starts full.
+    let (tx, rx) = mpsc::channel(1);
+    tx.try_send(envelope(4, 0)).expect("prefill");
+    let (term_tx, term_rx) = oneshot::channel();
+    state
+        .subs
+        .register(4, tx.clone(), term_tx)
+        .expect("open registration");
+    let owner = tx.downgrade();
+    drop(tx);
+    let mut handle = SubscriptionHandle::new(4, rx, owner, state.subs.clone(), term_rx);
+
+    state.subs.route(slow_consumer_envelope(4));
+    state.subs.route(closed_envelope(4));
+
+    assert_eq!(handle.next().await, Some(envelope(4, 0)));
+    let reason = tokio::time::timeout(std::time::Duration::from_millis(500), handle.next())
+        .await
+        .expect("the preserved slow-consumer frame must arrive");
+    assert_eq!(reason, Some(slow_consumer_envelope(4)));
+    let eof = tokio::time::timeout(std::time::Duration::from_millis(500), handle.next())
+        .await
+        .expect("the stream must end after the single terminal frame");
+    assert_eq!(eof, None);
+    assert_eq!(handle.termination(), None);
+
+    state.shutdown(CloseCause::PeerEof);
+    assert_no_residue(&state);
 }
 
 /// A `closed` frame that arrives before registration must not leave the

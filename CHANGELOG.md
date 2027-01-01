@@ -230,6 +230,9 @@ What changed for those who built from source before is in
   `DescribeFunctionReceipt` a new field `lang_version`.
 
 ### Fixed
+- TypeScript: if an early subscription terminal cannot be retained because the pre-registration terminal buffer is full, the client closes the connection rather than leaving the subscription waiting indefinitely (#2866).
+- TypeScript and Node clients: explicit cursor `close()` reports a failed cancellation and can be retried; a cursor the server no longer knows (`cursor_not_found` / `cursor_expired`) or one that is exhausted closes quietly (#2866).
+- Rust client: a `slow_consumer` terminal is preserved when the queue of a registered subscription is full, and delivered once after the buffered pushes, instead of being lost (#2866).
 - `create_scram_user` and `create_user` store a user together with its roles, in one write.
   With the role `replicator`, or after a failed second write, a user without roles stayed
   behind an answer that said the request had failed (#2840).
