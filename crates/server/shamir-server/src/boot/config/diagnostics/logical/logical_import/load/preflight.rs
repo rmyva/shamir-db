@@ -124,7 +124,8 @@ impl Preflight {
         between_passes: impl FnOnce(),
     ) -> Result<Self, LogicalImportError> {
         let mut verified_hasher = Sha256::new();
-        let verified_file = open_source_file(input)?;
+        let verified_file =
+            open_source_file(input).map_err(shamir_sync::replication_seed::SeedError::from)?;
         let verified_size = verified_file
             .metadata()
             .map_err(shamir_sync::replication_seed::SeedError::from)?
