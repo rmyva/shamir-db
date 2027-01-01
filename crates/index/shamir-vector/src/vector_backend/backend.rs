@@ -914,20 +914,13 @@ impl IndexBackend for VectorBackend {
         let keyspace = self.snapshot_keyspace();
         let idx = self.next_delta_idx.fetch_add(1, Ordering::AcqRel);
         // P0 index promote order (RV finding 1): armed IMMEDIATELY after the
-        // reservation, BEFORE the only await. Dropped mid-await, the guard
-        // releases the TURN on the unwind (the chunk is NOT marked applied —
-        // it is left to `pending_vector_deltas`). Disarmed at both explicit
-        // exits that handle the release themselves.
+        // reservation, BEFORE the only await. Dropped mid-await or on a failed
+        // write, the guard releases the TURN and does NOT mark the chunk
+        // applied: its rows are left to `pending_vector_deltas`, so that the
+        // log gets them again. Disarmed on success.
         let mut reservation =
             super::maintenance::DeltaReservationGuard::arm(self, idx, vecs, deleted);
         if let Err(e) = snapshot::append_delta(info_store, &keyspace, idx, &ops).await {
-            // Nothing was persisted at `idx` (already reserved by the
-            // `fetch_add`): mark it applied so the failed write does not
-            // stall the applied prefix, and release the promote turn so
-            // later chunks are never stuck behind it.
-            self.mark_delta_applied(idx);
-            self.release_promote_turn(idx);
-            reservation.disarm();
             return Err(match e {
                 SnapshotError::Db(error) => IndexError::Db(error),
                 other => IndexError::Backend(format!("delta append: {other}")),

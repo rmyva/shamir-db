@@ -166,6 +166,7 @@ async fn delete_excludes_from_search() {
     }
 }
 
+/// Guards what held before the delete became atomic: a vectorless row leaves no vector behind.
 #[tokio::test]
 async fn vectorless_update_removes_previous_vector() {
     let i = Interner::new();
@@ -194,6 +195,7 @@ async fn vectorless_update_removes_previous_vector() {
     );
 }
 
+/// Guards what held before the delete became atomic: a replaced row stays searchable.
 #[tokio::test]
 async fn delete_then_insert_in_one_promotion_keeps_replacement_searchable() {
     let i = Interner::new();
@@ -255,6 +257,7 @@ async fn concurrent_delete_then_reinsert_keeps_new_mapping_live() {
     assert!(hits[0].1.abs() < 1e-6);
 }
 
+/// Guards what held before the delete became atomic: the same on a fitted SQ8 graph.
 #[tokio::test]
 async fn sq8_delete_then_reinsert_keeps_replacement_searchable() {
     let adapter = HnswAdapter::new_with_quantization(

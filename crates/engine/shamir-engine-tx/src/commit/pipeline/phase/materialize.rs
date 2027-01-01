@@ -580,8 +580,8 @@ pub(crate) async fn apply_vector_graph_batch(
     // the graph changes in turn — wait_turn BEFORE the backend's
     // `enter_write`, the turn released ONLY after the bounded retry loop
     // finishes. Without a ticket (the append failed, or the index is newer
-    // than the delta half) the change runs all the same: `put_row_vectors`
-    // looks at every row after it changed the graph.
+    // than the delta half) the change runs all the same, from the rows: the
+    // staged vectors can be those of the index this one replaced.
     //
     // DEADLOCK-FREEDOM INDUCTION ARGUMENT (round-2 finding 2). One global
     // total order on every (table token, backend descriptor id) pair:
@@ -608,6 +608,8 @@ pub(crate) async fn apply_vector_graph_batch(
                 continue;
             }
             let ticket = tickets.remove(&backend.descriptor().id);
+            // Version 0: no staged image, only the rows are asked.
+            let staged_version = ticket.as_ref().map_or(0, |_| commit_version);
             if let Some(ticket) = &ticket {
                 ticket.wait_turn().await;
             }
@@ -636,7 +638,7 @@ pub(crate) async fn apply_vector_graph_batch(
                     continue;
                 }
                 applied = tbl
-                    .put_row_vectors(&backend, commit_version, vecs, deleted)
+                    .put_row_vectors(&backend, staged_version, vecs, deleted)
                     .await;
                 if applied.is_ok() {
                     break;

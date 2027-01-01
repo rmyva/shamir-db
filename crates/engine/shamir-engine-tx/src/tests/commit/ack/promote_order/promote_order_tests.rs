@@ -615,10 +615,10 @@ async fn rv_index_l3b_promote_order_failed_promote_releases_turn() {
     );
 
     // A's failed chunk is reconciled from the current row image after B's
-    // chunk is applied. The seed + reconciled A + B must form prefix 3.
+    // chunk is applied, and logged again: seed, A, B and that chunk.
     assert_eq!(
         backend.applied_prefix(),
-        3,
+        4,
         "B reconciles A before the prefix advances"
     );
     drop((pin_a, pin_b));

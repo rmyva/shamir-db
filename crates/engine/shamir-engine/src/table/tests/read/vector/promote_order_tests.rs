@@ -435,8 +435,8 @@ impl Store for FailNextVectorDeltaSet {
     }
 }
 
-/// Refuse delta Store::set after a base snapshot: current reconciliation sees
-/// the committed row, but a fresh backend can only load the old snapshot.
+/// Refuse delta Store::set after a base snapshot: the row is committed, the
+/// live graph follows it, and so does a fresh backend.
 #[tokio::test(flavor = "current_thread")]
 async fn direct_append_store_refusal_keeps_row_and_reopens_snapshot() {
     let repo = make_repo();
@@ -472,8 +472,10 @@ async fn direct_append_store_refusal_keeps_row_and_reopens_snapshot() {
     let info = writable_table.info_store_for_test();
     let data = writable_table.index_rows_for_test();
     let reopened = within(reopen(backend, field, &info, &data)).await;
-    assert!(within(distance(&reopened, &initial, rid)).await < 0.1);
-    assert!(within(distance(&reopened, &replacement, rid)).await > 0.9);
+    // The refused chunk was logged again from the row.
+    assert!(backend.pending_vector_deltas().is_empty());
+    assert!(within(distance(&reopened, &replacement, rid)).await < 0.1);
+    assert!(within(distance(&reopened, &initial, rid)).await > 0.9);
     assert!(within(distance(&reopened, &logged_vector, logged)).await < 0.1);
 }
 

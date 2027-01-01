@@ -24,6 +24,8 @@ async fn direct_delete_after_release_prevents_resurrection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn direct_reinsert_after_parked_delete() {
+    // The reinsert without a vector guards the count of chunks only: the graph
+    // half of it holds with or without the look at the row.
     direct_after_release(true, Some(true)).await;
     direct_after_release(true, Some(false)).await;
 }

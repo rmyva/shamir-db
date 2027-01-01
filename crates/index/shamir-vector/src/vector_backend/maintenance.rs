@@ -190,6 +190,7 @@ pub(super) async fn run_background_snapshot(
     };
 
     // Unverified metadata cannot authorize deletion of any generation or delta.
+    // Chunks below this boundary stay until the next open: later flips start at it.
     if recovery {
         return snapshot::publish_manifest_without_prune(info_store, keyspace, final_manifest)
             .await;
@@ -850,12 +851,11 @@ impl VectorBackend {
 /// the store write. If the append future is DROPPED mid-await (commit
 /// cancelled) the ticket is never minted — without this guard the reserved
 /// index is never released into the turnstile and every later chunk waits
-/// forever. Armed immediately after the `fetch_add`, disarmed at both
-/// explicit exits (failed write: mark-applied + release + Err; success: the
-/// engine's ticket owns the turn from there). Dropping while still armed
-/// releases the TURN for `idx` (so later chunks proceed) and does NOT mark
-/// the chunk applied — a cancelled write may or may not have landed, so its
-/// rows are left to `pending_vector_deltas`.
+/// forever. Armed immediately after the `fetch_add`, disarmed on success
+/// (the engine's ticket owns the turn from there). Dropping while still armed
+/// — a failed or cancelled write — releases the TURN for `idx` (so later
+/// chunks proceed) and does NOT mark the chunk applied: the write may or may
+/// not have landed, so its rows are left to `pending_vector_deltas`.
 pub(super) struct DeltaReservationGuard<'a> {
     backend: &'a VectorBackend,
     idx: u64,

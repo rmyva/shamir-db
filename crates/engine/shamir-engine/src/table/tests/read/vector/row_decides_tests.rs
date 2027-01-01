@@ -1,5 +1,5 @@
 //! The row decides about its vector: a refused direct write, a compaction
-//! cutover and a replaced index.
+//! cutover, a replaced index and the settlement of abandoned chunks.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,12 +12,13 @@ use shamir_storage::types::{KvOp, RecordKey, Store};
 use shamir_tx::{IsolationLevel, MvccStore, RepoTxGate};
 use shamir_types::core::interner::InternerKey;
 use shamir_types::types::common::new_map_wc;
+use shamir_types::types::record_id::RecordId;
 use shamir_types::types::value::InnerValue;
 use tokio::sync::Notify;
 
 use super::promote_order_tests::{
-    distance, field_id, index_op, join_tail, make_repo, reopen, row, vector_backend, vector_table,
-    within,
+    distance, field_id, index_op, join_tail, make_repo, parked_publish, reopen, row,
+    vector_backend, vector_table, within,
 };
 use crate::table::TableManager;
 
@@ -78,7 +79,9 @@ impl Store for RefusingLog {
 }
 
 /// A version comparison alone would leave the commit's vector out: the refused
-/// write raises the cell of the row and takes it back.
+/// write raises the cell of the row and takes it back. It does not guard the
+/// look after the put: `direct_set_returning_version_wins_after_parked_vector_put`
+/// does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_direct_write_does_not_hide_the_row_of_a_commit() {
     let gate = Arc::new(RepoTxGate::fresh());
@@ -234,4 +237,135 @@ async fn replaced_index_takes_its_vectors_from_the_staged_rows() {
             assert!(within(distance(graph, &old_vector, rid)).await > 0.9);
         }
     }
+}
+
+/// The index is replaced after the commit has written its chunk and before it
+/// reaches the graph: the new index gets nothing of the dropped one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn index_replaced_after_the_delta_phase_takes_its_vectors_from_the_rows() {
+    let repo = make_repo();
+    let (table, embedding, _) = vector_table(&repo, "replaced_late").await;
+    let other = field_id(&table, "other").await;
+    let fields = [embedding, other];
+    let old_vector = [1.0, 0.0, 0.0];
+    let new_vector = [0.0, 1.0, 0.0];
+    let updated = within(table.insert(&two_vectors(fields, [new_vector; 2])))
+        .await
+        .unwrap();
+    let (mut tx, _snapshot) = within(repo.begin_tx(IsolationLevel::Snapshot))
+        .await
+        .unwrap();
+    let staged = two_vectors(fields, [old_vector, new_vector]);
+    within(table.update_tx(updated, &staged, Some(&mut tx)))
+        .await
+        .unwrap();
+    let inserted = within(table.insert_tx(&staged, Some(&mut tx)))
+        .await
+        .unwrap();
+    let publish = parked_publish();
+    repo.core.journal_publish_hook.store(Some(publish.clone()));
+    let owner = repo.clone();
+    let commit = tokio::spawn(async move { owner.commit_tx(tx).await });
+    within(publish.reached.notified()).await;
+
+    assert!(within(table.drop_index2("vec_idx", None)).await.unwrap());
+    within(table.create_index_v2(&index_op("replaced_late", "other_idx", other)))
+        .await
+        .unwrap();
+    let backends = within(table.index2_registry().all_backends()).await;
+    let backend = vector_backend(&backends);
+    let info = table.info_store_for_test();
+    within(backend.snapshot_now(&info)).await.unwrap();
+
+    publish.resume.notify_one();
+    let mut outcome = within(commit).await.unwrap().unwrap();
+    join_tail(&mut outcome).await;
+    let data = table.index_rows_for_test();
+    let reopened = within(reopen(backend, other, &info, &data)).await;
+    for graph in [backend, &reopened] {
+        for rid in [updated, inserted] {
+            assert!(within(distance(graph, &new_vector, rid)).await < 0.1);
+            assert!(within(distance(graph, &old_vector, rid)).await > 0.9);
+        }
+    }
+}
+
+/// An abandoned chunk with a stale vector is settled by the next direct write
+/// on the table: graph and log get what the row holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_write_settles_an_abandoned_chunk_from_the_row() {
+    let repo = make_repo();
+    let (table, field, label) = vector_table(&repo, "settled_by_write").await;
+    let backends = within(table.index2_registry().all_backends()).await;
+    let backend = vector_backend(&backends);
+    let held = [1.0, 0.0, 0.0];
+    let stale = [0.0, 0.0, 1.0];
+    let rid = within(table.insert(&row(field, &held, label, 1)))
+        .await
+        .unwrap();
+    let info = table.info_store_for_test();
+    within(backend.snapshot_now(&info)).await.unwrap();
+    let stale_row = [(rid, vec![0.0, 0.0, 1.0])];
+    let (_, ticket) = shamir_index::append_ticket(backends[0].clone(), &info, &stale_row, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    backends[0]
+        .promote_graph_batch(&stale_row, &[])
+        .await
+        .unwrap();
+    drop(ticket);
+    assert_eq!(backends[0].pending_vector_deltas().len(), 1);
+
+    within(table.insert(&row(field, &[0.0, 1.0, 0.0], label, 2)))
+        .await
+        .unwrap();
+    assert!(backends[0].pending_vector_deltas().is_empty());
+    let data = table.index_rows_for_test();
+    let reopened = within(reopen(backend, field, &info, &data)).await;
+    for graph in [backend, &reopened] {
+        assert!(within(distance(graph, &held, rid)).await < 0.1);
+        assert!(within(distance(graph, &stale, rid)).await > 0.9);
+    }
+}
+
+/// A cell pruned away reads 0, which is not the commit's version: the row is
+/// asked. Guards the comparison by difference, not by "newer".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_without_a_cell_is_read() {
+    let repo = make_repo();
+    let (table, _, _) = vector_table(&repo, "pruned_cell").await;
+    let backends = within(table.index2_registry().all_backends()).await;
+    let backend = vector_backend(&backends);
+    let absent = RecordId::new();
+    within(table.put_row_vectors(&backends[0], 7, &[(absent, vec![1.0, 0.0, 0.0])], &[]))
+        .await
+        .unwrap();
+    assert!(within(distance(backend, &[1.0, 0.0, 0.0], absent)).await > 0.9);
+}
+
+/// A table without a version log has no version to compare: the row is asked,
+/// so a parked commit does not beat a later write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn table_without_a_version_log_takes_the_vector_of_the_row() {
+    let store = || Arc::new(InMemoryStore::new()) as Arc<dyn Store>;
+    let table = TableManager::create("t".into(), store(), store())
+        .await
+        .unwrap();
+    let field = field_id(&table, "embedding").await;
+    let label = field_id(&table, "label").await;
+    table
+        .create_index_v2(&index_op("t", "vec_idx", field))
+        .await
+        .unwrap();
+    let backends = table.index2_registry().all_backends().await;
+    let backend = vector_backend(&backends);
+    let held = [0.0, 1.0, 0.0];
+    let rid = within(table.insert(&row(field, &held, label, 1)))
+        .await
+        .unwrap();
+    within(table.put_row_vectors(&backends[0], 7, &[(rid, vec![1.0, 0.0, 0.0])], &[]))
+        .await
+        .unwrap();
+    assert!(within(distance(backend, &held, rid)).await < 0.1);
 }

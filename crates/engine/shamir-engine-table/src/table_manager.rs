@@ -507,6 +507,8 @@ pub struct TableManager {
             crate::support::test_seams::write_barrier_hooks::DirectWritePostingsPauseHook,
         >,
     >,
+    /// Held by the one settlement of abandoned vector chunks; only `try_lock`ed.
+    pub(super) vector_settlement: Arc<tokio::sync::Mutex<()>>,
     /// One-shot test pause in post-commit vector graph put reconciliation.
     #[cfg(any(test, feature = "test-util"))]
     pub(super) vector_put_pause_hook: Arc<arc_swap::ArcSwapOption<VectorPutPauseHook>>,
@@ -643,6 +645,7 @@ impl Clone for TableManager {
             verify_call_count: Arc::clone(&self.verify_call_count),
             #[cfg(any(test, feature = "test-util"))]
             direct_write_postings_pause_hook: Arc::clone(&self.direct_write_postings_pause_hook),
+            vector_settlement: Arc::clone(&self.vector_settlement),
             #[cfg(any(test, feature = "test-util"))]
             vector_put_pause_hook: Arc::clone(&self.vector_put_pause_hook),
             identity_migrated_this_open: Arc::clone(&self.identity_migrated_this_open),
@@ -825,6 +828,7 @@ impl TableManager {
             verify_call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-util"))]
             direct_write_postings_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
+            vector_settlement: Arc::default(),
             #[cfg(any(test, feature = "test-util"))]
             vector_put_pause_hook: Arc::new(arc_swap::ArcSwapOption::empty()),
             identity_migrated_this_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
