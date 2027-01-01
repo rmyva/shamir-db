@@ -61,6 +61,14 @@ impl NamePins {
         })))
     }
 
+    /// Reuse repository instances that an interactive transaction has already
+    /// checked. Later table-name observations must not resolve them again.
+    pub(crate) fn bind_repos(&mut self, repos: PinnedRepos) {
+        if let Some(inner) = self.0.as_mut() {
+            inner.repos = repos;
+        }
+    }
+
     /// Called BEFORE the ACL check of `path`; the first capture of a name wins.
     pub(crate) fn capture(&self, path: &ResourcePath, action: Action) {
         let Some(inner) = &self.0 else {
