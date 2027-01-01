@@ -20782,6 +20782,58 @@
       "hex": "810381008400010181008101918112820037018400a5757365727301a46d61696e02958300910f01a3696e740c810981008100a34e4f578300910701a3696e740c8109810081018200a86d6174682f61627301918107810091038300910401a6737472696e670c810781009205cd012c8300910601a46c6973740c8106938102018103cb4000000000000000810781009205cd012c8300910201a6737472696e670c810b8100830081008200910301810212018105a56164756c7402000304029191000405"
     },
     {
+      "name": "reply with a default that has no form",
+      "kind": "reply",
+      "db": "app",
+      "dictionary": "full",
+      "request": "get_table_schema",
+      "covers": [
+        "TypedReply:18"
+      ],
+      "named": {
+        "kind": "batch",
+        "response": {
+          "id": 1,
+          "results": {
+            "a": {
+              "records": [
+                {
+                  "get_table_schema": "users",
+                  "repo": "main",
+                  "schema": [
+                    {
+                      "path": [
+                        "active"
+                      ],
+                      "type": "bool",
+                      "default": {
+                        "$fn": {
+                          "name": "has_key",
+                          "args": [
+                            {
+                              "$unnamed": "key"
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "schema_version": 4
+                }
+              ]
+            }
+          },
+          "execution_plan": [
+            [
+              "a"
+            ]
+          ],
+          "execution_time_us": 5
+        }
+      },
+      "hex": "810381008400010181008101918112820037018400a5757365727301a46d61696e02918300910d01a4626f6f6c0c8109810081018200a76861735f6b65790191810d8100cd012c0304029191000405"
+    },
+    {
       "name": "reply from two repositories",
       "kind": "reply",
       "db": "app",
