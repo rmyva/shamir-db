@@ -138,6 +138,76 @@ async fn stage_versions(versions: &[u64], v_star: u64) -> ReplayToError {
 }
 
 #[tokio::test]
+async fn journal_from_requires_exact_sorted_range_and_preserves_legacy_suffix() {
+    let unsorted = deletes(&[6, 4, 5]);
+    validate_staged(&unsorted, 6, Some(4)).await.unwrap();
+
+    let legacy = deletes(&[5, 4]);
+    validate_staged(&legacy, 5, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn journal_from_allows_empty_only_after_v_star() {
+    validate_staged(&[], 6, Some(7)).await.unwrap();
+    assert!(matches!(
+        validate_staged(&[], 6, Some(6)).await,
+        Err(ReplayToError::HighestBelowVStar {
+            highest: 0,
+            v_star: 6
+        })
+    ));
+}
+
+#[tokio::test]
+async fn journal_from_refuses_missing_start_middle_and_end() {
+    let missing_start = deletes(&[5, 6]);
+    assert!(matches!(
+        validate_staged(&missing_start, 6, Some(4)).await,
+        Err(ReplayToError::VersionGap {
+            expected: 4,
+            above: 5,
+            ..
+        })
+    ));
+
+    let missing_middle = deletes(&[4, 6]);
+    assert!(matches!(
+        validate_staged(&missing_middle, 6, Some(4)).await,
+        Err(ReplayToError::VersionGap {
+            below: 4,
+            expected: 5,
+            above: 6
+        })
+    ));
+
+    let missing_end = deletes(&[4, 5]);
+    assert!(matches!(
+        validate_staged(&missing_end, 6, Some(4)).await,
+        Err(ReplayToError::HighestBelowVStar {
+            highest: 5,
+            v_star: 6
+        })
+    ));
+}
+
+async fn validate_staged(
+    entries: &[WalEntryV2],
+    v_star: u64,
+    journal_from: Option<u64>,
+) -> Result<(), ReplayToError> {
+    let fixture = OfflineFixture::new();
+    if entries.is_empty() {
+        fs::create_dir(&fixture.wal).unwrap();
+        fs::write(fixture.wal.join(SEGMENT), []).unwrap();
+    } else {
+        write_wal(&fixture.wal, entries).await;
+    }
+    super::super::staging::stage_wal(&fixture.wal, v_star, journal_from)
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
 async fn refuses_entry_above_v_star() {
     let err = stage_versions(&[1, 2], 1).await;
     assert!(

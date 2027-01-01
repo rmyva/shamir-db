@@ -181,9 +181,13 @@ pub enum BackupError {
     /// have one entry's checksum shadow another's expectations.
     #[error("duplicate manifest entry: {0}")]
     DuplicateManifestEntry(String),
-    /// `verify_manifest`: WAL segment sequence numbers are not contiguous
-    /// from zero for a repo (a copied history hole — never acceptable).
-    #[error("wal sequence gap for repo {repo}: expected {expected}, found {found}")]
+    /// `verify_manifest`: WAL sequence numbers are not contiguous from the
+    /// recorded first live segment (legacy manifests still start at zero).
+    /// Earlier WAL cleanup may leave a middle gap; retry with a fresh backup
+    /// after the earlier segments have been cleaned.
+    #[error(
+        "wal sequence gap for repo {repo}: expected {expected}, found {found}; earlier WAL cleanup may leave a middle gap, retry with a fresh backup after earlier segments are cleaned"
+    )]
     WalSeqGap {
         repo: String,
         expected: u64,

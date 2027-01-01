@@ -25,6 +25,8 @@ fn consistency(store_dir: &str) -> ConsistencySection {
             "r".to_owned(),
             RepoConsistency {
                 wal_position: 7,
+                first_segment: None,
+                journal_from: None,
                 store_dir: store_dir.to_owned(),
                 schema_version: 1,
             },
@@ -76,6 +78,8 @@ pub fn seed_rich() -> String {
             repo.to_owned(),
             RepoConsistency {
                 wal_position: 9,
+                first_segment: None,
+                journal_from: None,
                 store_dir: format!("{repo}_store"),
                 schema_version: 1,
             },

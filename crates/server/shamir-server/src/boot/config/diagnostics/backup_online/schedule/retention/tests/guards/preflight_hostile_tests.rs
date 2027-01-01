@@ -49,6 +49,8 @@ fn payload_entry() -> ManifestFileEntry {
 fn repo_entry() -> RepoConsistency {
     RepoConsistency {
         wal_position: 0,
+        first_segment: None,
+        journal_from: None,
         store_dir: "store".to_owned(),
         schema_version: 0,
     }

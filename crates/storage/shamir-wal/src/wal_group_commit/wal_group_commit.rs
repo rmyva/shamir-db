@@ -480,6 +480,12 @@ impl WalGroupCommit {
         self.sink.replay().await
     }
 
+    /// File-backed backup bounds: first live seq, active seq, and minimum
+    /// positive version across all retained segments. Memory sinks return None.
+    pub fn backup_bounds(&self) -> Option<(u64, u64, Option<u64>)> {
+        self.sink.backup_bounds()
+    }
+
     /// F6b: delegate WAL truncation to the sink — reclaim every record fully
     /// durable in history (`commit_version` in `(0, durable]`). Returns the
     /// count reclaimed. The caller (drainer) is responsible for flushing
@@ -498,8 +504,8 @@ impl WalGroupCommit {
         self.sink.sealed_retained_bytes().await
     }
 
-    /// Bytes of reclaimable sealed WAL whose newest version is in
-    /// `from..=through`.
+    /// Bytes of eligible sealed WAL in the contiguous front prefix whose
+    /// newest version is in `from..=through`.
     pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
         self.sink.sealed_bytes_between(from, through)
     }
@@ -520,9 +526,8 @@ impl WalGroupCommit {
         self.sink.bytes_written_total()
     }
 
-    /// `shamir_wal_truncation_lag_versions` source: distance from
-    /// `durable_version` to the oldest reclaimable-but-retained sealed
-    /// segment boundary (0 when nothing is truncatable).
+    /// Distance from `durable_version` to the oldest independently-safe
+    /// sealed segment boundary (0 when no segment is truncatable).
     pub fn truncation_lag_versions(&self, durable_version: u64) -> u64 {
         self.sink.truncation_lag_versions(durable_version)
     }

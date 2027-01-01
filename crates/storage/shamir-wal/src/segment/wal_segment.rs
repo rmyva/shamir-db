@@ -58,6 +58,18 @@ pub(crate) fn wal_io_error(context: String, source: std::io::Error) -> DbError {
 const OPEN_DENIED_ATTEMPTS: u32 = 50;
 const OPEN_DENIED_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
 
+fn reserve_min_positive_atomic(minimum_version: &AtomicU64, minimum: u64) {
+    if minimum > 0 {
+        let _ = minimum_version.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            Some(if current == 0 {
+                minimum
+            } else {
+                current.min(minimum)
+            })
+        });
+    }
+}
+
 /// `PermissionDenied`, or on Windows a sharing violation (os error 32): both
 /// are what a scanner or a delete-pending handle produces on a fresh segment.
 fn is_transient_open_denial(e: &std::io::Error) -> bool {
@@ -191,38 +203,11 @@ pub(crate) fn arm_dir_sync_failure_for_test(path: &std::path::Path, times: u32) 
         .insert(path.to_path_buf(), times);
 }
 
-/// Append-only, file-backed WAL segment. Splits durability:
-///   - `append_batch` → `write()` to the OS page cache (level 2:
-///     survives a process crash, lost only on power loss before `sync`).
-///   - `sync`         → `fsync` (level 3: survives power loss).
-///
-/// The group-commit coordinator normally serializes appends. Direct concurrent
-/// callers are serialized by the file mutex, including rollback and accounting.
-/// The mutex is held only on a blocking thread inside `spawn_blocking`
-/// (`append_batch` / `sync`), NEVER across an `.await`. The `Arc` is mandatory regardless
-/// of the lock — `spawn_blocking` needs a `'static` handle, so the file must
-/// be reference-counted to cross the closure boundary. (c) Historical bench
-/// observation: the WAL-append bench (`benches/wal_append.rs`, baseline
-/// `2e3bd51`) recorded file-sink throughput rising with concurrency
-/// (7.2K→80.2K appends/s, N=1→64); these raw endpoints are observations
-/// only, and any derived scaling ratio is UNVERIFIED. The historical "fsync
-/// dominates a durable append ~63×" ratio is likewise UNVERIFIED (no
-/// reproducible measurement in this repo); treat fsync as dominant by
-/// construction, not by a cited number.
-/// The marginal ~10µs/append figure is likewise historical and unverified.
-///
-/// A single-writer-task rewrite (CAPSTONE, `docs/dev-artifacts/perf/capstone-subplan.md`)
-/// would drop the `Mutex` (single ownership becomes type-level) but keep the
-/// `Arc` for `spawn_blocking`. It was PROTOTYPED and REVERTED: a permanent
-/// writer task mandates a per-append cross-task `oneshot` round-trip, which
-/// suspends the executor on EVERY append — whereas the rotating leader drains
-/// the in-RAM `Mem` sink synchronously within one poll (no yield). That
-/// regressed mem N=1 latency ~+22% (the subplan §0 GO/NO-GO criterion) AND
-/// broke an atomicity property the engine commit path relies on (a
-/// non-yielding Mem append keeps a commit atomic on a current-thread runtime;
-/// the mandatory yield let concurrent SSI committers all validate before any
-/// published, defeating "exactly one wins"). So the lock stays, honestly
-/// annotated.
+/// Append-only file-backed WAL segment. `append_batch` writes and flushes to
+/// the OS cache; [`sync`](Self::sync) fsyncs it. The group-commit coordinator
+/// serializes normal appends; direct concurrent callers share the file mutex
+/// for writes and rollback. That mutex is held only on `spawn_blocking` threads,
+/// never across `.await`. The `Arc` lets those closures own the file handle.
 pub struct WalSegment {
     path: PathBuf,
     file: Arc<Mutex<File>>,
@@ -240,7 +225,9 @@ pub struct WalSegment {
     /// ONLY by `SegmentSet`; never treat the handle-local maximum as a durable
     /// cross-segment watermark.
     max_committed: AtomicU64,
-    /// A zero-version or undecodable record permanently pins this segment.
+    /// Lowest positive `commit_version` ever appended (zero means none).
+    min_positive_version: AtomicU64,
+    /// A zero-version record permanently pins this segment.
     retention_pin: AtomicBool,
     /// Running count of bytes written through `append_batch` (frame bytes
     /// only). Cheap rotation trigger — avoids a `metadata()` syscall on every
@@ -277,25 +264,10 @@ pub struct WalSegment {
 impl WalSegment {
     /// Open (creating if absent) an append-only segment at `path`.
     ///
-    /// Reopen watermark caveat (RV-WAL-48749F97): a bare open of an existing
-    /// non-empty segment starts with `max_committed = 0` and the retention
-    /// pin clear — the file is NOT scanned. The handle-local values cover only
-    /// frames appended through this handle plus anything restored by
-    /// [`crate::SegmentSet::open`] (which replays retained active frames and
-    /// calls `restore_retention`). Truncation eligibility is decided only by
-    /// `SegmentSet`; direct-open callers must not use [`Self::max_committed`]
-    /// as a durable cross-segment watermark.
-    ///
-    /// **Audit §1.9 / F2 #1 (Linux directory fsync):** the parent directory
-    /// is fsync'd on EVERY open — a newly-created segment OR a reopen of an
-    /// existing one — so the directory entry itself is durable. Without
-    /// this, on ext4/xfs a freshly-created segment can be missing from the
-    /// directory listing after power loss — even Synced-acked writes in it
-    /// are lost and replay won't see the file existed. `sync_all()` on the
-    /// file does NOT guarantee the directory entry is durable. A dir error
-    /// FAILS the open: a `synced` ack must never follow an unconfirmed
-    /// name. The barrier belongs to the open/recovery boundary, not to
-    /// `sync`. On Windows this is a no-op.
+    /// A bare reopen does not scan existing frames: handle-local watermarks
+    /// start empty and are restored by [`crate::SegmentSet::open`]. Every open
+    /// fsyncs the parent directory on Unix; failure aborts open so a synced ack
+    /// cannot rely on an unconfirmed directory entry. Windows uses a no-op.
     pub async fn open(path: PathBuf) -> DbResult<Self> {
         let p = path.clone();
         let (file, existing_len) = spawn_blocking(move || -> DbResult<(File, u64)> {
@@ -328,6 +300,7 @@ impl WalSegment {
             file: Arc::new(Mutex::new(file)),
             next_seq: AtomicU64::new(0),
             max_committed: AtomicU64::new(0),
+            min_positive_version: AtomicU64::new(0),
             retention_pin: AtomicBool::new(false),
             bytes_written: Arc::new(AtomicU64::new(existing_len)),
             poisoned: Arc::new(AtomicBool::new(false)),
@@ -347,29 +320,17 @@ impl WalSegment {
         })
     }
 
-    /// Append a batch of encoded payloads in ONE blocking round-trip,
-    /// flushing to the OS (level 2) but NOT fsync'ing. Returns the seq
-    /// assigned to the LAST entry. Sequence numbers are nonpersistent
-    /// per-handle ordinals, restart at zero on reopen, and may have gaps after
-    /// failed appends; they are not identifiers for persisted frames. An empty
-    /// batch returns the next ordinal instead. Batching amortises the spawn_blocking
-    /// hop across all concurrent committers funnelled by the leader.
+    /// Append validated encoded payloads in one blocking round-trip and flush
+    /// them to the OS cache (not fsync). Returns the last sequence; empty input
+    /// returns the next sequence and folds `max_version` into the watermark.
+    /// Sequence numbers are per-handle, nonpersistent ordinals and may gap
+    /// after errors. Each payload is size-checked, then fully decoded once
+    /// (including its supported header) before accounting or I/O; frames are
+    /// capped at 64 MiB.
     ///
-    /// Payloads must be [`WalEntryV2::encode`] output. Before sequence/version
-    /// accounting or any file mutation, the frame length, header AND body are
-    /// validated: a payload with a supported header that fails
-    /// [`WalEntryV2::decode`] is rejected with a typed error and nothing is
-    /// written or sequenced (a frame that replay would later hard-fail on must
-    /// never reach the file). Encoded payloads are limited to 64 MiB, matching
-    /// recovery's frame cap; older larger frames fail recovery without being
-    /// truncated.
-    ///
-    /// On a `write_all` failure (e.g. ENOSPC mid-write) the segment is
-    /// **quarantined**: the partial bytes are truncated back to the last
-    /// good frame boundary (`set_len(pre_batch_offset)`) and `poisoned` is
-    /// set so every subsequent append fails fast — forcing the leader to
-    /// rotate to a brand-new file instead of stranding later acked commits
-    /// behind an unreachable torn tail (audit §1.3).
+    /// A write failure rolls back to the prior frame boundary and poisons the
+    /// segment. If rollback itself fails, the file state is unknown and reopen
+    /// is required; otherwise the poisoned segment must still be rotated.
     pub async fn append_batch(
         &self,
         payloads: Arc<Vec<Vec<u8>>>,
@@ -382,6 +343,7 @@ impl WalSegment {
             )));
         }
         let mut payload_max = max_version;
+        let mut payload_min_positive = 0;
         let mut pinned = false;
         for payload in payloads.iter() {
             if payload.len() > MAX_FRAME_BYTES {
@@ -389,10 +351,15 @@ impl WalSegment {
                     "WalSegment payload exceeds {MAX_FRAME_BYTES}-byte frame limit"
                 )));
             }
-            WalEntryV2::validate_frame_header(payload)?;
             match WalEntryV2::decode(payload) {
                 Ok(entry) => {
                     payload_max = payload_max.max(entry.commit_version);
+                    if entry.commit_version > 0
+                        && (payload_min_positive == 0
+                            || entry.commit_version < payload_min_positive)
+                    {
+                        payload_min_positive = entry.commit_version;
+                    }
                     pinned |= entry.commit_version == 0;
                 }
                 Err(e) => {
@@ -415,8 +382,9 @@ impl WalSegment {
         let n = payloads.len() as u64;
         let last_seq = self.next_seq.fetch_add(n, Ordering::AcqRel) + n - 1;
         self.max_committed.fetch_max(payload_max, Ordering::AcqRel);
-        // Publish conservatively before dispatch; even a cancelled or failed
-        // write must never leave a possibly retained unversioned frame unpinned.
+        reserve_min_positive_atomic(&self.min_positive_version, payload_min_positive);
+        // Pin before dispatch: cancellation must not expose an unpinned v0
+        // frame while the detached blocking write is still running.
         if pinned {
             self.retention_pin.store(true, Ordering::Release);
         }
@@ -515,16 +483,40 @@ impl WalSegment {
         Ok(last_seq)
     }
 
-    /// Update the reopened segment's watermark from retained frame contents.
-    pub(crate) fn restore_retention(&self, max_version: u64, pinned: bool) {
+    /// Rebuilds handle-local metadata from retained frames; a bare open does
+    /// not scan an existing file.
+    pub(crate) fn restore_retention(
+        &self,
+        max_version: u64,
+        min_version: Option<u64>,
+        pinned: bool,
+    ) {
         self.max_committed.fetch_max(max_version, Ordering::AcqRel);
+        if let Some(minimum) = min_version {
+            self.reserve_min_positive(minimum);
+        }
         if pinned {
             self.retention_pin.store(true, Ordering::Release);
         }
     }
 
+    pub(crate) fn reserve_min_positive(&self, minimum: u64) {
+        reserve_min_positive_atomic(&self.min_positive_version, minimum);
+    }
+
+    pub(crate) fn min_positive_version(&self) -> Option<u64> {
+        if self.is_poisoned() && self.approx_len_bytes() == 0 && !self.rollback_unproven() {
+            return None;
+        }
+        match self.min_positive_version.load(Ordering::Acquire) {
+            0 => None,
+            minimum => Some(minimum),
+        }
+    }
+
     pub(crate) fn retention_pinned(&self) -> bool {
-        self.retention_pin.load(Ordering::Acquire)
+        !(self.is_poisoned() && self.approx_len_bytes() == 0 && !self.rollback_unproven())
+            && self.retention_pin.load(Ordering::Acquire)
     }
 
     /// Highest `commit_version` ever appended to this segment.
@@ -787,7 +779,21 @@ impl WalSegment {
         tolerate_permission_denied: bool,
         fail_open: bool,
     ) -> DbResult<Vec<WalEntryV2>> {
-        Self::replay_inner(path, sealed, tolerate_permission_denied, fail_open, false).await
+        Self::replay_inner(
+            path,
+            sealed,
+            tolerate_permission_denied,
+            fail_open,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Strictly replay one existing file, refusing missing or incomplete data.
+    /// Cancel-safe: yes; the blocking task only reads and may finish after cancellation.
+    pub(crate) async fn replay_path_strict(path: PathBuf) -> DbResult<Vec<WalEntryV2>> {
+        Self::replay_inner(path, true, false, false, false, true).await
     }
 
     /// Replay the segment from the start. Active incomplete tails are tolerated.
@@ -850,7 +856,7 @@ impl WalSegment {
         let fail_read = self.fail_next_replay_read.swap(false, Ordering::AcqRel);
         #[cfg(not(test))]
         let fail_read = false;
-        Self::replay_inner(self.path.clone(), false, false, fail_open, fail_read).await
+        Self::replay_inner(self.path.clone(), false, false, fail_open, fail_read, false).await
     }
 
     /// Like [`replay_sealed`](Self::replay_sealed) but for the startup path:
@@ -881,6 +887,7 @@ impl WalSegment {
         tolerate_permission_denied: bool,
         fail_open: bool,
         fail_read: bool,
+        missing_is_error: bool,
     ) -> DbResult<Vec<WalEntryV2>> {
         spawn_blocking(move || -> DbResult<Vec<WalEntryV2>> {
             #[cfg(not(test))]
@@ -898,6 +905,12 @@ impl WalSegment {
                 match opened {
                     Ok(f) => break f,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if missing_is_error {
+                            return Err(wal_io_error(
+                                format!("WalSegment strict replay open {path:?}"),
+                                e,
+                            ));
+                        }
                         return Ok(Vec::new());
                     }
                     Err(e) if is_transient_open_denial(&e) => {

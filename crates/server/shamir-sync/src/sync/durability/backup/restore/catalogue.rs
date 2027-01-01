@@ -69,6 +69,8 @@ pub(super) struct CapturedRepo {
     pub wal: (String, usize),
     /// The recorded point `V*`.
     pub v_star: u64,
+    /// First commit version required by the captured journal.
+    pub journal_from: Option<u64>,
 }
 
 impl CapturedRepo {
@@ -109,6 +111,7 @@ pub(super) struct ReplayJob {
     pub store_dir: PathBuf,
     pub wal_dir: PathBuf,
     pub v_star: u64,
+    pub journal_from: Option<u64>,
     pub scope: ReplayScope,
 }
 
@@ -361,6 +364,7 @@ pub(super) async fn prepare_staged_catalogue(
             store_dir: join_manifest_rel(stage, &repo.store_dir),
             wal_dir: join_manifest_rel(stage, &repo.wal.0),
             v_star: repo.v_star,
+            journal_from: repo.journal_from,
             scope,
         });
         if row_tuples.contains(&tuple) {

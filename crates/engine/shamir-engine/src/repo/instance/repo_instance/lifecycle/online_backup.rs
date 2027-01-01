@@ -134,6 +134,8 @@ fn map_admission(error: CommitAdmissionError) -> OnlineBackupError {
 pub struct SealHold {
     /// The sampled consistency position `V*`.
     position: u64,
+    /// Live WAL boundaries sampled while the barrier is held.
+    wal_bounds: Option<(u64, u64, Option<u64>)>,
     /// Monotonic instant the hold was CREATED (cap policy input) — kept
     /// distinct from the measured closed-window phase time.
     since: Instant,
@@ -149,6 +151,12 @@ impl SealHold {
     /// The sealed consistency position (`V*`, inclusive).
     pub fn position(&self) -> u64 {
         self.position
+    }
+
+    /// `(first_live_seq, active_seq, min_positive_version)` sampled while
+    /// this seal hold is active; `None` denotes an in-memory WAL.
+    pub fn backup_bounds(&self) -> Option<(u64, u64, Option<u64>)> {
+        self.wal_bounds
     }
 
     /// Monotonic instant the hold was CREATED (`now - this`; the cap
@@ -321,28 +329,21 @@ impl RepoInstance {
         if self.core.drainer().pause_held() {
             return Err(OnlineBackupError::HoldActive);
         }
-        // Lock order: gate close FIRST (the pause is never taken here).
-        // The body below only borrows the wrapper, so it can be dropped
-        // (or moved into a hold) after the body completes.
         let owner = self.barrier_owner(&CAPTURE_CLOSE_NANOS)?;
         let outcome: Result<u64, OnlineBackupError> = Box::pin(async {
             Self::fire_step("after_close");
             owner.wait_zero(BARRIER_ZERO_LEASE_CAP).await?;
             Self::fire_step("after_quiesce");
-            // NO repo write permit is held here — the ordinary drain paths
-            // acquire their own domain permits (hazard 1 is self-deadlock
-            // by the CALLER holding a permit; this caller holds none).
             self.drain_to_settled().await?;
             self.core.flush_all_history().await?;
-            let position = self
+            Ok(self
                 .core
                 .initialized_tx_gate()
                 .map(|gate| gate.last_committed())
-                .unwrap_or(0);
-            Ok(position)
+                .unwrap_or(0))
         })
         .await;
-        drop(owner); // fail-closed reopen + window record in every outcome
+        drop(owner);
         outcome
     }
 
@@ -415,7 +416,7 @@ impl RepoInstance {
         // Lock order: gate close FIRST, pause SECOND (below). The body
         // only borrows the wrapper so it can be moved into the hold.
         let owner = self.barrier_owner(&SEAL_CLOSE_NANOS)?;
-        let outcome: Result<(u64, DrainPauseGuard), OnlineBackupError> = Box::pin(async {
+        let outcome: Result<_, OnlineBackupError> = Box::pin(async {
             Self::fire_step("after_close");
             // Checkpoint before the zero-lease wait: a cancel that fires
             // at this seam must never even begin the quiesce wait.
@@ -458,15 +459,17 @@ impl RepoInstance {
                 .initialized_tx_gate()
                 .map(|gate| gate.last_committed())
                 .unwrap_or(0);
-            Ok((position, guard))
+            let bounds = self.wal_group().await?.backup_bounds();
+            Ok((position, bounds, guard))
         })
         .await;
-        outcome.map(|(position, guard)| {
+        outcome.map(|(position, wal_bounds, guard)| {
             // Move the wrapper WHOLESALE (same `owner`/`started`/`phase`)
             // into the hold; it keeps the gate closed and records the
             // window at the hold's drop.
             SealHold {
                 position,
+                wal_bounds,
                 since: Instant::now(),
                 // Field order IS the drop order (§B4: struct fields drop
                 // forward): pause released FIRST, gate reopened LAST.

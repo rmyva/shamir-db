@@ -537,6 +537,9 @@ struct BigWalPort {
 fn consistency_point() -> CapturedPoint {
     CapturedPoint {
         wal_position: 42,
+        first_segment: None,
+        active_segment: None,
+        journal_from: None,
         store_dir: "repos/main".to_string(),
         schema_version: 1,
     }

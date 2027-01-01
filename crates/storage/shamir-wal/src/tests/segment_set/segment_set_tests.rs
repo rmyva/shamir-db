@@ -235,11 +235,21 @@ async fn truncate_pins_v0_segment() {
     let before = set.replay().await.unwrap();
     assert_eq!(before.len(), 3);
 
-    // Huge truncate: the v=0 sealed segment must NOT be deleted (pin).
+    assert!(!set.has_truncatable(u64::MAX));
+    assert_eq!(set.truncation_lag_versions(u64::MAX), 0);
+    // The first segment's v=0 pin also keeps the later v=100 segment from
+    // being removed as an isolated candidate.
     set.truncate_below(u64::MAX).await.unwrap();
 
+    assert!(set.sealed_retained_bytes().await.unwrap() > 0);
+    assert!(!set.has_truncatable(u64::MAX));
+    assert_eq!(set.truncation_lag_versions(u64::MAX), 0);
+    assert_eq!(set.sealed_bytes_between(1, u64::MAX), 0);
+
     let after = set.replay().await.unwrap();
-    // The v=0 records survive (their segment is pinned).
+    // The front pin blocks all later sealed segments; a retention pass is a
+    // prefix operation, not an independent per-segment eligibility sweep.
+    assert_eq!(after.len(), 3);
     let v0_count = after.iter().filter(|e| e.commit_version == 0).count();
     assert!(
         v0_count >= 1,

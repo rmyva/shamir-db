@@ -26,6 +26,7 @@ use crate::sync::durability::backup::online::protocol::{
 use crate::sync::durability::backup::online::wal_capture::{
     CapturedPoint, OnlineBackupPort, PortError, RepoSource,
 };
+use shamir_wal::{SegmentSet, WalEntryV2};
 
 /// Unique per-test fixture root: a fresh empty tempdir, deleted when the
 /// returned path's directory is removed at the end of the test.
@@ -87,6 +88,8 @@ struct FaultPort {
     /// `capture_system_store` fails (step-B tail; the real adapter maps a
     /// facade failure here).
     fail_system_store: bool,
+    /// Optional real WAL boundaries: first segment, active segment, journal start and V*.
+    segment_bounds: Option<(u64, u64, u64, u64)>,
     pins_held: AtomicUsize,
     pins_released: AtomicUsize,
     events: Mutex<Vec<String>>,
@@ -108,6 +111,7 @@ impl FaultPort {
             remove_on_capture: None,
             fail_seal: false,
             fail_system_store: false,
+            segment_bounds: None,
             pins_held: AtomicUsize::new(0),
             pins_released: AtomicUsize::new(0),
             events: Mutex::new(Vec::new()),
@@ -157,11 +161,32 @@ impl FaultPort {
     }
 
     fn point(&self, repo: &str) -> CapturedPoint {
+        let (wal_position, first_segment, active_segment, journal_from) = match self.segment_bounds
+        {
+            Some((first, active, journal_from, wal_position)) => {
+                (wal_position, Some(first), Some(active), Some(journal_from))
+            }
+            None => (1, None, None, None),
+        };
         CapturedPoint {
-            wal_position: 1,
+            wal_position,
+            first_segment,
+            active_segment,
+            journal_from,
             store_dir: format!("repos/{repo}"),
             schema_version: 1,
         }
+    }
+
+    fn with_segment_bounds(
+        mut self,
+        first_segment: u64,
+        active_segment: u64,
+        journal_from: u64,
+        wal_position: u64,
+    ) -> Self {
+        self.segment_bounds = Some((first_segment, active_segment, journal_from, wal_position));
+        self
     }
 }
 
@@ -253,6 +278,70 @@ fn expect_failed(error: OnlineBackupError) -> (BackupStage, OnlineBackupFailure)
         OnlineBackupError::Failed { stage, source, .. } => (stage, source),
         other => panic!("expected Failed, got: {other:?}"),
     }
+}
+
+fn encoded_entry(version: u64) -> Vec<u8> {
+    WalEntryV2::new(version, 1, Vec::new())
+        .with_commit_version(version)
+        .encode()
+        .expect("encode WAL entry")
+}
+
+fn seed_real_wal(source: &Path, entries: Vec<Vec<u8>>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("WAL fixture runtime");
+    runtime.block_on(async {
+        let wal = SegmentSet::open(source.join("repos/alpha.shamirwal"), u64::MAX)
+            .await
+            .expect("open real segment set");
+        wal.append_batch(entries, 3)
+            .await
+            .expect("append WAL entries");
+        wal.sync().await.expect("sync WAL segment");
+    });
+}
+
+/// WAL preflight must reject a missing journal version before publication.
+#[test]
+fn wal_preflight_rejects_version_gap_without_publishing_backup() {
+    let source = temp_root("wal_gap_source");
+    let to = temp_root("wal_gap_to");
+    write_file(&source.join("repos/alpha/store.bin"), b"store");
+    seed_real_wal(&source, vec![encoded_entry(1), encoded_entry(3)]);
+    let port = FaultPort::single_repo(&source).with_segment_bounds(0, 0, 1, 3);
+
+    let (stage, failure) = expect_failed(run(&port, &source, &to).expect_err("gap must fail"));
+
+    assert_eq!(stage, BackupStage::Verifying);
+    assert!(
+        matches!(failure, OnlineBackupFailure::Verify(_)),
+        "journal gap must be a verification failure: {failure:?}"
+    );
+    assert_eq!(fs::read_dir(&to).expect("destination root").count(), 0);
+    assert!(!to.join("manifest.json").exists());
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&to);
+}
+
+/// A complete real WAL range passes preflight and is published.
+#[test]
+fn wal_preflight_accepts_complete_journal_range() {
+    let source = temp_root("wal_complete_source");
+    let to = temp_root("wal_complete_to");
+    write_file(&source.join("repos/alpha/store.bin"), b"store");
+    seed_real_wal(
+        &source,
+        vec![encoded_entry(1), encoded_entry(2), encoded_entry(3)],
+    );
+    let port = FaultPort::single_repo(&source).with_segment_bounds(0, 0, 1, 3);
+
+    let report = run(&port, &source, &to).expect("complete journal range must succeed");
+
+    assert!(report.dest_dir.join("manifest.json").is_file());
+    let _ = fs::remove_dir_all(&source);
+    let _ = fs::remove_dir_all(&to);
 }
 
 /// A pin-acquire failure at step A fails in `Preparing`, calls

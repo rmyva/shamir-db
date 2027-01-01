@@ -28,7 +28,7 @@
 
 use std::path::Path;
 
-use shamir_db::engine::db_instance::replay_to::replay_to;
+use shamir_db::engine::db_instance::replay_to::replay_to_with_journal_from;
 
 use super::catalogue::{self, CapturedRepo};
 use super::fjall_locks::recreate_staged_fjall_locks;
@@ -64,10 +64,11 @@ pub(super) fn run(stage: &Path, manifest: &ManifestV2) -> Result<Vec<String>, Re
                 super::wire_registry::validate_staged_wire_tables(&stage).await?;
                 let mut prepared = catalogue::prepare_staged_catalogue(&stage, &captured).await?;
                 for job in std::mem::take(&mut prepared.replay_jobs) {
-                    let report = Box::pin(replay_to(
+                    let report = Box::pin(replay_to_with_journal_from(
                         &job.store_dir,
                         &job.wal_dir,
                         job.v_star,
+                        job.journal_from,
                         job.scope,
                     ))
                     .await
@@ -164,6 +165,7 @@ fn captured_repos(manifest: &ManifestV2) -> Result<Vec<CapturedRepo>, RestoreErr
             store_dir: point.store_dir.clone(),
             wal,
             v_star: point.wal_position,
+            journal_from: point.journal_from,
         });
     }
     Ok(captured)

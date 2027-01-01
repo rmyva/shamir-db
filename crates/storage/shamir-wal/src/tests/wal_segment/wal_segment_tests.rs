@@ -423,6 +423,8 @@ async fn rv_wal_4470bef3_append_validation_is_atomic() {
             .await
             .is_err());
         assert_eq!(seg.max_committed(), 0);
+        assert_eq!(seg.min_positive_version(), None);
+        assert!(!seg.retention_pinned());
         assert_eq!(seg.approx_len_bytes(), 0);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         assert!(!seg.is_poisoned());
@@ -431,6 +433,39 @@ async fn rv_wal_4470bef3_append_validation_is_atomic() {
         seg.append_batch(Arc::new(vec![valid]), 10).await.unwrap(),
         0
     );
+    assert_eq!(seg.min_positive_version(), Some(10));
+}
+
+#[tokio::test]
+async fn append_batch_minimum_includes_positive_versions_around_zero() {
+    let dir = TempDir::new().unwrap();
+    let seg = WalSegment::open(seg_path(&dir)).await.unwrap();
+    let payloads = [entry(1, 20), entry(2, 0), entry(3, 7)]
+        .into_iter()
+        .map(|item| item.encode().unwrap())
+        .collect();
+
+    seg.append_batch(Arc::new(payloads), 20).await.unwrap();
+
+    assert_eq!(seg.min_positive_version(), Some(7));
+    assert!(seg.retention_pinned());
+}
+
+#[tokio::test]
+async fn failed_first_append_does_not_keep_retention_metadata() {
+    let dir = TempDir::new().unwrap();
+    let seg = WalSegment::open(seg_path(&dir)).await.unwrap();
+    let payloads = [entry(1, 7), entry(2, 0)]
+        .into_iter()
+        .map(|item| item.encode().unwrap())
+        .collect();
+    seg.inject_partial_write_failure(1);
+
+    assert!(seg.append_batch(Arc::new(payloads), 7).await.is_err());
+    assert_eq!(seg.approx_len_bytes(), 0);
+    assert_eq!(seg.min_positive_version(), None);
+    assert!(!seg.retention_pinned());
+    assert_eq!(seg.max_committed(), 7);
 }
 
 #[tokio::test]

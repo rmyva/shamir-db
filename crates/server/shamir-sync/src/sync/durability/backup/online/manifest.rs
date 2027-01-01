@@ -27,6 +27,13 @@ pub enum BackupKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoConsistency {
     pub wal_position: u64,
+    /// First live WAL segment captured for this repo. Absent in legacy manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_segment: Option<u64>,
+    /// First positive WAL commit version represented, or `wal_position + 1`
+    /// when the retained WAL contains no positive versions. Absent means legacy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_from: Option<u64>,
     pub store_dir: String,
     pub schema_version: u32,
 }

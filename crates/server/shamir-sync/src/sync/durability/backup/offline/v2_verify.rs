@@ -251,10 +251,9 @@ pub(super) fn verify_decoded_manifest_v2(
     }
 
     // WAL listing: canonical segment/sidecar names per repo, contiguity
-    // from zero, per-segment re-hash, sidecar presence, bijection between
-    // the captured repos and the listed wal dirs, no empty listing, no
-    // omitted direct numeric `.wal` file on disk, no duplicate wal dir /
-    // repo.
+    // from the recorded first live segment (zero for legacy), per-segment
+    // re-hash, sidecar presence, captured-repo bijection, no empty listing,
+    // no omitted direct numeric `.wal` file on disk, no duplicate dir/repo.
     if let Some(wal) = &decoded.wal {
         let mut seen_dirs = BTreeSet::new();
         let mut seen_repos = BTreeSet::new();
@@ -273,8 +272,33 @@ pub(super) fn verify_decoded_manifest_v2(
                 });
             }
             let mut declared_wal_names = BTreeSet::new();
-            for (expected_seq, segment) in dir.segments.iter().enumerate() {
-                let expected_seq = expected_seq as u64;
+            let point = decoded
+                .consistency
+                .as_ref()
+                .and_then(|consistency| consistency.per_repo.get(&dir.repo));
+            let expected_first = point.and_then(|point| point.first_segment).unwrap_or(0);
+            if point.is_some_and(|point| {
+                point.journal_from.is_some_and(|from| {
+                    from == 0
+                        || (from > point.wal_position
+                            && point.wal_position.checked_add(1) != Some(from))
+                })
+            }) {
+                return Err(BackupError::ManifestInvalid(format!(
+                    "impossible WAL boundaries for repo {}",
+                    dir.repo
+                )));
+            }
+            for (index, segment) in dir.segments.iter().enumerate() {
+                let offset = u64::try_from(index).map_err(|_| {
+                    BackupError::ManifestInvalid("WAL segment count exceeds u64".into())
+                })?;
+                let expected_seq = expected_first.checked_add(offset).ok_or_else(|| {
+                    BackupError::ManifestInvalid(format!(
+                        "WAL sequence boundary overflows for repo {}",
+                        dir.repo
+                    ))
+                })?;
                 if segment.seq != expected_seq {
                     return Err(BackupError::WalSeqGap {
                         repo: dir.repo.clone(),

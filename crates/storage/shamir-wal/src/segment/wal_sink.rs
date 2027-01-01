@@ -398,6 +398,16 @@ impl WalSink {
         }
     }
 
+    /// File-backed backup retention bounds: first live seq, active seq and
+    /// minimum positive version across every survivor. Memory sinks have no
+    /// on-disk segment bounds and return `None`.
+    pub fn backup_bounds(&self) -> Option<(u64, u64, Option<u64>)> {
+        match self {
+            Self::File(segset) => Some(segset.backup_bounds()),
+            Self::Mem(_) => None,
+        }
+    }
+
     /// Highest `commit_version` ever appended through this sink (monotonic).
     /// Drives F6 segment-level / frame-level truncation.
     pub fn max_committed(&self) -> u64 {
@@ -435,7 +445,8 @@ impl WalSink {
     /// (relatively expensive) history-flush + truncate in the drainer so it
     /// fires only on a segment/frame boundary, never per-commit (I2).
     ///
-    /// `File`: any unpinned sealed segment with `0 < max_version <= durable`.
+    /// `File`: eligible sealed segments in a contiguous prefix, each with
+    /// `0 < max_version <= durable`.
     /// `Mem`: any frame with `0 < v <= durable`.
     pub fn has_truncatable(&self, durable: u64) -> bool {
         match self {
@@ -451,7 +462,8 @@ impl WalSink {
         }
     }
 
-    /// See [`SegmentSet::sealed_bytes_between`].
+    /// See [`SegmentSet::sealed_bytes_between`]; eligibility is restricted to
+    /// the contiguous front prefix.
     pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
         match self {
             Self::File(segset) => segset.sealed_bytes_between(from, through),
@@ -487,8 +499,8 @@ impl WalSink {
         }
     }
 
-    /// Distance from `durable_version` to the oldest reclaimable-but-retained
-    /// sealed segment boundary (0 when nothing is truncatable).
+    /// Distance from `durable_version` to the oldest eligible segment in the
+    /// contiguous sealed prefix (0 when nothing is truncatable).
     pub(crate) fn truncation_lag_versions(&self, durable_version: u64) -> u64 {
         match self {
             Self::File(segset) => segset.truncation_lag_versions(durable_version),

@@ -79,6 +79,8 @@ fn consistency_section() -> ConsistencySection {
             "repo".to_owned(),
             RepoConsistency {
                 wal_position: 0,
+                first_segment: None,
+                journal_from: None,
                 store_dir: "store".to_owned(),
                 schema_version: 0,
             },

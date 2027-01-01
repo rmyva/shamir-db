@@ -19,8 +19,17 @@ fn rv_wal_cc3131a9_sparse_sidecar_with_trailing_bytes_is_rejected() {
 fn roundtrip_encode_decode() {
     for v in [0u64, 1, 42, u64::MAX, 1 << 40] {
         let bytes = encode(v, false);
-        assert_eq!(decode(&bytes), Some((v, Some(false))), "roundtrip for {v}");
-        assert_eq!(decode(&encode(v, true)), Some((v, Some(true))));
+        assert_eq!(
+            decode(&bytes),
+            Some(crate::segment_meta::MetaProbe {
+                max_version: v,
+                pinned: Some(false),
+                min_version: (v > 0).then_some(v),
+                has_min_version: true,
+            }),
+            "roundtrip for {v}"
+        );
+        assert_eq!(decode(&encode(v, true)).unwrap().pinned, Some(true));
     }
 }
 
@@ -35,8 +44,34 @@ fn decode_rejects_bad_magic() {
 fn decode_rejects_bad_version() {
     // Unknown versions must fall back to replay.
     let mut bytes = encode(99, false);
-    bytes[4] = 4;
+    bytes[4] = 3;
     assert_eq!(decode(&bytes), None);
+}
+
+#[test]
+fn decode_rejects_positive_max_without_positive_minimum() {
+    assert_eq!(
+        decode(&crate::segment_meta::encode_with_min(42, None, false)),
+        None
+    );
+    assert_eq!(
+        decode(&crate::segment_meta::encode_with_min(42, Some(43), false)),
+        None
+    );
+}
+
+#[test]
+fn wmt3_decodes_as_seal_marker_and_requires_minimum_fallback() {
+    let bytes = crate::segment_meta::encode_wmt3(42, true);
+    assert_eq!(
+        decode(&bytes),
+        Some(crate::segment_meta::MetaProbe {
+            max_version: 42,
+            pinned: Some(true),
+            min_version: None,
+            has_min_version: false,
+        })
+    );
 }
 
 #[test]

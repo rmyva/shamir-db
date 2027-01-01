@@ -60,6 +60,7 @@ fn pinned_real_data_root_entries_are_refused_and_match_production() {
             store_dir: format!("{name}/repo"),
             wal: (format!("wal-{name}/wal"), 0),
             v_star: 0,
+            journal_from: None,
         };
         assert!(
             super::super::catalogue::reject_reserved_store_route(&repo).is_err(),
@@ -79,6 +80,7 @@ fn pinned_real_data_root_entries_are_refused_and_match_production() {
             store_dir: format!("{name}/repo"),
             wal: (format!("wal-{name}/wal"), 0),
             v_star: 0,
+            journal_from: None,
         };
         assert!(
             super::super::catalogue::reject_reserved_store_route(&repo).is_ok(),
@@ -101,6 +103,7 @@ fn reserved_store_components_match_shared_names_exactly() {
             store_dir: format!("{name}/repo"),
             wal: (format!("wal-{name}/wal"), 0),
             v_star: 0,
+            journal_from: None,
         };
         assert!(super::super::catalogue::reject_reserved_store_route(&repo)
             .unwrap_err()
@@ -118,6 +121,7 @@ fn store_route_accepts_ordinary_and_case_variant_components() {
         store_dir: "ordinary/repo".into(),
         wal: ("ordinary/wal".into(), 0),
         v_star: 0,
+        journal_from: None,
     };
     assert!(super::super::catalogue::reject_reserved_store_route(&repo).is_ok());
     let case_variant = super::super::catalogue::CapturedRepo {
@@ -139,6 +143,7 @@ fn default_main_route_exception_is_exact() {
         store_dir: "shamir_db_default_main.redb".into(),
         wal: ("shamir_db_default_main.redb.shamirwal".into(), 0),
         v_star: 0,
+        journal_from: None,
     };
     assert!(super::super::catalogue::reject_reserved_store_route(&exact).is_ok());
     assert!(super::super::catalogue::reject_reserved_wal_dir(
@@ -197,6 +202,7 @@ fn wal_route_reserved_components_are_literal_and_case_sensitive() {
         store_dir: "ordinary/store".into(),
         wal: ("users/wal".into(), 0),
         v_star: 0,
+        journal_from: None,
     };
     // A normalized comparison would wrongly reject the case variant used by server-produced routes.
     for name in shamir_db::RESERVED_DB_NAMES {

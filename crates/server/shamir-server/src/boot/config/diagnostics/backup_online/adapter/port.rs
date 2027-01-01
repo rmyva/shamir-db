@@ -739,6 +739,9 @@ impl OnlineBackupPort for EngineBackupPort {
                 })?;
         Ok(CapturedPoint {
             wal_position: position,
+            first_segment: None,
+            active_segment: None,
+            journal_from: None,
             store_dir: self.store_dir_for(repo),
             schema_version: 0,
         })
@@ -792,8 +795,41 @@ impl OnlineBackupPort for EngineBackupPort {
         };
         self.run.set_stage(stage_hint::SEALING);
         let hold = self.seal_bridge(repo, instance, deadline, cancel)?;
+        let position = hold.position();
+        let bounds = hold.backup_bounds();
+        let (first_segment, active_segment, min_positive) = match bounds {
+            Some(bounds) => bounds,
+            None => {
+                return Err(PortError::Seal {
+                    repo: repo.to_string(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "file-backed repository has no WAL backup bounds",
+                    ),
+                });
+            }
+        };
+        let journal_from = match min_positive.or_else(|| position.checked_add(1)) {
+            Some(from)
+                if from > 0 && (from <= position || position.checked_add(1) == Some(from)) =>
+            {
+                from
+            }
+            _ => {
+                return Err(PortError::Seal {
+                    repo: repo.to_string(),
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "impossible WAL version boundary",
+                    ),
+                });
+            }
+        };
         let point = CapturedPoint {
-            wal_position: hold.position(),
+            wal_position: position,
+            first_segment: Some(first_segment),
+            active_segment: Some(active_segment),
+            journal_from: Some(journal_from),
             store_dir: self.store_dir_for(repo),
             schema_version: 0,
         };

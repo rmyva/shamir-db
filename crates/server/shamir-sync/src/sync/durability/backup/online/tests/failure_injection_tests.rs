@@ -254,6 +254,9 @@ impl OnlineBackupPort for InjectPort {
         }
         Ok(CapturedPoint {
             wal_position: 1,
+            first_segment: None,
+            active_segment: None,
+            journal_from: None,
             store_dir: format!("repos/{repo}"),
             schema_version: 1,
         })
@@ -283,6 +286,9 @@ impl OnlineBackupPort for InjectPort {
         }
         Ok(CapturedPoint {
             wal_position: 2,
+            first_segment: None,
+            active_segment: None,
+            journal_from: None,
             store_dir: format!("repos/{repo}"),
             schema_version: 1,
         })

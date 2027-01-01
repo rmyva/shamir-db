@@ -1,4 +1,4 @@
-//! Protocol state machine tests over a plain-directory port (CI only).
+//! Protocol state-machine tests over the plain-directory port.
 use crate::sync::durability::backup::online::copy_engine::{
     test_seams::{self, SeamGuard},
     CopyOptions,
@@ -53,9 +53,7 @@ type Hook = Box<dyn Fn() + Send>;
 /// Recorded seal/end_seal ordering over the run (design 1d (b)).
 type Events = Mutex<Vec<String>>;
 
-/// Port over plain directories; capture/seal hooks inject mid-protocol
-/// mutations and cancellations. Pin acquire/release are counted; seal and
-/// end_seal calls are recorded in order.
+/// Plain-directory port with hooks for protocol events.
 pub(super) struct TestPort {
     repos: Vec<RepoSource>,
     pins_held: AtomicUsize,
@@ -64,6 +62,7 @@ pub(super) struct TestPort {
     on_seal: Mutex<Option<Hook>>,
     on_end_seal: Mutex<Option<Hook>>,
     events: Events,
+    segment_bounds: Option<(Option<u64>, Option<u64>)>,
 }
 
 impl TestPort {
@@ -89,6 +88,7 @@ impl TestPort {
             on_seal: Mutex::new(None),
             on_end_seal: Mutex::new(None),
             events: Mutex::new(Vec::new()),
+            segment_bounds: None,
         }
     }
     fn seal_events(&self) -> Vec<String> {
@@ -110,6 +110,14 @@ impl TestPort {
     }
     fn with_end_seal_hook(self, hook: impl Fn() + Send + 'static) -> Self {
         *self.on_end_seal.lock().expect("lock") = Some(Box::new(hook));
+        self
+    }
+    fn with_segment_bounds(
+        mut self,
+        first_segment: Option<u64>,
+        active_segment: Option<u64>,
+    ) -> Self {
+        self.segment_bounds = Some((first_segment, active_segment));
         self
     }
     pub(super) fn source_with_data(source: &Path) {
@@ -143,7 +151,10 @@ impl OnlineBackupPort for TestPort {
             hook();
         }
         Ok(CapturedPoint {
-            wal_position: 1,
+            wal_position: self.segment_bounds.map_or(1, |_| 2),
+            first_segment: self.segment_bounds.and_then(|bounds| bounds.0),
+            active_segment: self.segment_bounds.and_then(|bounds| bounds.1),
+            journal_from: self.segment_bounds.map(|_| 3),
             store_dir: format!("repos/{repo}"),
             schema_version: 1,
         })
@@ -160,7 +171,10 @@ impl OnlineBackupPort for TestPort {
             hook();
         }
         Ok(CapturedPoint {
-            wal_position: 2,
+            wal_position: self.segment_bounds.map_or(2, |_| 3),
+            first_segment: self.segment_bounds.and_then(|bounds| bounds.0),
+            active_segment: self.segment_bounds.and_then(|bounds| bounds.1),
+            journal_from: self.segment_bounds.map(|_| 4),
             store_dir: format!("repos/{repo}"),
             schema_version: 1,
         })
@@ -217,6 +231,28 @@ fn full_run_produces_a_verifiable_snapshot() {
     let report = run(&port, &source, &to, &cancel).expect("run");
     assert!(report.dest_dir.join("manifest.json").is_file());
     assert!(report.dest_dir.join("backup.meta.json").is_file());
+    let raw = fs::read_to_string(report.dest_dir.join("manifest.json")).expect("manifest");
+    assert!(
+        !raw.contains("\"first_segment\""),
+        "legacy bound stays absent"
+    );
+    assert!(
+        !raw.contains("\"journal_from\""),
+        "legacy journal bound stays absent"
+    );
+    let decoded = manifest::decode(&raw).expect("decode manifest");
+    let alpha = decoded
+        .consistency
+        .as_ref()
+        .expect("consistency")
+        .per_repo
+        .get("alpha")
+        .expect("alpha");
+    assert_eq!(
+        alpha.first_segment, None,
+        "legacy port has no segment bound"
+    );
+    assert_eq!(alpha.journal_from, None, "legacy port has no journal bound");
     let meta = fs::read_to_string(report.dest_dir.join("backup.meta.json")).expect("meta");
     assert!(meta.contains("\"encryption\": \"none\""));
     verify_manifest(&report.dest_dir).expect("snapshot must self-verify");
@@ -477,10 +513,6 @@ fn byte_cap_exceeded_fails_closed_and_cleans_up() {
     let source = temp_dir("cap_source");
     let to = temp_dir("cap_to");
     TestPort::source_with_data(&source);
-    // Non-vacuous oracle: alpha's store CHANGES at the seal barrier, so
-    // the seal re-copy must actually write (> 1 byte) and the cap of
-    // one byte must trip. With an unchanged source the re-copy pass
-    // would skip every file and the cap could never fire.
     let store = source.join("repos/alpha/store.bin");
     let port = TestPort::two_repos(&source).with_seal_hook(move || {
         fs::write(&store, b"mutated-at-seal").expect("mutate store at seal");
@@ -517,9 +549,6 @@ fn byte_cap_exceeded_fails_closed_and_cleans_up() {
 
 #[test]
 fn unchanged_sources_complete_even_under_a_one_byte_cap() {
-    // The cap fires only on re-copy WRITES: with no seal-barrier change
-    // the re-copy pass skips every file and the run completes even at
-    // one byte — the two-sided baseline for the cap-trip test above.
     let source = temp_dir("cap_untouched_source");
     let to = temp_dir("cap_untouched_to");
     TestPort::source_with_data(&source);
@@ -570,18 +599,11 @@ fn clock_cap_exceeded_fails_closed() {
     let _ = fs::remove_dir_all(&to);
 }
 
-// --- Corrective-delta (seal re-copy) regression tests -----------------
-//
-// These use only the existing seams: the `TestPort` capture/seal/end_seal
-// hooks and `copy_engine::test_seams` (`after_first_write` fires per
-// completed chunk write, including the gated seal re-copy). A test-local
-// `SealScope.active` flag scopes observation to the seal re-copy pass:
-// set by the seal hook, cleared by the end_seal hook.
-/// Copy-engine chunk size: every `after_first_write` fire is one chunk.
+// Corrective-delta seal re-copy tests.
+/// Copy-engine chunk size; each write seam represents one chunk.
 const CHUNK: u64 = 1024 * 1024;
 
-/// Deterministic content strictly larger than two chunks: the byte cap
-/// below admits exactly the FIRST chunk and must trip DURING the second.
+/// Content exceeding two chunks so the cap fails during chunk two.
 fn big_store_bytes() -> Vec<u8> {
     let capacity = 2 * CHUNK as usize + 4096;
     let mut bytes = Vec::with_capacity(capacity);
@@ -591,8 +613,7 @@ fn big_store_bytes() -> Vec<u8> {
     bytes
 }
 
-/// Shared observation state of the seal re-copy: the active flag (set at
-/// the seal barrier, cleared at end_seal) and the per-chunk write log.
+/// Seal-phase flag and per-chunk write log.
 struct SealScope {
     active: Arc<AtomicBool>,
     writes: Arc<Mutex<Vec<String>>>,
@@ -618,7 +639,7 @@ impl SealScope {
     }
 }
 
-/// Registers the write-observation seam scoped to `scope`'s seal phase.
+/// Registers the chunk-write observation seam.
 fn observe_writes(scope: &SealScope) -> SeamGuard {
     let active = Arc::clone(&scope.active);
     let writes = Arc::clone(&scope.writes);
@@ -660,10 +681,7 @@ fn seal_recopy_of_a_new_big_file_is_capped_during_the_second_chunk() {
     let big = big_store_bytes();
     let store = source.join("repos/alpha/store.bin");
     let scope = SealScope::new();
-    // First-pass unchanged assertion + corrective delta, both through
-    // the per-repo seal hook: at the seal barrier the live source STILL
-    // holds the pre-point bytes the first passes copied, then the hook
-    // replaces the same-path store file with the >2-chunk content.
+    // Mutate the copied store at the seal barrier and observe the recopy.
     let store_for_hook = store.clone();
     let big_for_hook = big.clone();
     let first_pass_store_unchanged = Arc::new(AtomicBool::new(false));
@@ -679,7 +697,6 @@ fn seal_recopy_of_a_new_big_file_is_capped_during_the_second_chunk() {
         .with_end_seal_hook(scope.clear_active());
     let _seam = observe_writes(&scope);
     let cancel = CancelFlag::default();
-    // Cap admits the ~11 bytes of the WAL re-pass plus exactly ONE chunk.
     let cap = SealRecopyCap {
         max_bytes: Some(CHUNK + 512),
         max_seconds: None,
@@ -697,7 +714,6 @@ fn seal_recopy_of_a_new_big_file_is_capped_during_the_second_chunk() {
         matches!(failure, OnlineBackupFailure::RecopyCap(_)),
         "cap failure must be the source error, got {failure:?}"
     );
-    // First pass copied the unchanged WAL and store exactly once each.
     assert!(
         first_pass_store_unchanged.load(Ordering::SeqCst),
         "seal hook must observe the first-pass source unchanged"
@@ -713,15 +729,11 @@ fn seal_recopy_of_a_new_big_file_is_capped_during_the_second_chunk() {
         1,
         "first pass must copy the store once"
     );
-    // The corrective delta was capped DURING the second chunk: exactly
-    // the first chunk of the big file reached the destination.
     assert_eq!(
         count_containing(&log, "seal", "repos/alpha/store.bin"),
         1,
         "exactly the first chunk may be copied before the cap trips, log {log:?}"
     );
-    // Fail-closed cleanup: no output, pins released, hold ended, and
-    // the live source keeps the corrective delta untouched.
     assert_eq!(fs::read_dir(&to).expect("to dir").count(), 0);
     assert_eq!(port.pins_released.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -756,11 +768,6 @@ fn wal_cut_staged_snapshot_excludes_frames_appended_after_end_seal() {
     let wal_for_hook = source.join("repos/alpha.shamirwal/00000000.wal");
     let seal_for_hook = source.join("repos/alpha.shamirwal/00000000.wal");
     let post_for_hook = post_point.to_vec();
-    // The writer appends AT the seal barrier (F1) and again ONLY from
-    // end_seal (F2): while the hold is live, nothing can append; the
-    // moment end_seal drops the hold, the writer lands its frames on
-    // the LIVE wal. Because the wal CHANGES at the seal barrier, the
-    // staged snapshot can hold F1 only if the seal re-copy re-reads it.
     let port = TestPort::single_repo(&source)
         .with_seal_hook(move || {
             let mut live = fs::OpenOptions::new()
@@ -775,8 +782,6 @@ fn wal_cut_staged_snapshot_excludes_frames_appended_after_end_seal() {
                 .open(&wal_for_hook)
                 .expect("open live wal");
             live.write_all(&post_for_hook).expect("append post-point");
-            // Staged snapshot: the sole timestamp dir under `to`, already
-            // final for this repo (the re-copy completed before end_seal).
             let snapshot = fs::read_dir(&to_for_hook)
                 .expect("to dir")
                 .filter_map(|entry| entry.ok())
@@ -789,23 +794,16 @@ fn wal_cut_staged_snapshot_excludes_frames_appended_after_end_seal() {
         });
     let cancel = CancelFlag::default();
     let report = run(&port, &source, &to, &cancel).expect("run must succeed");
-    // The hold WAS live through the WAL re-copy pass: the staged
-    // snapshot holds exactly the seal-barrier frames. If the re-copy
-    // were skipped, the staged bytes would still be the first-pass F0.
     assert_eq!(
         staged.lock().expect("lock").as_deref(),
         Some(&at_seal[..]),
         "staged bytes must be the seal-barrier content, not pre-seal F0"
     );
-    // ...while the live source contains them.
     let live = fs::read(source.join("repos/alpha.shamirwal/00000000.wal")).expect("live wal");
     assert!(
         live.ends_with(post_point),
         "live source must contain the post-point frames"
     );
-    // The manifest defines the snapshot from the STAGED bytes, never
-    // from the live file: the recorded segment hash is the seal-time
-    // digest (real content hashes — no fake version-field check).
     let expected_hash = hex_digest(at_seal);
     let manifest = fs::read_to_string(report.dest_dir.join("manifest.json")).expect("manifest");
     assert!(
@@ -842,11 +840,8 @@ fn clock_cap_trips_mid_copy_through_the_monotonic_seam() {
             active_for_hook.store(true, Ordering::SeqCst);
         })
         .with_end_seal_hook(scope.clear_active());
-    // Deterministic in-flight clock: once the FIRST chunk of the
-    // corrective delta has landed, the gate's monotonic reads report an
-    // instant two hours past the real clock — far beyond the 1-hour
-    // deadline taken before the seal barrier. No sleeps. One combined
-    // hook records the seal-phase chunk writes AND shifts the clock.
+    // Inject a clock jump after the first corrective chunk; no sleeps.
+    // The test seam records writes and advances the monotonic clock.
     let shifted = Arc::new(AtomicBool::new(false));
     let _seam = {
         let active = Arc::clone(&scope.active);
@@ -913,6 +908,39 @@ fn clock_cap_trips_mid_copy_through_the_monotonic_seam() {
 }
 
 #[test]
+fn wal_segment_boundary_requires_complete_sealed_range() {
+    for omitted in [None, Some(4), Some(5), Some(6)] {
+        let source = TempDir::new().expect("source");
+        let to = TempDir::new().expect("backup root");
+        write_file(&source.path().join("repos/alpha/store.bin"), b"store");
+        for seq in 4..=6 {
+            if Some(seq) != omitted {
+                let name = format!("repos/alpha.shamirwal/{seq:08}.wal");
+                write_file(&source.path().join(name), b"");
+            }
+        }
+        let port = TestPort::single_repo(source.path()).with_segment_bounds(Some(4), Some(6));
+        match run(&port, source.path(), to.path(), &CancelFlag::default()) {
+            Ok(report) => {
+                assert_eq!(omitted, None, "a missing segment must fail verification");
+                verify_manifest(&report.dest_dir).expect("complete range must verify");
+            }
+            Err(error) => {
+                assert!(omitted.is_some(), "complete range must succeed: {error:?}");
+                assert!(matches!(
+                    error,
+                    OnlineBackupError::Failed {
+                        stage: BackupStage::Verifying,
+                        source: OnlineBackupFailure::Verify(_),
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn panic_mid_seal_recopy_ends_the_open_seal_hold_on_unwind() {
     let source = temp_dir("panic_hold_source");
     let to = temp_dir("panic_hold_to");
@@ -939,25 +967,20 @@ fn panic_mid_seal_recopy_ends_the_open_seal_hold_on_unwind() {
     let cancel = CancelFlag::default();
     let error = catch_unwind(AssertUnwindSafe(|| run(&port, &source, &to, &cancel)))
         .expect_err("the injected panic must propagate");
-    // No panic-hook swapping (it races with parallel tests and swallows
-    // other failures' diagnostics): the payload itself must be the
-    // injected sentinel.
+    // The injected panic payload is the sentinel; no global panic-hook swap.
     let message = error
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| error.downcast_ref::<String>().map(String::as_str))
         .expect("panic payload must be a string");
     assert_eq!(message, "injected unwind mid-chunk");
-    // The RAII seal hold must have ended on the unwind path — the
-    // per-repo guards of `run_steps` drop before the run cleanup.
+    // The RAII seal and run guards close the hold, remove partial output,
+    // and release pins on unwind.
     assert_eq!(
         port.seal_events(),
         vec!["seal:alpha".to_string(), "end_seal:alpha".to_string()],
         "the open hold must be ended by the guard's Drop during unwind"
     );
-    // The RAII run cleanup must ALSO have run on the unwind path: the
-    // owned partial output directory is removed and the pins released —
-    // exactly once, no double release, no double panic.
     assert_eq!(port.pins_held.load(Ordering::SeqCst), 1);
     assert_eq!(port.pins_released.load(Ordering::SeqCst), 1);
     assert_eq!(

@@ -508,8 +508,173 @@ fn captured_orphan_wal_is_replayed_strictly_on_tampered_point() {
     .expect("test thread");
 }
 
-/// The recorded captured point (`wal_position`) of `app/main` in the
-/// snapshot's manifest.
+#[test]
+fn removed_wal_prefix_restores_rows_and_keeps_the_active_suffix() {
+    cleaned_wal_snapshot_restores(false);
+}
+
+#[test]
+fn fully_cleaned_empty_active_restores_rows_and_accepts_a_new_write() {
+    cleaned_wal_snapshot_restores(true);
+}
+
+fn cleaned_wal_snapshot_restores(fully_cleaned: bool) {
+    on_big_stack(move || {
+        let fixture = Fixture::new_with_tiny_wal();
+        let repo = fixture
+            .db
+            .get_db("app")
+            .expect("app database")
+            .get_repo("main")
+            .expect("main repo");
+        let gate = fixture
+            .runtime
+            .block_on(super::fixture::bounded("tx gate", repo.tx_gate()))
+            .expect("tx gate");
+        let wal = fixture
+            .runtime
+            .block_on(super::fixture::bounded("repo WAL", repo.repo_wal()))
+            .expect("repo WAL");
+        let _pin = fixture
+            .runtime
+            .block_on(super::fixture::bounded(
+                "truncate pin",
+                repo.acquire_truncation_pin(0),
+            ))
+            .expect("truncate pin");
+        for row in ["clean_a", "clean_b", "clean_c"] {
+            fixture.insert_probe_row(row);
+        }
+
+        let latest_floor = gate.last_committed();
+        let keep_latest = if fully_cleaned {
+            None
+        } else {
+            Some(
+                fixture
+                    .runtime
+                    .block_on(super::fixture::bounded(
+                        "retain final WAL version",
+                        repo.acquire_truncation_pin(latest_floor),
+                    ))
+                    .expect("retain final WAL version"),
+            )
+        };
+        drop(_pin);
+        fixture
+            .runtime
+            .block_on(super::fixture::bounded(
+                "seed the production drainer and clean WAL",
+                async {
+                    let _ = wal.recover().await?;
+                    repo.drainer().drain_all(repo.core()).await?;
+                    Ok::<(), DbError>(())
+                },
+            ))
+            .expect("finished WAL cleanup");
+        let (first_live, active, min_positive) = fixture
+            .runtime
+            .block_on(super::fixture::bounded("WAL bounds", async {
+                Ok::<_, DbError>(repo.wal_group().await?.backup_bounds())
+            }))
+            .expect("WAL bounds")
+            .expect("file-backed WAL bounds");
+        assert!(first_live > 0, "a sealed WAL prefix must have been removed");
+        assert!(
+            first_live <= active,
+            "active segment is in the live WAL range"
+        );
+        let recovered = fixture
+            .runtime
+            .block_on(super::fixture::bounded("read cleaned WAL", wal.recover()))
+            .expect("read cleaned WAL");
+        if fully_cleaned {
+            assert_eq!(first_live, active, "only the active segment remains");
+            assert_eq!(min_positive, None, "the surviving active segment is empty");
+            assert!(recovered.is_empty(), "the surviving active WAL is empty");
+        } else {
+            assert!(
+                first_live < active,
+                "one kept WAL entry remains in the active suffix"
+            );
+            assert_eq!(min_positive, Some(latest_floor));
+            assert_eq!(
+                recovered.iter().map(|entry| entry.commit_version).max(),
+                Some(latest_floor),
+                "the last committed version remains in the suffix"
+            );
+        }
+
+        let snapshot = fixture.capture_snapshot_after_retention();
+        drop(keep_latest);
+        snapshot.assert_verifies();
+        let raw = fs::read_to_string(snapshot.dir.join("manifest.json")).expect("manifest");
+        let manifest = manifest::decode(&raw).expect("decode manifest");
+        let consistency = manifest.consistency.expect("online consistency");
+        let point = consistency.per_repo.get("app/main").expect("captured repo");
+        assert!(point.wal_position > 0);
+        assert_eq!(point.first_segment, Some(first_live));
+        assert!(
+            point.journal_from.is_some(),
+            "the captured V* has retained-journal provenance"
+        );
+        if fully_cleaned {
+            assert_eq!(point.journal_from, point.wal_position.checked_add(1));
+        }
+        let wal_section = manifest.wal.expect("online WAL section");
+        let wal_dir_entry = wal_section
+            .dirs
+            .into_iter()
+            .find(|dir| dir.repo == "app/main")
+            .expect("repo WAL listing");
+        let expected_segments: Vec<u64> = if fully_cleaned {
+            vec![active]
+        } else {
+            (first_live..=active).collect()
+        };
+        let actual_segments: Vec<u64> = wal_dir_entry
+            .segments
+            .iter()
+            .map(|segment| segment.seq)
+            .collect();
+        assert!(
+            actual_segments == expected_segments,
+            "snapshot WAL segments {actual_segments:?} do not match expected {expected_segments:?}"
+        );
+
+        let report = run_restore(&fixture).expect("online WAL restore");
+        assert!(report.files_restored > 0);
+        let restored_rows = fixture
+            .runtime
+            .block_on(super::fixture::bounded("restored read and write", async {
+                let db = ShamirDb::init(SystemStoreConfig::Fjall(
+                    fixture.target_data_dir().join(SYSTEM_DIR),
+                ))
+                .await?;
+                let boot = super::fixture::read_rows_in(&db, "app", "main", "rows").await?;
+                assert_eq!(boot, snapshot.sealed_rows, "restored rows equal V*");
+                assert!(
+                    !boot.contains(&"after_seal".to_string()),
+                    "the new source write after V* must not appear in the restore"
+                );
+                let inserted =
+                    super::fixture::insert_row_in(&db, "app", "main", "rows", "after_restore")
+                        .await?;
+                assert!(inserted > 0, "the restored repo remains writable");
+                let restored_rows =
+                    super::fixture::read_rows_in(&db, "app", "main", "rows").await?;
+                Ok::<_, DbError>(restored_rows)
+            }))
+            .expect("restored engine read and write");
+        assert!(restored_rows.contains(&"after_restore".to_string()));
+
+        drop(gate);
+        drop(wal);
+        drop(fixture);
+    })
+    .expect("test thread");
+}
+
 fn captured_point(snapshot_dir: &Path) -> u64 {
     let raw = fs::read_to_string(snapshot_dir.join("manifest.json")).expect("read manifest");
     let decoded = manifest::decode(&raw).expect("decode manifest");

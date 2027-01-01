@@ -205,6 +205,8 @@ fn valid_v2_online_candidate_is_accepted() {
         "alpha".to_string(),
         RepoConsistency {
             wal_position: 1,
+            first_segment: None,
+            journal_from: None,
             store_dir: "repos/alpha".to_string(),
             schema_version: 1,
         },

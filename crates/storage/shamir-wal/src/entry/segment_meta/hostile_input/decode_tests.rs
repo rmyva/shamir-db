@@ -30,14 +30,21 @@ fn seed_control_roundtrip() {
     let diag = seed;
     run_case("seed_control", &diag, move || {
         let bytes = seed;
-        let decoded = decode(&bytes);
+        let decoded = decode(&bytes).expect("encoded WMT4 seed must decode");
         assert_eq!(
-            decoded,
-            Some((SEED_MAX_VERSION, Some(true))),
+            decoded.max_version, SEED_MAX_VERSION,
             "accepted-seed control must decode to the seed value"
         );
         // Canonical encoder: re-encode of the decoded value is byte-equal.
-        assert_eq!(encode(SEED_MAX_VERSION, true).as_slice(), &bytes[..]);
+        assert_eq!(
+            crate::entry::segment_meta::encode_with_min(
+                decoded.max_version,
+                decoded.min_version,
+                decoded.pinned.expect("pin present"),
+            )
+            .as_slice(),
+            &bytes[..]
+        );
     });
 }
 
@@ -52,16 +59,21 @@ fn consistent_crc_mutation_decodes_to_stable_different_value() {
     run_case("crc_consistent_flip", &diag, move || {
         let mut bytes = seed;
         bytes[5] = 0xff;
-        let crc = u32::from_le_bytes(bytes[14..18].try_into().expect("crc slice"));
-        let recomputed = crc32fast::hash(&bytes[0..META_BODY_LEN]);
+        bytes[13] = 0xff;
+        let crc = u32::from_le_bytes(bytes[META_BODY_LEN..].try_into().expect("crc slice"));
+        let recomputed = crc32fast::hash(&bytes[..META_BODY_LEN]);
         assert_ne!(crc, recomputed, "fixture must really change the body");
-        bytes[14..18].copy_from_slice(&recomputed.to_le_bytes());
+        bytes[META_BODY_LEN..].copy_from_slice(&recomputed.to_le_bytes());
         let decoded = decode(&bytes).expect("crc-consistent mutation must decode");
         assert_ne!(
-            decoded.0, SEED_MAX_VERSION,
+            decoded.max_version, SEED_MAX_VERSION,
             "changed body byte must change the decoded value (byte must not be ignored)"
         );
-        let reencoded = encode(decoded.0, decoded.1.expect("pinned seed"));
+        let reencoded = crate::entry::segment_meta::encode_with_min(
+            decoded.max_version,
+            decoded.min_version,
+            decoded.pinned.expect("pin present"),
+        );
         assert_eq!(
             decode(&reencoded),
             Some(decoded),
@@ -104,7 +116,7 @@ fn prefixes_and_trailing_bytes_refuse_or_match_layout() {
     });
 }
 
-/// Single-byte replacements by 00/ff/7f/80 at every offset. Seed is 18
+/// Single-byte replacements by 00/ff/7f/80 at every offset. Seed is 26
 /// bytes (<512), so the stride is 1 and every offset is covered.
 /// Expected: typed `None` refusal, except the CRC-consistent value case
 /// covered by its own test.
@@ -140,25 +152,18 @@ fn single_byte_replacements_refuse() {
     }
 }
 
-/// Header-parsed inflation. Field offsets are DERIVED from the encoder
-/// contract first (control below), not pinned by arithmetic. Error-stage
-/// accuracy: `decode` checks magic+version (segment_meta.rs:151-153) and
-/// the pin byte (segment_meta.rs:154-158) BEFORE the CRC
-/// (segment_meta.rs:159-162), so version/pin rewrites refuse at the
-/// logical field check regardless of the checksum; the max_version
-/// rewrites recomputed the checksum so they reach the value decode.
+// Version and pin rewrites refuse before CRC; max/min mutations that keep
+// a valid ordered range and recompute the checksum reach value decoding.
 #[test]
 fn inflated_field_values_refuse() {
     let seed = encode(SEED_MAX_VERSION, true);
-    // Located-field control from the producer: encode(u64::MAX, true) vs
-    // encode(0, false) differ exactly in max_version [5..13] and pin [13];
-    // magic [0..4] is identical; index 4 is the only remaining body byte,
-    // so it is the version field.
+    assert_eq!(seed[4], 4, "WMT4 version");
     let max = encode(u64::MAX, true);
     let min = encode(0, false);
     assert_eq!(&max[0..4], &min[0..4], "magic bytes must be encoder-fixed");
     assert_ne!(&max[5..13], &min[5..13], "max_version bytes must differ");
-    assert_ne!(max[13], min[13], "pin byte must differ");
+    assert_ne!(&max[13..21], &min[13..21], "min-positive bytes must differ");
+    assert_ne!(max[21], min[21], "pin byte must differ");
     // Producer contract for the seed itself: located fields hold the
     // requested values and the stored CRC covers the body.
     assert_eq!(
@@ -166,13 +171,14 @@ fn inflated_field_values_refuse() {
         &SEED_MAX_VERSION.to_le_bytes(),
         "located [5..13] must hold the encoded max_version"
     );
-    assert_eq!(seed[13], u8::from(true), "located [13] must hold the pin");
+    assert_eq!(seed[13..21], SEED_MAX_VERSION.to_le_bytes());
+    assert_eq!(seed[21], u8::from(true), "pin byte follows the range");
     assert_eq!(
-        u32::from_le_bytes(seed[14..18].try_into().expect("crc slice")),
-        crc32fast::hash(&seed[0..META_BODY_LEN]),
-        "located [14..18] must hold the body CRC"
+        u32::from_le_bytes(seed[META_BODY_LEN..].try_into().expect("crc slice")),
+        crc32fast::hash(&seed[..META_BODY_LEN]),
+        "located CRC covers body"
     );
-    for &version in &[0u8, 2, 4, 0x7f, 0x80, 0xff] {
+    for &version in &[0u8, 2, 3, 0x7f, 0x80, 0xff] {
         let mut input = seed;
         input[4] = version;
         let case = format!("version={version}");
@@ -187,7 +193,7 @@ fn inflated_field_values_refuse() {
     }
     for pin in [2u8, 0x7f, 0x80, 0xff] {
         let mut input = seed;
-        input[13] = pin;
+        input[21] = pin;
         let case = format!("pin={pin}");
         let snapshot = input;
         let diag = [pin];
@@ -205,22 +211,21 @@ fn inflated_field_values_refuse() {
     for &value in &[u64::MAX, u32::MAX as u64, 1u64] {
         let mut input = seed;
         input[5..13].copy_from_slice(&value.to_le_bytes());
-        let crc = crc32fast::hash(&input[0..META_BODY_LEN]);
-        input[14..18].copy_from_slice(&crc.to_le_bytes());
+        input[13..21].copy_from_slice(&value.to_le_bytes());
+        let crc = crc32fast::hash(&input[..META_BODY_LEN]);
+        input[META_BODY_LEN..].copy_from_slice(&crc.to_le_bytes());
         let case = format!("max_version={value:#x}");
         let snapshot = input;
         run_case(&case, &input, move || {
-            let decoded = decode(&snapshot);
+            let decoded = decode(&snapshot).expect("valid ordered range must decode");
             assert_eq!(
-                decoded,
-                Some((value, Some(true))),
+                decoded.max_version, value,
                 "crc-consistent max_version {value:#x} must decode verbatim"
             );
-            let (decoded_version, decoded_pin) = decoded.expect("checked above");
-            let reencoded = encode(decoded_version, decoded_pin.expect("pinned seed"));
+            let reencoded = encode(decoded.max_version, decoded.pinned.expect("pinned seed"));
             assert_eq!(
                 decode(&reencoded),
-                Some((decoded_version, decoded_pin)),
+                Some(decoded),
                 "accepted mutation must be stable under producer re-encode"
             );
         });
@@ -247,15 +252,9 @@ fn pseudo_random_inputs_refuse() {
     });
 }
 
-/// Nesting/depth is not expressible in this fixed 18-byte layout: there is
-/// no length or count field to inflate beyond the ones covered in
-/// `inflated_field_values_refuse` (the layout has no nested structure).
-///
-/// Allocation oracle: `decode` is a fixed-layout parse over an 18-byte
-/// buffer; there is no heap path (try_into on stack arrays, crc32fast over
-/// fixed slices), so the armed requested-byte total must be ZERO. This is
-/// derived from the code, not guessed: no Vec/String is constructed inside
-/// `decode` (segment_meta.rs:142-167).
+/// Nesting/depth is not expressible in this fixed 26-byte layout: there is
+/// no length or count field to inflate. Allocation oracle: `decode` is a
+/// fixed-layout parse over a 26-byte buffer and constructs no heap values.
 #[test]
 fn decode_allocates_nothing() {
     let seed = encode(SEED_MAX_VERSION, true);
@@ -264,7 +263,7 @@ fn decode_allocates_nothing() {
     let diag = seed; // diagnostic copy, see `seed_control`
     run_case("decode_allocates_nothing", &diag, move || {
         let (_, used) = armed_bytes(|| {
-            assert_eq!(decode(&seed), Some((SEED_MAX_VERSION, Some(true))));
+            assert_eq!(decode(&seed).unwrap().max_version, SEED_MAX_VERSION);
             assert_eq!(decode(&zero), None);
             assert_eq!(decode(&saturated), None);
         });

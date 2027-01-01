@@ -93,7 +93,8 @@ pub enum ReplayToError {
     #[error("staged WAL carries entry version {version} above the recorded point V* = {v_star}")]
     EntryAboveVStar { version: u64, v_star: u64 },
     /// The highest complete staged entry is BELOW `V*` (the copy was sealed
-    /// at `V*`; a shorter WAL cannot reproduce the sealed state). A WAL
+    /// at `V*`; a shorter WAL cannot reproduce the sealed state), except
+    /// that strict journal replay permits an empty range at `V* + 1`. A WAL
     /// with no decoded records uses zero as its baseline.
     #[error("highest staged entry version {highest} is below the recorded point V* = {v_star}")]
     HighestBelowVStar { highest: u64, v_star: u64 },
@@ -150,6 +151,23 @@ pub async fn replay_to(
     v_star: u64,
     scope: ReplayScope,
 ) -> Result<ReplayReport, ReplayToError> {
+    replay_to_with_journal_from(store_dir, wal_dir, v_star, None, scope).await
+}
+
+/// Strictly cold-replay an offline copy to `V*`, optionally requiring the
+/// retained journal to begin at `journal_from`.
+///
+/// When `journal_from` is `Some`, the staged entries must be exactly the
+/// contiguous range `journal_from..=v_star`. An empty journal is accepted
+/// only when `journal_from == v_star + 1`. `None` preserves the legacy
+/// retained-suffix validation used by [`replay_to`].
+pub async fn replay_to_with_journal_from(
+    store_dir: &Path,
+    wal_dir: &Path,
+    v_star: u64,
+    journal_from: Option<u64>,
+    scope: ReplayScope,
+) -> Result<ReplayReport, ReplayToError> {
     // Match the sibling layout derived by `durability_access.rs::repo_wal`.
     let Some(name) = store_dir.file_name() else {
         return Err(ReplayToError::StoreDirMissing(store_dir.to_path_buf()));
@@ -168,7 +186,7 @@ pub async fn replay_to(
         return Err(ReplayToError::StoreDirMissing(store_dir.to_path_buf()));
     }
 
-    let mut entries = Box::pin(staging::stage_wal(wal_dir, v_star)).await?;
+    let mut entries = Box::pin(staging::stage_wal(wal_dir, v_star, journal_from)).await?;
     let entries_staged = entries.len() as u64;
     let counters = ReplayToOpCounters::from_entries(&entries);
     scope.discard_dropped(&mut entries);

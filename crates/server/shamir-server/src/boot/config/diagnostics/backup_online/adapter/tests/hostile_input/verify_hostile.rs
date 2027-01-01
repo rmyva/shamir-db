@@ -64,6 +64,8 @@ fn online_manifest(store_dir: &str, wal_dir: &str, payload: &[u8], wal_position:
                 "r".to_owned(),
                 RepoConsistency {
                     wal_position,
+                    first_segment: None,
+                    journal_from: None,
                     store_dir: store_dir.to_owned(),
                     schema_version: 1,
                 },

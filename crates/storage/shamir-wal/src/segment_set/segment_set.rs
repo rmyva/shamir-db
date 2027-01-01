@@ -4,8 +4,10 @@
 //! one *active* segment (the append tail) plus zero or more *sealed*
 //! segments (closed, replay/delete-only). When the active segment crosses
 //! `max_bytes` it is sealed and a fresh active segment with the next seq is
-//! rotated in. Truncation deletes whole sealed segments once every record
-//! in them is durable in history (`max_version <= durable_watermark`).
+//! rotated in. Truncation deletes a contiguous sealed prefix whose records
+//! are durable in history (`max_version <= durable_watermark`); the first
+//! pinned, zero-version, or over-watermark segment stops that pass. A failed
+//! unlink likewise stops before later candidates, which remain for retry.
 //!
 //! Files are named `NNNNNNNN.wal` (zero-padded 8-digit seq, lexical =
 //! chronological). The active segment is never deleted nor rewritten — the
@@ -32,6 +34,9 @@ use crate::segment::frame_reader::{FrameRead, FrameReader};
 pub(super) use crate::segment::wal_sink::WalSink;
 pub(super) use crate::wal_entry_v2::WalEntryV2;
 pub(super) use crate::wal_segment::{wal_io_error, WalSegment};
+
+#[path = "truncation.rs"]
+mod truncation;
 
 /// A failure while reading an offline WAL without crash-tail tolerance.
 #[derive(Debug)]
@@ -98,6 +103,8 @@ pub(super) struct SealedMeta {
     pub(super) max_version: u64,
     /// Any zero-version record pins the whole segment.
     pub(super) pinned: bool,
+    /// Lowest positive commit version, when the segment has one.
+    pub(super) min_version: Option<u64>,
     pub(super) synced: bool,
     /// In-memory on-disk length of the sealed file — size-mirror only,
     /// never persisted (the sidecar format is untouched).
@@ -196,9 +203,15 @@ fn discover_segment_seqs(scan_dir: &Path) -> DbResult<Vec<u64>> {
     Ok(out)
 }
 
-fn retention_summary(entries: &[WalEntryV2]) -> (u64, bool) {
+fn retention_summary(entries: &[WalEntryV2]) -> (u64, Option<u64>, bool) {
+    // Production versions are positive; zero is reserved for non-committed frames.
     (
         entries.iter().map(|e| e.commit_version).max().unwrap_or(0),
+        entries
+            .iter()
+            .map(|e| e.commit_version)
+            .filter(|version| *version > 0)
+            .min(),
         entries.iter().any(|e| e.commit_version == 0),
     )
 }
@@ -254,31 +267,37 @@ impl SegmentSet {
             });
         }
 
-        // Highest seq = active — UNLESS it carries a valid sidecar.
+        // Highest seq = active — UNLESS it carries a valid WMT2/WMT3/WMT4
+        // sidecar. Older sidecars are scanned to recover the missing minimum.
         let mut active_seq = seqs.pop().expect("non-empty after is_empty check");
         let mut sealed = Vec::with_capacity(seqs.len());
         for seq in seqs {
             let path = dir.join(seg_file_name(seq));
             // Fast path (task #500): a sealed segment written by this build has
-            // a `NNNNNNNN.meta` sidecar recording its `max_version`. Read it
-            // (a ~17-byte read) and skip the full replay entirely. `None`
-            // means absent OR corrupt/torn (both fall back identically — a
-            // corrupt sidecar is never trusted, and never fatal); only a hard
-            // I/O error surfaces.
+            // a `NNNNNNNN.meta` sidecar recording its max, min-positive and
+            // pin state. WMT2/WMT3 stay valid seal markers but need a scan to
+            // derive the missing minimum. Missing/corrupt metadata falls back.
             let (meta_probe, bytes) = {
                 let probe_path = path.clone();
-                spawn_blocking(move || {
-                    // Cold open-time probe: on-disk length for the size mirror.
-                    let bytes = metadata(&probe_path).map(|meta| meta.len()).unwrap_or(0);
-                    crate::segment_meta::read_blocking(&probe_path).map(|probe| (probe, bytes))
+                spawn_blocking(move || -> DbResult<_> {
+                    let bytes = metadata(&probe_path)
+                        .map_err(|error| {
+                            wal_io_error(format!("SegmentSet metadata {probe_path:?}"), error)
+                        })?
+                        .len();
+                    let probe = crate::segment_meta::read_blocking(&probe_path)?;
+                    Ok((probe, bytes))
                 })
                 .await
                 .map_err(|e| DbError::Internal(format!("spawn_blocking join: {e}")))??
             };
-            let (max_version, pinned) = match meta_probe {
-                Some((mv, Some(pinned))) => (mv, pinned),
+            let (max_version, min_version, pinned) = match meta_probe {
+                Some(probe) if probe.has_min_version => (
+                    probe.max_version,
+                    probe.min_version,
+                    probe.pinned.expect("WMT4 includes a pin flag"),
+                ),
                 _ => {
-                    // Missing, corrupt, or legacy WMT2: replay to establish the pin.
                     let entries = WalSegment::replay_path(path.clone(), true, false, false).await?;
                     retention_summary(&entries)
                 }
@@ -288,12 +307,13 @@ impl SegmentSet {
                 path,
                 max_version,
                 pinned,
+                min_version,
                 synced: false,
                 bytes,
             });
         }
         // RV-WAL-A025886E — rule: "a segment that has a sidecar never changes."
-        // If the highest segment has a VALID WMT2 or WMT3 sidecar it is sealed (its
+        // If the highest segment has a VALID WMT2, WMT3, or WMT4 sidecar it is sealed (its
         // data was fsync'd before the sidecar was written) and must never be
         // re-activated: create seq+1 as the new active instead. A WMT1
         // (legacy) sidecar reads as absent here, so the replay fallback runs
@@ -301,28 +321,36 @@ impl SegmentSet {
         let mut active_path = dir.join(seg_file_name(active_seq));
         let (highest_meta, highest_bytes) = {
             let probe_path = active_path.clone();
-            spawn_blocking(move || {
-                // Same cold probe as the sealed loop above.
-                let bytes = metadata(&probe_path).map(|meta| meta.len()).unwrap_or(0);
-                crate::segment_meta::read_blocking(&probe_path).map(|probe| (probe, bytes))
+            spawn_blocking(move || -> DbResult<_> {
+                let bytes = metadata(&probe_path)
+                    .map_err(|error| {
+                        wal_io_error(format!("SegmentSet metadata {probe_path:?}"), error)
+                    })?
+                    .len();
+                let probe = crate::segment_meta::read_blocking(&probe_path)?;
+                Ok((probe, bytes))
             })
             .await
             .map_err(|e| DbError::Internal(format!("spawn_blocking join: {e}")))??
         };
-        if let Some((cached_max, cached_pin)) = highest_meta {
-            let (max_version, pinned) = match cached_pin {
-                Some(pinned) => (cached_max, pinned),
-                None => {
-                    let entries =
-                        WalSegment::replay_path(active_path.clone(), true, false, false).await?;
-                    retention_summary(&entries)
-                }
+        if let Some(probe) = highest_meta {
+            let (max_version, min_version, pinned) = if probe.has_min_version {
+                (
+                    probe.max_version,
+                    probe.min_version,
+                    probe.pinned.expect("WMT4 includes a pin flag"),
+                )
+            } else {
+                let entries =
+                    WalSegment::replay_path(active_path.clone(), true, false, false).await?;
+                retention_summary(&entries)
             };
             sealed.push(SealedMeta {
                 seq: active_seq,
                 path: active_path.clone(),
                 max_version,
                 pinned,
+                min_version,
                 synced: true,
                 bytes: highest_bytes,
             });
@@ -338,8 +366,8 @@ impl SegmentSet {
         // `append_batch` window from being stranded behind it on replay.
         active.repair_torn_tail().await?;
         let active_entries = active.replay_at_startup().await?;
-        let (active_max, active_pin) = retention_summary(&active_entries);
-        active.restore_retention(active_max, active_pin);
+        let (active_max, active_min, active_pin) = retention_summary(&active_entries);
+        active.restore_retention(active_max, active_min, active_pin);
         // Mirror seed (design §2.4): retained FILES = sealed + 1; cumulative
         // bytes = recorded sealed lengths + the active segment's length.
         let sealed_bytes = sealed.iter().map(|m| m.bytes).sum::<u64>();
@@ -427,7 +455,6 @@ impl SegmentSet {
     /// a fresh file. A second failure (the new segment also fails) is
     /// surfaced to the caller — we do not loop indefinitely.
     pub async fn append_batch(&self, payloads: Vec<Vec<u8>>, max_version: u64) -> DbResult<u64> {
-        // Fast path: clone the active Arc under the lock, then release before awaiting.
         let mut active = {
             let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
             Arc::clone(&g.active)
@@ -441,13 +468,7 @@ impl SegmentSet {
             let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
             active = Arc::clone(&g.active);
         }
-        // `payloads` is wrapped in an `Arc` ONCE here — the retry-after-poison
-        // path (rare: only on a write/sync failure) then shares the SAME
-        // allocation via a cheap refcount clone, instead of a full deep copy
-        // of the batch on every append (the common, non-retry case pays only
-        // one Arc::new, no data copy at all).
         let payloads = Arc::new(payloads);
-        // One relaxed RMW per window: cumulative WAL payload bytes (§2.4).
         let batch_bytes = payloads.iter().map(|p| p.len()).sum::<usize>() as u64;
         match active
             .append_batch(Arc::clone(&payloads), max_version)
@@ -503,17 +524,14 @@ impl SegmentSet {
     /// sync that fails, ends without a successor: the group then stops with an
     /// unknown outcome and the next open repairs the still active segment. It
     /// stays `synced: false`: an earlier failed sync may have lost its data.
+    ///
+    /// cancel-safe: yes — before the final synchronous state swap, cancellation
+    /// leaves the poisoned segment active; sync/read are repeatable, sidecar
+    /// removal is harmless, and an opened empty successor can be reused on retry.
     async fn rotate_after_poison(&self) -> DbResult<()> {
-        let (sealed, sealed_seq, sealed_max, sealed_pin, sealed_bytes, next_seq) = {
+        let (sealed, sealed_seq, next_seq) = {
             let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
-            (
-                Arc::clone(&g.active),
-                g.active_seq,
-                g.active.max_committed(),
-                g.active.retention_pinned(),
-                g.active.approx_len_bytes(),
-                g.active_seq + 1,
-            )
+            (Arc::clone(&g.active), g.active_seq, g.active_seq + 1)
         };
         if sealed.rollback_unproven() {
             return Err(DbError::Storage(
@@ -525,15 +543,24 @@ impl SegmentSet {
             let _sync = self.sync_gate.lock().await;
             self.sync_active(&sealed).await?;
         }
+
+        // A failed append reserves versions before writing. After its rollback
+        // succeeds, those atomics may include a frame that is no longer on disk;
+        // only a strict replay after the sync is authoritative for retention.
+        // Cancelled reads do not mutate the segment, and the still-active poison
+        // state lets a later append retry this rotation from the same bytes.
+        let (sealed_max, sealed_min, sealed_pin) =
+            retention_summary(&WalSegment::replay_path_strict(sealed_path.clone()).await?);
+        let sealed_bytes = sealed.approx_len_bytes();
+
         // Task #500 (found in @fl review): this segment may carry a STALE
         // on-disk max_version sidecar from a prior incarnation (e.g. it was
         // sealed-with-sidecar once, then re-activated after a crash before
         // the next segment's file existed — see the matching comment in
-        // `open`). We record the correct `sealed_max` (read live from memory
-        // above) in `SealedMeta` for THIS process's in-memory state, but a
-        // stale on-disk sidecar would still mislead a FUTURE `open` into
-        // trusting the old, too-low value instead of replaying. Drop it here
-        // — a poisoned segment must never carry a sidecar (fresh or stale).
+        // `open`). The strict replay above is authoritative for THIS process's
+        // in-memory state, but a stale on-disk sidecar would still mislead a
+        // FUTURE `open` into trusting the old, too-low value instead of replaying.
+        // Drop it here — a poisoned segment must never carry a sidecar (fresh or stale).
         {
             let stale_meta_path = sealed_path.clone();
             spawn_blocking(move || {
@@ -557,6 +584,7 @@ impl SegmentSet {
             path: sealed_path,
             max_version: sealed_max,
             pinned: sealed_pin,
+            min_version: sealed_min,
             synced: false,
             bytes: sealed_bytes,
         });
@@ -582,7 +610,16 @@ impl SegmentSet {
     /// on disk (cancellation/append hazard — see the inline comment).
     async fn seal_and_rotate(&self) -> DbResult<()> {
         // Snapshot the segment to seal under the lock.
-        let (sealed_seq, sealed_path, sealed_max, sealed_pin, next_seq, sealing, sealed_bytes) = {
+        let (
+            sealed_seq,
+            sealed_path,
+            sealed_max,
+            sealed_min,
+            sealed_pin,
+            next_seq,
+            sealing,
+            sealed_bytes,
+        ) = {
             let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
             // Guard against double-rotation: only the leader that still sees
             // an over-threshold active rotates it.
@@ -593,6 +630,7 @@ impl SegmentSet {
                 g.active_seq,
                 self.dir.join(seg_file_name(g.active_seq)),
                 g.active.max_committed(),
+                g.active.min_positive_version(),
                 g.active.retention_pinned(),
                 g.active_seq + 1,
                 Arc::clone(&g.active),
@@ -639,6 +677,7 @@ impl SegmentSet {
                 path: sealed_path.clone(),
                 max_version: sealed_max,
                 pinned: sealed_pin,
+                min_version: sealed_min,
                 synced: true,
                 bytes: sealed_bytes,
             });
@@ -658,7 +697,12 @@ impl SegmentSet {
         // logged and swallowed (open falls back to replay).
         let meta_seg_path = sealed_path;
         let write_res = spawn_blocking(move || {
-            crate::segment_meta::write_blocking(&meta_seg_path, sealed_max, sealed_pin)
+            crate::segment_meta::write_blocking_with_min(
+                &meta_seg_path,
+                sealed_max,
+                sealed_min,
+                sealed_pin,
+            )
         })
         .await
         .map_err(|e| DbError::Internal(format!("spawn_blocking join: {e}")))?;
@@ -696,117 +740,6 @@ impl SegmentSet {
         Ok(out)
     }
 
-    /// Delete every unpinned sealed segment wholly durable in history — i.e. whose
-    /// `max_version` is in `(0, durable_version]`. Returns the count deleted.
-    ///
-    /// The active segment is NEVER touched (I3). A sealed segment with
-    /// `max_version == 0` or any zero-version record pins the segment and it
-    /// is never deleted by version. Each `remove_file` is an atomic FS op;
-    /// replay of the survivors after truncation is idempotent (I6).
-    /// Failed removals remain retryable; an I/O error reports the number
-    /// actually deleted and the number of failures. Cancellation after dispatch
-    /// detaches the blocking cleanup, which still reconciles its results.
-    pub async fn truncate_below(&self, durable_version: u64) -> DbResult<usize> {
-        // The blocking job owns the gate, even if its caller is cancelled.
-        let gate = Arc::clone(&self.truncate_gate).lock_owned().await;
-        let inner = Arc::clone(&self.inner);
-        // The mirror decrements inside the job, under the same lock as the
-        // sealed-list removal (both the removed and the NotFound paths leave).
-        let segment_count = Arc::clone(&self.segment_count);
-        #[cfg(test)]
-        let fail_seq = self.truncate_fail_seq.lock().unwrap().take();
-        #[cfg(test)]
-        let pause = self.truncate_pause.lock().unwrap().take();
-        spawn_blocking(move || -> DbResult<usize> {
-            let _gate = gate;
-            let candidates = {
-                let g = inner.lock().expect("SegmentSet inner mutex poisoned");
-                g.sealed
-                    .iter()
-                    .filter(|m| {
-                        !m.pinned && m.max_version > 0 && m.max_version <= durable_version
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            #[cfg(test)]
-            if let Some((entered, resume)) = pause {
-                let _ = entered.send(());
-                let _ = resume.recv();
-            }
-            let mut deleted = 0usize;
-            let mut first_error = None;
-            let mut failures = 0usize;
-            for meta in candidates {
-                #[cfg(test)]
-                let result = if fail_seq == Some(meta.seq) {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "injected WAL unlink failure",
-                    ))
-                } else {
-                    remove_file(&meta.path)
-                };
-                #[cfg(not(test))]
-                let result = remove_file(&meta.path);
-                match result {
-                    Ok(()) => deleted += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        failures += 1;
-                        log::error!("SegmentSet truncate remove {:?}: {}", meta.path, e);
-                        if first_error.is_none() {
-                            first_error = Some((meta.path, e));
-                        }
-                        continue;
-                    }
-                }
-                {
-                    let mut g = inner.lock().expect("SegmentSet inner mutex poisoned");
-                    g.sealed.retain(|m| m.seq != meta.seq);
-                    segment_count.fetch_sub(1, Ordering::Relaxed);
-                }
-                crate::segment_meta::remove_blocking(
-                    &meta.path,
-                    "harmless leaked sidecar (its .wal is gone too, so open ignores it)",
-                );
-                // Preserve the F6c crash seam after a resolved unlink.
-                #[cfg(debug_assertions)]
-                if std::env::var("SHAMIR_TEST_CRASH_AFTER").as_deref() == Ok("wal_mid_delete") {
-                    std::process::abort();
-                }
-            }
-            if let Some((path, error)) = first_error {
-                log::error!(
-                    "SegmentSet truncate: {deleted} deleted, {failures} failed; first failure {path:?}: {error}"
-                );
-                return Err(wal_io_error(
-                    format!(
-                        "SegmentSet truncate: {deleted} deleted, {failures} failed; first failure {path:?}"
-                    ),
-                    error,
-                ));
-            }
-            Ok(deleted)
-        })
-        .await
-        .map_err(|e| DbError::Internal(format!("spawn_blocking join: {e}")))?
-    }
-
-    /// Cheap probe (under the lock, no I/O): is any sealed segment
-    /// reclaimable at `durable_version` — i.e. has `0 < max_version <=
-    /// durable_version`? The drainer gates the (more expensive)
-    /// history-flush + `truncate_below` on this so truncation work fires
-    /// only on a segment boundary, never per-commit (I2). The active
-    /// segment is never considered (I3); a zero maximum or zero-version record
-    /// pins the segment and makes it unreclaimable (I5).
-    pub fn has_truncatable(&self, durable_version: u64) -> bool {
-        let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
-        g.sealed
-            .iter()
-            .any(|m| !m.pinned && m.max_version > 0 && m.max_version <= durable_version)
-    }
-
     // ---- Sync scrape accessors (design §2.4; called by `WalSink` only,
     // never on the append path) ----
 
@@ -829,38 +762,14 @@ impl SegmentSet {
         g.sealed.iter().map(|m| m.bytes).sum::<u64>() + g.active.approx_len_bytes()
     }
 
-    /// Truncation lag in versions: how far `durable_version` has advanced
-    /// past the OLDEST reclaimable-but-retained sealed segment boundary;
-    /// 0 when none is truncatable. Same lock and eligibility predicate as
-    /// `has_truncatable` (`!pinned && 0 < max_version <= durable_version`).
-    pub(crate) fn truncation_lag_versions(&self, durable_version: u64) -> u64 {
-        let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
-        g.sealed
-            .iter()
-            .filter(|m| !m.pinned && m.max_version > 0 && m.max_version <= durable_version)
-            .map(|m| m.max_version)
-            .min()
-            .map_or(0, |oldest| durable_version.saturating_sub(oldest))
-    }
-
     pub(super) async fn lock_truncation(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.truncate_gate).lock_owned().await
     }
 
+    /// Physical bytes of all retained sealed files, including files behind a
+    /// blocked prefix. Used for the retention cap, not eligibility accounting.
     pub async fn sealed_retained_bytes(&self) -> DbResult<u64> {
         super::sealed_retained_bytes::measure(self).await
-    }
-
-    /// Bytes of the reclaimable sealed segments whose highest version lies in
-    /// `from..=through`.
-    pub fn sealed_bytes_between(&self, from: u64, through: u64) -> u64 {
-        let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
-        g.sealed
-            .iter()
-            .filter(|m| !m.pinned && m.max_version > 0)
-            .filter(|m| (from..=through).contains(&m.max_version))
-            .map(|m| m.bytes)
-            .sum()
     }
 
     /// Test-only (task #531): clone the active segment's `Arc<WalSegment>` so
@@ -952,18 +861,30 @@ impl SegmentSet {
         active.sync().await
     }
 
+    /// First live sequence, active sequence, and the minimum positive version
+    /// across every retained segment (including active).
+    pub fn backup_bounds(&self) -> (u64, u64, Option<u64>) {
+        let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
+        let first_live_seq = g.sealed.first().map_or(g.active_seq, |meta| meta.seq);
+        let min_positive = g
+            .sealed
+            .iter()
+            .filter_map(|meta| meta.min_version)
+            .chain(g.active.min_positive_version())
+            .min();
+        (first_live_seq, g.active_seq, min_positive)
+    }
+
     /// Highest `commit_version` across all segments (sealed + active) — for
     /// parity with [`WalSegment::max_committed`].
-    ///
-    /// Unlike a bare [`WalSegment::open`] handle (which starts at 0 on an
-    /// existing non-empty segment, with the retention pin clear — see
-    /// RV-WAL-48749F97), this value includes retained active frames restored
-    /// at `open` time. Truncation eligibility is decided only by `SegmentSet`;
-    /// never treat a handle-local `WalSegment::max_committed` as a durable
-    /// cross-segment watermark.
     pub fn max_committed(&self) -> u64 {
         let g = self.inner.lock().expect("SegmentSet inner mutex poisoned");
-        let sealed_max = g.sealed.iter().map(|m| m.max_version).max().unwrap_or(0);
+        let sealed_max = g
+            .sealed
+            .iter()
+            .map(|meta| meta.max_version)
+            .max()
+            .unwrap_or(0);
         sealed_max.max(g.active.max_committed())
     }
 }

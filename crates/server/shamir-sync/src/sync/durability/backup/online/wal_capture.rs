@@ -3,11 +3,61 @@
 //! this port in `shamir-engine`; step 3 connects it. The protocol calls it
 //! at steps A, B, E and G.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::manifest::RepoConsistency;
+use super::manifest::{RepoConsistency, WalDirEntry};
 use super::progress::CancelFlag;
+
+/// Strictly validate copied journals before the writer publishes their manifest.
+pub(super) fn preflight_copied_wals(
+    snapshot_dir: &Path,
+    wal_dirs: &[WalDirEntry],
+    points: &[(String, CapturedPoint)],
+) -> Result<(), String> {
+    if points.iter().all(|(_, point)| point.journal_from.is_none()) {
+        return Ok(());
+    }
+
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || -> Result<(), String> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("could not create WAL preflight runtime: {error}"))?;
+                for (repo, point) in points {
+                    let Some(journal_from) = point.journal_from else {
+                        continue;
+                    };
+                    let wal_dir =
+                        wal_dirs
+                            .iter()
+                            .find(|wal| wal.repo == *repo)
+                            .ok_or_else(|| {
+                                format!(
+                                "WAL journal preflight has no copied WAL directory for repo {repo}"
+                            )
+                            })?;
+                    runtime
+                        .block_on(
+                            shamir_db::engine::db_instance::replay_to::preflight_journal(
+                                &snapshot_dir.join(&wal_dir.dir),
+                                point.wal_position,
+                                journal_from,
+                            ),
+                        )
+                        .map_err(|error| {
+                            format!("copied WAL journal preflight failed for repo {repo}: {error}")
+                        })?;
+                }
+                Ok(())
+            })
+            .map_err(|error| format!("could not spawn WAL journal preflight thread: {error}"))?
+            .join()
+            .map_err(|_| "WAL journal preflight thread panicked".to_string())?
+    })
+}
 
 /// One file-backed repository in the captured set. `wal_dir` is `None` for
 /// an in-memory repo, which is reported in the manifest but not copied
@@ -25,6 +75,12 @@ pub struct RepoSource {
 pub struct CapturedPoint {
     /// Highest fully-captured WAL version for the repo.
     pub wal_position: u64,
+    /// First live WAL segment captured for this repo, absent for older ports.
+    pub first_segment: Option<u64>,
+    /// Active WAL segment at this barrier, used only by the writer completeness check.
+    pub active_segment: Option<u64>,
+    /// First journal commit version required for this repo, absent for older ports.
+    pub journal_from: Option<u64>,
     /// Store directory relative to the data dir, forward-slash separated.
     pub store_dir: String,
     /// Per-repo schema version (manifest v2 field).
@@ -35,6 +91,8 @@ impl CapturedPoint {
     pub fn to_consistency(&self, _repo: &str) -> RepoConsistency {
         RepoConsistency {
             wal_position: self.wal_position,
+            first_segment: self.first_segment,
+            journal_from: self.journal_from,
             store_dir: self.store_dir.clone(),
             schema_version: self.schema_version,
         }
@@ -83,7 +141,7 @@ pub trait OnlineBackupPort {
     fn acquire_pins(&self) -> Result<(), PortError>;
 
     /// Step B (capture barrier): flush `repo` and report its flushed WAL
-    /// position `V_r`.
+    /// position `V_r` plus the retained segment/version bounds while pins are held.
     fn capture_point(&self, repo: &str) -> Result<CapturedPoint, PortError>;
 
     /// Step B (capture barrier): flush the system store and report its

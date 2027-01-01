@@ -57,6 +57,8 @@ fn sample_consistency() -> ConsistencySection {
         "alpha".to_string(),
         RepoConsistency {
             wal_position: 7,
+            first_segment: Some(4),
+            journal_from: Some(3),
             store_dir: "repos/alpha".to_string(),
             schema_version: 1,
         },
@@ -74,15 +76,15 @@ fn sample_wal() -> WalSection {
             dir: "repos/alpha.shamirwal".to_string(),
             segments: vec![
                 WalSegmentEntry {
-                    seq: 0,
-                    file: "repos/alpha.shamirwal/00000000.wal".to_string(),
-                    sidecar: Some("repos/alpha.shamirwal/00000000.meta".to_string()),
+                    seq: 4,
+                    file: "repos/alpha.shamirwal/00000004.wal".to_string(),
+                    sidecar: Some("repos/alpha.shamirwal/00000004.meta".to_string()),
                     sha256: "aa".repeat(32),
                     size: 16,
                 },
                 WalSegmentEntry {
-                    seq: 1,
-                    file: "repos/alpha.shamirwal/00000001.wal".to_string(),
+                    seq: 5,
+                    file: "repos/alpha.shamirwal/00000005.wal".to_string(),
                     sidecar: None,
                     sha256: "bb".repeat(32),
                     size: 16,
@@ -350,24 +352,26 @@ fn encode_is_deterministic() {
 fn build_snapshot(dir: &Path) {
     let store = dir.join("repos/alpha/store.bin");
     write_file(&store, b"store-bytes");
-    let wal0 = dir.join("repos/alpha.shamirwal/00000000.wal");
-    let wal0_meta = dir.join("repos/alpha.shamirwal/00000000.meta");
-    let wal1 = dir.join("repos/alpha.shamirwal/00000001.wal");
-    write_file(&wal0, b"wal-segment-0");
-    write_file(&wal0_meta, b"meta-0");
-    write_file(&wal1, b"wal-segment-1");
+    let wal4 = dir.join("repos/alpha.shamirwal/00000004.wal");
+    let wal4_meta = dir.join("repos/alpha.shamirwal/00000004.meta");
+    let wal5 = dir.join("repos/alpha.shamirwal/00000005.wal");
+    write_file(&wal4, b"wal-segment-4");
+    write_file(&wal4_meta, b"meta-4");
+    write_file(&wal5, b"wal-segment-5");
 
     let files = vec![
         entry(&store, dir),
-        entry(&wal0, dir),
-        entry(&wal0_meta, dir),
-        entry(&wal1, dir),
+        entry(&wal4, dir),
+        entry(&wal4_meta, dir),
+        entry(&wal5, dir),
     ];
     let mut per_repo = BTreeMap::new();
     per_repo.insert(
         "alpha".to_string(),
         RepoConsistency {
             wal_position: 2,
+            first_segment: Some(4),
+            journal_from: Some(1),
             store_dir: "repos/alpha".to_string(),
             schema_version: 1,
         },
@@ -377,12 +381,12 @@ fn build_snapshot(dir: &Path) {
         system_store_version: 3,
     };
     let wal0_entry = crate::sync::durability::backup::ManifestFileEntry {
-        path: "repos/alpha.shamirwal/00000000.wal".to_string(),
+        path: "repos/alpha.shamirwal/00000004.wal".to_string(),
         sha256: files[1].sha256.clone(),
         size_bytes: files[1].size_bytes,
     };
     let wal1_entry = crate::sync::durability::backup::ManifestFileEntry {
-        path: "repos/alpha.shamirwal/00000001.wal".to_string(),
+        path: "repos/alpha.shamirwal/00000005.wal".to_string(),
         sha256: files[3].sha256.clone(),
         size_bytes: files[3].size_bytes,
     };
@@ -392,14 +396,14 @@ fn build_snapshot(dir: &Path) {
             dir: "repos/alpha.shamirwal".to_string(),
             segments: vec![
                 WalSegmentEntry {
-                    seq: 0,
+                    seq: 4,
                     file: wal0_entry.path.clone(),
-                    sidecar: Some("repos/alpha.shamirwal/00000000.meta".to_string()),
+                    sidecar: Some("repos/alpha.shamirwal/00000004.meta".to_string()),
                     sha256: wal0_entry.sha256.clone(),
                     size: wal0_entry.size_bytes,
                 },
                 WalSegmentEntry {
-                    seq: 1,
+                    seq: 5,
                     file: wal1_entry.path.clone(),
                     sidecar: None,
                     sha256: wal1_entry.sha256.clone(),
@@ -460,11 +464,12 @@ fn v2_verify_refusals() {
     let dir = temp_dir("verify_gap");
     build_snapshot(&dir);
     let raw = fs::read_to_string(dir.join("manifest.json")).expect("read");
-    let raw = raw.replace("\"seq\": 1", "\"seq\": 7");
+    let raw = raw.replace("\"seq\": 5", "\"seq\": 7");
     fs::write(dir.join("manifest.json"), raw).expect("rewrite");
     let error = verify_manifest(&dir).expect_err("gap must fail");
+    let message = format!("{error}");
     assert!(
-        format!("{error}").contains("wal sequence gap"),
+        message.contains("wal sequence gap") && message.contains("expected 5, found 7"),
         "unexpected error: {error}"
     );
     let _ = fs::remove_dir_all(&dir);
@@ -808,6 +813,8 @@ fn v2_verify_refuses_wal_listing_missing_for_captured_repo() {
             "beta".to_string(),
             RepoConsistency {
                 wal_position: 0,
+                first_segment: None,
+                journal_from: None,
                 store_dir: "repos/beta".to_string(),
                 schema_version: 1,
             },
@@ -876,13 +883,14 @@ fn v2_verify_refuses_wal_dir_not_store_dir_shamirwal() {
     // physical store directory is required for this refusal.
     let dir = DirGuard::new("verify_wal_path_mismatch");
     build_snapshot(&dir.0);
-    set_manifest_fields(&dir.0, |decoded| {
-        let consistency = decoded.consistency.as_mut().expect("consistency");
-        consistency
+    set_manifest_fields(&dir.0, |d| {
+        d.consistency
+            .as_mut()
+            .unwrap()
             .per_repo
             .get_mut("alpha")
-            .expect("alpha")
-            .store_dir = "repos/gamma".to_string();
+            .unwrap()
+            .store_dir = "repos/gamma".to_string()
     });
     let error = verify_manifest(&dir.0).expect_err("wal dir/store_dir mismatch must fail");
     assert!(
@@ -920,15 +928,40 @@ fn v2_verify_refuses_duplicate_wal_dir() {
 fn v2_verify_refuses_unlisted_wal_file() {
     let dir = DirGuard::new("verify_wal_unlisted");
     build_snapshot(&dir.0);
-    set_manifest_fields(&dir.0, |decoded| {
-        let drop_path = "repos/alpha.shamirwal/00000001.wal".to_string();
-        decoded.files.retain(|entry| entry.path != drop_path);
+    set_manifest_fields(&dir.0, |d| {
+        d.files
+            .retain(|e| e.path != "repos/alpha.shamirwal/00000005.wal")
     });
     let error = verify_manifest(&dir.0).expect_err("unlisted wal file must fail");
     assert!(
-        matches!(error, BackupError::WalFileUnmanifested(_)),
+        matches!(error, BackupError::WalFileUnmanifested(ref path) if path.ends_with("00000005.wal")),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn v2_verify_treats_optional_wal_boundaries_independently() {
+    let dir = DirGuard::new("verify_independent_wal_boundaries");
+    build_snapshot(&dir.0);
+    for (first_segment, journal_from) in [(Some(4), None), (None, Some(1))] {
+        set_manifest_fields(&dir.0, |d| {
+            let c = d.consistency.as_mut().unwrap();
+            let p = c.per_repo.get_mut("alpha").unwrap();
+            (p.first_segment, p.journal_from) = (first_segment, journal_from);
+        });
+        assert!(matches!(
+            (first_segment, verify_manifest(&dir.0)),
+            (Some(_), Ok(_))
+                | (
+                    None,
+                    Err(BackupError::WalSeqGap {
+                        expected: 0,
+                        found: 4,
+                        ..
+                    })
+                )
+        ));
+    }
 }
 
 #[test]
@@ -952,17 +985,16 @@ fn v2_verify_refuses_unconfined_wal_segment_path() {
 fn v2_verify_refuses_unsafe_consistency_store_dir() {
     let dir = DirGuard::new("verify_store_dir");
     build_snapshot(&dir.0);
-    set_manifest_fields(&dir.0, |decoded| {
-        let consistency = decoded.consistency.as_mut().expect("consistency");
-        consistency
+    set_manifest_fields(&dir.0, |d| {
+        d.consistency
+            .as_mut()
+            .unwrap()
             .per_repo
             .get_mut("alpha")
-            .expect("alpha")
-            .store_dir = "../elsewhere".to_string();
+            .unwrap()
+            .store_dir = "../elsewhere".to_string()
     });
-    let error = verify_manifest(&dir.0).expect_err("unsafe store_dir must fail");
     assert!(
-        matches!(error, BackupError::UnsafeStoreDir { ref repo, .. } if repo == "alpha"),
-        "unexpected error: {error}"
+        matches!(verify_manifest(&dir.0), Err(BackupError::UnsafeStoreDir { ref repo, .. }) if repo == "alpha")
     );
 }

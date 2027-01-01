@@ -29,7 +29,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
@@ -69,6 +69,27 @@ const KEPT_TABLE: &str = "extra";
 /// The real system catalogue directory name (fjall keyspace under the
 /// data dir; repo paths are catalogued relative to its parent).
 const SYSTEM_DIR: &str = "shamir_db_meta.redb";
+static FIXTURE_INIT: Mutex<()> = Mutex::new(());
+
+struct SegmentBytesEnv(Option<std::ffi::OsString>);
+
+impl SegmentBytesEnv {
+    fn set(bytes: u64) -> Self {
+        let previous = std::env::var_os("SHAMIR_WAL_SEGMENT_MAX_BYTES");
+        std::env::set_var("SHAMIR_WAL_SEGMENT_MAX_BYTES", bytes.to_string());
+        Self(previous)
+    }
+}
+
+impl Drop for SegmentBytesEnv {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            std::env::set_var("SHAMIR_WAL_SEGMENT_MAX_BYTES", previous);
+        } else {
+            std::env::remove_var("SHAMIR_WAL_SEGMENT_MAX_BYTES");
+        }
+    }
+}
 
 /// Run `body` on a thread with a roomy stack: the engine fixture and the
 /// restore chain nest deep async frames a debug test thread cannot hold.
@@ -123,6 +144,17 @@ impl Fixture {
     /// Durable engine: persistent system catalogue, db `app`, repo `main`
     /// (tables `rows` + `extra`) with one committed, flushed row.
     pub fn new() -> Fixture {
+        Self::new_with_segment_bytes(None)
+    }
+
+    /// Construct a fixture with a tiny real WAL segment cap, captured by the
+    /// repository when it opens.
+    pub fn new_with_tiny_wal() -> Fixture {
+        Self::new_with_segment_bytes(Some(1))
+    }
+
+    fn new_with_segment_bytes(segment_bytes: Option<u64>) -> Fixture {
+        let _init = FIXTURE_INIT.lock().expect("fixture init lock");
         let workspace_dir = tempfile::tempdir().expect("workspace tempdir");
         let dest_dir = tempfile::tempdir().expect("dest tempdir");
         let target_dir = tempfile::tempdir().expect("target tempdir");
@@ -135,7 +167,10 @@ impl Fixture {
         let workspace = workspace_dir.path().to_owned();
         let db = Arc::new(
             runtime
-                .block_on(bounded("engine init", build_engine(&workspace)))
+                .block_on(bounded(
+                    "engine init",
+                    build_engine(&workspace, segment_bytes),
+                ))
                 .expect("build engine"),
         );
         Fixture {
@@ -198,6 +233,22 @@ impl Fixture {
     /// store and catalogue directories carry no `lock` file — the restore
     /// and the restored boot must recreate them.
     pub fn capture_snapshot(&self, register_late_repo: bool) -> Snapshot {
+        self.capture_snapshot_with_options(register_late_repo, true, false)
+    }
+
+    /// Capture an already-materialized source without introducing another
+    /// commit between the store copy and seal. The snapshot retains exactly
+    /// the WAL suffix established by the caller's finished cleanup pass.
+    pub fn capture_snapshot_after_retention(&self) -> Snapshot {
+        self.capture_snapshot_with_options(false, false, true)
+    }
+
+    fn capture_snapshot_with_options(
+        &self,
+        register_late_repo: bool,
+        write_between_copies: bool,
+        include_wal_provenance: bool,
+    ) -> Snapshot {
         let snapshot_dir = self.dest_root.join("online");
         fs::create_dir(&snapshot_dir).expect("snapshot dir");
         let repos_dir = snapshot_dir.join("repos");
@@ -232,43 +283,47 @@ impl Fixture {
         // copy is behind the seal point and truly needs WAL replay.
         copy_fjall_store_tree(&captured_store, &repos_dir.join(REPO));
 
-        // Deterministic writer commits between the store copy and the WAL
-        // copy, bridged through the fixture runtime from this thread; the
-        // task handle is joined and its commit result asserted.
-        let (acked_tx, acked_rx) = oneshot::channel();
-        let writer = {
-            let db = Arc::clone(&self.db);
-            let handle = self.runtime.handle().clone();
-            // The row helper holds a non-`Send` resolver across awaits, so
-            // the writer runs on a blocking thread driving its own future.
-            self.runtime.spawn_blocking(move || {
-                handle.block_on(async move {
-                    let committed = bounded(
-                        "between-copy commit",
-                        insert_row(&db, REPO, PROBE_TABLE, "before_seal"),
-                    )
-                    .await;
-                    let _ = acked_tx.send(());
-                    committed
+        if write_between_copies {
+            // Deterministic writer commits between the store copy and the WAL
+            // copy, bridged through the fixture runtime; the task is joined and
+            // its commit result asserted.
+            let (acked_tx, acked_rx) = oneshot::channel();
+            let writer = {
+                let db = Arc::clone(&self.db);
+                let handle = self.runtime.handle().clone();
+                self.runtime.spawn_blocking(move || {
+                    handle.block_on(async move {
+                        let committed = bounded(
+                            "between-copy commit",
+                            insert_row(&db, REPO, PROBE_TABLE, "before_seal"),
+                        )
+                        .await;
+                        let _ = acked_tx.send(());
+                        committed
+                    })
                 })
-            })
-        };
-        self.runtime
-            .block_on(bounded("writer commit handshake", acked_rx))
-            .expect("writer commit handshake");
-        let committed = self
-            .runtime
-            .block_on(bounded("join writer", writer))
-            .expect("writer task join")
-            .expect("writer commit");
-        assert!(committed >= 2, "the between-copy commit must be versioned");
+            };
+            self.runtime
+                .block_on(bounded("writer commit handshake", acked_rx))
+                .expect("writer commit handshake");
+            let committed = self
+                .runtime
+                .block_on(bounded("join writer", writer))
+                .expect("writer task join")
+                .expect("writer commit");
+            assert!(committed >= 2, "the between-copy commit must be versioned");
+        }
 
         // Seal barrier: `V*` covers the between-copy commit.
         let sealed = port.seal_point("app/main").expect("seal barrier");
         let v_star = sealed.wal_position;
         assert!(
-            v_star > captured.wal_position,
-            "seal must move past capture"
+            if write_between_copies {
+                v_star > captured.wal_position
+            } else {
+                v_star == captured.wal_position
+            },
+            "the seal position must cover exactly the copied commits"
         );
 
         // The sealed WAL (frozen by the seal hold) is staged second.
@@ -336,22 +391,38 @@ impl Fixture {
         drop(port);
 
         manifest::write_backup_meta(&snapshot_dir).expect("backup meta");
-        write_snapshot_manifest(&snapshot_dir, v_star, system_version);
-
-        // SEALED read oracle BEFORE the post-seal insert...
-        let sealed_rows = self.probe_rows();
-        assert_eq!(
-            sealed_rows,
-            ["before_capture", "before_seal"],
-            "sealed oracle: exactly the pre-seal probe set"
+        write_snapshot_manifest(
+            &snapshot_dir,
+            v_star,
+            system_version,
+            include_wal_provenance
+                .then_some(sealed.first_segment)
+                .flatten(),
+            include_wal_provenance
+                .then_some(sealed.journal_from)
+                .flatten(),
         );
-        // ...then the post-seal source-only write.
+
+        // Capture/seal carries version and WAL-range provenance from the live
+        // source. This fixture writes no row between the store copy and seal.
+        let sealed_rows = self.probe_rows();
+        if write_between_copies {
+            assert_eq!(
+                sealed_rows,
+                ["before_capture", "before_seal"],
+                "sealed oracle: exactly the pre-seal probe set"
+            );
+        }
+        // ...then a distinct post-seal source-only write.
         let after = self.insert_probe_row("after_seal");
         assert!(after > v_star, "the post-seal commit is above V*");
+        let mut source_rows = sealed_rows.clone();
+        source_rows.push("after_seal".to_string());
+        source_rows.sort_unstable();
         assert_eq!(
             self.probe_rows(),
-            ["after_seal", "before_capture", "before_seal"],
-            "source oracle: the post-seal write must be live only"
+            source_rows,
+            "the post-seal write must be source-only"
         );
         Snapshot {
             dir: snapshot_dir,
@@ -446,9 +517,10 @@ pub async fn insert_row_in(
 }
 
 /// Boot the durable engine fixture on `root`.
-async fn build_engine(root: &Path) -> DbResult<ShamirDb> {
+async fn build_engine(root: &Path, segment_bytes: Option<u64>) -> DbResult<ShamirDb> {
     let db = ShamirDb::init(SystemStoreConfig::Fjall(root.join(SYSTEM_DIR))).await?;
     db.create_db(DB_NAME).await?;
+    let _segment_bytes = segment_bytes.map(SegmentBytesEnv::set);
     db.add_repo(
         DB_NAME,
         RepoConfig::new(
@@ -459,12 +531,14 @@ async fn build_engine(root: &Path) -> DbResult<ShamirDb> {
         .add_table(TableConfig::new(KEPT_TABLE).with_new_store_id()),
     )
     .await?;
-    // Open every configured table before it is read.
+    // Keep the segment cap in force until the repo's first WAL write, when
+    // its opened WAL group has captured the setting.
     let instance = db.get_db(DB_NAME).unwrap().get_repo(REPO).unwrap();
     instance.get_table(PROBE_TABLE).await?;
     instance.get_table(KEPT_TABLE).await?;
     drop(instance);
     insert_row(&db, REPO, PROBE_TABLE, "before_capture").await?;
+    drop(_segment_bytes);
     Ok(db)
 }
 
@@ -631,12 +705,20 @@ impl Snapshot {
 }
 
 /// Encode and write the v2 online manifest (LAST write into the snapshot).
-fn write_snapshot_manifest(snapshot_dir: &Path, v_star: u64, system_version: u64) {
+fn write_snapshot_manifest(
+    snapshot_dir: &Path,
+    v_star: u64,
+    system_version: u64,
+    first_segment: Option<u64>,
+    journal_from: Option<u64>,
+) {
     let mut per_repo = BTreeMap::new();
     per_repo.insert(
         format!("{DB_NAME}/{REPO}"),
         RepoConsistency {
             wal_position: v_star,
+            first_segment,
+            journal_from,
             store_dir: format!("repos/{REPO}"),
             schema_version: 0,
         },

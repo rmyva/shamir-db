@@ -1,15 +1,8 @@
-//! Online backup protocol (design `online-backup.md` 4.2): steps A-G over
-//! the port, WAL copied before stores, a second pass at the seal barrier,
-//! the manifest written last with fsync, self-verification before
-//! success. Cancellation is checked at every stage boundary and between
-//! files; a failed or cancelled run attempts to remove its destination
-//! directory and releases the pins — on the error return AND on an unwind, via the
-//! RAII run cleanup armed right after the atomic destination create.
-//! The server publishes the real phase through
-//! the port's `begin_copy` (before the first WAL pass) and
-//! `begin_verify` (at the start of F, after the cancellation check)
-//! hooks; Sealing stays the reported stage through E including the
-//! residual pass.
+//! Online backup protocol (design `online-backup.md` 4.2): WAL-before-store copy,
+//! seal re-copy, manifest-last publication and self-verification. Cancellation is
+//! checked at boundaries and between files; failed/unwound runs clean owned output
+//! and release pins. The port publishes Copying before WAL and Verifying at F;
+//! Sealing remains active through E, including the residual pass.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -26,7 +19,9 @@ use super::copy_engine::{self, CopiedFile, CopyError, CopyOptions, CopyPassResul
 use super::manifest::{self, ConsistencySection, WalDirEntry, WalSection, WalSegmentEntry};
 use super::progress::{BackupProgress, BackupStage, CancelFlag};
 use super::snapshot_name;
-use super::wal_capture::{CapturedPoint, OnlineBackupPort, PortError, RepoSource};
+use super::wal_capture::{
+    preflight_copied_wals, CapturedPoint, OnlineBackupPort, PortError, RepoSource,
+};
 use crate::sync::durability::backup::{create_snapshot_dir, ManifestFileEntry};
 
 /// One in-process backup permit (design 4.4 / D9): a second concurrent
@@ -219,10 +214,7 @@ impl OnlineBackupError {
     }
 }
 
-/// Stage plus a bounded `io-<kind>` reason for a failure that has no
-/// [`OnlineBackupError`] value (the scheduled spawn-failure path). Shares
-/// the SCHEDULED vocabulary with [`OnlineBackupError::stage_and_reason`];
-/// `kind_token` stays private here.
+/// Stage and bounded I/O reason for spawn failures; shares scheduled vocabulary.
 pub fn stage_and_io_reason(stage: BackupStage, kind: ErrorKind) -> String {
     format!("{}: io-{}", stage_word(stage), kind_token(kind))
 }
@@ -257,8 +249,7 @@ fn stage_word(stage: BackupStage) -> &'static str {
     }
 }
 
-/// Fixed reason token of a failure cause: a stage vocabulary, never an
-/// OS message or a path.
+/// Fixed path-free reason token for a failure cause.
 fn failure_token(failure: &OnlineBackupFailure) -> String {
     match failure {
         OnlineBackupFailure::Port(PortError::ChangesRunning { .. }) => {
@@ -332,10 +323,7 @@ fn rel_slash(path: &Path) -> String {
         .join("/")
 }
 
-/// A copy error as a stage-tagged protocol error; a cancellation observed
-/// between files is `Cancelled`, a tripped seal gate is the typed
-/// `RecopyCap` failure (always at `Sealing`), everything else fails the
-/// stage.
+/// Copy failure mapped to its stage: cancellation and seal cap stay typed.
 fn copy_failed(stage: BackupStage, error: CopyError) -> OnlineBackupError {
     match error {
         CopyError::Cancelled => OnlineBackupError::Cancelled {
@@ -350,19 +338,10 @@ fn copy_failed(stage: BackupStage, error: CopyError) -> OnlineBackupError {
     }
 }
 
-/// A DESTINATION-side publication failure (the snapshot child's create,
-/// the manifest and backup-metadata files) as a stage-tagged protocol
-/// error: it is `OnlineBackupFailure::Dest`, never a generic io error, so
-/// `stage_and_reason` names the destination (`destination-io-<kind>`).
 fn dest_failed(stage: BackupStage, error: std::io::Error) -> OnlineBackupError {
     failed(stage, OnlineBackupFailure::Dest { source: error })
 }
 
-/// A PUBLICATION failure inside `dir` (the manifest, the backup-metadata
-/// file) as a stage-tagged protocol error: it names the destination
-/// DIRECTORY, so the operator sees which directory could not take the
-/// published bytes. The scheduled token is the same destination vocabulary
-/// (`destination-io-<kind>`).
 fn publication_failed(stage: BackupStage, dir: &Path, error: std::io::Error) -> OnlineBackupError {
     failed(
         stage,
@@ -434,7 +413,13 @@ fn copy_wal_dirs(
 
 /// Build one repo's `wal` manifest entry from the final WAL pass files
 /// (paths relative to the WAL dir).
-fn build_wal_dir_entry(repo: &str, dir_rel: &str, files: &[CopiedFile]) -> WalDirEntry {
+fn build_wal_dir_entry(
+    repo: &str,
+    dir_rel: &str,
+    files: &[CopiedFile],
+    first_segment: Option<u64>,
+    active_segment: Option<u64>,
+) -> Result<WalDirEntry, OnlineBackupError> {
     let mut segments = Vec::new();
     for file in files {
         let name = file.rel_path.rsplit('/').next().unwrap_or(&file.rel_path);
@@ -462,11 +447,41 @@ fn build_wal_dir_entry(repo: &str, dir_rel: &str, files: &[CopiedFile]) -> WalDi
         });
     }
     segments.sort_by_key(|entry| entry.seq);
-    WalDirEntry {
+    if first_segment.is_none() != active_segment.is_none() {
+        return Err(failed(
+            BackupStage::Verifying,
+            OnlineBackupFailure::Verify(format!(
+                "WAL copy for repo {repo} has incomplete engine segment boundaries; retry with a fresh backup"
+            )),
+        ));
+    }
+    if let Some(first) = first_segment {
+        let Some(last) = active_segment else {
+            return Err(failed(
+                BackupStage::Verifying,
+                OnlineBackupFailure::Verify(format!(
+                    "WAL copy for repo {repo} is missing its active segment boundary; retry with a fresh backup"
+                )),
+            ));
+        };
+        let count = last.checked_sub(first).and_then(|span| span.checked_add(1));
+        let actual_first = segments.first().map(|segment| segment.seq);
+        let actual_last = segments.last().map(|segment| segment.seq);
+        let actual_count = u64::try_from(segments.len()).ok();
+        if count != actual_count || actual_first != Some(first) || actual_last != Some(last) {
+            return Err(failed(
+                BackupStage::Verifying,
+                OnlineBackupFailure::Verify(format!(
+                    "WAL copy for repo {repo} does not cover sealed segment range {first}..={last}; a gap may result from earlier source cleanup. Retry with a fresh backup after older WAL files are cleaned"
+                )),
+            ));
+        }
+    }
+    Ok(WalDirEntry {
         repo: repo.to_string(),
         dir: dir_rel.to_string(),
         segments,
-    }
+    })
 }
 
 /// Per-repo seal re-copy outputs whose final hashes define the snapshot
@@ -858,8 +873,23 @@ fn run_steps(
     let dirs = recopy
         .wal_final
         .iter()
-        .map(|(repo, dir_rel, files)| build_wal_dir_entry(repo, dir_rel, files))
-        .collect();
+        .map(|(repo, dir_rel, files)| {
+            let point = recopy
+                .points
+                .iter()
+                .find(|(name, _)| name == repo)
+                .map(|(_, point)| point);
+            build_wal_dir_entry(
+                repo,
+                dir_rel,
+                files,
+                point.and_then(|point| point.first_segment),
+                point.and_then(|point| point.active_segment),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    preflight_copied_wals(dest_dir, &dirs, &recopy.points)
+        .map_err(|message| failed(BackupStage::Verifying, OnlineBackupFailure::Verify(message)))?;
     let wal = WalSection { dirs };
     let mut files: Vec<ManifestFileEntry> = recopy
         .residual

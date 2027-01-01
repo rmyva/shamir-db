@@ -54,11 +54,9 @@ fn control_produce_capture_read_back() {
         let read_back = read_blocking(&seg)
             .expect("genuine IO errors surface")
             .expect("producer sidecar must decode");
-        assert_eq!(
-            read_back,
-            (SEED_VALUE, Some(true)),
-            "reader must return the written value"
-        );
+        assert_eq!(read_back.max_version, SEED_VALUE, "reader max");
+        assert_eq!(read_back.min_version, Some(SEED_VALUE), "reader min");
+        assert_eq!(read_back.pinned, Some(true), "reader pin");
     });
 }
 
@@ -88,13 +86,12 @@ fn corruption_case(case: &str, mutant: &[u8]) {
         );
         // Lesson 14: same file instance, restore the producer bytes.
         fs::write(meta_path_for(&seg), &producer_bytes).expect("restore producer bytes");
-        assert_eq!(
-            read_blocking(&seg)
-                .expect("genuine IO errors surface")
-                .expect("restored sidecar must decode"),
-            (SEED_VALUE, Some(true)),
-            "{label}: restored sidecar must decode to the written value"
-        );
+        let restored = read_blocking(&seg)
+            .expect("genuine IO errors surface")
+            .expect("restored sidecar must decode");
+        assert_eq!(restored.max_version, SEED_VALUE);
+        assert_eq!(restored.pinned, Some(true));
+        assert_eq!(restored.min_version, Some(SEED_VALUE));
     });
 }
 
