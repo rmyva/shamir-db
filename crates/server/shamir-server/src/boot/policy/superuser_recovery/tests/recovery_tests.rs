@@ -15,7 +15,7 @@ use shamir_sync::format_stamp::StampError;
 use tempfile::TempDir;
 
 use crate::audit_appender::FjallAuditAppender;
-use crate::bootstrap::{password_verifier, BOOTSTRAP_TOKEN_FILE};
+use crate::bootstrap::{is_token_file_of, password_verifier, BOOTSTRAP_TOKEN_FILE};
 use crate::config::KdfConfig;
 use crate::server::{Cli, Subcmd};
 use crate::server_meta::ServerMetaStore;
@@ -379,7 +379,7 @@ fn recovery_replaces_an_orphaned_token_record_and_only_its_matching_file() {
         .bootstrap_token_file_record()
         .expect("read new token record")
         .expect("new record is active");
-    assert_eq!(tracked.0, token_file);
+    assert!(is_token_file_of(&tracked.0, temp.path()));
     assert_eq!(
         tracked.1,
         shamir_connect::common::crypto::sha256(report.token.as_bytes())
@@ -388,6 +388,34 @@ fn recovery_replaces_an_orphaned_token_record_and_only_its_matching_file() {
         meta(temp.path()).bootstrap_username().as_deref(),
         Some("root")
     );
+}
+
+/// The server was started with one spelling of the folder and the recovery
+/// gets another one; or the folder was moved since.
+#[test]
+fn a_token_record_with_another_spelling_of_the_folder_is_taken() {
+    let temp = data_dir();
+    std::fs::create_dir(temp.path().join("sub")).expect("a folder to go through");
+    let token_file = temp.path().join(BOOTSTRAP_TOKEN_FILE);
+    let token = "D".repeat(43);
+    let hash = shamir_connect::common::crypto::sha256(token.as_bytes());
+    let spelled = temp
+        .path()
+        .join("sub")
+        .join("..")
+        .join(BOOTSTRAP_TOKEN_FILE);
+    std::fs::write(&token_file, token.as_bytes()).expect("token file");
+    meta(temp.path())
+        .set_bootstrap_token("root", hash, u64::MAX, spelled)
+        .expect("token record");
+    run(temp.path(), &args("root"), &kdf_config(), || true).expect("another spelling");
+    assert!(!token_file.exists(), "the replaced file is removed");
+
+    let moved = temp.path().join("moved-away").join(BOOTSTRAP_TOKEN_FILE);
+    meta(temp.path())
+        .set_bootstrap_token("root", hash, u64::MAX, moved)
+        .expect("token record");
+    run(temp.path(), &args("root"), &kdf_config(), || true).expect("a folder that was moved");
 }
 
 #[test]

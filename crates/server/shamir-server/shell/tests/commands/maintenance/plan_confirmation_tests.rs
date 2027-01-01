@@ -65,14 +65,8 @@ fn user_drop_requires_yes_in_batch_mode() {
         answer(Mode::Batch, &guard, &mut ctx),
         Err(ShellError::ConfirmationRequired)
     );
-    assert_eq!(
-        answer(Mode::Interactive, &guard, &mut ctx),
-        Err(ShellError::ConfirmationRequired)
-    );
-    assert!(
-        stderr.is_empty(),
-        "stored-name confirmations use a separate flow"
-    );
+    let said = String::from_utf8_lossy(&stderr);
+    assert!(said.contains("this destroys the account Admin"), "{said}");
 }
 
 #[test]

@@ -265,22 +265,17 @@ fn ensure_superuser_inner(
             }
             match meta.bootstrap_token_file_record()? {
                 Some((path, recorded_hash)) => {
-                    if path != data_dir.join(BOOTSTRAP_TOKEN_FILE) {
+                    let ours = match matching_bootstrap_token_file(&path, &recorded_hash)? {
+                        None => true,
+                        Some(matches) => {
+                            matches
+                                && is_token_file_of(&path, data_dir)
+                                && (remove_matching_bootstrap_token_file(&path, &recorded_hash)?
+                                    || !path.exists())
+                        }
+                    };
+                    if !ours {
                         return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
-                    }
-                    match matching_bootstrap_token_file(&path, &recorded_hash)? {
-                        Some(false) => {
-                            return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
-                        }
-                        Some(true)
-                            if !remove_matching_bootstrap_token_file(&path, &recorded_hash)?
-                                && matching_bootstrap_token_file(&path, &recorded_hash)?
-                                    .is_some() =>
-                        {
-                            return Err(BootstrapError::TokenOutstanding(owner.to_owned()));
-                        }
-                        Some(true) => {}
-                        None => {}
                     }
                 }
                 None if data_dir.join(BOOTSTRAP_TOKEN_FILE).exists() => {
@@ -374,6 +369,21 @@ fn ensure_superuser_inner(
         token: token_str,
         token_path,
     })
+}
+
+/// Whether `path` is the token file of `data_dir`. One folder has several
+/// spellings (relative, a short Windows name), and a record keeps the one of the
+/// start that wrote it.
+pub(crate) fn is_token_file_of(path: &Path, data_dir: &Path) -> bool {
+    let folder = |dir: &Path| fs::canonicalize(dir).ok();
+    path == data_dir.join(BOOTSTRAP_TOKEN_FILE)
+        || (path
+            .file_name()
+            .is_some_and(|name| name == BOOTSTRAP_TOKEN_FILE)
+            && path
+                .parent()
+                .and_then(folder)
+                .is_some_and(|parent| Some(parent) == folder(data_dir)))
 }
 
 /// Verify that a tracked bootstrap-token path is an ordinary file of the

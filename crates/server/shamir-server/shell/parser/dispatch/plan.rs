@@ -151,9 +151,16 @@ fn answer(mode: Mode, guard: &Guard, ctx: &mut Ctx<'_>) -> Result<(), ShellError
             }
             ctx.confirm(mode, *yes, CONFIRM_PROMPT)
         }
-        // Interactively `plan_outcome` asks for the stored name instead.
         Guard::UserDrop { yes: true, .. } => Ok(()),
-        Guard::UserDrop { yes: false, .. } => Err(ShellError::ConfirmationRequired),
+        // Interactively `plan_outcome` asks for the stored name instead.
+        Guard::UserDrop { requested, .. } => {
+            ctx.write_fixed(&format!(
+                "this destroys the account {}: its password, login keys and role grants; it can \
+                 no longer log in\n",
+                output::sanitize(requested),
+            ));
+            Err(ShellError::ConfirmationRequired)
+        }
     }
 }
 

@@ -23,8 +23,8 @@ use shamir_sync::format_stamp::{inspect_gate, EpochPolicy, StampError};
 use zeroize::Zeroizing;
 
 use crate::bootstrap::{
-    matching_bootstrap_token_file, password_verifier, remove_matching_bootstrap_token_file,
-    BOOTSTRAP_TOKEN_FILE, BOOTSTRAP_TOKEN_TTL_NS,
+    is_token_file_of, matching_bootstrap_token_file, password_verifier,
+    remove_matching_bootstrap_token_file, BOOTSTRAP_TOKEN_FILE, BOOTSTRAP_TOKEN_TTL_NS,
 };
 use crate::config::KdfConfig;
 use crate::offline_access::{enter, AccessError, AuditRecordError, DataUse, OfflineAudit};
@@ -229,21 +229,17 @@ fn reset_access(
     {
         let record = audit.meta().bootstrap_token_file_record()?;
         if let Some((path, recorded_hash)) = record.as_ref() {
-            if path != &data_dir.join(BOOTSTRAP_TOKEN_FILE)
-                || matching_bootstrap_token_file(path, recorded_hash)? == Some(false)
-            {
-                return Err(RecoveryError::TokenFileMismatch(path.clone()));
+            // A file that is not there needs no care, wherever it was.
+            match matching_bootstrap_token_file(path, recorded_hash)? {
+                None => {}
+                Some(true) if is_token_file_of(path, data_dir) => {}
+                Some(_) => return Err(RecoveryError::TokenFileMismatch(path.clone())),
             }
         }
         record
     } else {
         None
     };
-    if let Some((path, recorded_hash)) = file_record.as_ref() {
-        if matching_bootstrap_token_file(path, recorded_hash)? == Some(false) {
-            return Err(RecoveryError::TokenFileMismatch(path.clone()));
-        }
-    }
     let begun = RecoveryDetails {
         actor: &args.actor,
         revoked_keys: None,
