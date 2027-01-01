@@ -82,10 +82,13 @@ What changed for those who built from source before is in
   details of an audit record are plain JSON there.
 
 ### Breaking
-- TypeScript numeric dictionary reads never register unknown fields, even beside writes.
-- TypeScript subscription overflows and server terminal reasons now reject iteration; `returnAll(true)` is sent to the server.
-- TypeScript keepalive now fails pending calls when a quiet ping has no answer; batch deadlines follow `max_execution_time_secs`.
-- TypeScript rejects `gt` and related literals above i64 only when the server's exact comparison cannot preserve the result.
+- In the TypeScript client, a read of a missing dictionary name treats it as absent and never registers it, even when the same batch also writes.
+- In the TypeScript client, server `closed` and `slow_consumer` subscription endings now reject with `SubscriptionEndedError` after queued events drain, while local iterator stops remain quiet.
+- TypeScript live subscriptions reject with `SubscriptionOverflowError` after a bounded queue overflows.
+- The `@shamir/client` builder transmits `returnAll(true)` explicitly, while an unset option is still encoded as `false` on the numeric wire.
+- In the TypeScript client, an unanswered quiet keepalive ping closes the channel after 30 seconds and rejects pending calls; sent writes have an unknown outcome.
+- In the TypeScript client, normal batch deadlines use the effective `max_execution_time_secs` plus five seconds, with the server clamping that limit to 1–3,600 seconds; caller timeouts override the default, and long operations remain unchanged.
+- In the TypeScript client, `gt`, `gte`, `lt`, `lte`, `between`, and ordered `value_compare` and `computed` filters reject a `bigint` above `i64::MAX` because decimal-string literals cannot be ordered against `Int` values.
 
 - Rust query builder: `Batch` has a type parameter, `Batch<K: BatchKind = Numeric>`; code
   that names `Batch` alone compiles as before. `BuildError` gained `ForeignNames`, so an

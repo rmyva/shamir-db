@@ -238,6 +238,42 @@ describe('float and unsigned members', () => {
     expect(string['where']).toMatchObject({ value: { variant: 'String', value: value.toString() } });
   });
 
+  it('refuses above-i64 bigint literals in every direct ordering comparison', () => {
+    const value = (1n << 63n) + 7n;
+    const comparisons: readonly (readonly [string, () => object])[] = [
+      ['between from', () => Query.from('t').where(filter.between('a', value, 10)).build()],
+      ['between to', () => Query.from('t').where(filter.between('a', 10, value)).build()],
+      ['value_compare left', () => Query.from('t').where(filter.valueGt(value, 10)).build()],
+      ['value_compare right', () => Query.from('t').where(filter.valueLt(10, value)).build()],
+      ['computed value', () => Query.from('t').where(filter.computed('length', 'a', 'gt', value)).build()],
+    ];
+    for (const [name, build] of comparisons) {
+      expect(() => lowered(build()), name).toThrow(/beyond i64::MAX cannot be used in an ordering comparison/);
+    }
+  });
+
+  it('preserves equality, string ordering and the i64::MAX ordering boundary', () => {
+    const above = (1n << 63n) + 7n;
+    const atMax = (1n << 63n) - 1n;
+    const preserved: readonly (readonly [string, () => object])[] = [
+      ['field equality', () => Query.from('t').where(filter.eq('a', above)).build()],
+      ['value equality', () => Query.from('t').where(filter.valueEq(above, 1)).build()],
+      ['computed equality', () => Query.from('t').where(filter.computed('length', 'a', 'eq', above)).build()],
+      ['ordinary string ordering', () => Query.from('t').where(filter.gt('a', 'z')).build()],
+      ['between at i64::MAX', () => Query.from('t').where(filter.between('a', atMax, atMax)).build()],
+      ['value_compare at i64::MAX', () => Query.from('t').where(filter.valueGte(atMax, atMax)).build()],
+      ['computed at i64::MAX', () => Query.from('t').where(filter.computed('length', 'a', 'gte', atMax)).build()],
+    ];
+    for (const [name, build] of preserved) {
+      expect(() => lowered(build()), name).not.toThrow();
+    }
+
+    const string = lowered(Query.from('t').where(filter.gt('a', 'z')).build());
+    expect(string['where']).toMatchObject({ value: { variant: 'String', value: 'z' } });
+    const boundary = lowered(Query.from('t').where(filter.gt('a', atMax)).build());
+    expect(boundary['where']).toMatchObject({ value: { variant: 'Int', value: atMax } });
+  });
+
   it('writes litU64 above i64::MAX as the number', () => {
     const rows = [
       lowered(update('t').set({ a: filter.litU64(big) }).build())['set'],

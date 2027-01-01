@@ -92,6 +92,8 @@ export interface BridgeContext {
   readonly dictionary?: BridgeDictionary;
   /** The repository of the operation being lowered; field paths resolve through its dictionary scope. */
   readonly repository?: string;
+  /** Tracks the active BatchOp while collecting operation-sensitive field names. */
+  readonly enterOperation?: (wire: string) => () => void;
 }
 
 /** Lower one value of the named slice type. */

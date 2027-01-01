@@ -12,7 +12,7 @@ import type { BridgeDictionary } from '../../wire-dict/adapters/impl/c4d/bridge/
 import { decodeSubscriptionData } from '../../wire-dict/adapters/impl/c4k/subscription/data.js';
 import { DictionaryFieldError, type DictionaryCache } from '../dictionary-cache.js';
 import { dbFaultDetail, ShamirDbError, type FieldFault } from '../../errors.js';
-import { collectFieldNames, collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
+import { collectReposDeep, lowerForWire, type DictionaryTransport } from '../dictionary-execute.js';
 import { ReplyNamer } from './name-reply.js';
 import { keyedReplyRepos, planBatch, planRead, planSubscribe, type AliasPlan, type BatchPlan } from './request-plan.js';
 
@@ -26,7 +26,13 @@ type Send = (req: object, absent: AbsentNames, ready?: { op: string }) => Promis
  * A repo of one request and the spellings it still has to learn. An `optional`
  * one is only declared: its dump failing leaves the refusal to the server.
  */
-type Pending = [repo: string, missing: string[], optional: boolean];
+type Pending = [
+  repo: string,
+  missing: string[],
+  optional: boolean,
+  writes?: ReadonlySet<string>,
+  subscriptions?: ReadonlySet<string>,
+];
 /** Repo -> dictionary incarnation a request declares. */
 type Pins = Map<string, Uint8Array>;
 
@@ -37,6 +43,21 @@ function isRec(value: unknown): value is Rec {
 /** A lowering scope that only records which spellings were asked for. */
 class CollectingScopes extends Map<string, BridgeDictionary> {
   readonly wanted = new Map<string, Set<string>>();
+  readonly writes = new Map<string, Set<string>>();
+  readonly subscriptions = new Map<string, Set<string>>();
+  private activeOperation = 'from';
+  private insideSubscription = false;
+
+  enterOperation(wire: string): () => void {
+    const previous = this.activeOperation;
+    const previousInsideSubscription = this.insideSubscription;
+    this.activeOperation = wire;
+    this.insideSubscription = previousInsideSubscription || wire === 'subscribe';
+    return () => {
+      this.activeOperation = previous;
+      this.insideSubscription = previousInsideSubscription;
+    };
+  }
 
   override get(repo: string): BridgeDictionary {
     let scope = super.get(repo);
@@ -49,6 +70,22 @@ class CollectingScopes extends Map<string, BridgeDictionary> {
         incarnation: () => new Uint8Array(16),
         field: (name) => {
           names.add(name);
+          if (!READ_FIELD_OPS.has(this.activeOperation)) {
+            let writes = this.writes.get(repo);
+            if (writes === undefined) {
+              writes = new Set();
+              this.writes.set(repo, writes);
+            }
+            writes.add(name);
+          }
+          if (this.insideSubscription) {
+            let subscriptions = this.subscriptions.get(repo);
+            if (subscriptions === undefined) {
+              subscriptions = new Set();
+              this.subscriptions.set(repo, subscriptions);
+            }
+            subscriptions.add(name);
+          }
           if (!ids.has(name)) ids.set(name, BigInt(ids.size + 1));
           return ids.get(name);
         },
@@ -71,24 +108,20 @@ function fencedRepo(req: Rec): string | undefined {
   return req['op'] === 'create_cursor' && isRec(req['query']) ? planRead(req['query']).repo : undefined;
 }
 
-/** Members of a `SubscribeOp`; the rest of a batch entry is not subscribed. */
-const SUBSCRIBE_MEMBERS = new Set(['subscribe', 'deliver', 'initial', 'from_version', 'incarnations']);
-
 /**
  * A subscription is compiled once and lives on: a name no record has yet,
  * lowered to match nothing, would match nothing for good.
  */
-function refuseAbsentSubscriptions(db: string, plan: BatchPlan, absent: AbsentNames): void {
-  for (const alias of plan.values()) {
-    if (alias.body) refuseAbsentSubscriptions(db, alias.body, absent);
-    if (alias.op !== 'subscribe') continue;
-    const op = Object.fromEntries(Object.entries(alias.request).filter(([key]) => SUBSCRIBE_MEMBERS.has(key)));
-    for (const [repo, names] of wantedNames({ op: 'execute', db, batch: { id: 1, queries: { s: op } } })) {
-      const name = [...names].find((wanted) => absent.get(repo)?.has(wanted));
-      if (name === undefined) continue;
-      throw new DictionaryFieldError(name, `field '${name}' cannot be used in a subscription: no record has it `
-        + 'yet (write one record with it first, or subscribe as an account that may write)');
-    }
+function refuseAbsentSubscriptions(
+  pending: readonly Pending[],
+  absent: AbsentNames,
+): void {
+  for (const [repo, , , , names] of pending) {
+    if (names === undefined) continue;
+    const name = [...names].find((wanted) => absent.get(repo)?.has(wanted));
+    if (name === undefined) continue;
+    throw new DictionaryFieldError(name, `field '${name}' cannot be used in a subscription: no record has it `
+      + 'yet (write one record with it first)');
   }
 }
 
@@ -123,6 +156,13 @@ function operationsOf(plan: BatchPlan): AliasPlan[] {
 }
 
 const TABLE_WRITES: ReadonlySet<string> = new Set(['insert_into', 'update', 'set', 'delete_from']);
+const READ_FIELD_OPS: ReadonlySet<string> = new Set([
+  'from', 'list', 'access_tree', 'describe_function', 'export_function', 'check_function',
+  'describe_table', 'describe_repo', 'get_table_schema', 'get_buffer_config', 'list_validators',
+  'changes_since', 'list_activity', 'list_shape_stats', 'read_log', 'read_audit', 'server_metrics',
+  'backup_status', 'export_status', 'list_publications', 'list_subscriptions', 'replication_status',
+  'list_journal_holds', 'interner_dump', 'subscribe', 'batch', 'for_each',
+]);
 
 /** Repos whose tables a plan writes: no write is sent without their dictionary, whether it names a field or not. */
 function writtenRepos(plan: BatchPlan): Set<string> {
@@ -145,65 +185,6 @@ function newRepos(plan: BatchPlan): { created: Set<string>; replaced: Set<string
   const gone = new Set([...names('drop_repo', 'drop_repo'), ...names('rename_repo', 'rename_repo')]);
   const replaced = new Set([...names('rename_repo', 'to'), ...[...created].filter((name) => gone.has(name))]);
   return { created, replaced };
-}
-
-function addPathNames(value: unknown, names: Set<string>): void {
-  if (Array.isArray(value)) {
-    for (const item of value) addPathNames(item, names);
-    return;
-  }
-  if (!isRec(value)) return;
-  for (const [key, child] of Object.entries(value)) {
-    if ((key === 'field' || key === 'path') && Array.isArray(child)) {
-      for (const name of child) if (typeof name === 'string') names.add(name);
-    }
-    addPathNames(child, names);
-  }
-}
-
-function writeFieldNames(plan: BatchPlan, repo: string): Set<string> {
-  const writes = new Set<string>();
-  for (const alias of plan.values()) {
-    if (alias.body) for (const name of writeFieldNames(alias.body, repo)) writes.add(name);
-    if (alias.op === 'subscribe') {
-      const reactive = planSubscribe(alias.request).reactive;
-      if (reactive !== undefined) {
-        for (const name of writeFieldNames(planBatch(reactive), repo)) writes.add(name);
-      }
-    }
-    if (alias.repo !== repo || alias.op === 'from' || alias.op === 'subscribe' || alias.body !== undefined) continue;
-    if (TABLE_WRITES.has(alias.op)) {
-      const names = new Map<string, string[]>();
-      collectFieldNames(alias.request, names);
-      for (const name of names.get(repo) ?? []) writes.add(name);
-    }
-    addPathNames(alias.request, writes);
-  }
-  return writes;
-}
-
-/** Unknown fields used only by reads must remain absent even in a mixed batch. */
-function readOnlyFieldNames(plan: BatchPlan, repo: string): Set<string> {
-  const reads = new Set<string>();
-  for (const alias of plan.values()) {
-    if (alias.body !== undefined) {
-      for (const name of readOnlyFieldNames(alias.body, repo)) reads.add(name);
-    } else if (alias.op === 'from' && alias.repo === repo) {
-      addPathNames(alias.request, reads);
-      if (isHistory(alias)) {
-        reads.add('_version');
-        reads.add('_ts');
-      }
-    } else if (alias.op === 'subscribe') {
-      const push = planSubscribe(alias.request);
-      for (const source of (alias.request['subscribe'] as unknown[] | undefined) ?? []) addPathNames(source, reads);
-      if (push.reactive !== undefined) {
-        for (const name of readOnlyFieldNames(planBatch(push.reactive), repo)) reads.add(name);
-      }
-    }
-  }
-  const writes = writeFieldNames(plan, repo);
-  return new Set([...reads].filter((name) => !writes.has(name)));
 }
 
 /** The repos whose dictionary the batch's own DDL retires or replaces. */
@@ -245,15 +226,24 @@ function abortedByDictionary(reply: Rec): boolean {
 }
 
 /** Repo -> spellings the request lowers through that repo's dictionary, and whether it can be lowered. */
-function collectNames(req: object): { wanted: ReadonlyMap<string, ReadonlySet<string>>; lowers: boolean } {
+function collectNames(req: object): {
+  wanted: ReadonlyMap<string, ReadonlySet<string>>;
+  writes: ReadonlyMap<string, ReadonlySet<string>>;
+  subscriptions: ReadonlyMap<string, ReadonlySet<string>>;
+  lowers: boolean;
+} {
   const scopes = new CollectingScopes();
   try {
-    lowerDbRequest(req as { op: string }, { dictionary: scopes.get('main'), dictionaries: scopes });
+    lowerDbRequest(req as { op: string }, {
+      dictionary: scopes.get('main'),
+      dictionaries: scopes,
+      enterOperation: (wire) => scopes.enterOperation(wire),
+    });
   } catch {
     // The real lowering raises the same refusal.
-    return { wanted: scopes.wanted, lowers: false };
+    return { wanted: scopes.wanted, writes: scopes.writes, subscriptions: scopes.subscriptions, lowers: false };
   }
-  return { wanted: scopes.wanted, lowers: true };
+  return { wanted: scopes.wanted, writes: scopes.writes, subscriptions: scopes.subscriptions, lowers: true };
 }
 
 /** Repo -> spellings the request lowers through that repo's dictionary. */
@@ -347,10 +337,15 @@ export class NumericSession {
   }
 
   /** Repo -> every spelling this request needs (possibly none), and whether it can be lowered. */
-  private wanted(req: Rec): { wanted: Map<string, ReadonlySet<string>>; lowers: boolean } {
+  private wanted(req: Rec): {
+    wanted: Map<string, ReadonlySet<string>>;
+    writes: ReadonlyMap<string, ReadonlySet<string>>;
+    subscriptions: ReadonlyMap<string, ReadonlySet<string>>;
+    lowers: boolean;
+  } {
     const op = req['op'];
     if (typeof req['db'] !== 'string' || (op !== 'execute' && op !== 'tx_execute' && !isFenced(op))) {
-      return { wanted: new Map(), lowers: true };
+      return { wanted: new Map(), writes: new Map(), subscriptions: new Map(), lowers: true };
     }
     const collected = op === 'get_record' ? undefined : collectNames(req);
     const wanted = new Map<string, ReadonlySet<string>>(collected?.wanted ?? []);
@@ -361,7 +356,12 @@ export class NumericSession {
     for (const repo of historyRepos(planBatch(req['batch']))) {
       wanted.set(repo, new Set([...(wanted.get(repo) ?? []), '_version', '_ts']));
     }
-    return { wanted, lowers: collected?.lowers ?? true };
+    return {
+      wanted,
+      writes: collected?.writes ?? new Map(),
+      subscriptions: collected?.subscriptions ?? new Map(),
+      lowers: collected?.lowers ?? true,
+    };
   }
 
   /**
@@ -420,19 +420,21 @@ export class NumericSession {
   private pending(req: Rec, declare: boolean): Pending[] {
     const db = req['db'] as string;
     const fenced = fencedRepo(req);
-    const { wanted, lowers } = this.wanted(req);
+    const { wanted, writes, subscriptions, lowers } = this.wanted(req);
     const out: Pending[] = [];
     for (const [repo, names] of wanted) {
       if (names.size === 0 && repo !== fenced) continue;
       const map = this.cache.fieldMap(db, repo);
       const missing = [...names].filter((name) => map?.getId(name) === undefined).sort();
-      if (this.cache.incarnationOf(db, repo) === undefined || missing.length > 0) out.push([repo, missing, false]);
+      if (this.cache.incarnationOf(db, repo) === undefined || missing.length > 0) {
+        out.push([repo, missing, false, writes.get(repo), subscriptions.get(repo)]);
+      }
     }
     const isUndeclared = (repo: string): boolean =>
       (wanted.get(repo)?.size ?? 0) === 0 && this.cache.incarnationOf(db, repo) === undefined;
     // A request that is refused when it is lowered needs nothing.
     const written = lowers ? writtenRepos(planBatch(req['batch'])) : new Set<string>();
-    for (const repo of written) if (isUndeclared(repo)) out.push([repo, [], false]);
+    for (const repo of written) if (isUndeclared(repo)) out.push([repo, [], false, writes.get(repo), subscriptions.get(repo)]);
     if (declare) {
       for (const repo of keyedRepos(req)) if (isUndeclared(repo) && !written.has(repo)) out.push([repo, [], true]);
     }
@@ -446,7 +448,7 @@ export class NumericSession {
   private async learn(db: string, pending: Pending[], plan: BatchPlan, since: number): Promise<AbsentNames> {
     const absent = new Map<string, ReadonlySet<string>>();
     const { created, replaced } = newRepos(plan);
-    for (const [repo, names, optional] of pending) {
+    for (const [repo, names, optional, writes] of pending) {
       if (replaced.has(repo)) {
         if (optional) continue;
         // The dictionary that is there now is that of the repository before.
@@ -467,25 +469,25 @@ export class NumericSession {
         const unknown = () => names.filter((name) => this.cache.fieldMap(db, repo)?.getId(name) === undefined);
         let missing = unknown();
         if (missing.length === 0) return;
-        const readOnlyNames = readOnlyFieldNames(plan, repo);
-        // Refresh once for names used only by reads; never touch them for
-        // registration, even when a separate operation in the batch writes.
-        if (missing.some((name) => readOnlyNames.has(name))
+        if (missing.some((name) => !writes?.has(name))
           && !((this.dumped.get(`${db}\0${repo}`) ?? 0) > since)) {
           await this.refresh(db, repo);
           missing = unknown();
         }
         const incarnation = this.cache.incarnationOf(db, repo);
-        const absentNames = missing.filter((name) => readOnlyNames.has(name));
+        const absentNames = missing.filter((name) => !writes?.has(name));
         if (absentNames.length > 0) absent.set(repo, new Set(absentNames));
-        const touchNames = missing.filter((name) => !readOnlyNames.has(name));
-        if (incarnation === undefined || touchNames.length === 0) return;
-        if (touchNames.every((name) => this.cache.isRefused(db, repo, name))) return;
+        const touchNames = missing.filter((name) => writes?.has(name));
+        if (touchNames.length === 0 || incarnation === undefined) return;
         const ids = await this.control(() => this.transport.touch(db, repo, touchNames, incarnation));
         const map = this.cache.fieldMap(db, repo);
-        touchNames.forEach((name, i) => map?.insertEntry(name, ids[i] as bigint));
+        touchNames.forEach((name, i) => {
+          const id = ids[i];
+          if (id !== undefined) map?.insertEntry(name, id);
+        });
       });
     }
+    refuseAbsentSubscriptions(pending, absent);
     return absent;
   }
 
@@ -617,14 +619,13 @@ export class NumericSession {
       for (const name of replaced) this.cache.forget(db, name);
       pins ??= this.declared(record, db);
       if (plan !== undefined) {
-        if (absent.size > 0) refuseAbsentSubscriptions(db, plan, absent);
         slots = this.slots(record, db);
       }
       return send(record, absent, ready);
     };
     const sent = pending.length === 0
       ? dispatch(new Map())
-      : this.learn(db, pending, plan ?? (cursor === undefined ? new Map() : new Map([['cursor', cursor]])), since).then(dispatch);
+      : this.learn(db, pending, plan ?? new Map(), since).then(dispatch);
     const reply = plan === undefined ? sent : sent.catch(async (error: unknown) => {
       await this.nameFaults(db, slots, (error as { faults?: unknown } | null)?.faults);
       throw error;

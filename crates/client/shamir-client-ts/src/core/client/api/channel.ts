@@ -296,8 +296,6 @@ export class RequestChannel {
         if (slot.dropped) return;
         const sequence = this.sequence.claim();
         claimed = true;
-        slot.sent = true;
-        call.sent = true;
         const frame = await signProofRequestFrame(
           this.platform,
           {
@@ -311,6 +309,20 @@ export class RequestChannel {
           },
           this.session.holder,
         );
+        // A keepalive timeout can make the channel terminal while signing is
+        // suspended. Do not let that already-claimed request leave afterwards.
+        if (this.terminalError !== undefined) throw this.terminalError;
+        if (slot.dropped) {
+          // Its sequence was claimed, so abandoning the frame leaves a gap.
+          const lost = new ConnectionLostError('request abandoned after sequence claim', false);
+          this.closed = true;
+          this.fail(lost);
+          throw lost;
+        }
+        // From this point a concurrent channel loss must account for the
+        // frame being handed to the transport as potentially sent.
+        slot.sent = true;
+        call.sent = true;
         try {
           this.framer.send(encodeProofRequestFrame(frame.authenticatedBytes, frame.proof));
         } catch (err) {
@@ -490,6 +502,9 @@ export class RequestChannel {
   private rejectAll(error: (slot: PendingRequest) => Error): void {
     for (const waiter of this.pending.values()) {
       if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      // A request that has not started on the serialized send chain must not
+      // leave after the channel becomes terminal.
+      waiter.dropped = true;
       waiter.reject(error(waiter));
     }
     this.pending.clear();

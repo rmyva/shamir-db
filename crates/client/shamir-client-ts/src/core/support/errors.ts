@@ -14,6 +14,7 @@
  */
 
 import type { UncommittedTransaction } from '../types/write/batch.js';
+import type { SubId } from '../types/stream/subscribe.js';
 import { wireFaultLabelFromCode } from './wire-dict/primitives/fault-codes.js';
 
 /**
@@ -421,6 +422,25 @@ export class ShamirDbError extends Error {
     this.faults = faults;
     // Restore prototype chain (TS target < ES2015 interop safety).
     Object.setPrototypeOf(this, ShamirDbError.prototype);
+  }
+}
+
+/** Why the server ended a live subscription. */
+export type SubscriptionEndReason =
+  | { readonly kind: 'closed'; readonly seq: SubId }
+  | { readonly kind: 'slow_consumer'; readonly seq: SubId };
+
+/** The server ended a live subscription; queued events drain before this is reported. */
+export class SubscriptionEndedError extends Error {
+  readonly code = 'subscription_ended';
+  readonly retryable = false;
+  readonly unknownOutcome = false;
+  constructor(readonly reason: SubscriptionEndReason) {
+    super(reason.kind === 'slow_consumer'
+      ? 'server ended the subscription after slow-consumer backpressure'
+      : 'server closed the subscription');
+    this.name = 'SubscriptionEndedError';
+    Object.setPrototypeOf(this, SubscriptionEndedError.prototype);
   }
 }
 

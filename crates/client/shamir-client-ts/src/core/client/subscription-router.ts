@@ -13,6 +13,9 @@
  * 256 frames AND gains an aggregate cap of 1,024 buffered frames
  * across all subs, plus 32 MiB of data; all drop NEW, mirroring the Rust
  * client, and are observable via `earlyDropped` / the `onOverflow` hook.
+ * Each affected sub keeps one bounded overflow mark; if that mark budget
+ * fills, a global conservative mark prevents further unregistered buffering.
+ * A late handler is notified after its retained prefix.
  * An unregistered sub id keeps a mark (the latest 1,024): its late frames
  * are discarded outside the budget until it is registered again.
  * `clear()` detaches every handler (handlers wake their waiters) and drops
@@ -44,6 +47,8 @@ export type SubscriptionHandler =
   | ((ev: SubscriptionEvent) => void)
   | {
       onEvent(ev: SubscriptionEvent): void;
+      /** Called after an early-buffer prefix if the router had to drop pushes. */
+      onOverflow?(): void;
       /** `error` is set when the connection was lost, not closed by the caller. */
       onDetached?(error?: Error): void;
     };
@@ -79,6 +84,11 @@ export class SubscriptionRouter {
   /** Frames and data bytes held in `earlyBuffer`. */
   private earlyFrames = 0;
   private earlyBytes = 0;
+  /** Bounded ids whose early prefix has a known gap. */
+  private earlyOverflowSubs = new Set<SubId>();
+
+  /** Whether untracked early overflows require conservative overflow reporting. */
+  private overflowAllEarly = false;
 
   /** Unregistered sub ids, oldest first. */
   private closedSubs = new Set<SubId>();
@@ -108,6 +118,7 @@ export class SubscriptionRouter {
     const id = normalizeSubId(subId);
     const previous = this.handlers.get(id);
     const terminal = this.takeTerminal(id);
+    const overflowed = this.earlyOverflowSubs.delete(id) || this.overflowAllEarly;
     this.closedSubs.delete(id);
     this.handlers.set(id, handler);
     if (previous !== undefined && previous !== handler) {
@@ -122,6 +133,9 @@ export class SubscriptionRouter {
         if (this.handlers.get(id) !== handler) return;
         this.deliver(handler, ev);
       }
+    }
+    if (overflowed && this.handlers.get(id) === handler && isDetachable(handler)) {
+      handler.onOverflow?.();
     }
     if (terminal !== undefined && this.handlers.get(id) === handler) this.deliver(handler, terminal);
     if (this.ended !== undefined && this.handlers.get(id) === handler) {
@@ -150,6 +164,7 @@ export class SubscriptionRouter {
     const handler = this.handlers.get(id);
     this.handlers.delete(id);
     this.dropEarly(id);
+    this.earlyOverflowSubs.delete(id);
     this.takeTerminal(id);
     this.closedSubs.delete(id);
     this.closedSubs.add(id);
@@ -169,8 +184,18 @@ export class SubscriptionRouter {
       gap_at: envelope.gap_at === undefined ? undefined : normalizeSubId(envelope.gap_at),
     };
     const handler = this.handlers.get(sub);
+    if (this.earlyOverflowSubs.has(sub)) {
+      this.earlyDroppedCount += 1;
+      this.onOverflow?.(sub, this.earlyDroppedCount);
+      return true;
+    }
     if (handler) {
       this.deliver(handler, ev);
+      return true;
+    }
+    if (this.overflowAllEarly) {
+      this.earlyDroppedCount += 1;
+      this.onOverflow?.(sub, this.earlyDroppedCount);
       return true;
     }
     if (this.closedSubs.has(sub) || this.earlyTerminals.has(sub)) return true;
@@ -188,6 +213,15 @@ export class SubscriptionRouter {
       || this.earlyBytes + bytes > EARLY_BUFFER_BYTES_CAP
     ) {
       // Bounded backstop: drop NEW (mirrors the Rust client), observable.
+      // Keep one bounded mark per affected id so a later handle reports the
+      // gap after its retained prefix instead of silently appearing complete.
+      if (this.earlyOverflowSubs.size < EARLY_BUFFER_AGGREGATE_CAP) {
+        this.earlyOverflowSubs.add(sub);
+      } else {
+        // The id set is bounded. Once full, stop buffering unregistered ids
+        // and conservatively report overflow to later registrations.
+        this.overflowAllEarly = true;
+      }
       this.earlyDroppedCount += 1;
       this.onOverflow?.(sub, this.earlyDroppedCount);
       return true;
@@ -211,6 +245,8 @@ export class SubscriptionRouter {
       this.detach(id, handler);
     }
     this.earlyBuffer.clear();
+    this.earlyOverflowSubs.clear();
+    this.overflowAllEarly = false;
     this.earlyFrames = 0;
     this.earlyBytes = 0;
     this.closedSubs.clear();

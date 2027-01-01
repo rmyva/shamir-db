@@ -18,6 +18,7 @@ import type {
 } from '../../../types/write/batch.js';
 import type { InsertOp } from '../../../types/write/write.js';
 import type { ExplainPlan } from '../../../types/read/query.js';
+import { cacheWith, execute, wire } from '../../../support/dictionary/numeric/__tests__/fixtures.js';
 
 // ── minimal batch ───────────────────────────────────────────────────
 
@@ -264,15 +265,29 @@ describe('Batch — durability, name, returnOnly, limits', () => {
 // ── returnAll ───────────────────────────────────────────────────────
 
 describe('Batch — returnAll', () => {
-  it('omits return_all when true (default)', () => {
+  it('omits return_all when unset', () => {
     const req = Batch.create()
       .add('u', Query.from('users'))
       .build();
     expect(req.return_all).toBeUndefined();
   });
 
-  it('emits return_all: true when explicitly requested', () => {
-    expect(Batch.create().add('u', Query.from('users')).returnAll(true).build().return_all).toBe(true);
+  it('emits an explicit return_all value on the numeric wire', () => {
+    const wireBatch = (returnAll: boolean) => {
+      const batch = Batch.create().add('u', Query.from('users')).returnAll(returnAll).build();
+      const request = { ...execute(batch.queries), batch };
+      return wire(request, cacheWith([]))['batch'] as Record<string, unknown>;
+    };
+
+    expect(wireBatch(true)['return_all']).toBe(true);
+    expect(wireBatch(false)['return_all']).toBe(false);
+  });
+
+  it('leaves the unset return_all numeric-wire behavior unchanged', () => {
+    const batch = Batch.create().add('u', Query.from('users')).build();
+    expect(batch.return_all).toBeUndefined();
+    const request = { ...execute(batch.queries), batch };
+    expect((wire(request, cacheWith([]))['batch'] as Record<string, unknown>)['return_all']).toBe(false);
   });
 
   it('emits return_all: false when explicitly requested', () => {

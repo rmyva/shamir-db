@@ -420,15 +420,15 @@ export declare function toNamedRequest(
  * a nested batch or loop are plain numbers.
  */
 export declare function fromNamedReply(reply: unknown, request?: NamedRequest): Promise<NamedReply>;
-
-/**
- * A subscription of `runLive`, as `SubscriptionHandle` of `@shamir/client`:
- * `data` is the raw push, `nameData` gives it with field names.
- */
+export declare class SubscriptionEndedError extends Error { readonly code: 'subscription_ended'; readonly retryable: false; readonly unknownOutcome: false; readonly reason: { readonly kind: 'closed' | 'slow_consumer'; readonly seq: U64 }; constructor(reason: SubscriptionEndedError['reason']); }
+export declare class SubscriptionOverflowError extends Error { readonly code: 'subscription_overflow'; readonly retryable: false; readonly unknownOutcome: false; readonly maxQueuedEvents: number; constructor(maxQueuedEvents: number); }
+/** A raw `runLive` push; data is raw and `nameData` supplies field names. */
 export interface LiveSubscription extends AsyncIterableIterator<LivePush> {
   readonly subId: U64;
   /** Pushes dropped by the live queue so far. */
   readonly dropped: number;
+  /** Maximum queued live events (1–65,536; default 256). */
+  readonly maxQueuedEvents: number;
   onOverflow?: (totalDropped: number) => void;
   decodeData(event: { data?: Uint8Array }): object | undefined;
   nameData(event: { data?: Uint8Array }): Promise<PushData | undefined>;
@@ -460,7 +460,7 @@ export interface Database {
   withRepo(repo: string, table: string): any;
   batch(id?: unknown): any;
   cursor(query: object, pageSize: number): CursorStream;
-  runLive(batch: object): Promise<{ response: BatchResponse; subs: Record<string, LiveSubscription> }>;
+  runLive(batch: object, options?: { maxQueuedEvents?: number }): Promise<{ response: BatchResponse; subs: Record<string, LiveSubscription> }>;
   /** Commits when `fn` resolves, rolls back when it throws; never replayed. */
   tx<T>(
     fn: (tx: DatabaseTx) => Promise<T>,

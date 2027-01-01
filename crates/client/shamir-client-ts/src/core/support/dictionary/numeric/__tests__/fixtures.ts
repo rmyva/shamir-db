@@ -46,13 +46,21 @@ export function fakeServer(initial: readonly string[] = []): DictionaryTransport
 }
 
 /** Lower and encode one public request exactly as the send path does. */
-export function encode(req: object, cache: DictionaryCache): Uint8Array {
-  const prepared = prepareDictionaryRequest(req, cache, () => 'app');
+export function encode(
+  req: object,
+  cache: DictionaryCache,
+  absent?: ReadonlyMap<string, ReadonlySet<string>>,
+): Uint8Array {
+  const prepared = prepareDictionaryRequest(req, cache, () => 'app', absent);
   return encodeDbRequest(lowerDbRequest(prepared.request as { op: string }, prepared.ctx) as never);
 }
 
-export function wire(req: object, cache: DictionaryCache): Record<string, any> {
-  return decodeDbRequest(encode(req, cache)) as Record<string, any>;
+export function wire(
+  req: object,
+  cache: DictionaryCache,
+  absent?: ReadonlyMap<string, ReadonlySet<string>>,
+): Record<string, any> {
+  return decodeDbRequest(encode(req, cache, absent)) as Record<string, any>;
 }
 
 export function execute(queries: Record<string, unknown>, id: unknown = 1): object {

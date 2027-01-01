@@ -73,6 +73,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
     it('records: insert matching the filter delivers an event', async () => {
       const dbName = await setupDb(client!, 'sub_records', ['m']);
       const db = client!.db(dbName);
+      await db.batch('seed').add('i', write.insert('m', [{ id: 'seed', x: 0 }])).run();
 
       const { subs } = await db.runLive(
         db.batch('sub-1').subscribe('m', {
@@ -99,6 +100,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
     it('filter: unmatched rows are dropped server-side (no wire frame)', async () => {
       const dbName = await setupDb(client!, 'sub_filter', ['messages']);
       const db = client!.db(dbName);
+      await db.batch('seed').add('i', write.insert('messages', [{ id: 'seed', thread_id: 0 }])).run();
 
       const { subs } = await db.runLive(
         db.batch('sub-f').subscribe('messages', {
@@ -141,6 +143,8 @@ describe.skipIf(!SERVER_AVAILABLE)(
     it('multi: two subscribe ops in one batch yield two independent streams', async () => {
       const dbName = await setupDb(client!, 'sub_multi', ['a', 'b']);
       const db = client!.db(dbName);
+      await db.batch('seed-a').add('i', write.insert('a', [{ id: 'seed-a', k: 0 }])).run();
+      await db.batch('seed-b').add('i', write.insert('b', [{ id: 'seed-b', k: 0 }])).run();
 
       const { response, subs } = await db.runLive(
         db.batch('multi-sub')
@@ -266,6 +270,7 @@ describe.skipIf(!SERVER_AVAILABLE)(
     it('unsubscribe: stream goes done; further inserts do not yield events', async () => {
       const dbName = await setupDb(client!, 'sub_unsub', ['x']);
       const db = client!.db(dbName);
+      await db.batch('seed').add('i', write.insert('x', [{ id: 'seed', k: 0 }])).run();
 
       const { subs } = await db.runLive(
         db.batch('sub-u').subscribe('x', {

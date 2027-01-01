@@ -105,8 +105,9 @@ describe('concurrent cold requests', () => {
       lowerForWire(cache, r);
       return OK();
     };
-    const other = execute({ r: Query.from('t').where(filter.eq('name', 'x')).build() });
-    await Promise.all([session.send(read, send), session.send(other, send)]);
+    const firstWrite = execute({ w: insert('t', { age: 1 }) });
+    const otherWrite = execute({ w: insert('t', { name: 'x' }) });
+    await Promise.all([session.send(firstWrite, send), session.send(otherWrite, send)]);
     expect(server.log).toEqual(['dump main', 'touch main age', 'touch main name']);
   });
 });

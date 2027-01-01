@@ -92,7 +92,7 @@ await client.close();
 
 Параметры похожи на `connect` (`host`, `port`, `username`, `password`, `acceptNewHost`, таймауты), но не одинаковы: у `connectPlain` нет `serverName` (TLS нет), а `connectLocal` вместо `host`/`port` принимает `addr`. Точные имена опций — в `js/facade/options.d.ts`.
 
-Таймауты те же, что в Rust и TypeScript: `0` — без ограничения. Без опции `connectTimeoutMs` — 10 000 мс, `handshakeTimeoutMs` — 30 000 мс, `requestTimeoutMs` — 35 000 мс; у [долгой операции](./client-matrix.md#дедлайны-и-исход-commit) (построение индекса, миграция, очистка истории) без заданного `requestTimeoutMs` дедлайна нет. Долгому ожиданию `mode: 'strict'` задайте `requestTimeoutMs` больше или `0`; REST-сессия берёт дедлайн соединения.
+У нативного Node-биндинга таймауты те же, что в Rust: `0` — без ограничения. Без опции `connectTimeoutMs` — 10 000 мс, `handshakeTimeoutMs` — 30 000 мс, `requestTimeoutMs` — 35 000 мс; у [долгой операции](./client-matrix.md#дедлайны-и-исход-commit) (построение индекса, миграция, очистка истории) без заданного `requestTimeoutMs` дедлайна нет. Долгому ожиданию `mode: 'strict'` задайте `requestTimeoutMs` больше или `0`; REST-сессия берёт дедлайн соединения.
 
 ```js
 const fs = require('fs');
@@ -221,7 +221,7 @@ const next = await state.reconnect({ host, port, serverName: 'localhost' });
 - Подписки на новое соединение не переносятся: подпишитесь заново.
 - После перезапуска сервера или истечения сессии нужен обычный вход. Закрытый клиент продолжить нельзя.
 
-`returnAll(true)` is carried explicitly to the server. Subscription queues are bounded (256 by default); an overflow rejects iteration with `SubscriptionOverflowError` instead of silently losing events. Server-side reactive errors and terminal ends reject the next iterator step, while a local stop remains quiet. A keepalive ping with no answer closes the session channel after 30 seconds; pending requests reject with `ConnectionLostError` and report whether a sent write may have run.
+## Завершение сессии
 
 ```js
 await client.logout();                          // эта сессия
@@ -257,6 +257,16 @@ await client.waitForVisibility('shop', 'main', receipt.commit_version, { mode: '
 
 `client.db(name)` — это `Db` из `@shamir/client` поверх этого клиента: `run`, `rows`, `query`, `withRepo`, `batch`, `cursor`, `tx`, `runLive` и подписанные `dropTable` и прочие ведут себя так же.
 
+В `db(name)` действует поведение TypeScript SDK: фильтры порядка (`gt`, `gte`, `lt`, `lte`) с положительным `bigint` выше `i64::MAX` отклоняются до отправки, потому что такое значение уходит десятичной строкой и не сравнимо по порядку с `Int`. Равенство сохраняет точное сравнение.
+
+Для обычного пакета TypeScript SDK ставит клиентский дедлайн по эффективному `max_execution_time_secs` (от 1 до 3600 секунд) плюс 5 секунд. Явный `requestTimeoutMs` переопределяет его; `0` отключает дедлайн. Долгие операции остаются без дедлайна по умолчанию, если не задан `requestTimeoutMs`.
+
+`@shamir/client` только читает имена из числового словаря репозитория; неизвестное имя, используемое только для чтения, считается отсутствующим и не регистрируется. Это сохраняется, даже если тот же пакет содержит запись. Имена, используемые записью, по-прежнему регистрируются при необходимости.
+
+`runLive(batch, { maxQueuedEvents })` задаёт предел очереди каждой подписки от 1 до 65 536, по умолчанию 256. При переполнении итерация отклоняется с `SubscriptionOverflowError` после выдачи сохранённых событий. Нативный строгий буфер `runLive` независимо удерживает не более 256 пушей на подписку: его переполнение тоже сигнализируется и приводит к `SubscriptionOverflowError`, даже если `maxQueuedEvents` задан больше. Отдельный предварительный буфер хранит пуши, пришедшие до регистрации обработчика подписки; его независимые пределы — 256 кадров на id подписки, 1 024 кадра суммарно и 32 MiB данных. Потеря пушей в этом буфере также отклоняет итерацию с `SubscriptionOverflowError` после выдачи сохранённого префикса. Нативная подписка `client.subscribe` не меняется: у неё потерянные пуши учитываются в `missed`, а последующий `slow_consumer` выдаётся элементом итерации. Серверный конец `closed` или `slow_consumer` в `runLive` отклоняет итерацию с `SubscriptionEndedError` после выдачи уже поставленных в очередь событий. Локальный `return()` завершает итерацию без ошибки. После переполнения или серверного конца восстановите состояние по последней безопасной контрольной точке коммита/версии (`changesSince` или новая подписка с `fromVersion`), а не по транспортному `seq`: подписки не воспроизводят пропущенный хвост автоматически.
+
+`Batch.returnAll(true)` пакет `@shamir/client` передаёт как `true`; если опция не задана, числовой wire передаёт `false`. Если тихий keepalive ping `@shamir/client` не получает ответа за 30 секунд, канал закрывается; ожидающие вызовы отклоняются с `ConnectionLostError`, исход уже отправленной записи неизвестен.
+
 ```js
 const db = client.db('shop');
 const rows = await db.query('items').where(filter.eq('id', 'a')).rows();
@@ -265,12 +275,18 @@ const done = await db.tx(async (tx) => {
   await tx.run(write.upsert('items', { id: 'c' }, { id: 'c', qty: 3 }));
 }); // исключение из функции откатывает транзакцию
 
-const { subs } = await db.runLive(db.batch('live').add('items', subscribe({ table: 'items' })));
-for await (const event of subs.items) {
-  if (event.kind === 'event') console.log((await subs.items.nameData(event)).value);
-  break;
+const { subs } = await db.runLive(
+  db.batch('live').add('items', subscribe({ table: 'items' })),
+  { maxQueuedEvents: 512 },
+);
+try {
+  for await (const event of subs.items) {
+    if (event.kind === 'event') console.log((await subs.items.nameData(event)).value);
+    break;
+  }
+} finally {
+  await subs.items.unsubscribe();
 }
-await subs.items.unsubscribe();
 ```
 
 Выход из цикла по подписке `runLive` (`break`) только прекращает чтение в клиенте; на сервере её заканчивает `unsubscribe()`. Подписка самого `client`, описанная ниже, отписывается при выходе из цикла сама.
@@ -328,8 +344,8 @@ for await (const push of subscription) {
 - Выход из `for await` отписывается на сервере; то же делает `subscription.unsubscribe()`. Локальный `close()` или функция остановки `on()` серверную подписку не заканчивают: последующий `unsubscribe()` отправляет операцию отписки, одновременные вызовы объединяются в один запрос. После серверного конца (`closed`, `slow_consumer`) или подтверждённой отписки `unsubscribe()` ничего не отправляет; отказавший запрос (в том числе на потерянном соединении) отклоняется и его можно повторить.
 - Таблицу источника, репозиторий или базу удалили либо переименовали: последнее событие несёт `push.data.variant === 'reactive-error'` и `push.data.code === 'unknown_table'`, затем цикл заканчивается. Ещё не доставленные изменения удалённой или переименованной таблицы получает только суперпользователь, остальные источники подписки дочитываются. `dictionary_mismatch` там же — под именем репозитория другой экземпляр. Правила общие для всех клиентов: `SUBSCRIPTIONS.md`, §1.
 - `push.kind`: `ready` (живая доставка началась), `event`, `gap` (сервер пропустил версии начиная с `gapAt`), `slow_consumer` (сервер закрыл подписку, цикл заканчивается).
-- **Медленный читатель.** Пуши ждут в клиенте, не больше 256 на подписку. Дальше новый пуш отбрасывается, а соединение продолжает читаться, поэтому сервер этого не замечает. Следующий доставленный пуш сообщает в `missed`, сколько потеряно: перечитайте данные или подпишитесь заново с `fromVersion`.
-- Разрыв соединения — отклонённый `next()` с `ConnectionClosedError`. То же у подписок `db(name).runLive`; `close`, `disconnect` и `logout` заканчивают их цикл без ошибки.
+- **Медленный читатель нативной подписки.** В `client.subscribe` нативный Node-клиент хранит до 256 пушей локально; последующие он отбрасывает, не останавливая чтение соединения. Следующий доставленный пуш сообщает число потерь в `missed`; `slow_consumer` приходит как элемент итерации, после которого поток заканчивается. Эта нативная подписка не использует `SubscriptionOverflowError` или `SubscriptionEndedError` из TypeScript SDK.
+- Разрыв соединения нативной подписки — отклонённый `next()` с `ConnectionClosedError`. Подписки `db(name).runLive` используют `@shamir/client` и отклоняют шаг с `SubscriptionEndedError` после серверного `closed` или `slow_consumer`, предварительно отдав очередь; локальный `return()` остаётся тихим. Потеря соединения у `runLive` даёт ошибку соединения. `close`, `disconnect` и `logout` заканчивают циклы без ошибки.
 
 ## Чтение записи и статус
 

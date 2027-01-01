@@ -285,6 +285,20 @@ function lowerMember(kind: MemberKind, raw: unknown, ctx: BridgeContext, lower: 
   }
 }
 
+function isAboveI64(raw: unknown): boolean {
+  return typeof raw === 'bigint' && raw > I64_MAX;
+}
+
+function isOrderingComparison(raw: unknown): boolean {
+  return raw === 'gt' || raw === 'gte' || raw === 'lt' || raw === 'lte';
+}
+
+function rejectAboveI64OrderingLiteral(raw: unknown): void {
+  if (isAboveI64(raw)) {
+    shapeError('an integer beyond i64::MAX cannot be used in an ordering comparison');
+  }
+}
+
 /** Lower one internally tagged `Filter` into the adapter's variant object. */
 function lowerFilter(raw: unknown, context: BridgeContext, lower: LowerFn): Record<string, unknown> {
   // A condition compares, also inside a written value.
@@ -302,12 +316,18 @@ function lowerFilter(raw: unknown, context: BridgeContext, lower: LowerFn): Reco
   }
   // The Rust comparator has Big/Str support, not Int/Str; an above-i64
   // literal is lowered to Str, so ordering it against an ordinary Int is
-  // incomparable. Keep eq's existing decimal-string behavior.
-  if (
-    (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte') &&
-    typeof raw['value'] === 'bigint' && raw['value'] > I64_MAX
-  ) {
-    shapeError('an integer beyond i64::MAX cannot be used in an ordering comparison');
+  // incomparable. Keep eq's existing decimal-string behavior. The other
+  // direct ordering literal positions use the same comparator and refusal.
+  if (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte') {
+    rejectAboveI64OrderingLiteral(raw['value']);
+  } else if (op === 'between') {
+    rejectAboveI64OrderingLiteral(raw['from']);
+    rejectAboveI64OrderingLiteral(raw['to']);
+  } else if (op === 'value_compare' && isOrderingComparison(raw['cmp'])) {
+    rejectAboveI64OrderingLiteral(raw['left']);
+    rejectAboveI64OrderingLiteral(raw['right']);
+  } else if (op === 'computed' && isOrderingComparison(raw['cmp'])) {
+    rejectAboveI64OrderingLiteral(raw['value']);
   }
   const declared = new Set(members.map(([wire]) => wire));
   for (const key of Object.keys(raw)) {

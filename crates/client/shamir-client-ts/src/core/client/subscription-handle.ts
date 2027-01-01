@@ -6,8 +6,9 @@
  * AsyncIterableIterator.
  *
  * The stream defaults to a 256-event queue; callers may request another
- * bounded queue. Server terminal pushes bypass the data queue limit.
-
+ * bounded queue. A server `closed` marker ends with a subscription error after
+ * prior events drain; local stops remain quiet.
+ *
  * PLATFORM-AGNOSTIC.
  */
 
@@ -21,7 +22,7 @@ import {
 } from '../support/wire-dict/adapters/impl/c4k/subscription/data.js';
 import { Batch } from '../builders/write/batch.js';
 import { unsubscribeOp } from '../builders/stream/subscribe.js';
-import { SubscriptionOverflowError } from '../support/errors.js';
+import { SubscriptionEndedError, SubscriptionOverflowError } from '../support/errors.js';
 
 /** Queued resolve callback for the next() promise. */
 interface Waiter {
@@ -44,8 +45,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   /** The loss that ended the stream, until one `next()` has reported it. */
   private failure: Error | undefined;
   private droppedCount = 0;
-  /** Final server marker kept separately from ordinary queue events. */
-  private pendingTerminalFrame: SubscriptionEvent | undefined;
+  /** Whether the server has already ended this subscription. */
   private serverEnded = false;
   /** The one unsubscribe request in flight; concurrent calls share it. */
   private unsubscribing: Promise<void> | undefined;
@@ -77,6 +77,7 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     this.maxQueuedEvents = maxQueuedEvents;
     this.router.register(subId, {
       onEvent: (ev) => this.push(ev),
+      onOverflow: () => this.overflow(),
       onDetached: (error) => this.onDetached(error),
     });
   }
@@ -98,8 +99,8 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     if (this.router.has(this.subId)) {
       this.finish(error);
     } else {
-      // clear() or a connection end: no server-side unsubscribe is needed.
-      this.serverEnded = error === undefined;
+      // The route is detached: no server-side unsubscribe is needed.
+      this.serverEnded = true;
       this.close(error);
     }
   }
@@ -123,22 +124,29 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     return this.namer(ev.data);
   }
 
+  private overflow(): void {
+    if (this.done) return;
+    this.droppedCount += 1;
+    this.close(new SubscriptionOverflowError(this.maxQueuedEvents));
+    try {
+      this.onOverflow?.(this.droppedCount);
+    } catch {
+      // Observers cannot undo the terminal state or disrupt routing.
+    }
+  }
+
   private push(ev: SubscriptionEvent): void {
     if (this.done) return;
     if (ev.kind === 'closed') {
       this.serverEnded = true;
-      this.queue.length = 0;
-      this.pendingTerminalFrame = undefined;
-      this.close();
+      this.close(this.unsubscribing === undefined
+        ? new SubscriptionEndedError({ kind: 'closed', seq: ev.seq })
+        : undefined);
       return;
     }
     if (ev.kind === 'slow_consumer') {
       this.serverEnded = true;
-      const waiter = this.waiters.shift();
-      if (waiter) waiter.resolve({ value: ev, done: false });
-      else if (this.queue.length < this.maxQueuedEvents) this.queue.push(ev);
-      else this.pendingTerminalFrame = ev;
-      this.close();
+      this.close(new SubscriptionEndedError({ kind: 'slow_consumer', seq: ev.seq }));
       return;
     }
     const waiter = this.waiters.shift();
@@ -147,15 +155,11 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
     } else if (this.queue.length < this.maxQueuedEvents) {
       this.queue.push(ev);
     } else {
-      this.droppedCount += 1;
-      this.onOverflow?.(this.droppedCount);
-      this.close(new SubscriptionOverflowError(this.maxQueuedEvents));
+      this.overflow();
     }
   }
 
-  /**
-   * Terminal close preserves prior queued events before resolving done.
-   */
+  /** Terminal close drains retained data before reporting failure or done. */
   private close(error?: Error): void {
     if (this.done) return;
     this.finish(error);
@@ -168,7 +172,6 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   private stop(): void {
     this.stopped = true;
     this.queue.length = 0;
-    this.pendingTerminalFrame = undefined;
     this.failure = undefined;
     this.close();
   }
@@ -182,10 +185,6 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
       const queued = this.queue.shift();
       if (queued !== undefined) {
         w.resolve({ value: queued, done: false });
-      } else if (this.pendingTerminalFrame !== undefined) {
-        const terminal = this.pendingTerminalFrame;
-        this.pendingTerminalFrame = undefined;
-        w.resolve({ value: terminal, done: false });
       } else if (this.failure !== undefined) {
         w.reject(this.takeFailure()!);
       } else {
@@ -204,11 +203,6 @@ export class SubscriptionHandle implements AsyncIterableIterator<SubscriptionEve
   next(): Promise<IteratorResult<SubscriptionEvent>> {
     const queued = this.queue.shift();
     if (queued !== undefined) return Promise.resolve({ value: queued, done: false });
-    if (this.pendingTerminalFrame !== undefined) {
-      const terminal = this.pendingTerminalFrame;
-      this.pendingTerminalFrame = undefined;
-      return Promise.resolve({ value: terminal, done: false });
-    }
     const failure = this.takeFailure();
     if (failure !== undefined) return Promise.reject(failure);
     if (this.done) {

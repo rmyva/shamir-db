@@ -3,7 +3,8 @@
 import { ShamirDbError } from '../../../../errors.js';
 import { DictionaryCache, DictionaryFieldError, type DictionarySnapshot } from '../../../dictionary-cache.js';
 import { lowerForWire, type DictionaryTransport } from '../../../dictionary-execute.js';
-import { NumericSession } from '../../../numeric/session.js';
+import { NumericSession, wantedNames } from '../../../numeric/session.js';
+import { planBatch, type AliasPlan, type BatchPlan } from '../../../numeric/request-plan.js';
 import { encodeDbRequest } from '../../../../wire-dict/root/request.js';
 import { REPOS } from './dictionaries.js';
 
@@ -48,8 +49,36 @@ function scopeRepos(lowered: object): string[] {
   return scopes.map((scope: unknown) => (Array.isArray(scope) ? String(scope[0]) : (scope as { repo: string }).repo));
 }
 
+function isHistory(alias: AliasPlan): boolean {
+  const temporal = alias.request['temporal'];
+  return alias.op === 'from' && alias.labels === undefined && typeof temporal === 'object' && temporal !== null
+    && !Array.isArray(temporal) && (temporal as { kind?: unknown }).kind === 'history';
+}
+
+function historyRepos(plan: BatchPlan): string[] {
+  return [...plan.values()].flatMap((alias) => [
+    ...(isHistory(alias) ? [alias.repo] : []),
+    ...(alias.body === undefined ? [] : historyRepos(alias.body)),
+  ]);
+}
+
+function discoverNames(request: object): Known {
+  const discovered: Known = new Map();
+  for (const [repo, names] of wantedNames(request)) {
+    names.forEach((name) => namesIn(discovered, repo).add(name));
+  }
+  const batch = (request as { batch?: unknown }).batch;
+  for (const repo of historyRepos(planBatch(batch))) {
+    namesIn(discovered, repo).add('_version').add('_ts');
+  }
+  return discovered;
+}
+
 /** Encode `request` for a server that registers every name into `known`; the declared repositories. */
 export async function sendRegistering(request: object, known: Known = new Map()): Promise<string[]> {
+  for (const [repo, names] of discoverNames(request)) {
+    names.forEach((name) => namesIn(known, repo).add(name));
+  }
   const cache = cacheWith(known);
   const server: DictionaryTransport = {
     dump: async (_db, repo) => snapshotOf(known, repo),

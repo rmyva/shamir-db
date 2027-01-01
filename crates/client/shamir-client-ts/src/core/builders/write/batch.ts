@@ -316,10 +316,7 @@ export class Batch {
     return this;
   }
 
-  /**
-   * Override `return_all`. Omitted when unset; an explicit `true` or `false`
-   * is emitted to the server.
-   */
+  /** Set `return_all`; unset remains omitted, explicit values are serialized. */
   returnAll(b: boolean): this {
     this.returnAllExplicit = b;
     return this;
