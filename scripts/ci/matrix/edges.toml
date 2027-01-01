@@ -58,10 +58,12 @@ reason = "the Rust client, the named form, TypeScript and Node tests read the sa
 paths = [
   "crates/client/shamir-client-ts/src/core/client/api/repeatable.ts",
   "crates/client/shamir-client-ts/src/core/support/errors.ts",
+  "crates/client/shamir-client-node/js/wrapper.js",
+  "crates/client/shamir-client-node/js/numeric.js",
 ]
 crates = ["shamir-query-named"]
 propagate = "tests"
-reason = "tests of the named form compare its words for the fault codes, and its lists of what a refused request may have left, with those of the TypeScript client"
+reason = "tests of the named form compare its words for the fault codes, and its lists of what a refused request may have left, with those of the TypeScript client and the Node wrapper"
 
 [[edge]]
 paths = ["docs/guide-docs/client-server-protocol-spec/CLIENT_BROWSER.md"]

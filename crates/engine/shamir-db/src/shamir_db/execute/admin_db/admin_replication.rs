@@ -13,8 +13,10 @@ use crate::query::batch::BatchError;
 use crate::query::read::{QueryRecord, QueryResult, QueryStats};
 use crate::repl_binding::pending::PENDING_STATE;
 use crate::repl_binding::{row_is_quarantined, SubscriptionBinding, SUBSCRIPTION_BINDING_VERSION};
+use crate::shamir_db::system_store::{dval_from_qv, dval_map1};
 use crate::types::value::QueryValue;
 use crate::DbError;
+use serde::{de::DeserializeOwned, Serialize};
 use shamir_query_types::admin::{ReplDirection, ReplScope, SeedSubscriptionLiveStatus};
 use shamir_query_types::read::TypedReplyDto;
 use shamir_query_types::ReplicationServe;
@@ -118,83 +120,27 @@ impl ShamirAdminExecutor {
         &self,
         op: &CreateReplicationProfileOp,
     ) -> Result<QueryResult, BatchError> {
-        let err = batch_err;
         self.authorize_repl_mutation().await?;
         let _control = self.shamir.lock_replication_control().await;
 
         self.refuse_table_scope_of_a_migration(op.streams.iter().map(|stream| &stream.scope))?;
         let name = op.create_replication_profile.clone();
-        self.shamir
-            .validate_seed_profile_change(&name, &op.streams)
-            .await
-            .map_err(super::replication_seed::control::batch_error)?;
-
-        // S5c-X PR8b-2: an UPSERT must not change the bound destination set
-        // of referencing subscription rows.
-        let profile_table = self
-            .shamir
-            .system_store()
-            .replication_profiles_table()
-            .await
-            .map_err(|e| err(e.to_string()))?;
-        let profile_exists = Self::read_all(&profile_table, "replication_profiles")
-            .await
-            .map_err(|e| err(e.to_string()))?
-            .iter()
-            .any(|row| row.get("name").and_then(|v| v.as_str()) == Some(name.as_str()));
-        if profile_exists {
-            self.shamir
-                .ensure_profile_binding_unchanged(&name, &op.streams)
-                .await
-                .map_err(|e| {
-                    BatchError::query_coded("", "binding_destination_mismatch", e.to_string())
-                })?;
-        }
-
-        let mut m = crate::types::common::new_map();
-        m.insert("name".to_string(), QueryValue::Str(name.clone()));
-        m.insert("streams".to_string(), to_qv(&op.streams)?);
-        let record = QueryValue::Map(m);
-
         let table = self
             .shamir
             .system_store()
             .replication_profiles_table()
             .await
-            .map_err(|e| err(e.to_string()))?;
-        let set_op = crate::query::write::SetOp {
-            set: crate::query::TableRef::new("replication_profiles"),
-            key: crate::shamir_db::system_store::dval_map1(
-                self.shamir.system_store(),
-                &table,
-                "name",
-                QueryValue::Str(name.clone()),
-            )
-            .await
-            .map_err(|e| err(e.to_string()))?,
-            value: crate::shamir_db::system_store::dval_from_qv(
-                self.shamir.system_store(),
-                &table,
-                &record,
-            )
-            .await
-            .map_err(|e| err(e.to_string()))?,
-        };
-        self.shamir
-            .system_store()
-            .set_via_implicit_tx(&table, &set_op)
-            .await
-            .map_err(|e| err(e.to_string()))?;
-        self.shamir
-            .system_store()
-            .persist_table_interner(&table, None)
-            .await
-            .map_err(|e| err(e.to_string()))?;
-        self.shamir
-            .system_store()
-            .flush_system_repo_durable(&table)
-            .await
-            .map_err(|e| err(e.to_string()))?;
+            .map_err(|e| batch_err(e.to_string()))?;
+        self.create_repl_row(
+            &table,
+            "replication_profiles",
+            &name,
+            "streams",
+            &op.streams,
+            "a replication profile of this name has other streams: create one under a new name \
+             and choose it with `set_profile`",
+        )
+        .await?;
         Ok(admin_result(mpack!({
             "created_replication_profile": @(QueryValue::Str(name)),
         })))?
@@ -242,7 +188,6 @@ impl ShamirAdminExecutor {
         &self,
         op: &CreatePublicationOp,
     ) -> Result<QueryResult, BatchError> {
-        let err = batch_err;
         let err_code = |code: &str, msg: String| BatchError::QueryError {
             alias: String::new(),
             message: msg,
@@ -288,50 +233,22 @@ impl ShamirAdminExecutor {
             }
         }
 
-        let mut m = crate::types::common::new_map();
-        m.insert("name".to_string(), QueryValue::Str(name.clone()));
-        m.insert("scopes".to_string(), to_qv(&op.scopes)?);
-        let record = QueryValue::Map(m);
-
         let table = self
             .shamir
             .system_store()
             .publications_table()
             .await
-            .map_err(|e| err(e.to_string()))?;
-        let set_op = crate::query::write::SetOp {
-            set: crate::query::TableRef::new("publications"),
-            key: crate::shamir_db::system_store::dval_map1(
-                self.shamir.system_store(),
-                &table,
-                "name",
-                QueryValue::Str(name.clone()),
-            )
-            .await
-            .map_err(|e| err(e.to_string()))?,
-            value: crate::shamir_db::system_store::dval_from_qv(
-                self.shamir.system_store(),
-                &table,
-                &record,
-            )
-            .await
-            .map_err(|e| err(e.to_string()))?,
-        };
-        self.shamir
-            .system_store()
-            .set_via_implicit_tx(&table, &set_op)
-            .await
-            .map_err(|e| err(e.to_string()))?;
-        self.shamir
-            .system_store()
-            .persist_table_interner(&table, None)
-            .await
-            .map_err(|e| err(e.to_string()))?;
-        self.shamir
-            .system_store()
-            .flush_system_repo_durable(&table)
-            .await
-            .map_err(|e| err(e.to_string()))?;
+            .map_err(|e| batch_err(e.to_string()))?;
+        self.create_repl_row(
+            &table,
+            "publications",
+            &name,
+            "scopes",
+            &op.scopes,
+            "a publication of this name has other scopes: drop it and create it again, or use a \
+             new name",
+        )
+        .await?;
         Ok(admin_result(mpack!({
             "created_publication": @(QueryValue::Str(name)),
         })))?
@@ -910,6 +827,59 @@ impl ShamirAdminExecutor {
     }
 
     // -------------------- internal storage helpers --------------------
+
+    /// Create the row `name` of a replication catalogue; `content` is its one
+    /// other field, `field`. A name never gets other content: the same content
+    /// is a success, other content is refused with `taken`. The caller holds
+    /// replication control, so of two requests at one time the second sees the
+    /// first.
+    async fn create_repl_row<T>(
+        &self,
+        table: &TableManager,
+        catalogue: &str,
+        name: &str,
+        field: &str,
+        content: &T,
+        taken: &str,
+    ) -> Result<(), BatchError>
+    where
+        T: Serialize + DeserializeOwned + PartialEq,
+    {
+        let err = |e: DbError| batch_err(e.to_string());
+        let store = self.shamir.system_store();
+        let rows = Self::read_all(table, catalogue).await.map_err(err)?;
+        let existing = rows
+            .iter()
+            .find(|row| row.get("name").and_then(|value| value.as_str()) == Some(name));
+        if let Some(row) = existing {
+            let stored = row.get(field).map(from_query_value::<T>);
+            if !matches!(stored, Some(Ok(stored)) if stored == *content) {
+                return Err(BatchError::query_coded("", "already_exists", taken));
+            }
+        } else {
+            let mut record = crate::types::common::new_map();
+            record.insert("name".to_string(), QueryValue::Str(name.to_string()));
+            record.insert(field.to_string(), to_qv(content)?);
+            let key = QueryValue::Str(name.to_string());
+            let set_op = crate::query::write::SetOp {
+                set: crate::query::TableRef::new(catalogue),
+                key: dval_map1(store, table, "name", key).await.map_err(err)?,
+                value: dval_from_qv(store, table, &QueryValue::Map(record))
+                    .await
+                    .map_err(err)?,
+            };
+            store
+                .set_via_implicit_tx(table, &set_op)
+                .await
+                .map_err(err)?;
+        }
+        // Also for a row that is there: the flush of its creation may have failed.
+        store
+            .persist_table_interner(table, None)
+            .await
+            .map_err(err)?;
+        store.flush_system_repo_durable(table).await.map_err(err)
+    }
 
     /// Read every record of a system-store table as owned `QueryValue`s.
     async fn read_all(

@@ -47,7 +47,9 @@ use futures::stream::{self, Stream};
 use shamir_query_types::read::{QueryRecord, QueryResult, ReadQuery, ScopeTable};
 use shamir_query_types::wire::{CursorId, DbResponse};
 
-use crate::builder::cursor::{cancel_cursor, create_cursor_with_version, fetch_next};
+use crate::builder::cursor::{
+    cancel_cursor, check_cursor_query, create_cursor_with_version, fetch_next,
+};
 use crate::interner_cache::naming::{Absent, ReadNaming, SlotPlan};
 use crate::{Client, ClientError};
 
@@ -131,6 +133,7 @@ async fn open_and_name<'a>(
     cursor_cell: Arc<OnceLock<CursorId>>,
     resized: Arc<AtomicU32>,
 ) -> Result<State<'a>, ClientError> {
+    check_cursor_query(&query).map_err(|error| ClientError::not_sent(error.to_string()))?;
     // The caller supplies the §B.6 scope fence (the client has no
     // independent incarnation source — owner decision pending); the builder
     // derives the wire scopes from the fence's first (repo, incarnation)

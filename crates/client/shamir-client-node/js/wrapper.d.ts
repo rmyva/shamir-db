@@ -834,7 +834,7 @@ export declare class ShamirClient {
   ): Promise<VisibilityState>;
 
   // ── cursors ──
-  /** The first page; `query` is a `Query` builder or its `build()`. */
+  /** The first page; `query` is a `Query` builder or its `build()`, without `limit()`, `offset()`, `page()` or `after()`. */
   createCursor(db: string, query: object, pageSize: number, options?: CallOptions): Promise<CursorPageReply>;
   /** The next page; `pageSize` overrides the size of `createCursor`. */
   fetchNext(cursorId: U64, pageSize?: number, options?: CallOptions): Promise<CursorPageReply>;
@@ -960,7 +960,7 @@ export declare class ShamirClient {
   /** What the new key signs for `addAuthKey`. */
   authKeyEnrollmentTranscript(
     publicKey: Uint8Array,
-    challenge: AuthKeyEnrollmentChallenge,
+    challenge: Omit<AuthKeyEnrollmentChallenge, 'kind' | 'user'>,
     options?: AuthKeyListOptions,
   ): Buffer;
   addAuthKey(

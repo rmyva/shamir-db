@@ -241,16 +241,18 @@ async fn ttl_sweep_rotation_failure_leaves_token_active_for_retry() {
     let temp = TempDir::new().expect("tempdir");
 
     let token_path = temp.path().join("bootstrap_token.txt");
+    // As long as a real token: only such a file is deleted.
+    let token = [b'A'; 43];
 
     // Pre-seed: an expired bootstrap token for "admin" (who does NOT exist
     // in the user directory yet) + the token file on disk.
     {
         let meta = ServerMetaStore::open_or_init(temp.path().join("server_meta"))
             .expect("pre-seed server_meta");
-        std::fs::write(&token_path, b"fake-bootstrap-token").expect("write token file");
+        std::fs::write(&token_path, token).expect("write token file");
         meta.set_bootstrap_token(
             "admin",
-            shamir_connect::common::crypto::sha256(b"fake-bootstrap-token"),
+            shamir_connect::common::crypto::sha256(&token),
             1, // already-past expiry (1 ns since epoch)
             token_path.clone(),
         )

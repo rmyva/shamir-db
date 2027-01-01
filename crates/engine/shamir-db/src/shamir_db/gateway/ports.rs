@@ -33,8 +33,15 @@ use std::fmt;
 pub enum PortErrorKind {
     /// The named principal does not exist.
     UserNotFound,
+    /// The name of a new principal is taken.
+    UserExists,
+    /// The name of a new principal has a form no login can have.
+    InvalidUsername,
     /// A transient server-side capacity/availability condition.
     ServerBusy,
+    /// The directory failed to store the change, or to flush it after it was
+    /// stored: the change may be there.
+    Storage,
     /// Any other failure.
     Other,
 }
@@ -47,6 +54,13 @@ pub struct PortError {
 }
 
 impl PortError {
+    pub fn new(kind: PortErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
     pub fn user_not_found(message: impl Into<String>) -> Self {
         Self {
             kind: PortErrorKind::UserNotFound,
@@ -70,6 +84,18 @@ impl PortError {
 
     pub fn kind(&self) -> PortErrorKind {
         self.kind
+    }
+
+    /// The refusal code of a user operation that failed with this error.
+    pub fn code(&self) -> &'static str {
+        match self.kind {
+            PortErrorKind::UserNotFound => "not_found",
+            PortErrorKind::UserExists => "user_exists",
+            PortErrorKind::InvalidUsername => "invalid_username",
+            PortErrorKind::ServerBusy => "server_busy",
+            PortErrorKind::Storage => "internal_error",
+            PortErrorKind::Other => "query",
+        }
     }
 }
 
@@ -163,7 +189,10 @@ pub trait PrincipalResolver: Send + Sync {
 pub trait UserAdminPort: Send + Sync {
     /// Create a new user. `password` is plaintext — Argon2id derivation
     /// happens INSIDE the port impl (shamir-db never touches SCRAM crypto,
-    /// per design doc §3.1). Returns the new 128-bit `user_id`.
+    /// per design doc §3.1). Returns the new 128-bit `user_id`. `name` is
+    /// stored in the form a login looks for. An error leaves no user behind,
+    /// because `roles` are checked first and stored with it; only after
+    /// [`PortErrorKind::Storage`] the whole user may be there.
     async fn create_user(
         &self,
         name: &str,
@@ -172,16 +201,17 @@ pub trait UserAdminPort: Send + Sync {
         database: Option<String>,
     ) -> Result<[u8; 16], PortError>;
 
-    /// Drop a user by name. Returns `Ok(true)` if the account existed and
-    /// was removed, `Ok(false)` if it was already absent (idempotent).
+    /// Drop the user stored under exactly `name`. Returns `Ok(true)` if the
+    /// account existed and was removed, `Ok(false)` if it was already absent
+    /// (idempotent).
     async fn drop_user(&self, name: &str) -> Result<bool, PortError>;
 
-    /// Grant a role string to a user. The literal `"superuser"` is reserved
-    /// (rejected at the directory write boundary — use `set_superuser` for
-    /// the flag).
+    /// Grant a role string to a user. The literals `"superuser"` and
+    /// `"replicator"` are reserved (rejected at the directory write boundary —
+    /// each is a flag with an operation of its own).
     async fn grant_role(&self, user: &str, role: &str) -> Result<(), PortError>;
 
-    /// Revoke a role string from a user.
+    /// Revoke a role string from a user; the reserved names are rejected too.
     async fn revoke_role(&self, user: &str, role: &str) -> Result<(), PortError>;
 
     /// Grant or revoke the first-class superuser flag. Provided for trait

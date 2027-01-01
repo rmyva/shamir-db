@@ -16,9 +16,9 @@
 use crate::access::{Action, Actor, ResourceMeta, ResourcePath};
 use crate::query::batch::BatchError;
 use crate::query::read::QueryResult;
-use crate::shamir_db::gateway::ports::PortErrorKind;
 use crate::types::value::QueryValue;
 use crate::DbResult;
+use shamir_types::access::principal64;
 use shamir_types::mpack;
 
 use super::admin_dispatch::ShamirAdminExecutor;
@@ -55,19 +55,23 @@ impl ShamirAdminExecutor {
                 "user administration is not configured on this server".to_string(),
             ));
         };
-        port.create_user(
-            &op.create_user,
-            op.password.reveal(),
-            op.roles.clone(),
-            op.database.clone(),
-        )
-        .await
-        .map_err(|e| match e.kind() {
-            PortErrorKind::ServerBusy => err_code("server_busy", e.to_string()),
-            _ => err_code("query", e.to_string()),
-        })?;
+        let user_id = port
+            .create_user(
+                &op.create_user,
+                op.password.reveal(),
+                op.roles.clone(),
+                op.database.clone(),
+            )
+            .await
+            .map_err(|e| err_code(e.code(), e.to_string()))?;
+        // The directory may have stored the name in another form.
+        let stored = self
+            .shamir
+            .principal_resolver()
+            .and_then(|resolver| resolver.resolve(principal64(user_id)));
+        let name = stored.map_or_else(|| op.create_user.clone(), |user| user.name);
         Ok(admin_result(mpack!({
-            "created_user": @(QueryValue::Str(op.create_user.clone())),
+            "created_user": @(QueryValue::Str(name)),
         })))?
     }
 
@@ -107,31 +111,22 @@ impl ShamirAdminExecutor {
         let err_access =
             |e: shamir_types::access::AccessError| err_code("access_denied", e.to_string());
 
-        // Resolve the target user's database scope so a database owner can
-        // only drop users bound to their own database (task #565). With no
-        // resolver installed (or an unknown user) scope resolves to `None`
-        // → only a global admin may proceed past this gate; the fail-closed
-        // ownership check below then refuses anything the resolver cannot
-        // see (task #2641).
-        let scope = self
-            .shamir
-            .principal_resolver()
-            .and_then(|r| r.resolve_by_name(&op.drop_user))
-            .and_then(|info| info.database);
-
-        self.authorize_user_lifecycle(scope.as_deref())
+        // Keep the target lookup, scope authorization, ownership scan and drop
+        // under one ownership-gate interval. A name may resolve to a different
+        // account while a request waits for this gate; checking a scope found
+        // before acquiring it would authorize the wrong target.
+        let _ownership_gate = self.shamir.ownership_gate().write().await;
+        let resolver = self.shamir.principal_resolver();
+        // Resolve the principal exactly once inside the ownership gate. A
+        // login-form fallback can be authorized for its found scope, but the
+        // exact-name check below still prevents mutation of that other account.
+        let user = resolver.and_then(|resolver| resolver.resolve_by_name(&op.drop_user));
+        // The target scope was resolved under the ownership gate above. A
+        // login-form lookup can find a different stored account; that match
+        // is used for authorization only, then refused below before mutation.
+        self.authorize_user_lifecycle(user.as_ref().and_then(|user| user.database.as_deref()))
             .await
             .map_err(err_access)?;
-
-        // Task #2630: hold the ownership gate EXCLUSIVE across the
-        // `owned_objects` scan AND `port.drop_user`, so a concurrent
-        // owner-stamping create (which holds the gate SHARED across its
-        // save) cannot commit an orphaning row between the check and the
-        // drop. Contention model: rare admin/DDL op, never a per-record hot
-        // path. Neither `owned_objects` (plain system-store reads) nor the
-        // injected port re-enters this gate, so the exclusive section
-        // cannot deadlock.
-        let _ownership_gate = self.shamir.ownership_gate().write().await;
 
         let Some(port) = self.shamir.user_admin_port() else {
             return Err(err_code(
@@ -139,17 +134,17 @@ impl ShamirAdminExecutor {
                 "user administration is not configured on this server".to_string(),
             ));
         };
-        // Task #2641 fail-closed: the port is never called with unresolved
-        // ownership — an unproven drop could orphan objects. The only safe
-        // meaning of an unknown principal is "absent": refused without
-        // IF EXISTS, a provable no-op with it.
-        let Some(resolver) = self.shamir.principal_resolver() else {
-            return Err(err_code(
-                "not_supported",
-                "user administration is not configured on this server".to_string(),
-            ));
-        };
-        let Some(user) = resolver.resolve_by_name(&op.drop_user) else {
+        // Exact spelling is required for DROP USER. A normalized lookup of a
+        // shadowed common-form account is not permission to delete that match.
+        if let Some(resolved) = user
+            .as_ref()
+            .filter(|resolved| resolved.name != op.drop_user)
+        {
+            log::warn!(
+                "DROP USER spelling does not exactly match stored account '{}': requested '{}'; no account was changed",
+                resolved.name,
+                op.drop_user
+            );
             if op.if_exists {
                 return admin_result(mpack!({
                     "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
@@ -159,9 +154,28 @@ impl ShamirAdminExecutor {
             return Err(err_code(
                 "not_found",
                 format!(
-                    "user '{}' does not resolve in the directory; refusing to drop",
-                    op.drop_user
+                    "user '{}' differs from login-form match '{}'; the stored account was not changed",
+                    op.drop_user,
+                    resolved.name
                 ),
+            ));
+        }
+        let Some(user) = user else {
+            if resolver.is_none() {
+                return Err(err_code(
+                    "not_supported",
+                    "user administration is not configured on this server".to_string(),
+                ));
+            }
+            if op.if_exists {
+                return admin_result(mpack!({
+                    "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
+                    "existed": @(QueryValue::Bool(false)),
+                }));
+            }
+            return Err(err_code(
+                "not_found",
+                format!("user '{}' does not resolve in the directory", op.drop_user),
             ));
         };
         // Objects would keep an owner that no longer exists.
@@ -174,20 +188,28 @@ impl ShamirAdminExecutor {
                 "validation",
                 format!(
                     "user '{}' still owns {}; change their owner first",
-                    op.drop_user,
+                    user.name,
                     owned.join(", ")
                 ),
             ));
         }
         let existed = port
-            .drop_user(&op.drop_user)
+            .drop_user(&user.name)
             .await
-            .map_err(|e| match e.kind() {
-                PortErrorKind::ServerBusy => err_code("server_busy", e.to_string()),
-                _ => err_code("query", e.to_string()),
-            })?;
+            .map_err(|e| err_code(e.code(), e.to_string()))?;
+        if !existed && !op.if_exists {
+            return Err(err_code(
+                "not_found",
+                format!("user '{}' was absent when the drop committed", user.name),
+            ));
+        }
+        let answer_name = if existed {
+            user.name
+        } else {
+            op.drop_user.clone()
+        };
         Ok(admin_result(mpack!({
-            "dropped_user": @(QueryValue::Str(op.drop_user.clone())),
+            "dropped_user": @(QueryValue::Str(answer_name)),
             "existed": @(QueryValue::Bool(existed)),
         })))?
     }
@@ -216,28 +238,17 @@ impl ShamirAdminExecutor {
                 "user administration is not configured on this server".to_string(),
             ));
         };
-        // No per-user `admin_user_locks()` acquisition: the directory-side
-        // `grant_role` does its read-modify-write under the directory's own
-        // `write_lock`, which serialises the whole RMW atomically — the
-        // shamir-db-level lock would be redundant double-locking (harmless
-        // but dead weight).
-        //
-        // Surface `not_found` for an unknown target user (mirrors the
-        // pre-#559 handler's explicit code + `set_superuser`'s precedent) and
-        // `server_busy` for a retryable refusal; any other directory error
-        // falls back to the generic `query`.
-        if let Err(e) = port.grant_role(&op.user, &op.grant_role).await {
-            let msg = e.to_string();
-            let code = match e.kind() {
-                PortErrorKind::UserNotFound => "not_found",
-                PortErrorKind::ServerBusy => "server_busy",
-                PortErrorKind::Other => "query",
-            };
-            return Err(err_code(code, msg));
+        let user = self
+            .shamir
+            .principal_resolver()
+            .and_then(|resolver| resolver.resolve_by_name(&op.user))
+            .map_or_else(|| op.user.clone(), |user| user.name);
+        if let Err(e) = port.grant_role(&user, &op.grant_role).await {
+            return Err(err_code(e.code(), e.to_string()));
         }
         Ok(admin_result(mpack!({
             "granted_role": @(QueryValue::Str(op.grant_role.clone())),
-            "user": @(QueryValue::Str(op.user.clone())),
+            "user": @(QueryValue::Str(user)),
         })))?
     }
 
@@ -265,18 +276,17 @@ impl ShamirAdminExecutor {
                 "user administration is not configured on this server".to_string(),
             ));
         };
-        if let Err(e) = port.revoke_role(&op.user, &op.revoke_role).await {
-            let msg = e.to_string();
-            let code = match e.kind() {
-                PortErrorKind::UserNotFound => "not_found",
-                PortErrorKind::ServerBusy => "server_busy",
-                PortErrorKind::Other => "query",
-            };
-            return Err(err_code(code, msg));
+        let user = self
+            .shamir
+            .principal_resolver()
+            .and_then(|resolver| resolver.resolve_by_name(&op.user))
+            .map_or_else(|| op.user.clone(), |user| user.name);
+        if let Err(e) = port.revoke_role(&user, &op.revoke_role).await {
+            return Err(err_code(e.code(), e.to_string()));
         }
         Ok(admin_result(mpack!({
             "revoked_role": @(QueryValue::Str(op.revoke_role.clone())),
-            "user": @(QueryValue::Str(op.user.clone())),
+            "user": @(QueryValue::Str(user)),
         })))?
     }
 }

@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use shamir_connect::common::error::{Error, Result};
+use shamir_connect::common::username::NormalizedUsername;
 use shamir_connect::server::admin::{ActiveKeys, UserDirectory};
 use shamir_connect::server::changepw::ChangePwApply;
 use shamir_connect::server::user_record::UserRecord;
@@ -28,10 +29,22 @@ use super::record::{
 use crate::auth_keys::record::{AUTH_KEYS_KEYSPACE, AUTH_KEY_AUDIT_KEYSPACE};
 
 // Admin-mutation methods (`remove`, `set_superuser`, `set_replicator`,
-// `insert_with_scope`, `insert_disabled_import`) live in this child module
-// — a descendant of `directory`, so it sees the type's private fields
-// (same pattern as `table_manager/operations`).
+// `insert_with_roles`, `insert_with_scope`, `insert_superuser`,
+// `insert_disabled_import`) live in this child module — a descendant of
+// `directory`, so it sees the type's private fields (same pattern as
+// `table_manager/operations`).
 mod directory_admin;
+pub use directory_admin::is_name_taken;
+pub use directory_admin::reserved_roles::refuse_reserved_roles;
+use directory_admin::reserved_roles::reserved_role;
+
+/// Most account names in one warning of [`FjallUserDirectory::open`].
+const NAMES_IN_A_WARNING: usize = 16;
+
+/// Whether a stored name is in the normalized form that login searches.
+fn is_login_form_name(name: &str) -> bool {
+    NormalizedUsername::from_raw(name).is_ok_and(|common| common.as_str() == name)
+}
 
 // Key-administration methods (enroll/revoke/list, credential flags) live
 // in this child module — another descendant of `directory`, so it sees the
@@ -85,12 +98,11 @@ pub struct FjallUserDirectory {
     /// default for the §7.5 check; resume's `UserStateLookup` distinguishes
     /// unknown from known via [`FjallUserDirectory::state_by_user_id`]).
     tickets_cache: SccHashMap<[u8; 16], AtomicU64, THasher>,
-    /// Count of persisted users with `superuser == true`, warmed once at
-    /// `open()` and maintained by `remove()`. Guards the last-superuser
-    /// removal in [`FjallUserDirectory::remove`]. `Relaxed` ordering is safe:
-    /// the only mutators are `remove()` (under `write_lock`) and the
-    /// single-threaded `open()` warm.
+    /// Total stored superuser count, including legacy unloginable names.
     superuser_count: AtomicU64,
+    /// Count of superusers with stored names in login's normalized form.
+    /// Guards the last reachable administrator beside legacy accounts.
+    login_form_superuser_count: AtomicU64,
     /// Keyspace for per-user authentication-key records (`auth_keys_v1`).
     auth_keys: Keyspace,
     /// Keyspace for key-administration audit records (`auth_key_audit_v1`).
@@ -156,7 +168,8 @@ impl FjallUserDirectory {
         // tickets cache, and counts superusers.
         let tickets_cache: SccHashMap<[u8; 16], AtomicU64, THasher> =
             SccHashMap::with_hasher(THasher::default());
-        let superuser_count = Self::migrate_roles_and_warm(&db, &users, &tickets_cache)?;
+        let (superuser_count, login_form_superuser_count) =
+            Self::migrate_roles_and_warm(&db, &users, &tickets_cache)?;
         let audit_seq = Self::load_last_audit_seq(&auth_audit);
 
         Ok(Self {
@@ -167,6 +180,7 @@ impl FjallUserDirectory {
             write_lock: Mutex::new(()),
             tickets_cache,
             superuser_count: AtomicU64::new(superuser_count),
+            login_form_superuser_count: AtomicU64::new(login_form_superuser_count),
             auth_keys,
             auth_audit,
             jack_key_index: Default::default(),
@@ -238,10 +252,13 @@ impl FjallUserDirectory {
         db: &Database,
         users: &Keyspace,
         tickets_cache: &SccHashMap<[u8; 16], AtomicU64, THasher>,
-    ) -> std::result::Result<u64, fjall::Error> {
+    ) -> std::result::Result<(u64, u64), fjall::Error> {
         let mut migrate_batch = db.batch();
         let mut migrations = 0u32;
         let mut superuser_count = 0u64;
+        let mut login_form_superuser_count = 0u64;
+        let mut lost_labels = Vec::new();
+        let mut unreachable = Vec::new();
 
         for guard in users.iter() {
             let (username_bytes, blob) = match guard.into_inner() {
@@ -254,11 +271,16 @@ impl FjallUserDirectory {
             };
 
             // Migrate the legacy "superuser" role string → flag. Idempotent:
-            // an already-migrated record has no "superuser" string, so this
-            // `any` check is false on the second boot.
-            if user.roles.iter().any(|r| r == "superuser") {
-                user.roles.retain(|r| r != "superuser");
-                user.superuser = true;
+            // an already-migrated record has no reserved string, so this
+            // `any` check is false on the second boot. "replicator" is only
+            // removed: it gave access until the flag took its place, and nothing
+            // since then, so whoever relied on it is told.
+            if user.roles.iter().any(|r| reserved_role(r).is_some()) {
+                if !user.replicator && user.roles.iter().any(|r| r == "replicator") {
+                    lost_labels.push(String::from_utf8_lossy(username_bytes.as_ref()).into_owned());
+                }
+                user.superuser |= user.roles.iter().any(|r| r == "superuser");
+                user.roles.retain(|r| reserved_role(r).is_none());
                 let new_bytes = rmp_serde::to_vec_named(&user).map_err(|e| {
                     fjall::Error::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -269,12 +291,23 @@ impl FjallUserDirectory {
                 migrations += 1;
             }
 
+            // A login looks for the common form only. An imported identity never
+            // logs in.
+            let name = String::from_utf8_lossy(username_bytes.as_ref());
+            let reachable = is_login_form_name(&name);
+            if !reachable && !user.disabled {
+                unreachable.push(name.into_owned());
+            }
+
             if let Some(id) = user.user_id_array() {
                 let _ =
                     tickets_cache.insert_sync(id, AtomicU64::new(user.tickets_invalid_before_ns));
             }
             if user.superuser {
                 superuser_count += 1;
+                if reachable {
+                    login_form_superuser_count += 1;
+                }
             }
         }
 
@@ -283,8 +316,50 @@ impl FjallUserDirectory {
             // Spec §3.5 / §6.2: fsync the re-encoding before returning.
             db.persist(PersistMode::SyncAll)?;
         }
+        if !lost_labels.is_empty() {
+            tracing::warn!(
+                accounts = lost_labels.len(),
+                first = ?&lost_labels[..lost_labels.len().min(NAMES_IN_A_WARNING)],
+                "user directory: the role label `replicator` was removed from these accounts; it \
+                 gives no access. An account that shall replicate needs `user replicator NAME on`",
+            );
+        }
+        if !unreachable.is_empty() {
+            tracing::warn!(
+                accounts = unreachable.len(),
+                first = ?&unreachable[..unreachable.len().min(NAMES_IN_A_WARNING)],
+                "user directory: nobody can log in to these accounts, because a login looks for \
+                 the name in lower case and in its common Unicode form. Drop them under the name \
+                 shown here and create them again",
+            );
+        }
 
-        Ok(superuser_count)
+        Ok((superuser_count, login_form_superuser_count))
+    }
+
+    /// The name under which the account called `name` is stored: exactly `name`,
+    /// else its common form, which a login uses and new accounts are stored
+    /// under. An account from before that rule is found by its exact name only.
+    pub fn stored_name(&self, name: &str) -> Result<Option<String>> {
+        if self.has_name(name)? {
+            return Ok(Some(name.to_owned()));
+        }
+        let Ok(common) = NormalizedUsername::from_raw(name) else {
+            return Ok(None);
+        };
+        let common = common.as_str();
+        Ok(self.has_name(common)?.then(|| common.to_owned()))
+    }
+
+    fn has_name(&self, name: &str) -> Result<bool> {
+        self.users
+            .contains_key(name.as_bytes())
+            .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))
+    }
+
+    /// Whether a user is a superuser.
+    pub fn has_superuser(&self) -> bool {
+        self.superuser_count.load(Ordering::Relaxed) > 0
     }
 
     /// `tickets_invalid_before_ns` lookup keyed by `user_id` — used by the
@@ -478,6 +553,7 @@ impl FjallUserDirectory {
         let old_epoch = user.credential_epoch;
         let changed = mutate(&mut user);
         if !changed {
+            self.persist_sync()?;
             return Ok(false);
         }
         if let Some(id) = user.user_id_array() {
@@ -486,16 +562,13 @@ impl FjallUserDirectory {
 
         let mut batch = self.db.batch();
         self.stage_account(&mut batch, username, &user, old_epoch)?;
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.commit_batch(batch)?;
-
-        // Update the in-memory cache so the new tickets_invalid_before_ns is
-        // visible on the very next hot-path lookup. This covers ALL
-        // read_modify_write callers (update_roles + bump_tickets_invalid +
-        // any future write) in one place.
+        self.commit_unsynced(batch)?;
+        // The batch is visible even if its fsync fails. Keep the authoritative
+        // ticket cache in step with that committed state before the barrier.
         if let Some(id) = user.user_id_array() {
             self.update_cache(&id, user.tickets_invalid_before_ns);
         }
+        self.persist_sync()?;
         Ok(true)
     }
 
@@ -575,14 +648,10 @@ impl FjallUserDirectory {
     /// whole read-modify-write runs under `write_lock` so two concurrent
     /// grants to the same user cannot lose an update (the adapter-side
     /// read-then-write alternative would have a TOCTOU gap). Rejects the
-    /// reserved `"superuser"` string (use `set_superuser` for the flag) and
-    /// bumps `tickets_invalid_before_ns` on a real change (spec §12.6).
+    /// reserved names (use `set_superuser` and `set_replicator` for the flags)
+    /// and bumps `tickets_invalid_before_ns` on a real change (spec §12.6).
     pub fn grant_role(&self, username: &str, role: &str, now_ns: u64) -> Result<bool> {
-        if role == "superuser" {
-            return Err(Error::InvalidInput(
-                "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke superuser status",
-            ));
-        }
+        refuse_reserved_roles(&[role])?;
         self.read_modify_write(username, |user| {
             if user.roles.iter().any(|r| r == role) {
                 return false;
@@ -597,8 +666,11 @@ impl FjallUserDirectory {
     }
 
     /// Atomically remove a role string from a user's role list (no-op if
-    /// absent). See [`Self::grant_role`] for the atomicity rationale.
+    /// absent). See [`Self::grant_role`] for the atomicity rationale. A
+    /// reserved name is refused here too: a success would say that the account
+    /// has lost the right, while its flag stays set.
     pub fn revoke_role(&self, username: &str, role: &str, now_ns: u64) -> Result<bool> {
+        refuse_reserved_roles(&[role])?;
         self.read_modify_write(username, |user| {
             let before = user.roles.len();
             user.roles.retain(|r| r != role);
@@ -702,79 +774,11 @@ impl UserDirectory for FjallUserDirectory {
     }
 
     fn insert(&self, username: String, record: UserRecord) -> Result<[u8; 16]> {
-        let _guard = self.write_lock.lock();
-
-        let exists = self
-            .users
-            .contains_key(username.as_bytes())
-            .map_err(|e| Error::Encoding(format!("fjall: contains_key: {e}")))?;
-        if exists {
-            return Err(Error::InvalidInput("username exists"));
-        }
-
-        // Mint a user_id whose 63-bit principal64 projection is non-zero and
-        // not already taken. Under write_lock so the uniqueness probe and the
-        // batch commit below cannot race a concurrent insert.
-        let user_id = self.mint_unique_user_id()?;
-        let projected = principal64(user_id);
-        let pkey = projected.to_be_bytes();
-
-        // Roles are NOT supplied through this trait method (shamir-connect
-        // doesn't model them in `UserRecord`). New entries start with an
-        // empty role set and `superuser = false`; callers that need roles
-        // invoke `update_roles` immediately after `insert`. (Creating a NEW
-        // superuser via the field is task #557's `SetSuperuser`/bootstrap
-        // wiring — NOT this task.) This matches the in-memory reference impl
-        // semantics.
-        let persisted = PersistedUser::from_record(user_id, &record, Vec::new(), false, None);
-        let bytes = rmp_serde::to_vec_named(&persisted)
-            .map_err(|e| Error::Encoding(format!("rmp encode: {e}")))?;
-
-        // Atomic cross-keyspace write via fjall batch: all three indices land
-        // together or not at all.
-        let mut batch = self.db.batch();
-        batch.insert(&self.users, username.as_bytes(), bytes.as_slice());
-        batch.insert(&self.user_id_index, &user_id[..], username.as_bytes());
-        batch.insert(&self.principal64_index, &pkey[..], username.as_bytes());
-        batch
-            .commit()
-            .map_err(|e| Error::Encoding(format!("fjall: batch commit: {e}")))?;
-
-        // Spec §3.5 / §6.2: fsync before returning.
-        self.db
-            .persist(PersistMode::SyncAll)
-            .map_err(|e| Error::Encoding(format!("fjall: persist: {e}")))?;
-
-        // Populate the cache so the hot-path lookup sees this user immediately.
-        // New users start at tickets_invalid_before_ns = 0 (no invalidation).
-        self.update_cache(&user_id, persisted.tickets_invalid_before_ns);
-
-        Ok(user_id)
+        self.insert_with_roles(username, record, Vec::new(), None)
     }
 
     fn update_roles(&self, username: &str, roles: Vec<String>, now_ns: u64) -> Result<bool> {
-        // Task #557: reserve the literal `"superuser"` string at this single
-        // write boundary — every role-writing caller (create_scram_user's
-        // `update_roles`, the future GrantRole port, etc.) goes through
-        // here, so this one check closes the reservation for all of them.
-        // Superuser status is granted/revoked ONLY via `SetSuperuser` /
-        // `set_superuser`, which mutates the dedicated `superuser: bool`
-        // flag in the same critical section as `superuser_count`.
-        if roles.iter().any(|r| r == "superuser") {
-            return Err(Error::InvalidInput(
-                "\"superuser\" is a reserved role name — use SetSuperuser to grant/revoke superuser status",
-            ));
-        }
-        // Task #621: reserve "replicator" at the same write boundary,
-        // mirroring the "superuser" reservation above — the replication
-        // capability is granted/revoked ONLY via `SetReplicator` /
-        // `set_replicator`, which mutates the dedicated `replicator: bool`
-        // flag.
-        if roles.iter().any(|r| r == "replicator") {
-            return Err(Error::InvalidInput(
-                "\"replicator\" is a reserved role name — use SetReplicator to grant/revoke replication access",
-            ));
-        }
+        refuse_reserved_roles(&roles)?;
         self.read_modify_write(username, |user| {
             let roles_changed = user.roles != roles;
             // Spec §12.6: changing roles must bump `tickets_invalid_before_ns`

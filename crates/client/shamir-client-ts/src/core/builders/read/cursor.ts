@@ -26,6 +26,10 @@ import type {
   CursorId,
 } from '../../types/read/cursor.js';
 
+/** Why a cursor takes no page of its query: the text of the server (`Pagination::REFUSED_ON_A_CURSOR`). */
+const PAGE_ON_A_CURSOR =
+  'a cursor gives all rows, page by page: its query has no limit, offset, page or after';
+
 /** Something that has a `.build()` method returning a `ReadQuery`. */
 interface QueryBuildable {
   build(): ReadQuery;
@@ -44,18 +48,21 @@ function resolveReadQuery(query: ReadQuery | QueryBuildable): ReadQuery {
  * default, every subsequent) page.
  *
  * `query` may be a `Query` builder instance (`.build()` is called
- * automatically) or a raw `ReadQuery` wire object.
+ * automatically) or a raw `ReadQuery` wire object. One with `limit()`,
+ * `offset()`, `page()` or `after()` throws: the server refuses it.
  */
 export function createCursor(
   db: string,
   query: ReadQuery | QueryBuildable,
   pageSize: number,
 ): CreateCursorRequest {
+  const read = resolveReadQuery(query);
+  if (read.pagination !== undefined) throw new Error(PAGE_ON_A_CURSOR);
   return {
     op: 'create_cursor',
     query_version: CURRENT_QUERY_LANG_VERSION,
     db,
-    query: resolveReadQuery(query),
+    query: read,
     page_size: pageSize,
   };
 }

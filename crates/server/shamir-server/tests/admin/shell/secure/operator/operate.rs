@@ -39,10 +39,22 @@ fn shell_operator_tools() {
         &fixture,
         &[&create[..], &[scope.as_str(), "--yes"]].concat(),
     );
+    // The same again is a success; other scopes are not taken in silence.
+    ok(
+        &fixture,
+        &[&create[..], &[scope.as_str(), "--yes"]].concat(),
+    );
+    let wider = run(&fixture, &[&create[..], &[DB_NAME, "--yes"]].concat());
+    let record: serde_json::Value = serde_json::from_slice(&wider.stdout).expect("one JSON record");
+    assert_eq!(record["code"], "exists");
     let publications = ok(&fixture, &["replication", "publications"]);
     assert_eq!(publications["publications"][0]["name"], "feed");
     ok(&fixture, &["replication", "status"]);
     asks_first(&fixture, &["replication", "publication-drop", "feed"]);
+    // A publication gives no access, so dropping it cuts no replica off.
+    let asked = run(&fixture, &["replication", "publication-drop", "feed"]);
+    let question = String::from_utf8_lossy(&asked.stderr);
+    assert!(question.contains("keep receiving"), "{question}");
     ok(
         &fixture,
         &["replication", "publication-drop", "feed", "--yes"],

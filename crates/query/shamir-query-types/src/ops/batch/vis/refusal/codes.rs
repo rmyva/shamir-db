@@ -12,7 +12,7 @@
 //!
 //! | Operation | What can be left | Place |
 //! |---|---|---|
-//! | `create_scram_user`, `create_user` | the user without its `roles` | `db_handler/handlers/admin.rs`, `server/shamir-sync/src/sync/ports.rs` |
+//! | `create_scram_user`, `create_user` | the user, when only the flush failed | `db_handler/handlers/admin.rs`, `server/shamir-sync/src/sync/ports.rs` |
 //! | `create_repo` | the repository with some of its `tables` | `db/db_management/repository.rs` |
 //! | `rename_db`, `rename_repo` | rows of the catalogue under both names | `db/db_management/{database,repository}.rs` |
 //! | `drop_db`, `drop_repo` | some of the tables and repositories are gone | `execute/admin_db/admin_db_repo.rs` |
@@ -119,6 +119,8 @@ pub const GUARDS: &[Guard] = &[
             "create_table",
             "create_index",
             "create_subscription",
+            "create_publication",
+            "create_replication_profile",
         ],
         codes: &[Code::AlreadyExists],
     },
@@ -246,9 +248,9 @@ pub const GUARDS: &[Guard] = &[
         ],
         codes: &[Code::UnsupportedOperation],
     },
-    // `db_handler/handlers/admin.rs`.
+    // `db_handler/handlers/admin.rs`, `server/shamir-sync/src/sync/ports.rs`.
     Guard {
-        of: &["create_scram_user"],
+        of: &["create_scram_user", "create_user"],
         codes: &[Code::UserExists, Code::InvalidUsername],
     },
     // The form, the challenge and the rules of the directory, under its write

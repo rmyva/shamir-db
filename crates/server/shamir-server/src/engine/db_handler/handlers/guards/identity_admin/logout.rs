@@ -40,5 +40,8 @@ pub(super) fn logout(
             count,
         ));
     }
-    DbResponse::SessionsEnded(SessionsEnded { count })
+    DbResponse::SessionsEnded(SessionsEnded {
+        user: Some(session.username.clone()),
+        count,
+    })
 }

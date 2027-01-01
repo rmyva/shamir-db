@@ -33,6 +33,91 @@ use super::function_invoker::ShamirFunctionInvoker;
 use super::scope_pin::{NamePins, PinnedRepos};
 use super::table_resolver::DbTableResolver;
 
+/// Owns the transaction only until the returned commit future is first polled.
+/// Dropping an unpolled call releases through the captured origin binding.
+struct PrePollTxCleanup {
+    tx: Option<crate::engine::tx::TxContext>,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl PrePollTxCleanup {
+    fn new(tx: crate::engine::tx::TxContext) -> Self {
+        Self {
+            tx: Some(tx),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    fn take(&mut self) -> crate::engine::tx::TxContext {
+        self.tx.take().expect("commit tx is taken exactly once")
+    }
+}
+
+impl Drop for PrePollTxCleanup {
+    fn drop(&mut self) {
+        let Some(mut tx) = self.tx.take() else {
+            return;
+        };
+        if tx.locked_keys.is_empty() {
+            return;
+        }
+        if let Some(runtime) = self
+            .runtime
+            .take()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        {
+            drop(runtime.spawn(async move {
+                TxLockGuard::from_binding(&mut tx).release().await;
+            }));
+        } else {
+            log::warn!(
+                "dropped unpolled transaction commit outside a runtime; locks stay until restart"
+            );
+        }
+    }
+}
+
+/// Rendezvous used by rename regressions to stop after the tx-repo identity
+/// check and before any resolver gets a chance to look up the name again.
+#[cfg(test)]
+pub(crate) struct TxCallPause {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl TxCallPause {
+    pub(crate) fn armed() -> Arc<Self> {
+        Arc::new(Self {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+
+    async fn park(&self) {
+        self.reached.notify_one();
+        self.release.notified().await;
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TX_EXECUTE_PIN_PAUSE: Arc<TxCallPause>;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TX_COMMIT_CALL_PAUSE: Arc<TxCallPause>;
+}
+
 /// S5c-X PR8b: ordinary READS of a quarantined (`resync_required`) repo fail
 /// closed for the interactive-tx family too. `tx_begin[_as]` refuses to pin a
 /// snapshot view of a quarantined repo (fail closed at open); the
@@ -335,10 +420,12 @@ impl ShamirDb {
         // Authorization must consume, not renew, the caller's remaining budget.
         let started = Instant::now();
         let pinned = PinnedRepos::bind(self.get_db(db_name).as_ref(), &request.scopes)?;
-        let names = NamePins::new(self, &actor, db_name, &pinned, request);
-        let observe = |path: &ResourcePath, action: Action| names.capture(path, action);
-        let mut auth = on_heap(|| self.authorize_batch_observed(request, actor, db_name, &observe))
-            .await?
+        let mut names = NamePins::new(self, &actor, db_name, &pinned, request);
+        let authorized = {
+            let observe = |path: &ResourcePath, action: Action| names.capture(path, action);
+            on_heap(|| self.authorize_batch_observed(request, actor, db_name, &observe)).await?
+        };
+        let mut auth = authorized
             .with_policy(options.policy)
             .with_cancel_handle(options.cancel);
         if let Some(cap) = options.deadline_cap {
@@ -371,17 +458,11 @@ impl ShamirDb {
             message: format!("Database '{}' not found", db_name),
             code: None,
         })?;
-        for repo_name in distinct_repos(&request.queries) {
-            if !pinned
-                .resolve(&db, &repo_name)
-                .is_some_and(|repo| tx.bound_to(repo.per_table_mvcc()))
-            {
-                return Err(BatchError::query_coded(
-                    "",
-                    "tx_wrong_repo",
-                    format!("Repository '{}' does not match the transaction", repo_name),
-                ));
-            }
+        let pinned = pinned.bind_tx_repos(&db, distinct_repos(&request.queries), tx)?;
+        names.bind_repos(pinned.clone());
+        #[cfg(test)]
+        if let Ok(pause) = TX_EXECUTE_PIN_PAUSE.try_with(Arc::clone) {
+            pause.park().await;
         }
         let resolver = DbTableResolver {
             db,
@@ -418,51 +499,57 @@ impl ShamirDb {
     /// Not gated by the read-quarantine (S5c-X PR8b): reads inside a tx are
     /// gated at `tx_begin`/`tx_execute` instead; commit/write semantics are
     /// out of read scope.
-    pub async fn tx_commit(
-        &self,
-        db_name: &str,
-        repo_name: &str,
+    pub fn tx_commit<'a>(
+        &'a self,
+        db_name: &'a str,
+        repo_name: &'a str,
         tx: crate::engine::tx::TxContext,
-    ) -> Result<TransactionInfo, BatchError> {
+    ) -> impl std::future::Future<Output = Result<TransactionInfo, BatchError>> + 'a {
         self.tx_commit_as(Actor::System, db_name, repo_name, tx)
-            .await
     }
 
     /// COMMIT with an explicit [`Actor`].
-    pub async fn tx_commit_as(
-        &self,
+    pub fn tx_commit_as<'a>(
+        &'a self,
         actor: Actor,
-        db_name: &str,
-        repo_name: &str,
+        db_name: &'a str,
+        repo_name: &'a str,
         tx: crate::engine::tx::TxContext,
-    ) -> Result<TransactionInfo, BatchError> {
-        self.tx_commit_resolved(actor, db_name, repo_name, tx, None)
-            .await
+    ) -> impl std::future::Future<Output = Result<TransactionInfo, BatchError>> + 'a {
+        let cleanup = PrePollTxCleanup::new(tx);
+        async move {
+            let mut cleanup = cleanup;
+            self.tx_commit_resolved(actor, db_name, repo_name, cleanup.take(), None)
+                .await
+        }
     }
 
     /// COMMIT with an explicit post-known-outcome visibility budget.
-    pub async fn tx_commit_with_options(
-        &self,
-        db_name: &str,
-        repo_name: &str,
+    pub fn tx_commit_with_options<'a>(
+        &'a self,
+        db_name: &'a str,
+        repo_name: &'a str,
         tx: crate::engine::tx::TxContext,
         wait: VisibilityWait,
-    ) -> Result<TransactionInfo, BatchError> {
+    ) -> impl std::future::Future<Output = Result<TransactionInfo, BatchError>> + 'a {
         self.tx_commit_as_with_options(Actor::System, db_name, repo_name, tx, wait)
-            .await
     }
 
     /// COMMIT with an explicit actor and visibility policy.
-    pub async fn tx_commit_as_with_options(
-        &self,
+    pub fn tx_commit_as_with_options<'a>(
+        &'a self,
         actor: Actor,
-        db_name: &str,
-        repo_name: &str,
+        db_name: &'a str,
+        repo_name: &'a str,
         tx: crate::engine::tx::TxContext,
         wait: VisibilityWait,
-    ) -> Result<TransactionInfo, BatchError> {
-        self.tx_commit_resolved(actor, db_name, repo_name, tx, Some(wait))
-            .await
+    ) -> impl std::future::Future<Output = Result<TransactionInfo, BatchError>> + 'a {
+        let cleanup = PrePollTxCleanup::new(tx);
+        async move {
+            let mut cleanup = cleanup;
+            self.tx_commit_resolved(actor, db_name, repo_name, cleanup.take(), Some(wait))
+                .await
+        }
     }
 
     /// What COMMIT needs: `Read` on the database, as BEGIN did, and every
@@ -489,6 +576,11 @@ impl ShamirDb {
         mut tx: crate::engine::tx::TxContext,
         wait: Option<VisibilityWait>,
     ) -> Result<TransactionInfo, BatchError> {
+        let locks = TxLockGuard::from_binding(&mut tx);
+        #[cfg(test)]
+        if let Ok(pause) = TX_COMMIT_CALL_PAUSE.try_with(Arc::clone) {
+            pause.park().await;
+        }
         // Resolve the store BEFORE the authorization gate: the caller has
         // already taken the context out of the parked transaction, so an early
         // return must release this transaction's Level-3 record locks itself —
@@ -503,7 +595,7 @@ impl ShamirDb {
         let db = self.get_db(db_name);
         let repo = db.as_ref().and_then(|db| db.get_repo(repo_name));
         let Some(repo) = repo else {
-            TxLockGuard::from_binding(&mut tx).release().await;
+            locks.release().await;
             let missing = if db.is_none() {
                 format!("Database '{}' not found", db_name)
             } else {
@@ -518,8 +610,8 @@ impl ShamirDb {
         // Name reuse: the old name now resolves to a DIFFERENT repository
         // (fresh MVCC map). Refuse, releasing through the original binding —
         // the same identity rule the parked path enforces via `tx_gate`.
-        if !tx.bound_to(repo.per_table_mvcc()) {
-            TxLockGuard::from_binding(&mut tx).release().await;
+        if !locks.bound_to(repo.per_table_mvcc()) {
+            locks.release().await;
             return Err(BatchError::QueryError {
                 alias: String::new(),
                 message: format!(
@@ -533,7 +625,6 @@ impl ShamirDb {
         // lands here with staged record locks still held. Release them the way
         // the pipeline's own abort arms do (`acknowledgement/tail.rs`). The
         // guard also covers a caller dropping the authorization.
-        let locks = TxLockGuard::new(&mut tx, repo.core());
         if let Err(e) = self
             .authorize_tx_commit(&actor, db_name, &locks.staged_access)
             .await
@@ -545,10 +636,10 @@ impl ShamirDb {
             locks.release().await;
             return Err(rollback_only_error());
         }
-        locks.disarm();
-        let tx_id = tx.tx_id.0;
-        let snapshot_version = tx.snapshot_version;
+        let tx_id = locks.tx_id.0;
+        let snapshot_version = locks.snapshot_version;
         let wait = wait.unwrap_or_else(|| repo.commit_visibility_wait());
+        locks.disarm();
         commit_on_repo(&repo, tx, tx_id, snapshot_version, wait).await
     }
 

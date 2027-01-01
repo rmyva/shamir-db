@@ -513,10 +513,11 @@ impl SubscriptionRegistry {
                         buffered.gap_at.unwrap_or(buffered.items.len())
                     };
                     self.release(&buffered);
-                    for env in buffered
-                        .items
-                        .into_iter()
-                        .take(if strict { limit } else { usize::MAX })
+                    for env in
+                        buffered
+                            .items
+                            .into_iter()
+                            .take(if strict { limit } else { usize::MAX })
                     {
                         if let Some((slot, displaced)) = self.send_live(id, entry.get_mut(), env) {
                             *entry.get_mut() = RouteState::Closed(slot);

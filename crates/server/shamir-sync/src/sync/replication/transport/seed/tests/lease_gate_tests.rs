@@ -5,15 +5,12 @@
 //! the captured leader version (completion, not journal persistence).
 //! Real catalogue flush faults, apply/final-write gates exercise mutators;
 //! paused Tokio time advances B3 retry sleeps. No sleeps or unbounded waits.
-//! T1 fresh subscription; T2 start-barrier flush fault and retry; T3 live-pause
-//! flush fault, invalid lease/system deregistration, and no paused-row restart.
-//! T4 obsolete G1 Pull cannot apply after G2 replacement/real DROP quiesce.
-//! T5 replacement at start-race boundary prevents spawn/marking. A1 back-to-back
-//! pause/resume applies new events; cancelled quiesce remains sweep-recoverable.
-//! A2 second supervisor defers on valid lease, takes over after invalidation.
-//! T7r dropped final-write CREATE leaves pending_durable, never started by
-//! reconcile. B3 terminal retry moved to terminal_retry_tests.rs; item-3/4
-//! counterfactuals are in startup_lease_tests.rs and multi_target_exit_tests.rs.
+//! T1 fresh subscription; T3 live-pause flush fault, invalid lease/system deregistration,
+//! and no paused-row restart. Start-barrier and valid-lease deferred-note behavior
+//! lives in `startup_lease_tests.rs`. T7r dropped final-write CREATE leaves
+//! pending_durable, never started by reconcile. B3 terminal retry moved to
+//! terminal_retry_tests.rs; item-3/4 counterfactuals are in startup_lease_tests.rs
+//! and multi_target_exit_tests.rs.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -43,7 +40,8 @@ use crate::replication::error::ReplError;
 use crate::replication::follower_loop::test_support::field_scope;
 use crate::replication::in_process::InProcessReplSource;
 use crate::replication::source::ReplSource;
-use crate::replication::supervisor::{ReplSourceFactory, Subscription, SubscriptionSupervisor};
+use crate::replication::supervisor::{Subscription, SubscriptionSupervisor};
+use crate::replication::ReplSourceFactory;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -334,59 +332,9 @@ async fn create_then_reconcile_starts_fresh_subscription() {
 }
 
 // ---------------------------------------------------------------------------
-// T2 — a REAL start-barrier flush failure defers the start; retry starts it
+// T2 — deferred-start reason regressions moved to startup_lease_tests.rs
 // ---------------------------------------------------------------------------
 
-/// COUNTERFACTUAL: reverting the supervisor's barrier error handling (the
-/// flush failure no longer defers/invalidates) makes one half red — either
-/// the follower starts UNDER the armed fault (first-half `is_running`/
-/// `active_count`/lease assertions) or the retry is refused by the stale
-/// valid lease the failed barrier left behind (second-half bookmark).
-#[tokio::test]
-async fn start_barrier_failure_defers_start_until_retry() {
-    let leader = build_db().await;
-    write_rows(&leader, 0, 2).await;
-    let version = leader_version(&leader).await;
-
-    let follower = build_db().await;
-    create_profile_and_subscription(&follower).await;
-
-    let sup = supervisor(follower.clone(), leader.clone()).with_max_iterations(1);
-
-    // Inject at the REAL catalogue-flush seam — AFTER the creation batches,
-    // so the barrier flush of the START is the first faulted flush.
-    let fault = SeedCatalogueFlushFaultForTest::arm(&follower);
-
-    sup.reconcile().await;
-    assert!(
-        !sup.is_running("sub_a"),
-        "the failed start barrier must not spawn anything"
-    );
-    assert_eq!(sup.active_count(), 0);
-    assert_eq!(
-        sub_state(&follower, "sub_a").await.as_deref(),
-        Some("active"),
-        "nothing may be marked on a deferred start"
-    );
-    assert_eq!(bookmark(&follower, "main").await, 0);
-    // Round-7 item 7: the RAII `StartupLeaseGuard::Drop` cleanup is ASYNC
-    // (it spawns a detached task — `seed/startup_lease.rs`), so the lease
-    // removal must be awaited with the bounded helper, never asserted
-    // synchronously.
-    wait_until_lease_gone(&follower, "sub_a").await;
-
-    // Clear the fault: the retrying reconcile runs the barrier for real and
-    // starts the loop.
-    drop(fault);
-    sup.reconcile().await;
-    sup.wait_for_subscription("sub_a").await;
-    assert!(
-        bookmark(&follower, "main").await >= version,
-        "the retried reconcile must start the subscription"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // T3 — a REAL flush fault fails the PAUSE of a LIVE follower
 // ---------------------------------------------------------------------------
 
@@ -652,59 +600,6 @@ async fn cancelled_quiesce_leaves_active_row_recoverable() {
     release.notify_one();
     drop(cleanup);
     sup.stop_all().await;
-}
-
-// ---------------------------------------------------------------------------
-// A2 — a second supervisor defers, then takes over after invalidation
-// ---------------------------------------------------------------------------
-
-/// COUNTERFACTUAL: reverting W1's refusal (takeover-on-take) makes sup_b
-/// kill sup_a's live follower mid-flight at its very first reconcile —
-/// sup_a.is_running("sub_a") goes false during the refusal phase → red.
-#[tokio::test]
-async fn second_supervisor_defers_then_takes_over_after_invalidation() {
-    let leader = build_db().await;
-    write_rows(&leader, 0, 3).await;
-    let v1 = leader_version(&leader).await;
-    await_journal_ready(&leader, "main", v1).await;
-
-    let follower = build_db().await;
-    create_profile_and_subscription(&follower).await;
-
-    let factory: ReplSourceFactory = {
-        let leader = leader.clone();
-        Arc::new(move |_sub: &Subscription| {
-            Arc::new(InProcessReplSource::new((*leader).clone())) as Arc<dyn ReplSource>
-        })
-    };
-    let sup_a = SubscriptionSupervisor::new(follower.clone(), factory.clone(), "follower-a")
-        .with_poll_wait_ms(2000);
-    let sup_b =
-        SubscriptionSupervisor::new(follower.clone(), factory, "follower-b").with_max_iterations(1);
-
-    sup_a.reconcile().await;
-    assert!(sup_a.is_running("sub_a"), "L1 must be live");
-
-    sup_b.reconcile().await;
-    assert_eq!(sup_b.active_count(), 0, "the refusal must start nothing");
-    assert!(
-        sup_a.is_running("sub_a"),
-        "the refusal must never kill the live follower (W1)"
-    );
-
-    sup_a.stop_all().await;
-    assert!(!sup_a.is_running("sub_a"));
-
-    write_rows(&leader, 10, 2).await;
-    let v2 = leader_version(&leader).await;
-    await_journal_ready(&leader, "main", v2).await;
-
-    sup_b.reconcile().await;
-    sup_b.wait_for_subscription("sub_a").await;
-    assert!(
-        bookmark(&follower, "main").await >= v2,
-        "sup_b must take over after the invalidation and catch up"
-    );
 }
 
 // ---------------------------------------------------------------------------
