@@ -58,6 +58,12 @@ What changed for those who built from source before is in
 
 ## Development log before the first release
 
+### Grouped-read output labels
+- TypeScript and Node now reject duplicate grouping labels, as Rust already did. Select the keys with distinct aliases instead. (#2865)
+- mcp-jack: a read beside a write in one request no longer registers the field names it only reads, and
+  needs no right to write for them; a name nobody has written matches nothing there, as in a request that
+  only reads and as in the TypeScript client (#2865).
+
 ### mcp-jack: guide, specification and live tests
 - The guide [mcp-jack.md](docs/guide-docs/guide/mcp-jack.md) takes an operator from switching the
   experimental listener on to the first request of an agent with the least rights, and tells what

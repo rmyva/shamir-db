@@ -10,7 +10,7 @@ use super::engine::{object, unsigned};
 use super::scope::Scope;
 use super::value::Target;
 use crate::json::{clip, Json, Members, Place};
-use crate::request::{repository_of, NameUse, Resolver, Wire};
+use crate::request::{repository_of, Resolver, Wire};
 use crate::tables::{Shape, Tables, Ty};
 use crate::{NamedError, NamedErrorKind};
 
@@ -46,7 +46,7 @@ impl<'n, 'j> Lowering<'n, 'j> {
     }
 
     /// Lower the root: a port of `lowerDbRequest` (`db-bridge.ts`).
-    pub(crate) fn request(&self, root: &'j Json, reads_only: bool) -> Result<Wire<'j>, NamedError> {
+    pub(crate) fn request(&self, root: &'j Json) -> Result<Wire<'j>, NamedError> {
         let at = &Place::ROOT;
         let members = object(root, at)?;
         let at_op = at.key("op")?;
@@ -72,18 +72,13 @@ impl<'n, 'j> Lowering<'n, 'j> {
         if variant.fields.iter().any(|field| field.name == VERSION) {
             current_version(members, at)?;
         }
-        let usage = if reads_only {
-            NameUse::Read
-        } else {
-            NameUse::Write
-        };
         // A cursor and a point read touch one repository, declared as theirs.
         let addressed = match op {
             "create_cursor" => members.get("query").and_then(Json::members),
             "get_record" => Some(members),
             _ => None,
         };
-        let scope = &Scope::root(usage).in_repo(addressed.and_then(repository_of));
+        let scope = &Scope::root().in_repo(addressed.and_then(repository_of));
         let members = members.without_tag("op");
         let payload = match (variant.shape, variant.fields.first()) {
             (Shape::Unit, _) => {
