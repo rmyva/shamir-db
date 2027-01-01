@@ -110,6 +110,11 @@ fn the_lists_are_those_of_the_typescript_client() {
             // It also has names for failures of the client itself.
             theirs.retain(|word| WireFaultCode::from_label(word).is_some());
         }
+        if name == "BEFORE" {
+            // There it has a case of its own, for a batch with a stored call.
+            assert!(sources[0].contains("case 'dictionary_mismatch':"));
+            assert!(theirs.insert("dictionary_mismatch"), "{name}");
+        }
         if name == "RETRYABLE_ERROR_CODES" {
             for word in ONLY_IN_THE_CLIENTS {
                 assert!(theirs.remove(word), "{name} has no {word}");

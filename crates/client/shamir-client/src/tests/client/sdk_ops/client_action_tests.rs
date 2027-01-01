@@ -762,12 +762,15 @@ fn a_transaction_batch_commits_its_administrative_writes_at_once() {
     staged.unsubscribe("a", 1);
     staged.unsubscribe("b", 2);
     let staged = tx_execute(&mut staged);
-    for code in ["tx_conflict", "cancelled"] {
+    // Nothing of it is stored before a commit that did not come.
+    for code in [
+        "tx_conflict",
+        "cancelled",
+        "result_too_large",
+        "wal_durability",
+        "schema_migration_in_doubt",
+    ] {
         assert!(!refused(&staged, code).is_outcome_unknown(), "{code}");
-    }
-    assert!(!refused(&staged, "result_too_large").is_outcome_unknown());
-    for code in ["wal_durability", "schema_migration_in_doubt"] {
-        assert!(refused(&staged, code).is_outcome_unknown(), "{code}");
     }
 }
 

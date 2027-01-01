@@ -362,10 +362,11 @@ async fn what_the_client_refuses_before_sending_leaves_nothing_unknown() {
         "{:?}",
         errors[0]
     );
+    // The labels are a fault of the request, the dump one of its reply.
     for error in &errors[1..] {
         assert!(
             matches!(error, ClientError::BeforeSending(source)
-                if matches!(source.as_ref(), ClientError::Protocol(_))),
+                if matches!(source.as_ref(), ClientError::Protocol(_) | ClientError::Decode(_))),
             "{error:?}"
         );
     }
