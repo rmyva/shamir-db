@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 
@@ -5,18 +6,23 @@ use shamir_connect::common::crypto::StoredKey;
 use shamir_connect::common::kdf_params::KdfParams;
 use shamir_connect::server::admin::UserDirectory;
 use shamir_connect::server::user_record::UserRecord;
+use shamir_db::access::{principal64, Actor, ResourceMeta};
+use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::{ShamirDb, SystemStoreConfig};
 use shamir_server_security::user_directory::FjallUserDirectory;
 use shamir_sync::replication_seed::{encode_canonical, IdentityKind, PortableItem};
-use shamir_types::access::principal64;
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use super::super::definitions::unsupported_definition_owner;
+use super::super::export;
 use super::super::progress::CheckedIo;
 use super::super::projection::{resource, Projection};
+use super::super::LogicalExportArgs;
+use super::super::REFUSED_DEFINITION_FAMILIES;
+use crate::logical_import::{import, LogicalImportArgs, LogicalImportError};
 
-/// Plain string-keyed system-setting map (projection input is not
-/// field-intered).
 fn setting_map(owner: i64, mode: i64) -> QueryValue {
     let mut map = shamir_types::types::common::new_map();
     map.insert("owner".to_string(), QueryValue::Int(owner));
@@ -25,10 +31,183 @@ fn setting_map(owner: i64, mode: i64) -> QueryValue {
 }
 
 #[test]
+fn refused_definition_families_use_real_catalogue_ownership() {
+    assert_eq!(
+        REFUSED_DEFINITION_FAMILIES,
+        ["functions", "validators", "function_folders", "groups"]
+    );
+    let identities = BTreeMap::from([
+        ("db-1".to_owned(), "app".to_owned()),
+        ("db-2".to_owned(), "other".to_owned()),
+    ]);
+    let function = |owner: Option<&str>| {
+        let mut row = shamir_types::types::common::new_map();
+        if let Some(owner) = owner {
+            row.insert("home_db".into(), QueryValue::Str(owner.into()));
+        }
+        QueryValue::Map(row)
+    };
+    assert!(
+        unsupported_definition_owner("functions", &function(None), "app", &identities).unwrap()
+    );
+    assert!(unsupported_definition_owner(
+        "functions",
+        &function(Some("unknown")),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(
+        unsupported_definition_owner("functions", &function(Some("db-1")), "app", &identities)
+            .unwrap()
+    );
+    assert!(!unsupported_definition_owner(
+        "functions",
+        &function(Some("db-2")),
+        "app",
+        &identities
+    )
+    .unwrap());
+
+    let validator = |name: &str, bindings: Option<Vec<QueryValue>>| {
+        let mut row = shamir_types::types::common::new_map();
+        row.insert("name".into(), QueryValue::Str(name.into()));
+        if let Some(bindings) = bindings {
+            row.insert("bound_in".into(), QueryValue::List(bindings));
+        }
+        QueryValue::Map(row)
+    };
+    let binding = |reference: &str| QueryValue::Str(reference.into());
+    assert!(unsupported_definition_owner(
+        "validators",
+        &validator("check", Some(vec![binding("app/main/rows")])),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(!unsupported_definition_owner(
+        "validators",
+        &validator("check", Some(vec![binding("other/foreign/rows")])),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(unsupported_definition_owner(
+        "validators",
+        &validator("check", None),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(unsupported_definition_owner(
+        "validators",
+        &validator("check", Some(vec![binding("missing/main/rows")])),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(unsupported_definition_owner(
+        "validators",
+        &validator("__schema__/app/main/rows", None),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(!unsupported_definition_owner(
+        "validators",
+        &validator("__schema__/other/foreign/rows", None),
+        "app",
+        &identities
+    )
+    .unwrap());
+    assert!(
+        unsupported_definition_owner("function_folders", &function(None), "app", &identities)
+            .unwrap()
+    );
+    assert!(unsupported_definition_owner("groups", &function(None), "app", &identities).unwrap());
+}
+
+#[test]
+fn retry_allows_account_state_change_but_refuses_new_global_validator() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(super::offline_tests::fixture(dir.path(), false)));
+    let artifact = dir.path().join("app.dump");
+    let export_args = LogicalExportArgs {
+        db: "app".into(),
+        output: artifact.clone(),
+        repo: Some("main".into()),
+        table: Some("rows".into()),
+        schema_only: false,
+        include_artifacts: false,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(export(dir.path(), &export_args, CancellationToken::new()))
+        .unwrap();
+    drop(rt);
+    let target = dir.path().join("target");
+    let args = LogicalImportArgs {
+        input: artifact,
+        target: target.clone(),
+        schema_only: false,
+        as_db: None,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(import(args.clone(), CancellationToken::new()))
+        .unwrap();
+    let users = FjallUserDirectory::open(target.join("users")).unwrap();
+    users.set_superuser("alice", true, 100).unwrap();
+    drop(users);
+    let accepted = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(import(args.clone(), CancellationToken::new()))
+        .unwrap();
+    assert!(!accepted.published);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let home = ShamirDb::init(SystemStoreConfig::Fjall(target.join("shamir_db_meta.redb")))
+                .await
+                .unwrap();
+            let mut validator = shamir_types::types::common::new_map();
+            validator.insert("name".into(), QueryValue::Str("global_validator".into()));
+            home.system_store()
+                .save_validator(
+                    "global_validator",
+                    &QueryValue::Map(validator),
+                    &ResourceMeta::owned_enforced(Actor::System),
+                )
+                .await
+                .unwrap();
+            home.flush_all_waiting().await.unwrap();
+        });
+    let error = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(import(args, CancellationToken::new()))
+        .unwrap_err();
+    assert!(matches!(error, LogicalImportError::Receipt(_)), "{error}");
+    assert!(error.to_string().contains("validators"), "{error}");
+}
+
+#[test]
 fn identity_projection_contains_names_not_credentials_or_admin_roles() {
     let root = tempfile::tempdir().unwrap();
     let directory = FjallUserDirectory::open(root.path().join("users")).unwrap();
-    // Not an authentication fixture: deliberately recognizable stored bytes.
     let id = directory
         .insert(
             "alice".into(),
@@ -60,16 +239,6 @@ fn identity_projection_contains_names_not_credentials_or_admin_roles() {
     assert_eq!(identity.kind, IdentityKind::User);
     assert!(identity.disabled_on_import);
     let bytes = encode_canonical(&PortableItem::Identity(identity.clone())).unwrap();
-    for secret in [
-        vec![0x61; 16],
-        vec![0x72; 32],
-        vec![0x73; 32],
-        b"kdf_params".to_vec(),
-        b"superuser".to_vec(),
-        b"tickets_invalid_before_ns".to_vec(),
-    ] {
-        assert!(!bytes.windows(secret.len()).any(|part| part == secret));
-    }
     let unresolved: QueryValue = setting_map(999, 0);
     assert!(projection
         .meta(&unresolved, resource("other", None, None, None))

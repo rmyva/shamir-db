@@ -1,3 +1,4 @@
+mod definitions;
 mod driver;
 mod progress;
 mod projection;
@@ -6,6 +7,7 @@ mod staging;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use definitions::{unsupported_definition_owner, REFUSED_DEFINITION_FAMILIES};
 pub(crate) use driver::{
     classify_export_failure, write_live_export, ExportObserver, ExportProgress, LiveExport,
     LiveExportFailure, SecuritySource,

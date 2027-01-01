@@ -22,8 +22,8 @@ use shamir_connect::server::user_record::UserRecord;
 use crate::background::BackgroundJobs;
 
 use super::record::{
-    project_user_ids_to_principal64, strict_decode_user, PersistedUser, UserDirectoryState,
-    PRINCIPAL64_INDEX_KEYSPACE, USERS_KEYSPACE, USER_ID_INDEX_KEYSPACE,
+    project_user_ids_to_principal64, strict_decode_user, PersistedUser, StoredUserIdentity,
+    UserDirectoryState, PRINCIPAL64_INDEX_KEYSPACE, USERS_KEYSPACE, USER_ID_INDEX_KEYSPACE,
 };
 use crate::auth_keys::record::{AUTH_KEYS_KEYSPACE, AUTH_KEY_AUDIT_KEYSPACE};
 
@@ -349,6 +349,33 @@ impl FjallUserDirectory {
             .get(username.as_bytes())
             .map_err(|e| Error::Encoding(format!("user_dir keyspace.get: {e}")))?;
         Ok(entry.map(|slice| slice.as_ref().to_vec()))
+    }
+
+    /// Resolve only the stored identity fields needed to verify an offline
+    /// logical-import account. Unlike `lookup_by_name`, this includes disabled
+    /// users; unlike `list_all`, it reads only the requested stored name.
+    /// Authentication continues to use `lookup_by_name` unchanged.
+    pub fn stored_identity_by_name(&self, username: &str) -> Result<Option<StoredUserIdentity>> {
+        let blob = self.read_blob(username)?;
+        let Some(blob) = blob else { return Ok(None) };
+        let user: PersistedUser = strict_decode_user(&blob).map_err(|error| {
+            Error::Encoding(format!("user_dir: decode stored identity: {error}"))
+        })?;
+        let user_id = user
+            .user_id_array()
+            .ok_or_else(|| Error::Encoding("user_dir: malformed stored user id".into()))?;
+        if self.read_username_by_user_id(&user_id).as_deref() != Some(username) {
+            return Err(Error::Encoding(
+                "user_dir: stored identity disagrees with user id index".into(),
+            ));
+        }
+        Ok(Some(StoredUserIdentity {
+            username: username.to_owned(),
+            user_id,
+            disabled: user.disabled,
+            password_login_disabled: user.password_login_disabled,
+            password_chosen: user.password_chosen,
+        }))
     }
 
     /// Reverse-index read: `user_id` → `username` via `USER_ID_INDEX_KEYSPACE`.

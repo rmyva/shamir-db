@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use shamir_db::access::{Actor, ResourceMeta};
 use shamir_db::engine::db_instance::logical_export::MaintenanceGate;
-use shamir_db::engine::repo::{BoxRepoFactory, RepoConfig};
+use shamir_db::engine::repo::{BoxRepo, BoxRepoFactory, RepoConfig};
 use shamir_db::{DbError, ShamirDb, SystemStoreConfig};
 use shamir_query_builder::batch::Batch;
 use shamir_query_builder::filter;
@@ -21,7 +21,9 @@ use super::super::{
     export, write_live_export, ExportObserver, ExportProgress, LiveExport, LogicalExportArgs,
     SecuritySource,
 };
-use crate::logical_import::{import, LogicalImportArgs, LogicalImportError};
+use crate::logical_import::{
+    import, preflight_between_passes_for_test, LogicalImportArgs, LogicalImportError,
+};
 use crate::tests::boot::format_stamp::support::{write_newer_stamp, DirSnapshot};
 
 fn runtime() -> Runtime {
@@ -83,7 +85,7 @@ fn args(output: &Path) -> LogicalExportArgs {
     }
 }
 
-async fn fixture(root: &Path, strings: bool) {
+pub(super) async fn fixture(root: &Path, strings: bool) -> bool {
     let home = ShamirDb::init(SystemStoreConfig::Fjall(root.join("shamir_db_meta.redb")))
         .await
         .unwrap();
@@ -152,6 +154,14 @@ async fn fixture(root: &Path, strings: bool) {
     );
     home.execute("app", &deletion.build()).await.unwrap();
     home.flush_all_waiting().await.unwrap();
+    matches!(
+        home.get_db("app")
+            .unwrap()
+            .get_repo("main")
+            .unwrap()
+            .seed_backing_repo(),
+        BoxRepo::Fjall(_)
+    )
 }
 
 fn no_stage(root: &Path) {
@@ -160,6 +170,68 @@ fn no_stage(root: &Path) {
         .file_name()
         .to_string_lossy()
         .starts_with(".logical-export-")));
+}
+
+#[test]
+fn fjall_raw_export_import_reopens_as_cached_fjall() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        runtime().block_on(fixture(dir.path(), false)),
+        "raw Fjall fixture"
+    );
+    let source = runtime()
+        .block_on(ShamirDb::init(SystemStoreConfig::Fjall(
+            dir.path().join("shamir_db_meta.redb"),
+        )))
+        .unwrap();
+    assert!(matches!(
+        source
+            .get_db("app")
+            .unwrap()
+            .get_repo("main")
+            .unwrap()
+            .seed_backing_repo(),
+        BoxRepo::Fjall(_)
+    ));
+    drop(source);
+    let artifact = dir.path().join("raw.dump");
+    runtime()
+        .block_on(export(
+            dir.path(),
+            &args(&artifact),
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    let target = dir.path().join("imported");
+    runtime()
+        .block_on(import(
+            LogicalImportArgs {
+                input: artifact,
+                target: target.clone(),
+                schema_only: false,
+                as_db: None,
+            },
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    runtime().block_on(async {
+        let reopened = ShamirDb::init(SystemStoreConfig::Fjall(target.join("shamir_db_meta.redb")))
+            .await
+            .unwrap();
+        let row = reopened
+            .system_store()
+            .load_repository_record("app", "main")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.get("engine").and_then(QueryValue::as_str),
+            Some("fjall")
+        );
+        let repo = reopened.get_db("app").unwrap().get_repo("main").unwrap();
+        assert!(matches!(repo.seed_backing_repo(), BoxRepo::ReadCached(_)));
+        drop(reopened);
+    });
 }
 
 #[test]
@@ -300,6 +372,55 @@ fn locked_directory_is_refused_before_catalogue_open() {
 }
 
 #[test]
+fn import_preflight_rejects_valid_different_artifact_swapped_between_passes() {
+    let original_dir = tempfile::tempdir().unwrap();
+    let replacement_dir = tempfile::tempdir().unwrap();
+    runtime().block_on(fixture(original_dir.path(), false));
+    runtime().block_on(fixture(replacement_dir.path(), false));
+    let original = original_dir.path().join("source.dump");
+    let replacement = replacement_dir.path().join("different.dump");
+    runtime()
+        .block_on(export(
+            original_dir.path(),
+            &args(&original),
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    let mut replacement_args = args(&replacement);
+    replacement_args.schema_only = true;
+    runtime()
+        .block_on(export(
+            replacement_dir.path(),
+            &replacement_args,
+            CancellationToken::new(),
+        ))
+        .unwrap();
+    assert_ne!(
+        fs::read(&original).unwrap(),
+        fs::read(&replacement).unwrap()
+    );
+    let input = original_dir.path().join("input.dump");
+    fs::copy(&original, &input).unwrap();
+    let source = replacement.clone();
+    let destination = input.clone();
+    let error = preflight_between_passes_for_test(
+        &input,
+        &LogicalImportArgs {
+            input: input.clone(),
+            target: original_dir.path().join("not-published"),
+            schema_only: false,
+            as_db: None,
+        },
+        &CancellationToken::new(),
+        move || {
+            fs::copy(source, destination).unwrap();
+        },
+    )
+    .expect_err("swap between verifier and inventory must be refused");
+    assert!(matches!(error, LogicalImportError::InputChanged), "{error}");
+}
+
+#[test]
 fn import_retry_refuses_matching_receipt_with_newer_stamp() {
     let dir = tempfile::tempdir().unwrap();
     runtime().block_on(fixture(dir.path(), false));
@@ -336,7 +457,6 @@ fn import_retry_refuses_matching_receipt_with_newer_stamp() {
     let error = runtime()
         .block_on(import(import_args, CancellationToken::new()))
         .expect_err("retry refuses a matching receipt with a newer format stamp");
-
     let newer = EpochPolicy::compiled().current.saturating_add(1);
     assert!(
         matches!(

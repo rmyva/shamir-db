@@ -263,6 +263,17 @@ impl PersistedUser {
     }
 }
 
+/// Narrow stored-name lookup result for offline import verification. It
+/// intentionally omits credential verifiers, roles and privilege state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUserIdentity {
+    pub username: String,
+    pub user_id: [u8; 16],
+    pub disabled: bool,
+    pub password_login_disabled: bool,
+    pub password_chosen: bool,
+}
+
 /// One-lookup snapshot of a user's authoritative directory state, keyed by
 /// `user_id`. Built for task #558's Ticket-v2 resume rewrite (resume
 /// re-verifies against the directory instead of trusting a stale ticket

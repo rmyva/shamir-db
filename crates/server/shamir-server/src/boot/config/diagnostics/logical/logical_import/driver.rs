@@ -361,11 +361,6 @@ async fn import_into_stage(
             outcome_of(released.as_ref().err())
         ),
     );
-    released?;
-    progress(&format!(
-        "validated against the artifact; server-wide access settings restored: [{}]",
-        access_names(preflight).join(", ")
-    ));
     let epoch = match inspect(stage.path()) {
         StampState::Valid(stamp) => stamp.format_epoch(),
         _ => {
@@ -599,7 +594,14 @@ async fn retry_existing(
             outcome_of(released.as_ref().err())
         ),
     );
-    released?;
+    let epoch = match inspect(stage.path()) {
+        StampState::Valid(stamp) => stamp.format_epoch(),
+        _ => {
+            return Err(LogicalImportError::Stage(
+                "staged format stamp is unreadable after load".into(),
+            ))
+        }
+    };
     let hash_started = phase_begin("receipt_hash");
     let hashed = artifact_sha256(&args.input, cancel);
     phase(

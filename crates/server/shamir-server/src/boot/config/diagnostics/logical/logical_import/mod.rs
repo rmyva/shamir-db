@@ -8,6 +8,8 @@ mod error;
 mod load;
 mod reader;
 mod stage;
+#[cfg(test)]
+mod tests;
 
 pub use args::LogicalImportArgs;
 /// Doc(hidden) failure-only diagnostic for CI budget tests: the import
@@ -32,3 +34,5 @@ pub use driver::{import, import_with_boundary, ImportReport};
 #[doc(hidden)]
 pub use driver::{import_with_late_replace, LateArtifactReplace};
 pub use error::LogicalImportError;
+#[cfg(test)]
+pub(crate) use load::preflight::preflight_between_passes_for_test;

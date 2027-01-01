@@ -2819,12 +2819,12 @@ shamir-server --config new.ktav logical-import --input /backup/app.dump --target
 shamir-server --config new.ktav logical-import --input /backup/app-schema.dump --target /data/restored --schema-only
 ```
 
-| Flag | Meaning |
-|---|---|
-| `--input <path>` | Обязательный. Путь артефакта. |
-| `--target <dir>` | Обязательный. Новый data directory: отсутствующий или пустой. |
-| `--schema-only` | Принимать (и только) schema-only артефакт; несовпадение scope — отказ. |
-| `--as-db <name>` | Переименовать импортируемую базу во всех ссылках: имя `DatabaseItem`, scope записей, ACL resource refs и строки владения в каталоге. |
+| Logical layer | Preserved as exported | Normalized on import | Excluded | Export refusal |
+|---|---|---|---|---|
+| Repositories and records | Logical records, keys, supported table/repository settings and ownership/modes | Both `fjall` and `fjall_raw` import as `fjall`; reopened repositories use the cached Fjall factory | Physical engine layout and read-cache choice | Non-Fjall engines or non-default durability |
+| Accounts and ACL | Logical owner names and supported owner/mode ACL metadata | Imported identities are disabled and passwordless; after publication, account-state changes do not block a matching retry | Credentials, roles, privilege state, user IDs, groups and grants | Unsupported groups, grants, settings or definition families affecting the selected database |
+| Other database definitions | Only the selected database's supported logical inventory | `--as-db` rewrites the imported database references | Server-global definitions and unrelated database contents | Selected-database or unscoped definitions in `functions`, `validators`, `function_folders` or `groups` |
+
 
 Отмена — через процессный сигнал (Ctrl-C), отдельного флага нет: операция
 join'ится, а не отсоединяется; отмена не гарантирует удаления этапа и не

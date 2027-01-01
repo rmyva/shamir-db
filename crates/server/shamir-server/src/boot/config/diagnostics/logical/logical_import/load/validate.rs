@@ -21,7 +21,8 @@ use super::super::super::buffer_settings;
 use super::super::error::LogicalImportError;
 use super::preflight::{record_digest, Preflight, RecordSummary};
 use crate::boot::config::diagnostics::logical::logical_dump::{
-    logical_table_refusal, repository_has_default_durability,
+    logical_table_refusal, repository_has_default_durability, unsupported_definition_owner,
+    REFUSED_DEFINITION_FAMILIES,
 };
 
 /// Validate the staged database against the artifact. `home` stays open;
@@ -204,6 +205,16 @@ async fn check_definitions(
     reader: &LogicalExport<'_>,
     expected: &Expected,
 ) -> Result<(), LogicalImportError> {
+    let mut database_identities = BTreeMap::new();
+    let mut database_rows = reader.catalogue_rows("databases").await?;
+    while let Some(page) = database_rows.next_page().await? {
+        for (_, row) in page {
+            let name = text(&row, "name")?.to_owned();
+            if let Some(identity) = row.get("identity").and_then(QueryValue::as_str) {
+                database_identities.insert(identity.to_owned(), name);
+            }
+        }
+    }
     let mut seen_repos = BTreeSet::new();
     let mut seen_tables = BTreeSet::new();
     let mut access = BTreeMap::new();
@@ -306,6 +317,27 @@ async fn check_definitions(
         return Err(mismatch(
             "server-wide access settings do not match the artifact".into(),
         ));
+    }
+    for family in REFUSED_DEFINITION_FAMILIES {
+        let mut rows = reader.catalogue_rows(family).await?;
+        while let Some(page) = rows.next_page().await? {
+            for (_, row) in page {
+                let refuses = match unsupported_definition_owner(
+                    family,
+                    &row,
+                    &expected.db_name,
+                    &database_identities,
+                ) {
+                    Ok(refuses) => refuses,
+                    Err(_) => true,
+                };
+                if refuses {
+                    return Err(mismatch(format!(
+                        "unsupported catalogue family '{family}' affects the imported database"
+                    )));
+                }
+            }
+        }
     }
     if seen_repos.len() != expected.repos.len()
         || seen_tables.len() != expected.tables.len()

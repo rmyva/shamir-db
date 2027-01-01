@@ -50,5 +50,6 @@ pub use jack_key_id::{jack_key_id, JackKeyLookup, JackKeyRecall};
 pub(crate) use record::project_user_ids_to_principal64;
 #[cfg(test)]
 pub(crate) use record::PersistedUser;
+pub use record::StoredUserIdentity;
 pub use record::UserDirectoryState;
 pub use scram_gate::{ScramDerivationError, ScramDerivationGate};

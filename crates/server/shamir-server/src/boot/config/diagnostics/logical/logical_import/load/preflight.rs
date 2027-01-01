@@ -15,10 +15,10 @@ use sha2::{Digest, Sha256};
 use shamir_db::access::ResourcePath;
 use shamir_sync::backup::open_source_file;
 use shamir_sync::replication_seed::{
-    encode_canonical, verify_dump_file_with_diagnostics, AclItem, DatabaseItem, DumpReader,
-    DumpReport, IdentityItem, IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem,
-    RecordItem, RecordOrderViolation, RecordOrderViolationKind, RepositoryItem, SettingItem,
-    SettingKey, TableItem,
+    encode_canonical, verify_dump_with_diagnostics, AclItem, DatabaseItem, DumpReader, DumpReport,
+    IdentityItem, IdentityKind, LogicalDumpHeader, LogicalValue, PortableItem, RecordItem,
+    RecordOrderViolation, RecordOrderViolationKind, RepositoryItem, SettingItem, SettingKey,
+    TableItem,
 };
 use shamir_types::access::{Mode, Perm, PermClass};
 use tokio_util::sync::CancellationToken;
@@ -28,7 +28,7 @@ use super::super::error::LogicalImportError;
 use super::super::reader::CancelledRead;
 use super::super::LogicalImportArgs;
 
-/// Definition inventory collected during the preflight stream.
+/// Definition inventory collected after the verifier and inventory passes match.
 pub(crate) struct Preflight {
     pub(crate) report: DumpReport,
     pub(crate) database: DatabaseItem,
@@ -43,11 +43,8 @@ pub(crate) struct Preflight {
     /// input is proven unchanged between here and there (full import:
     /// `verify_input_unchanged`; idempotent retry: the receipt digest).
     pub(crate) records: BTreeMap<String, RecordSummary>,
-    /// Whole-artifact SHA-256 over exactly the bytes the inventory stream
-    /// consumed (raw digest; the driver hexes it where a receipt is written
-    /// or matched). The driver rereads the artifact after validation and
-    /// refuses on a difference: an artifact swapped in after the load's
-    /// input re-verification must never be receipted or published.
+    /// Whole-artifact SHA-256 over exactly the bytes consumed by inventory;
+    /// the driver compares it for later loads, validation and retry.
     pub(crate) artifact_sha256: [u8; 32],
 }
 
@@ -111,29 +108,55 @@ fn resource_name(kind: SettingKey) -> &'static str {
 }
 
 impl Preflight {
-    /// Full verifier pass (magic, version, features, canonical encoding,
-    /// limits, frame and section checksums, counts, trailer prefix digest,
-    /// EOF), then a coherence pass the verifier does not perform. Typed
-    /// refusals only; nothing is skipped or ignored.
+    /// Full verifier pass and an inventory pass; require both to read the same bytes.
     pub(crate) fn run(
         input: &Path,
         args: &LogicalImportArgs,
         cancel: &CancellationToken,
     ) -> Result<Self, LogicalImportError> {
-        let report = verify_dump_file_with_diagnostics(input)
-            .map_err(|error| verification_error(error, cancel))?;
+        Self::run_with_between_passes(input, args, cancel, || {})
+    }
+
+    fn run_with_between_passes(
+        input: &Path,
+        args: &LogicalImportArgs,
+        cancel: &CancellationToken,
+        between_passes: impl FnOnce(),
+    ) -> Result<Self, LogicalImportError> {
+        let mut verified_hasher = Sha256::new();
+        let verified_file = open_source_file(input)?;
+        let verified_size = verified_file
+            .metadata()
+            .map_err(shamir_sync::replication_seed::SeedError::from)?
+            .len();
+        shamir_sync::replication_seed::preflight_artifact_size(verified_size)
+            .map_err(LogicalImportError::Artifact)?;
+        let report = verify_dump_with_diagnostics(HashingRead {
+            inner: verified_file,
+            hasher: &mut verified_hasher,
+        })
+        .map_err(|error| verification_error(error, cancel))?;
+        let verified_sha256: [u8; 32] = verified_hasher.finalize().into();
         check_header(&report.header, args)?;
+        between_passes();
+
         let mut inventory = Inventory::default();
         let mut hasher = Sha256::new();
-        let file = HashingRead {
-            inner: open_source_file(input)?,
-            hasher: &mut hasher,
-        };
-        let mut reader = DumpReader::new(CancelledRead::new(file, cancel.clone()))
-            .map_err(|e| artifact(e, cancel))?;
+        let file = open_source_file(input).map_err(|_| changed_or_cancelled(cancel))?;
+        let mut reader = DumpReader::new(CancelledRead::new(
+            HashingRead {
+                inner: file,
+                hasher: &mut hasher,
+            },
+            cancel.clone(),
+        ))
+        .map_err(|error| artifact(error, cancel))?;
         let mut records = 0u64;
         let mut record_summaries: BTreeMap<String, RecordSummary> = BTreeMap::new();
-        while let Some(item) = reader.next_item().map_err(|e| artifact(e, cancel))? {
+        while let Some(item) = reader
+            .next_item()
+            .map_err(|error| artifact(error, cancel))?
+        {
             match item {
                 PortableItem::Identity(identity) => inventory.identity(identity)?,
                 PortableItem::Database(database) => inventory.database(database)?,
@@ -171,16 +194,34 @@ impl Preflight {
                 "schema-only artifact carries record items".into(),
             ));
         }
-        // The hashing borrow ends with the reader (dropped with the loop's
-        // last item); the digest covers exactly the bytes the stream read.
         let artifact_sha256: [u8; 32] = hasher.finalize().into();
-        let preflight = inventory.finish(report, record_summaries, artifact_sha256)?;
-        Ok(preflight)
+        if artifact_sha256 != verified_sha256 {
+            return Err(LogicalImportError::InputChanged);
+        }
+        inventory.finish(report, record_summaries, artifact_sha256)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_with_between_passes_for_test(
+        input: &Path,
+        args: &LogicalImportArgs,
+        cancel: &CancellationToken,
+        between_passes: impl FnOnce(),
+    ) -> Result<(), LogicalImportError> {
+        Self::run_with_between_passes(input, args, cancel, between_passes).map(|_| ())
     }
 }
 
-/// Reader wrapper that hashes every byte the inventory stream consumes, so
-/// the whole-artifact digest exists without a further read pass.
+#[cfg(test)]
+pub(crate) fn preflight_between_passes_for_test(
+    input: &Path,
+    args: &LogicalImportArgs,
+    cancel: &CancellationToken,
+    between_passes: impl FnOnce(),
+) -> Result<(), LogicalImportError> {
+    Preflight::run_with_between_passes_for_test(input, args, cancel, between_passes)
+}
+
 struct HashingRead<'a, R: Read> {
     inner: R,
     hasher: &'a mut Sha256,
@@ -580,17 +621,25 @@ fn escape_diagnostic(value: &str) -> String {
     escaped
 }
 
-fn refuse(reason: impl std::fmt::Display) -> LogicalImportError {
-    LogicalImportError::Preflight(reason.to_string())
+fn changed_or_cancelled(cancel: &CancellationToken) -> LogicalImportError {
+    if cancel.is_cancelled() {
+        LogicalImportError::Cancelled
+    } else {
+        LogicalImportError::InputChanged
+    }
 }
 
 fn artifact(
-    e: shamir_sync::replication_seed::SeedError,
+    error: shamir_sync::replication_seed::SeedError,
     cancel: &CancellationToken,
 ) -> LogicalImportError {
     if cancel.is_cancelled() {
         LogicalImportError::Cancelled
     } else {
-        LogicalImportError::Artifact(e)
+        LogicalImportError::Artifact(error)
     }
+}
+
+fn refuse(reason: impl std::fmt::Display) -> LogicalImportError {
+    LogicalImportError::Preflight(reason.to_string())
 }

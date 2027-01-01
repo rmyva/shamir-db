@@ -21,7 +21,7 @@ use shamir_sync::replication_seed::{
 use shamir_types::types::value::QueryValue;
 use tokio_util::sync::CancellationToken;
 
-use super::super::buffer_settings;
+use super::definitions::{unsupported_definition_owner, REFUSED_DEFINITION_FAMILIES};
 use super::progress::{byte_counter, ByteCounter, CheckedIo};
 use super::projection::{
     fields, logical_table_refusal, record_value, rename_provenance,
@@ -210,6 +210,9 @@ pub(crate) fn classify_export_failure(
     }
 }
 
+pub(crate) const REFUSED_DEFINITION_FAMILIES: [&'static str; 4] =
+    ["functions", "validators", "function_folders", "groups"];
+
 /// Initial lossless subset: Fjall repositories with default durability, plain
 /// unbound/index-free tables, and unambiguous scalar/map records. Unsupported
 /// definitions or values abort, never omit.
@@ -370,6 +373,19 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
     let mut metadata_bytes = 0;
     // Stream system rows through closed allowlists. Refuse unsupported global
     // definitions conservatively: this cut does not yet compute their closure.
+    let mut database_identities: BTreeMap<String, String> = BTreeMap::new();
+    let mut database_rows = reader.catalogue_rows("databases").await?;
+    while let Some(page) = database_rows.next_page().await? {
+        checkpoint(cancel).await?;
+        for (_, row) in page {
+            if let (Some(name), Some(identity)) = (
+                row.get("name").and_then(QueryValue::as_str),
+                row.get("identity").and_then(QueryValue::as_str),
+            ) {
+                database_identities.insert(identity.to_owned(), name.to_owned());
+            }
+        }
+    }
     for family in [
         "databases",
         "repositories",
@@ -384,13 +400,18 @@ pub(crate) async fn write_live_export(ctx: LiveExport<'_>) -> Result<DumpReport>
         while let Some(page) = rows.next_page().await? {
             checkpoint(cancel).await?;
             for (_, row) in page {
-                if matches!(
-                    family,
-                    "functions" | "validators" | "function_folders" | "groups"
-                ) {
-                    return Err(unsupported(format!(
-                        "logical-export unsupported catalogue family '{family}': reference/security closure is not implemented"
-                    )));
+                if REFUSED_DEFINITION_FAMILIES.contains(&family) {
+                    if unsupported_definition_owner(
+                        family,
+                        &row,
+                        args.db.as_str(),
+                        &database_identities,
+                    )? {
+                        return Err(unsupported(format!(
+                            "logical-export unsupported catalogue family '{family}': reference/security closure is not implemented"
+                        )));
+                    }
+                    continue;
                 }
                 if family == "settings" {
                     let key = text(&row, "key")?;

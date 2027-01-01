@@ -55,6 +55,48 @@ fn disabled_import_fails_auth_exactly_like_unknown_user() {
     ));
 }
 
+#[test]
+fn stored_identity_name_lookup_includes_disabled_user_without_credentials() {
+    let temp = TempDir::new().expect("tempdir");
+    let directory = FjallUserDirectory::open(temp.path()).expect("open directory");
+    let user_id = directory
+        .insert_disabled_import("imported".to_string(), None)
+        .expect("import user");
+
+    let stored = directory
+        .stored_identity_by_name("imported")
+        .expect("stored identity read")
+        .expect("disabled identity is readable by name");
+    assert_eq!(stored.username, "imported");
+    assert_eq!(stored.user_id, user_id);
+    assert!(stored.disabled);
+    assert!(!stored.password_login_disabled);
+    assert!(!stored.password_chosen);
+    assert!(directory
+        .stored_identity_by_name("missing")
+        .expect("missing lookup is not an I/O error")
+        .is_none());
+    assert!(directory.lookup_by_name("imported").is_none());
+
+    drop(directory);
+    let db = fjall::Database::builder(temp.path())
+        .open()
+        .expect("raw db");
+    let users = db
+        .keyspace(USERS_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+        .expect("users keyspace");
+    users
+        .insert(b"corrupt", b"not a complete persisted user")
+        .expect("inject corrupt row");
+    drop(users);
+    drop(db);
+    let directory = FjallUserDirectory::open(temp.path()).expect("reopen directory");
+    assert!(matches!(
+        directory.stored_identity_by_name("corrupt"),
+        Err(Error::Encoding(_))
+    ));
+}
+
 /// Test 2: a persisted record WITHOUT the `disabled` marker decodes as
 /// enabled and re-encodes to byte-identical bytes (the marker is omitted
 /// when `false`, so pre-existing records and reference-catalogue bytes are
